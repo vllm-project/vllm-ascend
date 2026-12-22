@@ -39,6 +39,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     is_pooled_pcp_producer,
     validate_producer_dcp_config,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -94,7 +95,15 @@ else:
 _CUSTOM_OP_REGISTERED = False
 # TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
 # Remove once all models finish breakable-graph migration.
-_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset({"Glm5NextForConditionalGeneration"})
+_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
+    {
+        "Glm5NextForConditionalGeneration",
+        "DeepseekV4ForCausalLM",
+        "DeepseekV4ForConditionalGeneration",
+        "DeepSeekV4MTPModel",
+        "DeepseekV41ForCausalLM",
+    }
+)
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForCausalLM",
@@ -255,6 +264,7 @@ class NPUPlatform(Platform):
         COMPRESSED_TENSORS_METHOD,
         FP8_METHOD,
         "deepseek_v4_fp8",
+        "inkling2",
         "modelopt_mxfp8",
         "mxfp8",
     ]
@@ -856,6 +866,25 @@ class NPUPlatform(Platform):
                     else:
                         has_topk = True
 
+    @staticmethod
+    def validate_model_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+        """Check model-specific hardware and parallelism constraints before worker startup."""
+        from transformers import DiffusionGemmaConfig
+
+        if isinstance(vllm_config.model_config.hf_config, DiffusionGemmaConfig):
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support prefill context parallelism. "
+                    "Set --prefill-context-parallel-size to 1."
+                )
+            if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
+                    "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
+                )
+            if not is_950():
+                raise ValueError("DiffusionGemma on Ascend requires an Ascend 950DT NPU.")
+
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
@@ -877,6 +906,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        _validate_model_config(vllm_config.model_config)
         _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 
@@ -908,6 +938,7 @@ class NPUPlatform(Platform):
         _validate_engram_config(vllm_config)
 
         # 3.Auto detect quantization method and verify cache dtype
+        _normalize_mistral_large4_kv_cache_dtype(vllm_config)
         maybe_auto_detect_quantization(vllm_config)
         from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
@@ -922,6 +953,7 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        cls.validate_model_config(vllm_config, ascend_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
@@ -940,9 +972,10 @@ class NPUPlatform(Platform):
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        # 9.Validate parallel layouts after resolving the graph mode.
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
+        _validate_full_graph_ep_lora(vllm_config, ascend_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -1053,10 +1086,12 @@ class NPUPlatform(Platform):
         draft_routing_config = get_mrv2_draft_routing_config()
         draft_moe_comm_types = None
         if draft_routing_config is None:
-            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+            moe_comm_type = select_moe_comm_method(
+                max_tokens_across_dp, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode
+            )
         else:
             moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
-                max_tokens_across_dp, draft_routing_config
+                max_tokens_across_dp, draft_routing_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
@@ -1140,6 +1175,32 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
         ", ".join(gqa_layer_ids),
         cache_config.cache_dtype,
     )
+
+
+def _validate_model_config(model_config: ModelConfig) -> None:
+    is_mistral_large4 = model_config.architecture == "MistralLarge4ForCausalLM" or (
+        model_config.architecture == "PixtralForConditionalGeneration"
+        and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
+    )
+    if is_mistral_large4 and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
+        raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
+
+
+def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
+    """Use Ascend's native FP8 SFA cache for the format selected by upstream Mistral Large 4."""
+    # TODO: Upstream Mistral Large 4 should select "fp8" instead of
+    # "fp8_ds_mla" when running on NPU. Remove this workaround once
+    # upstream supports NPU-specific KV cache dtype selection.
+    cache_config = vllm_config.cache_config
+    if cache_config.cache_dtype != "fp8_ds_mla":
+        return
+
+    model_config = vllm_config.model_config
+    if model_config.architecture == "MistralLarge4ForCausalLM" or (
+        model_config.architecture == "PixtralForConditionalGeneration"
+        and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
+    ):
+        cache_config.cache_dtype = "fp8"
 
 
 def _normalize_sleep_backend(model_config) -> None:
@@ -1863,8 +1924,6 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
-                "vllm::dsa_forward",
-                "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
@@ -2153,6 +2212,39 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
 
         if is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
             raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
+
+
+def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Check the AllGather layout required by full-graph EP LoRA."""
+    parallel = vllm_config.parallel_config
+    if (
+        vllm_config.lora_config is None
+        or not parallel.enable_expert_parallel
+        or not vllm_config.model_config.is_moe
+        or vllm_config.model_config.enforce_eager
+        or not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        return
+
+    # The EP group spans TP, DP and PCP and is created later by the worker.
+    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size * parallel.prefill_context_parallel_size
+    if ep_size == 1:
+        return
+    if parallel.use_sequence_parallel_moe:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires MoE sequence parallelism off. "
+            "Unset additional_config.enable_flashcomm1 and VLLM_ASCEND_ENABLE_FLASHCOMM1 to disable FlashComm1."
+        )
+    if parallel.prefill_context_parallel_size != 1:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires prefill context parallelism size 1. "
+            "Set --prefill-context-parallel-size 1."
+        )
+    if parallel.expert_placement_strategy != "linear" or ascend_config.mix_placement:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires linear expert placement. "
+            "Set --expert-placement-strategy linear and disable additional_config.mix_placement."
+        )
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:

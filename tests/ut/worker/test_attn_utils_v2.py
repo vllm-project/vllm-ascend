@@ -11,6 +11,7 @@ from vllm.config import set_current_vllm_config
 from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -1365,6 +1366,30 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
     )
 
 
+def test_kimi_uses_unified_cache_only_for_supported_placements():
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+    )
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        mla_cache_layout="component_major",
+        contiguous_cache_components=False,
+    )
+    group = KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)
+    plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
+    attn_groups = [AttentionGroup(AscendMLABackend, ["layer"], spec, 0)]
+    assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, attn_groups)
+    plan.kv_cache_groups = [replace(group, kv_cache_spec=replace(spec, store_on_host=True))]
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
+
+
 @pytest.mark.parametrize(
     ("model_type", "expected_num_query_heads"),
     [("kimi_linear", 1), ("deepseek_v3", 12), ("glm_moe_dsa", 12)],
@@ -1402,6 +1427,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
     layer.attn_backend = AscendMLABackend
+    layer.impl.use_flashmla = True
     layer.model_version = None
     layer.indexes_kv_by_block_stride = False
     layer.is_draft_layer = is_draft_layer
@@ -1440,6 +1466,9 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.num_heads == source_spec.num_heads == 1
     assert spec.num_query_heads == expected_num_query_heads
+    assert (spec.kv_lora_rank, spec.qk_rope_head_dim) == (512, 64)
+    assert spec.mla_cache_layout == "token_interleaved"
+    assert not spec.contiguous_cache_components
     assert spec.dcp_sharded is dcp_sharded
     assert spec.page_size_bytes == source_spec.page_size_bytes
     assert spec.is_draft is (source_is_draft or is_draft_layer)
@@ -1591,10 +1620,11 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     torch.nn.Module.__init__(layer)
     layer.impl = SimpleNamespace(
         fa_quant_layer=quantized,
+        use_flashmla=quantized,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
         dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,
-        head_size=512,
+        head_size=source_spec.head_size,
         store_kv_cache_on_host=False,
     )
     layer.num_heads = 96
@@ -1643,8 +1673,11 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.is_draft is is_draft
     assert spec.num_heads == 1
-    assert spec.head_size == 576
+    assert spec.head_size == (640 if quantized else 576)
     assert spec.dtype == expected_dtype
+    assert not spec.contiguous_cache_components
+    if quantized:
+        assert spec.mla_cache_layout == "token_interleaved"
     if quantized or expected_dtype == torch.bfloat16:
         assert spec.cache_dtype_str is None
         assert spec.kv_quant_mode == KVQuantMode.NONE
@@ -1653,7 +1686,8 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         assert spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
     assert not spec.cache_sparse_sfa_c8
     assert not spec.store_on_host
-    assert spec.page_size_bytes == 1536 * 576 * torch.empty((), dtype=spec.dtype).element_size()
+    row_bytes = 640 if quantized else 576 * get_dtype_size(spec.dtype)
+    assert spec.page_size_bytes == 1536 * row_bytes
     assert spec.non_causal_multi_token_decode
 
 

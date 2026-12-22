@@ -100,6 +100,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Check for open MUST-FIX findings
+        if: steps.review.outputs.open_must_fix_count > 0
+        env:
+          COUNT: ${{ steps.review.outputs.open_must_fix_count }}
+        run: |
+          echo "::error::Open MUST-FIX findings: $COUNT. See the AI Review summary on the PR."
+          exit 1
+
   resolve-threads:
     needs: [authorize, review]
     # Waivers produce thread IDs in authorize and skip the review job.

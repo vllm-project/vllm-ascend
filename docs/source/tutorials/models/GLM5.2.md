@@ -217,7 +217,6 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export VLLM_USE_V2_MODEL_RUNNER=1
 
@@ -369,7 +368,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -456,7 +454,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -987,8 +984,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1094,8 +1089,6 @@ layerwise setting and topology.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -1204,8 +1197,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1312,8 +1303,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1399,7 +1388,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -1501,7 +1489,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -2925,8 +2912,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -3062,8 +3047,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -3174,7 +3157,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -3314,7 +3296,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -4693,8 +4674,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -4816,8 +4795,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -4918,7 +4895,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -5041,7 +5017,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -5272,7 +5247,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5397,7 +5371,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5510,7 +5483,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -5638,7 +5610,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
