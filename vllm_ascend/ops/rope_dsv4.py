@@ -366,6 +366,7 @@ class ComplexExpRotaryEmbedding(nn.Module):
         device: torch.device | str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build the full FP32 tables in bounded row blocks, directly in place."""
+        inv_freq = inv_freq.to(device)
         half_dim = rotary_dim // 2
         table_shape = (num_positions, 1, 1, rotary_dim)
         cos = torch.empty(table_shape, dtype=torch.float32, device=device)
