@@ -20,7 +20,6 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Mam
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
@@ -887,8 +886,8 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             local_bases = local.kv_caches_base_addr[local_index]
             if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
                 raise ValueError("HiSparse Push requires one Host Source and one or two P components")
-            # With one local KV head, QSA K/V and MLA latent/RoPE have the same two-plane layout.
-            if isinstance(spec, FullAttentionSpec) and (spec.num_kv_heads != 1 or len(local_bases) != 2):
+            # MLA can use a single packed source on P. QSA requires separate K and V even with a native AttentionSpec.
+            if not isinstance(spec, MLAAttentionSpec) and (spec.num_kv_heads != 1 or len(local_bases) != 2):
                 raise ValueError("QSA HiSparse Push requires separate K and V planes with one KV head per rank")
             row_bytes, components = _mla_components(
                 kernel_block_size,

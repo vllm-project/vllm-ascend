@@ -789,8 +789,9 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     return src_addrs.tolist(), dst_addrs.tolist(), lengths.tolist()
 
 
-def test_qsa_push_interleaves_partial_kv_rows_in_host_page():
-    spec = replace(make_full_spec(block_size=4), head_size=1, head_size_v=1)
+@pytest.mark.parametrize("make_spec", [make_attention_spec, make_full_spec])
+def test_qsa_push_interleaves_partial_kv_rows_in_host_page(make_spec):
+    spec = replace(make_spec(block_size=4), head_size=1, head_size_v=1)
     src = [ctypes.create_string_buffer(plane) for plane in (b"K0K1K2K3", b"V0V1V2V3")]
     dst = ctypes.create_string_buffer(b"." * 16)
     req = _push_request([0], [0], 1, 3)
@@ -798,6 +799,16 @@ def test_qsa_push_interleaves_partial_kv_rows_in_host_page():
     for source, target, size in zip(*addresses, strict=True):
         ctypes.memmove(target, source, size)
     assert dst.value == b"....K1V1K2V2...."
+
+
+@pytest.mark.parametrize("heads,component_sizes", [(1, [16]), (2, [16, 16])])
+def test_qsa_push_rejects_invalid_native_layout(heads, component_sizes):
+    spec = replace(make_attention_spec(block_size=4), num_kv_heads=heads, head_size=1, head_size_v=1)
+    src = [ctypes.create_string_buffer(size) for size in component_sizes]
+    host_bytes = sum(component_sizes)
+    dst = [ctypes.create_string_buffer(host_bytes)]
+    with pytest.raises(ValueError, match="separate K and V planes with one KV head per rank"):
+        _push_addresses("main", spec, [], src, dst, component_sizes, [host_bytes], component_sizes, [host_bytes])
 
 
 @pytest.mark.parametrize("packed", [False, True])
