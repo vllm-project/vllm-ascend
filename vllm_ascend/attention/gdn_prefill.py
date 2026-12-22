@@ -196,10 +196,21 @@ def run_prefill(layer, metadata, mixed_qkv, b, a, out):
         stored = _store_states(layer, metadata, raw, snapshot, last)
     if not stored:
         g.scatter_ssm_states_(state, metadata.prefill_state_indices, last.to(state.dtype).contiguous())
-    merged = (
-        torch.cat((decode_output, prefill_output.squeeze(0)), dim=0) if decode_tokens else prefill_output.squeeze(0)
-    )
-    out[:num_tokens].copy_(merged)
+    # Write the two token ranges straight into the caller's output. Neither
+    # input aliases this buffer. Preserve promotion/broadcast semantics otherwise.
+    target = out[:num_tokens]
+    prefill = prefill_output.squeeze(0)
+    if not decode_tokens:
+        target.copy_(prefill)
+    elif (
+        target.is_contiguous()
+        and target.dtype == decode_output.dtype == prefill.dtype
+        and target.shape[1:] == prefill.shape[1:] == decode_output.shape[1:]
+        and decode_output.shape[0] + prefill.shape[0] == target.shape[0]
+    ):
+        torch.cat((decode_output, prefill), dim=0, out=target)
+    else:
+        target.copy_(torch.cat((decode_output, prefill), dim=0))
     g.maybe_save_kv_layer_to_connector(layer.prefix, [])
 
 
