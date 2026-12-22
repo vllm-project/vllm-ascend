@@ -91,13 +91,16 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(json.loads(rel_out["vllm_versions"]), ["v0.19.0"])
         self.assertEqual(json.loads(rel_out["cpu_ut_versions"]), ["v0.19.0"])
 
-        # PEP 440 pre-release tags carry the rc suffix with no separator
-        # (e.g. the v0.36.0rc0 release pin) and must pass the gate.
-        rc_out = prep.resolve_vllm_refs("main", True, "v0.36.0rc0", "ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71")
-        self.assertEqual(
-            json.loads(rc_out["vllm_versions"]),
-            ["ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71", "v0.36.0rc0"],
-        )
+        # PEP 440 pre-release tags carry the rc suffix with no separator and
+        # the gate must accept any rc of any version (rc0, rc1, ...) so
+        # future release pins (e.g. v0.36.0rc1, v0.37.0rc0) keep passing.
+        for rc_tag in ("v0.36.0rc0", "v0.36.0rc1", "v0.37.0rc0", "v0.36.0"):
+            with self.subTest(rc_tag=rc_tag):
+                rc_out = prep.resolve_vllm_refs("main", True, rc_tag, "ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71")
+                self.assertEqual(
+                    json.loads(rc_out["vllm_versions"]),
+                    ["ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71", rc_tag],
+                )
 
         for bad_tag in ("0.19.0", "v1.2", "v1.2.x", "", "v0.36.0rc"):
             with self.subTest(bad_tag=bad_tag), self.assertRaises(ValueError):
