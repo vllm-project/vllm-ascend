@@ -1,7 +1,0 @@
-pr: 25282
-entries:
-  - category: performance
-    text: >-
-      Optimized Triton verification, checkpoint updates and convolution state compaction
-      for GDN RecoverSSM speculative decoding on Atlas A3.
-    hardware: [A3]

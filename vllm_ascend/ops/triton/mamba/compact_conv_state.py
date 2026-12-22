@@ -7,8 +7,10 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 
+# Contiguous copies use wide DMA tiles. Limit the strided gather to leave room for its indices.
 RECOVERSSM_CONV_TILE = 4096
 RECOVERSSM_CONV_STRIDED_TILE = 256
+# Cap the doubled A3 history tile at 64 KiB so the UB still fits the copy temporaries.
 RECOVERSSM_CONV_TILE_BYTES = 64 * 1024
 
 
@@ -66,8 +68,9 @@ def _compact_conv_state_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_HISTORY: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
-    DIM_STRIDE: tl.constexpr,
-    IS_A5: tl.constexpr,
+    DIM_STRIDE: tl.constexpr = None,
+    USE_1D_CHANNEL_GATHER: tl.constexpr = False,
+    SKIP_IN_PLACE: tl.constexpr = False,
 ):
     pid_d = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -83,7 +86,7 @@ def _compact_conv_state_kernel(
     if final_state_idx <= null_block_id:
         return
 
-    if not ALIGN_MODE:
+    if SKIP_IN_PLACE:
         # A single accepted token leaves the in-place history at offset zero.
         if (commit_len == 1) & (final_state_idx == source_state_idx):
             return
@@ -108,7 +111,7 @@ def _compact_conv_state_kernel(
         boundary_valid = boundary_state_idx > null_block_id
         boundary_ptr = conv_state_ptr + boundary_state_idx * block_stride
 
-    if not IS_A5 and (DIM_STRIDE is not None and DIM_STRIDE != 1):
+    if USE_1D_CHANNEL_GATHER and (DIM_STRIDE is not None and DIM_STRIDE != 1):
         # A3 Triton 3.2 requires one-dimensional gathers for strided channels.
         offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
         for history in tl.static_range(BLOCK_HISTORY):
@@ -172,10 +175,14 @@ def compact_conv_state(
     # A3 strided gathers need smaller tiles to fit the UB.
     block_d = RECOVERSSM_CONV_TILE if is_a5 or dim_stride == 1 else RECOVERSSM_CONV_STRIDED_TILE
     # A3 can double the channel tile when no boundary copy shares the UB.
-    if device == AscendDeviceType.A3 and not align_mode and dim_stride == 1 and conv_dim >= 2 * block_d:
-        tile_bytes = 2 * block_d * block_history * conv_state_ref.element_size()
-        if tile_bytes <= RECOVERSSM_CONV_TILE_BYTES:
-            block_d *= 2
+    skip_in_place = device == AscendDeviceType.A3 and not align_mode
+    if skip_in_place and dim_stride == 1:
+        wide_tile = 2 * block_d
+        if (
+            conv_dim >= wide_tile
+            and wide_tile * block_history * conv_state_ref.element_size() <= RECOVERSSM_CONV_TILE_BYTES
+        ):
+            block_d = wide_tile
     grid = (triton.cdiv(conv_dim, block_d), batch, num_layers)
     _compact_conv_state_kernel[grid](
         conv_state_ref,
@@ -196,6 +203,7 @@ def compact_conv_state(
         BLOCK_HISTORY=block_history,
         ALIGN_MODE=align_mode,
         DIM_STRIDE=dim_stride,
-        IS_A5=is_a5,
+        USE_1D_CHANNEL_GATHER=not is_a5,
+        SKIP_IN_PLACE=skip_in_place,
         num_warps=4,
     )

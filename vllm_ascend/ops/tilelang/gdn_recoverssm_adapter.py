@@ -217,18 +217,13 @@ def gdn_recoverssm_verify(
     softplus_threshold: float = 20.0,
     use_qk_l2norm_in_kernel: bool = True,
     use_tilelang: bool,
-    sigmoid_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Verify strided Q/K/V, reusing a compatible optional output buffer."""
     kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
     if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
         out = None
-    if (
-        sigmoid_norm is None
-        and kernels is not None
-        and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len)
-    ):
+    if kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len):
         verify = kernels.verify
     else:
         verify = _triton_recurrent_verify
@@ -253,7 +248,6 @@ def gdn_recoverssm_verify(
         softplus_threshold=softplus_threshold,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         out=out,
-        **({"sigmoid_norm": sigmoid_norm} if sigmoid_norm is not None else {}),
     )
 
 
