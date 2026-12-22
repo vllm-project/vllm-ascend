@@ -1,4 +1,4 @@
-# Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#51-single-node-online-deployment
+# Source: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#51-single-node-online-deployment
 meta:
   default_variant:
     ascend_910b: ascend_w8a8_a2
@@ -6,7 +6,7 @@ meta:
     ascend_950dt: ascend_w8a8_mxfp8_a5
   date_updated: 2026-12-14
   hardware:
-    ascend_910b: supported
+    ascend_910b: verified
     ascend_910c: supported
     ascend_950dt: verified
 
@@ -352,8 +352,8 @@ presets:
     shared_node: false
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.3
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-prefill-decode-disaggregation
+      label: vLLM Ascend Mooncake component preparation
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/features/pd_disaggregation_mooncake_multi_node.html#4-mooncake-component-preparation
     select: &direct_select
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -428,29 +428,45 @@ presets:
       service IP and `IFACE_NAME` to its network interface. Use NPUs 4,5
       for Prefill and 6,7 for Decode (TP2 each).
 
-      Follow section 5.3 to load the bundled Mooncake library in each shell.
-      To use local weights, mount the weight directory and replace both the
-      model and tokenizer IDs with `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
+      In each worker shell, add the installed Mooncake package directory to
+      the library search path before starting vLLM:
+
+      ```bash
+      mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+      export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+      ```
+
+      To use local weights, mount the W8A8 checkpoint directory into the
+      container and use its container path for both the model and tokenizer.
       Start the workers in separate shells with MooncakeConnectorV2. Once
       ports 30060 and 30050 are ready, start the Ascend proxy on port 8000.
       Set its `--host` to the same service IP to match the tutorial.
 
   ascend_950dt_pd:
-    label: 950DT W8A8 MXFP8 direct 1P1D (one host)
+    label: 950DT MXFP8 direct 1P1D (one host)
     description: >-
       Run Prefill on NPU 0 and Decode on NPU 1 of one 950DT host.
       Set PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP.
     hardware: ascend_950dt
     strategy: pd_cluster
-    variants: [ascend_w8a8_mxfp8_a5]
+    variants: [ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
     shared_node: false
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.2
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-prefill-decode-disaggregation-950dt-products
+      label: Qwen3.6-35B-A3B 950DT PD tutorial
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#52-950dt-products
     select: *direct_select
-    args: ['--seed', '1024', '--data-parallel-size-local', '1']
-    env: *direct_env
+    args: ['--seed', '1024', '--data-parallel-size-local', '1', '--max-model-len', '262144', '--use-replayssm']
+    json_args:
+      --additional-config:
+        enable_cpu_binding: true
+        ascend_compilation_config:
+          enable_npugraph_ex: true
+          enable_static_kernel: false
+          enable_super_kernel: false
+    env:
+      <<: *direct_env
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
     roles:
       prefill:
         nodes: 1
@@ -459,16 +475,14 @@ presets:
         args: ['--host', $PREFILL_NODE_1, '--port', '30060', '--max-num-batched-tokens', '65535']
         env: *direct_prefill_env
         json_args:
-          --compilation-config: { cudagraph_mode: PIECEWISE }
-          --additional-config:
-            ascend_compilation_config:
-              <<: *direct_compilation
-              enable_npugraph_ex: false
+          --compilation-config: { mode: 3, cudagraph_mode: PIECEWISE }
           --kv-transfer-config:
-            <<: *direct_prefill_kv
-            kv_connector_extra_config: &direct_hixl
-              <<: *direct_topology
-              ascend_local_comm_res_path: /etc/hixlep
+            kv_buffer_device: npu
+            kv_port: '55440'
+            engine_id: '4'
+            kv_connector_extra_config:
+              prefill: { pp_size: null }
+              decode: { pp_size: null }
       decode:
         nodes: 1
         parallelism: tp
@@ -476,23 +490,34 @@ presets:
         args: ['--host', $DECODE_NODE_1, '--port', '30050', '--max-num-batched-tokens', '300']
         env: *direct_decode_env
         json_args:
+          --compilation-config: { cudagraph_mode: FULL_DECODE_ONLY }
           --additional-config:
-            ascend_compilation_config: *direct_compilation
+            scheduler_config: { recompute_scheduler_enable: true }
           --kv-transfer-config:
-            <<: *direct_decode_kv
-            kv_connector_extra_config: *direct_hixl
+            kv_buffer_device: npu
+            kv_port: '56460'
+            engine_id: '6'
+            kv_connector_extra_config:
+              prefill: { pp_size: null }
+              decode: { pp_size: null }
     runbook: |
       Run both workers on one 950DT host even if the page counts two nodes.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       service IP and `IFACE_NAME` to its network interface. Use NPU 0 for
       Prefill and NPU 1 for Decode (TP1 each).
 
-      Prepare HIXL endpoints for NPUs 0 and 1 as described in section 5.2.
-      Both Docker commands mount `/etc/hixlep` read-only. Load the
-      bundled Mooncake library in each shell and start the workers separately
-      with MooncakeConnectorV2. Once ports 30060 and 30050 are ready, start
-      the Ascend proxy on port 8000. Set its `--host` to the same service IP
-      to match the tutorial.
+      Select the W8A8C8 MXFP8 variant to add `--kv-cache-dtype mxfp8` to both
+      workers. Keep MooncakeConnectorV2 selected for either weight variant.
+
+      If P/D communication fails with `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`,
+      check that HIXL is 9.1.0 or later and whether the host uses Host RoCE.
+      For Host RoCE or unsupported automatic topology discovery, prepare the per-NPU
+      `ub_endpoint_npu_0.json` and `ub_endpoint_npu_1.json` files, mount their
+      directory at `/etc/hixlep`, remove `ASCEND_LOCAL_COMM_RES` from this
+      preset's environment, and add `ascend_local_comm_res_path: /etc/hixlep`
+      under both roles' `--kv-transfer-config.kv_connector_extra_config`.
+      Follow the [950PR&950DT communication configuration guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/features/pd_disaggregation_mooncake_multi_node.html#950pr950dt-products-communication-configuration)
+      for the endpoint contents and Host RoCE container requirements.
 
   ascend_a3_memcache_pd:
     label: A3 W8A8 1P1D MemCache (validation only)
@@ -501,8 +526,8 @@ presets:
     variants: [ascend_w8a8_a3]
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.4
-      href: &a3_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#54-pooled-prefill-decode-disaggregation
+      label: Qwen3.6-35B-A3B, section 5.3
+      href: &a3_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -691,31 +716,37 @@ presets:
       Use one A3 host with LingQu Computing Network 1.5 or later. Check free
       host memory and adjust the example 160 GB standalone pool before starting
       LocalService. Keep both embedded clients at 0 GB.
-      Section 5.4 sets `engine_id` on both MultiConnector and its Mooncake
+      This preset sets `engine_id` on both MultiConnector and its Mooncake
       child (4 for Prefill and 6 for Decode). If RC1 reports a duplicate
       `engine_id` keyword at startup, remove only the child field in each
       command so the child inherits the outer ID.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
       on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.4.
+      in each shell.
+
+      Wait for Prefill (port 30060) and Decode (port 30050) to return HTTP 200
+      on `/health`, then start the proxy on port 8000. Send two requests to
+      the proxy with model `qwen3.6`, the same long prefix and different suffixes.
+      Follow [section 5.3.3](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#533-start-and-verify-the-pooled-service)
+      to confirm from Prefill logs or metrics that the second request loaded
+      the prefix from MemCache.
 
   ascend_950dt_memcache_pd:
-    label: 950DT W8A8 MXFP8 1P1D MemCache (validation only)
+    label: 950DT MXFP8 1P1D MemCache (validation only)
     hardware: ascend_950dt
     strategy: pd_cluster
-    variants: [ascend_w8a8_mxfp8_a5]
+    variants: [ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
     router_port: 8000
     source:
-      label: Qwen3.6-35B-A3B, section 5.4
-      href: &950dt_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#54-pooled-prefill-decode-disaggregation
+      label: Qwen3.6-35B-A3B, section 5.3
+      href: &950dt_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
       frontend: python
       features: { spec_decoding: true }
       kv_offload: ascend_store_memcache
-    args: ['--host', $HOST_IP, '--seed', '1024', '--trust-remote-code', '--data-parallel-size-local', '1']
+    args: ['--host', $HOST_IP, '--seed', '1024', '--trust-remote-code', '--data-parallel-size-local', '1', '--max-model-len', '262144']
     env:
       <<: *pool_env
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
@@ -766,18 +797,16 @@ presets:
           - '--max-num-batched-tokens'
           - '65535'
           - '--compilation-config'
-          - '{"cudagraph_mode":"PIECEWISE"}'
+          - '{"mode":3,"cudagraph_mode":"PIECEWISE"}'
           - '--additional-config'
-          - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false}}'
+          - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
         json_args:
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_producer
-            kv_load_failure_policy: fail
             kv_port: '55440'
             engine_id: '4'
             kv_connector_extra_config:
-              ascend_local_comm_res_path: /etc/hixlep
               connectors:
                 - kv_connector: MooncakeConnectorV2
                   kv_buffer_device: npu
@@ -789,9 +818,7 @@ presets:
                     decode: { dp_size: 1, tp_size: 1 }
                 - kv_connector: AscendStoreConnector
                   kv_role: kv_producer
-                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '0', use_layerwise: false, enable_lookup: true }
-              prefill: null
-              decode: null
+                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '0', use_layerwise: true, layerwise_prefetch_layers: 3 }
         processes:
           - { id: p, host: pd0, devices: [0], dp_start: 0, local_dp: 1, http_port: 30060 }
       decode:
@@ -807,11 +834,9 @@ presets:
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_consumer
-            kv_load_failure_policy: fail
             kv_port: '56460'
             engine_id: '6'
             kv_connector_extra_config:
-              ascend_local_comm_res_path: /etc/hixlep
               connectors:
                 - kv_connector: MooncakeConnectorV2
                   kv_buffer_device: npu
@@ -823,35 +848,85 @@ presets:
                     decode: { dp_size: 1, tp_size: 1 }
                 - kv_connector: AscendStoreConnector
                   kv_role: kv_consumer
-                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '1', use_layerwise: false, enable_lookup: false }
-              prefill: null
-              decode: null
+                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '1', use_layerwise: false }
         processes:
           - { id: d, host: pd0, devices: [1], dp_start: 0, local_dp: 1, http_port: 30050 }
     runbook: |
-      Prepare HIXL endpoints at `/etc/hixlep` and the UB devices and mounts
-      for `device_urma`. Reserve 1 GB per embedded LocalService and check
-      the total host memory budget before launch.
-      Section 5.4 sets `engine_id` on both MultiConnector and its Mooncake
-      child (4 for Prefill and 6 for Decode). If RC1 reports a duplicate
-      `engine_id` keyword at startup, remove only the child field in each
-      command so the child inherits the outer ID.
-      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
-      on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.4.
+      This example allocates `1GB` of host DRAM per LocalService instance. Size
+      the pool for the prefix lengths under test and the total host memory
+      available after reserving memory for both serving processes.
+
+  ascend_910b_measured:
+    label: Measured config - single-node TP2 + EP (MTP)
+    description: >-
+      Measured round: script collected 2026-12-18 09:47:12 on an internal 0.34.0
+      A2 CI build (cann9.3.0, r213) aligned to the v0.34.0rc1 release.
+    hardware: ascend_910b
+    strategy: single_node_tp
+    default: true
+    variants: [ascend_w8a8_a2]
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+    tp: 2
+    select:
+      frontend: python
+      features:
+        spec_decoding: true
+    args:
+      - '--distributed-executor-backend'
+      - mp
+      - '--enable-expert-parallel'
+      - '--quantization'
+      - ascend
+      - '--served-model-name'
+      - qwen3.6
+      - '--max-num-seqs'
+      - '128'
+      - '--max-model-len'
+      - '135168'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--trust-remote-code'
+      - '--safetensors-load-strategy'
+      - lazy
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--enable-prefix-caching'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
+    remove_args: ['--dtype']
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: AIV
+      OMP_PROC_BIND: 'false'
+      TASK_QUEUE_ENABLE: '1'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      VLLM_USE_MODELSCOPE: 'True'
 
 notes:
+  - title: Launch the A3 W4A8C8 2P2D example from the guide
+    when:
+      hardware: [ascend_910c]
+      variants: [ascend_w4a8c8_a3]
+      strategies: [pd_cluster]
+    body: >-
+      For the four-process Mooncake deployment, use the commands in
+      [Ascend A3 W4A8C8 2P2D](#ascend-a3-w4a8c8-2p2d).
   - title: Choose direct 1P1D or MemCache on a single host
     when:
       hardware: [ascend_910c, ascend_950dt]
+      variants: [ascend_w8a8_a3, ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
       strategies: [pd_cluster]
     body: >-
       Use W8A8 on A3 or W8A8 MXFP8 on 950DT. For direct 1P1D, set
       PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP and keep
       Ascend Router and MooncakeConnectorV2 selected. Choose MemCache
       only for pooled validation.
-      The C8 checkpoints are only covered by the single-node examples.
 
 guide_sections:
   ascend: |
@@ -860,9 +935,8 @@ guide_sections:
     The container and Python frontend also apply to explicit core checkpoint
     links. Only the listed ModelScope examples have tutorial launch settings.
 
-    The [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html)
-    renders v0.34.0rc1 images. Its introduction still identifies v0.30.0 as
-    the example baseline. Check accuracy and capacity on the target hardware
+    The [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html)
+    targets v0.34.0 and shows v0.34.0rc1 images. Check accuracy and capacity on the target hardware
     before adopting these settings.
 
     - A2 and A3 use two NPUs for [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8)
@@ -872,6 +946,46 @@ guide_sections:
       uses MXFP8 KV storage.
     - Send requests to port 8000 with model name `qwen3.6` for these quantized
       configurations. Tool calling, reasoning and encoder parallelism are opt-in.
+
+    ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 measured (vLLM Ascend)
+
+    Measured on an internal 0.34.0 A2 CI build (cann9.3.0, r213) aligned to the
+    v0.34.0rc1 release, on Atlas 800I A2 (Ascend 910B), TP2.
+
+    Served W8A8 checkpoint: [Eco-Tech/Qwen3.6-35B-A3B-w8a8](https://modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8).
+
+    Weights are published on ModelScope (not Hugging Face): either set `VLLM_USE_MODELSCOPE=true`
+    (as exported below), or pre-download the checkpoint and pass a local model path to `vllm serve`.
+
+    ```bash
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export OMP_PROC_BIND=false
+    export TASK_QUEUE_ENABLE=1
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_USE_MODELSCOPE=true
+    vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --distributed-executor-backend mp \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 2 \
+      --enable-expert-parallel \
+      --quantization ascend \
+      --served-model-name qwen3.6 \
+      --max-num-seqs 128 \
+      --max-model-len 135168 \
+      --max-num-batched-tokens 4096 \
+      --trust-remote-code \
+      --safetensors-load-strategy lazy \
+      --gpu-memory-utilization 0.90 \
+      --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+      --enable-prefix-caching \
+      --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}' \
+      --additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
+    ```
 
     ### Ascend A3 W4A8C8
 
@@ -886,17 +1000,151 @@ guide_sections:
     `--quantization ascend --kv-cache-dtype int8` on a runtime that supports
     that format. The profile reserves one 64 GB A3 device.
 
-    For other deployments, use the [versioned scripts](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#5-online-service-deployment).
+    For other deployments, use the [online deployment examples](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#5-online-service-deployment).
     Section 5.1 uses two logical devices on Atlas 300I Duo with FP16 and TP2.
     For direct 1P1D, use the paired Prefill and Decode commands from the
-    [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd)
-    (section 5.2, NPUs 0 and 1) or the
-    [A3 preset](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_pd)
-    (section 5.3, NPUs 4–5 and 6–7). Run both workers on one host and use
-    the same service IP for `PREFILL_NODE_1` and `DECODE_NODE_1`.
-    On 950DT, prepare `/etc/hixlep` before launching Docker.
+    [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd) or the
+    [A3 W8A8 TP2 preset](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_pd).
+    Run both workers on one host and use the same service IP for
+    `PREFILL_NODE_1` and `DECODE_NODE_1`.
+    On 950DT, follow the preset runbook for automatic HIXL discovery or
+    manual `/etc/hixlep` setup.
 
-    To test section 5.4, choose the matching 1P1D MemCache preset on the
-    W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and
-    routes through port 8000. Source `memcache-env.sh` in each shell. Use
+    Section 5.3 covers pooled PD. Its A3 example uses W4A8C8. The recipe
+    provides 1P1D MemCache presets for A3 W8A8 TP2 and 950DT W8A8 MXFP8.
+    Both run on one host and use port 8000. Source
+    `"${MEMCACHE_CONFIG_DIR}/memcache-env.sh"` in each shell. Use
     the pooled presets only for validation.
+
+    ### Ascend A3 W4A8C8 2P2D
+
+    The [A3 tab of Section 5.2](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#52-a3-series)
+    uses two independent TP1/DP1 Prefill services and one TP1/DP2 Decode
+    group. Start each worker in its own shell on the same host.
+
+    | Worker | Die | Parallelism | HTTP port | Mooncake KV base port |
+    | --- | --- | --- | --- | --- |
+    | Prefill 0 | 0 | TP1/DP1 | 30060 | 55440 |
+    | Prefill 1 | 1 | TP1/DP1 | 30061 | 55540 |
+    | Decode rank 0 | 2 | TP1/DP2 | 30050 | 56460 |
+    | Decode rank 1 | 3 | TP1/DP2 | 30051 | 56460 |
+
+    Prepare the A3 container with dies 0–3 and a compatible vLLM Ascend image
+    with bundled Mooncake and INT8 KV cache support. Mount a matching vLLM
+    Ascend checkout for the proxy. In each worker shell, set `SERVICE_IP` and
+    `IFACE_NAME` to the service IP and its interface inside the container.
+    Use the same checkpoint for all workers. Set `MODEL_PATH` to a local
+    checkpoint directory to use it instead of the ModelScope download.
+
+    Save this launcher as `run_a3_worker.sh`.
+
+    ```bash
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ $# -ne 2 ]]; then
+      echo "Usage: bash run_a3_worker.sh {prefill|decode} {0|1}" >&2
+      exit 2
+    fi
+    role=$1
+    rank=$2
+    case "$role:$rank" in
+      prefill:0) die=0; port=30060; kv_port=55440 ;;
+      prefill:1) die=1; port=30061; kv_port=55540 ;;
+      decode:0)  die=2; port=30050; kv_port=56460 ;;
+      decode:1)  die=3; port=30051; kv_port=56460 ;;
+      *) echo "Invalid worker role or rank: $role $rank" >&2; exit 2 ;;
+    esac
+
+    local_ip=${SERVICE_IP:?Set the service IP}
+    nic=${IFACE_NAME:?Set the service network interface}
+    model=${MODEL_PATH:-Eco-Tech/Qwen3.6-35B-A3B-w4a8c8}
+    if [[ -n ${MODEL_PATH:-} ]]; then
+      test -d "$MODEL_PATH"
+      export VLLM_USE_MODELSCOPE=False
+    else
+      export VLLM_USE_MODELSCOPE=True
+    fi
+    unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
+    export no_proxy="$local_ip,localhost,127.0.0.1" NO_PROXY="$local_ip,localhost,127.0.0.1"
+    export ASCEND_RT_VISIBLE_DEVICES="$die"
+    export IP_ADDRESS="$local_ip" VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+    export NETWORK_CARD_NAME="$nic" HCCL_SOCKET_IFNAME="$nic"
+    export GLOO_SOCKET_IFNAME="$nic" TP_SOCKET_IFNAME="$nic"
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib"
+    export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_KV_CACHE_LAYOUT=HND
+    export VLLM_ENGINE_READY_TIMEOUT_S=36000 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TASK_QUEUE_ENABLE=1
+
+    if [[ "$role" == prefill ]]; then
+      parallel=(--data-parallel-size 1)
+      transfer_role=kv_producer
+      engine_id="p$rank"
+      batch_tokens=32768
+      graph_mode=PIECEWISE
+    else
+      parallel=(--data-parallel-size 2 --data-parallel-size-local 1
+                --data-parallel-rank "$rank" --data-parallel-address "$local_ip"
+                --data-parallel-rpc-port 39550 --api-server-count 1)
+      transfer_role=kv_consumer
+      engine_id="d$rank"
+      batch_tokens=512
+      graph_mode=FULL_DECODE_ONLY
+    fi
+
+    kv_config=$(cat <<EOF
+    {
+      "kv_connector": "MooncakeConnectorV2",
+      "kv_role": "$transfer_role",
+      "kv_buffer_device": "npu",
+      "kv_port": $kv_port,
+      "engine_id": "$engine_id",
+      "kv_connector_extra_config": {
+        "use_ascend_direct": true,
+        "prefill": {"dp_size": 1, "tp_size": 1},
+        "decode": {"dp_size": 2, "tp_size": 1}
+      }
+    }
+    EOF
+    )
+
+    exec vllm serve "$model" \
+      --host "$local_ip" --port "$port" --served-model-name qwen3.6-35b \
+      --tensor-parallel-size 1 "${parallel[@]}" \
+      --trust-remote-code --quantization ascend --kv-cache-dtype int8 \
+      --max-model-len 262144 --max-num-seqs 128 --max-num-batched-tokens "$batch_tokens" \
+      --gpu-memory-utilization 0.90 --seed 1024 --enable-chunked-prefill \
+      --distributed-executor-backend mp --no-disable-hybrid-kv-cache-manager \
+      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+      --compilation-config "{\"cudagraph_mode\":\"$graph_mode\"}" \
+      --additional-config '{"enable_cpu_binding":true,"enable_fused_mc2":0,"enable_flashcomm1":false,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+      --kv-transfer-config "$kv_config"
+    ```
+
+    In four separate shells, run one line per shell.
+
+    ```bash
+    bash run_a3_worker.sh prefill 0
+    bash run_a3_worker.sh prefill 1
+    bash run_a3_worker.sh decode 0
+    bash run_a3_worker.sh decode 1
+    ```
+
+    Confirm that each of the four endpoints lists `qwen3.6-35b`. From the
+    vLLM Ascend checkout, set `SERVICE_IP` and start the proxy in another shell.
+
+    ```bash
+    (
+      set -euo pipefail
+      : "${SERVICE_IP:?Set the service IP}"
+      unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
+      export no_proxy="localhost,127.0.0.1,$SERVICE_IP" NO_PROXY="localhost,127.0.0.1,$SERVICE_IP"
+      for port in 30060 30061 30050 30051; do
+        curl --fail --noproxy '*' "http://$SERVICE_IP:$port/v1/models"
+      done
+      python3 examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 --port 8000 \
+        --prefiller-hosts "$SERVICE_IP" "$SERVICE_IP" --prefiller-ports 30060 30061 \
+        --decoder-hosts "$SERVICE_IP" "$SERVICE_IP" --decoder-ports 30050 30051
+    )
+    ```

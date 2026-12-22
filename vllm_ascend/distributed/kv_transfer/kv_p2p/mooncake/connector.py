@@ -56,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import MooncakeKVCacheMixin
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -70,7 +71,7 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
     return transfer.kv_connector == "MooncakeConnectorV2" and extra_config.get("transfer_backend") == "memfabric"
 
 
-class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
     @property
@@ -387,13 +388,15 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:
         extra_config = transfer.kv_connector_extra_config or {}
-        if extra_config.get("use_layerwise", False):
-            return MooncakePushConnector
+        layerwise = extra_config.get("use_layerwise", False)
         if use_hisparse:
-            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+                _HiSparseMooncakePullConnector,
+                _HiSparseMooncakePushConnector,
+            )
 
-            return _HiSparseMooncakePullConnector
-        return MooncakePullConnector
+            return _HiSparseMooncakePushConnector if layerwise else _HiSparseMooncakePullConnector
+        return MooncakePushConnector if layerwise else MooncakePullConnector
 
 
 # Backward compatibility: MooncakeConnector is the pull-based connector.

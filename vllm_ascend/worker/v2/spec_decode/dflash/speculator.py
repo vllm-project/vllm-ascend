@@ -9,6 +9,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -257,14 +258,17 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_attn_groups: Any,
         kernel_block_sizes: list[int],
     ) -> None:
-        super().set_attn(
-            model_state,
-            kv_cache_config,
-            block_tables,
-            target_input_buffers,
-            target_attn_groups,
-            kernel_block_sizes=kernel_block_sizes,
-        )
+        # Model loading has already restored the backbone tag. Reapply the draft
+        # tag so builder selection accounts for replicated queries even when PCP > 1.
+        with set_model_tag("dflash_head"):
+            super().set_attn(
+                model_state,
+                kv_cache_config,
+                block_tables,
+                target_input_buffers,
+                target_attn_groups,
+                kernel_block_sizes=kernel_block_sizes,
+            )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
             self.max_num_tokens,

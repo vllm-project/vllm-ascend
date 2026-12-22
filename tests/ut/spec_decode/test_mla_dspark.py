@@ -43,6 +43,7 @@ def make_query_metadata(query_lengths):
 
 def make_speculator():
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.model_state = SimpleNamespace(force_draft=False)
     spec.context_kv_only = False
     spec.dtype = torch.bfloat16
     spec.pcp_manager = None
@@ -162,7 +163,6 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
         self.context_kv_only = False
 
     monkeypatch.setattr(DSparkSpeculator, "__init__", init)
-    monkeypatch.setattr(shared, "build_dspark_draft_config", lambda config: config)
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
         speculative_config=SimpleNamespace(
@@ -416,6 +416,7 @@ def test_replay_metadata_preserves_architecture_behavior(monkeypatch, architectu
     spec.arange_np = np.arange(3, dtype=np.int32)
     spec.attn_architecture = architecture
     spec.input_batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.array([True, True]))
+    spec._num_draft_reqs = 1
     spec._group_causal = {0: False}
     query_metadata = make_query_metadata([5, 5])
     metadata = {"draft": SimpleNamespace(decode=query_metadata) if architecture == "MLA" else query_metadata}
@@ -529,6 +530,7 @@ def test_query_builder_overrides_and_restores_target_context(monkeypatch, archit
         return module.build_attn_metadata(attn_state=None, is_prefilling=draft_flags)
 
     spec.input_batch = SimpleNamespace(num_reqs=1)
+    spec._num_draft_reqs = 1
     spec._group_causal = {}
     monkeypatch.setattr(attn_utils, "build_attn_metadata", build)
     monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent)

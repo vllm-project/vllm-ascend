@@ -42,7 +42,6 @@ from torch import nn
 # vLLM #61392 switched DeepseekV4Config to the upstream Transformers class.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -815,7 +814,6 @@ class DeepseekV4DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-@support_torch_compile
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
     # vLLM #50514 validates and relays the model's existing PP aux payload.
@@ -969,8 +967,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(forward_context.is_padding, hidden_states)
             hidden_states = sp_shard(hidden_states)
-            # Non-first PP ranks receive None input_ids (the embedding was
-            # done upstream); only shard on the rank that owns the tokens.
+            # Keep routing IDs aligned with hidden states on every PP rank.
             if input_ids is not None:
                 input_ids = sp_shard(input_ids)
 
@@ -1079,6 +1076,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
     model_cls = DeepseekV4Model
+    # Hash-MoE routing needs token IDs on later PP stages.
+    requires_raw_input_tokens = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={re.compile(r"^(?!model)"): "model."},

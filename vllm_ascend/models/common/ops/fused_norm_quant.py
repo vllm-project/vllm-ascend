@@ -88,7 +88,7 @@ def _add_rms_norm_dynamic_mx_quant(
 
     if (
         scheme.group_size == 32
-        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.dtype == residual.dtype == torch.bfloat16
         and hidden_states.shape[-1] % 64 == 0
         and not any(getattr(linear, "mxfp8_tp_padding", (0, 0)))
         and (getattr(norm, "bias", None) is None or not getattr(norm, "bias_loaded", True))
@@ -130,6 +130,11 @@ def _fused_add_norm_quant_producers():
             producers[kMxfp8Dynamic] = _add_rms_norm_dynamic_mx_quant
 
     return MappingProxyType(producers)
+
+
+def is_fused_add_norm_quant_enabled(key: QuantKey) -> bool:
+    """Use the same hardware and compilation policy when binding a projection."""
+    return key in _fused_add_norm_quant_producers()
 
 
 def maybe_fused_add_norm_quant(
