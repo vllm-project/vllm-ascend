@@ -82,6 +82,27 @@ class TestStairBoundedPlanning(unittest.TestCase):
                 plan, _ = self._plan(current, np.arange(8), limit=1, cross_limit=1, nodes=nodes)
                 self.assertLess(plan.imbalance_ratios[0, 2], plan.imbalance_ratios[0, 0])
 
+    def test_retry_unprofitable_pair_when_neither_pair_can_move(self):
+        current = np.arange(8).reshape(4, 2)
+        loads = np.array([5, 0, 5, 1, 9, 2, 2, 2])
+        # Neither (2, 3) nor (0, 1) can improve. Pairing 2 with 0 lowers the peak.
+        plan, remote = self._plan(current, loads, limit=1)
+        self.assertEqual(loads[plan.rank_expert_ids[0]].sum(axis=1).max(), 9)
+        self.assertEqual(remote.sum(), 2)
+        np.testing.assert_allclose(plan.imbalance_ratios[0, 2:], 9 / 6.5)
+
+    def test_retry_unprofitable_pair_before_another_pair_claims_a_better_partner(self):
+        current = np.arange(8).reshape(4, 2)
+        loads = np.array([5, 0, 6, 1, 9, 2, 2, 2])
+        # After (2, 3) fails, try (2, 0) before (0, 1) can use rank 0 and the
+        # shared transfer allowance. Balancing (0, 1) at 6 each leaves the peak at 11.
+        for nodes in (None, np.array([0, 1, 1, 0])):
+            with self.subTest(nodes=nodes):
+                plan, remote = self._plan(current, loads, limit=1, cross_limit=1, nodes=nodes)
+                self.assertEqual(loads[plan.rank_expert_ids[0]].sum(axis=1).max(), 9)
+                self.assertEqual(remote.sum(), 2)
+                np.testing.assert_allclose(plan.imbalance_ratios[0, 2:], 9 / 6.75)
+
     def test_cross_node_budget_is_shared_across_pairs_and_passes(self):
         current = np.arange(16).reshape(4, 4)
         nodes = np.array([3, 3, 9, 9])
@@ -119,9 +140,10 @@ class TestStairBoundedPlanning(unittest.TestCase):
         loads = np.array([[78, 12, 5, 30, 46, 45, 40, 27, 16], [45, 15, 27, 33, 29, 47, 44, 16, 36]])
         spiky = np.array([[14, 20, 32, 29, 21, 29, 30, 42, 38], [23, 40, 6, 6, 30, 5, 34, 17, 44]])
         for samples, counts, threshold, attempts, expected in (
-            # The first LPT attempt exceeds rank 0's send budget. Exchanges alone meet only the first target.
-            (loads, [1, 1], 0.88, 1, 1.13347),
-            (loads, [1, 1], 0.90, 3, 1.09708),
+            # The first LPT attempt exceeds rank 0's send budget. Exchanges alone meet the first two targets.
+            (loads, [1, 1], 0.88, 1, 1.10679),
+            (loads, [1, 1], 0.90, 1, 1.10679),
+            (loads, [1, 1], 0.91, 3, 1.09708),
             (loads, [1, 1], 0.94, 12, 1.09039),  # Exhaust the beam.
             (spiky, [9, 1], 0.85, 4, 1.09268),  # Earlier candidates improve the mean but regress p95.
         ):

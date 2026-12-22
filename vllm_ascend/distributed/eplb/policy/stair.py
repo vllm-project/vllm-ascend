@@ -1495,7 +1495,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         redirect: bool,
         budget: _CrossNodeBudget | None,
     ) -> tuple[bool, bool]:
-        """Use disjoint rank pairs. A copy must come from an original, still present slot."""
+        """Score one pair at a time. Only successful exchanges reserve their ranks."""
         target = plan.rank_expert_ids
         unit = weights / copies[:, None]
         loads = unit[target].sum(axis=1)
@@ -1508,23 +1508,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         np.fill_diagonal(distances, -np.inf)
         if budget is not None and budget.limit == 0:
             distances[~budget.local] = -np.inf
-            budget = None  # Only local pairs remain, so disjoint swaps can run in a batch.
-
-        def pairs() -> Iterator[tuple[int, int]]:
-            for _ in range(len(loads) // 2):
-                if budget is not None:
-                    # A direct copy needs only one direction. A swap needs both.
-                    allowed = budget.allowed
-                    eligible = allowed | allowed.T if redirect else allowed & allowed.T
-                    distances[~eligible] = -np.inf
-                left, right = np.unravel_index(np.argmax(distances), distances.shape)
-                if distances[left, right] <= 1e-14:
-                    break
-                distances[[left, right], :] = distances[:, [left, right]] = -np.inf
-                yield int(left), int(right)
+            budget = None  # Only local pairs remain.
 
         def put(dst, slot, src, src_slot) -> None:
-            # Also accepts vectors of disjoint swaps. Never forward an incoming copy.
+            # Never forward an incoming copy.
             target[dst, slot] = current[src, src_slot]
             plan.source_rank_ids[dst, slot] = src
             plan.source_slot_ids[dst, slot] = src_slot
@@ -1532,29 +1519,19 @@ class StairEplbPolicy(AbstractEplbPolicy):
             if budget is not None:
                 budget.record(src, dst)
 
-        if not redirect and budget is None:
-            # Disjoint swaps are independent unless they share a cross-node budget.
-            batch = list(pairs())
-            if not batch:
-                return False, False
-            left, right = np.asarray(batch).T
-            a, b = current[left], current[right]
-            valid_a = (a == target[left]) & ~blocked[right[:, None], a]
-            valid_b = (b == target[right]) & ~blocked[left[:, None], b]
-            gains, _, _, _ = cls._swap_gains(unit[a], unit[b], loads[left] - loads[right])
-            gains[~(valid_a[:, :, None] & valid_b[:, None, :])] = -np.inf
-            best = gains.reshape(len(batch), -1).argmax(axis=1)
-            i, j = divmod(best, gains.shape[2])
-            keep = 2 * gains[np.arange(len(batch)), i, j] > 1e-14
-            left, right, i, j = left[keep], right[keep], i[keep], j[keep]
-            put(left, i, right, j)
-            put(right, j, left, i)
-            return bool(keep.any()), False
-
-        owners = np.zeros_like(blocked)
-        owners[np.arange(len(target))[:, None], target] = True
+        if redirect:
+            owners = np.zeros_like(blocked)
+            owners[np.arange(len(target))[:, None], target] = True
         moved = redirected = False
-        for left, right in pairs():
+        while True:
+            if budget is not None:
+                # A direct copy needs only one direction. A swap needs both.
+                allowed = budget.allowed
+                eligible = allowed | allowed.T if redirect else allowed & allowed.T
+                distances[~eligible] = -np.inf
+            left, right = divmod(int(distances.argmax()), len(loads))
+            if distances[left, right] <= 1e-14:
+                break
             a, b = current[left], current[right]
             valid_a = (a == target[left]) & ~blocked[right, a]
             valid_b = (b == target[right]) & ~blocked[left, b]
@@ -1564,7 +1541,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             x, y = unit[a], unit[b]
             gains, cross, norm_x, norm_y = cls._swap_gains(x, y, loads[left] - loads[right])
             gains[~valid_a, :] = gains[:, ~valid_b] = -np.inf
-            i, j = np.unravel_index(np.argmax(gains), gains.shape)
+            i, j = divmod(int(gains.argmax()), gains.shape[1])
             # (gain, src, dst, outgoing slot or -1, return slot, retired slot)
             best = (2 * gains[i, j], left, right, i, j, i)
             if redirect:
@@ -1576,13 +1553,21 @@ class StairEplbPolicy(AbstractEplbPolicy):
                         best = (option[0], src.rank, dst.rank, *option[1:])
             score, u, v, i, j, k = best
             if score <= 1e-14:
+                # Keep both ranks available, but never try the same pair twice in a pass.
+                distances[left, right] = distances[right, left] = -np.inf
                 continue
+            distances[[left, right], :] = distances[:, [left, right]] = -np.inf
             removed, incoming = current[u, k], current[v, j]
             put(u, k, v, j)
+            if i >= 0:
+                put(v, j, u, i)
+            moved = True
+            if not redirect:
+                # Neither rank will be scored again, and other loads are unchanged.
+                continue
             owners[u, removed] = False
             owners[u, incoming] = True
             if i >= 0:
-                put(v, j, u, i)
                 owners[v, incoming] = False
                 owners[v, current[u, i]] = True
             if i != k:
@@ -1599,7 +1584,6 @@ class StairEplbPolicy(AbstractEplbPolicy):
             else:
                 loads[u] += unit[incoming] - unit[removed]
                 loads[v] += unit[removed] - unit[incoming]
-            moved = True
         return moved, redirected
 
     @classmethod
