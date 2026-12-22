@@ -202,6 +202,9 @@ runner_mapping:
     310p: 310p-2
   tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
     default: a5-4
+  # A5 pool cases (DP8xTP1 / DP4xTP2 + DSpark) need the 8-die A5 runner.
+  tests/e2e/pull_request/four_card_a5:
+    default: a5-wlcb002-8
   tests/e2e/pull_request/four_card:
     default: a3-4
     310p: 310p-4
@@ -214,6 +217,9 @@ partition:
     # The dedicated A5 pool (linux-aarch64-a5-4) was retired; route the logical
     # a5-4 bucket to the 4-card a5-fed runner that now backs A5 testing.
     runner_label: linux-aarch64-a5-fed-4
+    count: 1
+  a5-wlcb002-8:
+    runner_label: linux-aarch64-a5-wlcb002-8
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1
