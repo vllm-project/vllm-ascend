@@ -57,6 +57,7 @@ def test_temperature_kernel(num_tokens, vocab_size):
         num_tokens: Number of tokens (rows) in the logits tensor.
         vocab_size: Vocabulary size (columns) in the logits tensor.
     """
+    print(f"ops-a5-verify: test_temperature_kernel device={get_ascend_device_type().name}")
     torch.manual_seed(42)
 
     # Build input tensors

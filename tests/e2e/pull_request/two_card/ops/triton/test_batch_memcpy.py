@@ -12,6 +12,7 @@ from vllm_ascend.ops.triton.batch_memcpy import batch_memcpy_kernel
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_batch_memcpy(dtype):
+    print(f"ops-a5-verify: test_batch_memcpy device={get_ascend_device_type().name}")
     element_size = 2 if dtype == torch.bfloat16 else 4
     device = "npu:0"
     # this is a typical case when used in mamba states copy.
