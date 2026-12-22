@@ -53,6 +53,7 @@ from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
     NPUIPCWeightTransferEngine,
 )
 from vllm_ascend.distributed.weight_transfer.packed_tensor import NPUPackedIpcChunk
+from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.npu_ipc_engine"
 
@@ -200,10 +201,12 @@ def test_start_weight_update():
     mock_init.assert_called_once_with(engine.model)
 
 
-def test_finish_weight_update():
+@pytest.mark.parametrize("allow_partial", [False] if vllm_version_is("0.35.0") else [False, True])
+def test_finish_weight_update(allow_partial):
     engine = object.__new__(NPUIPCWeightTransferEngine)
     engine.model = MagicMock()
     engine.model_config = MagicMock()
+    engine.config = types.SimpleNamespace(allow_partial_updates=allow_partial)
     engine.device = torch.device("cpu")
     engine._packed_importer = MagicMock()
     mock_finalize = MagicMock()
@@ -211,7 +214,12 @@ def test_finish_weight_update():
     with _patch_reload_module(finalize=mock_finalize):
         engine.finish_weight_update()
 
-    mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device)
+    if vllm_version_is("0.35.0"):
+        mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device)
+    else:
+        mock_finalize.assert_called_once_with(
+            engine.model, engine.model_config, engine.device, allow_partial=allow_partial
+        )
     engine._packed_importer.close.assert_called_once_with()
 
 
@@ -376,6 +384,7 @@ def test_packed_export_imported_once_with_fresh_payload_and_release(cleanup):
 
     def fake_base_init(self, config, vllm_config, device, model):
         self.device, self.model = device, model
+        self.config = types.SimpleNamespace(allow_partial_updates=False)
         self.model_config = None
 
     model = MagicMock()
