@@ -440,6 +440,42 @@ def test_mrv2_block_copy_preserves_segmented_mamba_storage():
     torch.testing.assert_close(num_committed, torch.tensor([1, 2, 1], dtype=torch.int32))
 
 
+def test_kv_zero_uses_original_kernel_at_grid_limit():
+    from vllm_ascend.ops.triton.zero_kv_blocks import ZeroKVBlocksLauncher
+
+    kernel = MagicMock()
+    grid = (255, 257, 1)
+    assert ZeroKVBlocksLauncher(kernel)[grid] is kernel[grid]
+
+
+def test_kv_zero_tiles_cover_each_program_once(monkeypatch):
+    from collections import Counter
+    from itertools import product
+    from math import prod
+
+    from vllm_ascend.ops.triton import zero_kv_blocks as kv
+
+    grid = (7, 5, 8)
+    kernel = MagicMock()
+    monkeypatch.setattr(kv, "_MAX_PROGRAMS", 6)
+    monkeypatch.setattr(kv, "_zero_kv_blocks_with_chunk_offset", kernel)
+    segments = range(grid[1])
+    kv.ZeroKVBlocksLauncher(MagicMock())[grid](segments, segments, segments, range(grid[0]), BLOCK_SIZE=128)
+
+    visited = Counter()
+    launches = kernel.__getitem__.return_value.call_args_list
+    for selection, launch in zip(kernel.__getitem__.call_args_list, launches, strict=True):
+        tile = selection.args[0]
+        addresses, strides, sizes, blocks = launch.args
+        assert addresses == strides == sizes
+        assert tile[:2] == (len(blocks), len(addresses))
+        assert prod(tile) <= 6
+        assert launch.kwargs["BLOCK_SIZE"] == 128
+        start = launch.kwargs["chunk_offset_base"]
+        visited.update(product(blocks, addresses, range(start, start + tile[2])))
+    assert visited == Counter(product(*(range(dim) for dim in grid)))
+
+
 @pytest.fixture
 def grouped_copy_runner():
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner

@@ -52,6 +52,7 @@ constexpr int64_t HC_MULT_ATTR_IDX = 0;
 constexpr int64_t ITER_TIMES_ATTR_IDX = 1;
 constexpr int64_t HC_EPS_ATTR_IDX = 2;
 constexpr int64_t NORM_EPS_ATTR_IDX = 3;
+constexpr int64_t BATCH_INVARIANT_ATTR_IDX = 4;
 constexpr int64_t DEFAULT_ITER_TIMES = 20;
 constexpr int64_t SUPPORTED_HC_MULT = 4;
 constexpr int64_t SQUARE_SUM_SIZE = 16;
@@ -62,6 +63,24 @@ constexpr int64_t SINKHORN_SETUP_ITER_EQUIVALENT = 4;
 constexpr int64_t SMALL_BS_THRESHOLD = 32;
 constexpr uint64_t MPMD_TILING_KEY = 0;
 constexpr uint64_t ORIGINAL_TILING_KEY = 1;
+constexpr uint64_t INVARIANT_KEY_OFFSET = 2;
+constexpr uint64_t INVARIANT_K_PARTITIONS = 6;
+constexpr int64_t INVARIANT_SMALL_BATCH_LIMIT = 128;
+constexpr uint64_t INVARIANT_LARGE_TILE_ROWS = 128;
+constexpr int64_t INVARIANT_PRE_POST_ROW_WORK_SCALE = 5;
+
+uint64_t DefaultMPartitions(int64_t rows, uint64_t cores)
+{
+    uint64_t partitions = std::min(cores, static_cast<uint64_t>(CeilDiv(rows, M_L1_MAX_SIZE)));
+    // Round up to a divisor so M and K partitions use every available cube core.
+    if (cores / partitions == 1) {
+        return cores;
+    }
+    while (cores % partitions != 0) {
+        ++partitions;
+    }
+    return partitions;
+}
 }
 
 ge::graphStatus HcPreTiling::GetPlatformInfo()
@@ -90,6 +109,8 @@ ge::graphStatus HcPreTiling::GetAttr()
     auto* attrs = context_->GetAttrs();
     OPS_LOG_E_IF_NULL(context_, attrs, return ge::GRAPH_FAILED);
 
+    const auto *batchInvariant = attrs->GetAttrPointer<bool>(BATCH_INVARIANT_ATTR_IDX);
+    batchInvariant_ = batchInvariant != nullptr && *batchInvariant;
     auto hcMultAttr = attrs->GetAttrPointer<int64_t>(HC_MULT_ATTR_IDX);
     hcMult_ = hcMultAttr == nullptr ? 4 : *hcMultAttr;
 
@@ -175,7 +196,8 @@ void HcPreTiling::CalcVectorCoreNum()
     int64_t effectiveIterTimes = std::max(iterTimes_, static_cast<int64_t>(1));
 
     // Estimate the work per row and test each core split with rounded row counts.
-    uint64_t prePostRowWork = static_cast<uint64_t>(PRE_POST_ROW_WORK_SCALE) * d_;
+    const uint64_t rowWorkScale = batchInvariant_ ? INVARIANT_PRE_POST_ROW_WORK_SCALE : PRE_POST_ROW_WORK_SCALE;
+    const uint64_t prePostRowWork = rowWorkScale * d_;
     uint64_t sinkhornRowWork = static_cast<uint64_t>(SINKHORN_ROW_WORK_SCALE) * hcMult_ *
         (effectiveIterTimes + SINKHORN_SETUP_ITER_EQUIVALENT);
     uint64_t bestLatency = 0;
@@ -352,10 +374,8 @@ ge::graphStatus HcPreTiling::CalcMKSplitCoreMembasePart2Tiling()
             }
             prePostRowFactor = candidateRow;
         }
-        // Cap the pre/post row batch at four after checking UB capacity.
-        if (prePostRowFactor > 4) {
-            prePostRowFactor = 4;
-        }
+        const int64_t maxRows = batchInvariant_ ? 16 : 4;
+        prePostRowFactor = std::min(prePostRowFactor, maxRows);
     }
     int64_t prePostRowLoopOfFormerBlock = CeilDiv(rowOfFormerBlock_, prePostRowFactor);
     int64_t prePostRowLoopOfTailBlock = CeilDiv(rowOfTailBlock_, prePostRowFactor);
@@ -463,31 +483,27 @@ ge::graphStatus HcPreTiling::CalcSinkhornTiling()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus HcPreTiling::CalcOpTiling() {
-    uint64_t kSize = hcMult_ * d_;
+ge::graphStatus HcPreTiling::CalcOpTiling()
+{
+    OPS_ERR_IF(bs_ <= 0 || aicCoreNum_ == 0,
+               OPS_LOG_E(context_->GetNodeName(), "HC Pre requires positive rows and at least one cube core."),
+               return ge::GRAPH_FAILED);
+    const uint64_t kSize = hcMult_ * d_;
     tilingData_.set_k(kSize);
-    // 计算bs_轴切核
-    uint64_t mDimNum = std::min(aicCoreNum_, static_cast<uint64_t>(CeilDiv(bs_, M_L1_MAX_SIZE)));
-    uint64_t kDimNum = aicCoreNum_ / mDimNum;
-    if (kDimNum == 1) {
-        // K cannot use the remaining AICs, so distribute M across all cores.
-        mDimNum = aicCoreNum_;
-    } else if (aicCoreNum_ % mDimNum != 0) {
-        // Align mDimNum up to the nearest factor of aicCoreNum_ so that
-        // mDimNum * kDimNum == aicCoreNum_ holds exactly. Without this the
-        // integer division truncates kDimNum and the trailing AIC cores idle
-        // (e.g. bs=2024: mDimNum=8, kDimNum=2, only 16 of 20 AICs run).
-        for (uint64_t factor = mDimNum; factor <= aicCoreNum_; ++factor) {
-            if (aicCoreNum_ % factor == 0) {
-                mDimNum = factor;
-                break;
-            }
-        }
+    uint64_t singleCoreM;
+    uint64_t mDimNum;
+    uint64_t kDimNum;
+    if (batchInvariant_) {
+        // Keep the K reduction order fixed while distributing independent M tiles.
+        singleCoreM = bs_ <= INVARIANT_SMALL_BATCH_LIMIT ? AscendC::BLOCK_CUBE : INVARIANT_LARGE_TILE_ROWS;
+        mDimNum = CeilDiv(bs_, singleCoreM);
+        kDimNum = INVARIANT_K_PARTITIONS;
+    } else {
+        mDimNum = DefaultMPartitions(bs_, aicCoreNum_);
+        singleCoreM = RoundUp(CeilDiv(bs_, mDimNum), AscendC::BLOCK_CUBE);
+        kDimNum = aicCoreNum_ / mDimNum;
     }
-    uint64_t singleCoreM = RoundUp(CeilDiv(bs_, static_cast<int64_t>(mDimNum)), AscendC::BLOCK_CUBE);
-    kDimNum = aicCoreNum_ / mDimNum;
-    uint64_t splitKSize = RoundUp(CeilDiv(kSize, kDimNum), K_MULIT_CORE_SPLIT_BASE_SIZE);
-
+    const uint64_t splitKSize = RoundUp(CeilDiv(kSize, kDimNum), K_MULIT_CORE_SPLIT_BASE_SIZE);
     tilingData_.set_cubeBlockDimM(mDimNum);
     tilingData_.set_cubeBlockDimK(CeilDiv(kSize, splitKSize));
     tilingData_.set_multCoreSplitMSize(singleCoreM);
@@ -539,7 +555,7 @@ ge::graphStatus HcPreTiling::GetWorkspaceSize()
     uint64_t xCastFp32BufSize = tilingData_.get_mL1Size() * RoundUp(tilingData_.get_cvLoopKSize(), 128);
     uint64_t workspaceSize1 = tilingData_.get_cubeCoreNum() * DOUBLE_BUFFER * xCastFp32BufSize * sizeof(float);
 
-    uint64_t mmLastAxisSize = RoundUp(tilingData_.get_hcMix(), 128);
+    uint64_t mmLastAxisSize = RoundUp(tilingData_.get_hcMix(), batchInvariant_ ? AscendC::BLOCK_CUBE : 128);
     uint64_t workspaceSize2 = RoundUp(tilingData_.get_cubeBlockDimK() *
     tilingData_.get_bs() * mmLastAxisSize * sizeof(float), 512);
 
@@ -556,7 +572,8 @@ ge::graphStatus HcPreTiling::GetWorkspaceSize()
 
 ge::graphStatus HcPreTiling::PostTiling()
 {
-    context_->SetTilingKey(tilingKey_);
+    // Keys 2/3 use the compact workspace and batch-invariant reduction tree.
+    context_->SetTilingKey(tilingKey_ + (batchInvariant_ ? INVARIANT_KEY_OFFSET : 0));
     context_->SetBlockDim(aicCoreNum_);
     if (tilingKey_ == MPMD_TILING_KEY) {
         auto ret = context_->SetScheduleMode(1);

@@ -2199,8 +2199,8 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
     return runner, scheduler_output, batch_req_state, batch_desc
 
 
-def _fake_async_copy(src, device=None, out=None):
-    tensor = torch.as_tensor(src, dtype=torch.int32)
+def _fake_async_copy(src, device=None, out=None, dtype=torch.int32):
+    tensor = torch.as_tensor(src, dtype=dtype)
     if out is not None:
         n = min(out.numel(), tensor.numel())
         out.view(-1)[:n].copy_(tensor.view(-1)[:n])
@@ -2255,6 +2255,46 @@ def _run_prepare_inputs(
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
         return prepared, batch
+
+
+@pytest.mark.parametrize(
+    "starts,prefilling,expected",
+    [
+        ([0, 1, 2, 3], [False, False, False], [33, 11, 22]),
+        ([0, 1, 3, 4], [False, True, False], [33, -1, -1, 22]),
+        ([0, 2, 3, 4], [False, False, True], [-1, -1, 11, -1]),
+    ],
+)
+def test_synchronous_pp_decode_uses_committed_ids_in_batch_order(starts, prefilling, expected):
+    from vllm_ascend.worker.v2 import model_runner
+
+    cached = SimpleNamespace(req_ids=["a", "b", "c"], new_token_ids=[[11], [22], [33]])
+    inputs = torch.full((starts[-1],), -1, dtype=torch.int32)
+    with patch.object(model_runner, "async_copy_to_gpu", _fake_async_copy):
+        model_runner._apply_scheduled_pp_decode_ids(
+            inputs, ["c", "a", "b"], np.array(starts), np.array(prefilling), cached
+        )
+    assert inputs.tolist() == expected
+
+
+@pytest.mark.parametrize(
+    "enabled,use_pp,async_scheduling,spec_steps,expected",
+    [
+        (True, True, False, 0, True),
+        (False, True, False, 0, False),
+        (True, False, False, 0, False),
+        (True, True, True, 0, False),
+        (True, True, False, 1, False),
+    ],
+)
+def test_pp_decode_correction_scope(monkeypatch, enabled, use_pp, async_scheduling, spec_steps, expected):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", enabled)
+    runner, output, state, desc = _prepare_inputs_runner(use_pp=use_pp)
+    runner.num_speculative_steps = spec_steps
+    runner.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=async_scheduling))
+    with patch("vllm_ascend.worker.v2.model_runner._apply_scheduled_pp_decode_ids") as apply_ids:
+        _run_prepare_inputs(runner, output, state, desc)
+    assert apply_ids.call_count == int(expected)
 
 
 def test_prepare_inputs_common_path():

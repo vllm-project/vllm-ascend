@@ -1122,7 +1122,7 @@ std::tuple<at::Tensor> compressor(const at::Tensor &x, const at::Tensor &wkv, co
                                   const c10::optional<at::Tensor> &state_block_table,
                                   const c10::optional<at::Tensor> &cu_seqlens, const c10::optional<at::Tensor> &seqused,
                                   const c10::optional<at::Tensor> &start_pos, int64_t rope_head_dim, int64_t cmp_ratio,
-                                  int64_t coff, double norm_eps, int64_t rotary_mode, int64_t cache_mode)
+                                  int64_t coff, double norm_eps, int64_t rotary_mode, int64_t cache_mode, bool batch_invariant)
 {
     constexpr int CONTINUOUS = 1;
     constexpr int32_t DIM_1 = 1;
@@ -1155,9 +1155,9 @@ std::tuple<at::Tensor> compressor(const at::Tensor &x, const at::Tensor &wkv, co
     // }
     int64_t state_cache_stride_dim0 = state_cache.stride(0);
 
-    EXEC_NPU_CMD(aclnnCompressor, x, wkv, wgate, state_cache, ape, norm_weight, rope_sin, rope_cos,
+    EXEC_NPU_CMD(aclnnCompressorWithBatchInvariant, x, wkv, wgate, state_cache, ape, norm_weight, rope_sin, rope_cos,
                     state_block_table, cu_seqlens, seqused, start_pos, rope_head_dim, cmp_ratio, coff, norm_eps,
-                    rotary_mode, cache_mode, state_cache_stride_dim0, cmp_kv);
+                    rotary_mode, cache_mode, state_cache_stride_dim0, batch_invariant, cmp_kv);
 
     return std::tuple<at::Tensor>(cmp_kv);
 }
@@ -1436,7 +1436,7 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_attn_sharedkv_npu(const at::Tensor
     const c10::optional<at::Tensor> &seqused_q, const c10::optional<at::Tensor> &seqused_kv,
     const c10::optional<at::Tensor> &sinks, const c10::optional<at::Tensor> &metadata,
     double softmax_scale, int64_t cmp_ratio, int64_t ori_mask_mode, int64_t cmp_mask_mode, int64_t ori_win_left,
-    int64_t ori_win_right, c10::string_view layout_q, c10::string_view layout_kv, bool return_softmax_lse)
+    int64_t ori_win_right, c10::string_view layout_q, c10::string_view layout_kv, bool return_softmax_lse, bool batch_invariant)
 {
     std::string layout_q_str = std::string(layout_q);
     std::string layout_kv_str = std::string(layout_kv);
@@ -1456,10 +1456,10 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_attn_sharedkv_npu(const at::Tensor
 
     char *layout_q_ptr = const_cast<char *>(layout_q_str.c_str());
     char *layout_kv_ptr = const_cast<char *>(layout_kv_str.c_str());
-    EXEC_NPU_CMD(aclnnSparseAttnSharedkv, q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
+    EXEC_NPU_CMD(aclnnSparseAttnSharedkvWithBatchInvariant, q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv, cu_seqlens_cmp_kv, seqused_q, seqused_kv, sinks,
         metadata, softmax_scale, cmp_ratio, ori_mask_mode, cmp_mask_mode, ori_kv_stride, cmp_kv_stride, ori_win_left, ori_win_right, layout_q_ptr,
-        layout_kv_ptr, return_softmax_lse, attn_out, softmax_lse);
+        layout_kv_ptr, return_softmax_lse, batch_invariant, attn_out, softmax_lse);
     return std::tuple<at::Tensor, at::Tensor>(attn_out, softmax_lse);
 }
 
@@ -1768,27 +1768,27 @@ void check_hc_pre_shape_and_dtype(
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> run_hc_pre_fusion(
     const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
     const c10::optional<at::Tensor>& pre_mix, int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps,
-    double hc_eps)
+    double hc_eps, bool batch_invariant)
 {
     auto output_tensors = construct_hc_pre_output_tensor(x, hc_mult);
     at::Tensor y = std::get<0>(output_tensors);
     at::Tensor post = std::get<1>(output_tensors);
     at::Tensor comb_frag = std::get<2>(output_tensors);
     at::Tensor pre = construct_hc_pre_pre_output_tensor(x, hc_mult);
-    EXEC_NPU_CMD(aclnnHcPre, x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, hc_eps, norm_eps,
-                 y, post, comb_frag, pre);
+    EXEC_NPU_CMD(aclnnHcPreWithBatchInvariant, x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, hc_eps, norm_eps,
+                 batch_invariant, y, post, comb_frag, pre);
 
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag, pre);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v2_npu(
     const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
-    int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps, double hc_eps)
+    int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps, double hc_eps, bool batch_invariant)
 {
     const c10::optional<at::Tensor> pre_mix = c10::nullopt;
     check_hc_pre_shape_and_dtype(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult);
     auto outputs = run_hc_pre_fusion(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps,
-                                     hc_eps);
+                                     hc_eps, batch_invariant);
     return {std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs)};
 }
 
@@ -1798,7 +1798,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_npu(
     double hc_eps)
 {
     check_hc_pre_shape_and_dtype(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult);
-    return run_hc_pre_fusion(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps);
+    return run_hc_pre_fusion(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps, false);
 }
 
 void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const at::Tensor &r2, c10::string_view rotary_mode, at::IntArrayRef partial_slice, bool negate_sin)
@@ -3427,7 +3427,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor? state_block_table, Tensor? cu_seqlens, "
             "Tensor? seqused, Tensor? start_pos, "
             "int rope_head_dim, int cmp_ratio, int coff, "
-            "float norm_eps, int rotary_mode, int cache_mode"
+            "float norm_eps, int rotary_mode, int cache_mode, bool batch_invariant=False"
         ") -> Tensor"
         );
     ops.impl("compressor", torch::kPrivateUse1, &vllm_ascend::compressor);
@@ -3499,7 +3499,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "int ori_win_right=0, "
             "str layout_q=\"BSND\", "
             "str layout_kv=\"PA_ND\", "
-            "bool return_softmax_lse=False"
+            "bool return_softmax_lse=False, bool batch_invariant=False"
         ") -> (Tensor out, Tensor softmax_lse)"
         );
     ops.impl("npu_sparse_attn_sharedkv", torch::kPrivateUse1, &vllm_ascend::npu_sparse_attn_sharedkv_npu);
@@ -3547,7 +3547,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "npu_hc_pre_v2("
             "Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
             "int hc_mult, int hc_sinkhorn_iters, "
-            "float norm_eps, float hc_eps"
+            "float norm_eps, float hc_eps, bool batch_invariant=False"
         ") -> (Tensor y, Tensor post, Tensor comb_frag)"
         );
     ops.impl("npu_hc_pre_v2", torch::kPrivateUse1, &vllm_ascend::npu_hc_pre_v2_npu);

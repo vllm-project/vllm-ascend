@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm import envs
 
 import vllm_ascend.worker.v2.sample.apply_top_k_top_p as topk_topp_impl_module
 from vllm_ascend.triton_kernel_overrides import (
@@ -43,7 +44,7 @@ from vllm_ascend.utils import vllm_version_is
 # device-function swap that used to be a manual lane (device functions
 # register as raw kernels -- swapped in directly, never wrapped).
 # MRV2 suffix decoding adds four launch adapters.
-EXPECTED_OVERRIDE_COUNT = 27
+EXPECTED_OVERRIDE_COUNT = 26 if envs.VLLM_BATCH_INVARIANT else 27
 
 
 def _resolve(key: str):
@@ -110,7 +111,15 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
                     overrides.build_dfly_reuse_indices_kernel
                 ),
             }
-        register.assert_called_once_with(expected)
+        if envs.VLLM_BATCH_INVARIANT:
+            from vllm_ascend.ops.triton.zero_kv_blocks import ZeroKVBlocksLauncher
+
+            actual = register.call_args.args[0].copy()
+            assert isinstance(actual.pop("vllm.v1.worker.utils._zero_kv_blocks_kernel"), ZeroKVBlocksLauncher)
+            assert "vllm.v1.worker.gpu.sample.gumbel.gumbel_sample" not in actual
+            assert actual == expected
+        else:
+            register.assert_called_once_with(expected)
         expected_key = (
             "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
             if vllm_version_is("0.35.0")

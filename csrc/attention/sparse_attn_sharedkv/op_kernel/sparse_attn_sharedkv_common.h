@@ -343,6 +343,7 @@ struct ConstInfo {
     int32_t oriWinLeft = 128;
 
     // 是否返回SoftmaxLse
+    bool batchInvariant = false;
     bool returnSoftmaxLse = false;
 };
 

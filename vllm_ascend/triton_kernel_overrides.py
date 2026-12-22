@@ -76,6 +76,8 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+from vllm import envs
+
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.apply_grammar_bitmask import apply_grammar_bitmask_npu
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -273,6 +275,12 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
 }
 
 
+# Keep upstream Gumbel sampling for batch-invariant inference. The table
+# is also inspected by the worker startup checks before registration.
+if envs.VLLM_BATCH_INVARIANT:
+    del TRITON_KERNEL_OVERRIDES["vllm.v1.worker.gpu.sample.gumbel.gumbel_sample"]
+
+
 # functools.cache keeps the registration one-shot: vLLM invokes the
 # platform hook from every WorkerWrapperBase.init_worker, one process
 # may create several workers (in-process TP), and the e2e conftest
@@ -295,6 +303,16 @@ def register_triton_kernels() -> None:
             **overrides,
             # Triton-Ascend loads bool as i8; the upstream mask requires i1.
             "vllm.models.hy_v4.common.dfly_inputs._build_dfly_reuse_indices_kernel": build_dfly_reuse_indices_kernel,
+        }
+    if envs.VLLM_BATCH_INVARIANT:
+        from vllm.v1.worker import utils as worker_utils
+
+        from vllm_ascend.ops.triton.zero_kv_blocks import ZeroKVBlocksLauncher
+
+        # Capture the original kernel before the dispatcher replaces it.
+        overrides = {
+            **overrides,
+            "vllm.v1.worker.utils._zero_kv_blocks_kernel": ZeroKVBlocksLauncher(worker_utils._zero_kv_blocks_kernel),
         }
     register_kernels(overrides)
     logger.info(
