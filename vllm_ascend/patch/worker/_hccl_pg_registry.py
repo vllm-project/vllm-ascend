@@ -153,7 +153,8 @@ class HcclPgRegistry:
         except ValueError:
             from torch.distributed.distributed_c10d import _world
 
-            if entry.handle in _world.pg_map:
+            pg_map = getattr(_world, "pg_map", None)
+            if pg_map is None or entry.handle in pg_map:
                 raise
             return None
         return entry.handle
