@@ -1,0 +1,8 @@
+pr: 27637
+entries:
+  - category: performance
+    text: >-
+      With fine-grained AscendStore prefix matching on A3 and A5, requests
+      that reuse long prefixes in HBM can reach the first token sooner.
+      AscendStore skips external key checks for the locally cached prefix,
+      including paired context-parallel shard probes.
