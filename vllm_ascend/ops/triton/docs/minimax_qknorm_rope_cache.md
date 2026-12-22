@@ -46,10 +46,11 @@ both outputs and all cache bytes against native quantization and scatter.
   5. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
 - **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table), and the index cache may independently be INT8 with its C8 cache-spec FP32 scale companion; the kernel signature is unchanged — `INDEX_INT8`/`KV_INT8` are `tl.constexpr`s and the launch always passes tensors, using the caches themselves as dummy pointers when no ledger is given. Other shapes keep the existing prepare path.
 
-## A3 TP4 packed prefill
+## A3 packed prefill
 
-On A3, `MiniMaxM3SparseAttention` sets `tile_prefill=True` for pure TP4
-prefill. The wrapper accepts packed BF16 rows in the order Q (16 heads),
+On A3, `MiniMaxM3SparseAttention` sets `tile_prefill=True` for pure
+prefill. The wrapper checks the local head layout, which MiniMax M3.1 Flash
+uses at TP4. It accepts packed BF16 rows in the order Q (16 heads),
 K, V, index Q and index K (one head each). Each head has 128 elements.
 NeoX RoPE rotates the first 64. Each tile reuses the weights and positions.
 The four-row Q tile and the 16-row C8 or 32-row BF16 cache tile have different
@@ -101,7 +102,7 @@ negative main and index slots, and shared physical C8 pages.
 | `a8c4_cache` | Output buffers | Optional views in the order packed K, packed V, K scales, V scales | uint8 data, bfloat16 scales |
 | `compact_a8c4` | Attribute | Write main K/V exclusively into the supplied compact views | bool |
 | `query_dtype` | Attribute | Optional explicit main Q dtype. With `query_fp8=True`, the explicit dtype must also be FP8 E4M3 | optional torch dtype |
-| `tile_prefill` | Attribute | Allow A3 TP4 pure prefill tiling when the row count and layout are eligible | bool, defaults to false |
+| `tile_prefill` | Attribute | Allow A3 pure prefill tiling when the row count and layout are eligible | bool, defaults to false |
 | `query_fp8` | Attribute | Saturate and store the main query as FP8; defaults to false | bool |
 | query, index query | Output | Main query follows `query_fp8`; index query follows its cache: FP8 caches carry an FP8 index query, INT8 caches keep the query in BF16 (it is quantized per token at score entry) | bfloat16 or float8_e4m3fn / index cache dtype, BF16 under int8 |
 

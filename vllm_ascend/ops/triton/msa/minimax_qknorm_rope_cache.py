@@ -707,7 +707,7 @@ def minimax_qknorm_rope_cache(
     ``query_fp8`` preserves BF16 RoPE-output rounding before saturating to
     E4M3. Use it only when the query consumer accepts FP8; KV/index-cache
     writes and the index-query dtype are unchanged.
-    tile_prefill enables A3 TP4 tiling on pure prefill steps.
+    tile_prefill allows tiling on A3 pure prefill steps with a compatible local head layout.
     With mxfp4_scales=(query_scales, key_scales), return packed E2M1
     index queries and write the packed index keys, plus both E8M0 scales.
     Otherwise index_key_out can receive BF16 keys for native quantization.

@@ -379,7 +379,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             "MiniMax M3 sparse attention requires sparse_num_index_heads == num_key_value_heads"
         )
         vllm_config = get_current_vllm_config()
-        self._tile_prefill = tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3
+        self._tile_prefill = get_ascend_device_type() == AscendDeviceType.A3
         replicate_index_query = get_indexer_cp_size(vllm_config) > 1
         self.num_idx_heads = self.total_idx_heads if replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
