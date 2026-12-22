@@ -875,10 +875,6 @@ presets:
     - ascend_w4a8c8_mxfp
     default: true
     router_port: 8000
-    remove_env:
-    - VLLM_DEEP_GEMM_WARMUP
-    - VLLM_USE_DEEP_GEMM
-    - VLLM_SSM_CONV_STATE_LAYOUT
     source:
       label: Qwen3.5-397B-A17B, section 5.5
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html#55-prefill-decode-disaggregation-950dt-products
@@ -897,6 +893,10 @@ presets:
     - bfloat16
     roles:
       prefill:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - {}
         nodes: 1
@@ -936,6 +936,10 @@ presets:
               decode:
                 pp_size: null
       decode:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - {}
         nodes: 1
