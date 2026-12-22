@@ -830,7 +830,21 @@ class FlashMLAMetadataBuilder:
                 # Remove the query globally before interleave-aware sharding.
                 # Ordinary decode and noncausal draft see the entire local sequence.
                 lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
-            if self.dcp_size > 1:
+            # Noncausal drafts can reuse the full local sequence. Causal
+            # verification must shard history after removing Q.
+            local = getattr(common, "dcp_local_seq_lens", None)
+            if (
+                self.dcp_size > 1
+                and isinstance(flash.adapter, A3MLAAdapter)
+                and not common.causal
+                and local is not None
+                and local.device == lengths.device
+                and local.dtype == lengths.dtype
+                and local.ndim == 1
+                and local.shape[0] >= num_decodes
+            ):
+                lengths = local[:num_decodes]
+            elif self.dcp_size > 1:
                 lengths = get_dcp_local_seq_lens(
                     lengths,
                     dcp_size=self.dcp_size,

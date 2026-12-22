@@ -20,7 +20,6 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         spec = runner.speculative_config
         if (
             spec is None
-            or runner.model_config.architecture != "KimiK31ForConditionalGeneration"
             or runner.parallel_config.pipeline_parallel_size != 1
             or runner.parallel_config.prefill_context_parallel_size != 1
             or runner.ascend_config.sparse_kv_offload_config.enabled
@@ -29,12 +28,24 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             return
 
         uses_device_lengths = False
-        if spec.method == "dflash":
-            uses_device_lengths = self._dflash2_uses_device_lengths(runner)
-        elif spec.method == "dspark":
-            uses_device_lengths = self._gqa_dspark_uses_device_lengths(runner) or self._a3_dspark_uses_device_lengths(
-                runner
-            )
+        architecture = runner.model_config.architecture
+        if architecture == "KimiK31ForConditionalGeneration":
+            if spec.method == "dflash":
+                uses_device_lengths = self._dflash2_uses_device_lengths(runner)
+            elif spec.method == "dspark":
+                uses_device_lengths = self._gqa_dspark_uses_device_lengths(
+                    runner
+                ) or self._a3_dspark_uses_device_lengths(runner)
+        elif (
+            architecture == "KimiK3ForConditionalGeneration"
+            and spec.method == "dspark"
+            and runner.parallel_config.decode_context_parallel_size > 1
+            and runner.vllm_config.kv_transfer_config is None
+        ):
+            uses_device_lengths = self._a3_dspark_uses_device_lengths(runner)
+            if uses_device_lengths:
+                # The hybrid policy also verified every target MLA group.
+                runner.use_fia = False
         if uses_device_lengths:
             # Drain a previous profiling copy before the runner stops waiting on its event.
             runner.num_computed_tokens_stream.synchronize()
@@ -61,33 +72,41 @@ class AscendKimiModelState(AscendMambaHybridModelState):
     def _target_uses_device_lengths(
         runner: "NPUModelRunner", draft_layer_names: set[str], *, require_matching_sfa: bool
     ) -> bool:
+        from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
         from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
         from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
         from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
         from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
         from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
 
-        # SFA (including DCP), its indexer and KDA read exact lengths from the
-        # device. Other builders may require the rejection-corrected host snapshot.
-        supported = {
-            AscendSFAMetadataBuilder,
-            AscendSFADCPMetadataBuilder,
-            AscendSFAIndexerMetadataBuilder,
-            KimiKDAHostMetadataBuilder,
-            AscendKimiKDARecoverSSMMetadataBuilder,
-        }
-        target_builders = {
-            type(builder)
-            for groups in runner.attn_groups
-            for group in groups
-            if any(name not in draft_layer_names for name in getattr(group, "layer_names", []) or [])
-            for builder in getattr(group, "metadata_builders", []) or []
-        }
-        if not target_builders or not target_builders <= supported:
+        is_k3 = runner.model_config.architecture == "KimiK3ForConditionalGeneration"
+        target_builders: list[object] = []
+        for groups in runner.attn_groups:
+            for group in groups:
+                names = getattr(group, "layer_names", None) or []
+                if names and all(name in draft_layer_names for name in names):
+                    continue
+                builders = getattr(group, "metadata_builders", None) or []
+                if is_k3 and (not names or not builders):
+                    return False
+                if names:
+                    target_builders.extend(builders)
+
+        kda = {KimiKDAHostMetadataBuilder, AscendKimiKDARecoverSSMMetadataBuilder}
+        if is_k3:
+            # Check every instance: different groups can select different backends.
+            mla = [builder for builder in target_builders if type(builder) not in kda]
+            return bool(mla) and all(
+                type(builder) is AscendMlaDCPMetadataBuilder and builder.supports_device_lengths for builder in mla
+            )
+
+        supported = kda | {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder, AscendSFAIndexerMetadataBuilder}
+        target_types = {type(builder) for builder in target_builders}
+        if not target_types or not target_types <= supported:
             return False
         if not require_matching_sfa:
             return True
-        sfa_builders = target_builders & {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder}
+        sfa_builders = target_types & {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder}
         expected_sfa_builder = (
             AscendSFADCPMetadataBuilder
             if runner.parallel_config.decode_context_parallel_size > 1
