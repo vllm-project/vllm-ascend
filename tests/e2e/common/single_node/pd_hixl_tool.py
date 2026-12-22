@@ -17,6 +17,20 @@ import regex as re
 _HIXL_REVISION = "cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a"
 
 
+def _ensure_hixl_build_tools(env: dict[str, str]) -> None:
+    path = env.get("PATH")
+    missing = [name for name in ("pkg-config", "unzip") if not shutil.which(name, path=path)]
+    if not missing:
+        return
+
+    print(f"Installing missing HIXL build tools: {' '.join(missing)}", flush=True)
+    subprocess.run(["apt-get", "update"], env=env, check=True, timeout=300)
+    subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", *missing], env=env, check=True, timeout=300)
+    for name in missing:
+        if not shutil.which(name, path=path):
+            raise FileNotFoundError(f"{name} is still missing from PATH after apt-get install")
+
+
 @contextmanager
 def _hixl_tool(env: dict[str, str]) -> Iterator[str]:
     """Use the runner's CLI or build a matching CLI/library pair for this invocation."""
@@ -43,6 +57,8 @@ def _hixl_tool(env: dict[str, str]) -> Iterator[str]:
             ["checkout", "--quiet", "--detach", _HIXL_REVISION],
         ):
             subprocess.run(["git", *args], cwd=source, env=build_env, check=True, timeout=180)
+
+        _ensure_hixl_build_tools(build_env)
 
         # The nightly runs with CANN loaded. Also support a bare Toolkit installation.
         build = ["bash", "build.sh", "--examples"]
