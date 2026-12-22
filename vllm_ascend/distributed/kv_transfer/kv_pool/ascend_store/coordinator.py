@@ -154,6 +154,9 @@ class AscendStoreCoordinator:
         return length // alignment * alignment
 
     def _verify_and_split_kv_cache_groups(self) -> None:
+        # Mirror upstream prefix_lookup_groups(), but bind each PrefixLookupGroup
+        # to AscendStore's pre-resolved effective block size (DCP already folded
+        # in) instead of the raw KVCacheGroup.block_size.
         lookups: dict[tuple[ManagerConfig, int, bool], PrefixLookupGroup] = {}
         for group_id, group in enumerate(self.kv_cache_groups):
             if group_id not in self.cacheable_group_ids:
