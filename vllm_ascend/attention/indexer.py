@@ -310,8 +310,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     accept_output_buffer: bool = True
 
-    @classmethod
-    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
+    @staticmethod
+    def uses_contiguous_cache_components(spec: KVCacheSpec | None = None) -> bool:
         return getattr(spec, "contiguous_cache_components", True)
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None because

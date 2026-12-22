@@ -42,6 +42,7 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
@@ -1436,9 +1437,9 @@ def _get_layer_kv_cache_spec(group_spec: KVCacheSpec, layer_name: str) -> KVCach
     return group_spec.kv_cache_specs[layer_name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
 
 
-def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> bool:
+def _uses_contiguous_cache_components(backend: type[AttentionBackend], layer_spec: KVCacheSpec) -> bool:
     hook = getattr(backend, "uses_contiguous_cache_components", None)
-    return bool(hook(layer_spec)) if callable(hook) else bool(hook)
+    return hook is not None and hook(layer_spec)
 
 
 def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:

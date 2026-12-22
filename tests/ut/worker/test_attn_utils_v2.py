@@ -4673,6 +4673,27 @@ def _assert_runtime_views_isolated(backing: torch.Tensor, views) -> None:
                 assert torch.count_nonzero(other) == 0
 
 
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_cross_group_slot_respects_sfa_component_layout(contiguous):
+    sfa = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        dtype=torch.bfloat16,
+        contiguous_cache_components=contiguous,
+    )
+    state = MambaSpec(block_size=128, shapes=((4, 16),), dtypes=(torch.bfloat16,), page_size_padded=sfa.page_size_bytes)
+    config, _, groups, _ = _build_runtime_view_fixture(
+        [("gdn", state, AscendGDNAttentionBackend), ("sfa", sfa, AscendSFABackend)]
+    )
+    assert not attn_utils._has_contiguous_cache_in_cross_group_slot(config, groups)
+
+    config.kv_cache_tensors[1].offset = 0
+    assert attn_utils._has_contiguous_cache_in_cross_group_slot(config, groups) is contiguous
+
+
 def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 

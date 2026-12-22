@@ -17,7 +17,7 @@ from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionB
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
+from vllm.v1.kv_cache_interface import KVCacheSpec, compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -162,7 +162,6 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
 
 class FlashAttentionBackend(CacheOnlyAttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
-    uses_contiguous_cache_components: ClassVar[bool] = True
     # Runtime views honor Core's overlaid pool; allocation and worker budgets
     # use this declaration instead of identifying the model architecture.
     supports_unified_kv_cache: ClassVar[bool] = True
@@ -178,6 +177,10 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return FlashAttentionImpl
+
+    @staticmethod
+    def uses_contiguous_cache_components(spec: KVCacheSpec) -> bool:
+        return True
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(spec, num_blocks, layout, kernel_block_size=None):
