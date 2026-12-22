@@ -22,11 +22,13 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
+from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import (
     AscendFp8BlockFusedMoEMethod,
     AscendFp8BlockLinearMethod,
@@ -35,8 +37,10 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import (
     _swap_block_axes,
     resolve_block_scales,
 )
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.weight_reload import check_layerwise_checkpoint_reload, validate_quantized_weight_reload
 from vllm_ascend.weight_switch import (
     WeightSwitchConfig,
     WeightSwitchGatherSpec,
@@ -209,6 +213,62 @@ class TestAscendFp8BlockLinearMethod(TestBase):
         self.assertFalse(hasattr(layer, "weight_scale_inv"))
         self.assertEqual(set(kernel_parameters(layer)), {"weight", "weight_scale"})
         scheme.mxfp8_method.process_weights_after_loading.assert_called_once_with(layer)
+
+    @torch.no_grad()
+    def test_layerwise_reload_requires_original_block_fp8_fields(self):
+        scheme = self.build_scheme(block_size=(4, 32))
+        scheme.mxfp8_method = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        scheme.mxfp8_method.group_size = MX_GROUP_SIZE
+        scheme.mxfp8_method.dynamic_mx_quant_scale_alg = 0
+        model = nn.Module()
+        model.proj, weight, scale_inv = self._make_layer()
+        layer = model.proj
+        layer.prefix = "proj"
+        layer.skip_weight_nz_conversion = True
+        layer.quant_method = AscendLinearMethod(scheme)
+        layerwise.record_metadata_for_reloading(model)
+        config = create_mock_vllm_config().model_config
+
+        def reload(fields):
+            with check_layerwise_checkpoint_reload():
+                layerwise.initialize_layerwise_reload(model)
+                for name, value in fields.items():
+                    param = getattr(layer, name)
+                    param.weight_loader(param, value)
+                layerwise.finalize_layerwise_reload(model, config)
+
+        with patch(f"{MODULE}._mx_quantize") as quantize:
+            quantize.return_value = (
+                torch.ones_like(weight.float()).to(weight.dtype),
+                torch.ones(8, 2, dtype=torch.uint8),
+            )
+            layer.quant_method.process_weights_after_loading(layer)
+            pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+            payload = {
+                "weight": torch.full_like(weight.float(), 2).to(weight.dtype),
+                "weight_scale_inv": torch.full_like(scale_inv, 3),
+            }
+            for omitted in payload:
+                with self.subTest(omitted=omitted):
+                    config.sleep_preserve_parameter_names = [f"proj.{omitted}"]
+                    with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
+                        validate_quantized_weight_reload(model, config, is_draft=False)
+                    with patch(f"{MODULE}.resolve_block_scales") as resolve:
+                        with self.assertRaisesRegex(ValueError, "missing MXFP8 parameters") as error:
+                            reload({k: v for k, v in payload.items() if k != omitted})
+                        resolve.assert_not_called()
+                    self.assertIn(repr(f"proj.{omitted}"), str(error.exception))
+                    self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+
+            # The runtime scale is derived locally and must never be requested from the checkpoint.
+            config.sleep_preserve_parameter_names = ["proj.weight_scale"]
+            validate_quantized_weight_reload(model, config, is_draft=False)
+            quantize.return_value = (payload["weight"], torch.full((8, 2), 4, dtype=torch.uint8))
+            reload(payload)
+            torch.testing.assert_close(quantize.call_args.args[0], torch.full_like(weight, 6, dtype=scheme.model_dtype))
+            torch.testing.assert_close(layer.weight.float(), payload["weight"].t().float())
+            torch.testing.assert_close(layer.weight_scale, torch.full_like(layer.weight_scale, 4))
+            self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
 
     def test_kv_b_proj_is_left_dense_for_the_attention_backend(self):
         # SFA splits kv_b_proj into W_UK/W_UV and disposes of the layer, so it
