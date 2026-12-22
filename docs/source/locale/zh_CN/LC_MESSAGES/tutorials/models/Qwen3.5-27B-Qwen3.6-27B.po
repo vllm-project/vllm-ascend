@@ -766,6 +766,6 @@ msgstr ""
 "Qwen3.6-27B-w8a8 | TP=2 + DP=8 可降低小规模交互批次的逐层 AllReduce 开销 |"
 
 msgid ""
-"### Container Start Fails with a Glibc Version Error {: #docker-runtime-"
+"### Container Start Fails with a glibc Version Error {: #docker-runtime-"
 "glibc-faq }"
-msgstr "### 容器启动失败并报 Glibc 版本错误 {: #docker-runtime-glibc-faq }"
+msgstr "### 容器启动失败并报 glibc 版本错误 {: #docker-runtime-glibc-faq }"

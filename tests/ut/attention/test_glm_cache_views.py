@@ -23,6 +23,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -37,6 +38,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -344,7 +346,8 @@ def test_split_main_and_contiguous_indexer_exact_byte_oracle():
 
 
 @pytest.mark.parametrize("replicas", [1, 2])
-def test_kernel_block_splitting_and_replicated_indexer_pages(replicas):
+@pytest.mark.parametrize("flashmla", [False, True], ids=["fia", "flashmla"])
+def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashmla):
     runtime = _make_glm_runtime()
     main = AscendMLAAttentionSpec(
         block_size=256,
@@ -365,8 +368,18 @@ def test_kernel_block_splitting_and_replicated_indexer_pages(replicas):
         cache_sparse_li_c8=True,
         sfa_dcp_replicated_indexer_size=replicas,
     )
-    config = _build_glm_plan(runtime, {"main.0": main, "indexer.0": indexer}, num_blocks=3)
-    _, caches = _allocate_unified(config, runtime)
+    draft = AscendMLAAttention.__new__(AscendMLAAttention)
+    torch.nn.Module.__init__(draft)
+    draft.impl = SimpleNamespace(use_flashmla=flashmla)
+    draft.attn_backend = AscendMLABackend
+    draft.kv_sharing_target_layer_name = None
+    draft.num_heads = 12
+    draft.kv_lora_rank = 512
+    draft.qk_rope_head_dim = 64
+    draft_spec = draft._get_ascend_cache_layout(runtime, replace(main, is_draft=True), is_draft=True)
+    specs = {"main.0": main, "indexer.0": indexer, "draft.0": draft_spec}
+    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    raw, caches = _allocate_unified(config, runtime, extra_layers={"draft.0": draft})
 
     nope, rope = caches["main.0"]
     assert nope.shape == (6, 128, 1, 512)
@@ -379,6 +392,22 @@ def test_kernel_block_splitting_and_replicated_indexer_pages(replicas):
     assert scale.shape == (expected_pages, 128, 1, 1)
     assert key.is_contiguous() and scale.is_contiguous()
     assert scale.data_ptr() == key.data_ptr() + key.nbytes
+
+    parts = caches["draft.0"]
+    draft.bind_kv_cache(parts)
+    if flashmla:
+        (fused,) = parts
+        assert draft.kv_cache is fused
+        assert fused.shape == (6, 128, 1, 576)
+        assert fused.stride() == (128 * 576, 576, 576, 1)
+    else:
+        draft_nope, draft_rope = parts
+        assert draft.kv_cache is parts
+        assert draft_nope.shape == nope.shape and draft_rope.shape == rope.shape
+        assert draft_nope.is_contiguous() and draft_rope.is_contiguous()
+        assert draft_rope.data_ptr() == draft_nope.data_ptr() + draft_nope.nbytes
+    assert all(part.untyped_storage().data_ptr() == raw.data_ptr() for part in parts)
+    _assert_write_isolation(raw, caches)
 
 
 @pytest.mark.parametrize("head_size_v", [8, 12], ids=["symmetric_kv", "asymmetric_kv"])
@@ -524,19 +553,14 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
 @pytest.mark.parametrize(
     "scenario",
     [
-        "kimi_linear",
         "store_on_host",
         "kvpp",
         "blhnc_non_dense_main",
         "blnhc_full_attn_draft",
-        "dspark_mla_draft",
         "multi_group_layerwise",
     ],
 )
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
-
-    model_type = "kimi_linear" if scenario == "kimi_linear" else "glm_moe_dsa"
     layout = (
         KVCacheLayout.BLHNC
         if scenario == "blhnc_non_dense_main"
@@ -544,7 +568,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         if scenario == "blnhc_full_attn_draft"
         else KVCacheLayout.LBNHC
     )
-    runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
+    runtime = _make_glm_runtime(layout=layout, enable_kvpp=(scenario == "kvpp"))
     main = AscendMLAAttentionSpec(
         block_size=4,
         num_kv_heads=1,
@@ -567,7 +591,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
             dtype=torch.float16,
             is_draft=True,
         )
-    elif scenario in ("dspark_mla_draft", "multi_group_layerwise"):
+    elif scenario == "multi_group_layerwise":
         specs["draft.0"] = replace(main, is_draft=True)
     config = _build_glm_plan(runtime, specs, num_blocks=3)
     if scenario == "multi_group_layerwise":
@@ -595,12 +619,8 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
 
     layers = {
         name: SimpleNamespace(
-            get_attn_backend=lambda name=name, spec=spec: (
-                AscendMLABackend
-                if name == "draft.0" and scenario == "dspark_mla_draft"
-                else AscendSFABackend
-                if isinstance(spec, AscendMLAAttentionSpec)
-                else AscendAttentionBackend
+            get_attn_backend=lambda spec=spec: (
+                AscendSFABackend if isinstance(spec, AscendMLAAttentionSpec) else AscendAttentionBackend
             ),
             num_heads=1,
         )
@@ -614,7 +634,21 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+    if vllm_version_is("0.35.0"):
+        assert caches is legacy.return_value
+    else:
+        from vllm.v1.kv_cache_interface import KVCacheViews
+
+        assert isinstance(caches, KVCacheViews)
+        assert caches == legacy.return_value
+        assert caches.kernel_block_sizes == tuple(sizes)
+        with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
+            _ = caches.memory
+        caches["layer"] = torch.empty(1)
+        caches.clear()
+        assert not caches
+        caches.clear()
     legacy.assert_called_once()
 
 
@@ -795,11 +829,19 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
 
 
 def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
+    import sys
+
     import vllm.envs as vllm_envs
     import vllm.v1.attention.backends.utils as attn_backend_utils
     from vllm.v1.attention.backends.utils import (
         get_supported_kv_cache_layouts,
         resolve_kv_cache_layout,
+    )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_npu_3",
+        SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None),
     )
 
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend

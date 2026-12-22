@@ -1,0 +1,7 @@
+pr: 25885
+entries:
+  - category: feature
+    text: >-
+      With VLLM_BATCH_INVARIANT=1 and Triton available, floating-point torch.mean
+      reductions on NPU use a fixed reduction order and FP32 accumulation to
+      avoid overflow when summing FP16 values.
