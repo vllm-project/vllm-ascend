@@ -53,7 +53,12 @@ GPU_MEMORY_UTILIZATION = 0.75
 
 
 def run_hccl_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str, check_mxfp8_graph: bool = False
+    case: WeightUpdateModelCase,
+    packed: bool,
+    *,
+    reload_mode: str,
+    check_graph_reuse: bool = False,
+    snapshot_method: str | None = None,
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
         pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
@@ -67,7 +72,7 @@ def run_hccl_weight_transfer_transaction(
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
 
-    if check_mxfp8_graph:
+    if check_graph_reuse or snapshot_method is not None:
         case = replace(case, extra_server_args=(*case.extra_server_args, *WORKER_EXTENSION_ARGS))
 
     seed_a = source.seed
@@ -109,12 +114,13 @@ def run_hccl_weight_transfer_transaction(
         )
         with ExitStack() as cleanup:
             cleanup.callback(engine.shutdown)
-            if check_mxfp8_graph:
+            if check_graph_reuse:
                 # The server has warmed up and captured graphs. Dummy scales are
                 # uninitialized, so the first generation must follow update A.
                 previous = _worker_results(server, "start_graph_execution_capture", INFERENCE_WORLD_SIZE)
                 cleanup.callback(_worker_results, server, "finish_graph_execution_capture", INFERENCE_WORLD_SIZE)
-                addresses = _worker_results(server, "snapshot_mxfp8_projection", INFERENCE_WORLD_SIZE)
+            if snapshot_method is not None:
+                initial_snapshot = _worker_results(server, snapshot_method, INFERENCE_WORLD_SIZE)
 
             for update_round, seed in enumerate(seeds, start=1):
                 source.seed = seed
@@ -128,14 +134,15 @@ def run_hccl_weight_transfer_transaction(
                 assert signature == references[seed], (
                     f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
                 )
-                if check_mxfp8_graph:
+                if check_graph_reuse:
                     current = _worker_results(server, "snapshot_graph_execution", INFERENCE_WORLD_SIZE)
                     assert_graph_execution_reused(
                         previous, current, tensor_parallel_size=INFERENCE_WORLD_SIZE, roles=("target",)
                     )
                     previous = current
-                    assert _worker_results(server, "snapshot_mxfp8_projection", INFERENCE_WORLD_SIZE) == addresses, (
-                        f"{case.id}: MXFP8 weight or scale moved at round {update_round}"
+                if snapshot_method is not None:
+                    assert _worker_results(server, snapshot_method, INFERENCE_WORLD_SIZE) == initial_snapshot, (
+                        f"{case.id}: {snapshot_method} changed at round {update_round}"
                     )
 
 
