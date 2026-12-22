@@ -36,8 +36,7 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
         blocks, hits = super().find_longest_cache_hit_per_group(*args)
         if not DFLASH_WINDOW_HITS_PATCHED or not self.enable_partial_hash_hits:
             return blocks, hits
-        # Connectors start loading at the full-attention hit. A shorter
-        # shared draft page would leave a gap before that offset.
+        # Loading from the target hit would skip the missing draft tokens.
         full = self.full_attention_group_id
         if full is not None and any(
             hit < hits[full]

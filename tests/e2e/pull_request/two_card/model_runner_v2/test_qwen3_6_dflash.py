@@ -99,7 +99,6 @@ def test_qwen36_35b_dflash_acceptance_tp2(
 
 @wait_until_npu_memory_free(0.8)
 def test_qwen36_dflash_prompt_tail_tp2():
-    """Replay a prompt ending inside a block, with one token left for logits."""
     with VllmRunner(
         QWEN36_MOE_MODEL,
         tensor_parallel_size=2,

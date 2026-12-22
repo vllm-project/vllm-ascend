@@ -281,17 +281,16 @@
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
 #   Target: HybridKVCacheCoordinator.find_longest_cache_hit_per_group
-#   Why: A connector may skip a short draft page when loading from the target hit.
-#   How: Use the native common prefix when the draft window trails full attention.
+#   Why: A connector can skip missing draft tokens.
+#   How: Reconcile shorter draft hits before transfer.
 #   Related PR: https://github.com/vllm-project/vllm/pull/67547
 #   Future plan: Remove when vLLM handles lagging draft windows on transfer.
 #
 # ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Target: DFlashSlidingWindowManager prefix lookup, tail caching and copy-on-write
-#   Why: The native window manager only supports whole-block hits.
-#   How: Reuse full attention's partial lookup within the readable window and
-#   skip copy-on-write for null pages outside it.
+#   Target: DFlashSlidingWindowManager
+#   Why: Native lookup requires whole blocks.
+#   How: Reuse full attention's partial hits inside the draft window.
 #   Related PR: https://github.com/vllm-project/vllm/pull/67547
 #   Future plan: Remove when vLLM supports partial DFlash hits.
 #

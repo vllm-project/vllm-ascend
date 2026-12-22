@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Enable partial prefix hits within the readable DFlash sliding window."""
 
 from __future__ import annotations
 
@@ -29,7 +28,6 @@ def _cache_window_blocks(self, request, num_tokens, retention_interval=None, *, 
 
 
 def _has_materialized_tail(self, new_computed_blocks, num_local_computed_tokens):
-    # A skipped tail has no source for copy-on-write.
     return (
         _native_partial_hit(self, new_computed_blocks, num_local_computed_tokens)
         and not new_computed_blocks[-1].is_null
@@ -52,8 +50,7 @@ def _find_window_hit(
     if alignment_tokens >= block_size:
         return _native_window_hit(block_hashes, max_length, *lookup, dcp_world_size, num_request_tokens)
 
-    # The request end fixes the draft window even if another group
-    # shortens the candidate. A longer cached tail can cover that candidate.
+    # A shorter hit in another group must not move the draft window.
     assert dcp_world_size == 1 and alignment_tokens == block_pool.hash_block_size
     length = max_length if num_request_tokens is None else num_request_tokens
     limit = min(round_down(max_length, alignment_tokens), len(block_hashes) * alignment_tokens)
