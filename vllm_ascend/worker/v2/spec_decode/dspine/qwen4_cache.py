@@ -25,15 +25,16 @@ def read_qsa_rows(attn: nn.Module, physical: torch.Tensor, valid: torch.Tensor) 
     k, v = key[page, token], value[page, token]
     if fmt is QSAKVCacheFormat.INT8_C8:
         scale = getattr(getattr(attn, "fa_v", None), "scale", None)
-        if not isinstance(scale, torch.Tensor) or scale.numel() != heads * key.shape[-1]:
+        if not isinstance(scale, torch.Tensor) or scale.shape != (heads, key.shape[-1]):
             raise ValueError("DSpine2 requires processed layer.fa_v.scale per KV channel.")
         if len(attn.kv_cache) < 3 or key.dtype != torch.int8 or value.dtype != torch.int8:
             raise ValueError("DSpine2 requires INT8 K/V with dynamic K scales.")
         # C8 stores K scales in HND order independently of the KV layout.
         scales = attn.kv_cache[2].reshape(key.shape[0], heads, GBSA_PAGE_SIZE)
         ks = scales.transpose(1, 2)[page, token]
-        k = (k.float() * ks[..., None]).bfloat16()
-        v = (v.float() * scale.float().reshape(heads, -1)).bfloat16()
+        # Promote INT8 against FP32 scales and round only the product.
+        k = (k * ks.float()[..., None]).bfloat16()
+        v = (v * scale.float()).bfloat16()
     elif key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
         raise ValueError("Expected BF16 QSA K/V.")
     mask = ~valid[..., None, None]

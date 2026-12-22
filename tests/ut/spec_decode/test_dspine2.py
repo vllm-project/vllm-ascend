@@ -6,15 +6,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+from vllm_ascend.models.qwen4_exp.c8_formats import (
+    QSAKVCacheFormat,
+    QSAStaticInt8VParameters,
+    quantize_qsa_rows,
+    quantize_qsa_values,
+)
 from vllm_ascend.worker.v2.spec_decode import _UPSTREAM_TO_ASCEND_SPECULATOR
-from vllm_ascend.worker.v2.spec_decode.dspine2.cache import read_qsa_rows
+from vllm_ascend.worker.v2.spec_decode.dspine.qwen4_cache import read_qsa_rows
 
 
 def test_dspine2_is_registered_to_ascend_speculator():
-    qualname = "vllm.v1.worker.gpu.spec_decode.dspine2.speculator.DSpine2Speculator"
+    first = "vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpineSpeculator"
+    assert _UPSTREAM_TO_ASCEND_SPECULATOR[first] == (
+        "vllm_ascend.worker.v2.spec_decode.dspine.speculator.AscendDSpineSpeculator"
+    )
+    qualname = "vllm.v1.worker.gpu.spec_decode.dspine.qwen4.DSpine2Speculator"
     assert _UPSTREAM_TO_ASCEND_SPECULATOR[qualname] == (
-        "vllm_ascend.worker.v2.spec_decode.dspine2.speculator.AscendDSpine2Speculator"
+        "vllm_ascend.worker.v2.spec_decode.dspine.qwen4.AscendDSpine2Speculator"
     )
 
 
@@ -61,21 +70,18 @@ def test_bf16_page_boundaries_and_padding(hnd):
     assert key[1, 1].any()
 
 
-def test_missing_v_scale():
+@pytest.mark.parametrize("scale", [None, torch.ones(256, 1)])
+def test_missing_or_unprocessed_v_scale(scale):
     cache = torch.zeros(2, 128, 1, 256, dtype=torch.int8)
-    attn = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.INT8_C8, kv_cache=(cache, cache))
+    attn = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.INT8_C8, kv_cache=(cache, cache), fa_v=SimpleNamespace(scale=scale)
+    )
     with pytest.raises(ValueError, match="fa_v.scale"):
         read_qsa_rows(attn, torch.tensor([[128]]), torch.tensor([[True]]))
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_c8_modelslim_channel_scales(tp_size):
-    from vllm_ascend.models.qwen4_exp.c8_formats import (
-        QSAStaticInt8VParameters,
-        quantize_qsa_rows,
-        quantize_qsa_values,
-    )
-
     scales = torch.linspace(0.01, 0.02, 512).reshape(512, 1)
     for rank in range(tp_size):
         fa_v = QSAStaticInt8VParameters(2, 256, tp_size, rank)
@@ -93,5 +99,5 @@ def test_c8_modelslim_channel_scales(tp_size):
         k_scale[1, :, 7, 0] = ks[0]
         attn = SimpleNamespace(kv_cache=(key, value, k_scale), fa_v=fa_v, qsa_kv_format=QSAKVCacheFormat.INT8_C8)
         actual_k, actual_v = read_qsa_rows(attn, torch.tensor([[135]]), torch.tensor([[True]]))
-        torch.testing.assert_close(actual_k[0], (k.float() * ks[..., None]).bfloat16())
-        torch.testing.assert_close(actual_v[0], values.bfloat16())
+        torch.testing.assert_close(actual_k[0], (k.float() * ks[..., None]).bfloat16(), rtol=0, atol=0)
+        torch.testing.assert_close(actual_v[0], (v.float() * local).bfloat16(), rtol=0, atol=0)
