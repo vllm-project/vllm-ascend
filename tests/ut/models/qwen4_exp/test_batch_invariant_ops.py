@@ -90,8 +90,8 @@ def test_packed_builder_uses_the_same_query_layout(monkeypatch, mode):
     replay = mode == "replay"
     common = SimpleNamespace(is_prefilling=torch.tensor([False, mode == "prefill"]))
     meta = SimpleNamespace(qsa_request_plan=object(), qsa_request_cu_q=object(), qsa_graph_query_offsets=object())
-    monkeypatch.setattr(adapter.qsa, "_qsa_full_graph_replay", SimpleNamespace(get=lambda: replay))
     with (
+        adapter.qsa.qsa_metadata_build_scope(full_graph=replay),
         patch.object(adapter.qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder, "build", return_value=meta) as base,
         patch.object(adapter.qsa.AscendQSAMetadataBuilder, "build", return_value=meta) as native,
     ):
@@ -107,6 +107,15 @@ def test_packed_builder_uses_the_same_query_layout(monkeypatch, mode):
     assert result.qsa_graph_query_offsets is None
     assert result.qsa_request_cu_q is None
     assert not result.qsa_qli_decode
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+def test_packed_builder_never_captures_mixed_prefill(dcp):
+    cfg = config()
+    cfg.parallel_config.decode_context_parallel_size = dcp
+    support = adapter.qsa.AttentionCGSupport
+    actual = adapter.PackedMetadataBuilder.get_cudagraph_support(cfg, None)
+    assert actual is (support.NEVER if dcp > 1 else support.UNIFORM_SINGLE_TOKEN_DECODE)
 
 
 @pytest.mark.parametrize("quantized", [True, False])
@@ -128,9 +137,11 @@ def test_indexer_selection_uses_live_request_offsets(monkeypatch, lengths, repla
         query_start_loc_cpu=torch.tensor([0, *lengths, 9]).cumsum(0),
     )
     monkeypatch.setattr(adapter.qsa.QSAIndexerMetadataBuilder, "build", lambda *args: SimpleNamespace())
-    monkeypatch.setattr(adapter.qsa, "_qsa_full_graph_replay", SimpleNamespace(get=lambda: replay))
     builder = object.__new__(adapter.IndexMetadataBuilder)
-    metadata = builder.build(0, common)
+    with adapter.qsa.qsa_metadata_build_scope(full_graph=not replay, use_triton_indexer=True):
+        with adapter.qsa.qsa_metadata_build_scope(full_graph=replay, use_triton_indexer=False):
+            metadata = builder.build(0, common)
+        assert adapter.qsa._qsa_metadata_options.get() == (not replay, True)
     if isolate:
         assert metadata.qsa_bi_prefill_offsets == [0, 2, 5]
     else:

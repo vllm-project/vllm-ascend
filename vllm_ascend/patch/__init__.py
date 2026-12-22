@@ -790,15 +790,15 @@
 #
 # ** 22. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.attn_utils.get_kv_cache_spec`
+#   1. `vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs`
 #    Why:
-#       The current v2 worker still goes through the shared upstream v1 helper
-#       to build KV cache specs. For Ascend MLA layers that helper returns the
+#       The current v2 worker goes through the shared upstream helper to build
+#       KV cache layer configs. For Ascend MLA layers that helper returns the
 #       generic `MLAAttentionSpec`, but NPU-side cache allocation and reshape
 #       logic expects `AscendMLAAttentionSpec`.
 #    How：
-#       Monkey-patch `get_kv_cache_spec` so regular attention layers keep the
-#       upstream behavior while MLA layers are rewritten to
+#       Monkey-patch `get_kv_cache_layer_configs` so regular attention layers
+#       keep the upstream behavior while MLA layers are rewritten to
 #       `AscendMLAAttentionSpec`, including the FA-quant head-size adjustment.
 #    Related PR (if no, explain why):
 #       No. This is a plugin-side compatibility patch for the current upstream
@@ -1007,19 +1007,19 @@
 #       `weight_scale`/`scale_bias` params the checkpoint ships), failing with
 #       a KeyError.
 #    How：
-#       For same-checkpoint drafts (`draft_model_config.model ==
-#       model_config.model`), temporarily redirect `get_draft_quant_config` to
-#       the target quant config during `load_dspark_model`, then restore it.
-#       Self-contained drafts (e.g. Qwen3 DSpark speculators) keep their own
-#       quant config.
+#       For drafts that use the target's quantization scheme, temporarily
+#       redirect `get_draft_quant_config` to the target quant config during
+#       `load_dspark_model`, then restore it. Self-contained drafts (e.g. Qwen3
+#       DSpark speculators) and Mistral Large 4's same-checkpoint BF16 draft
+#       keep their own quant config.
 #       Mark draft reconstruction for platform validation (PR #20570).
 #       Disabled drafts may inherit the target collection phase; additional_config
 #       and the existing Ascend config initialization behavior remain unchanged.
 #    Related PR:
 #       https://github.com/vllm-project/vllm-ascend/pull/20570
 #    Future Plan:
-#       Remove this patch once upstream `load_dspark_model` inherits the target
-#       quant config for same-checkpoint drafts.
+#       Remove this patch once upstream `load_dspark_model` supports
+#       same-checkpoint drafts that require the target's quant config.
 #       Remove the draft scope when upstream exposes draft construction context
 #       to the platform validation hook.
 #

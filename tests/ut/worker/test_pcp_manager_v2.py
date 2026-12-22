@@ -45,6 +45,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -1047,8 +1048,12 @@ def test_partition_batch_preserves_speculative_target_inputs(pcp_rank) -> None:
     torch.testing.assert_close(result.positions, global_batch.positions)
     np.testing.assert_array_equal(result.num_scheduled_tokens, np.array([2, 3], dtype=np.int32))
     np.testing.assert_array_equal(result.seq_lens_np, np.array([12, 23], dtype=np.int32))
-    assert result.num_draft_tokens == 0
-    assert result.num_draft_tokens_per_req is None
+    if vllm_version_is("0.35.0"):
+        assert result.num_draft_tokens == 0
+        assert result.num_draft_tokens_per_req is None
+    else:
+        assert result.num_draft_tokens == global_batch.num_draft_tokens
+        np.testing.assert_array_equal(result.num_draft_tokens_per_req, global_batch.num_draft_tokens_per_req)
     assert result.attn_state == global_batch.attn_state == AscendAttentionState.ChunkedPrefill
     recompute.assert_not_called()
 
@@ -1274,8 +1279,12 @@ def test_speculative_decode_keeps_draft_tokens_on_pcp_ranks(pcp_rank):
     assert local.req_ids == batch.req_ids
     assert batch.num_draft_tokens_per_req.tolist() == [3]
     assert batch.num_draft_tokens == 3
-    assert local.num_draft_tokens_per_req is None
-    assert local.num_draft_tokens == 0
+    if vllm_version_is("0.35.0"):
+        assert local.num_draft_tokens_per_req is None
+        assert local.num_draft_tokens == 0
+    else:
+        np.testing.assert_array_equal(local.num_draft_tokens_per_req, batch.num_draft_tokens_per_req)
+        assert local.num_draft_tokens == batch.num_draft_tokens
     assert local.input_ids.tolist() == batch.input_ids.tolist()
     assert local.positions.tolist() == batch.positions.tolist()
     assert local.is_prefilling_np.tolist() == [False]

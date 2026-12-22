@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
@@ -25,7 +26,10 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, requires_padded_page_layout
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import query_block_hits
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    BatchResultShapeError,
+    query_block_hits,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -289,7 +293,7 @@ def _exclusive_group_blocks(requests):
     for request in requests:
         for gid, blocks in enumerate(request.block_ids_by_group):
             for block in blocks:
-                if block > 0 and owners.setdefault(block, gid) != gid:
+                if block != NULL_BLOCK_ID and owners.setdefault(block, gid) != gid:
                     return False
     return True
 
@@ -584,8 +588,8 @@ class SharedPoolTransfer:
                     block = blocks[index]
                 if hash_index >= len(request.block_hashes):
                     raise ValueError("Shared object has no committed prefix hash")
-                if block <= 0:
-                    if layout.state and writing and block == 0:
+                if block == NULL_BLOCK_ID:
+                    if layout.state and writing:
                         # Align mode retains only materialized checkpoints.
                         # A null historical slot must never be published using
                         # the bytes of the current live state.
@@ -649,14 +653,20 @@ class SharedPoolTransfer:
         try:
             for request in metadata.requests:
                 if request.can_save and self.worker.can_put:
-                    plans = self._write_plans(request, seen)
-                    if request.published_prompt_end and not plans:
+                    try:
+                        plans = self._write_plans(request, seen)
+                        if request.published_prompt_end and not plans:
+                            if request.event_id is not None:
+                                self.completed_events[request.event_id] = 1
+                            continue
+                        # Recheck the remaining keys immediately before allocation.
+                        session = self.io.begin(plans, writing=True)
+                    except BatchResultShapeError as exc:
+                        # Both readability probes precede allocation and DMA.
                         if request.event_id is not None:
                             self.completed_events[request.event_id] = 1
+                        logger.error("Shared pool save probe failed for request %s: %s", request.req_id, exc)
                         continue
-                    # Recheck the remaining keys immediately before allocation.
-                    try:
-                        session = self.io.begin(plans, writing=True)
                     except MemCacheAllocationError:
                         if not skip_unallocated:
                             raise

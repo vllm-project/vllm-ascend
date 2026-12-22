@@ -125,7 +125,13 @@ jobs:
           if not authorized:
               try:
                   perm = gh("GET", f"repos/{repo}/collaborators/{actor}/permission") or {}
-                  authorized = perm.get("role_name") in {"triage", "write", "maintain", "admin"}
+                  # The legacy `permission` field also accepts a custom
+                  # repository role that grants push (its role_name is the
+                  # custom role's name and its `permission` reports write).
+                  authorized = (
+                      perm.get("role_name") in {"triage", "write", "maintain", "admin"}
+                      or perm.get("permission") in {"write", "admin"}
+                  )
               except urllib.error.URLError:
                   authorized = False
           if not authorized:

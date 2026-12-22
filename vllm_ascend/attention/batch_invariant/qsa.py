@@ -6,8 +6,17 @@ from vllm_ascend.models.qwen4_exp import lightning_indexer, qsa
 from vllm_ascend.ops.batch_invariant.lightning_indexer import select_prefill
 
 
+def _is_full_graph() -> bool:
+    full_graph, _ = qsa._qsa_metadata_options.get()
+    return full_graph
+
+
 class PackedMetadataBuilder(qsa.AscendQSAMetadataBuilder):
     """Use per-query BF16 pages without building a request-wise Union plan."""
+
+    # Multi-request prefill needs live CPU request boundaries. Preserve the
+    # parent builder's stronger NEVER restriction for context parallelism.
+    _cudagraph_support = qsa.AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
     def build(
         self, common_prefix_len, common_attn_metadata, fast_build=False, *, for_capture=False, is_runtime_idle_dp=False
@@ -26,7 +35,7 @@ class PackedMetadataBuilder(qsa.AscendQSAMetadataBuilder):
             # Start from upstream metadata to avoid creating an unused Ascend Union plan.
             metadata = qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder.build(self, common_prefix_len, common, fast_build)
             metadata.pcp_full_graph = False
-            metadata.qsa_idle_eager = is_runtime_idle_dp and not qsa._qsa_full_graph_replay.get()
+            metadata.qsa_idle_eager = is_runtime_idle_dp and not _is_full_graph()
 
         # Prefill, decode and replay must all reach the same per-query GBSA operator.
         metadata.qsa_request_plan = None
@@ -39,11 +48,7 @@ class PackedMetadataBuilder(qsa.AscendQSAMetadataBuilder):
 class IndexMetadataBuilder(qsa.QSAIndexerMetadataBuilder):
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        if (
-            common_attn_metadata.max_query_len > 1
-            and common_attn_metadata.num_reqs > 1
-            and not qsa._qsa_full_graph_replay.get()
-        ):
+        if common_attn_metadata.max_query_len > 1 and common_attn_metadata.num_reqs > 1 and not _is_full_graph():
             offsets = common_attn_metadata.query_start_loc_cpu[: common_attn_metadata.num_reqs + 1]
             metadata.qsa_bi_prefill_offsets = offsets.tolist()
         return metadata

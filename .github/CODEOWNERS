@@ -205,7 +205,7 @@
 /vllm_ascend/worker/v2/spec_decode/pcp_utils.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
 
 # scheduler
-/vllm_ascend/core @DavidJiang9
+/vllm_ascend/core @wei-yubo
 /vllm_ascend/core/recompute_scheduler.py @nwpu-zxr
 
 # kv cache
@@ -300,6 +300,7 @@
 /vllm_ascend/models/kimi_k3/kimi_k3_mtp.py @Dawn952 @hust17yixuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/kimi_k3/recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/kimi_k3/recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+/vllm_ascend/models/mistral5/ @do420 @HaoxinZong
 /vllm_ascend/models/qwen_gdn_recoverssm.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/models/step5/ @realliujiaxu @earthmanylf
 /vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman

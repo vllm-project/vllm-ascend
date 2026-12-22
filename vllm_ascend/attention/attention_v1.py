@@ -61,13 +61,10 @@ from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
     register_task,
 )
-from vllm_ascend.core.kv_cache_compat import (
-    CrossAttentionSpec,
-    EncoderOnlyAttentionSpec,
-)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.utils import is_qfa_int8_kv_quant
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -99,9 +96,27 @@ class AscendAttentionBackend(AttentionBackend):
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe standard GQA/MHA K/V components in physical [B, N, H, C] or [B, H, N, C] order."""
+        """Describe dense K/V views or the QFA INT8 PA_NZ packet."""
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+
+        if (
+            spec.dtype == torch.int8
+            and spec.kv_quant_mode == KVQuantMode.CUSTOM
+            and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
+        ):
+            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
+
+            if spec.head_size_v != spec.head_size:
+                raise ValueError("QFA INT8 requires equal K and V head sizes.")
+            # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
+            shapes = qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
+            return shapes, (torch.int8, torch.float32, torch.int8)
+
         if (
             spec.tokens_per_state != 1
             or spec.num_head_slots is not None
@@ -109,10 +124,6 @@ class AscendAttentionBackend(AttentionBackend):
             or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
         ):
             raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
         if layout is KVCacheLayout.LBHNC:
             prefix = (runtime_blocks, spec.num_kv_heads, block_size)
         elif layout is KVCacheLayout.LBNHC:
@@ -133,8 +144,6 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
-        from vllm_ascend.utils import is_qfa_int8_kv_quant
-
         # get_impl_cls can run without a config context (unit tests call it
         # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
         # the default impl.
@@ -176,7 +185,7 @@ class AscendAttentionBackend(AttentionBackend):
         src_indices = src_to_dst[:, 0]
         dst_indices = src_to_dst[:, 1]
 
-        # C8-MXFP layers carry (k, v, k_scale, v_scale) tuples; generalize to
+        # C8-MXFP layers carry (k, k_scale, v, v_scale) tuples; generalize to
         # any cache tuple length so scale caches are swapped alongside K/V.
         for src_cache, dst_cache in zip(src_kv_cache, dst_kv_cache):
             dst_cache[dst_indices] = src_cache[src_indices].to(dst_cache.device)
@@ -378,17 +387,9 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             vllm_config=self.vllm_config,
         )
         slot_mapping = common_attn_metadata.slot_mapping[:num_actual_tokens]
-        # this slot_mapping override doesn't work since vllm will override it again. We should fix it vllm.
-        # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
-        if isinstance(self.kv_cache_spec, CrossAttentionSpec):
-            slot_mapping = common_attn_metadata.slot_mapping.to(torch.int32)
-
         attn_state = common_attn_metadata.attn_state
 
-        # Common metadata is built as causal, including hybrid models that mix
-        # recurrent layers with encoder-only (bidirectional) full-attention
-        # groups. Those groups must attend to the complete request.
-        causal = common_attn_metadata.causal and not isinstance(self.kv_cache_spec, EncoderOnlyAttentionSpec)
+        causal = common_attn_metadata.causal
         # Get attn_mask from singleton AttentionMaskBuilder
         attn_mask = self.attn_mask_builder.get_attention_mask(causal, self.model_config)
 
@@ -637,7 +638,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
+            from vllm_ascend.utils import is_c8_mxfp_kv_quant
 
             # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
             # they must not be gated by the recipe-derived C8 flag.

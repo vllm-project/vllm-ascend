@@ -23,6 +23,7 @@ def make_attention(impl):
     inner = MLAAttention.__new__(MLAAttention)
     nn.Module.__init__(inner)
     set_default_quant_scales(inner, register_buffer=True)
+    inner.layer_name = ".attn"
     inner.impl = impl
     inner.act_dtype = torch.bfloat16
     inner.num_heads = 2
