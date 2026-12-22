@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.worker.gpu.spec_decode.dspine import speculator as upstream
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAKVCacheFormat,
@@ -21,10 +23,19 @@ def test_dspine2_is_registered_to_ascend_speculator():
     assert _UPSTREAM_TO_ASCEND_SPECULATOR[first] == (
         "vllm_ascend.worker.v2.spec_decode.dspine.speculator.AscendDSpineSpeculator"
     )
-    qualname = "vllm.v1.worker.gpu.spec_decode.dspine.qwen4.DSpine2Speculator"
+    qualname = "vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpine2Speculator"
     assert _UPSTREAM_TO_ASCEND_SPECULATOR[qualname] == (
-        "vllm_ascend.worker.v2.spec_decode.dspine.qwen4.AscendDSpine2Speculator"
+        "vllm_ascend.worker.v2.spec_decode.dspine.speculator.AscendDSpine2Speculator"
     )
+
+
+@pytest.mark.skipif(not hasattr(upstream, "DSpine2Speculator"), reason="Requires vLLM DSpine2 support")
+def test_dspine2_uses_upstream_worker_and_ascend_reader():
+    name = f"{upstream.__name__}.DSpine2Speculator"
+    cls = resolve_obj_by_qualname(_UPSTREAM_TO_ASCEND_SPECULATOR[name])
+    assert issubclass(cls, upstream.DSpine2Speculator)
+    assert cls._read_qsa_rows is read_qsa_rows
+    assert cls.propose is upstream.DSpine2Speculator.propose
 
 
 def test_reject_mx():
