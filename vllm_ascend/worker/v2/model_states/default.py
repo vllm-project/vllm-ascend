@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ascend_config import XliteGraphConfig
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+    from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
     from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
     from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
     from vllm_ascend.worker.v2.kvpp import KVPPRuntime
@@ -107,6 +108,9 @@ class AscendModelState(DefaultModelState):
     kvpp_is_dummy_run: bool = False
     is_runtime_idle_dp_run: bool = False
     force_draft: bool = False
+    # TODO(vllm-project/vllm): Remove with C2Calibration once upstream supports isolated
+    # non-zero calibration state pages and excludes oversized calibration batches.
+    c2_calibration: "C2Calibration | None" = None
     device_metadata: "TargetDeviceMetadata | None" = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
@@ -722,6 +726,10 @@ class AscendModelState(DefaultModelState):
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
+        # FULL dummy replays also set for_capture. Only the profiling loop
+        # installs C2 calibration state, never capture or runtime dummy runs.
+        if self.c2_calibration is not None and input_batch.is_dummy and not self.is_runtime_idle_dp_run:
+            self.c2_calibration.prepare(block_tables, num_actual_reqs)
         # Retain this forward's inputs for UpdatableGraph task resolution.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
