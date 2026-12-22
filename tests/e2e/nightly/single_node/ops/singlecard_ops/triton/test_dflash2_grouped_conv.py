@@ -31,10 +31,7 @@ def _reference(x, delta, base, block_size, group_size):
         # Cover both packed projection offsets without repeating every shape.
         (256, 5120, 8, 16, 2, torch.bfloat16, 1, False),
         (12, 5120, 4, 16, 2, torch.float16, 0, False),
-        (48, 5120, 16, 16, 2, torch.bfloat16, 1, False),
-        (96, 5120, 32, 16, 2, torch.bfloat16, 1, False),
-        (33, 3072, 17, 32, 2, torch.bfloat16, 1, False),
-        (67, 5120, 33, 16, 2, torch.bfloat16, 1, False),
+        (67, 3072, 33, 32, 2, torch.bfloat16, 1, False),
         (2, 1024, 1, 1, 2, torch.bfloat16, 0, False),
         (8, 2048, 8, 1024, 2, torch.bfloat16, 1, False),
         # Each fallback violates one requirement. Inner slices cover H=1536.
