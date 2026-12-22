@@ -180,20 +180,24 @@ Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
 to `lite-tools`. Wait for the image to sync to SWR before merging changes that
 require new tools. PRs validate both architectures without publishing.
 
-CodeQL container images are built per branch from `.github/workflows/dockerfiles/Dockerfile.codeql`.
+See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
+for pre-commit images and registry credentials.
+
+CodeQL container images are built per branch from
+`.github/workflows/dockerfiles/Dockerfile.codeql`.
 
 - `.../vllm-ascend-ci:codeql-main` for main.
 - `.../vllm-ascend-ci:codeql-releases-v*` for release branches.
 
-Each branch pins the CodeQL bundle version compatible with its `github/codeql-action` version.
+Each branch pins the CodeQL bundle version compatible with its
+`github/codeql-action` version.
 
-Upgrading main therefore does not change release-branch images.
+Upgrading main does not change release-branch images.
 
-Run **Image Build CodeQL** manually (optionally with `release_branch`) to publish a new bundle version to Quay.
+Run **Image Build CodeQL** manually (optionally with `release_branch`) to
+publish a new bundle version to Quay.
 
 Wait for the image to sync to SWR before merging the consumer workflow.
-
-See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images) for pre-commit images and registry credentials.
 
 ### Authoring a workflow
 

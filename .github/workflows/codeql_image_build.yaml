@@ -44,7 +44,7 @@ jobs:
       startsWith(github.ref, 'refs/heads/releases/v') ||
       (github.event_name != 'create' && github.ref == 'refs/heads/main')
     name: vllm-ascend CodeQL image build
-    runs-on: ubuntu-24.04
+    runs-on: linux-amd64-cpu-4
     timeout-minutes: 45
     steps:
       - name: Resolve build branch and image tag
