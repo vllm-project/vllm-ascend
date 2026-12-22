@@ -41,8 +41,9 @@ The flat grid has `ceil(V / BV) * L * head_groups * B` programs.
 Ordinary state commit processes one head per program. The Ascend 950 grouped path
 handles two adjacent heads when `K=V=128` and `HV` is even and at least two. Unlike
 the KDA selection policy, this GDN selection is not restricted to FP32 checkpoints
-or `HV=32/64`. The ordinary non-950 path uses a runtime reverse loop; the 950 path
-can statically unroll the window.
+or `HV=32/64`. Atlas A3 statically unrolls windows of up to four tokens
+when both head dimensions are 128. Ascend 950 retains its existing unroll
+policy. Other ordinary launches use a runtime reverse loop.
 
 State value tiles are limited by the reported UB capacity. The budget uses two
 matrix buffers without align and six with align, FP32 element size, key tile

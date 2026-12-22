@@ -5,8 +5,18 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type, is_950
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify_mix import supports_mix, verify_mix
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify_mix import (
+    _gated_rmsnorm,
+    _history_decay,
+    supports_mix,
+    verify_mix,
+)
+
+try:
+    from triton.language.extra.cann.extension import extract_slice
+except ImportError:
+    extract_slice = None
 
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
@@ -158,7 +168,6 @@ def _store_gated_norm(
             else:
                 last = tl.where(token == 2, results[2][None, :, :], results[3][None, :, :])
             x = tl.reshape(tl.where(token < 2, first, last), (ROWS, 128))
-    x = x.to(tl.float32)
     row = tl.arange(0, ROWS)[:, None]
     col = tl.arange(0, 128)[None, :]
     offset = (start + row // 2) * SO + ((group % HK) * 2 + row % 2) * 128 + col
@@ -167,14 +176,13 @@ def _store_gated_norm(
         tl.float32
     )
     weight = tl.load(weight_ptr + col).to(tl.float32)
-    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) / 128 + eps)
-    tl.store(out_ptr + offset, x * rstd[:, None] * weight * tl.sigmoid(z), valid)
+    tl.store(out_ptr + offset, _gated_rmsnorm(x, weight, tl.sigmoid(z), eps), valid)
 
 
 @triton.jit
 def _verify_value_group(
     GATES,
-    K,
+    PACKED,
     V,
     PROJECTION,
     GRAM,
@@ -184,12 +192,12 @@ def _verify_value_group(
     OFFSETS,
     HK: tl.constexpr,
     GQA: tl.constexpr,
+    HEADS: tl.constexpr,
     BLOCK_HV: tl.constexpr,
     scale: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
     WINDOW: tl.constexpr,
     replay_strides: tl.constexpr,
-    SK: tl.constexpr,
     SV: tl.constexpr,
     SO: tl.constexpr,
     SI: tl.constexpr,
@@ -199,9 +207,14 @@ def _verify_value_group(
     eps,
     SZ: tl.constexpr,
 ):
-    i = tl.program_id(0)
+    pid = tl.program_id(0)
+    i = pid // (GQA // HEADS)
     row = i // HK
-    lane = tl.arange(0, GQA)[:, None]
+    if HEADS == 3:
+        # Keep one program per key head without a non-power-of-two arange.
+        lane = extract_slice(tl.arange(0, 4), (0,), (3,), (1,))[:, None]
+    else:
+        lane = (pid % (GQA // HEADS)) * HEADS + tl.arange(0, HEADS)[:, None]
     h = (i % HK) * GQA + lane
     page = tl.load(PAGES + row * SI).to(tl.int64)
     start = tl.load(OFFSETS + row * SL)
@@ -240,10 +253,7 @@ def _verify_value_group(
         pred = tl.load(pr + t * (GQA * 128)) * (prefix * kn)
         weights = ()
         for u in tl.static_range(t):
-            weight = 1.0
-            for step in tl.static_range(u + 1, t):
-                weight *= history[step][2]
-            weight *= decay
+            weight = _history_decay(history, decay, u, t)
             weights += (weight,)
             pred += history[u][0] * (weight * tl.load(gr + u * 8 + t) * history[u][1] * kn)
         correction = (val - pred) * beta
@@ -252,7 +262,7 @@ def _verify_value_group(
             weight = weights[u]
             result += history[u][0] * (weight * tl.load(gr + u * 8 + 4 + t) * history[u][1] * qn)
         result += correction * (tl.load(gr + t * 8 + 4 + t) * kn * qn)
-        key = tl.load(K + tok * SK + (i % HK) * 128 + n).to(tl.float32)
+        key = tl.load(PACKED + (i * 8 + t) * 128 + n).to(tl.float32)
         if z_ptr is None:
             tl.store(out + t * SO, result * scale)
         else:
@@ -375,10 +385,18 @@ def _gdn_recoverssm_verify_kernel(
     q_start = q_ptr + bos * stride_q_token + key_head * stride_q_head + offs_k
     k_start = k_ptr + bos * stride_k_token + key_head * stride_k_head + offs_k
     qk_other = 0.0 if mask_k is not None else None
+    next_q = tl.load(q_start, mask_k, qk_other)
+    next_k = tl.load(k_start, mask_k, qk_other)
     for token_offset in range(query_len):
         token = bos + token_offset
-        q = tl.load(q_start + token_offset * stride_q_token, mask_k, qk_other).to(tl.float32)
-        k = tl.load(k_start + token_offset * stride_k_token, mask_k, qk_other).to(tl.float32)
+        q = next_q.to(tl.float32)
+        k = next_k.to(tl.float32)
+        # Load the next Q/K before the current state update so the backend
+        # can overlap them. Keep the prefetched values in the input dtype.
+        next_offset = token_offset + 1
+        if next_offset < query_len:
+            next_q = tl.load(q_start + next_offset * stride_q_token, mask_k, qk_other)
+            next_k = tl.load(k_start + next_offset * stride_k_token, mask_k, qk_other)
         v = tl.load(
             v_ptr + token * stride_v_token + pid_h * stride_v_head + offs_v,
             mask_v,
@@ -426,6 +444,19 @@ def validate_gdn_state_replay(checkpoint, replay, hv, dv, dk, spec_query_len):
         raise ValueError("GDN RecoverSSM replay must be FP32")
     if replay.device != checkpoint.device:
         raise ValueError("GDN RecoverSSM replay and checkpoint must share a device")
+
+
+def supports_verify_norm(qkv, state, out, z, weight, tokens, hk, hv, dk, dv, window):
+    return (
+        get_ascend_device_type() == AscendDeviceType.A3
+        and (hk, hv, dk, dv, window) == (16, 32, 128, 128, 4)
+        and qkv.dtype == state.dtype == out.dtype == torch.bfloat16
+        and z.shape == (tokens, hv, dv)
+        and z.stride()[1:] == (dv, 1)
+        and weight.shape == (dv,)
+        and weight.is_contiguous()
+        and z.device == weight.device == out.device == qkv.device
+    )
 
 
 def gdn_recoverssm_verify(
@@ -497,24 +528,15 @@ def gdn_recoverssm_verify(
         raise ValueError("GDN RecoverSSM output shape or layout is incompatible")
     z, norm_weight, eps = sigmoid_norm if sigmoid_norm is not None else (None, None, 0.0)
     if sigmoid_norm is not None and not (
-        dk == dv == 128
-        and hk == 16
-        and hv == 32
-        and spec_query_len == 4
-        and q.dtype == k.dtype == checkpoint_state.dtype == v.dtype == out.dtype == torch.bfloat16
-        and z.shape == (tokens, hv, dv)
-        and z.stride()[1:] == (dv, 1)
-        and norm_weight.shape == (dv,)
-        and norm_weight.is_contiguous()
-        and z.device == norm_weight.device == q.device
-        and get_ascend_device_type() == AscendDeviceType.A3
+        k.dtype == v.dtype == torch.bfloat16
+        and supports_verify_norm(q, checkpoint_state, out, z, norm_weight, tokens, hk, hv, dk, dv, spec_query_len)
     ):
         raise ValueError("Fused sigmoid RMSNorm requires the A3 Qwen4 MTP3 layout")
     if rows and tokens:
-        is_a5 = is_950()
+        device = get_ascend_device_type()
         gqa = hv // hk
         if (
-            not is_a5
+            device == AscendDeviceType.A3
             and 2 <= spec_query_len <= 4
             and dk == dv == 128
             and hk in (8, 16)
@@ -593,9 +615,11 @@ def gdn_recoverssm_verify(
                 state_indices.stride(0),
                 query_start_loc.stride(0),
             )
-            _verify_value_group[(groups,)](
+            heads = 1 if gqa == 3 and extract_slice is None else gqa
+            programs = groups * (gqa // heads)
+            _verify_value_group[(programs,)](
                 gates,
-                k,
+                packed_qk,
                 v,
                 projection,
                 gram,
@@ -605,12 +629,12 @@ def gdn_recoverssm_verify(
                 query_start_loc,
                 hk,
                 gqa,
+                heads,
                 block_hv,
                 scale,
                 use_qk_l2norm_in_kernel,
                 spec_query_len,
                 replay_cache.stride(),
-                k.stride(1),
                 v.stride(1),
                 out.stride(1),
                 state_indices.stride(0),
@@ -625,7 +649,11 @@ def gdn_recoverssm_verify(
         block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.
-        if is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
+        if (
+            device == AscendDeviceType.A5
+            and block_v < RECOVERSSM_VALUE_TILE_LARGE
+            and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS
+        ):
             block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE_LARGE)
         grid = (triton.cdiv(dv, block_v), hv, rows)
         _gdn_recoverssm_verify_kernel[grid](
