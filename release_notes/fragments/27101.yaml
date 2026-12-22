@@ -1,0 +1,7 @@
+pr: 27101
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3.1 W8A8 prefill on Ascend A3 can fuse the attention output projection and ReduceScatter
+      on TP4 and for 16K-token prefill on TP2 with a CANN release that supports the corresponding pipeline.
+    hardware: [A3]
