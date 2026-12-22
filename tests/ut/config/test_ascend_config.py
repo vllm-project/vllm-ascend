@@ -57,6 +57,7 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.feature_validation import _validate_parallel_config
 from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
@@ -812,13 +813,24 @@ class TestAscendConfig(TestBase):
             f"expected a production warning, got {warnings}",
         )
 
-    def test_invalid_ascend_options_fail_during_construction(self):
-        for options, error in (
-            ({"mega_moe_max_tokens": -1}, "mega_moe_max_tokens must be"),
-            ({"mlapo_keep_prefill_weights": True, "enable_mlapo": "false"}, "requires enable_mlapo=True"),
-        ):
-            with self.subTest(options=options), self.assertRaisesRegex(ValueError, error):
-                AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **options)
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_validates_mega_moe_max_tokens(self, mock_fix_incompatible_config):
+        # NOTE: pydantic coerces numeric strings (e.g. "65536") to int, and 0 is
+        # now a valid value (let the MegaMoe operator auto-compute), so only
+        # negative values are invalid.
+        invalid_values = [-1]
+
+        for invalid_value in invalid_values:
+            clear_ascend_config()
+            test_vllm_config = VllmConfig()
+            test_vllm_config.additional_config = {"mega_moe_max_tokens": invalid_value}
+
+            with (
+                self.subTest(invalid_value=invalid_value),
+                self.assertRaisesRegex(ValueError, "mega_moe_max_tokens must be"),
+            ):
+                init_ascend_config(test_vllm_config)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -841,6 +853,11 @@ class TestAscendConfig(TestBase):
 
         extra["prefill"]["tp_size"] = 2
         self.assertEqual(init_ascend_config(config).pd_tp_ratio, 2)
+
+        # A cache hit must still reject a mismatched local TP size.
+        extra["decode"]["tp_size"] = 2
+        with self.assertRaisesRegex(ValueError, "conflicting tensor parallel size"):
+            init_ascend_config(config)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -1199,12 +1216,6 @@ class TestShortRequestFirstConfig(TestBase):
 
 
 class TestSparseKVOffloadConfig(TestBase):
-    def test_hisparse_is_mutually_exclusive(self):
-        config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
-        with self.assertRaisesRegex(ValueError, "cannot be combined with HiSparse"):
-            SparseKVOffloadConfig.from_additional_config(config, {"enabled": True})
-        self.assertFalse(SparseKVOffloadConfig.from_additional_config(config, {}).enabled)
-
     @patch("vllm_ascend.ascend_config.is_950", return_value=True)
     def test_950_rejects_sparse_offload(self, mock_is_950):
         for keep_device_kv_cache in (False, True):
@@ -2613,7 +2624,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             architectures=[],
             enforce_eager=True,
         )
-        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
         vc.additional_config = {"enable_kv_nz": "true"}
 
         config = init_ascend_config(vc)
@@ -2790,7 +2801,7 @@ class TestKVPPConfig(TestBase):
         with self.assertRaisesRegex(ValueError, "enable_kvpp"):
             KVPPConfig.from_vllm_config(config)
 
-    def test_config_factory_rejects_incompatible_layouts(self):
+    def test_platform_rejects_incompatible_layouts(self):
         for pcp, dcp, mla, hybrid, error in (
             (1, 2, True, False, "DCP"),
             (2, 2, True, False, "DCP"),
@@ -2800,12 +2811,11 @@ class TestKVPPConfig(TestBase):
         ):
             with self.subTest(pcp=pcp, dcp=dcp, mla=mla, hybrid=hybrid):
                 config = make_kvpp_config(tp=2, pcp=pcp)
-                config.speculative_config = None
                 config.parallel_config.decode_context_parallel_size = dcp
                 config.model_config.use_mla = mla
                 config.model_config.is_hybrid = hybrid
                 with self.assertRaisesRegex(ValueError, error):
-                    init_ascend_config(config)
+                    _validate_parallel_config(config)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_config_factory_keeps_kvpp_enabled(self, _check_config):

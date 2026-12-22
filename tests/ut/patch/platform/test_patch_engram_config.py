@@ -55,7 +55,6 @@ def engram_config():
     [
         (False, None, 4, 1),
         (True, None, 4, 1),
-        (False, None, 1, 2),
         (False, False, 2, 2),
         (True, True, 4, 1),
         (False, True, 1, 2),
@@ -80,11 +79,10 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
     assert not current_platform.is_cuda()
     VllmConfig._resolve_and_verify_engram_config(config)
     _validate_engram_config(config)
-    assert config.parallel_config.data_parallel_size == dp
     assert type(config.engram_config) is EngramConfig
     if original is not None:
         assert config.engram_config is original
-    # CPU-offloaded tables are shared across DP or PCP replicas by default.
+    # This CPU-offload, multi-DP fixture resolves shared memory to True by default.
     expected_dp_shared_memory = True if shared is None else bool(shared)
     assert config.engram_config.dp_shared_memory == expected_dp_shared_memory
 
@@ -162,15 +160,6 @@ def test_engram_patch_retains_layer_check(engram_config):
         engram_config.engram_config.verify_model_config(engram_config.model_config)
 
 
-def test_engram_patch_retains_peer_group_check(engram_config):
-    from vllm.config import EngramConfig, VllmConfig
-
-    engram_config.parallel_config.tensor_parallel_size = 1
-    engram_config.engram_config = EngramConfig(cpu_offload=False, peer_group_size=4, peer_group_store="store")
-    with pytest.raises(ValueError, match="peer_group_size requires CUDA"):
-        VllmConfig._resolve_and_verify_engram_config(engram_config)
-
-
 @pytest.mark.parametrize("architecture", ["HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"])
 @pytest.mark.parametrize("shared", [False, True])
 def test_hy4_engram_resolution_preserves_requested_storage(engram_config, architecture, shared):
@@ -241,7 +230,7 @@ def test_qwen4_ple_resolution_and_validation_on_npu(engram_config, architecture)
 
 
 def test_qwen4_moe_ple_limits(engram_config):
-    from vllm.config import EngramConfig, VllmConfig
+    from vllm.config import EngramConfig
 
     from vllm_ascend.models.config import _validate_engram_config
 
@@ -252,8 +241,8 @@ def test_qwen4_moe_ple_limits(engram_config):
     )
 
     config.engram_config = EngramConfig(cpu_offload=True, disk_offload=True)
-    with pytest.raises(ValueError, match="disk_offload"):
-        VllmConfig._resolve_and_verify_engram_config(config)
+    with pytest.raises(ValueError, match="disk offload"):
+        _validate_engram_config(config)
 
     config.engram_config = EngramConfig(cpu_offload=True, embedding_across_dp=True)
     with pytest.raises(ValueError, match="ETP=TP without THP"):

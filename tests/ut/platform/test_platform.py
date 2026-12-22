@@ -11,6 +11,7 @@ import pytest
 import torch
 import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
+from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -947,7 +948,10 @@ def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
         model_config=draft if model_role == "draft" else target,
         speculative_config=spec,
     )
-    with patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True) as enable_sfa:
+    with (
+        patch("vllm_ascend.feature_validation.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
+        patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True) as enable_sfa,
+    ):
         if model_role == "draft":
             _validate_parallel_config(config)
             enable_sfa.assert_not_called()
@@ -970,6 +974,7 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
         },
     )
     with (
+        patch("vllm_ascend.feature_validation.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
         patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True),
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
@@ -1695,6 +1700,23 @@ class TestNPUPlatform(TestBase):
                     self.platform.apply_config_platform_defaults(vllm_config)
 
                 self.assertEqual(pass_config.sp_min_token_num, 512)
+
+    def test_check_ascend_config_rejects_combining_hisparse_and_sparse_offload(self):
+        from vllm_ascend.feature_validation import _validate_sparse_kv_offload_config
+
+        vllm_config = self.mock_vllm_config()
+        ascend_config = self.mock_vllm_ascend_config()
+        vllm_config.attention_config = AttentionConfig(hisparse_config=HiSparseConfig())
+        ascend_config.sparse_kv_offload_config.enabled = True
+
+        with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
+            _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+
+        ascend_config.sparse_kv_offload_config.enabled = False
+        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+        vllm_config.attention_config = AttentionConfig()
+        ascend_config.sparse_kv_offload_config.enabled = True
+        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
 
     def test_check_ascend_config_finegrained_tp_requires_offload_connector(self):
         from vllm_ascend.feature_validation import _validate_finegrained_tp_config
