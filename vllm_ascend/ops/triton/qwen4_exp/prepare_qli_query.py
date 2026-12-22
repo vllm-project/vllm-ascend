@@ -74,6 +74,43 @@ def _quantize_and_pad_qli_query(
                 tl.store(padded_scales + dest_rows, scale.to(tl.float16), active)
 
 
+@triton.jit(do_not_specialize=("total_rows",))
+def _quantize_qli_query_blocked(
+    query,
+    padded_codes,
+    padded_scales,
+    weights,
+    total_rows,
+    DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    HEAD_WEIGHT: tl.constexpr,
+    QUANT_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
+):
+    channels = tl.arange(0, DIM)
+    row_offsets = tl.arange(0, BLOCK_ROWS)
+    init_weights = tl.full((BLOCK_ROWS,), HEAD_WEIGHT, dtype=tl.float16)
+    num_tiles = tl.cdiv(total_rows, BLOCK_ROWS)
+    for tile_id in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        rows = tile_id * BLOCK_ROWS + row_offsets
+        active = rows < total_rows
+        values = tl.load(
+            query + rows[:, None] * DIM + channels[None, :],
+            mask=active[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
+        rounded = round_c8_symmetric(values, scale[:, None])
+        codes_i8 = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+        tl.store(
+            padded_codes + rows[:, None] * DIM + channels[None, :],
+            codes_i8,
+            mask=active[:, None],
+        )
+        tl.store(padded_scales + rows, scale.to(tl.float16), mask=active)
+        tl.store(weights + rows, init_weights, mask=active)
+
+
 def qli_padded_query_heads(heads: int) -> int:
     """Return the smallest QLI v2 head tile (4/8/16/32/64) covering ``heads``."""
     for tile in QLI_V2_HEAD_TILES:
@@ -93,6 +130,24 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
     if tokens == 0:
         return padded_codes, padded_scales, weights
     weight = 1.0 / math.sqrt(dim)
+    if heads == padded_heads:
+        total_rows = tokens * heads
+        block_rows = 32
+        num_tiles = triton.cdiv(total_rows, block_rows)
+        cores = min(num_tiles, get_vectorcore_num())
+        _quantize_qli_query_blocked[(cores,)](
+            query.contiguous(),
+            padded_codes,
+            padded_scales,
+            weights,
+            total_rows,
+            DIM=dim,
+            BLOCK_ROWS=block_rows,
+            HEAD_WEIGHT=weight,
+            QUANT_MAX=float(INT8_C8_QUANT_MAX),
+            SCALE_MIN=INT8_C8_SCALE_MIN,
+        )
+        return padded_codes, padded_scales, weights
     cores = min(tokens, get_vectorcore_num())
     head_block = min(triton.next_power_of_2(max(heads, 2)), _MAX_HEAD_BLOCK)
     # Inactive heads receive zero weight so padding cannot change scores.

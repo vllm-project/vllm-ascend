@@ -2660,6 +2660,33 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
         fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
 
+        overlap_c8_kv_store = (
+            not can_fuse_main_store
+            and not hisparse
+            and not use_dcp
+            and rotated is None
+            and pcp_context is None
+            and source_row_map is None
+            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and num_tokens >= 256
+            and query.device.type == "npu"
+            and not torch.npu.is_current_stream_capturing()
+        )
+        if overlap_c8_kv_store:
+            c8_main_stream = torch.npu.current_stream()
+            c8_aux_stream = attention_calculation_stream()
+            c8_aux_stream.wait_stream(c8_main_stream)
+            with torch.npu.stream(c8_aux_stream):
+                for tensor in (write_key, write_value, main_metadata.slot_mapping):
+                    tensor.record_stream(c8_aux_stream)
+                self.impl.do_kv_cache_update(
+                    self,
+                    write_key,
+                    write_value,
+                    self.kv_cache,
+                    main_metadata.slot_mapping,
+                )
+
         selected = self.topk_indices_buffer[:num_tokens]
         dcp_topk = None
         if use_dcp:
@@ -2702,7 +2729,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
             restore_oscar_output_(self, output)
             return
-        if not can_fuse_main_store:
+        if overlap_c8_kv_store:
+            c8_main_stream.wait_stream(c8_aux_stream)
+        elif not can_fuse_main_store:
             cache_update_args = (
                 self,
                 write_key,
