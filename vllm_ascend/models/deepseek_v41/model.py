@@ -90,6 +90,17 @@ from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.pp_transport.pp_util import (
+    PPDependencyTransport,
+    PPTransportDataType,
+    PPTransportTensorSpec,
+    add_pp_transport_tensors,
+    get_pp_transport_tensors,
+    pp_cache_write_metadata,
+)
+from vllm_ascend.distributed.pp_transport.pp_util import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
+)
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -113,17 +124,6 @@ from vllm_ascend.utils import (
     normalize_deepseek_v41_config,
     oproj_tp_enable,
     speculator_uses_target_hidden_states,
-)
-from vllm_ascend.worker.v2.pp_transport import (
-    PPDependencyTransport,
-    PPTransportDataType,
-    PPTransportTensorSpec,
-    add_pp_transport_tensors,
-    get_pp_transport_tensors,
-    pp_cache_write_metadata,
-)
-from vllm_ascend.worker.v2.pp_transport import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
 
 from .cache_config import (
