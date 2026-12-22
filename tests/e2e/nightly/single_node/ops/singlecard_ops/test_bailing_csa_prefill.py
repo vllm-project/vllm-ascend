@@ -70,6 +70,8 @@ def _reference(q, weights, cache, metadata, pages):
     [
         pytest.param(BUDGET + 129, 256, 160, 0, False, id="cross-token-budget"),
         pytest.param(4098, 256, 160, 0, True, id="prefer-earlier-groups-on-ties"),
+        pytest.param(4097, 257, 32, 0, True, id="single-row-fp32-remainder"),
+        pytest.param(7693, 259, 32, 0, False, id="short-final-remainder"),
         pytest.param(7680, 3840, 32, 0, False, id="tp0-prefill-chunk-two"),
         pytest.param(15360, 3840, 32, 0, False, id="tp0-prefill-chunk-four"),
         pytest.param(40959, 3840, 32, 0, False, id="tp0-40k-tail"),
@@ -128,7 +130,8 @@ def test_ling_csa_prefill_token_ids(monkeypatch, length, rows, page_size, paddin
     def record_prefill(*args, **kwargs):
         nonlocal repaired_rows
         result, repair = prefill(*args, **kwargs)
-        repaired_rows = repair.numel()
+        assert repair.device == q.device and repair.shape == (rows,)
+        repaired_rows = int(repair.cpu().sum())
         return result, repair
 
     monkeypatch.setattr(csa, "ling_csa_prefill", record_prefill)

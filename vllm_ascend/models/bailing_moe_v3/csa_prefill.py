@@ -3,10 +3,13 @@
 """Fused paged Ling CSA scoring and packing for eager prefill."""
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import canonicalize_singleton_dim_strides, np_to_pinned_tensor
+from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.ops.lightning_indexer_v2 import lightning_indexer_v2, lightning_indexer_v2_metadata
+
+logger = init_logger(__name__)
 
 _GROUPS = 512
 _RATIO = 4
@@ -15,13 +18,65 @@ _RATIO = 4
 _CUTOFF_RTOL = 2.0**-19
 
 
+@triton.jit
+def _ling_csa_prepare(
+    Q, Cos, Sin, Gate, Seq, Tail, Out, Weights, Lengths, head_scale, dim_scale,
+    COS_STRIDE: tl.constexpr, SIN_STRIDE: tl.constexpr, INTERLEAVE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    heads = tl.arange(0, 32)
+    channels = tl.arange(0, 128)
+    base = row * 4096 + heads[:, None] * 128
+    half = tl.arange(0, 32)
+    if INTERLEAVE:
+        x = tl.load(Q + base + channels[None, :])
+        re = tl.gather(x, tl.broadcast_to((2 * half)[None, :], (32, 32)), axis=1).to(tl.float32)
+        im = tl.gather(x, tl.broadcast_to((2 * half + 1)[None, :], (32, 32)), axis=1).to(tl.float32)
+    else:
+        re = tl.load(Q + base + half[None, :]).to(tl.float32)
+        im = tl.load(Q + base + 32 + half[None, :]).to(tl.float32)
+    c = tl.load(Cos + row * COS_STRIDE + half).to(tl.float32)
+    s = tl.load(Sin + row * SIN_STRIDE + half).to(tl.float32)
+    # Preserve the reference BF16 rounding point before FP32 Hadamard.
+    real = (re * c[None, :] - im * s[None, :]).to(tl.bfloat16).to(tl.float32)
+    imag = (im * c[None, :] + re * s[None, :]).to(tl.bfloat16).to(tl.float32)
+    suffix = tl.arange(0, 64)
+    tl.store(Out + base + half[None, :], real)
+    tl.store(Out + base + 32 + half[None, :], imag)
+    tl.store(Out + base + 64 + suffix[None, :], tl.load(Q + base + 64 + suffix[None, :]).to(tl.float32))
+    w = tl.load(Gate + row * 32 + heads).to(tl.float32)
+    # Separate runtime factors prevent folding two rounded FP32 products into w / 64.
+    tl.store(Weights + row * 32 + heads, (w * head_scale) * dim_scale)
+    if row == 0:
+        tl.store(Lengths, tl.load(Seq).to(tl.int32))
+        tl.store(Lengths + 1, tl.load(Tail).to(tl.int32))
+
+
+def prepare_prefill_query(query, cos, sin, interleave, gates, hadamard, metadata):
+    """Single-request A3 prefill. Produce all three LI inputs without host length reads."""
+    logger.info_once("Ling CSA using fused prefill query preparation")
+    rows = query.shape[0]
+    rotated = torch.empty_like(query, dtype=torch.float32)
+    weights = torch.empty_like(gates, dtype=torch.float32)
+    lengths = torch.empty(2, dtype=torch.int32, device=query.device)
+    _ling_csa_prepare[(rows,)](
+        query, cos, sin, gates, metadata.seq_lens, metadata.pool_tail, rotated, weights, lengths,
+        query.shape[1] ** -0.5, query.shape[2] ** -0.5, cos.stride(0), sin.stride(0), interleave,
+    )
+    product = torch.mm(rotated.view(-1, 128), hadamard)
+    q = round_prefill_e4m3(product, scale=True).view_as(query)
+    return q, weights, (lengths[:1], lengths[1:])
+
+
 @triton.jit(do_not_specialize=["rows"])
-def _round_e4m3_kernel(X, Out, rows, BLOCK: tl.constexpr):
+def _round_e4m3_kernel(X, Out, rows, BLOCK: tl.constexpr, SCALE: tl.constexpr):
     # Each 128-channel head has a separate power-of-two scale. Construct
     # the normal and subnormal steps from FP32 bits to keep ties exact.
     r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     offsets = r[:, None] * 128 + tl.arange(0, 128)[None, :]
     x = tl.load(X + offsets, r[:, None] < rows, other=0).to(tl.float32)
+    if SCALE:
+        x = (x * 0.08838834764831845).to(tl.bfloat16).to(tl.float32)
     mag = tl.abs(x)
     peak = tl.maximum(tl.max(mag, 1), 1.0e-4).to(tl.int32, bitcast=True)
     min_exp = (peak >> 23) - 17 + ((peak & 0x7FFFFF) > 0x600000).to(tl.int32)
@@ -32,11 +87,11 @@ def _round_e4m3_kernel(X, Out, rows, BLOCK: tl.constexpr):
     tl.store(Out + offsets, result.to(tl.bfloat16), r[:, None] < rows)
 
 
-def round_prefill_e4m3(rotated: torch.Tensor) -> torch.Tensor:
+def round_prefill_e4m3(rotated: torch.Tensor, *, scale=False) -> torch.Tensor:
     """Round a contiguous post-Hadamard BF16 matrix on A3."""
     rows = rotated.shape[0]
-    out = torch.empty_like(rotated)
-    _round_e4m3_kernel[(triton.cdiv(rows, 16),)](rotated, out, rows, 16)
+    out = torch.empty_like(rotated, dtype=torch.bfloat16)
+    _round_e4m3_kernel[(triton.cdiv(rows, 16),)](rotated, out, rows, 16, scale)
     return out
 
 
@@ -154,13 +209,15 @@ def _repair_groups(keys, repair, tail, q, weights, cache, metadata, pages, tile)
         select(tail, scores.index_select(0, tail - start))
 
 
-def ling_csa_prefill(q, weights, cache, metadata, pages, dot_budget, *, grouped=False):
-    """Return causal token or group IDs and the rows repaired in stable FP32 order."""
+def ling_csa_prefill(q, weights, cache, metadata, pages, dot_budget, *, grouped=False, li_lengths=None):
+    """Return causal IDs and a fixed-size device mask for the repaired rows."""
     rows = q.shape[0]
+    if li_lengths is None:
+        li_lengths = metadata.seq_lens.int(), metadata.pool_tail.int()
     common = dict(
         cu_seqlens_q=metadata.query_start_loc,
-        seqused_k=metadata.seq_lens.int(),
-        cmp_residual_k=metadata.pool_tail.int(),
+        seqused_k=li_lengths[0],
+        cmp_residual_k=li_lengths[1],
         layout_q="TND",
         layout_k="PA_BBND",
         mask_mode=3,
@@ -179,30 +236,68 @@ def ling_csa_prefill(q, weights, cache, metadata, pages, dot_budget, *, grouped=
         return_value=1,
         **common,
     )
+    # No host count, device nonzero or data-dependent allocation. The mixed
+    # kernel scans flags in device memory, including the all-ties case.
+    tile = max(1, min(128, dot_budget // (q.shape[1] * pages * cache.shape[1])))
+    native = (
+        hasattr(torch.ops._C_ascend, "ling_csa_repair_")
+        and metadata.positions.dtype == torch.int64
+        and metadata.positions.is_contiguous()
+        and metadata.block_table.dtype == torch.int32
+        and metadata.block_table.stride(1) == 1
+        and cache.stride(0) % 16 == 0
+        and cache.stride(1) == 128
+        and cache.stride(3) == 1
+    )
+    tail_size = rows % tile
+    if (
+        native
+        and grouped
+        and hasattr(torch.ops._C_ascend, "ling_csa_select")
+        and not 0 < tail_size < 8
+        and metadata.raw_seq_lens.dtype == torch.int32
+        and metadata.raw_seq_lens.numel() == 1
+        and ids.is_contiguous() and values.is_contiguous()
+        and ids.dtype == torch.int32 and values.dtype == torch.float32
+    ):
+        logger.info_once("Ling CSA using Ascend C fused candidate check, repair and grouped pack")
+        return torch.ops._C_ascend.ling_csa_select(
+            q.contiguous(), weights.contiguous(), cache, metadata.block_table[:, :pages],
+            metadata.positions, ids, values, metadata.raw_seq_lens,
+        )
     keys = torch.empty((rows, _GROUPS), dtype=torch.float32, device=q.device)
     repair = torch.empty(rows, dtype=torch.int32, device=q.device)
     _check_candidates[(rows,)](
         ids, values, metadata.positions, metadata.raw_seq_lens, keys, repair, _GROUPS, _RATIO, _CUTOFF_RTOL
     )
-    # Only eager prefill needs variable-sized FP32 repairs. Both tile types
-    # share one compact flag transfer and one readiness event. Two NPU
-    # nonzero calls would each synchronize to read a dynamic output size.
-    tile = max(1, min(128, dot_budget // (q.shape[1] * pages * cache.shape[1])))
-    full = rows // tile * tile
-    flags = repair.to("cpu", non_blocking=True)
-    ready = torch.npu.Event()
-    ready.record(torch.npu.current_stream())
-    ready.synchronize()
-    (hits,) = flags.numpy().nonzero()
-    cut = hits.searchsorted(full)
-    repair_rows = np_to_pinned_tensor(hits).to(q.device, non_blocking=True)
-    if repair_rows.numel():
-        _repair_groups(keys, repair_rows[:cut], repair_rows[cut:], q, weights, cache, metadata, pages, tile)
+    if native:
+        logger.info_once("Ling CSA using device-only LightningIndexerV2 candidate repair")
+        torch.ops._C_ascend.ling_csa_repair_(
+            q.contiguous(), weights.contiguous(), cache, metadata.block_table[:, :pages],
+            metadata.positions, repair, keys,
+        )
+    # Very small final M can change the A3 FP32 reduction order. Re-evaluate
+    # that fixed suffix with its original shape, irrespective of flag values.
+    if not native or 0 < tail_size < 8:
+        begin = rows - tail_size if native else 0
+        full = rows - tail_size
+        whole = torch.arange(begin, full, device=q.device)
+        tail = torch.arange(full, rows, device=q.device)
+        exact = torch.empty_like(keys)
+        _repair_groups(exact, whole, tail, q, weights, cache, metadata, pages, tile)
+        keys[begin:] = torch.where(repair[begin:, None].bool(), exact[begin:], keys[begin:])
+    if (
+        hasattr(torch.ops._C_ascend, "ling_csa_pack")
+        and metadata.positions.dtype == torch.int64
+        and metadata.positions.is_contiguous()
+    ):
+        logger.info_once("Ling CSA using Ascend C prefill sort and pack")
+        return torch.ops._C_ascend.ling_csa_pack(keys, metadata.positions, grouped), repair
     ordered = keys.topk(_GROUPS, largest=False, sorted=True).values
     if grouped:
         output = torch.empty((rows, _GROUPS + 1), dtype=torch.int32, device=q.device)
         _pack_sparse_blocks[(rows,)](ordered, metadata.positions, output, _GROUPS, _RATIO)
-        return output, repair_rows
+        return output, repair
     output = torch.empty((rows, _GROUPS * _RATIO + _RATIO - 1), dtype=torch.int32, device=q.device)
     _expand_groups[(rows,)](ordered, metadata.positions, output, _GROUPS, _RATIO)
-    return output, repair_rows
+    return output, repair

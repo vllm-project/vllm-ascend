@@ -15,12 +15,13 @@ from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadata, Glm5
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.bailing_moe_v3 import use_ling_dspark_graph
-from vllm_ascend.models.bailing_moe_v3.csa_cache import store_csa
+from vllm_ascend.models.bailing_moe_v3.csa_cache import dspark_visible, store_csa
 from vllm_ascend.models.bailing_moe_v3.csa_prefill import (
     _expand_groups,
     _stable_keys,
     csa_block_scores,
     ling_csa_prefill,
+    prepare_prefill_query,
     round_prefill_e4m3,
 )
 from vllm_ascend.models.glm5next.kv_cache import (
@@ -98,8 +99,7 @@ def _select_dspark_tokens(scores, visible, ratio, budget):
     if scores.device.type != "npu" or get_ascend_device_type() != AscendDeviceType.A3 or (ratio, k) != (4, 512):
         return csa_select_tokens(scores, visible, ratio, budget)
 
-    # Reuse the FP32 tie repair and packer, without prefill's host-side
-    # candidate check. Every verification row has a different causal cutoff.
+    # Reuse the FP32 tie repair and packer with a causal cutoff per verification row.
     ids = torch.arange(groups, dtype=torch.int32, device=scores.device)
     scores.masked_fill_(ids[None, :] >= (visible.int() // ratio)[:, None], -torch.inf)
     top = scores.topk(k, sorted=False).values
@@ -126,20 +126,62 @@ def _score_dspark(q, weights, cache, metadata, attn_metadata, ratio, budget):
     if not pages or pages > table.shape[1]:
         raise ValueError("Ling DSpark indexer block table is too small for the captured sequence length")
 
-    visible = (metadata.positions[:rows] + 1).view(requests, width)
     lengths = getattr(metadata, "raw_seq_lens", None)
-    if lengths is not None:
-        visible = torch.minimum(visible, lengths[:requests, None])
-    visible = visible.clamp_min(0)
+    ends = getattr(metadata, "cum_query_lens", None)
+    if (
+        q.device.type == "npu"
+        and get_ascend_device_type() == AscendDeviceType.A3
+        and width in (1, 6)
+        and 0 < requests <= 32
+        and lengths is not None and lengths.is_contiguous() and lengths.numel() >= requests
+        and ends is not None and ends.numel()
+        and metadata.positions.is_contiguous() and metadata.positions.numel() >= rows
+        and lengths.device == ends.device == metadata.positions.device == q.device
+    ):
+        visible = dspark_visible(metadata.positions, lengths, ends, requests, width)
+    else:
+        visible = (metadata.positions[:rows] + 1).view(requests, width)
+        if lengths is not None:
+            visible = torch.minimum(visible, lengths[:requests, None])
+        visible = visible.clamp_min(0)
+        if ends is not None:
+            padding = torch.arange(rows, device=q.device) >= ends[-1:]
+            visible = visible.masked_fill(padding.view(requests, width), 0)
     if groups <= budget // ratio:
         return csa_select_tokens(q.new_empty(rows, 0), visible.flatten(), ratio, budget)
+
+    if (
+        q.device.type == "npu"
+        and get_ascend_device_type() == AscendDeviceType.A3
+        and (ratio, budget, heads, dim) == (4, 2048, 32, 128)
+        and width in (1, 6)
+        and 0 < requests <= 32
+        and groups <= 262_144
+        and q.dtype == cache.dtype == torch.bfloat16
+        and weights.dtype == torch.float32
+        and cache.ndim == 4
+        and cache.shape[1] in (32, 160)
+        and cache.shape[2:] == (1, 128)
+        and cache.stride(0) >= cache.shape[1] * dim
+        and cache.stride(0) % 16 == 0
+        and cache.stride(1) == dim
+        and cache.stride(3) == 1
+        and table.dtype == torch.int32
+        and table.stride(1) == 1
+        and hasattr(torch.ops._C_ascend, "ling_csa_decode")
+    ):
+        logger.info_once("Ling CSA using Ascend C paged DSpark indexer")
+        return torch.ops._C_ascend.ling_csa_decode(
+            q.contiguous(), weights.contiguous(), cache, table, visible.int().contiguous(), groups
+        )
 
     # The captured table can contain stale physical IDs after the live
     # suffix. Never dereference those IDs, including on the final partial
     # 640-token page of a 1M graph. Page zero is the reserved null block.
     table = table[:, :pages]
     columns = torch.arange(pages, dtype=torch.int32, device=q.device)
-    active = columns[None, :] * cache.shape[1] < (visible[:, -1:] // ratio)
+    # The final row may be graph padding even when earlier rows are live.
+    active = columns[None, :] * cache.shape[1] < (visible.amax(1, keepdim=True) // ratio)
     ids = torch.where(active & (table > 0) & (table < cache.shape[0]), table, 0).long()
     # Bound each of the FP32 key bank and QK products independently. Keep
     # all candidates of a single request together for exact global TopK.
@@ -311,13 +353,13 @@ class AscendLingCSAIndexer(nn.Module):
         visible = (positions + 1).clamp_min(0)
         return (visible // self.ratio * self.ratio).clamp_max(self.topk_tokens) + visible % self.ratio
 
-    def _score(self, q, weights, cache, metadata, attn_metadata):
+    def _score(self, q, weights, cache, metadata, attn_metadata, li_lengths=None):
         if getattr(attn_metadata, "dspark_graph", False):
             return _score_dspark(q, weights, cache, metadata, attn_metadata, self.ratio, self.topk_tokens)
-        visible = metadata.positions[: q.shape[0]] + 1
         table = metadata.block_table
         page_size = cache.shape[1]
         if attn_metadata.max_query_len == 1 and table.shape[0] == q.shape[0]:
+            visible = metadata.positions[: q.shape[0]] + 1
             # Uniform decode: all dimensions and addresses must be graph-stable.
             columns = torch.arange(table.shape[1], device=q.device)
             ids = torch.where(columns[None, :] * page_size < (visible // self.ratio)[:, None], table, 0)
@@ -342,6 +384,7 @@ class AscendLingCSAIndexer(nn.Module):
             required_pages = (attn_metadata.indexer_max_seq_len + span - 1) // span
             pages = min(pages, required_pages)
         if pages * page_size <= self.topk_tokens // self.ratio:
+            visible = metadata.positions[: q.shape[0]] + 1
             return csa_select_tokens(q.new_empty(q.shape[0], 0), visible, self.ratio, self.topk_tokens)
         # A single eager prefill has one contiguous causal suffix. Keep the
         # graph, short verification queries and mixed batches on the original path.
@@ -374,8 +417,10 @@ class AscendLingCSAIndexer(nn.Module):
                 pages,
                 _MAX_PREFILL_DOT_ELEMENTS,
                 grouped=getattr(attn_metadata, "grouped_prefill", False),
+                li_lengths=li_lengths,
             )
             return selected
+        visible = metadata.positions[: q.shape[0]] + 1
         output = torch.full((q.shape[0], self.topk_output_width), -1, dtype=torch.int32, device=q.device)
         tile = max(1, min(128, _MAX_PREFILL_DOT_ELEMENTS // (self.indexer.n_heads * page_size * pages)))
         for req, (begin, end) in enumerate(zip(starts, starts[1:])):
@@ -434,8 +479,34 @@ class AscendLingCSAIndexer(nn.Module):
             selected = csa_select_tokens(k.new_empty(n, 0), m.positions[:n] + 1, self.ratio, self.topk_tokens)
         else:
             query = layer.wq_b(q_c[:n])[0].view(n, layer.n_heads, self.head_dim)
-            q = _quantize(_rotate(query, cos, sin, layer.interleave), self.hadamard, fused_prefill=fused_prefill)
-            weights = layer.weights_proj(hidden_states)[0].float() * layer.n_heads**-0.5 * self.head_dim**-0.5
-            selected = self._score(q, weights, cache, m, attn_metadata)
+            gates = layer.weights_proj(hidden_states)[0]
+            li_lengths = None
+            if (
+                fused_prefill
+                and query.shape == (n, 32, 128)
+                and query.dtype == torch.bfloat16
+                and query.is_contiguous()
+                and gates.shape == (n, 32)
+                and gates.is_contiguous()
+                and cos.shape == sin.shape == (n, 32)
+                and cos.stride(1) == sin.stride(1) == 1
+                and m.seq_lens is not None
+                and m.seq_lens.numel() == 1
+                and m.pool_tail is not None
+                and m.pool_tail.numel() == 1
+            ):
+                q, weights, li_lengths = prepare_prefill_query(
+                    query, cos, sin, layer.interleave, gates, self.hadamard, m
+                )
+            else:
+                q = _quantize(_rotate(query, cos, sin, layer.interleave), self.hadamard, fused_prefill=fused_prefill)
+                weights = gates.float() * layer.n_heads**-0.5 * self.head_dim**-0.5
+            selected = self._score(q, weights, cache, m, attn_metadata, li_lengths)
+            if attn_metadata.dspark_graph:
+                # Zero-length padded rows are already emitted as all -1.
+                return selected.unsqueeze(1).contiguous()
+            # Only single-request, unpadded prefills emit compact group IDs.
+            if fused_prefill and selected.shape[-1] == self.topk_tokens // self.ratio + 1:
+                return selected.unsqueeze(1)
         padding = torch.arange(n, device=k.device) >= m.cum_query_lens[-1:]
         return selected.masked_fill(padding[:, None], -1).unsqueeze(1).contiguous()

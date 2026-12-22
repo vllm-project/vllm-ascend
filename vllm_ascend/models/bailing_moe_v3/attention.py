@@ -74,15 +74,21 @@ def _gather_strided_sfa_cache(
 
     key, rope = kv_cache[:2]
     page_size = key.shape[1]
+    capacity = block_table.numel() if capacity is None else capacity
+    local_key = key.new_empty((capacity, *key.shape[1:]))
+    local_rope = rope.new_empty((capacity, *rope.shape[1:]))
+    if block_table.shape[0] == 1 and seq_lens.numel() == 1 and seq_lens.dtype == torch.int32:
+        local_table = block_table.new_empty(block_table.shape)
+        if try_gather_strided_prefill(
+            key, rope, block_table, seq_lens, local_key, local_rope, local=local_table
+        ):
+            return (local_key, local_rope), local_table
     # Allocate by the graph's table capacity, but copy only the live pages.
     # Device-side prefix sums keep the mapping current after graph replay.
     pages = (seq_lens.to(torch.int32) + page_size - 1) // page_size
     offsets = torch.cat((pages.new_zeros(1), pages.cumsum(0, dtype=torch.int32)))
     columns = torch.arange(block_table.shape[1], dtype=torch.int32, device=key.device)
     local_table = offsets[:-1, None] + columns
-    capacity = block_table.numel() if capacity is None else capacity
-    local_key = key.new_empty((capacity, *key.shape[1:]))
-    local_rope = rope.new_empty((capacity, *rope.shape[1:]))
     if not try_gather_strided_prefill(key, rope, block_table, offsets, local_key, local_rope):
         raise RuntimeError("Strided Bailing SFA requires a supported MLA page gather.")
     return (local_key, local_rope), local_table
@@ -294,6 +300,24 @@ class BailingSFAImpl(AscendSFAImpl):
         ):
             table = attn_metadata.block_table if block_table is None else block_table
             if attn_metadata.dspark_graph:
+                from vllm_ascend.models.bailing_moe_v3.csa_cache import try_gather_csa_decode
+
+                # CSA produces aligned full groups followed by one partial group.
+                # Each verification row owns a compact cache after the gather.
+                if (
+                    get_ascend_device_type() == AscendDeviceType.A3
+                    and getattr(self.indexer, "ratio", None) == 4
+                    and self.indexer.topk_tokens == 2048
+                    and self.num_heads == 8
+                    and not self.use_index_cache
+                ):
+                    packed = try_gather_csa_decode(*kv_cache[:2], table, topk_indices)
+                    if packed is not None:
+                        kv, local, selected, lengths, query_ends = packed
+                        return DeviceOperator.execute_sparse_flash_attention_process(
+                            self, ql_nope, q_pe, kv, selected, attn_metadata, query_ends,
+                            lengths, block_table=local, sparse_block_size=4,
+                        )
                 # The indexer already masked future keys separately for each verification row.
                 rows = topk_indices.shape[0]
                 kv_cache, block_table, topk_indices, actual_seq_lengths_key = _gather_csa_decode(

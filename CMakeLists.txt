@@ -58,6 +58,14 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
+if(SOC_VERSION MATCHES "ascend910_93.*")
+    list(APPEND VLLM_ASCEND_CUSTOM_OP
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/ling_csa/ling_csa.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/ling_csa/ling_csa_repair.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/ling_csa/ling_csa_gather.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/ling_csa/ling_csa_qk.cpp)
+endif()
+
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
@@ -80,6 +88,8 @@ endif()
 
 # Sparse KV cache offloading is currently supported on Atlas A3 only.
 if(SOC_VERSION MATCHES "ascend910_93.*")
+  list(APPEND VLLM_ASCEND_SRC
+      ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/ling_csa/ling_csa_binding.cpp)
   find_package(OpenMP REQUIRED)
 endif()
 
