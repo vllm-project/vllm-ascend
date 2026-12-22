@@ -73,6 +73,8 @@ def test_deepseek_v4_releases_intermediates_before_head_reduction(monkeypatch):
     refs = {}
 
     def layer(positions, hidden_states, *args, **kwargs):
+        if "residual" in refs:
+            assert refs["residual"]() is None
         residual = hidden_states.clone()
         refs["residual"] = weakref.ref(residual)
         return hidden_states, residual
@@ -80,6 +82,7 @@ def test_deepseek_v4_releases_intermediates_before_head_reduction(monkeypatch):
     layer.layer_idx = 0
 
     def hc_norm(x):
+        refs["x"] = weakref.ref(x)
         normalized = x.clone()
         refs["x_norm"] = weakref.ref(normalized)
         return normalized
@@ -89,17 +92,18 @@ def test_deepseek_v4_releases_intermediates_before_head_reduction(monkeypatch):
     def check_sum(*args, **kwargs):
         assert refs["residual"]() is None
         assert refs["x_norm"]() is None
+        assert refs["x"]() is None
         return original_sum(*args, **kwargs)
 
     monkeypatch.setattr(torch, "sum", check_sum)
     model = SimpleNamespace(
         hc_mult=2,
         use_sequence_parallel_moe=False,
-        layers=[layer],
+        layers=[layer, layer],
         start_layer=0,
-        end_layer=1,
+        end_layer=2,
         aux_hidden_state_layers=set(),
-        _mtp_hidden_buffer=torch.empty(3, 8),
+        _mtp_hidden_buffer=torch.empty(3, 8, dtype=torch.bfloat16),
         hc_head_fn=torch.zeros(2, 8),
         hc_head_scale=1.0,
         hc_head_base=0.0,
@@ -108,7 +112,7 @@ def test_deepseek_v4_releases_intermediates_before_head_reduction(monkeypatch):
         norm=lambda x: x,
     )
     model.hc_head = lambda *args: deepseek_v4.DeepseekV4Model.hc_head(model, *args)
-    inputs = torch.arange(12, dtype=torch.float32).view(3, 4)
+    inputs = torch.arange(12, dtype=torch.bfloat16).view(3, 4)
     output = deepseek_v4.DeepseekV4Model.forward(model, None, torch.arange(3), None, inputs_embeds=inputs)
 
     # Two identical streams with sigmoid(0) = 0.5 reconstruct the input.
