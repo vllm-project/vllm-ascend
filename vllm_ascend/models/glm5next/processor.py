@@ -593,12 +593,13 @@ class Glm5NextVideoProcessor(BaseVideoProcessor):
         target_fps = fps if fps is not None else kwargs.get("target_fps")
         if target_fps is None:
             target_fps = self.fps_interval
+        max_frames = kwargs.get("max_frames") or kwargs.get("max_frame_count_dynamic")
         indices = glm_sample_frame_indices(
             metadata.total_num_frames,
             metadata.fps,
             metadata.duration or 0,
             target_fps=target_fps,
-            max_frame_count=kwargs.get("max_frames") or self.max_frame_count_dynamic,
+            max_frame_count=max_frames or self.max_frame_count_dynamic,
             temporal_patch_size=self.temporal_patch_size,
         )
         return np.array(indices)
