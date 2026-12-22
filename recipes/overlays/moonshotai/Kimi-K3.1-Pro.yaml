@@ -83,11 +83,15 @@ features:
   spec_decoding:
     hardware_overrides:
       ascend_910c:
+        env:
+          VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: '0'
         args:
           - '--use-replayssm'
           - '--speculative-config'
           - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
       ascend_950dt:
+        env:
+          VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: '0'
         args:
           - '--use-replayssm'
           - '--speculative-config'
