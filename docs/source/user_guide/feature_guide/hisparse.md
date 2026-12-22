@@ -40,7 +40,7 @@ across requests.
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
 | Cache formats | A2/A3 sparse MLA: INT8 C8. BF16 QSA P/D transfer is also supported on A3. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes, PCP=DCP=1 on both endpoints, and PP=1 on Decode. Prefill may use pipeline parallelism. |
+| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
@@ -101,17 +101,11 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
-For non-MLA MemFabric producers with multiple KV heads per rank, Mooncake requests
-head-major `BLHNC` automatically; no `VLLM_KV_CACHE_LAYOUT` override is needed.
-Supported KV pages are ordinary FP16/BF16 (`--kv-cache-dtype float16`, `bfloat16`,
-or `auto` resolving to either). Registration validates the resolved `BLHNC`/`LBHNC`
-layout, actual KV dtype and page geometry. Layout selection is independent of model
-dtype; model and kernel dtype requirements still apply.
-
-QSA HiSparse P/D transfer requires matching TP sizes and PCP=DCP=1 on both endpoints.
-Pull reorders received K/V into token-major Host rows; Push writes each head directly
-into those rows. Decode's cache layout is unchanged. Quantized multi-head transfer
-is not supported.
+QSA HiSparse P/D supports one or multiple KV heads per rank with ordinary FP16/BF16
+KV pages, including TP1 multi-head configurations. Both endpoints require matching
+TP sizes and PCP=DCP=1. The producer layout is selected automatically. Pull reorders
+K/V into token-major Host rows; Push writes each head into those rows without
+changing Decode's cache layout. Quantized multi-head transfer is unsupported.
 
 #### Prefill DCP with HiSparse on Decode
 
