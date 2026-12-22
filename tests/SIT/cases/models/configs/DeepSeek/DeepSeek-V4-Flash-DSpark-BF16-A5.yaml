@@ -10,12 +10,9 @@ test_cases:
       SERVER_PORT: DEFAULT_PORT
       VLLM_USE_MODELSCOPE: "true"
       VLLM_USE_V2_MODEL_RUNNER: "1"
-      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
       VLLM_ENGINE_READY_TIMEOUT_S: "3600"
       HCCL_OP_EXPANSION_MODE: CCU_SCHED
       HCCL_BUFFSIZE: "1024"
-      HCCL_CONNECT_TIMEOUT: "7200"
-      HCCL_EXEC_TIMEOUT: "7200"
       TASK_QUEUE_ENABLE: "1"
       VLLM_USE_AOT_COMPILE: "0"
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
@@ -86,8 +83,8 @@ test_cases:
         dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
         num_prompts: 32
         max_out_len: 2048
-        batch_size: 12
-        request_rate: 10000
+        batch_size: 8
+        request_rate: 0
         temperature: 0
         seed: 42
         ignore_eos: true
