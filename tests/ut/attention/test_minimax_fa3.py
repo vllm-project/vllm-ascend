@@ -142,7 +142,7 @@ def selection(monkeypatch, profiles):
         "_MINIMAX_M3_ARCHITECTURES": frozenset(
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
-        "QWEN_FA3_TARGETS": frozenset(),
+        "_QWEN_FA3_ROUTES": {},
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }

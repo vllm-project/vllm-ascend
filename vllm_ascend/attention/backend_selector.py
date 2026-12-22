@@ -39,6 +39,10 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen4ExpForConditionalGeneration",
     }
 )
+_QWEN_FA3_ROUTES = {
+    "dflash": ("dflash_head", "DFlash2DraftModel", QWEN_FA3_TARGETS),
+    "dspark": ("dspark_head", "Qwen3DSparkModel", frozenset({"Qwen3_5ForConditionalGeneration"})),
+}
 
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
@@ -227,7 +231,9 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (
+        local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config, model_tag)
+    ):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
@@ -264,27 +270,21 @@ def _uses_minimax_fa3(config) -> bool:
     )
 
 
-def _uses_qwen_fa3(config: VllmConfig) -> bool:
-    from vllm.compilation import backends
-
+def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
     architectures = config.model_config.hf_config.architectures or ()
     models = get_current_hardware_profile().flash_attn_npu_3_models
     if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
         return True
-    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
-        return False
-    # DFlash keeps the target model config while loading the draft.
+
     spec = config.speculative_config
-    if spec.method == "dspark":
-        return (
-            "Qwen3_5ForConditionalGeneration" in architectures
-            and backends.model_tag in ("backbone", "dspark_head")
-            and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
-        )
+    route = _QWEN_FA3_ROUTES.get(spec.method)
+    if FlashAttentionNpu3Model.QWEN not in models or route is None:
+        return False
+    draft_tag, draft_arch, targets = route
     return (
-        backends.model_tag in ("backbone", "dflash_head")
-        and spec.method == "dflash"
-        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+        model_tag in ("backbone", draft_tag)
+        and not targets.isdisjoint(architectures)
+        and draft_arch in (spec.draft_model_config.architectures or ())
     )
 
 
