@@ -754,7 +754,7 @@ jobs:
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
     runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 60
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -779,6 +779,8 @@ jobs:
           # default setup scans. (The tools input accepts only a tarball
           # path/URL, "linked" or "nightly" - not a bare version number.)
           tools: linked
+          ram: 3072
+          threads: 2
 
       - name: Perform CodeQL analysis
         if: matrix.language != 'none'
@@ -790,6 +792,9 @@ jobs:
           # SARIF, failing this step. The gate works off the local output
           # instead; default setup keeps covering main on push/schedule.
           upload: never
+          upload-database: false
+          ram: 3072
+          threads: 2
 
       # Run the gate script from the base commit, like revert_waiver.py and
       # codeowner_gate.py in this workflow: the script deciding whether the PR
