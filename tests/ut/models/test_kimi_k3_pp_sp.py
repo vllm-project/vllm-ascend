@@ -89,7 +89,6 @@ def config(tp=2, pp=2, dp=1, ep=True, architecture="KimiLinearForCausalLM"):
 class BaseModel(nn.Module):
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
     _aux_slot_base_cached = 0
-    _aux_upstream_total_cached = 0
 
     def _cache_aux_pp_layout(self):
         # Upstream EagleModelMixin caches post-layer aux slots with <= start;
@@ -97,20 +96,12 @@ class BaseModel(nn.Module):
         pp = _pp_group()
         if not pp.is_first_rank:
             self._aux_slot_base_cached = bisect_right(self.aux_hidden_state_layers, self.start_layer)
-        if pp.is_last_rank:
-            self._aux_upstream_total_cached = self._aux_slot_base_cached
 
     def pack_local_aux_hidden_states(self, aux_hidden_states):
-        # v0.34.0 carries the cumulative aux payload through the PP tensors.
         if not aux_hidden_states:
             return {}
         base = self._aux_slot_base_cached
         return {f"{self.AUX_HIDDEN_STATE_KEY}{base + i}": t for i, t in enumerate(aux_hidden_states)}
-
-    def collect_remote_aux_hidden_states(self, intermediate_tensors):
-        if self._aux_upstream_total_cached == 0:
-            return []
-        return [intermediate_tensors[f"{self.AUX_HIDDEN_STATE_KEY}{i}"] for i in range(self._aux_upstream_total_cached)]
 
     def _maybe_add_hidden_state(self, states, layer_idx, hidden, residual):
         if layer_idx in self.aux_hidden_state_layers:
@@ -260,14 +251,12 @@ def runtime(monkeypatch):
         "cdiv": lambda a, b: (a + b - 1) // b,
         "_use_attn_res_prefill_cache": lambda: False,
         "envs": SimpleNamespace(VLLM_MOE_SKIP_PADDING=True),
+        "logger": logging.getLogger(__name__),
         "is_forward_context_available": lambda: True,
         "get_forward_context": lambda: context.forward,
         "get_pp_group": lambda: context.pp,
         "get_tensor_model_parallel_world_size": lambda: context.tp,
         "get_tensor_model_parallel_rank": lambda: context.rank,
-        # BaseModel models the cumulative release protocol, so the module
-        # takes its v0.34.0 path. The native fixture installs the real check.
-        "vllm_version_is": lambda _target: True,
         "spec_decode_needs_target_embed": lambda _: False,
     }
     # Transport and sharding use the repository implementations, including
@@ -423,26 +412,15 @@ def native_aux_runtime(runtime, monkeypatch):
     from vllm.model_executor.models.interfaces import EagleModelMixin
     from vllm.v1.worker.gpu.pp_utils import PPHandler
 
-    from vllm_ascend.utils import vllm_version_is
-
     namespace, context = runtime
-    # Exercise the installed ABI, so the module must see the real version.
-    namespace["vllm_version_is"] = vllm_version_is
 
     class NativeBase(BaseModel, EagleModelMixin):
         _cache_aux_pp_layout = EagleModelMixin._cache_aux_pp_layout
         _set_aux_hidden_state_layers = EagleModelMixin._set_aux_hidden_state_layers
         pack_local_aux_hidden_states = EagleModelMixin.pack_local_aux_hidden_states
-        # Bind the installed collector explicitly: BaseModel's stub shadows it
-        # through the MRO. main returns [] (the runner merges the upstream
-        # states); v0.34.0 returns the relayed upstream slots on the last rank.
-        collect_remote_aux_hidden_states = EagleModelMixin.collect_remote_aux_hidden_states
+        aux_hidden_state_slot_keys = EagleModelMixin.aux_hidden_state_slot_keys
         AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
 
-    # vLLM main exposes the slot-key contract; v0.34.0 relays the cumulative
-    # payload through the mixin's collect_remote_aux_hidden_states instead.
-    if hasattr(EagleModelMixin, "aux_hidden_state_slot_keys"):
-        NativeBase.aux_hidden_state_slot_keys = EagleModelMixin.aux_hidden_state_slot_keys
     namespace.update(BaseModel=NativeBase)
     load_definitions(
         "vllm_ascend/models/kimi_k3/kimi_k3.py",
@@ -478,12 +456,9 @@ def native_aux_runtime(runtime, monkeypatch):
         output = forward(self, input_ids, positions, intermediate_tensors, inputs_embeds)
         if not context.pp.is_last_rank:
             return PPHandler.relay_aux_hidden_states(handler, intermediate_tensors, output)
-        if hasattr(PPHandler, "add_upstream_aux_hidden_states"):
-            # vLLM main merges the earlier stages' slots in the runner.
-            return PPHandler.add_upstream_aux_hidden_states(handler, intermediate_tensors, output)
-        # v0.34.0 already collects them through the model's forward.
-        return output
+        return PPHandler.add_upstream_aux_hidden_states(handler, intermediate_tensors, output)
 
+    namespace["uses_native_pp_handler"] = True
     model_cls.forward = forward_with_runner
     return namespace, context
 
@@ -536,11 +511,8 @@ def test_pipeline_shards_match_unsplit_model(runtime, materialized, sp, tp, num_
                 buffers = model.make_empty_intermediate_tensors(capacity, dtype, "cpu")
                 assert buffers.tensors.keys() == intermediate.tensors.keys()
                 assert model._aux_slot_base_cached == len(intermediate.tensors) - 2
-                if context.pp.is_last_rank and namespace["vllm_version_is"]("0.34.0"):
-                    # v0.34.0's mixin totals the upstream slots on the last rank;
-                    # main merges the upstream slots in the runner instead, so
-                    # BaseModel's zero placeholder must not be asserted there.
-                    assert model._aux_upstream_total_cached == len(intermediate.tensors) - 2
+                received_keys = [f"{model.AUX_HIDDEN_STATE_KEY}{i}" for i in range(model._aux_slot_base_cached)]
+                assert all(key in intermediate.tensors for key in received_keys)
                 # Boundary tensors are full-sequence replicas under the
                 # stage-boundary gather contract.
                 for tensor in intermediate.tensors.values():
@@ -560,7 +532,10 @@ def test_pipeline_shards_match_unsplit_model(runtime, materialized, sp, tp, num_
             else:
                 assert not context.forward.is_padding.any()
             if context.pp.is_last_rank:
-                return output
+                if intermediate is None or namespace.get("uses_native_pp_handler", False):
+                    return output
+                hidden, local_aux = output if isinstance(output, tuple) else (output, [])
+                return hidden, [intermediate[key] for key in received_keys] + local_aux
             if intermediate is not None:
                 # The runner relays the received upstream slots into the
                 # outgoing payload (PPHandler.relay_aux_hidden_states); the
@@ -608,17 +583,18 @@ def build_aux_model(runtime, stage, spec_config):
     return namespace["AscendKimiLinearModel"](vllm_config=cfg)
 
 
-@pytest.mark.parametrize("stage", range(4))
 @pytest.mark.parametrize(
-    "draft_type,draft_arch,materialized",
+    "stage,draft_type,draft_arch,enabled",
     [
-        ("qwen3", "DSparkDraftModel", True),
-        ("qwen3", "Qwen3DSparkModel", True),
-        ("kimi_k3", "K3DSparkModel", False),
-        (None, None, False),
+        (0, "qwen3", "DSparkDraftModel", False),
+        (1, "speculators", "Qwen3DSparkModel", True),
+        (2, "k3_dspark", "K3DSparkModel", False),
+        (3, "k3_dspark", "K3DSparkModel", True),
+        (3, None, None, True),
     ],
 )
-def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, materialized):
+def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, draft_arch, enabled):
+    runtime[0]["envs"].VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = enabled
     spec_config = (
         SimpleNamespace(
             method="dspark",
@@ -630,7 +606,7 @@ def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, dra
         else None
     )
     model = build_aux_model(runtime, stage, spec_config)
-    assert model.dspark_aux_capture_materialized is materialized
+    assert model.dspark_aux_capture_materialized is (enabled and spec_config is not None)
     assert model.use_sequence_parallel is True
 
 
@@ -645,10 +621,15 @@ def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, dra
 )
 def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream, share_embed, materialized, owns_embed):
     from vllm.distributed import parallel_state
+    from vllm.model_executor.model_loader import utils as model_loader_utils
     from vllm.model_executor.models.utils import spec_decode_needs_target_embed
 
     namespace, context = runtime
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: context.pp)
+    monkeypatch.setattr(
+        model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=not share_embed)
+    )
+    namespace["envs"].VLLM_KIMI_K3_AUX_ATTN_RES_STREAM = not materialized
     namespace["spec_decode_needs_target_embed"] = spec_decode_needs_target_embed
     draft_hf = SimpleNamespace()
     if stream is not None:
@@ -710,7 +691,7 @@ def test_draft_mapper_reuses_upstream_rules(owns_embed):
     assert (selected is mapper) is not owns_embed
 
 
-def initialize_pp_cpu_count_sync(runner):
+def initialize_pp_cpu_count_sync(runner, scheduled_tokens):
     tree = ast.parse((ROOT / "vllm_ascend/worker/v2/model_runner.py").read_text())
     runner_cls = next(node for node in tree.body if getattr(node, "name", None) == "NPUModelRunner")
     assert isinstance(runner_cls, ast.ClassDef)
@@ -724,7 +705,11 @@ def initialize_pp_cpu_count_sync(runner):
             isinstance(target, ast.Attribute) and target.attr == "sync_spec_pp_cpu_counts" for target in node.targets
         )
     )
-    exec(compile(ast.Module(body=[assignment], type_ignores=[]), "model_runner.py", "exec"), {"self": runner})
+    namespace: dict[str, Any] = {
+        "self": runner,
+        "vllm_config": SimpleNamespace(num_scheduled_spec_tokens=scheduled_tokens),
+    }
+    exec(compile(ast.Module(body=[assignment], type_ignores=[]), "model_runner.py", "exec"), namespace)
 
 
 @pytest.mark.parametrize(
@@ -740,16 +725,15 @@ def initialize_pp_cpu_count_sync(runner):
         "Qwen3ForCausalLM",
     ],
 )
-@pytest.mark.parametrize("use_pp,num_speculative_steps", [(False, 0), (False, 7), (True, 0), (True, 7)])
-def test_pp_cpu_count_sync_is_scoped(architecture, use_pp, num_speculative_steps):
+@pytest.mark.parametrize("use_pp,scheduled_tokens", [(False, 0), (False, 7), (True, 0), (True, 7)])
+def test_pp_cpu_count_sync_is_scoped(architecture, use_pp, scheduled_tokens):
+    # Context-only workers configure a draft width but schedule zero tokens.
     runner = SimpleNamespace(
-        use_pp=use_pp,
-        num_speculative_steps=num_speculative_steps,
-        model_config=SimpleNamespace(architecture=architecture),
+        use_pp=use_pp, model_config=SimpleNamespace(architecture=architecture), num_speculative_steps=7
     )
-    initialize_pp_cpu_count_sync(runner)
+    initialize_pp_cpu_count_sync(runner, scheduled_tokens)
     enabled = architecture.startswith("Kimi") or architecture == "Qwen3_5ForConditionalGeneration"
-    assert runner.sync_spec_pp_cpu_counts is (enabled and use_pp and num_speculative_steps > 0)
+    assert runner.sync_spec_pp_cpu_counts is (enabled and use_pp and scheduled_tokens > 0)
 
 
 @pytest.mark.parametrize("architecture", ["KimiK3ForCausalLM", "DeepseekV4ForCausalLM"])
@@ -816,15 +800,14 @@ def test_host_positions_after_rejection_or_chunk(
     runner.use_pp = use_pp
     runner.is_last_pp_rank = not use_pp
     runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
-    runner.num_speculative_steps = num_speculative_steps
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
     )
-    initialize_pp_cpu_count_sync(runner)
+    initialize_pp_cpu_count_sync(runner, num_speculative_steps)
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r": 0},
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([19])),
-        num_computed_tokens_cpu=torch.tensor([35]),
+        num_computed_tokens_np=np.array([35], dtype=np.int32),
     )
     runner.num_computed_tokens_cpu = torch.tensor([35])
     runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: events.append("wait"))

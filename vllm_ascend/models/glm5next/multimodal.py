@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash vision tower and multimodal processor."""
 
+import math
 from collections.abc import Mapping
 from functools import cached_property, partial
 from typing import Any
@@ -32,6 +33,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.glm4_1v import (
+    _MAX_FRAMES_PER_VIDEO,
     Glm4vMultiModalProcessor,
     Glm4vProcessingInfo,
 )
@@ -45,13 +47,15 @@ from vllm.model_executor.models.vision import (
 )
 from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.multimodal.inputs import MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import DictEmbeddingItems, ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate, PromptUpdateDetails
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.glm5next.processor import Glm5NextProcessorKwargs
+
+_VISION_ROPE_MAX_POSITION = 8192
 
 
 def _requires_2d_nz_input(layer: nn.Module) -> bool:
@@ -410,7 +414,7 @@ class Glm5NextVisionTransformer(nn.Module):
         head_dim = self.hidden_size // self.num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=8192,
+            max_position=_VISION_ROPE_MAX_POSITION,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -637,7 +641,8 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def _glm5_next_hf_processor(self):
         from vllm_ascend.models.glm5next.processor import Glm5NextProcessor
 
-        return Glm5NextProcessor.from_pretrained(self.ctx.model_config.model)
+        config = self.ctx.model_config
+        return Glm5NextProcessor.from_pretrained(config.model, revision=config.revision, tokenizer=self.ctx.tokenizer)
 
     def get_hf_processor(self, **kwargs: object):
         return self._glm5_next_hf_processor
@@ -653,6 +658,20 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             proc.temporal_patch_size,
         )
 
+    def get_max_image_tokens(self) -> int:
+        # Only the token limit controls image resizing. Keep the pixel budget
+        # used to construct dummy inputs separate from encoder cache sizing.
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        images = kwargs.get("images_kwargs") or {}
+        max_tokens = images.get("max_image_tokens", kwargs.get("max_image_tokens"))
+        if max_tokens is None and kwargs.get("max_pixels") is None:
+            return super().get_max_image_tokens()
+
+        proc = self.get_image_processor()
+        if max_tokens is not None and images.get("do_resize", kwargs.get("do_resize", proc.do_resize)):
+            return int(max_tokens)
+        return proc.max_image_tokens
+
     def _get_image_max_pixels(self) -> int:
         mm_kwargs = self.ctx.get_merged_mm_kwargs({})
         if (override := mm_kwargs.get("max_pixels")) is not None:
@@ -665,10 +684,48 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             return int(override)
         return self._processor_pixel_budget(self.get_hf_processor().video_processor)[1]
 
+    def get_image_size_with_most_features(self) -> ImageSize:
+        # A square probe leaves valid tokens unused, e.g. 89 x 89 instead of 80 x 100.
+        proc = self.get_image_processor()
+        factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
+        cells = max(1, self._get_image_max_pixels() // (proc.temporal_patch_size * factor**2))
+        # Both patch axes must fit the vision rotary cache. For prime budgets
+        # the only exact factorization may be too wide, so maximize usable area.
+        limit = _VISION_ROPE_MAX_POSITION // (proc.merge_size * proc.patch_expand_factor)
+        best_width = best_height = 1
+        for height in range(min(math.isqrt(cells), limit), 0, -1):
+            width = min(cells // height, limit)
+            if width * height > best_width * best_height:
+                best_width, best_height = width, height
+                if width * height == cells:
+                    break
+        return ImageSize(width=best_width * factor, height=best_height * factor)
+
+    def _get_max_video_frames(self, max_tokens: int) -> int:
+        proc = self.get_image_processor()
+        step = proc.temporal_patch_size
+        factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
+        max_pixels = self._get_video_max_pixels()
+        # Every temporal group needs at least one aligned spatial cell.
+        max_frames = min(
+            _MAX_FRAMES_PER_VIDEO, max_pixels // factor**2, max_tokens * step // proc.patch_expand_factor**2
+        )
+        width, height = self.get_image_size_with_most_features()
+        best_frames, best_tokens = step, 0
+        for frames in range(step, max_frames + 1, step):
+            _, tokens = self._get_vision_info(
+                image_width=width, image_height=height, num_frames=frames, max_image_pixels=max_pixels
+            )
+            if best_tokens < tokens <= max_tokens:
+                best_frames, best_tokens = frames, tokens
+                if tokens == max_tokens:
+                    break
+        return best_frames
+
     def _get_video_second_idx_glm46v(
         self,
         metadata: dict[str, Any],
-        total_frames: int,
+        total_frames: int | None,
         *,
         video_kwargs: Mapping[str, Any] | None = None,
     ) -> list[int]:
@@ -681,17 +738,18 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             raise ValueError("Video metadata must contain a finite, positive fps.")
 
         if not metadata.get("do_sample_frames", True):
-            frame_indices = [int(index) for index in metadata.get("frames_indices", [])]
-            num_frames = total_frames
-            if len(frame_indices) != num_frames:
+            indices = metadata.get("frames_indices")
+            if indices is None or (total_frames is not None and len(indices) != total_frames):
                 raise ValueError("Pre-sampled video frames and frame indices must have the same length.")
+            frame_indices = [int(index) for index in indices]
+            num_frames = len(frame_indices)
         else:
             # BaseVideoProcessor.preprocess fills omitted kwargs from the
             # processor before calling sample_frames. Match that resolution,
             # including an explicitly supplied fps=None / target_fps pair.
             sampling_kwargs = {
                 key: video_kwargs.get(key, getattr(video_processor, key, None))
-                for key in ("fps", "target_fps", "max_frames")
+                for key in ("fps", "target_fps", "max_frames", "max_frame_count_dynamic")
             }
             frame_indices = video_processor.sample_frames(
                 VideoMetadata(**{key: value for key, value in metadata.items() if key != "do_sample_frames"}),
@@ -724,11 +782,14 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         frame_token = hf_processor.image_token_id
         tokenizer = self.get_tokenizer()
         placeholder = [config.video_start_token_id]
+        timestamp_tokens: dict[int, list[int]] = {}
         for timestamp in timestamps:
             placeholder.append(config.image_start_token_id)
             placeholder.extend([frame_token] * tokens_per_frame)
             placeholder.append(config.image_end_token_id)
-            placeholder.extend(tokenizer.encode(f"{timestamp:.1f} seconds", add_special_tokens=False))
+            if timestamp not in timestamp_tokens:
+                timestamp_tokens[timestamp] = tokenizer.encode(f"{timestamp:.1f} seconds", add_special_tokens=False)
+            placeholder.extend(timestamp_tokens[timestamp])
         placeholder.append(config.video_end_token_id)
         return placeholder
 
@@ -797,6 +858,21 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
     prompt-update machinery. Video updates carry request-local sampling
     parameters; image updates retain the inherited behavior."""
 
+    def _with_video_timestamps(self, processed, mm_items, metadata_overrides=None):
+        if not metadata_overrides or "timestamps" in processed:
+            return super()._with_video_timestamps(processed, mm_items, metadata_overrides)
+
+        timestamps = []
+        for i, sampled in enumerate(metadata_overrides):
+            video, metadata = mm_items["video"].get(i)
+            # Only HF sampling pairs a full-length video with a shorter index list.
+            if sampled is not None and metadata.get("do_sample_frames", True):
+                timestamps.append(self.info._get_video_second_idx_glm46v(sampled, None))
+            else:
+                timestamps.append(self.info._video_timestamps(video, metadata))
+        processed["timestamps"] = timestamps
+        return processed
+
     def _get_prompt_updates(
         self,
         mm_items: MultiModalDataItems,
@@ -804,7 +880,9 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> list[PromptUpdate]:
         updates = super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
-        if "video" not in mm_items:
+        # Precomputed video inputs carry timestamps instead of raw frames.
+        # Keep the parent replacement that expands those timestamps directly.
+        if "video" not in mm_items or isinstance(mm_items["video"], DictEmbeddingItems):
             return list(updates)
         hf_processor = self.info.get_hf_processor()
         # Resolve flat and videos_kwargs overrides exactly as the pixel path

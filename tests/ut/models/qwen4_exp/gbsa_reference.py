@@ -15,6 +15,8 @@ def reference_prepare(
     token_to_req: torch.Tensor,
     block_table: torch.Tensor,
     num_kv_heads: int,
+    *,
+    sort_complete_groups: bool = True,
 ) -> tuple[torch.Tensor, ...]:
     sparse_width = compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS
     row_requests = token_to_req.long()
@@ -41,6 +43,13 @@ def reference_prepare(
     order = torch.argsort((~valid).to(torch.int32), dim=1, stable=True)
     sparse_idx = sparse_idx.gather(1, order)
     full_sparse_count = valid.sum(dim=1).to(torch.int32)
+    if sort_complete_groups and sparse_width > 16:
+        # The sorter runs when the padded tile has at least 32 lanes.
+        sparse_idx = torch.where(valid.gather(1, order), sparse_idx, torch.iinfo(torch.int32).max)
+        sparse_idx = sparse_idx.sort(dim=1).values
+        sparse_idx = torch.where(
+            torch.arange(sparse_width, device=compact_indices.device) < full_sparse_count[:, None], sparse_idx, -1
+        )
 
     sparse_count = full_sparse_count
     sparse_idx = sparse_idx.unsqueeze(0).expand(num_kv_heads, -1, -1).contiguous()

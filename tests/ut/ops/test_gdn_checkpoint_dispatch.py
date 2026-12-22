@@ -9,7 +9,6 @@ import torch
 
 from vllm_ascend.ops import gdn_checkpoint
 from vllm_ascend.ops.triton.fla import chunk
-from vllm_ascend.utils import vllm_version_is
 
 
 def chunk_metadata():
@@ -112,9 +111,28 @@ def test_boundary_policy(transfer, drop, lookahead, expected):
         speculative_config=None if drop is None else SimpleNamespace(use_eagle_block_drop=lambda: drop),
         num_hash_lookahead_tokens=lookahead,
     )
-    assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is (
-        expected if vllm_version_is("0.34.0") else not transfer
+    assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is not transfer
+
+
+def test_initialize_gdn_checkpoints(monkeypatch):
+    config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
+    monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
+    layer = torch.nn.Module()
+    layer.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        kv_transfer_config=None,
     )
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.conv_kernel_size = 4
+
+    gdn_checkpoint.initialize_gdn_checkpoints(layer)
+
+    assert layer._ascend_internal_checkpoint_enabled
+    assert layer._checkpoint_alignment == 64
+    assert layer._checkpoint_exporter.state_len == 3
 
 
 def test_workspace_sharing_and_fallback():
