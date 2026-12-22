@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from vllm.lora.request import LoRARequest, _TensorLoRARequest
+from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 
 from vllm_ascend.lora import moe_dp
 from vllm_ascend.lora.moe_dp import MoELoRACoordinator, lora_ids_to_slots, lora_slots_to_ids
@@ -74,13 +75,31 @@ def test_coordinator_is_disabled_without_cross_dp_expert_lora(dp_size, has_conte
     get_group.assert_not_called()
 
 
+def test_cross_dp_rejects_manager_that_unloads_adapters_on_empty_requests():
+    model = torch.nn.Linear(2, 2)
+    wrapper = Mock(spec=[])
+    model._ascend_moe_lora_context = SimpleNamespace(punica_wrapper=wrapper)
+    manager = object.__new__(WorkerLoRAManager)
+    manager.device = torch.device("cpu")
+    manager._adapter_manager = SimpleNamespace(lora_slots=2)
+    with (
+        patch.object(moe_dp, "get_ep_group") as get_group,
+        pytest.raises(TypeError, match="LRUCacheWorkerLoRAManager"),
+    ):
+        MoELoRACoordinator.from_model(model, manager, dp_size=2)
+    get_group.assert_not_called()
+    assert not hasattr(wrapper, "moe_lora_slot_ids")
+
+
 def test_coordinator_binds_existing_contexts_without_wrapper_type_dependency():
     wrapper = Mock()
     other_wrapper = Mock()
     model = torch.nn.Sequential(*(torch.nn.Linear(2, 2) for _ in range(3)))
     for layer, punica in zip(model, [wrapper, wrapper, other_wrapper]):
         layer._ascend_moe_lora_context = SimpleNamespace(punica_wrapper=punica)
-    manager = ExpertAdapterManager(0)
+    manager = object.__new__(LRUCacheWorkerLoRAManager)
+    manager.device = torch.device("cpu")
+    manager._adapter_manager = SimpleNamespace(lora_slots=2)
     with patch.object(moe_dp, "get_ep_group", return_value=SimpleNamespace(cpu_group="cpu")):
         coordinator = MoELoRACoordinator.from_model(model, manager, dp_size=2)
     assert coordinator is not None

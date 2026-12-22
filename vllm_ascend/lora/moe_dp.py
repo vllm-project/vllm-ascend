@@ -18,10 +18,10 @@ import torch
 import torch.distributed as dist
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.lora.request import LoRARequest, _TensorLoRARequest
+from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 
 if TYPE_CHECKING:
     from vllm.lora.layers import LoRAMapping
-    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
@@ -74,7 +74,7 @@ class MoELoRACoordinator:
     def from_model(
         cls,
         model: torch.nn.Module,
-        worker_manager: LRUCacheWorkerLoRAManager,
+        worker_manager: WorkerLoRAManager,
         *,
         dp_size: int,
     ) -> MoELoRACoordinator | None:
@@ -89,6 +89,13 @@ class MoELoRACoordinator:
         }
         if not wrappers:
             return None
+        # Mapping-only updates pass an empty request set. The base manager
+        # would evict all adapters, including those needed by remote tokens.
+        if not isinstance(worker_manager, LRUCacheWorkerLoRAManager):
+            raise TypeError(
+                "Cross-DP MoE LoRA requires LRUCacheWorkerLoRAManager to preserve resident adapters "
+                f"during mapping updates, got {type(worker_manager).__name__}."
+            )
         # EP's CPU group spans all ranks sharing experts, including flattened
         # MoE-TP execution without expert parallelism.
         return cls(worker_manager, list(wrappers), get_ep_group().cpu_group)
