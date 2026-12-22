@@ -10,9 +10,15 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
@@ -60,7 +66,9 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
     reserved = [t for t in device_tensors if isinstance(t, AlignedKVCacheTensor)]
     if not reserved:
         if any(
-            getattr(get_group_layout(g), "requires_aligned_device_slab", False) for g in kv_cache_config.kv_cache_groups
+            getattr(spec, "requires_aligned_device_slab", False)
+            for g in kv_cache_config.kv_cache_groups
+            for spec in g.kv_cache_specs.values()
         ):
             raise RuntimeError("HiSparse AscendStore device views require a slab alignment reservation.")
         return []
@@ -182,7 +190,7 @@ def get_hisparse_indexer_specs(
     """Collect the Ascend indexer specs keyed by layer."""
     indexer_specs = {}
     for group in kv_cache_config.kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
+        for name, spec in group.kv_cache_specs.items():
             if isinstance(spec, AscendSFAIndexerCacheSpec):
                 indexer_specs[name] = spec
 
@@ -325,10 +333,14 @@ def _bind_dspark_views(
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     for group in kv_cache_config.kv_cache_groups:
-        if not getattr(group, "draft_prefix_only", False) or group.host_resident:
+        if (
+            not getattr(group, "draft_prefix_only", False)
+            or group.host_resident
+            or not issubclass(group.manager_cls, SlidingWindowManager)
+        ):
             continue
-        for name, spec in get_group_layer_layouts(group).items():
-            if not isinstance(spec, SlidingWindowSpec) or spec.dtype != torch.bfloat16:
+        for name, spec in group.kv_cache_specs.items():
+            if not isinstance(spec, AttentionSpec) or spec.dtype != torch.bfloat16:
                 continue
             layer = forward_context.get(name)
             backend = layer.get_attn_backend() if layer is not None else None

@@ -197,7 +197,6 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     export HCCL_BUFFSIZE=400
     export HCCL_INTRA_ROCE_ENABLE=0
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4"

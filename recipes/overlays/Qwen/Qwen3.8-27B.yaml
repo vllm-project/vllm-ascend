@@ -8,7 +8,7 @@ meta:
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-19
+  date_updated: 2026-12-22
   hardware:
     ascend_910b: verified
     ascend_910c: supported
@@ -531,19 +531,20 @@ presets:
           TASK_QUEUE_ENABLE: '2'
         remove_args:
         - --compilation-config
+        - --dtype
         args:
         - --max-num-batched-tokens
-        - '66000'
+        - '16384'
         - --max-num-seqs
-        - '8'
+        - '32'
         - --enforce-eager
         - --gpu-memory-utilization
         - '0.9'
         json_args:
           --additional-config:
             enable_flashcomm1: true
-          --kv-transfer-config: &mooncake_v1
-            kv_connector: MooncakeConnectorV1
+          --kv-transfer-config: &mooncake_v2
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config: &id013
               prefill:
@@ -595,7 +596,7 @@ presets:
           --compilation-config:
             cudagraph_mode: FULL_DECODE_ONLY
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config: *id013
             kv_port: '58080'
@@ -676,7 +677,9 @@ presets:
         args:
         - --enforce-eager
         json_args:
-          --kv-transfer-config: *mooncake_v1
+          --additional-config:
+            enable_flashcomm1: true
+          --kv-transfer-config: *mooncake_v2
         instances:
         - engine_id: '3'
           args:
@@ -714,81 +717,18 @@ presets:
         args:
         - --port
         - '10000'
+        - --max-num-batched-tokens
+        - '512'
         - --max-num-seqs
-        - '64'
+        - '32'
         json_args:
           --additional-config:
             scheduler_config:
               recompute_scheduler_enable: true
           --compilation-config:
             cudagraph_mode: FULL_DECODE_ONLY
-            cudagraph_capture_sizes:
-            - 4
-            - 8
-            - 12
-            - 16
-            - 20
-            - 24
-            - 28
-            - 32
-            - 36
-            - 40
-            - 44
-            - 48
-            - 52
-            - 56
-            - 60
-            - 64
-            - 68
-            - 72
-            - 76
-            - 80
-            - 84
-            - 88
-            - 92
-            - 96
-            - 100
-            - 104
-            - 108
-            - 112
-            - 116
-            - 120
-            - 124
-            - 128
-            - 132
-            - 136
-            - 140
-            - 144
-            - 148
-            - 152
-            - 156
-            - 160
-            - 164
-            - 168
-            - 172
-            - 176
-            - 180
-            - 184
-            - 188
-            - 192
-            - 196
-            - 200
-            - 204
-            - 208
-            - 212
-            - 216
-            - 220
-            - 224
-            - 228
-            - 232
-            - 236
-            - 240
-            - 244
-            - 248
-            - 252
-            - 256
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config: *id013
             kv_port: '58080'
@@ -896,7 +836,7 @@ presets:
     router_port: 8080
     description: >-
       Measured 1P1D on one A2 host (2026-12-19): Prefill TP2 on NPU 0-1 (port 18081),
-      Decode TP2 on NPU 4-5 (port 18188); MooncakeConnectorV1 kv ports 58010/58180 with
+      Decode TP2 on NPU 4-5 (port 18188); MooncakeConnectorV2 kv ports 58010/58180 with
       engine_id 0/100; both roles keep prefix caching and qwen3_5_mtp x4 MTP.
       Run both roles on the same host: set PREFILL_NODE_1 and DECODE_NODE_1 to
       that host's service IP.
@@ -935,6 +875,7 @@ presets:
         parallelism: tp
         remove_args:
         - --compilation-config
+        - --dtype
         remove_env:
         - HCCL_OP_EXPANSION_MODE
         env:
@@ -945,9 +886,9 @@ presets:
         - --max-model-len
         - '131072'
         - --max-num-batched-tokens
-        - '262144'
+        - '16384'
         - --max-num-seqs
-        - '1'
+        - '32'
         - --gpu-memory-utilization
         - '0.90'
         - --enforce-eager
@@ -956,7 +897,7 @@ presets:
             enable_cpu_binding: true
             gdn_prefill_backend: fla_npu
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_producer
             kv_port: '58010'
@@ -994,7 +935,7 @@ presets:
             enable_cpu_binding: true
             recompute_scheduler_enable: true
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_consumer
             kv_port: '58180'
@@ -1043,8 +984,8 @@ guide_sections:
       --data-parallel-size 1 \
       --tensor-parallel-size 2 \
       --max-model-len 131072 \
-      --max-num-batched-tokens 262144 \
-      --max-num-seqs 1 \
+      --max-num-batched-tokens 16384 \
+      --max-num-seqs 32 \
       --gpu-memory-utilization 0.90 \
       --enforce-eager \
       --enable-prefix-caching \
@@ -1053,14 +994,13 @@ guide_sections:
       --async-scheduling \
       --allowed-local-media-path / \
       --quantization ascend \
-      --dtype bfloat16 \
       --mm-processor-cache-gb 0 \
       --mm-encoder-tp-mode data \
       --mm-processor-cache-type shm \
       --additional-config '{"enable_cpu_binding":true,"gdn_prefill_backend":"fla_npu"}' \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV1", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "0", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "0", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
     ```
 
     #### Decode role — run on every decode node
@@ -1106,7 +1046,7 @@ guide_sections:
       --additional-config '{"enable_cpu_binding":true,"recompute_scheduler_enable":true}' \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV1", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58180", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58180", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
     ```
 
     #### Router — single client entry in front of the pools
@@ -1156,7 +1096,7 @@ guide_sections:
 
     ### Single-host disaggregation
 
-    Choose the named preset with Ascend Router and MooncakeConnectorV1.
+    Choose the named preset with Ascend Router and MooncakeConnectorV2.
     The page counts each worker as a node. Run all workers on one host,
     set all proxy backend addresses to `127.0.0.1` and unset `ftp_proxy`,
     `http_proxy` and `https_proxy` in each shell. Follow the runbook to

@@ -1,0 +1,17 @@
+pr: 21014
+entries:
+  - category: feature
+    text: >-
+      Added Mistral Large 4 on Ascend 950 (A5) with Model Runner V2.
+      Supported checkpoints include native FP8 and ModelSlim MXFP8 and MXFP4.
+      Deployments can use DSpARK speculative decoding, prefill/decode
+      disaggregation, and expert parallel load balancing with zero redundant experts.
+    model: mistral-large-4
+    hardware: [Ascend 950]
+  - category: performance
+    text: >-
+      Mistral Large 4 supports FlashComm1 sequence parallelism. Eligible decode
+      batches use fused MLA and indexer query preparation automatically, with
+      MLA key rotation fusion available in full decode graphs.
+    model: mistral-large-4
+    hardware: [Ascend 950]

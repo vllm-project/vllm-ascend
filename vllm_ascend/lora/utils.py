@@ -1,5 +1,5 @@
 import torch
-import vllm
+import vllm.lora.utils
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import LoRAConfig

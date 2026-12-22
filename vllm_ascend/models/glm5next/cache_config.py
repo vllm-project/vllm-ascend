@@ -156,7 +156,12 @@ def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> dict[
     aligned: dict[str, KVCacheSpec] = {}
     for name, spec in kv_cache_spec.items():
         if _is_glm5_next_main_spec(spec) or isinstance(spec, MambaSpec):
-            aligned[name] = replace(spec, page_size_padded=main_page_size)
+            is_ascend_mla = isinstance(spec, AscendMLAAttentionSpec)
+            if is_ascend_mla:
+                # NoPE shares slots with KDA and advances by the physical page stride.
+                aligned[name] = replace(spec, page_size_padded=main_page_size, contiguous_cache_components=False)
+            else:
+                aligned[name] = replace(spec, page_size_padded=main_page_size)
         elif _is_glm5_next_indexer_spec(spec) or _is_glm5_next_tail_spec(spec):
             aligned[name] = replace(spec, page_size_padded=small_page_size)
         else:
