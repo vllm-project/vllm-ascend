@@ -188,6 +188,8 @@ class HardwareCapability(Enum):
     MC2_HIERARCHY_COMM = auto()
     # Pass TP group/rank metadata required by the newer MoE dispatch/combine ABI.
     MOE_DISPATCH_EXTRA_ARGS = auto()
+    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
+    MHC_DELIVERED = auto()
     # Pass shared-expert, expert-scale, quant-mode, and output-dtype metadata to MoE dispatch.
     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
     # Route DeepSeek-V4 vision and hash rows through the fused
@@ -225,6 +227,8 @@ class HardwareCapability(Enum):
     STANDARD_MAMBA_PATCH = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
+    # Route MX SwiGLU+quant through the CANN-delivered cann_ops_nn.swiglu_group_quant operator.
+    SWIGLU_GROUP_QUANT_DELIVERED = auto()
     # Hardware support for TileLang kernels. Check package availability separately.
     SUPPORT_TILELANG = auto()
     # Use the Triton batch-memcpy kernel for Mamba state copies.
@@ -652,9 +656,11 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
+                    HardwareCapability.MHC_DELIVERED,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,
+                    HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED,
                 }
             ),
         ),

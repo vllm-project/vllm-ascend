@@ -79,6 +79,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
@@ -293,6 +294,8 @@ class Glm5NextMoE(nn.Module):
 
 
 class Glm5NextDecoderLayer(nn.Module):
+    _use_delivered_mhc: bool = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -387,6 +390,7 @@ class Glm5NextDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self._fuse_mhc_dense_norm_quant = not self._mlp_is_moe and vllm_config.lora_config is None
 
+        self._use_delivered_mhc = False
         if self.mhc and not is_mtp_layer:
             # mhc config
             self.mhc_num_residual_streams = config.hc_mult
@@ -394,6 +398,7 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_eps = config.hc_eps
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
+            self._use_delivered_mhc = get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED)
 
             n = config.hc_mult
             d_model = n * self.hidden_size
@@ -544,16 +549,33 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_eps: float = 0.0,
         norm_linear: MergedColumnParallelLinear | None = None,
     ):
-        layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
-            x,
-            hc_fn,
-            hc_scale,
-            hc_base,
-            self.n,
-            self.mhc_sinkhorn_iterations,
-            self.rms_norm_eps,
-            self.hc_eps,
-        )
+        if self._use_delivered_mhc:
+            import cann_ops_transformer  # noqa: F401
+
+            layer_input, post_mix, res_mix = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                self.n,
+                self.mhc_sinkhorn_iterations,
+                self.hc_eps,
+                self.rms_norm_eps,
+                False,
+                None,
+            )[:3]
+            res_mix = res_mix.unflatten(-1, (self.n, self.n))
+        else:
+            layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                self.n,
+                self.mhc_sinkhorn_iterations,
+                self.rms_norm_eps,
+                self.hc_eps,
+            )
         # HcPre uses 2 * sigmoid for post mixing; retain the model's scale.
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
@@ -568,6 +590,10 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
+        if self._use_delivered_mhc:
+            import cann_ops_transformer  # noqa: F401
+
+            return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post.squeeze(-1))
         return torch.ops._C_ascend.npu_hc_post(
             x.unsqueeze(0), residual.unsqueeze(0), post.squeeze(-1).unsqueeze(0), comb.unsqueeze(0)
         ).squeeze(0)
@@ -600,6 +626,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
+    _use_delivered_mhc: bool = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -610,6 +637,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
         self.device = current_platform.device_type
+        self._use_delivered_mhc = get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED)
 
         self.is_v32 = config.index_topk is not None
         if self.is_v32:
@@ -702,12 +730,17 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if post is None:
             return hidden_states
         assert residual is not None and comb is not None
-        completed = torch.ops._C_ascend.npu_hc_post(
-            hidden_states.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.squeeze(-1).unsqueeze(0),
-            comb.unsqueeze(0),
-        ).squeeze(0)
+        if self._use_delivered_mhc:
+            import cann_ops_transformer  # noqa: F401
+
+            completed = torch.ops.cann_ops_transformer.mhc_post(residual, comb, hidden_states, post.squeeze(-1))
+        else:
+            completed = torch.ops._C_ascend.npu_hc_post(
+                hidden_states.unsqueeze(0),
+                residual.unsqueeze(0),
+                post.squeeze(-1).unsqueeze(0),
+                comb.unsqueeze(0),
+            ).squeeze(0)
         return hc_contract(completed, self.config.hc_mult)
 
     def make_empty_intermediate_tensors(
