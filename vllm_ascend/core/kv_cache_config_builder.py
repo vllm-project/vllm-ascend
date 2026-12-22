@@ -23,7 +23,8 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -35,7 +36,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.dflash_prefix_cache import enable_dflash_prefix_hits
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -51,6 +51,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_shared_backing_layers,
     may_override_num_blocks,
 )
+from vllm_ascend.core.single_type_kv_cache_manager import AscendDFlashSlidingWindowManager
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
@@ -252,7 +253,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
             elif speculative is not None and speculative.method == "dflash":
-                groups = enable_dflash_prefix_hits(vllm_config, groups)
+                groups = _enable_dflash_prefix_hits(vllm_config, groups)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -447,6 +448,27 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
                 manager_config=AscendStoreHiSparseResidentManager.config(),
             )
     return groups
+
+
+def _enable_dflash_prefix_hits(config: VllmConfig, groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
+    """Opt in after page unification, without changing the planner's groups."""
+    cache = config.cache_config
+    unit = cache.prefix_match_unit
+    if (
+        DFlashSlidingWindowManager.supports_fine_grained_hash_lookup
+        or unit != 64
+        or not cache.enable_prefix_caching
+        or config.parallel_config.decode_context_parallel_size != 1
+        or not any(is_mamba_prefix_caching_group(group) for group in groups)
+    ):
+        return groups
+
+    return [
+        replace(group, manager_config=replace(group.manager_config, manager_cls=AscendDFlashSlidingWindowManager))
+        if group.manager_cls is DFlashSlidingWindowManager and group.prefix_cacheable and group.block_size > unit
+        else group
+        for group in groups
+    ]
 
 
 def _annotate_dspark_groups(groups, layer_configs):

@@ -9,7 +9,7 @@ import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 
-from vllm_ascend.core.dflash_prefix_cache import AscendDFlashSlidingWindowManager
+from vllm_ascend.core.single_type_kv_cache_manager import AscendDFlashSlidingWindowManager
 
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
