@@ -288,8 +288,66 @@ vllm serve Qwen/Qwen3-8B \
 
 #### MTP
 
-Set `method` to `mtp`. For a target with built-in MTP weights, omit `model`
-from the speculative config.
+Set `method` to `mtp`, or to the model-specific method shown in the model
+tutorial (for example, `qwen3_5_mtp` for some Qwen3.5/3.8 models or
+`deepseek_mtp` for GLM models). For a target with built-in MTP weights, omit
+`model` from the speculative config.
+
+##### MTP Model Support
+
+MTP support depends on the model, checkpoint, and hardware. Check the [model support matrix](../support_matrix/supported_models.md) and the linked model tutorial for details; in the matrix MTP column, `✅` means supported, a number is the validated `num_speculative_tokens` value, `🟡` means unverified, and `❌` means unsupported.
+
+Models with verified MTP support:
+
+| Model | 950DT Products | A2/A3 | Atlas 300I Duo |
+| --- | --- | --- | --- |
+| [Dots3 Note](../../tutorials/models/Dots3-Note.md) | | 3 | |
+| [GLM-5.3](../../tutorials/models/GLM5.2.md) | ✅ | 5 | |
+| [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md) | 5 | 3 | |
+| [Qwen3.5-Dense](../../tutorials/models/Qwen3.5-Dense.md) | | | 1 |
+| [Qwen3.5-397B-A17B](../../tutorials/models/Qwen3.5-397B-A17B.md) | 3 | 3 | |
+| [Qwen3.5-27B](../../tutorials/models/Qwen3.5-27B-Qwen3.6-27B.md) | | 3 | 1 |
+| [Qwen3.6-27B](../../tutorials/models/Qwen3.5-27B-Qwen3.6-27B.md) | 3 | 3 | 1 |
+| [Qwen3.6-35B-A3B](../../tutorials/models/Qwen3.6-35B-A3B.md) | 3 | 3 | 1 |
+| [Qwen3.8-27B](../../tutorials/models/Qwen3.8-27B.md) | 3 | 3 | 1 |
+| [Qwen3.8-2.4T-A95B](../../tutorials/models/Qwen3.8-2.4T-A95B.md) | | 1 | |
+| [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md) | 3 | 3 | |
+| [Qwen4-35B-A3B](../../tutorials/models/Qwen4-35B-A3B.md) | 3 | 3 | |
+| [Step-5-Preview](../../tutorials/models/Step-5-Preview.md) | 3 | | |
+
+Models without MTP support:
+
+| Model | Hardware |
+| --- | --- |
+| [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | 950DT Products |
+| [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | 950DT Products |
+| [Hy4-Flash](../../tutorials/models/HY4-Flash.md) | 950DT Products |
+| [Kimi-K3](../../tutorials/models/Kimi-K3.md) | 950DT Products, A2/A3 |
+| [MiniMax-M3](../../tutorials/models/MiniMax-M3.md) | 950DT Products, A2/A3 |
+| [MiniMax-M3.1-Flash](../../tutorials/models/MiniMax-M3.1-Flash.md) | 950DT Products, A2/A3 |
+
+Models whose MTP support is unverified (`🟡`):
+
+| Model | Hardware |
+| --- | --- |
+| [Cohere-Transcribe](../../tutorials/models/Cohere-Transcribe.md) | A2/A3 |
+| [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | A2/A3 |
+| [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | A2/A3 |
+| [DeepSeek-V4.1-Flash](../../tutorials/models/DeepSeek-V4.1-Flash.md) | 950DT Products, A2/A3 |
+| [Gemma4](../../tutorials/models/Gemma4.md) | A2/A3 |
+| [GLM-5.1](../../tutorials/models/GLM5.md) | 950DT Products, A2/A3 |
+| [GLM-5.2](../../tutorials/models/GLM5.2.md) | 950DT Products, A2/A3 |
+| [Hy4](../../tutorials/models/Hy4.md) | 950DT Products |
+| [Hy4-preview](../../tutorials/models/Hy4-preview.md) | A2/A3 |
+| [Kimi-K2.6](../../tutorials/models/Kimi-K2.6.md) | A2/A3 |
+| [Kimi-K3.1-Pro](../../tutorials/models/Kimi-K3.1-Pro.md) | 950DT Products, A2/A3 |
+| [Muse Glimmer 1.5 30B](../../tutorials/models/MuseGlimmer.md) | 950DT Products |
+| [Qwen3-Dense](../../tutorials/models/Qwen3-Dense.md) | A2/A3 |
+| [Qwen3-30B-A3B](../../tutorials/models/Qwen3-30B-A3B.md) | A2/A3 |
+| [Qwen3-VL](../../tutorials/models/Qwen-VL-Dense.md) | A2/A3 |
+| [Qwen3-VL-30B-A3B](../../tutorials/models/Qwen3-VL-30B-A3B-Instruct.md) | A2/A3 |
+
+Models not listed in these tables either have no MTP entry in the support matrix or are not listed there. The support matrix marks `GLM-5.1`, `Kimi-K2.6`, `Qwen3-30B-A3B`, and `Qwen3.5-27B` as unmaintained (`🔴`).
 
 **Offline inference**
 
