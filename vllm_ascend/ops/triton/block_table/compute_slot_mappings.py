@@ -42,12 +42,12 @@ def _compute_slot_mappings_kernel(
             tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < max_num_tokens)
         return
 
-    start_idx = tl.load(query_start_loc + batch_idx)
-    end_idx = tl.load(query_start_loc + batch_idx + 1)
     if HAS_SLOT_MAPPING_ENABLED:
         if not tl.load(slot_mapping_enabled + group_id):
             # Circular-buffer groups have state slots, not token-position
             # block tables. Do not index their rows using token positions.
+            start_idx = tl.load(query_start_loc + batch_idx)
+            end_idx = tl.load(query_start_loc + batch_idx + 1)
             for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
                 offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
                 tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < end_idx)
@@ -57,69 +57,15 @@ def _compute_slot_mappings_kernel(
     block_table_stride = tl.load(block_table_strides + group_id)
     kv_block_size = tl.load(block_sizes + group_id)
     req_state_idx = tl.load(idx_mapping + batch_idx)
+    # vLLM #56734: idx_mapping == -1 marks a dummy (or CUDA-graph padding)
+    # request that owns no blocks: never read its block-table row and emit
+    # PAD for its tokens.
+    is_real_req = req_state_idx >= 0
+    start_idx = tl.load(query_start_loc + batch_idx)
+    end_idx = tl.load(query_start_loc + batch_idx + 1)
+
     group_dcp_sharded = tl.load(dcp_sharded + group_id).to(tl.int1)
 
-    # Use the device-side length so long rows in a mixed batch keep wide tiles.
-    # The prefill lookup window also covers a shorter tile.
-    if CP_SIZE > 1 and TRITON_BLOCK_SIZE > 64:
-        if end_idx - start_idx <= 64:
-            _map_request(
-                start_idx,
-                end_idx,
-                pos,
-                slot_mapping_ptr,
-                block_table_ptr,
-                block_table_stride,
-                kv_block_size,
-                req_state_idx,
-                cp_rank,
-                group_dcp_sharded,
-                CP_SIZE,
-                CP_INTERLEAVE,
-                PAD_ID,
-                64,
-                BLOCK_TABLE_WINDOW_SIZE,
-            )
-            return
-    _map_request(
-        start_idx,
-        end_idx,
-        pos,
-        slot_mapping_ptr,
-        block_table_ptr,
-        block_table_stride,
-        kv_block_size,
-        req_state_idx,
-        cp_rank,
-        group_dcp_sharded,
-        CP_SIZE,
-        CP_INTERLEAVE,
-        PAD_ID,
-        TRITON_BLOCK_SIZE,
-        BLOCK_TABLE_WINDOW_SIZE,
-    )
-
-
-@triton.jit
-def _map_request(
-    start_idx,
-    end_idx,
-    pos,
-    slot_mapping_ptr,
-    block_table_ptr,
-    block_table_stride,
-    kv_block_size,
-    req_state_idx,
-    cp_rank,
-    group_dcp_sharded,
-    CP_SIZE: tl.constexpr,
-    CP_INTERLEAVE: tl.constexpr,
-    PAD_ID: tl.constexpr,
-    TRITON_BLOCK_SIZE: tl.constexpr,
-    BLOCK_TABLE_WINDOW_SIZE: tl.constexpr,
-):
-    # A dummy request must never read the block table, even for a nonempty row.
-    is_real_req = req_state_idx >= 0
     lane_offsets = tl.arange(0, TRITON_BLOCK_SIZE)
     block_table_offsets = tl.arange(0, BLOCK_TABLE_WINDOW_SIZE)
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
