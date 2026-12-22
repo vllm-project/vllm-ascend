@@ -28,10 +28,14 @@ memory on a single Ascend 950PR or 950DT.
   Support for additional quantization schemes is planned. All offloaded layers
   must share the same expert layout. Supported load formats are `auto`,
   `safetensors`, and `pt`.
+- Run the target model in eager mode or use decode-only graphs with
+  `mode=NONE` and `cudagraph_mode=FULL_DECODE_ONLY` in `--compilation-config`.
+  Compiled, piecewise, and mixed graphs are unsupported.
 - If you reuse an existing launch command, check for [incompatible options](#incompatible-options).
 - Speculative decoding is optional. Expert offload supports checkpoint-native
-  DeepSeek V4 DSpark and GLM-5.3-Flash MTP with eager drafting and fixed
-  verification. Only DSpark supports the optional expert pool.
+  DeepSeek V4 DSpark and GLM-5.3-Flash MTP. Both require eager drafting
+  (set `"enforce_eager": true` in `--speculative-config`) and fixed verification.
+  Only DSpark supports the optional expert pool.
 
 ## Feature Usage
 
