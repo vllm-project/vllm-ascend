@@ -22,10 +22,10 @@ class _SFA(KVTransform):
             return None
         fmt = self.source if producer else self.target
         if spec.cache_sparse_sfa_c8 != (fmt == "c8") or spec.cache_sparse_sfa_turboquant != (fmt == "tq4"):
-            raise ValueError(f"Expected {fmt} SFA cache for kv_transform")
+            return None
         rope = spec.qk_rope_head_dim
         if spec.kv_lora_rank != HEAD_DIM or not rope or spec.store_on_host:
-            raise ValueError("Unsupported SFA latent dimensions or host-resident cache")
+            return None
         layouts = {
             "bf16": (Plane(HEAD_DIM, torch.bfloat16), Plane(rope, torch.bfloat16)),
             "c8": (Plane(get_sfa_qsfa_packed_head_dim(HEAD_DIM, rope), torch.int8),),

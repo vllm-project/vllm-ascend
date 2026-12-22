@@ -10,7 +10,6 @@ import torch
 import torch_npu
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform import create_transform
@@ -63,7 +62,9 @@ def test_worker_conversion(monkeypatch, mode, push):
     backing = torch.full((8, *expected.shape[1:]), -1, dtype=torch.int8)
     dest = backing[::2]
     local, remote = (source, (dest,)) if push else ((dest,), source)
-    executor = runtime.TransformExecutor(create_transform(mode), producer=push)
+    transform = create_transform(mode)
+    assert transform is not None
+    executor = runtime.TransformExecutor(transform, producer=push)
     spec = make_spec(mode.split("_to_")[0 if push else 1])
     assert executor.bind("main", spec, local, 4)
     assert not executor.bind("indexer", object(), (), 4)
@@ -94,6 +95,7 @@ def test_worker_conversion(monkeypatch, mode, push):
     pp = SimpleNamespace(
         metadata_by_pcp_rank={0: SimpleNamespace(metadata_by_tp_rank={0: tp})},
         layer_name_to_index={"main": 0},
+        kv_transforms={"main": mode},
         num_blocks=4,
         layer_block_sizes=[2],
         block_size_scales=[[1] * len(remote)],
@@ -104,6 +106,7 @@ def test_worker_conversion(monkeypatch, mode, push):
         sender = MooncakePushConnectorWorker.__new__(MooncakePushConnectorWorker)
         sender.engine = SimpleNamespace(batch_transfer_sync_write=exchange)
         sender.transform_executor = executor
+        sender.transfer_metadata = SimpleNamespace(kv_transforms={"main": mode})
         sender._layer_indices = sender.layer_name_to_spec_index = {"main": 0}
         sender.kv_cache_specs = [spec]
         batch = SimpleNamespace(
@@ -114,44 +117,41 @@ def test_worker_conversion(monkeypatch, mode, push):
             requests=[SimpleNamespace(local_block_ids=np.array([3, 1]), remote_block_ids=np.array([1, 2]))],
         )
         assert sender._execute_layer_transfer(batch) is None
+        pp.kv_transforms.clear()
+        assert "mismatch" in sender._execute_layer_transfer(batch)
     else:
         recv = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
         recv.engine = SimpleNamespace(batch_transfer_sync_read=exchange)
         recv.transform_executor = executor
         recv.layer_names = ["main"]
-        recv._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, pp, {0: {(0, 0): [("req", [1, 2], [3, 1])]}})
+        recv.local_metadata = SimpleNamespace(kv_transforms={"main": mode})
+        recv.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(enable_fault_tolerance=False))
+        entries = {0: {(0, 0): [("req", [1, 2], [3, 1])]}}
+        recv._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, pp, entries)
+        pp.kv_transforms.clear()
+        with pytest.raises(RuntimeError, match="Mooncake KV transfer failed"):
+            recv._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, pp, entries)
     assert calls == [len(remote), len(remote)]
     torch.testing.assert_close(dest[[1, 2]], expected[[3, 1]])
     assert (dest[[0, 3]] == -1).all() and (backing[1::2] == -1).all()
 
 
 def test_pull_rejects_bad_pages_and_does_not_commit_failed_read():
-    with pytest.raises(ValueError, match="Unknown"):
-        create_transform("unknown")
-    executor = runtime.TransformExecutor(create_transform("c8_to_tq4"), producer=False)
+    assert create_transform("unknown") is None
+    transform = create_transform("c8_to_tq4")
+    assert transform is not None
+    executor = runtime.TransformExecutor(transform, producer=False)
     cache = torch.zeros(2, 2, 1, 386, dtype=torch.int8)
-    with pytest.raises(ValueError, match="Expected tq4"):
-        executor.bind("main", make_spec("c8"), (cache,), 2)
+    assert not executor.bind("main", make_spec("c8"), (cache,), 2)
     executor.bind("main", make_spec("tq4"), (cache,), 2)
     executor.allocate()
     io = Mock(return_value=-1)
     pp = SimpleNamespace(
         num_blocks=2, layer_block_sizes=[2], block_size_scales=[[1]], block_strides=[[1400]], block_lens=[[1312]]
     )
-    executor.transfer("main", [], [], pp, 0, [100], io)
+    assert executor.transfer("main", [], [], pp, 0, [100], io) == 0
     for src, dst in [([0], []), ([2], [0]), ([-1], [0]), ([0], [2])]:
-        with pytest.raises(ValueError):
-            executor.transfer("main", dst, src, pp, 0, [100], io)
+        assert executor.transfer("main", dst, src, pp, 0, [100], io) < 0
     io.assert_not_called()
-    with pytest.raises(RuntimeError, match="transfer failed"):
-        executor.transfer("main", [0], [1], pp, 0, [100], io)
+    assert executor.transfer("main", [0], [1], pp, 0, [100], io) < 0
     assert not cache.any()
-
-
-def test_handshake_rejects_one_sided_or_different_modes():
-    local = SimpleNamespace(layer_names=["main"], kv_transforms={"main": "c8_to_tq4"})
-    for modes in ({}, {"main": "bf16_to_tq4"}):
-        peer = SimpleNamespace(layer_names=["main"], kv_transforms=modes)
-        groups = SimpleNamespace(metadata_by_pp_rank={0: peer})
-        with pytest.raises(ValueError, match="kv_transform mismatch"):
-            MooncakeTransferMetadataGroups.validate_transforms(groups, local)

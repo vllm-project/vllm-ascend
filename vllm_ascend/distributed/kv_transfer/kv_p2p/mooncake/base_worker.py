@@ -328,6 +328,7 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
+    is_push_worker = False
     transform_executor: TransformExecutor | None = None
 
     @staticmethod
@@ -396,18 +397,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         extra = getattr(self.kv_transfer_config, "kv_connector_extra_config", None) or {}
         self.transform_name = extra.get("kv_transform") if isinstance(extra, dict) else None
         if self.transform_name is not None:
-            if (
-                self.kv_transfer_config.kv_connector != "MooncakeConnectorV2"
-                or extra.get("transfer_backend") == "memfabric"
-                or self.ascend_config.sparse_kv_offload_config.enabled
-                or self.pcp_size != 1
-                or self.dcp_size != 1
-                or getattr(kv_cache_config, "hisparse_host_num_blocks", None) is not None
-            ):
-                raise ValueError("kv_transform requires native MooncakeConnectorV2 with device caches and PCP=DCP=1")
-            self.transform_executor = TransformExecutor(
-                create_transform(self.transform_name), self.kv_transfer_config.is_kv_producer
-            )
+            transform = create_transform(self.transform_name)
+            if transform is None:
+                logger.warning("Ignoring unregistered Mooncake kv_transform %r", self.transform_name)
+            else:
+                self.transform_executor = TransformExecutor(transform, self.kv_transfer_config.is_kv_producer)
 
         logger.info("Initializing Mooncake worker %s", engine_id)
 
@@ -754,13 +748,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         kv_transforms: dict[str, str] = {}
-        if executor is not None:
-            if not executor.layers:
-                raise ValueError("kv_transform did not match any registered layers")
-            assert self.transform_name is not None
+        if executor is not None and executor.layers:
             kv_transforms = dict.fromkeys(executor.layers, self.transform_name)
-            # Only the side initiating physical I/O needs registered scratch.
-            if executor.producer == bool(self.kv_transfer_config.get_from_extra_config("use_layerwise", False)):
+            # The initiating worker owns scratch even when selected via an explicit connector name.
+            if executor.producer == self.is_push_worker:
                 buffer = executor.allocate()
                 register_regions.ptrs.append(buffer.data_ptr())
                 register_regions.lengths.append(buffer.numel())

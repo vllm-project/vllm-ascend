@@ -32,11 +32,10 @@ class KVTransform(ABC):
         """Convert a batch of token rows to one packed destination plane."""
 
 
-def create_transform(name: str) -> KVTransform:
+def create_transform(name: str) -> KVTransform | None:
     # Keep quantizers and device operators out of ordinary worker startup.
     from .sfa import BF16ToC8, BF16ToTQ4, C8ToTQ4
 
     registry: dict[str, type[KVTransform]] = {"c8_to_tq4": C8ToTQ4, "bf16_to_tq4": BF16ToTQ4, "bf16_to_c8": BF16ToC8}
-    if not isinstance(name, str) or name not in registry:
-        raise ValueError(f"Unknown Mooncake kv_transform {name!r}, expected one of {sorted(registry)}")
-    return registry[name]()
+    factory = registry.get(name) if isinstance(name, str) else None
+    return factory() if factory is not None else None

@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
+from functools import partial
 from typing import Any, TypeVar
 
 import msgspec
@@ -1411,23 +1412,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         session_id = f"{tp_metadata.local_ip}:{tp_metadata.te_rpc_port}"
         executor = self.transform_executor
-
-        def read(src, dst, lengths):
-            ret = batch_transfer_sync_read(self.engine, session_id, src, dst, lengths)
-            if ret < 0:
-                if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
-                    invalidate_cached_metadata(
-                        self.remote_metadata,
-                        metadata_snapshot.engine_id,
-                        metadata_snapshot,
-                        self.remote_metadata_lock,
-                    )
-                raise RuntimeError(
-                    "Mooncake KV transfer failed for remote "
-                    f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
-                )
-            return ret
-
+        ret = 0
         post_read_actions: list[Callable[[], None]] = []
         src_chunks: list[npt.NDArray[np.uint64]] = []
         dst_chunks: list[npt.NDArray[np.uint64]] = []
@@ -1437,19 +1422,27 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             # layouts. Only share block/address caches within one such layout.
             entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
             for layer_pair, entries in transfer_entries_by_layer.items():
-                if executor is not None and (name := self.layer_names[layer_pair[0]]) in executor.layers:
-                    remote_index = layer_pair[1]
-                    for _, local_ids, remote_ids in entries:
-                        executor.transfer(
-                            name,
-                            local_ids,
-                            remote_ids,
-                            remote_metadata,
-                            remote_index,
-                            tp_metadata.kv_caches_base_addr[remote_index],
-                            read,
-                        )
-                    continue
+                if executor is not None or remote_metadata.kv_transforms:
+                    name = self.layer_names[layer_pair[0]]
+                    if self.local_metadata.kv_transforms.get(name) != remote_metadata.kv_transforms.get(name):
+                        ret = -1
+                        continue
+                    if executor is not None and name in executor.layers:
+                        remote_index = layer_pair[1]
+                        read = partial(batch_transfer_sync_read, self.engine, session_id)
+                        for _, local_ids, remote_ids in entries:
+                            if ret < 0:
+                                break
+                            ret = executor.transfer(
+                                name,
+                                local_ids,
+                                remote_ids,
+                                remote_metadata,
+                                remote_index,
+                                tp_metadata.kv_caches_base_addr[remote_index],
+                                read,
+                            )
+                        continue
                 layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
                 entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
             for grouped_entries in entries_by_dcp_size.values():
@@ -1470,7 +1463,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     post_read_actions.append(post_read_action)
 
         src_addrs = concat_uint64_chunks(src_chunks)
-        if not src_addrs.size:
+        if not src_addrs.size and ret == 0:
             return
         dst_addrs = concat_uint64_chunks(dst_chunks)
         lengths = concat_uint64_chunks(length_chunks)
@@ -1483,7 +1476,20 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             }
         )
         transfer_start_time = time.perf_counter()
-        read(src_addrs, dst_addrs, lengths)
+        if ret == 0:
+            ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
+        if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
+                invalidate_cached_metadata(
+                    self.remote_metadata,
+                    metadata_snapshot.engine_id,
+                    metadata_snapshot,
+                    self.remote_metadata_lock,
+                )
+            raise RuntimeError(
+                "Mooncake KV transfer failed for remote "
+                f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
+            )
         for action in post_read_actions:
             action()
         transfer_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
@@ -1597,7 +1603,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
         transfer_metadata = self.decoder.decode(metadata_bytes)
         self._validate_remote_metadata(transfer_metadata, remote_engine_id)
-        transfer_metadata.validate_transforms(self.local_metadata)
         remote_tp_rank_groups, remote_layer_index_pairs = self._build_remote_transfer_layout(transfer_metadata)
         with self.remote_metadata_lock:
             self.remote_tp_rank_groups[remote_engine_id] = remote_tp_rank_groups

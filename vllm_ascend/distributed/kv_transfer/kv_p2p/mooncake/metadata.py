@@ -161,15 +161,6 @@ class MooncakeTransferMetadataGroups:
     use_kv_pp: bool
     metadata_by_pp_rank: dict[int, MooncakePPTransferMetadata]
 
-    def validate_transforms(self, local: MooncakeTransferMetadata) -> None:
-        """Match by layer name across PP stages before submitting any I/O."""
-        for pp in self.metadata_by_pp_rank.values():
-            if not pp.kv_transforms and not local.kv_transforms:
-                continue
-            for name in set(pp.layer_names).intersection(local.layer_names):
-                if pp.kv_transforms.get(name) != local.kv_transforms.get(name):
-                    raise ValueError(f"Mooncake kv_transform mismatch for {name}")
-
 
 @dataclass
 class ReqMeta:

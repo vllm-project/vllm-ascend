@@ -197,13 +197,14 @@ Push waits for each layer's cache-write event and converts on the producer
 before WRITE. For Pull, set `use_layerwise` to `false` on both peers. The
 consumer reads source-format pages into scratch space and converts them
 before reporting completion. Indexer pages retain the existing transfer path.
-The handshake checks the conversion mode by layer name. A failed conversion
-fails the transfer without retrying it as a raw copy.
+Workers match the advertised conversion mode by layer name before
+transferring a page. An unregistered mode logs a warning and leaves the
+ordinary transfer path in place.
 
-Use the same connector version, matching kernel block sizes, PCP=DCP=1 and
-device-resident caches on both sides. This path requires native Mooncake
-and contiguous token rows within each page. It does not support sparse host
-offload, HiSparse or mixed formats across main layers. The converting worker
+The converter binds compatible device pages with contiguous token rows
+and matching kernel block sizes. V2 handles rank selection and block mapping.
+Context parallelism, MemFabric, HiSparse and host offload combinations
+still need end-to-end validation. The converting worker
 registers one staging buffer for up to 4096 tokens plus alignment space
 outside the KV cache budget. Conversion runs on a separate stream and can
 compete with inference for compute and memory bandwidth.

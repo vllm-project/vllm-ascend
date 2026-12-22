@@ -48,7 +48,7 @@ class TransformExecutor:
         src, dst = layouts
         local, remote = (src, dst) if self.producer else (dst, src)
         if len(dst) != 1 or len(caches) != len(local) or not caches or caches[0].ndim != 4:
-            raise ValueError(f"Unexpected transform components for {name}")
+            return False
         pages, tokens = caches[0].shape[:2]
         if (
             num_blocks <= 0
@@ -57,7 +57,7 @@ class TransformExecutor:
             or pages % num_blocks
             or pages * tokens != num_blocks * spec.block_size
         ):
-            raise ValueError(f"Invalid transform page geometry for {name}")
+            return False
         for cache, plane in zip(caches, local):
             if (
                 cache.shape != (pages, tokens, 1, plane.width)
@@ -66,7 +66,7 @@ class TransformExecutor:
                 or cache.stride(0) < tokens * plane.width
                 or cache.device != caches[0].device
             ):
-                raise ValueError(f"Incompatible local transform layout for {name}")
+                return False
         self.layers[name] = _Layer(caches, remote, tokens)
         return True
 
@@ -89,7 +89,8 @@ class TransformExecutor:
         index: int,
         bases: list[int],
         submit: Transfer,
-    ) -> None:
+    ) -> int:
+        """Return the transport status, or a negative status for an unsafe page mapping."""
         layer = self.layers[name]
         tokens = layer.page_tokens
         sizes = [tokens * p.nbytes for p in layer.remote]
@@ -105,9 +106,9 @@ class TransformExecutor:
             or len(scales) != len(sizes)
             or len(local_ids) != len(remote_ids)
         ):
-            raise ValueError(f"Incompatible remote transform layout or block count for {name}")
+            return -1
         if len(local_ids) == 0:
-            return
+            return 0
         local = np.asarray(local_ids, dtype=np.int64)
         remote = np.asarray(remote_ids, dtype=np.int64)
         if (
@@ -116,27 +117,22 @@ class TransformExecutor:
             or remote.min() < 0
             or remote.max() >= peer.num_blocks * scales[0]
         ):
-            raise ValueError(f"Transform block outside registered cache for {name}")
+            return -1
         step = _CHUNK_TOKENS // tokens
         for start in range(0, len(local), step):
             end = start + step
             context = torch.npu.stream(self.stream) if self.stream is not None else nullcontext()
             with self.lock, torch.inference_mode(), context:
-                try:
-                    self._chunk(layer, local[start:end], remote[start:end], bases, strides, submit)
-                except Exception:
-                    # Even an exception must fence queued reads of the source
-                    # and writes to the destination before V2 releases pages.
-                    if self.stream is not None:
-                        self.stream.synchronize()
-                    raise
+                ret = self._chunk(layer, local[start:end], remote[start:end], bases, strides, submit)
+                if ret < 0:
+                    return ret
+        return 0
 
     def _chunk(self, layer, local, remote, bases, strides, submit):
         if self.buffer is None:
-            raise RuntimeError("Missing registered kv_transform staging buffer")
+            return -1
         count = len(local)
         tokens = count * layer.page_tokens
-        ids = torch.tensor(local, device=self.buffer.device)
         views = []
         staging, peer, lengths = [], [], []
         offset = 0
@@ -149,24 +145,31 @@ class TransformExecutor:
             peer.append(base + remote.astype(np.uint64) * stride)
             lengths.append(np.full(count, size, dtype=np.uint64))
 
-        if self.producer:
-            parts = [cache.index_select(0, ids).reshape(tokens, -1) for cache in layer.caches]
-            converted = self.transform.convert(*parts)
-            if converted.shape != views[0].shape or converted.dtype != views[0].dtype:
-                raise ValueError("Unexpected kv_transform output")
-            views[0].copy_(converted)
-            if self.stream is not None:
-                self.stream.synchronize()
-        src, dst = (staging, peer) if self.producer else (peer, staging)
-        ret = submit(np.concatenate(src), np.concatenate(dst), np.concatenate(lengths))
-        if ret < 0:
-            raise RuntimeError(f"Mooncake transform transfer failed with ret={ret}")
+        staging_addrs = np.concatenate(staging)
+        peer_addrs = np.concatenate(peer)
+        sizes = np.concatenate(lengths)
         if not self.producer:
-            (cache,) = layer.caches
-            converted = self.transform.convert(*views)
-            if converted.shape != (tokens, cache.shape[-1]) or converted.dtype != cache.dtype:
-                raise ValueError("Unexpected kv_transform output")
-            converted = converted.reshape(count, *cache.shape[1:])
-            cache.index_copy_(0, ids, converted)
+            ret = submit(peer_addrs, staging_addrs, sizes)
+            if ret < 0:
+                return ret
+
+        try:
+            ids = torch.tensor(local, device=self.buffer.device)
+            if self.producer:
+                parts = [cache.index_select(0, ids).reshape(tokens, -1) for cache in layer.caches]
+                converted = self.transform.convert(*parts)
+                if converted.shape != views[0].shape or converted.dtype != views[0].dtype:
+                    return -1
+                views[0].copy_(converted)
+            else:
+                (cache,) = layer.caches
+                converted = self.transform.convert(*views)
+                if converted.shape != (tokens, cache.shape[-1]) or converted.dtype != cache.dtype:
+                    return -1
+                cache.index_copy_(0, ids, converted.reshape(count, *cache.shape[1:]))
+        finally:
+            # Finish device work before WRITE or page release, including on failure.
             if self.stream is not None:
                 self.stream.synchronize()
+
+        return submit(staging_addrs, peer_addrs, sizes) if self.producer else 0
