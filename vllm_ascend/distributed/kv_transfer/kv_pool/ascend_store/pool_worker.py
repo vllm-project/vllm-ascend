@@ -775,13 +775,13 @@ class BaseKVPoolWorker(ABC):
         result = dict(kv_caches)
         copy_funcs = None
         for group in self.kv_cache_config.kv_cache_groups:
-            params = group.manager_config.params
-            has_spec_blocks = isinstance(params, MambaManager.Params) and params.num_speculative_blocks != 0
+            if not isinstance(params := group.manager_config.params, MambaManager.Params):
+                continue
+            if params.num_speculative_blocks != 0:
+                raise ValueError("RecoverSSM pooling requires zero speculative state blocks")
             for name, spec in group.kv_cache_specs.items():
                 if not isinstance(spec, MambaSpec):
                     continue
-                if has_spec_blocks:
-                    raise ValueError("RecoverSSM pooling requires zero speculative state blocks")
                 if copy_funcs is None:
                     mamba_groups = get_mamba_groups(self.kv_cache_config)
                     model_cls = get_model_cls(self.vllm_config.model_config)
