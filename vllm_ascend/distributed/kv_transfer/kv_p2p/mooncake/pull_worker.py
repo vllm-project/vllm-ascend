@@ -112,6 +112,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.layer_name_to_group_index = layer_name_to_group_index
         self.layer_name_to_spec_index = layer_name_to_spec_index
         self.local_metadata = local_metadata
+        self.nhd_layers = local_metadata.nhd_layers
 
         self.block_size = local_metadata.block_size
         self.layer_names = local_metadata.layer_names
@@ -514,6 +515,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_dcp_size: int,
     ) -> list[list[int]]:
         """Infer one matched layer's TP strategy and remote rank groups."""
+        self._validate_nhd_tp(self.layer_names[local_layer_index], remote_metadata, remote_tp_size)
         if isinstance(spec, MambaSpec):
             if getattr(spec, "tp_replicated", False):
                 # PLE keeps the complete state on every PCP/TP worker.
@@ -529,8 +531,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             local_num_kv_heads = remote_num_kv_heads = 1
             fixed_total_num_kv_heads = 1
         elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-            local_num_kv_heads = self.block_shapes[local_layer_index][0][0]
-            remote_num_kv_heads = remote_metadata.block_shapes[remote_layer_index][0][0]
+            local_axis = self.layer_names[local_layer_index] in getattr(self, "nhd_layers", ())
+            remote_axis = remote_metadata.layer_names[remote_layer_index] in getattr(remote_metadata, "nhd_layers", ())
+            local_num_kv_heads = self.block_shapes[local_layer_index][0][local_axis]
+            remote_num_kv_heads = remote_metadata.block_shapes[remote_layer_index][0][remote_axis]
         else:
             raise NotImplementedError(f"Mooncake pull has no TP grouping rule for KV cache spec {type(spec).__name__}")
 
@@ -1232,11 +1236,18 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             return block_transfer_ranges_by_request[key]
 
         remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        first_local, first_remote = next(iter(transfer_entries_by_layer))
+        nhd = self._validate_nhd_tp(self.layer_names[first_local], remote_metadata, remote_tp_size)
+        if nhd and (
+            self.layer_names[first_local] not in self.nhd_layers
+            or remote_metadata.layer_names[first_remote] not in remote_metadata.nhd_layers
+        ):
+            raise ValueError("Ordinary Mooncake NHD transfer requires matching P/D layouts")
         transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
             spec,
             (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
         )
-        if transfer_whole_block:
+        if transfer_whole_block or nhd:
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
                 local_base_addrs = self.kv_caches_base_addr[local_layer_index]
                 remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
@@ -1248,7 +1259,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 for cache_index, (local_base_addr, remote_base_addr) in enumerate(
                     zip(local_base_addrs, remote_base_addrs)
                 ):
-                    if is_circular_kv_cache_spec(spec):
+                    if is_circular_kv_cache_spec(spec) or nhd:
                         local_shape = self.block_shapes[local_layer_index][cache_index]
                         remote_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
                         if local_shape != remote_shape:

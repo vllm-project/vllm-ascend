@@ -650,8 +650,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         local_groups = self.pcp_size // local_dcp_size
         if self.pcp_rank // local_dcp_size != (rank[1] // remote_dcp_size) % local_groups:
             return None
-        local_heads = self.transfer_metadata.block_shapes[local_index][0][0]
-        remote_heads = pp.block_shapes[remote_index][0][0]
+        self._validate_nhd_tp(layer_name, pp, remote_size)
+        local_heads = self.transfer_metadata.block_shapes[local_index][0][layer_name in getattr(self, "nhd_layers", ())]
+        remote_heads = pp.block_shapes[remote_index][0][layer_name in getattr(pp, "nhd_layers", ())]
         totals = {heads * size for heads, size in ((local_heads, local_size), (remote_heads, remote_size)) if heads > 1}
         if len(totals) > 1:
             raise ValueError("Inconsistent P/D attention head counts")
@@ -896,6 +897,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         local_offset, remote_offset, heads = batch.partition
         whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
         local = self.transfer_metadata
+        local_nhd = batch.layer_name in getattr(self, "nhd_layers", ())
+        remote_nhd = batch.layer_name in getattr(pp, "nhd_layers", ())
+        if local_nhd or remote_nhd:
+            if local_nhd != remote_nhd:
+                raise ValueError("Ordinary Mooncake NHD transfer requires matching P/D layouts")
+            whole = True
+            local_offset = remote_offset = 0
+            heads = 1
         for req in batch.requests:
             if len(req.local_block_ids) != len(req.remote_block_ids):
                 raise ValueError("P/D block counts differ")

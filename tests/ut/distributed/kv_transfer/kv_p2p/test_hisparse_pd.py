@@ -260,7 +260,11 @@ def pull_layout(cls=_HiSparsePullThread):
     thread.block_strides = [[6]]
     peer = NS(kv_caches_base_addr=[[1000, 2000]])
     remote = NS(
-        block_lens=[[4, 2]], block_strides=[[4, 2]], metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: peer})}
+        layer_names=thread.layer_names,
+        nhd_layers=(),
+        block_lens=[[4, 2]],
+        block_strides=[[4, 2]],
+        metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: peer})},
     )
     return thread, remote
 
@@ -417,12 +421,18 @@ def test_pull_reads_split_mla_components_into_one_host_page():
 
 @pytest.mark.parametrize("api_mode", ["arrays", "list"])
 @pytest.mark.parametrize(
-    "tokens,first_head_bytes,second_head_bytes,qsa_heads",
-    [(2, 2, 1, None), (128, 512, 144, None), (128, 512, 512, 2)],
+    "tokens,first_head_bytes,second_head_bytes,qsa_heads,token_major",
+    [
+        (2, 2, 1, None, False),
+        (128, 512, 144, None, False),
+        (128, 512, 512, 2, False),
+        (128, 512, 512, 2, True),
+        (7, 8, 8, 5, True),
+    ],
 )
 @pytest.mark.parametrize("duplicate_page", [False, True])
 def test_pull_reorders_split_page_before_bucket_completes(
-    api_mode, tokens, first_head_bytes, second_head_bytes, qsa_heads, duplicate_page
+    api_mode, tokens, first_head_bytes, second_head_bytes, qsa_heads, token_major, duplicate_page
 ):
     thread, remote = pull_layout(_QSAHiSparsePullThread if qsa_heads else _HiSparsePullThread)
     heads = qsa_heads or 1
@@ -430,8 +440,8 @@ def test_pull_reorders_split_page_before_bucket_completes(
     shape = (2, tokens, heads, first_head_bytes + second_head_bytes)
     pages = np.random.default_rng(0).integers(256, size=shape, dtype=np.uint8)
     first, second = np.split(pages, [first_head_bytes], axis=-1)
-    first = first.swapaxes(1, 2).copy()
-    second = second.swapaxes(1, 2).copy()
+    first = first.copy() if token_major else first.swapaxes(1, 2).copy()
+    second = second.copy() if token_major else second.swapaxes(1, 2).copy()
     page_bytes = pages[0].nbytes
     # Leave a guard after each Host page to detect writes into inter-page padding.
     padding = b"\xa5" * 32
@@ -446,8 +456,10 @@ def test_pull_reorders_split_page_before_bucket_completes(
     if qsa_heads:
         spec = thread.kv_cache_specs[0]
         spec.num_kv_heads, spec.head_size, spec.dtype = qsa_heads, first_head_bytes // 2, torch.bfloat16
-        remote.block_shapes = [[(qsa_heads, tokens, spec.head_size)] * 2]
-        thread.tp_size = 2 // qsa_heads
+        shape = (tokens, qsa_heads, spec.head_size) if token_major else (qsa_heads, tokens, spec.head_size)
+        remote.block_shapes = [[shape] * 2]
+        remote.nhd_layers = tuple(remote.layer_names) if token_major else ()
+        thread.tp_size = 1
     remote.layer_dcp_sizes = [1]
     thread.block_size_scales = remote.block_size_scales = [[1]]
     peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
@@ -845,7 +857,7 @@ def _push_request(p_ids, d_ids, start, end):
     )
 
 
-def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d, *, scales=None):
+def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d, *, scales=None, nhd=False):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0
@@ -855,6 +867,8 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     worker.kv_cache_specs = [spec]
     worker.vllm_config = NS(model_config=NS())
     worker.transfer_metadata = NS(
+        layer_names=[layer],
+        nhd_layers=(layer,) if nhd else (),
         kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
         block_lens=[sizes_p],
         block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],
@@ -886,12 +900,14 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
 
 @pytest.mark.parametrize("heads", [1, 2, 4])
 @pytest.mark.parametrize("start,end", [(0, 8), (1, 7), (1, 3)])
-def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end):
+@pytest.mark.parametrize("nhd", [False, True])
+def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end, nhd):
     tokens, width, padding = 4, 2, 16
     spec = replace(make_full_spec(block_size=tokens), num_kv_heads=heads, head_size=1, head_size_v=1)
     # Reference data is token-major [page, token, head, component, byte].
     rows = np.random.default_rng(42).integers(256, size=(2, tokens, heads, 2, width), dtype=np.uint8)
-    planes = [rows[:, :, :, component].swapaxes(1, 2).copy() for component in range(2)]
+    planes = [rows[:, :, :, component] for component in range(2)]
+    planes = [plane.copy() if nhd else plane.swapaxes(1, 2).copy() for plane in planes]
     component_bytes = planes[0][0].nbytes
     page_bytes = rows[0].nbytes
     p_stride, d_stride = component_bytes + padding, page_bytes + padding
@@ -900,7 +916,7 @@ def test_qsa_push_interleaves_partial_kv_rows_in_host_page(heads, start, end):
     page_count = (end - 1) // tokens + 1
     req = _push_request(list(range(page_count)), [2, 0][:page_count], start, end)
     addresses = _push_addresses(
-        "main", spec, [req], src, [dst], [component_bytes] * 2, [page_bytes], [p_stride] * 2, [d_stride]
+        "main", spec, [req], src, [dst], [component_bytes] * 2, [page_bytes], [p_stride] * 2, [d_stride], nhd=nhd
     )
     for source, target, size in zip(*addresses, strict=True):
         ctypes.memmove(target, source, size)

@@ -62,6 +62,64 @@ def _flatten_chunks(
     )
 
 
+@pytest.mark.parametrize("heads", [2, 7])
+def test_equal_tp1_nhd_transfers_physical_pages_without_head_slicing(heads):
+    spec = make_full_spec(num_kv_heads=heads)
+    shape = (spec.block_size, heads, spec.head_size)
+    source = np.arange(4 * np.prod(shape), dtype=np.uint16).reshape((4, *shape))
+    destination = np.zeros_like(source)
+    size = source[0].nbytes
+    thread = make_thread()
+    thread.kv_cache_specs = [spec]
+    name = thread.layer_names[0]
+    thread.nhd_layers = (name,)
+    thread.block_shapes = [[shape]]
+    thread.block_lens = thread.block_strides = [[size]]
+    thread.kv_caches_base_addr = [[destination.ctypes.data]]
+    remote = replace(
+        make_pp_metadata(
+            block_shapes=[[shape]],
+            block_lens=[[size]],
+            block_strides=[[size]],
+            tp_base_addrs={0: [[source.ctypes.data]]},
+        ),
+        nhd_layers=(name,),
+    )
+    assert thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 1, 1) == [[0]]
+    for local_tp, remote_tp in [(1, heads), (heads, 1)]:
+        thread.tp_size = local_tp
+        with pytest.raises(ValueError, match="unequal TP requires HND"):
+            thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, remote_tp, 1)
+    thread.tp_size = 1
+    local, peer, lengths = [], [], []
+    thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [0, 2], [3, 1])]}, remote, local, peer, lengths
+    )
+    dst, src, sizes = _flatten_chunks(local, peer, lengths)
+    assert sizes == [size, size]
+    for target, origin, count in zip(dst, src, sizes, strict=True):
+        ctypes.memmove(target, origin, count)
+    np.testing.assert_array_equal(destination[[0, 2]], source[[3, 1]])
+    assert not destination[[1, 3]].any()
+
+
+def test_nhd_tp1_preserves_context_parallel_rank_groups():
+    thread = make_thread()
+    thread.pcp_size = thread.dcp_size = 2
+    name = thread.layer_names[0]
+    thread.nhd_layers = (name,)
+    spec = make_full_spec(num_kv_heads=7)
+    thread.block_shapes = [[(spec.block_size, spec.num_kv_heads, spec.head_size)]]
+    remote = replace(
+        make_pp_metadata(
+            layer_dcp_sizes=[thread.dcp_size],
+            block_shapes=thread.block_shapes,
+        ),
+        nhd_layers=(name,),
+    )
+    assert thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 2, 1, 2) == [[0, 1]]
+
+
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None

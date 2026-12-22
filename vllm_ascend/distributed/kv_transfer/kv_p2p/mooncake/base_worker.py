@@ -132,6 +132,17 @@ class MooncakeTransferAddressMixin:
     block_strides: list[list[int]]
     block_lens: list[list[int]]
 
+    def _validate_nhd_tp(
+        self, layer_name: str, remote_metadata: MooncakePPTransferMetadata, remote_tp_size: int
+    ) -> bool:
+        """Multi-head NHD pages can only be transferred whole between TP1 peers."""
+        local = getattr(self, "nhd_layers", ())
+        if layer_name not in local and layer_name not in getattr(remote_metadata, "nhd_layers", ()):
+            return False
+        if not self.tp_size == remote_tp_size == 1:
+            raise ValueError("Multi-head NHD requires P/D TP=1; unequal TP requires HND pages")
+        return True
+
     def _append_mamba_transfer_addresses(
         self,
         spec: MambaSpec,
@@ -499,9 +510,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
     @staticmethod
     def _get_transfer_block_shape(
-        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None
+        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None, *, tp_size: int | None = None
     ) -> tuple[int, ...]:
-        """Use the resolved head axis for HND and normalize byte-equivalent single-head NHD."""
+        """Preserve physical TP1 NHD pages; normalize only byte-equivalent single-head views."""
         shape = tuple(cache.shape[1:])
         if (
             not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
@@ -528,6 +539,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             raise ValueError(f"MooncakeConnector expects a three-dimensional GQA KV block, got {shape}.")
         # A scale page can have as many groups as heads. Use the layout to disambiguate,
         # but keep the byte-equivalent single-head NHD views handled below.
+        if heads > 1 and kv_cache_layout in ("BLNHC", "LBNHC", "NHD"):
+            if shape[1] != heads or tp_size != 1:
+                raise ValueError("MooncakeConnector multi-head NHD requires TP=1 and a matching head axis")
+            if not cache[0].is_contiguous() or cache.stride(0) < math.prod(shape):
+                raise ValueError("MooncakeConnector requires contiguous, non-overlapping NHD pages")
+            return shape
         if heads > 1 and kv_cache_layout in ("LBHNC", "HND", "BLHNC"):
             if shape[0] != heads:
                 raise ValueError(f"MooncakeConnector HND block shape {shape} does not match {heads} KV heads.")
@@ -626,6 +643,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_shapes_per_layer: list[list[tuple[int, ...]]] = []
         block_size_scales_per_layer: list[list[int]] = []
         indexer_replication_sizes: list[int] = []
+        nhd_layers: list[str] = []
         configured_layer_names: set[str] = set()
         # Prefer the allocator's resolved layout over the environment requested at startup.
         layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
@@ -702,7 +720,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache, layout_name)
+                        block_shape = self._get_transfer_block_shape(spec, cache, layout_name, tp_size=self.tp_size)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
@@ -710,6 +728,16 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_size_scales.append(tensor_num_blocks // self.num_blocks)
 
                 layer_names.append(layer_name)
+                if (
+                    isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
+                    and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
+                    and not is_circular_kv_cache_spec(spec)
+                    and spec.num_kv_heads > 1
+                    and layout_name in ("BLNHC", "LBNHC", "NHD")
+                    and block_shapes[0] == (caches[0].shape[1], spec.num_kv_heads, caches[0].shape[-1])
+                    and all(cache[0].is_contiguous() for cache in caches)
+                ):
+                    nhd_layers.append(layer_name)
                 layer_block_size = spec.block_size
                 if isinstance(spec, AscendSFAIndexerCacheSpec):
                     # Keep the scheduler span in the spec; publish rank-local tokens.
@@ -751,9 +779,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             dcp_sharded=layer_dcp_sharded,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
+            nhd_layers=tuple(nhd_layers),
         )
         self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata
+        self.nhd_layers = transfer_metadata.nhd_layers
         self.xfer_handshake_metadata = transfer_metadata
 
         logger.info(

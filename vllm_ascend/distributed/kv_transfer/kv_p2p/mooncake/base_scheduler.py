@@ -203,6 +203,7 @@ class MooncakeMetadataThread(threading.Thread):
                             "cp_kv_cache_interleave_size",
                             "hisparse_host_layers",
                             "hisparse_shared_host",
+                            "nhd_layers",
                         )
                         if getattr(worker_metadata, field_name) != getattr(reference, field_name)
                     ]
@@ -328,6 +329,7 @@ class MooncakeMetadataThread(threading.Thread):
 
             merged[pp_rank] = MooncakePPTransferMetadata(
                 hisparse_host_layers=reference.hisparse_host_layers,
+                nhd_layers=reference.nhd_layers,
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,

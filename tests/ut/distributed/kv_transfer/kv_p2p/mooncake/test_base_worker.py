@@ -355,6 +355,26 @@ def test_transfer_block_shape_rejects_unsupported_cache(heads, shape, step, erro
         MooncakeBaseConnectorWorker._get_transfer_block_shape(make_full_spec(num_kv_heads=heads), cache)
 
 
+@pytest.mark.parametrize("heads", [2, 7])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.uint8])
+def test_multi_head_nhd_keeps_physical_pages_and_requires_equal_tp1(heads, dtype):
+    spec = make_full_spec(num_kv_heads=heads)
+    cache = torch.empty((2, spec.block_size, heads, 8), dtype=dtype)
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.tp_size = 1
+    worker.nhd_layers = ("attention",)
+    for layout in ("BLNHC", "LBNHC", "NHD"):
+        assert worker._get_transfer_block_shape(spec, cache, layout, tp_size=1) == tuple(cache.shape[1:])
+        with pytest.raises(ValueError, match="requires TP=1"):
+            worker._get_transfer_block_shape(spec, cache, layout, tp_size=heads)
+    peer = SimpleNamespace(nhd_layers=("attention",))
+    assert worker._validate_nhd_tp("attention", peer, 1)
+    with pytest.raises(ValueError, match="unequal TP requires HND"):
+        worker._validate_nhd_tp("attention", peer, heads)
+    worker.nhd_layers = ()
+    assert not worker._validate_nhd_tp("attention", SimpleNamespace(nhd_layers=()), heads)
+
+
 @pytest.mark.parametrize(
     "shape",
     [
