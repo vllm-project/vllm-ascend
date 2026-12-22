@@ -2291,6 +2291,6 @@ A: TP size must divide the checkpoint's attention-head count. It also affects KD
 - **Q: How is DSpark enabled in PD separation?**
 A: Download the platform-specific DSpark checkpoint listed in [Section 3.1](#31-model-weight), and set `DRAFT_MODEL_PATH` on both Prefill and Decode nodes to its local directory. Use the role-specific `--speculative-config` shown in Sections 5.2, 5.3, or 5.4, keeping the same draft checkpoint and `num_speculative_tokens` on both sides. Prefill must retain `--enforce-eager`.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

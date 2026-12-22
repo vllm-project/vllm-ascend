@@ -329,13 +329,6 @@ msgid ""
 "and once against the matched release tag. |"
 msgstr "| `main2main` | 完整测试套件，分别针对已验证的 vLLM main 提交和匹配的 release 标签各运行一次。 |"
 
-msgid ""
-"| `ready-a5` | Adds the curated A5 tests to the run. On its own it does not "
-"start the recommended E2E suite. A5 capacity is limited, so this is opt-in. "
-"|"
-msgstr ""
-"| `ready-a5` | 将精选的 A5 测试加入本次运行。单独使用不会启动推荐的 E2E 套件。A5 资源有限，因此需要主动选择启用。 |"
-
 msgid "### Keep the pull request mergeable"
 msgstr "### 保持 pull request 可合并"
 
