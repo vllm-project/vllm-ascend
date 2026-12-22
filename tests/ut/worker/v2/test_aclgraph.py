@@ -147,6 +147,7 @@ def test_init_draft_decode_graph():
     set_prefill.assert_not_called()
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     ("query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
@@ -158,9 +159,13 @@ def test_init_draft_decode_graph():
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
-    monkeypatch, query_len, request_sizes, draft_quant_type, full_tokens
+    monkeypatch, query_len, request_sizes, draft_quant_type, full_tokens, enable_lora
 ):
     config = _graph_config()
+    if enable_lora:
+        config.lora_config = SimpleNamespace()
+        # All FULL descriptors can use AllGather, including mixed-quantization drafts.
+        full_tokens = {size * query_len for size in request_sizes}
     config.parallel_config.enable_expert_parallel = True
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8

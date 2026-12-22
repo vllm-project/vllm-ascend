@@ -35,6 +35,7 @@ from vllm_ascend.platform import (
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
+    _validate_full_graph_ep_lora,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
     _validate_target_dcp_config,
@@ -515,6 +516,42 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
         _validate_parallel_config(config)
+
+
+@pytest.mark.parametrize(
+    "tp,dp,pcp,sp,placement,mixed,shared_loras,error",
+    [
+        (2, 1, 1, False, "linear", False, False, None),
+        (1, 1, 1, False, "round_robin", False, False, None),
+        (2, 2, 1, True, "linear", False, False, "enable_flashcomm1"),
+        (1, 1, 2, False, "linear", False, False, "--prefill-context-parallel-size 1"),
+        (1, 2, 1, False, "round_robin", False, False, "--expert-placement-strategy linear"),
+        (2, 1, 1, False, "linear", True, False, "mix_placement"),
+        (2, 1, 1, False, "linear", False, True, "--enable-moe-shared-loras"),
+    ],
+)
+def test_full_graph_ep_lora_layout(tp, dp, pcp, sp, placement, mixed, shared_loras, error):
+    config = SimpleNamespace(
+        lora_config=SimpleNamespace(enable_moe_shared_loras=shared_loras),
+        model_config=SimpleNamespace(is_moe=True, enforce_eager=False),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
+            prefill_context_parallel_size=pcp,
+            use_sequence_parallel_moe=sp,
+            expert_placement_strategy=placement,
+        ),
+        compilation_config=SimpleNamespace(),
+    )
+    ascend_config = SimpleNamespace(mix_placement=mixed)
+    for mode in CUDAGraphMode:
+        config.compilation_config.cudagraph_mode = mode
+        if error and mode.has_full_cudagraphs():
+            with pytest.raises(ValueError, match=error):
+                _validate_full_graph_ep_lora(config, ascend_config)
+        else:
+            _validate_full_graph_ep_lora(config, ascend_config)
 
 
 def test_visible_device_id_to_physical_device_id():
