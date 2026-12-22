@@ -73,7 +73,7 @@ def test_execute_model_finalizes_deferred_routing_gather(dummy_run, record_eager
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.aux_output_connector = SimpleNamespace(_capturer=capturer)
     runner.model_state = SimpleNamespace(kvpp_is_dummy_run=False)
-    runner.vllm_config = MagicMock()
+    runner.vllm_config = MagicMock(speculative_config=None)
     runner.pcp_manager = None
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     runner.is_last_pp_rank = True
