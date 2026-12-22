@@ -2066,8 +2066,6 @@ class TestUpstreamConfigCompatibility(TestBase):
 
 
 class TestSparseSfaFp4HardwareValidation(TestBase):
-    """The packed FP4 SFA cache needs the FP8-optimized (A5) operator family."""
-
     def _config(self, enabled: bool):
         return AscendConfig(
             sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -2084,28 +2082,23 @@ class TestSparseSfaFp4HardwareValidation(TestBase):
         )
 
     def test_non_fp4_cache_dtype_accepts_any_hardware(self):
-        # A3 has no packed FP4 operator, but the check must stay inert for other
-        # cache dtypes, and a layout that the mode would reject must not be
-        # reported either.
         with patch(
-            "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A3),
         ):
             self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config(cache_dtype="auto"))
-        self._config(False)._validate_sparse_sfa_fp4_cache(
-            self._vllm_config(576, 64, dcp=2, cache_dtype="auto")
-        )
+        self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config(576, 64, dcp=2, cache_dtype="auto"))
 
     def test_fp4_without_sparse_sfa_model_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "requires a sparse-attention MLA model"):
             self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config())
 
+    @patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=object())
     @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
-    def test_a5_accepts_packed_fp4(self, _mock_profile):
-        # A 512-wide NoPE latent is the only layout the packed row can describe.
+    def test_a5_accepts_packed_fp4(self, _mock_profile, _mock_find_spec):
         self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config())
 
         for kwargs, err in (
@@ -2123,12 +2116,11 @@ class TestSparseSfaFp4HardwareValidation(TestBase):
             AscendDeviceType.A2,
             AscendDeviceType.A3,
             AscendDeviceType._310P,
-            AscendDeviceType.A6,
         ):
             with (
                 self.subTest(device=device),
                 patch(
-                    "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+                    "vllm_ascend.ascend_config.get_current_hardware_profile",
                     return_value=get_hardware_profile(device),
                 ),
                 self.assertRaisesRegex(NotImplementedError, "not supported by the current hardware profile"),
@@ -2707,6 +2699,27 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         config = init_ascend_config(vc)
 
         self.assertTrue(config.enable_sparse_sfa_c8)
+
+    @_clean_up
+    @patch(
+        "vllm_ascend.ascend_config.importlib.util.find_spec",
+        side_effect=lambda name, *args: object() if name == "cann_ops_transformer" else real_find_spec(name, *args),
+    )
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_sparse_sfa_fp4_is_derived_on_factory_path(self, mock_fix, mock_profile, mock_find_spec):
+        vc = VllmConfig()
+        vc.cache_config.cache_dtype = "fp4"
+        vc.model_config.use_mla = True
+        vc.model_config.hf_text_config = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=0, index_kpool=2)
+
+        config = init_ascend_config(vc)
+
+        self.assertTrue(config.enable_sparse_sfa_fp4)
+        self.assertTrue(config.uses_packed_sfa_main_cache)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

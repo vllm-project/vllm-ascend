@@ -527,6 +527,7 @@ class NPUPlatform(Platform):
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
         cache_dtype = vllm_config.cache_config.cache_dtype
+        # TODO: Remove the packed FP4 branch once v0.35.0 is no longer supported.
         packed_fp4_on_patch = cache_dtype == "fp4" and vllm_version_is("0.35.0")
         if (
             vllm_config.model_config.use_mla

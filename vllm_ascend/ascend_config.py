@@ -106,6 +106,11 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
+def _has_cann_ops_transformer() -> bool:
+    """Whether the ops-transformer package with the packed FP4 kernels is installed."""
+    return importlib.util.find_spec("cann_ops_transformer") is not None
+
+
 def validate_additional_config_bool(value: Any, path: str) -> bool:
     """Apply the same pydantic bool rules to values read before config init."""
     try:
@@ -1418,23 +1423,17 @@ class AscendConfig:
         if getattr(cache_config, "cache_dtype", None) != "fp4":
             return
         if not self.enable_sparse_sfa_fp4:
-            raise ValueError(
-                "--kv-cache-dtype fp4 requires a sparse-attention MLA model with an SFA or kpool indexer."
-            )
-        from vllm_ascend.device.hardware_profile import (
-            DeviceAdaptorFamily,
-            WeightFormat,
-            get_current_hardware_profile,
-        )
-
-        hardware_profile = get_current_hardware_profile()
-        if (
-            hardware_profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
-            or not hardware_profile.supports_weight_format(WeightFormat.FP4)
-        ):
+            raise ValueError("--kv-cache-dtype fp4 requires a sparse-attention MLA model with an SFA or kpool indexer.")
+        if not get_current_hardware_profile().supports(HardwareCapability.PACKED_FP4_SFA_CACHE):
             raise NotImplementedError(
                 "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
                 "the current hardware profile."
+            )
+        if not _has_cann_ops_transformer():
+            raise RuntimeError(
+                "--kv-cache-dtype fp4 requires the cann_ops_transformer package "
+                "(packed FP4 sparse MLA and kv_compress_epilog); install the "
+                "ops-transformer build matching the worker's CANN and torch_npu."
             )
 
         hf_text_config = vllm_config.model_config.hf_text_config
