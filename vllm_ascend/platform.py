@@ -2255,7 +2255,12 @@ def _disable_expandable_segments() -> None:
     updated_configs = ",".join(filtered_configs)
     if updated_configs != npu_alloc_configs:
         os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
-        logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
+        logger.warning(
+            "RL config changed PYTORCH_NPU_ALLOC_CONF from %r to %r "
+            "because expandable_segments conflicts with sleep mode.",
+            npu_alloc_configs,
+            updated_configs,
+        )
 
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:

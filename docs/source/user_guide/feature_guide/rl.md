@@ -35,9 +35,13 @@ vllm serve Qwen/Qwen3-0.6B \
     --additional-config '{"rl_config": {"enabled": true}}'
 ```
 
-The master switch applies the common RL defaults: it disables FRACTAL_NZ,
-enables the development endpoints, and removes `expandable_segments` from
-`PYTORCH_NPU_ALLOC_CONF`. The optional fields are:
+!!! warning "Check for conflicting settings before enabling RL mode"
+
+    RL mode forces `weight_nz_mode=0` for weight updates, enables development endpoints with `VLLM_SERVER_DEV_MODE=1`, and removes `expandable_segments` from `PYTORCH_NPU_ALLOC_CONF` for sleep mode. Enabling `enable_batch_invariant` also forces `VLLM_BATCH_INVARIANT=1`. Each change produces a warning.
+
+    Leave `expert_offload_config.enabled` disabled. Expert offload cannot rebuild its host weights and graphs during RL weight updates, so enabling both modes causes startup to fail.
+
+The following fields are optional.
 
 | Field | When to enable it |
 | --- | --- |
@@ -46,8 +50,8 @@ enables the development endpoints, and removes `expandable_segments` from
 | `enable_batch_invariant` | Enable batch-invariant kernels and deterministic communication settings |
 
 All optional fields default to `false` and are ignored unless `enabled` is
-`true`. See [Additional Configuration](../configuration/additional_config.md)
-for field definitions, prerequisites, and migration from legacy settings.
+`true`. See [Additional Configuration](../configuration/additional_config.md#rl_config)
+for override rules, prerequisites, and migration from legacy settings.
 
 ## Choose a deployment mode
 

@@ -457,9 +457,16 @@ class RlConfig:
         _disable_expandable_segments()
 
         if self.enable_batch_invariant:
-            os.environ["VLLM_BATCH_INVARIANT"] = "1"
+            self._enable_env_flag("VLLM_BATCH_INVARIANT")
 
-        os.environ["VLLM_SERVER_DEV_MODE"] = "1"
+        self._enable_env_flag("VLLM_SERVER_DEV_MODE")
+
+    @staticmethod
+    def _enable_env_flag(name: str) -> None:
+        previous = os.getenv(name)
+        if previous != "1":
+            os.environ[name] = "1"
+            logger.warning("RL config set %s=1 (previously %s).", name, "unset" if previous is None else repr(previous))
 
 
 @config(config=ConfigDict(frozen=True))
