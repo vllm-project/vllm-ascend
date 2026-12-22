@@ -24,6 +24,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
+from vllm.model_executor.utils import copy_weight_
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
@@ -1867,7 +1868,7 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
             shard_rank = self.tp_rank // self.num_kv_head_replicas
         loaded_weight = loaded_weight.narrow(output_dim, shard_rank * shard_size, shard_size)
         assert param_data.shape == loaded_weight.shape
-        param_data.copy_(loaded_weight)
+        copy_weight_(param_data, loaded_weight)
 
 
 class AscendMiniMaxM3IndexerLinear(AscendColumnParallelLinear):
@@ -1998,7 +1999,7 @@ class AscendMiniMaxM3IndexerLinear(AscendColumnParallelLinear):
             shard_rank = self.tp_rank // self.num_index_head_replicas
         loaded_weight = loaded_weight.narrow(output_dim, shard_rank * shard_size, shard_size)
         assert param_data.shape == loaded_weight.shape
-        param_data.copy_(loaded_weight)
+        copy_weight_(param_data, loaded_weight)
 
 
 def _quant_description_value(
