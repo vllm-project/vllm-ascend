@@ -7,7 +7,6 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list
 from vllm_ascend.ops.triton.qwen4_exp.moe_mxfp4 import pack_activation
@@ -33,14 +32,7 @@ class Qwen4ModelSlimMXFP4MoE(AscendW4A4MXFP4DynamicFusedMoEMethod):
 
     def __init__(self):
         super().__init__()
-        config = get_current_vllm_config()
-        self.use_ep = config.parallel_config.enable_expert_parallel
-        if self.use_ep and use_cann_megamoe(config):
-            raise ValueError("Qwen C4 ModelSlim experts require standard MC2. Set enable_fused_mc2=0.")
-
-    def get_fused_mc2_weights(self, layer):
-        # Fused dispatch + MLP would bypass both activation quantizers.
-        raise ValueError("Fused MC2 bypasses ModelSlim MXFP4. Set enable_fused_mc2=0.")
+        self.use_ep = get_current_vllm_config().parallel_config.enable_expert_parallel
 
     def _quant_hidden_states(self, hidden_states, dynamic_scale=None):
         if dynamic_scale is None:

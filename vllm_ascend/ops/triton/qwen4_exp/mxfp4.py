@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ModelSlim FA3 MXFP4 quantization for Qwen QSA."""
+"""ModelSlim FA3 MXFP4 quantization for Qwen QSA and routed experts."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -24,6 +24,8 @@ _KV_HEAD_DIMS = (192, 256)
 _CHANNELS_PER_SCALE = tl.constexpr(MX_GROUP_SIZE)
 _VALUES_PER_BYTE = tl.constexpr(MXFP4_VALUES_PER_BYTE)
 _E2M1_BITS = tl.constexpr(4)
+_FP32_EXPONENT_BIAS = tl.constexpr(127)
+_FP32_MANTISSA_BITS = tl.constexpr(23)
 
 
 def _mxfp4_grid(rows: int) -> tuple[int]:
@@ -56,6 +58,26 @@ def _e2m1_round_away(x):
 
 
 @triton.jit
+def _e2m1_moe_round_away(x):
+    # Keep the exponent and one fraction bit. Adding half a step to the
+    # magnitude before truncation sends exact ties away from zero.
+    SHIFT: tl.constexpr = _FP32_MANTISSA_BITS - 1
+    HALF_STEP: tl.constexpr = 1 << (SHIFT - 1)
+    SIGN: tl.constexpr = 1 << (_E2M1_BITS - 1)
+    FP32_BITS: tl.constexpr = 32
+    magnitude = tl.abs(x)
+    # Map [0, 1) to [1, 2) for the uniform 0.5 spacing of subnormals.
+    subnormal = magnitude < 1.0
+    biased = tl.where(subnormal, magnitude + 1.0, magnitude)
+    bits = biased.to(tl.int32, bitcast=True)
+    # Two codes per binade. In E2M1, 1.0 has code 2.
+    bias = tl.where(subnormal, 2 * _FP32_EXPONENT_BIAS, 2 * (_FP32_EXPONENT_BIAS - 1))
+    code = ((bits + HALF_STEP) >> SHIFT) - bias
+    sign = (x.to(tl.int32, bitcast=True) >> (FP32_BITS - _E2M1_BITS)) & SIGN
+    return (tl.minimum(code, SIGN - 1) | sign).to(tl.uint8)
+
+
+@triton.jit
 def _pack_mxfp4_values(x_even, x_odd, source_dtype: tl.constexpr, MOE: tl.constexpr):
     block_max = tl.max(tl.maximum(tl.abs(x_even), tl.abs(x_odd)), axis=1)
 
@@ -85,12 +107,14 @@ def _pack_mxfp4_values(x_even, x_odd, source_dtype: tl.constexpr, MOE: tl.conste
     # Construct the exact power of two. A rounded exp2 result can move an
     # E2M1 midpoint below its threshold on device.
     # FP32 and E8M0 use the same exponent bias.
-    EXPONENT_BIAS: tl.constexpr = 127
-    FP32_MANTISSA_BITS: tl.constexpr = 23
-    inverse_scale = ((EXPONENT_BIAS - exponent) << FP32_MANTISSA_BITS).to(tl.float32, bitcast=True)
-    low = _e2m1_round_away(x_even * inverse_scale[:, None])
-    high = _e2m1_round_away(x_odd * inverse_scale[:, None])
-    return low | (high << _E2M1_BITS), (exponent + EXPONENT_BIAS).to(tl.uint8)
+    inverse_scale = ((_FP32_EXPONENT_BIAS - exponent) << _FP32_MANTISSA_BITS).to(tl.float32, bitcast=True)
+    if MOE:
+        low = _e2m1_moe_round_away(x_even * inverse_scale[:, None])
+        high = _e2m1_moe_round_away(x_odd * inverse_scale[:, None])
+    else:
+        low = _e2m1_round_away(x_even * inverse_scale[:, None])
+        high = _e2m1_round_away(x_odd * inverse_scale[:, None])
+    return low | (high << _E2M1_BITS), (exponent + _FP32_EXPONENT_BIAS).to(tl.uint8)
 
 
 @triton.jit

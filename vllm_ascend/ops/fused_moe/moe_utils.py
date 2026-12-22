@@ -166,6 +166,18 @@ def supports_cann_mega_moe_mixed_int_shared() -> bool:
     return required <= keyword_parameters
 
 
+def supports_mega_moe_packed_mxfp4(mega_moe: Callable[..., Any]) -> bool:
+    # Older wrappers also accept scales, but infer the output width from the
+    # physical byte count. Require explicit recognition of packed FP4 inputs.
+    recognizes_fp4 = getattr(inspect.getmodule(mega_moe), "_is_packed_fp4_x", None)
+    if not callable(recognizes_fp4):
+        return False
+    try:
+        return recognizes_fp4(_CANN_MEGA_MOE_QUANT_MODE_NONE, _CANN_ACL_FLOAT4_E2M1) is True
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def load_cann_mega_moe_ops():
     ops_module = import_module("cann_ops_transformer.ops")
     get_symm_buffer_for_mega_moe = ops_module.get_symm_buffer_for_mega_moe
@@ -279,7 +291,9 @@ def select_mega_moe_activation_kwargs(
     )
 
 
-def _get_cann_mega_moe_quant_settings(quant_type: QuantType) -> tuple[int, int | None, int | None]:
+def _get_cann_mega_moe_quant_settings(
+    quant_type: QuantType, *, prepacked_mxfp4: bool = False
+) -> tuple[int, int | None, int | None]:
     """
     Returns (dispatch_quant_mode, dispatch_quant_out_dtype, weight_type).
     The current custom op package still requires explicit INT4 for W4A8
@@ -293,7 +307,8 @@ def _get_cann_mega_moe_quant_settings(quant_type: QuantType) -> tuple[int, int |
     so keep the working values until the W4A8 accuracy root cause is found on
     the operator side.
 
-    Ascend 950 MegaMoe is MXFP‑only (dispatch_quant_mode == 4). The
+    Ascend 950 MegaMoe uses MXFP quantization (mode 4) or passes through
+    prepacked MXFP4 inputs with their E8M0 scales (mode 0). The
     dispatch_quant_out_dtype must bind to the activation dtype and the
     weight_type to the weight dtype, per the A5 scenario table:
       W8A8MXFP -> A8W8‑FP (act FP8, weight FP8)
@@ -307,15 +322,18 @@ def _get_cann_mega_moe_quant_settings(quant_type: QuantType) -> tuple[int, int |
             f"Unsupported quant type: {quant_type}."
         )
 
-    mega_moe_quant_settings = _QUANT_SETTING_MAP[quant_type]
-    dispatch_quant_mode, dispatch_quant_out_dtype, weight_type = mega_moe_quant_settings
+    dispatch_quant_mode, dispatch_quant_out_dtype, weight_type = _QUANT_SETTING_MAP[quant_type]
+    if prepacked_mxfp4:
+        if quant_type != QuantType.W4A4MXFP:
+            raise ValueError("Packed MXFP4 dispatch requires W4A4MXFP experts")
+        dispatch_quant_mode = _CANN_MEGA_MOE_QUANT_MODE_NONE
     logger.debug(
         "Get cann mega_moe quant_settings success: dispatch_quant_mode=%s dispatch_quant_out_dtype=%s weight_type=%s",
         dispatch_quant_mode,
         dispatch_quant_out_dtype,
         weight_type,
     )
-    return mega_moe_quant_settings
+    return dispatch_quant_mode, dispatch_quant_out_dtype, weight_type
 
 
 def get_moe_num_logical_experts(

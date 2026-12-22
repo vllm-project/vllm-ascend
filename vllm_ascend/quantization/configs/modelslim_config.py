@@ -1068,7 +1068,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
 
                 scheme = Qwen4ModelSlimMXFP4MoE()
-                logger.info_once("Qwen C4 routed experts use ModelSlim MXFP4 for both projections.")
+                logger.info_once("Qwen C4 routed experts selected the ModelSlim MXFP4 scheme.")
             else:
                 scheme = create_scheme_for_layer(quant_type, prefix, "moe")
             logger.debug("Select AscendFusedMoEMethod for %s (layer=%s)", prefix, "FusedMoE")

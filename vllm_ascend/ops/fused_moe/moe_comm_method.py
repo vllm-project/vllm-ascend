@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
@@ -346,6 +347,9 @@ class FusedMC2CommImpl(MC2CommImpl):
             import inspect as _inspect
 
             self._mega_moe_supported_kwargs = frozenset(_inspect.signature(self.mega_moe).parameters)
+            self._allow_packed_mxfp4 = (
+                "scales" in self._mega_moe_supported_kwargs and moe_utils.supports_mega_moe_packed_mxfp4(self.mega_moe)
+            )
             # Resolve the Python ABI once, before the first collective/capture.
             # The activation and its scalar parameters belong to FusedMoEConfig.
             self.mega_moe_activation_kwargs = moe_utils.select_mega_moe_activation_kwargs(
@@ -563,6 +567,7 @@ class FusedMC2CommImpl(MC2CommImpl):
         fused_experts_input: MoEFusedExpertsInput,
         weights,
         is_decode_only_node: bool = False,
+        quantize_input: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
     ):
         # TokenDispatcherWithMC2 carries global_bs (used below for the mc2_mask
         # branch); assert the subtype so mypy resolves it off the base class.
@@ -589,8 +594,22 @@ class FusedMC2CommImpl(MC2CommImpl):
         # they are passed through as-is here. W8A8 weights are already int8 + FRACTAL_NZ, also as-is.
         weight_scales1 = weights.w1_scale
         weight_scales2 = weights.w2_scale
+        x = fused_experts_input.hidden_states
+        input_kwargs = {}
+        quant_type = fused_experts_input.quant.quant_type
+        prepacked_mxfp4 = False
+        if quant_type == QuantType.W4A4MXFP and quantize_input is not None:
+            # Check the actual payload. A gated shared expert runs separately
+            # even when fusion was requested. A fused one may need MXFP8.
+            prepacked_mxfp4 = self._allow_packed_mxfp4 and weights.shared_w1 is None
+            if prepacked_mxfp4:
+                x, scales = quantize_input(x)
+                input_kwargs["scales"] = scales.flatten(1).view(torch.float8_e8m0fnu)
+                logger.info_once("MegaMoE uses prepacked MXFP4 inputs and native SwiGLU quantization.")
+            else:
+                logger.info_once("MegaMoE uses native quantization for both expert projections.")
         dispatch_quant_mode, dispatch_quant_out_dtype, weight_type = moe_utils._get_cann_mega_moe_quant_settings(
-            fused_experts_input.quant.quant_type
+            quant_type, prepacked_mxfp4=prepacked_mxfp4
         )
 
         if self.mega_moe_symm_buffer is None:
@@ -695,7 +714,7 @@ class FusedMC2CommImpl(MC2CommImpl):
             if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
                 topk_weights = topk_weights * routed_scaling_factor
         out, expert_tokens = self.mega_moe(
-            fused_experts_input.hidden_states,
+            x,
             fused_experts_input.topk_ids.to(torch.int32),
             topk_weights,
             weight1,
@@ -708,6 +727,7 @@ class FusedMC2CommImpl(MC2CommImpl):
             x_active_mask=x_active_mask,
             weight1_type=weight_type,
             weight2_type=weight_type,
+            **input_kwargs,
             **shared_kwargs,
             **activation_kwargs,
         )
@@ -738,7 +758,10 @@ class FusedMC2CommImpl(MC2CommImpl):
         if self.enable_fused_mc2 == 1:
             if _EXTRA_CTX.use_mega_moe:
                 out, expert_tokens = self._apply_cann_mega_moe(
-                    fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
+                    fused_experts_input,
+                    weights,
+                    is_decode_only_node=_EXTRA_CTX.is_decode_only_node,
+                    quantize_input=getattr(quant_method, "quantize_expert_input", None),
                 )
             else:
                 assert not (weights.w1_scale_bias is None or weights.w2_scale_bias is None), (

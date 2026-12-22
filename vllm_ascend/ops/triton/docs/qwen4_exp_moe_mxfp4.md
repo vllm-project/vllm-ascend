@@ -24,14 +24,39 @@ The kernel scales by the inverse power of two and rounds E2M1 ties away from zer
 Widths must be positive multiples of 64. Empty batches skip the launch.
 For EP, only rows covered by the expert counts are defined. The following
 grouped matmul consumes the same counts. Graph replay reads them on device.
-Standard MC2 transports the bytes and scales together with quantization disabled.
-Fused MegaMoE bypasses the packer and requires `enable_fused_mc2=0` for this recipe.
+
+## Expert parallelism
+
+The Qwen4-35B and Qwen3.8-Flash-Next C4 recipes use the following paths on
+Ascend 950 with TP2+EP, including compatible MTP layers.
+
+| Execution path | Gate/Up input | Down input |
+| --- | --- | --- |
+| Standard MC2 or AllGather | ModelSlim | ModelSlim |
+| MegaMoE with packed FP4 support and separate shared experts | ModelSlim | Native MegaMoE |
+| MegaMoE with fused shared experts or an older wrapper | Native MegaMoE | Native MegaMoE |
+
+Standard MC2 transports the packed bytes and scales together. With a compatible
+MegaMoE wrapper the routed input uses the same packed bytes and flattened E8M0
+scales. Dispatch mode 0 passes these through while retaining the FP4 activation
+and weight types. The operator still computes SwiGLU and quantizes its result
+internally. On CANN 9.3.0.P253, the A4W4 kernel uses MXFP8 E4M3 for Down.
+
+`enable_fused_mc2=2` runs shared experts separately. With
+`enable_fused_mc2=3`, the actual shared weight payload determines the input
+format. A fused shared expert may use a different activation dtype and needs
+the original BF16 input. If an output gate forces separate execution, the
+routed experts can still consume prepacked MXFP4.
 
 ## Origin and Differences
 
-The operator shares the E2M1 conversion and exponent calculation with the QSA
-packer. MoE uses a BF16 scalar epsilon and handles padded expert rows.
-QSA retains its original scalar precision.
+The operator shares exponent calculation with QSA. MoE uses a BF16 scalar
+epsilon and rounds E2M1 magnitudes by adding half a step before truncation.
+QSA retains its original scalar precision and threshold comparisons.
+
+The input kernel reads pairs of BF16 channels as 32-bit words. Tiles of
+256 groups can span multiple rows. The separate EP SwiGLU kernel works
+row by row to respect padding and expert counts.
 
 ## Test Cases
 
