@@ -324,6 +324,28 @@
 #    Future Plan:
 #       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
+# ** 14. File: platform/patch_single_type_kv_cache_manager.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.single_type_kv_cache_manager.SingleTypeKVCacheManager.add_local_computed_blocks`
+#    Why:
+#       When an external KV hit extends past a local prefix hit, windowed or
+#       stateful managers (SWA, chunked-local, Mamba) advance `num_skipped_blocks`
+#       and slice away the locally matched blocks before `BlockPool.touch()`.
+#       Those skipped idle blocks stay near the LRU eviction head and can be
+#       evicted (even during the same step's external allocation), causing
+#       hybrid cross-group prefix lookup to collapse to 0 hits.
+#    How:
+#       Before calling upstream `add_local_computed_blocks`, walk backward from
+#       `min(num_skipped_blocks, len(new_computed_blocks))` until the first null
+#       block and refresh idle cached blocks (`ref_cnt == 0` and hashed) via
+#       `touch()` + `free_blocks()` in tail-first eviction order, preserving
+#       zero extra references.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/68656 (closed without merge).
+#    Future Plan:
+#       Remove this patch once upstream vLLM refreshes skipped local prefix
+#       blocks in `SingleTypeKVCacheManager.add_local_computed_blocks`.
+#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`

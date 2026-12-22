@@ -20,6 +20,7 @@ import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_qwen4_config  # noqa
+import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
@@ -109,6 +110,16 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
+#
+# ** File: platform/patch_single_type_kv_cache_manager.py **
+# Targets SingleTypeKVCacheManager.add_local_computed_blocks.
+# When an external KV suffix pushes locally matched blocks outside the active
+# window or state boundary, upstream slices them before BlockPool.touch(),
+# leaving those idle prefix blocks stale at the LRU head. Refreshing those
+# idle cached blocks before external allocation preserves LRU recency without
+# pinning extra references. Full-attention and non-external paths are no-ops.
+# Upstream plan: contribute skipped-block LRU refresh to vLLM and remove this
+# patch once upstream includes it.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
