@@ -151,6 +151,13 @@ def startup_heartbeat(tag: str, interval: float = 15.0):
                     str(path) for base in (Path.cwd(), Path("/tmp")) for path in base.glob("core*") if path.is_file()
                 )
                 print(f"[diag:{tag}] core files={core_files or 'none'}", flush=True)
+                ps_output = _run_command(["ps", "-eo", "pid,stat,wchan:24,comm"], timeout=10, max_lines=600)
+                worker_lines = [
+                    line
+                    for line in ps_output.splitlines()
+                    if "VLLM" in line or "EngineCore" in line
+                ]
+                print(f"[diag:{tag}] worker wchan:\n" + ("\n".join(worker_lines[:30]) or "<none>"), flush=True)
 
     thread = threading.Thread(target=_beat, name="startup-heartbeat", daemon=True)
     thread.start()

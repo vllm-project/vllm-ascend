@@ -155,6 +155,10 @@ def _leg(use_pool: bool, case_name: str):
         # ub_ctp waits on the missing CLOS topology for tens of minutes.
         "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+        # Keep HIXL cross-device connect attempts from stalling adxl init for
+        # tens of minutes when a CLOS plane is unavailable in the pod.
+        "ASCEND_CONNECT_TIMEOUT": "10000",
+        "ASCEND_TRANSFER_TIMEOUT": "10000",
         # DP8 x TP1 settings mirrored from PR #22258's known-good A5 config.
         "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
         "HCCL_BUFFSIZE": "1600",
