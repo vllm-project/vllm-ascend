@@ -14,8 +14,6 @@ import numpy as np
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
-
 DEV = "npu"
 MAX_CHUNK_ROWS = 8  # Max rows per pooling chunk; intermediates across three passes use <192 KB of UB.
 
@@ -98,6 +96,7 @@ def _pooled_blocked(
     prev_row_idx,
     offs_h,
     CACHE_SIZE: tl.constexpr,
+    CACHE_BLOCK_STRIDE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     RATIO: tl.constexpr,
     RATIO_PAD: tl.constexpr,
@@ -106,7 +105,6 @@ def _pooled_blocked(
     HAS_PREV_ROWS: tl.constexpr,
     KV_STRIDE: tl.constexpr = 0,
     SCORE_STRIDE: tl.constexpr = 0,
-    CACHE_BLOCK_STRIDE: tl.constexpr = 0,
 ):
     """Pool a group in chunks using three passes: max, denominator and weighted sum.
 
@@ -119,8 +117,7 @@ def _pooled_blocked(
     # Keep masked history lanes inside the projection allocation. Ascend may
     # form a DMA address for a masked lane before applying the load mask.
     # The original masks and ring selection still supply all history values.
-    cache_stride: tl.constexpr = CACHE_BLOCK_STRIDE if CACHE_BLOCK_STRIDE else CACHE_SIZE * 2 * HEAD_DIM
-    history_ptr = cache_ptr + cache_row * cache_stride
+    history_ptr = cache_ptr + cache_row * CACHE_BLOCK_STRIDE
     history_slot_stride = 2 * HEAD_DIM
     if HAS_PREV_ROWS:
         if prev_row_idx >= 0:
@@ -234,6 +231,7 @@ def _pool_kernel(
     num_batch,
     num_cache_blocks,
     CACHE_SIZE: tl.constexpr,
+    CACHE_BLOCK_STRIDE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     RATIO: tl.constexpr,
     RATIO_PAD: tl.constexpr,
@@ -245,7 +243,6 @@ def _pool_kernel(
     TOKEN_ALIGNED: tl.constexpr = False,
     KV_STRIDE: tl.constexpr = 0,
     SCORE_STRIDE: tl.constexpr = 0,
-    CACHE_BLOCK_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
@@ -288,6 +285,7 @@ def _pool_kernel(
                     prev_row_idx,
                     offs_h,
                     CACHE_SIZE,
+                    CACHE_BLOCK_STRIDE,
                     HEAD_DIM,
                     RATIO,
                     RATIO_PAD,
@@ -296,7 +294,6 @@ def _pool_kernel(
                     HAS_PREV_ROWS,
                     KV_STRIDE,
                     SCORE_STRIDE,
-                    CACHE_BLOCK_STRIDE,
                 )
             else:
                 # Read groups without residuals directly if they fit in one block;
@@ -346,6 +343,7 @@ def _pool_kernel(
                         -1,
                         offs_h,
                         CACHE_SIZE,
+                        CACHE_BLOCK_STRIDE,
                         HEAD_DIM,
                         RATIO,
                         RATIO_PAD,
@@ -354,7 +352,6 @@ def _pool_kernel(
                         False,
                         KV_STRIDE,
                         SCORE_STRIDE,
-                        CACHE_BLOCK_STRIDE,
                     )
             if TOKEN_ALIGNED:
                 # Keep Aurora's existing RMSNorm outside this kernel. Place
@@ -386,15 +383,14 @@ def _cache_update_kernel(
     num_batch,
     num_cache_blocks,
     CACHE_SIZE: tl.constexpr,
+    CACHE_BLOCK_STRIDE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PROTECT_NULL: tl.constexpr = False,
     KV_STRIDE: tl.constexpr = 0,
     SCORE_STRIDE: tl.constexpr = 0,
-    CACHE_BLOCK_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
-    cache_stride: tl.constexpr = CACHE_BLOCK_STRIDE if CACHE_BLOCK_STRIDE else CACHE_SIZE * 2 * HEAD_DIM
     for task_id in range(pid, total_write_slots, tl.num_programs(0)):
         batch = task_id // write_slots_per_batch
         write_idx = task_id - batch * write_slots_per_batch
@@ -413,8 +409,8 @@ def _cache_update_kernel(
             cache_row = tl.load(block_table_ptr + batch).to(tl.int64)
             kv_vals = tl.load(kv_ptr + proj_row * (KV_STRIDE or HEAD_DIM) + offs_h)
             score_vals = tl.load(score_ptr + proj_row * (SCORE_STRIDE or HEAD_DIM) + offs_h)
-            tl.store(cache_ptr + cache_row * cache_stride + slot * 2 * HEAD_DIM + offs_h, kv_vals)
-            tl.store(cache_ptr + cache_row * cache_stride + slot * 2 * HEAD_DIM + HEAD_DIM + offs_h, score_vals)
+            tl.store(cache_ptr + cache_row * CACHE_BLOCK_STRIDE + slot * 2 * HEAD_DIM + offs_h, kv_vals)
+            tl.store(cache_ptr + cache_row * CACHE_BLOCK_STRIDE + slot * 2 * HEAD_DIM + HEAD_DIM + offs_h, score_vals)
 
 
 # ============================================================================
@@ -598,6 +594,7 @@ def compressor(
             num_batch,
             num_cache_blocks=0,
             CACHE_SIZE=cache_size,
+            CACHE_BLOCK_STRIDE=state_cache.stride(0),
             HEAD_DIM=head_dim,
             RATIO=ratio,
             RATIO_PAD=padded_ratio,
@@ -620,6 +617,7 @@ def compressor(
             num_batch,
             num_cache_blocks=0,
             CACHE_SIZE=cache_size,
+            CACHE_BLOCK_STRIDE=state_cache.stride(0),
             HEAD_DIM=head_dim,
         )
     shape = (num_batch, out_rows_per_batch, head_dim) if not is_packed else (out.shape[0], head_dim)
@@ -754,7 +752,7 @@ def write_pcp_ring_rows(
             num_requests=ring_metadata.shape[1],
             NUM_BLOCKS=ring_state.shape[0],
             ROW_WIDTH=ring_state.shape[-1],
-            RING_ROWS=STATE_RING_ROWS,
+            RING_ROWS=ring_state.shape[1],
             BLOCK_STRIDE=ring_state.stride(0),
         )
 
@@ -778,8 +776,13 @@ def compressor_from_projected(
     tokens, width = kv.shape
     if width < 1 or width & (width - 1):
         raise ValueError("Compressor width must be a positive power of two")
-    if state_cache.ndim != 3 or state_cache.shape[1:] != (STATE_RING_ROWS, 2 * width):
-        raise ValueError(f"Expected [blocks, {STATE_RING_ROWS}, 2*width] ring state")
+    if state_cache.ndim != 3 or state_cache.shape[2] != 2 * width:
+        raise ValueError("Expected [blocks, rows, 2*width] ring state")
+    rows = state_cache.shape[1]
+    if rows < 8 or rows & (rows - 1):
+        raise ValueError("Compressor ring needs a power of two of at least 8 rows")
+    if state_cache.shape[0] > 1 and state_cache.stride(0) < rows * 2 * width:
+        raise ValueError("Compressor ring pages overlap")
     if out.dtype != torch.bfloat16 or out.shape != kv.shape:
         raise ValueError("Expected token-aligned BF16 pooled output")
     if metadata.dtype != torch.int32 or metadata.ndim != 2 or metadata.shape[0] != 5:
@@ -810,7 +813,7 @@ def compressor_from_projected(
     if kv.device.type != "npu":
         raise ValueError("Projected Triton compressor requires an NPU")
     groups = (max_query_len + 1) // 2
-    writes = min(max_query_len, STATE_RING_ROWS)
+    writes = min(max_query_len, rows)
     # Same-stream launch order is required: residual reads precede ring writes.
     _pool_kernel[(min(num_cores, batches * groups),)](
         out,
@@ -826,7 +829,7 @@ def compressor_from_projected(
         groups,
         batches,
         num_cache_blocks=state_cache.shape[0],
-        CACHE_SIZE=STATE_RING_ROWS,
+        CACHE_SIZE=rows,
         HEAD_DIM=width,
         KV_STRIDE=kv.stride(0),
         SCORE_STRIDE=scores.stride(0),
@@ -852,7 +855,7 @@ def compressor_from_projected(
         writes,
         batches,
         num_cache_blocks=state_cache.shape[0],
-        CACHE_SIZE=STATE_RING_ROWS,
+        CACHE_SIZE=rows,
         HEAD_DIM=width,
         KV_STRIDE=kv.stride(0),
         SCORE_STRIDE=scores.stride(0),

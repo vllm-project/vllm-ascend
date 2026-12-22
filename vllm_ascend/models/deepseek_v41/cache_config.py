@@ -60,21 +60,27 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def supports_v41_block_outermost() -> bool:
-    """Shared cache roles must also accept the layout selected by A5 FlashMLA."""
-    return uses_a5_packed_cache() or (
-        vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC"
-        and get_current_hardware_profile().supports(HardwareCapability.DSV41_BLOCK_OUTERMOST)
+def requests_v41_blhnc(use_flashmla: bool = False) -> bool:
+    """Select the spec geometry before engine-core negotiates the layout."""
+    if use_flashmla:
+        return uses_a5_packed_cache()
+    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC" and (
+        uses_a5_packed_cache() or get_current_hardware_profile().supports(HardwareCapability.DSV41_BLOCK_OUTERMOST)
     )
 
 
+def compressor_ring_rows(config: VllmConfig) -> int:
+    """Keep the legacy pool unchanged. Match upstream C2 rollback on BLHNC."""
+    if not uses_v41_block_outermost(config):
+        return STATE_RING_ROWS
+    # Keep the predecessor and the bonus token alongside the speculative rows.
+    rows_per_step = config.num_speculative_tokens + 2
+    return max(8, 1 << (rows_per_step - 1).bit_length())
+
+
 def uses_v41_block_outermost(config: VllmConfig) -> bool:
-    """Select the same placement before SWA spec construction and during planning."""
-    flashmla = getattr(config.attention_config, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
-    if flashmla:
-        if not uses_a5_packed_cache():
-            return False
-    elif vllm_envs.VLLM_KV_CACHE_LAYOUT != "BLHNC" or not supports_v41_block_outermost():
+    """Validate the requested layout before constructing the attention layers."""
+    if not requests_v41_blhnc(config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
         return False
     if not uses_a5_packed_cache():
         if config.kv_transfer_config is not None or config.cache_config.kv_cache_layout not in (None, "BLHNC"):
@@ -146,7 +152,7 @@ def make_swa_cache_spec(
         if use_flashmla:
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
-    if (use_flashmla or vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC") and supports_v41_block_outermost():
+    if requests_v41_blhnc(use_flashmla):
         block_size = 32
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
@@ -207,9 +213,7 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         model_version="deepseek_v41",
         # Placement advances by state width between equal-spec layers. Include
         # the packed scale plane so the next layer cannot overwrite it.
-        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize
-        if supports_v41_block_outermost()
-        else None,
+        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize,
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
     )
