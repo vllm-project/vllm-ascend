@@ -25,7 +25,6 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
-from fnmatch import fnmatchcase
 from threading import RLock
 from types import NoneType
 from typing import TYPE_CHECKING, Any
@@ -125,6 +124,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization.weight_reload import validate_quantized_weight_reload
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -501,41 +501,9 @@ class NPUWorker(GPUWorker):
                 "(enabled: true) which disables NZ automatically."
             )
 
-    def _check_preserved_mxfp8_weights(self, model: torch.nn.Module, is_draft: bool) -> None:
-        from vllm.model_executor.model_loader.reload.direct import reloads_directly
-
-        if not reloads_directly(model):
-            return
-        patterns = self.model_config.sleep_preserve_parameter_names
-        if not patterns:
-            return
-
-        from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-        from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
-
-        # Direct reload changes the views before loading and repacks every quantized
-        # layer at finish. An omitted tensor would be repacked from its runtime bytes.
-        for name, _ in model.named_parameters(remove_duplicate=False):
-            prefix, _, param = name.rpartition(".")
-            if param not in ("weight", "weight_scale"):
-                continue
-            full_name = f"draft.{name}" if is_draft else name
-            if not any(fnmatchcase(full_name, pattern) for pattern in patterns):
-                continue
-            layer = model.get_submodule(prefix)
-            method = getattr(layer, "quant_method", None)
-            scheme = method.quant_method if isinstance(method, AscendLinearMethod) else method
-            if not isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
-                continue
-            if not scheme.can_preserve_for_direct_reload(layer, param):
-                raise ValueError(
-                    f"Direct reload cannot preserve MXFP8 parameter {full_name!r}. "
-                    "Remove it from sleep_preserve_parameter_names and resend both weight and weight_scale."
-                )
-
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
-        # TODO: remove this local preflight when the pinned vLLM includes
+        # TODO: remove the WeightReloadValidator loop when the pinned vLLM includes
         # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
         # lifecycle). This vLLM does not call validate_weight_reload() from
         # start_reload()/_start_weight_update(), so the worker runs it here before
@@ -544,7 +512,7 @@ class NPUWorker(GPUWorker):
 
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None:
-            self._check_preserved_mxfp8_weights(model, is_draft)
+            validate_quantized_weight_reload(model, self.model_config, is_draft=is_draft)
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
@@ -1702,7 +1670,12 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
-        super().reload_weights(*args, **kwargs)
+        # Check checkpoint iterators before the runner enters direct reload.
+        weights_iterator = args[0] if args else kwargs.get("weights_iterator")
+        is_checkpoint_format = args[2] if len(args) > 2 else kwargs.get("is_checkpoint_format", True)
+        if weights_iterator is not None and is_checkpoint_format:
+            validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
+        self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:
