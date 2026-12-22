@@ -16,7 +16,6 @@ def _make_state(supports_mm_inputs, embedding):
     state = default.AscendModelState.__new__(default.AscendModelState)
     state.device = torch.device("cpu")
     state.supports_mm_inputs = supports_mm_inputs
-    state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     state.model = torch.nn.Module()
     state.model.add_module("embed_tokens", embedding)
     state.model.embed_input_ids = embedding
@@ -30,12 +29,11 @@ def _make_state(supports_mm_inputs, embedding):
     return state
 
 
-def _make_embedding(rank, events, gathered_ids=None):
+def _make_embedding(rank, events):
     # The real DP has tokens from both vocabulary shards. The other DP is idle.
     weight = torch.arange(32, dtype=torch.float32).view(8, 4)
-    if gathered_ids is None:
-        gathered_ids = torch.zeros((2, 8), dtype=torch.int32)
-        gathered_ids[0, :3] = torch.tensor([1, 5, 7])
+    gathered_ids = torch.zeros((2, 8), dtype=torch.int32)
+    gathered_ids[0, :3] = torch.tensor([1, 5, 7])
     layer = AscendVocabParallelEmbedding.__new__(AscendVocabParallelEmbedding)
     torch.nn.Module.__init__(layer)
     layer.parallel_mode = VocabParallelMode.FINE_GRAINED
@@ -219,44 +217,4 @@ def test_other_embedding_plans_do_not_join(monkeypatch, mode):
     state.dummy_inputs_embeds(3)
     assert events == []
     assert state._embedding_tp_dummy_join is None
-    state.model.modules.assert_called_once()
-
-
-@pytest.mark.parametrize("has_pcp_manager", [False, True])
-def test_issue26735_idle_text_rank_joins_pcp_exchange(monkeypatch, has_pcp_manager):
-    monkeypatch.setattr("vllm_ascend.ops.vocab_parallel_embedding.is_forward_context_available", lambda: False)
-    monkeypatch.setattr(default, "embedding_tp_enable", lambda: False)
-    events: list[tuple[int, str, tuple[int, ...]]] = []
-    gathered_ids = torch.tensor([[5, 0], [0, 0]], dtype=torch.int32)
-    for rank, count in enumerate((1, 0)):
-        layer, weight = _make_embedding(rank, events, gathered_ids)
-        layer.parallel_mode = VocabParallelMode.PCP_X_TP
-        layer._embedding_num_tokens_padded = None
-        state = _make_state(False, layer)
-        state.vllm_config.parallel_config.prefill_context_parallel_size = 2
-        state.pcp_manager = object() if has_pcp_manager else None
-        batch = SimpleNamespace(input_ids=gathered_ids[rank], num_tokens=count, num_tokens_after_padding=2)
-        result = state.prepare_inputs_embeds({}, batch, req_states=None)
-        if count:
-            torch.testing.assert_close(result[0], weight[5])
-        else:
-            torch.testing.assert_close(result, torch.zeros(2, 4))
-    assert events == [
-        (0, "gather", (2,)),
-        (0, "scatter", (4, 4)),
-        (1, "gather", (2,)),
-        (1, "scatter", (4, 4)),
-    ]
-
-
-def test_text_rank_without_pcp_exchange_keeps_upstream_path():
-    layer, _ = _make_embedding(0, [])
-    layer.parallel_mode = VocabParallelMode.STANDARD
-    state = _make_state(False, layer)
-    state.vllm_config.parallel_config.prefill_context_parallel_size = 2
-    state.pcp_manager = object()
-    batch = SimpleNamespace(num_tokens=0, num_tokens_after_padding=2)
-    with patch.object(default.DefaultModelState, "prepare_inputs_embeds") as upstream:
-        for _ in range(2):
-            assert state.prepare_inputs_embeds({}, batch, req_states=None) is upstream.return_value
     state.model.modules.assert_called_once()

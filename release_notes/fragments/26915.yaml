@@ -2,8 +2,7 @@ pr: 26915
 entries:
   - category: bugfix
     text: >-
-      With PCP weight sharding enabled, unnamed input embeddings can be sharded
-      when their shape matches the model and does not conflict with known position
-      or token-type tables. Tied heads follow the embedding layout, and the
-      logits gather restores the full vocabulary for sharded weights. Idle PCP
-      ranks join the embedding exchange when prompt embeddings are enabled.
+      PCP and fine-grained tensor parallelism now recognize unnamed input
+      embeddings and LM heads with matching vocabulary dimensions. PCP logits
+      gathering restores the full vocabulary for compatible tied weights.
+      Incompatible tied PCP layouts are rejected before inference.

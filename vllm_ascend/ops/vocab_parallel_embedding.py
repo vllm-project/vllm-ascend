@@ -20,7 +20,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
-from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -59,9 +58,6 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
-
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbeddingShardIndices
 
 
 class VocabParallelMode(Enum):
@@ -106,43 +102,52 @@ class VocabParallelPlan:
     output_gather_group: GroupCoordinator | None = None
 
 
-def _matches_input_embedding(model: ModelConfig | None, shape: tuple[int, int]) -> bool:
-    """Fallback only for unnamed tables in upstream models predating explicit prefixes.
-
-    Prefer an explicit embed_tokens prefix. Supported upstream versions still
-    construct some token tables without one, before the parent assigns a name.
-    Skip known shape collisions. Remove this fallback when supported upstream
-    constructors supply names.
-    """
+def _resolve_vocab_role(
+    prefix: str,
+    model: ModelConfig | None,
+    shape: tuple[int, int] | None,
+    is_head: bool,
+) -> tuple[bool, bool]:
+    """Identify token inputs and vocabulary heads independently of the parallel strategy."""
+    if "embed_tokens" in prefix or "head" in prefix:
+        return "embed_tokens" in prefix, "head" in prefix
+    # InternLM2 calls its vocabulary projection "output". Other named tables
+    # and expanded vocabularies are not candidates for shape inference.
+    if shape is None or (prefix and not (is_head and prefix.rsplit(".", 1)[-1] == "output")):
+        return False, False
     if model is None:
-        logger.info_once("Skipping PCP inference for unnamed embedding %s: model configuration unavailable.", shape)
-        return False
+        logger.info_once("Skipping vocabulary role inference for %s: model configuration unavailable.", shape)
+        return False, False
 
     name = getattr(model, "model", None) or getattr(model.hf_text_config, "model_type", "unknown")
     expected = (model.get_vocab_size(), model.get_inputs_embeds_size())
     if shape != expected:
         logger.info_once(
-            "Skipping PCP inference for %s: unnamed embedding %s does not match %s.", name, shape, expected
+            "Skipping vocabulary role inference for %s: table %s does not match %s.", name, shape, expected
         )
-        return False
+        return False, False
 
-    # Position and token-type tables may also omit their prefix.
-    for field in ("max_position_embeddings", "type_vocab_size"):
-        if shape[0] == getattr(model.hf_text_config, field, None):
-            logger.info_once(
-                "Skipping PCP inference for %s: unnamed embedding %s conflicts with %s.", name, shape, field
-            )
-            return False
+    # Only an input table can be confused with a position or token-type table.
+    if not is_head:
+        for field in ("max_position_embeddings", "type_vocab_size"):
+            if shape[0] == getattr(model.hf_text_config, field, None):
+                logger.info_once(
+                    "Skipping input embedding inference for %s: table %s conflicts with %s.", name, shape, field
+                )
+                return False, False
 
-    logger.info_once("Inferring PCP input embedding for %s from unnamed table shape %s.", name, shape)
-    return True
+    logger.info_once(
+        "Inferred %s for %s from table shape %s.", "LM head" if is_head else "input embedding", name, shape
+    )
+    return not is_head, is_head
 
 
 def _resolve_vocab_parallel_plan(
     *,
     prefix: str,
     disable_tp: bool,
-    unnamed_embedding_shape: tuple[int, int] | None = None,
+    shape: tuple[int, int] | None = None,
+    is_head: bool = False,
 ) -> VocabParallelPlan:
     # vLLM's DSpark Markov head constructs markov_w2 as a ParallelLMHead with
     # disable_tp=True. Resolve it first so its "markov_head" prefix cannot route
@@ -150,17 +155,16 @@ def _resolve_vocab_parallel_plan(
     if disable_tp:
         return VocabParallelPlan(VocabParallelMode.REPLICATED, 0, 1)
 
-    is_token_embedding = "embed_tokens" in prefix
-    is_lm_head = "head" in prefix
     config = get_current_vllm_config_or_none()
-    pcp_enabled = False
-    candidate = is_token_embedding or is_lm_head or unnamed_embedding_shape is not None
-    if candidate and config is not None and enable_pcp_embedding_lmhead_weight_sharding():
-        pcp_enabled = config.parallel_config.prefill_context_parallel_size > 1
-        if pcp_enabled and unnamed_embedding_shape is not None:
-            is_token_embedding = _matches_input_embedding(config.model_config, unnamed_embedding_shape)
-
-    if pcp_enabled and (is_token_embedding or is_lm_head):
+    is_token_embedding, is_lm_head = _resolve_vocab_role(
+        prefix, config.model_config if config is not None else None, shape, is_head
+    )
+    if (
+        (is_token_embedding or is_lm_head)
+        and config is not None
+        and config.parallel_config.prefill_context_parallel_size > 1
+        and enable_pcp_embedding_lmhead_weight_sharding()
+    ):
         pcp_group = get_pcp_group()
         if is_token_embedding and embedding_tp_enable():
             raise ValueError(
@@ -260,11 +264,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         plan = _resolve_vocab_parallel_plan(
             prefix=prefix,
             disable_tp=disable_tp,
-            unnamed_embedding_shape=(
-                (num_embeddings, embedding_dim)
-                if not prefix and not isinstance(self, ParallelLMHead) and org_num_embeddings in (None, num_embeddings)
-                else None
-            ),
+            shape=(num_embeddings, embedding_dim) if org_num_embeddings in (None, num_embeddings) else None,
+            is_head=isinstance(self, ParallelLMHead),
         )
         self.parallel_mode = plan.mode
         self.token_exchange_group = plan.token_exchange_group
@@ -510,13 +511,6 @@ class AscendParallelLMHead(ParallelLMHead):
     """
     Register ParallelLMHead as a custom op for Ascend."""
 
-    if TYPE_CHECKING:
-        # These fields are initialized by AscendVocabParallelEmbedding.__init__.
-        parallel_mode: VocabParallelMode
-        tp_size: int
-        num_embeddings_per_partition: int
-        shard_indices: VocabParallelEmbeddingShardIndices
-
     def __init__(
         self,
         num_embeddings: int,
@@ -557,49 +551,17 @@ class AscendParallelLMHead(ParallelLMHead):
             self.register_parameter("bias", None)
 
     def tie_weights(self, embed_tokens: VocabParallelEmbedding):
-        # A head named "output" or left unnamed can start on standard TP even
-        # when the input uses PCP. The shared weight determines the logits gather.
+        # Sharing a weight cannot change the gather plan selected at initialization.
         mode = getattr(embed_tokens, "parallel_mode", None)
-        if VocabParallelMode.PCP_X_TP not in (self.parallel_mode, mode):
-            return super().tie_weights(embed_tokens)
-
-        if (
-            self.num_embeddings != embed_tokens.num_embeddings
-            or self.org_vocab_size != embed_tokens.org_vocab_size
-            or self.embedding_dim != embed_tokens.embedding_dim
-        ):
-            raise ValueError("Tied PCP weights require matching vocabulary sizes and embedding widths.")
-        if self.parallel_mode == mode:
-            if self.shard_indices != embed_tokens.shard_indices:
-                raise ValueError("Tied PCP weights require matching vocabulary shards.")
-        else:
-            if self.bias is not None:
-                raise ValueError(
-                    "Incompatible tied PCP layout: cannot repartition the LM head bias. "
-                    "Disable PCP embedding and LM head weight sharding."
-                )
-            # Only a plain projection can change layout without repartitioning
-            # auxiliary parameters such as bias or quantization scales.
+        if VocabParallelMode.PCP_X_TP in (self.parallel_mode, mode):
             if (
-                mode is None
-                or VocabParallelMode.STANDARD not in (self.parallel_mode, mode)
-                or not isinstance(self.quant_method, UnquantizedEmbeddingMethod)
-                or not isinstance(embed_tokens.quant_method, UnquantizedEmbeddingMethod)
+                self.parallel_mode != mode
+                or self.num_embeddings != embed_tokens.num_embeddings
+                or self.org_vocab_size != embed_tokens.org_vocab_size
+                or self.embedding_dim != embed_tokens.embedding_dim
+                or self.shard_indices != embed_tokens.shard_indices
             ):
                 raise ValueError("Incompatible tied PCP layout. Disable PCP embedding and LM head weight sharding.")
-            self.parallel_mode = mode
-            self.tp_rank = embed_tokens.tp_rank
-            self.tp_size = embed_tokens.tp_size
-            self.padding_size = embed_tokens.padding_size
-            self.org_vocab_size_padded = embed_tokens.org_vocab_size_padded
-            self.num_embeddings_padded = embed_tokens.num_embeddings_padded
-            self.shard_indices = embed_tokens.shard_indices
-            self.num_embeddings_per_partition = embed_tokens.num_embeddings_per_partition
-            self.num_org_embeddings_per_partition = embed_tokens.num_org_embeddings_per_partition
-            self.num_added_embeddings_per_partition = embed_tokens.num_added_embeddings_per_partition
-            self.output_size = self.num_embeddings_padded
-            self.output_size_per_partition = self.num_embeddings_per_partition
-            self.output_partition_sizes = [self.num_embeddings_per_partition]
         return super().tie_weights(embed_tokens)
 
 

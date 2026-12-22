@@ -19,7 +19,7 @@
 
 from collections.abc import Callable, Collection
 from contextlib import contextmanager, nullcontext
-from functools import cached_property, partial
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -476,35 +476,17 @@ class AscendModelState(DefaultModelState):
 
         return super().dummy_inputs_embeds(num_tokens)
 
-    @cached_property
-    def _pcp_input_embeddings(self):
-        if self.vllm_config.parallel_config.prefill_context_parallel_size <= 1:
-            return ()
-
-        # Text models may have no model-level padding setter. Inspect the
-        # constructed exchange plans once, outside the per-batch hot path.
-        from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
-
-        return tuple(
-            module
-            for module in self.model.modules()
-            if isinstance(module, AscendVocabParallelEmbedding)
-            and module.parallel_mode is VocabParallelMode.PCP_X_TP
-            and module.token_exchange_group is not None
-        )
-
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states) -> torch.Tensor:
-        # MRV2 slices input IDs to the valid local rows before ForwardContext.
-        # Publish the common padded span before that slice, even on idle ranks.
-        setter = getattr(self.model, "set_embedding_num_tokens_padded", None)
-        join_exchange = setter is not None or getattr(self, "supports_mm_inputs", False)
-        if setter is not None:
-            setter(input_batch.num_tokens_after_padding)
-        elif not join_exchange:
-            for layer in self._pcp_input_embeddings:
-                layer.set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
-                join_exchange = True
-        if join_exchange and input_batch.num_tokens == 0:
+        # MRV2 prepares MM embeddings before entering ForwardContext. Upstream
+        # slices input_ids to valid local rows to match the image mask, leaving
+        # different input lengths on PCP ranks. Publish the common padded length
+        # (including graph padding) before that slice, and overwrite it each batch.
+        set_embedding_num_tokens_padded = getattr(self.model, "set_embedding_num_tokens_padded", None)
+        if set_embedding_num_tokens_padded is not None:
+            set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
+        if (
+            set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False)
+        ) and input_batch.num_tokens == 0:
             # vLLM #64435 skips embedding lookup for empty local PCP batches.
             # Ascend must still join the padded token exchange with busy peers.
             empty_ids = input_batch.input_ids[:0]

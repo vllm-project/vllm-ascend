@@ -1045,7 +1045,7 @@ def test_issue26735_unnamed_embedding_roles(monkeypatch):
         AscendVocabParallelEmbedding(2, 16),
         AscendVocabParallelEmbedding(128, 8),
         AscendVocabParallelEmbedding(128, 16, prefix="position_embeddings"),
-        AscendParallelLMHead(128, 16),
+        AscendParallelLMHead(128, 8),
     ):
         assert layer.parallel_mode is VocabParallelMode.STANDARD
 
@@ -1073,7 +1073,11 @@ def test_issue26735_tied_head_gathers_full_vocab(monkeypatch, prefix):
         _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP, exchange_rank=rank, model_config=model)
         layer = AscendVocabParallelEmbedding(128, 16)
         layer.weight_loader(layer.weight, weight)
-        heads.append(AscendParallelLMHead(128, 16, prefix=prefix).tie_weights(layer))
+        head = AscendParallelLMHead(128, 16, prefix=prefix)
+        assert head.parallel_mode is VocabParallelMode.PCP_X_TP
+        assert head.shard_indices == layer.shard_indices
+        assert head.token_exchange_group is None
+        heads.append(head.tie_weights(layer))
 
     config = MagicMock()
     config.model_config.head_dtype = None
@@ -1101,8 +1105,24 @@ def test_issue26735_tied_head_respects_ambiguous_input_layout(monkeypatch):
     )
     _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP, model_config=model)
     layer = AscendVocabParallelEmbedding(128, 16)
-    head = AscendParallelLMHead(128, 16, prefix="lm_head").tie_weights(layer)
-    assert head.parallel_mode is VocabParallelMode.STANDARD
+    assert layer.parallel_mode is VocabParallelMode.STANDARD
+    for bias in (False, True):
+        with pytest.raises(ValueError, match="Incompatible tied PCP layout"):
+            AscendParallelLMHead(128, 16, prefix="lm_head", bias=bias).tie_weights(layer)
+
+
+def test_issue26735_fine_grained_unnamed_vocab_roles(monkeypatch):
+    from vllm_ascend.ops import vocab_parallel_embedding as ops
+
+    model = SimpleNamespace(
+        get_vocab_size=lambda: 128, get_inputs_embeds_size=lambda: 16, hf_text_config=SimpleNamespace()
+    )
+    _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED, model_config=model)
+    monkeypatch.setattr(ops, "lmhead_tp_enable", lambda: True)
+    monkeypatch.setattr(ops, "get_lmhead_tp_group", ops.get_embed_tp_group)
+    layer = AscendVocabParallelEmbedding(128, 16)
+    head = AscendParallelLMHead(128, 16)
+    assert layer.parallel_mode is head.parallel_mode is VocabParallelMode.FINE_GRAINED
+    assert layer.token_exchange_group is ops.get_embed_tp_group()
+    assert head.token_exchange_group is None
     assert head.shard_indices == layer.shard_indices
-    with pytest.raises(ValueError, match="Incompatible tied PCP layout: .*bias"):
-        AscendParallelLMHead(128, 16, prefix="lm_head", bias=True).tie_weights(layer)
