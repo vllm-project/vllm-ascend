@@ -175,21 +175,23 @@ public:
             AivSetFlag(resultSlot);
             return;
         }
-        if (s2 == beginS2) {
-            LoadWeights();
-            LoadKeyScale(s2, scanLength);
-            if (topk_.sink.packed) topk_.PrefetchPool(beginS2, endS2);
-        }
-        if (s2 == beginS2 || s2 % CUBE_TILE_ROWS == 0U) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);
-            // Preload only a scale block that this shard will consume.
-            uint32_t next = (s2 / CUBE_TILE_ROWS + 1U) * CUBE_TILE_ROWS;
-            if (next < endS2) LoadKeyScale(next, scanLength);
-        }
-        const uint32_t scaleSlot = (s2 / CUBE_TILE_ROWS) & 1U;
-        const uint32_t scaleOffset = scaleSlot * TOPK + s2 % CUBE_TILE_ROWS * BLOCK_SIZE;
-        // Restart grouping at each shard, including odd and partial first pages.
+        // Begin the first scale window at this shard's first logical page.
+        static_assert(TOPK == CUBE_TILE_ROWS * BLOCK_SIZE);
         const uint32_t relative = s2 - beginS2;
+        const uint32_t scaleSlot = (relative / CUBE_TILE_ROWS) & 1U;
+        if (relative % CUBE_TILE_ROWS == 0U) {
+            const uint32_t shardEnd = endS2 * BLOCK_SIZE;
+            const uint32_t limit = scanLength < shardEnd ? scanLength : shardEnd;
+            if (relative == 0U) {
+                LoadWeights();
+                LoadKeyScale(s2, limit, 0U);
+                if (topk_.sink.packed) topk_.PrefetchPool(beginS2, endS2);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);
+            const uint32_t next = s2 + CUBE_TILE_ROWS;
+            if (next < endS2) LoadKeyScale(next, limit, scaleSlot ^ 1U);
+        }
+        const uint32_t scaleOffset = scaleSlot * TOPK + relative % CUBE_TILE_ROWS * BLOCK_SIZE;
         const uint32_t group = (relative / SCORE_STORE_PAGES) & 1U;
         const uint32_t page = relative % SCORE_STORE_PAGES;
         const uint32_t base = local_ ? (relative - page) * VECTOR_U16_LANES
@@ -319,10 +321,8 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void LoadKeyScale(uint32_t s2, uint32_t scanLength)
+    __aicore__ inline void LoadKeyScale(uint32_t scaleGroup, uint32_t scanLength, uint32_t slot)
     {
-        const uint32_t slot = (s2 / CUBE_TILE_ROWS) & 1U;
-        const uint32_t scaleGroup = s2 / CUBE_TILE_ROWS * CUBE_TILE_ROWS;
         uint32_t length = scanLength - scaleGroup * BLOCK_SIZE;
         if (length > TOPK) {
             length = TOPK;
@@ -333,21 +333,36 @@ private:
             AscendC::Duplicate(destination[length - tail], 0.0F, BLOCK_SIZE);
         }
         SyncLocalPipe<AscendC::HardEvent::V_MTE2>(AscendC::HardEvent::V_MTE2);
-        const uint32_t pages = (length + BLOCK_SIZE - 1U) / BLOCK_SIZE;
-        for (uint32_t page = 0; page < pages; ++page) {
-            uint32_t count = length - page * BLOCK_SIZE;
-            if (count > BLOCK_SIZE) {
-                count = BLOCK_SIZE;
+        // Physical pages may be scattered. Reuse the DMA descriptor for
+        // full pages and compute padding only for the final partial page.
+        const uint32_t full = length / BLOCK_SIZE;
+        const uint32_t base = batch_ * blockTableWidth_ + scaleGroup;
+        AscendC::DataCopyExtParams copy{1U, BLOCK_SIZE * sizeof(float), 0U, 0U, 0U};
+        AscendC::DataCopyPadExtParams<float> pad{false, 0U, 0U, 0.0F};
+        // Keep a constant trip count for the unrolled path. A short window
+        // must stop at its last valid page even when the shard ends mid-tile.
+        if (full == CUBE_TILE_ROWS) {
+#pragma unroll 4
+            for (uint32_t page = 0; page < CUBE_TILE_ROWS; ++page) {
+                const int32_t physical = blockTableGm_.GetValue(base + page);
+                AscendC::DataCopyPad(destination[page * BLOCK_SIZE],
+                    keyScaleGm_[static_cast<uint64_t>(physical) * scaleStride_], copy, pad);
             }
-            const int32_t physical = blockTableGm_.GetValue(
-                batch_ * blockTableWidth_ + scaleGroup + page);
-            AscendC::DataCopyExtParams copy{
-                1U, static_cast<uint32_t>(count * sizeof(float)), 0U, 0U, 0U};
+        } else {
+            for (uint32_t page = 0; page < full; ++page) {
+                const int32_t physical = blockTableGm_.GetValue(base + page);
+                AscendC::DataCopyPad(destination[page * BLOCK_SIZE],
+                    keyScaleGm_[static_cast<uint64_t>(physical) * scaleStride_], copy, pad);
+            }
+        }
+        if (tail != 0U) {
+            const int32_t physical = blockTableGm_.GetValue(base + full);
+            copy.blockLen = tail * sizeof(float);
             constexpr uint32_t dmaElements = ALIGNMENT_BYTES / sizeof(float);
-            const uint8_t padding = static_cast<uint8_t>((dmaElements - count % dmaElements) % dmaElements);
-            AscendC::DataCopyPadExtParams<float> pad{true, 0U, padding, 0.0F};
-            AscendC::DataCopyPad(destination[page * BLOCK_SIZE],
-                keyScaleGm_[static_cast<uint64_t>(physical) * scaleStride_], copy, pad);
+            AscendC::DataCopyPadExtParams<float> endPad{
+                true, 0U, static_cast<uint8_t>((dmaElements - tail % dmaElements) % dmaElements), 0.0F};
+            AscendC::DataCopyPad(destination[full * BLOCK_SIZE],
+                keyScaleGm_[static_cast<uint64_t>(physical) * scaleStride_], copy, endPad);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);
     }
