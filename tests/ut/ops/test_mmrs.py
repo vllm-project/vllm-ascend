@@ -9,6 +9,7 @@ import torch
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 from vllm_ascend.ops import mmrs
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 ATTENTION_LAYER_NAME = "model.layers.0.self_attn.attn"
@@ -329,9 +330,7 @@ def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     with (
         patch.object(mmrs, "get_current_vllm_config", return_value=config),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
-        # "megamoe": CANN MegaMoe (requested as 2/3) owns the AI CPU (KFC)
-        # communication resources, so the op must stay on the fallback path
-        # (#25581); the other gates keep the default inactive MegaMoe.
+        # Preserve the BF16 fallback with CANN MegaMoe (#25581).
         patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=int(gate == "megamoe"))),
         patch.object(mmrs, "is_mega_moe_supported", return_value=gate == "megamoe"),
     ):
@@ -528,3 +527,176 @@ def test_apply_into_delegates_to_previous_custom_op(harness):
     previous.apply_impl.assert_called_once()
     h.fused.assert_not_called()
     h.reduce_scatter.assert_not_called()
+
+
+@pytest.fixture
+def mx(harness):
+    h = harness
+    h.scheme = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+    h.scheme.group_size = 32
+    h.scheme.dynamic_mx_quant_scale_alg = 0
+    h.layer.quant_method = Mock(quant_method=h.scheme)
+    h.layer.weight = torch.empty(256, 32, dtype=torch.float8_e4m3fn)
+    h.layer.weight_scale = torch.empty(4, 32, 2, dtype=torch.uint8)
+    h.profile.supports_weight_format.return_value = True
+    with (
+        patch.object(mmrs.torch_npu, "npu_dynamic_mx_quant", create=True) as h.quantize,
+        patch.object(mmrs.torch_npu, "npu_quant_mm_reduce_scatter", create=True) as h.mmrs,
+        patch.object(mmrs.torch_npu, "float8_e8m0fnu", create=True) as h.e8m0,
+    ):
+        yield h
+
+
+@pytest.mark.parametrize(
+    "tp_size,tokens,mc2_mode",
+    [(2, 2, 0), (4, 16384, 0), (4, 16384, 2), (4, 16384, 3), (8, 256, 0), (16, 32, 0), (32, 32, 0), (64, 64, 0)],
+)
+def test_mxfp8_mmrs_reuses_prepared_input_and_nd_weights(mx, tp_size, tokens, mc2_mode):
+    h = mx
+    if mc2_mode:
+        # AscendConfig normalizes both MegaMoe modes to 1 before the layer is built.
+        mmrs.get_ascend_config.return_value = SimpleNamespace(
+            enable_fused_mc2=1, megamoe_shared_expert_fusion=mc2_mode == 3
+        )
+        mmrs.is_mega_moe_supported.return_value = True
+    h.group.world_size = h.layer.tp_size = tp_size
+    op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME)
+    assert op.enabled and h.layer.skip_weight_nz_conversion
+    x = torch.empty(tokens, 256, dtype=torch.bfloat16)
+    quantized = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scale = torch.empty(tokens, 4, 2, dtype=torch.uint8)
+    h.quantize.return_value = (quantized, scale)
+    shard = torch.empty(tokens // tp_size, 32, dtype=x.dtype)
+    h.mmrs.return_value = (shard, None)
+
+    assert op.run(x) is shard
+    h.quantize.assert_called_once_with(x, dst_type=torch.float8_e4m3fn, scale_alg=0)
+    h.mmrs.assert_called_once_with(
+        quantized,
+        h.layer.weight,
+        "original-tp",
+        tp_size,
+        x1_scale=scale,
+        x2_scale=h.layer.weight_scale,
+        x1_scale_dtype=h.e8m0,
+        x2_scale_dtype=h.e8m0,
+        group_sizes=[1, 1, 32],
+        reduce_op="sum",
+        y_dtype=x.dtype,
+    )
+    h.reduce_scatter.assert_not_called()
+    h.layer.quant_method.apply.assert_not_called()
+
+
+@pytest.mark.parametrize("attribute", ["weight", "weight_scale"])
+@pytest.mark.parametrize("missing", [True, False], ids=["absent", "none"])
+def test_mxfp8_fusion_waits_for_loaded_weights(mx, attribute, missing):
+    op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(mx.layer, ATTENTION_LAYER_NAME)
+    x = torch.empty(2, 256, dtype=torch.bfloat16)
+    tensor = getattr(mx.layer, attribute)
+    if missing:
+        delattr(mx.layer, attribute)
+    else:
+        setattr(mx.layer, attribute, None)
+
+    assert not op._can_fuse(x)
+    mx.weight_format.assert_not_called()
+
+    setattr(mx.layer, attribute, tensor)
+    assert op._can_fuse(x)
+
+
+@pytest.mark.parametrize("case", ["decode", "mixed", "profile", "unaligned", "nz", "scale", "weight"])
+def test_mxfp8_fallback_preserves_sp_shard(mx, case):
+    h = mx
+    op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME)
+    if case == "decode":
+        h.metadata.num_prefills, h.metadata.num_decodes = 0, 1
+    elif case == "mixed":
+        h.metadata.num_decodes = 1
+    elif case == "profile":
+        h.context.attn_metadata = None
+    elif case == "nz":
+        h.weight_format.return_value = ACL_FORMAT_FRACTAL_NZ
+    elif case == "scale":
+        h.layer.weight_scale = h.layer.weight_scale[:-1]
+    elif case == "weight":
+        h.layer.weight = h.layer.weight.t()
+    tokens = 3 if case == "unaligned" else 4
+    x = torch.ones(tokens, 256, dtype=torch.bfloat16)
+    qmm = torch.arange(tokens * 32).reshape(tokens, 32).to(x.dtype)
+    h.layer.quant_method.apply.return_value = qmm
+
+    torch.testing.assert_close(op.run(x), h.scatter(qmm))
+    h.layer.quant_method.apply.assert_called_once_with(h.layer, x, None)
+    h.reduce_scatter.assert_called_once_with(qmm)
+    h.quantize.assert_not_called()
+    h.mmrs.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["hardware", "comm", "group_size", "interface", "tp", "width", "decode_node", "owner"])
+def test_mxfp8_disabled_keeps_default_weight_layout(mx, case):
+    h = mx
+    if case == "hardware":
+        h.profile.supports_weight_format.return_value = False
+    elif case == "comm":
+        h.profile.supports.return_value = False
+    elif case == "group_size":
+        h.scheme.group_size = 64
+    elif case == "interface":
+        mmrs.torch_npu.npu_quant_mm_reduce_scatter = None
+    elif case == "tp":
+        h.group.world_size = h.layer.tp_size = 1
+    elif case == "width":
+        h.layer.input_size_per_partition = None
+    elif case == "decode_node":
+        mmrs.get_current_vllm_config.return_value.kv_transfer_config = SimpleNamespace(
+            is_kv_consumer=True, is_kv_producer=False
+        )
+    elif case == "owner":
+        h.layer.custom_op = Mock()
+
+    op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME)
+    assert not op.enabled
+    assert not hasattr(h.layer, "skip_weight_nz_conversion")
+
+
+@pytest.mark.parametrize("width,expected", [(223, False), (225, True), (65504, True), (65505, False)])
+def test_mxfp8_k_limits_include_tp_padding_on_every_rank(mx, width, expected):
+    h = mx
+    h.layer.input_size_per_partition = width
+    for rank in range(h.group.world_size):
+        h.group.rank_in_group = h.layer.tp_rank = rank
+        left = rank * width % 32
+        h.layer.mxfp8_tp_padding = (left, -(left + width) % 32)
+        k = width + sum(h.layer.mxfp8_tp_padding)
+        h.layer.weight = torch.empty(k, 32, dtype=torch.float8_e4m3fn)
+        h.layer.weight_scale = torch.empty((k + 63) // 64, 32, 2, dtype=torch.uint8)
+        op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME)
+        assert op._can_fuse(torch.empty(2, width, dtype=torch.bfloat16)) is expected
+
+
+def test_mxfp8_communication_limit_uses_unsharded_rows(mx):
+    op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(mx.layer, ATTENTION_LAYER_NAME)
+    max_rows = 63 * (256 * 1024 * 1024 // (32 * 2))
+    assert op._can_fuse(torch.empty(max_rows, 256, dtype=torch.bfloat16, device="meta"))
+    assert not op._can_fuse(torch.empty(max_rows + 2, 256, dtype=torch.bfloat16, device="meta"))
+
+
+def test_mxfp8_loader_keeps_nd_and_failed_collective_is_not_retried(mx):
+    h = mx
+    h.layer.weight = torch.empty(32, 256, dtype=torch.float8_e4m3fn)
+    h.layer.weight_scale = torch.empty(32, 8, dtype=torch.uint8)
+    op = mmrs.SequenceParallelMXFP8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME)
+    h.scheme.process_weights_after_loading(h.layer)
+    assert h.layer.weight.shape == (256, 32)
+    assert h.layer.weight_scale.shape == (4, 32, 2)
+
+    x = torch.empty(2, 256, dtype=torch.bfloat16)
+    h.quantize.return_value = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.empty(2, 4, 2, dtype=torch.uint8))
+    h.mmrs.side_effect = RuntimeError("collective failed")
+    with pytest.raises(RuntimeError, match="collective failed"):
+        op.run(x)
+    h.mmrs.assert_called_once()
+    h.reduce_scatter.assert_not_called()
+    h.layer.quant_method.apply.assert_not_called()

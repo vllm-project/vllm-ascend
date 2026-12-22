@@ -199,6 +199,22 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             assert model.load_weights([("embed_tokens.weight", weight)]) == {"embed_tokens.weight"}
             torch.testing.assert_close(model.embed_tokens.weight, weight)
 
+    def test_mmrs_selects_mxfp8_only_for_the_mx_scheme(self):
+        scheme = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})()
+        o_proj = SimpleNamespace(tp_size=2, quant_method=SimpleNamespace(quant_method=scheme))
+        name = "model.layers.0.self_attn.attn"
+        with (
+            patch.object(m3, "SequenceParallelMXFP8MMReduceScatterOp") as mx,
+            patch.object(m3, "SequenceParallelMMReduceScatterOp") as bf16,
+        ):
+            self.assertIs(m3._make_o_proj_mmrs(o_proj, name), mx.return_value)
+            mx.assert_called_once_with(o_proj, name)
+            bf16.assert_not_called()
+
+            o_proj.quant_method = None
+            self.assertIs(m3._make_o_proj_mmrs(o_proj, name), bf16.return_value)
+            bf16.assert_called_once_with(o_proj, name, min_tokens=_MMRS_MIN_TOKENS, max_tokens=_MMRS_MAX_TOKENS)
+
     def test_mmrs_token_limits(self):
         self.assertEqual(_MMRS_MIN_TOKENS, 256)
         self.assertEqual(_MMRS_MAX_TOKENS, 16384)
