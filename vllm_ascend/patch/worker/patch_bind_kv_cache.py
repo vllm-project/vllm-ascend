@@ -1,5 +1,8 @@
 from typing import Any
 
+import torch
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
 from vllm_ascend.models.step5.sparse_attention import AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer
@@ -17,7 +20,10 @@ def bind_kv_cache_to_layers(
     Mamba state lists/tuples directly. Known unpackers (including HY4 Flash
     with its one-element tuple) and opted-in layers receive these views through
     their hooks. A layer can register a ``kv_cache_adapter`` for extra setup
-    without replacing its upstream hook.
+    without replacing its upstream hook. Non-``AttentionLayerBase`` targets
+    with a callable ``bind_kv_cache`` hook still receive single-tensor views
+    through their hook, while upstream ``AttentionLayerBase`` subclasses keep
+    direct assignment unless opted in or using ``kv_cache_adapter``.
     """
     unpacking_layers: tuple[type[Any], ...] = (
         DeepseekV41CacheLayer,
@@ -31,5 +37,11 @@ def bind_kv_cache_to_layers(
             layer.bind_kv_cache(kv_cache)
         elif (adapter := getattr(layer, "kv_cache_adapter", None)) is not None:
             adapter(layer, kv_cache)
+        elif (
+            isinstance(kv_cache, torch.Tensor)
+            and not isinstance(layer, AttentionLayerBase)
+            and callable(bind_fn := getattr(layer, "bind_kv_cache", None))
+        ):
+            bind_fn(kv_cache)
         else:
             layer.kv_cache = kv_cache
