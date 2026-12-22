@@ -367,9 +367,7 @@ vllm bench serve --model Qwen/Qwen3-VL-8B-Instruct --served-model-name qwen3vl -
 
 After several minutes, you can get the performance evaluation result.
 
-The `random` dataset generates text-only requests and does not exercise the
-vision encoder. To load-test the multimodal path, use `random-mm` with the
-chat backend and an image bucket. For example:
+The `random` dataset generates text-only requests and does not exercise the vision encoder. To load-test the multimodal path, use `random-mm` with the chat backend and an image bucket. For example:
 
 ```shell
 vllm bench serve \
@@ -389,11 +387,7 @@ vllm bench serve \
   --result-dir ./results
 ```
 
-Use `--request-rate inf` to saturate the server. A finite rate such as `1`
-measures steady-state serving instead. Revisit the image size, prompt and
-output lengths, and concurrency together so that the benchmark reflects the
-target visual workload. Run the accuracy evaluation in Section 7 in addition
-to the serving benchmark to cover output quality.
+Use `--request-rate inf` to saturate the server. A finite rate such as `1` measures steady-state serving instead. Revisit the image size, prompt and output lengths, and concurrency together so that the benchmark reflects the target visual workload. Run the accuracy evaluation in Section 7 in addition to the serving benchmark to cover output quality.
 
 ## 9 Performance Tuning
 
