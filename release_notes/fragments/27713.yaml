@@ -2,8 +2,8 @@ pr: 27713
 entries:
   - category: performance
     text: >-
-      Users running Qwen3-0.6B in BF16 on a single Ascend 910B2 can generate
-      tokens faster with Model Runner V2. In a single-request benchmark with
-      128 input and 32 output tokens, full ACL graphs and a 1 GiB KV cache,
-      median output throughput increased by about 36% with synchronous
-      scheduling, prefix caching disabled and torch.compile disabled.
+      Model Runner V2 improved median output throughput by 32.8% to 36.7%
+      across three Qwen3-0.6B benchmarks on a single Ascend 910B2 using BF16.
+      Each run used one request at a time with 128 input and 32 output tokens,
+      full ACL graphs, a 1 GiB KV cache and synchronous scheduling, with
+      prefix caching and torch.compile disabled.
