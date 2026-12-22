@@ -1675,45 +1675,47 @@ def test_draft_uses_own_padding_and_slots_but_keeps_global_kvpp_history(mode, du
     assert state.kvpp_runtime.prepare_forward.call_args_list == [call(True), call(not dummy)]
 
 
-def _make_adaptive_pcp_manager(config, rank):
+def _make_adaptive_pcp_manager(rank, mode=CUDAGraphMode.FULL_DECODE_ONLY, model_type="deepseek_v41"):
+    config = _make_pcp_config(
+        mode,
+        speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
+    )
+    config.model_config.hf_text_config.model_type = model_type
     manager = _make_factory_pcp_manager(config, rank)
     buffers = AscendInputBuffers(max_num_reqs=8, max_num_tokens=64, device=torch.device("cpu"))
     manager.set_runner_state(config, KVCacheConfig(0, [], []), buffers)
     return manager
 
 
-@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"])
-def test_adaptive_verification_replicates_decode(mode, rank, model_type):
-    config = _make_pcp_config(
-        mode, speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True)
-    )
-    config.model_config.hf_text_config.model_type = model_type
-    manager = _make_adaptive_pcp_manager(config, rank)
-    assert manager.uses_v41_adaptive_decode
+@pytest.mark.parametrize(
+    "model_type,rank,mode",
+    [
+        ("deepseek_v41", 0, CUDAGraphMode.NONE),
+        ("deepseek_v41", 1, CUDAGraphMode.NONE),
+        ("deepseek_v41", 0, CUDAGraphMode.FULL_DECODE_ONLY),
+        ("deepseek_v41", 1, CUDAGraphMode.FULL_DECODE_ONLY),
+        ("deepseek_v41_text", 0, CUDAGraphMode.FULL_DECODE_ONLY),
+        ("deepseek_v4.1", 0, CUDAGraphMode.FULL_DECODE_ONLY),
+        ("deepseek_v4.1_text", 0, CUDAGraphMode.FULL_DECODE_ONLY),
+    ],
+)
+def test_adaptive_pcp_replicates_decode_requests(model_type, rank, mode):
+    manager = _make_adaptive_pcp_manager(rank, mode, model_type)
     assert not manager.shard_decode_requests
-    # Dispatch must reserve the entire variable-width decode batch on each
-    # rank, including a zero-draft request beside a full-budget request.
-    widths = np.array([1, 4, 2], dtype=np.int32)
-    assert manager.get_num_tokens_for_dispatch(widths, np.zeros(3, dtype=bool)) == 7
+    assert manager.get_num_tokens_for_dispatch(np.array([1, 4, 2]), np.zeros(3, dtype=bool)) == 7
 
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("widths", [(1, 1, 1), (1, 4, 2), (4, 4, 4)])
 def test_adaptive_pcp_replays_variable_budgets_with_fixed_graph_shape(rank, widths):
-    config = _make_pcp_config(
-        CUDAGraphMode.FULL_DECODE_ONLY,
-        speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
-    )
-    config.model_config.hf_text_config.model_type = "deepseek_v41"
-    manager = _make_adaptive_pcp_manager(config, rank)
+    manager = _make_adaptive_pcp_manager(rank)
     batch = _make_policy_batch(widths, [False] * len(widths))
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=16, num_reqs=4, max_query_len=4)
     batch.num_tokens_after_padding = desc.num_tokens
     batch.num_reqs_after_padding = desc.num_reqs
     batch.max_query_len = desc.max_query_len
     batch.num_draft_tokens = batch.num_tokens - batch.num_reqs
+    batch.num_draft_tokens_per_req = batch.num_scheduled_tokens - 1
     token_padding = desc.num_tokens - batch.num_tokens
     batch.input_ids = torch.nn.functional.pad(batch.input_ids, (0, token_padding))
     batch.positions = torch.nn.functional.pad(batch.positions, (0, token_padding))
@@ -1731,7 +1733,9 @@ def test_adaptive_pcp_replays_variable_budgets_with_fixed_graph_shape(rank, widt
     assert local_batch.max_query_len == desc.max_query_len
     np.testing.assert_array_equal(local_batch.num_scheduled_tokens, widths)
     np.testing.assert_array_equal(local_batch.query_start_loc_np, batch.query_start_loc_np)
+    torch.testing.assert_close(local_batch.query_start_loc, batch.query_start_loc)
     torch.testing.assert_close(local_batch.input_ids, batch.input_ids)
+    assert local_batch.is_padding[batch.num_tokens :].all()
 
 
 @pytest.mark.parametrize("num_drafts", [5, STATE_RING_ROWS - 1, STATE_RING_ROWS])
@@ -1743,33 +1747,36 @@ def test_v41_pcp_varlen_graph_bound(num_drafts):
     assert bound == min(num_drafts + 1, STATE_RING_ROWS)
 
 
-@pytest.mark.parametrize("draft_budget", [0, 3, 9])
-@pytest.mark.parametrize("array_budget", [False, True])
-def test_pcp_adaptive_budget_uses_root_selection(draft_budget, array_budget):
-    manager = AscendPCPManager.__new__(AscendPCPManager)
-    local = ({"a": 3, "b": 6}, {"a": 1, "b": 1}, 1)
-    if array_budget:
-        local = (np.array([3, 6]), np.array([1, 1]), 1)
-    root = (local[0], local[1], draft_budget)
-    adaptive = SimpleNamespace(_batch_budget=local)
-    group = MagicMock()
-    group.broadcast_object.return_value = draft_budget
-    with patch("vllm_ascend.worker.v2.pcp_manager.get_pcp_group", return_value=group):
-        assert manager.sync_adaptive_budget(adaptive) == 2 + draft_budget
-    assert adaptive._batch_budget == root
-    group.broadcast_object.assert_called_once_with(local[2], src=0)
+@pytest.mark.parametrize("rank", [0, 1])
+def test_pcp_adaptive_budget_uses_same_tp_source_across_steps(rank):
+    manager = _make_adaptive_pcp_manager(rank)
+    pcp = SimpleNamespace(rank_in_group=rank, ranks=[3, 11], cpu_group=object())
+    tp = MagicMock()
+    buffers = []
 
+    def broadcast(value, src, group):
+        assert src == 3 and group is pcp.cpu_group
+        assert value.device.type == "cpu" and value.numel() == 1
+        buffers.append(value)
+        if rank == 0:
+            assert int(value[0]) == budget
+        else:
+            value.fill_(budget)
 
-def test_pcp_draft_confidences_sync_only_active_rows():
-    manager = AscendPCPManager.__new__(AscendPCPManager)
-    probabilities = torch.zeros(4, 3)
-    root = torch.tensor([[0.9, 0.8, 0.7], [0.6, 0.5, 0.4]])
-    group = MagicMock()
-    group.broadcast.side_effect = lambda value, src: value.copy_(root)
-    with patch("vllm_ascend.worker.v2.pcp_manager.get_pcp_group", return_value=group):
-        manager.sync_draft_confidences(probabilities, 2)
-    torch.testing.assert_close(probabilities[:2], root)
-    assert torch.count_nonzero(probabilities[2:]) == 0
+    with (
+        patch("vllm_ascend.worker.v2.pcp_manager.get_pcp_group", return_value=pcp),
+        patch("vllm_ascend.worker.v2.pcp_manager.get_tp_group", return_value=tp),
+        patch("torch.distributed.broadcast", side_effect=broadcast),
+    ):
+        for budget in (0, 3, 9):
+            tp.broadcast_object.return_value = budget
+            local = (np.array([3, 6]), np.array([1, 1]), 3)
+            adaptive = SimpleNamespace(_batch_budget=local)
+            assert manager.sync_adaptive_budget(adaptive, 5) == 2 + budget
+            drafts, non_drafts, selected = adaptive._batch_budget
+            assert drafts is local[0] and non_drafts is local[1] and selected == budget
+    assert len(buffers) == 3 and all(buf is buffers[0] for buf in buffers)
+    assert tp.broadcast_object.call_count == (3 if rank == 0 else 0)
 
 
 @pytest.mark.parametrize("confidence_probs,num_reqs", [(None, 2), (torch.zeros(4, 3), 0)])
@@ -1782,12 +1789,7 @@ def test_pcp_draft_confidences_skip_empty_collective(confidence_probs, num_reqs)
 
 @pytest.mark.parametrize("has_prefill", [False, True])
 def test_adaptive_pcp_dispatch_uses_admitted_tokens_once(has_prefill):
-    config = _make_pcp_config(
-        CUDAGraphMode.FULL_DECODE_ONLY,
-        speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
-    )
-    config.model_config.hf_text_config.model_type = "deepseek_v41"
-    manager = _make_adaptive_pcp_manager(config, 0)
+    manager = _make_adaptive_pcp_manager(0)
     widths = np.array([4, 8], dtype=np.int32)
     prefilling = np.array([False, has_prefill])
     # The second request contributes four prefill tokens per rank in a

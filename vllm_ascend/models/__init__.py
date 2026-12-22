@@ -2,6 +2,10 @@ from importlib import import_module
 
 from vllm import ModelRegistry
 
+# Declare adaptive PCP support beside model registration, without loading device code.
+DEEPSEEK_V41_ARCH = "DeepseekV41ForCausalLM"
+REPLICATED_ADAPTIVE_PCP_MODELS = frozenset({(DEEPSEEK_V41_ARCH, "dspark")})
+
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
     "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
@@ -107,7 +111,7 @@ def register_model():
         "vllm_ascend.models.deepseek_v4.vl_model:AscendDeepseekV4ForConditionalGeneration",
     )
     ModelRegistry.register_model(
-        "DeepseekV41ForCausalLM",
+        DEEPSEEK_V41_ARCH,
         "vllm_ascend.models.deepseek_v41.vl_model:AscendDeepseekV41ForCausalLM",
     )
     ModelRegistry.register_model(

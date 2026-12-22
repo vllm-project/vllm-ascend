@@ -71,7 +71,7 @@ from vllm_ascend.utils import (
     pad_num_tokens,
     refresh_block_size,
     update_cudagraph_capture_sizes,
-    uses_v41_dspark_adaptive_verification,
+    requires_replicated_pcp_decode,
     enable_sp,
     uses_ascend_store_memcache,
 )
@@ -2792,7 +2792,7 @@ def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
     # Only V4.1 DSpark mirrors the admitted query boundaries for PCP partitioning.
-    if dcp_size > 1 or (pcp_size > 1 and not uses_v41_dspark_adaptive_verification(vllm_config)):
+    if dcp_size > 1 or (pcp_size > 1 and not requires_replicated_pcp_decode(vllm_config)):
         raise ValueError(
             "Adaptive verification on Ascend does not support "
             f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "

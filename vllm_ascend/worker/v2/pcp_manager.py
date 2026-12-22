@@ -25,7 +25,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -36,7 +36,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill, uses_v41_dspark_adaptive_verification
+from vllm_ascend.utils import get_max_replicated_pcp_prefill, requires_replicated_pcp_decode
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
@@ -133,8 +133,9 @@ class AscendPCPManager(PCPManager):
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
-    uses_v41_adaptive_decode: bool = False
+    replicates_adaptive_decode: bool = False
     _adaptive_decode_num_tokens: int | None = None
+    _draft_budget_cpu: torch.Tensor
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
@@ -222,28 +223,35 @@ class AscendPCPManager(PCPManager):
         if self._pad_slot_id.dtype != slot_dtype:
             self._pad_slot_id = self._pad_slot_id.to(slot_dtype)
 
-    def sync_adaptive_budget(self, adaptive_verification: "AdaptiveVerificationManager") -> int:
-        """Select one PCP budget before compaction and graph dispatch.
-
-        Upstream cost curves are synchronized within TP only. PCP ranks can
-        profile different costs, so independently selected budgets can differ.
-        Keep this adapter until upstream coordinates adaptive budgets over PCP.
-        """
+    def sync_adaptive_budget(self, adaptive_verification: "AdaptiveVerificationManager", num_tokens: int) -> int:
+        """Align the upstream allocator and graph dispatch before batch compaction."""
+        # Cost curves can differ between PCP ranks. Elect TP0 on PCP0, then
+        # fan out along PCP so every TP peer dispatches the same graph.
         batch_budget = adaptive_verification._batch_budget
         assert batch_budget is not None
         scheduled_drafts, non_draft_tokens, local_budget = batch_budget
-        # All PCP ranks share the schedule. Only the cost-based budget can differ.
-        draft_budget = get_pcp_group().broadcast_object(local_budget, src=0)
-        adaptive_verification._batch_budget = (scheduled_drafts, non_draft_tokens, draft_budget)
-        base_tokens = (
-            sum(non_draft_tokens.values()) if isinstance(non_draft_tokens, dict) else int(non_draft_tokens.sum())
-        )
-        return base_tokens + draft_budget
+        pcp = get_pcp_group()
+        if pcp.rank_in_group == 0:
+            self._draft_budget_cpu.fill_(get_tp_group().broadcast_object(local_budget, src=0))
+        # The budget is already on the host. A fixed-size CPU collective avoids
+        # serializing a Python object and exchanging its size on every PCP step.
+        torch.distributed.broadcast(self._draft_budget_cpu, src=pcp.ranks[0], group=pcp.cpu_group)
+        budget = int(self._draft_budget_cpu[0])
+        # Upstream already counted the non-draft tokens. Preserve its per-request
+        # containers (dicts on v0.35, arrays on main) and adjust only the total.
+        if budget != local_budget:
+            adaptive_verification._batch_budget = (scheduled_drafts, non_draft_tokens, budget)
+        return num_tokens - local_budget + budget
 
     def sync_draft_confidences(self, confidence_probs: torch.Tensor | None, num_reqs: int) -> None:
-        """Use identical confidence inputs to rank draft slots on every PCP rank."""
-        if confidence_probs is not None and num_reqs > 0:
-            get_pcp_group().broadcast(confidence_probs[:num_reqs], src=0)
+        """Give each allocator the same per-request scores as the budget owner."""
+        if confidence_probs is None or num_reqs == 0:
+            return
+        active = confidence_probs[:num_reqs]
+        pcp = get_pcp_group()
+        if pcp.rank_in_group == 0:
+            get_tp_group().broadcast(active, src=0)
+        pcp.broadcast(active, src=0)
 
     def set_runner_state(
         self,
@@ -253,9 +261,10 @@ class AscendPCPManager(PCPManager):
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
         self.vllm_config = vllm_config
-        self.uses_v41_adaptive_decode = uses_v41_dspark_adaptive_verification(vllm_config)
-        if self.uses_v41_adaptive_decode:
+        self.replicates_adaptive_decode = requires_replicated_pcp_decode(vllm_config)
+        if self.replicates_adaptive_decode:
             self.shard_decode_requests = False
+            self._draft_budget_cpu = torch.empty(1, dtype=torch.int64, device="cpu")
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
 
@@ -425,7 +434,7 @@ class AscendPCPManager(PCPManager):
             not has_requests_to_run_as_prefill(global_batch)
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and global_batch.num_draft_tokens == 0
-            and not (self.uses_v41_adaptive_decode and getattr(global_batch, "max_query_len", None) is not None)
+            and not (self.replicates_adaptive_decode and getattr(global_batch, "max_query_len", None) is not None)
         )
 
     def partition_batch(
@@ -488,7 +497,7 @@ class AscendPCPManager(PCPManager):
         padded_num_reqs: int | None,
     ) -> AscendInputBatch:
         """Refresh Ascend-only local metadata after upstream PCP partitioning."""
-        if self.uses_v41_adaptive_decode:
+        if self.replicates_adaptive_decode:
             local_batch.max_query_len = global_batch.max_query_len
         self._pad_hidden_restore_idx(global_batch)
         if not self.shard_decode_requests:

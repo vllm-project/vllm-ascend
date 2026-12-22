@@ -198,6 +198,72 @@ def test_dspark_syncs_finished_proposals_once_across_runner_versions(monkeypatch
         torch.testing.assert_close(logits_buffer, original_logits)
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_adaptive_pcp_syncs_only_completed_confidence_rows(monkeypatch, rank):
+    spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.pcp_manager = object.__new__(pcp_module.AscendPCPManager)
+    spec.pcp_manager.replicates_adaptive_decode = True
+    spec.enable_adaptive_verification = True
+    scores = torch.zeros(4, 3)
+    sync = Mock(wraps=spec.pcp_manager.sync_draft_confidences)
+    monkeypatch.setattr(spec.pcp_manager, "sync_draft_confidences", sync)
+    root = torch.tensor([[0.9, 0.8, 0.7], [0.6, 0.5, 0.4]])
+    events = []
+
+    def propose(*args, **kwargs):
+        events.append("draft")
+        return torch.zeros(2, 3, dtype=torch.int64)
+
+    def broadcast_tp(value, src):
+        assert src == 0
+        events.append("tp")
+        value.copy_(root)
+
+    def broadcast_pcp(value, src):
+        assert src == 0
+        events.append("pcp")
+        if rank == 0:
+            torch.testing.assert_close(value, root)
+        else:
+            value.copy_(root)
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", propose)
+    monkeypatch.setattr(pcp_module, "get_tp_group", lambda: SimpleNamespace(broadcast=broadcast_tp))
+    monkeypatch.setattr(
+        pcp_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=rank, broadcast=broadcast_pcp)
+    )
+    for dummy, steps, num_reqs, probs in [
+        (True, 3, 2, scores),
+        (False, 0, 2, scores),
+        (False, 3, 0, scores),
+        (False, 3, 2, None),
+        (False, 3, 2, scores),
+    ]:
+        batch = SimpleNamespace(num_reqs=num_reqs)
+        spec.draft_token_confidence_probs = probs
+        sync.reset_mock()
+        events.clear()
+        spec.propose(
+            batch,
+            {},
+            {},
+            torch.empty(0),
+            None,
+            *[torch.empty(0) for _ in range(6)],
+            dummy_run=dummy,
+            num_speculative_tokens=steps,
+        )
+        if dummy or steps == 0 or not num_reqs or probs is None:
+            sync.assert_not_called()
+            assert events == ["draft"]
+            assert not scores.any()
+        else:
+            sync.assert_called_once_with(scores, 2)
+            assert events == (["draft", "tp", "pcp"] if rank == 0 else ["draft", "pcp"])
+            torch.testing.assert_close(scores[:2], root)
+            assert not scores[2:].any()
+
+
 @pytest.mark.parametrize("has_base_metadata", [False, True])
 @pytest.mark.parametrize("idle_dp", [False, True])
 def test_dspark_draft_metadata_preserves_base_and_marks_idle_dp(monkeypatch, has_base_metadata, idle_dp):

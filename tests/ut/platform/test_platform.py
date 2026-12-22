@@ -450,25 +450,46 @@ def test_validate_adaptive_preserves_other_configs(adaptive, cp_size):
     _validate_adaptive_verification_config(config)
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"])
-def test_validate_v41_adaptive_allows_dspark_pcp_with_dcp_disabled(model_type):
+@pytest.mark.parametrize(
+    "model,allowed",
+    [
+        (
+            SimpleNamespace(
+                architecture="DeepseekV41ForCausalLM", hf_text_config=SimpleNamespace(model_type="dspark_head")
+            ),
+            True,
+        ),
+        (
+            SimpleNamespace(architecture="Qwen3ForCausalLM", hf_text_config=SimpleNamespace(model_type="deepseek_v41")),
+            False,
+        ),
+        (SimpleNamespace(hf_config=None), False),
+    ],
+)
+def test_validate_adaptive_pcp_uses_resolved_target_architecture(model, allowed):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        model_config=model,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
     )
-    _validate_adaptive_verification_config(config)
+    if allowed:
+        _validate_adaptive_verification_config(config)
+    else:
+        with pytest.raises(ValueError, match="PCP=2, DCP=1"):
+            _validate_adaptive_verification_config(config)
 
 
-def test_validate_v41_adaptive_rejects_dcp_after_dspark_model_type_override():
+def test_validate_v41_adaptive_recognizes_dspark_model_type_override():
     class V41TextConfig(SimpleNamespace):
         model_type = "deepseek_v41_text"
 
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
         model_config=SimpleNamespace(hf_config=V41TextConfig(model_type="dspark_head")),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=2),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
     )
+    _validate_adaptive_verification_config(config)
+    config.parallel_config.decode_context_parallel_size = 2
     with pytest.raises(ValueError, match=r"Adaptive verification.*PCP=2, DCP=2"):
         _validate_adaptive_verification_config(config)
 

@@ -3535,4 +3535,6 @@ replicated on each PCP rank, even when `pcp_shard_decode_requests` is enabled,
 so changing per-request draft budgets retain the captured graph layout.
 Set `num_speculative_tokens` to at most 31. Each verification query also
 includes one target token, and the C2 state ring supports up to 32 query rows.
-Adaptive verification rejects a larger configuration at startup.
+With `num_speculative_tokens=32`, the 33-row query exceeds this limit.
+Adaptive verification raises `ValueError` during initialization, before graph
+dispatch. There is no automatic fallback for this configuration.

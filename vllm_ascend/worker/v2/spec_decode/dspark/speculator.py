@@ -390,10 +390,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         )
         if (
             isinstance(self.pcp_manager, AscendPCPManager)
-            and self.pcp_manager.uses_v41_adaptive_decode
+            and self.pcp_manager.replicates_adaptive_decode
             and self.enable_adaptive_verification
             and not dummy_run
             and num_speculative_tokens != 0
+            and input_batch.num_reqs > 0
+            and self.draft_token_confidence_probs is not None
         ):
             # The runner synchronizes tokens and logits. Adaptive allocation
             # must also see the same confidence scores on every PCP rank.

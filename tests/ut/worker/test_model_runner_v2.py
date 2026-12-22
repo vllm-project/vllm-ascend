@@ -242,18 +242,20 @@ def _make_batch_state(
 @pytest.mark.parametrize("budget", [0, 3, 6])
 def test_adaptive_pcp_gather_uses_root_budget_for_graph_dispatch(budget):
     runner = _make_runner()
-    manager = AscendPCPManager(2, 1, torch.device("cpu"), shard_decode_requests=False)
-    manager.uses_v41_adaptive_decode = True
+    manager = AscendPCPManager(2, 1, torch.device("cpu"), shard_decode_requests=True)
+    runner.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    runner.vllm_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+    runner.vllm_config.speculative_config = SimpleNamespace(method="dspark", enable_adaptive_verification=True)
+    manager.set_runner_state(runner.vllm_config, runner.kv_cache_config, runner.input_buffers)
     runner.pcp_manager = manager
-    state = _make_batch_state([128, 64], [4, 4], [128, 64], draft_tokens=3)
-    runner.adaptive_verification = SimpleNamespace(
-        _batch_budget=(state.num_draft_tokens_np, np.ones(2, dtype=np.int32), 1)
-    )
+    state = _make_batch_state([128, 64], [4, 4], [128, 64], draft_tokens=3)._replace(num_tokens=3)
+    runner.adaptive_verification = SimpleNamespace(_batch_budget=({"a": 3, "b": 3}, {"a": 1, "b": 1}, 1))
+    pcp = SimpleNamespace(rank_in_group=1, ranks=[0, 1], cpu_group=object())
     with (
         patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 4)),
-        patch("vllm_ascend.worker.v2.pcp_manager.get_pcp_group") as group,
+        patch("vllm_ascend.worker.v2.pcp_manager.get_pcp_group", return_value=pcp),
+        patch("torch.distributed.broadcast", side_effect=lambda value, **kwargs: value.fill_(budget)),
     ):
-        group.return_value.broadcast_object.return_value = budget
         gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
     assert uniform is None
     assert gathered.num_tokens == 2 + budget
@@ -2269,6 +2271,10 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
+        batch.num_scheduled_tokens = make_batch.call_args.kwargs["num_scheduled_tokens"]
+        batch.query_start_loc_np = make_batch.call_args.kwargs["query_start_loc_np"]
+        batch.seq_lens_np = make_batch.call_args.kwargs["seq_lens_np"]
+        batch.seq_lens_cpu_upper_bound = make_batch.call_args.kwargs["seq_lens_cpu_upper_bound"]
         if vllm_version_is("0.35.0"):
             assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
         else:
@@ -2277,6 +2283,52 @@ def _run_prepare_inputs(
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
         return prepared, batch
+
+
+@pytest.mark.parametrize(
+    "drafts,compact,offsets",
+    [
+        ([2, 2], [1, 1], [0, 1, 2]),
+        ([2, 2], [2, 2], [0, 1, 4]),
+        ([2, 2], [3, 3], [0, 3, 6]),
+        ([2, 0], [2, 3], [0, 2, 5]),  # Decode alongside a prefill chunk.
+    ],
+)
+def test_prepare_adaptive_pcp_partitions_admitted_widths(drafts, compact, offsets):
+    mixed = drafts[1] == 0
+    runner, output, state, desc = _prepare_inputs_runner(draft=True, full_cg=not mixed)
+    runner.use_fia = False
+    runner.decode_query_len = 3
+    desc.max_query_len = None if mixed else 3
+    desc.num_tokens = 6
+    runner.input_buffers.query_start_loc.fill_(-1)
+    runner.pcp_manager = Mock(replicates_adaptive_decode=True)
+    runner.pcp_manager.get_global_graph_num_reqs.return_value = None
+    runner.pcp_manager.partition_batch.side_effect = lambda batch, desc: batch
+    state.num_tokens = offsets[-1]
+    state.num_scheduled_tokens = np.array([3, 3], dtype=np.int32)
+    state.num_draft_tokens_np = np.array(drafts, dtype=np.int32)
+    state.has_prefill = mixed
+    state.decode_graph_eligible = not mixed
+    state.is_prefilling_np[:] = [False, mixed]
+    state.prefill_len_np[:] = [2, 8 if mixed else 2]
+    state.num_computed_prefill_tokens_np[:] = [2, 2]
+    runner.req_states.num_computed_tokens_np[:2] = [10, 2]
+    admitted = sum(drafts) - (int(state.num_scheduled_tokens.sum()) - state.num_tokens)
+    runner.adaptive_verification = Mock()
+    runner.adaptive_verification.compact_batch.return_value = (np.array(compact, dtype=np.int32), np.array(offsets))
+    device_offsets = torch.tensor(offsets, dtype=torch.int32)
+    runner.adaptive_verification.reallocate_drafts.return_value = (device_offsets, device_offsets, admitted, None)
+    with patch.object(runner, "_log_adaptive_verification_costs"):
+        batch, _ = _run_prepare_inputs(runner, output, state, desc)
+    np.testing.assert_array_equal(batch.num_scheduled_tokens, np.diff(offsets))
+    np.testing.assert_array_equal(batch.query_start_loc_np, offsets)
+    np.testing.assert_array_equal(state.num_scheduled_tokens, [3, 3])
+    np.testing.assert_array_equal(batch.seq_lens_np[:2], np.array([10, 2]) + np.diff(offsets))
+    assert not batch.seq_lens_np[2:].any()
+    np.testing.assert_array_equal(batch.seq_lens_cpu_upper_bound.numpy(), [13, 5])
+    # No upload of the temporary compact_batch boundaries before reallocation.
+    assert torch.all(runner.input_buffers.query_start_loc == -1)
 
 
 def test_prepare_inputs_common_path():
@@ -3511,9 +3563,10 @@ def test_device_length_rejected_position_sweep(rejected):
         (8, 0, [0, 1, 2], [0, 1, 2], False),
         (0, 0, [0, 9, 15], [0, 9, 15], False),
         (8, 4, [0, 3, 6], [0, 1, 6], True),
+        (5, 2, [0, 3], [0, 3], False),
     ],
 )
-def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
+def test_adaptive_syncs_only_redistributable_budgets(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
     host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
@@ -3521,7 +3574,10 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
     transfer = device_queries.__getitem__.return_value.cpu
     transfer.return_value.numpy.return_value = np.array(device, dtype=np.int32)
 
-    NPUModelRunner._sync_adaptive_fia_query_start_loc(host_queries, device_queries, num_reqs, scheduled, admitted)
+    refreshed = NPUModelRunner._sync_adaptive_query_start_loc(
+        host_queries, device_queries, num_reqs, scheduled, admitted
+    )
+    assert refreshed is expected_sync
 
     np.testing.assert_array_equal(host_queries, [*device, device[-1], device[-1]])
     if expected_sync:

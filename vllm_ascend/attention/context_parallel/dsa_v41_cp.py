@@ -35,7 +35,7 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
-from vllm_ascend.utils import uses_v41_dspark_adaptive_verification
+from vllm_ascend.utils import requires_replicated_pcp_decode
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
@@ -266,9 +266,9 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size if is_pcp_enabled(vllm_config) else 1
         self._pcp_rank = get_pcp_group().rank_in_group
-        self._uses_v41_adaptive_decode = uses_v41_dspark_adaptive_verification(vllm_config)
+        self._replicates_adaptive_decode = requires_replicated_pcp_decode(vllm_config)
         self._is_decode_sharded = (
-            vllm_config.parallel_config.pcp_shard_decode_requests and not self._uses_v41_adaptive_decode
+            vllm_config.parallel_config.pcp_shard_decode_requests and not self._replicates_adaptive_decode
         )
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._hidden_restore_idx_buffer = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
@@ -519,7 +519,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         # V4.1 varlen replay keeps the admitted prefix followed by empty
         # request rows. Uniform PCP padding can move those offsets backward.
         restore_graph_offsets = full_graph_mode and not (
-            self._uses_v41_adaptive_decode and getattr(pcp_context.global_batch, "max_query_len", None) is not None
+            self._replicates_adaptive_decode and getattr(pcp_context.global_batch, "max_query_len", None) is not None
         )
         self._global_builder.take_device_metadata_tasks()
 

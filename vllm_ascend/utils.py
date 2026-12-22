@@ -226,17 +226,24 @@ def is_deepseek_v41(hf_config: Any) -> bool:
     )
 
 
-def uses_v41_dspark_adaptive_verification(vllm_config: VllmConfig) -> bool:
+def requires_replicated_pcp_decode(vllm_config: VllmConfig) -> bool:
+    """Resolve the target/drafter capability once at configuration time."""
     spec = getattr(vllm_config, "speculative_config", None)
+    if not getattr(spec, "enable_adaptive_verification", False):
+        return False
+
+    from vllm_ascend.models import DEEPSEEK_V41_ARCH, REPLICATED_ADAPTIVE_PCP_MODELS
+
     model = getattr(vllm_config, "model_config", None)
-    return (
-        getattr(spec, "method", None) == "dspark"
-        and getattr(spec, "enable_adaptive_verification", False)
-        and (
-            is_deepseek_v41(getattr(model, "hf_text_config", None))
-            or is_deepseek_v41(getattr(model, "hf_config", None))
-        )
-    )
+    architecture = getattr(model, "architecture", None)
+    if architecture is None:
+        # Before architecture resolution only the checkpoint config is available.
+        for field in ("hf_text_config", "hf_config"):
+            config = getattr(model, field, None)
+            if config is not None and is_deepseek_v41(config):
+                architecture = DEEPSEEK_V41_ARCH
+                break
+    return (architecture, getattr(spec, "method", None)) in REPLICATED_ADAPTIVE_PCP_MODELS
 
 
 def normalize_deepseek_v41_config(hf_config: Any) -> Any:

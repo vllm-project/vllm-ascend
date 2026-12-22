@@ -19,7 +19,9 @@ from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
+from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.patch.worker import patch_model_runner
@@ -263,6 +265,25 @@ def test_adaptive_verification_admission(cpu_manager_resources, monkeypatch, ena
             assert isinstance(manager, adaptive.AdaptiveVerificationManager)
         else:
             assert manager is None
+
+
+@pytest.mark.parametrize("drafts", [31, 32])
+def test_v41_pcp_adaptive_c2_startup_limit(cpu_manager_resources, drafts):
+    group = _attn_group(DeepseekV41CacheBackend, AscendDSAV41PCPMetadataBuilder)
+    kwargs = _adaptive_manager_kwargs([group], steps=drafts)
+    spec = kwargs["vllm_config"].speculative_config
+    spec.method = "dspark"
+    spec.num_speculative_tokens = drafts
+    width = drafts + 1
+    kwargs["req_states"].max_num_batched_tokens = 2 * width
+    kwargs["max_total_logits"] = 2 * width
+    kwargs["query_start_loc"] = torch.tensor([0, width, 2 * width], dtype=torch.int32)
+    if drafts == 32:
+        with pytest.raises(ValueError, match=r"vary up to 33, but .* allows at most 32"):
+            adaptive.maybe_create_adaptive_verification_manager(**kwargs)
+    else:
+        manager = adaptive.maybe_create_adaptive_verification_manager(**kwargs)
+        assert isinstance(manager, adaptive.AdaptiveVerificationManager)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
