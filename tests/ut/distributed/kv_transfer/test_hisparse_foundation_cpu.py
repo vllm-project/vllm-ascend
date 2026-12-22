@@ -540,21 +540,33 @@ def test_mapped_addresses_retain_offsets_and_reject_expired_or_external_views():
         mapping.address_of(backing)
 
 
-@pytest.mark.parametrize("max_rows,hot_rows,union_rows", [(1, 16, 8), (9, 48, 24), (37, 128, 72)])
+@pytest.mark.parametrize(
+    "max_rows,hot_rows,union_rows,topk,plan_topk",
+    [
+        (1, 16, 8, 8, 8),
+        (9, 48, 24, 24, 24),
+        (37, 128, 72, 72, 72),
+        (4, 10752, 8204, 2051, 2560),
+        (4, 10240, 8192, 2048, 2048),
+        (4, 10752, 4128, 1032, 1536),
+        (4, 10255, 8204, 2051, 2051),
+    ],
+)
 def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups(
-    monkeypatch, max_rows, hot_rows, union_rows, prepare_workspaces
+    monkeypatch, max_rows, hot_rows, union_rows, topk, plan_topk, prepare_workspaces
 ):
     # Loading a device extension is the only mocked boundary; the group-owned
     # tensors below are real CPU storage, not a replacement resolver algorithm.
     native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
+    monkeypatch.setattr(hisparse_ops, "is_950", lambda: False)
     backend = AscendHiSparseBackend()
 
     def group(*, overlap=False):
         owner = NS(
             copy_stream=NS(device=torch.device("cpu")),
             followers=[],
-            shared_topk=NS(device_topk_rows=torch.empty((max_rows, union_rows), dtype=torch.int32)),
+            shared_topk=NS(device_topk_rows=torch.empty((max_rows, topk), dtype=torch.int32)),
         )
         leader = NS(
             index_group=owner,
@@ -575,6 +587,12 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
             prepare_workspaces([leader])
             assert leader._ascend_profiled_cache_ops is pending
         leader.cache_ops = backend.create_cache_ops(leader)
+        assert owner.shared_topk.device_topk_rows.shape == (max_rows, topk)
+        if plan_topk != topk and not overlap:
+            workspace = leader.cache_ops.workspace
+            assert owner.shared_topk.swap_host_physical_rows is workspace.aligned_buffers["swap_host_physical_rows"]
+            assert owner.shared_topk.swap_device_physical_rows is workspace.aligned_buffers["swap_device_physical_rows"]
+            assert owner.shared_topk.swap_host_physical_rows.shape == (max_rows, plan_topk)
         if prepare_workspaces is not None:
             assert leader.cache_ops.workspace is pending[0]
         assert not hasattr(leader, "_ascend_profiled_cache_ops")
@@ -587,8 +605,10 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert follower.host_mapping is first.registered_host_pool._hisparse_registration
     assert second.cache_ops.workspace is not first.cache_ops.workspace
     first_workspace, second_workspace = first.cache_ops.workspace, second.cache_ops.workspace
-    assert first_workspace.first_refs.shape == (max_rows * union_rows,)
-    assert second_workspace.first_refs.shape == (max_rows * (union_rows + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
+    assert first_workspace.first_refs.shape == (max_rows * plan_topk,)
+    assert second_workspace.first_refs.shape == (max_rows * (topk + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
+    assert second_workspace.plan_topk == topk
+    assert not second_workspace.aligned_buffers
     assert first_workspace.errors.shape == (max_rows, 8)
     assert first_workspace.max_union_rows == union_rows
     assert not torch.is_inference(first_workspace.first_refs)
