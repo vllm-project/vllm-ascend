@@ -104,7 +104,8 @@ weekly, driver `25.5.0`, `torch==2.13.0+cpu`,
 `torch_npu==2.13.0.post1+dev20261216`, `triton-ascend==3.6.0+dev20261215`,
 vLLM `f990bbe307ffeeecf9cdcde976cbbed038ed6cf1`, vllm-ascend main `e5bdf43`
 plus this PR. Workloads: `Qwen2.5-0.5B-Instruct` (decoder ACL graphs;
-`PIECEWISE` + `FULL` captured) and `Qwen2-VL-2B-Instruct` (encoder-only;
+`FULL_AND_PIECEWISE`, capture sizes `[1, 2, 4]` from `max_num_seqs=4`) and
+`Qwen2-VL-2B-Instruct` (encoder-only;
 `cudagraph_mode=NONE`, `cudagraph_mm_encoder=True`,
 `encoder_cudagraph_token_budgets=[2048]`), with
 `rl_config={"enabled": true, "sleep_mode_extra_cleanup": true}` and
@@ -112,7 +113,7 @@ plus this PR. Workloads: `Qwen2.5-0.5B-Instruct` (decoder ACL graphs;
 
 | Scenario | Current-main result |
 |---|---|
-| Qwen2.5-0.5B, 3× `sleep(level=1)` / `wake_up()` | sleep 1.873 / 2.604 / 2.434 s; wake 2.781 / 4.121 / 4.041 s; freed 18.75 GiB; `PIECEWISE` and `FULL` graphs recaptured on wake; output tokens identical all 3 loops |
+| Qwen2.5-0.5B, 3× `sleep(level=1)` / `wake_up()` | sleep 1.873 / 2.604 / 2.434 s; wake 2.781 / 4.121 / 4.041 s; freed 18.75 GiB; 3 `FULL` + 3 `PIECEWISE` graphs (sizes 1/2/4) recaptured on wake; request after wake 0.186 / 0.188 / 0.194 s (baseline 0.210 s); output tokens identical all 3 loops |
 | Staged wake `weights` → `kv_cache` | sleep 2.397 s; wake weights 0.736 s; wake kv 4.008 s (recapture); output match |
 | Staged wake `kv_cache` → `weights` | sleep 2.442 s; wake kv 1.291 s (free memory 41.48 → 42.72 GiB before weights restored); wake weights 3.401 s (recapture); output match |
 | Weights-only wake then `sleep()` again | sleep1 2.448 s; wake weights 0.732 s; sleep2 0.783 s; full wake 3.991 s; output match; HCCL cleanup ran again on the second sleep |
