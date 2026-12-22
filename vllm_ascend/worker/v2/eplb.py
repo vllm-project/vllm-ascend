@@ -295,7 +295,8 @@ class AscendEPLBController(EPLBController):
         untouched while still holding off stepping.
         """
         was_recording = self._idle_dummy_recording
-        self._idle_dummy_recording = True
+        if not self.suppressed:
+            self._idle_dummy_recording = True
         try:
             yield
         finally:
