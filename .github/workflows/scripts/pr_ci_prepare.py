@@ -42,8 +42,6 @@ import urllib.request
 from functools import cache
 from typing import Any
 
-import regex as re
-
 API_ROOT = "https://api.github.com"
 API_VERSION = "2022-11-28"
 
@@ -278,13 +276,33 @@ def evaluate_path_filters(changed_files: list[str]) -> dict[str, bool]:
     return results
 
 
-def is_valid_release_tag(value: str) -> bool:
-    r"""Match ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$, like TAG_PATTERN.
+def _is_patch_with_optional_rc(part: str) -> bool:
+    """Match [0-9]+ optionally followed by a PEP 440 rcN pre-release (0, 0rc0)."""
+    if part.isdigit():
+        return True
+    base, sep, rc = part.partition("rc")
+    return bool(sep) and base.isdigit() and rc.isdigit()
 
-    Mirrors ``resolve_vllm_refs.TAG_PATTERN``: PEP 440 pre-releases have no
-    separator between the patch number and the rc suffix (e.g. v0.36.0rc0).
+
+def is_valid_release_tag(value: str) -> bool:
+    r"""Accept the same grammar as ``resolve_vllm_refs.TAG_PATTERN``, stdlib only.
+
+    Matches ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$ without importing the
+    third-party ``regex`` module: prepare and the ci-gate evaluator run on a
+    bare runner that only guarantees the standard library.
     """
-    return re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?(?:[.-].*)?", value) is not None
+    if not value.startswith("v"):
+        return False
+    rest = value[1:]
+    sep_idx = len(rest)
+    for ch in ("-",):
+        idx = rest.find(ch)
+        if idx != -1:
+            sep_idx = min(sep_idx, idx)
+    parts = rest[:sep_idx].split(".")
+    if len(parts) < 3:
+        return False
+    return parts[0].isdigit() and parts[1].isdigit() and _is_patch_with_optional_rc(parts[2])
 
 
 def is_valid_commit_sha(value: str) -> bool:
