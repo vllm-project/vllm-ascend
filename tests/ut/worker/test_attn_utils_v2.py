@@ -298,7 +298,7 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(second_value) == 0
 
     if not vllm_version_is("0.35.0"):
-        from vllm.v1.kv_cache_interface import KVCacheViews
+        from vllm.v1.kv_cache_interface import KVCacheViews  # type: ignore[import-not-found]
 
         assert isinstance(kv_caches, KVCacheViews)
         assert kv_caches.kernel_block_sizes == (kernel_block_size,)

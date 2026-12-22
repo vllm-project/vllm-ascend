@@ -9,6 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -90,12 +91,16 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     from vllm_ascend.attention.utils import PreprocessType
     from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
-    method = AscendW8A8MXFP8DynamicLinearMethod if mxfp8 else AscendW8A8DynamicLinearMethod
+    quant_method = (
+        AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        if mxfp8
+        else AscendW8A8DynamicLinearMethod.__new__(AscendW8A8DynamicLinearMethod)
+    )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.use_pcp = True
     impl.c8_cache_dtype = cache_dtype
-    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))
+    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=quant_method))
     impl.is_kv_consumer, impl.has_indexer = False, False
     impl.dcp_group = None
     impl.qk_rope_head_dim = 64
@@ -1080,8 +1085,8 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         observed.append(logical.clone())
         return query
 
-    impl._try_c8_resident_prefill = resident_prefill
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    impl._try_c8_resident_prefill = resident_prefill  # type: ignore[method-assign]
+    impl._attention_physical = lambda query, *args, **kwargs: query  # type: ignore[method-assign]
     query = torch.zeros((rows, 1, 4))
     logical = torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4)
     logical[0, 0] = -1
@@ -1190,7 +1195,13 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
 
     monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", Mock())
     monkeypatch.setattr(hisparse_runtime, "HiSparseIndexGroup", lambda *args: group)
-    config = NS(device_buffer_size=k, max_union_rows=k, top_k=k, eager_host_mirror=False)
+    config = NS(
+        device_buffer_size=k,
+        max_union_rows=k,
+        top_k=k,
+        eager_host_mirror=False,
+    )
+    config.in_units = lambda unit: config
 
     def layer(index):
         runtime = hisparse_runtime.HiSparseRuntime(
@@ -1199,12 +1210,14 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         runtime.hot = NS(
             cache=torch.zeros(1, k, C8_ROW_BYTES, dtype=torch.int8), block_size=k, attention_block_stride=k
         )
+        runtime.residency_hot = runtime.hot
         runtime._host_cache = torch.full((k, C8_ROW_BYTES), index * 10, dtype=torch.int8)
         runtime._host_cache[1] += 1
+        runtime.residency_host_cache = runtime.host_cache
         runtime.hot_block_table = page
-        runtime.cache_ops = hisparse_ops.HiSparseNPUOps(NS(), workspace, attention_capacity=k)
+        runtime.cache_ops = hisparse_ops.HiSparseNPUOps(cast(Any, NS()), workspace, attention_capacity=k)
         runtime.cache_ops.overlap_host_cache = runtime.host_cache.unsqueeze(1)
-        runtime.cache_ops.hisparse_gather_compact = gather
+        runtime.cache_ops.hisparse_gather_compact = gather  # type: ignore[method-assign]
         return runtime
 
     def gather(host, hot, src, dst, counts):
@@ -1280,7 +1293,7 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.use_pcp = False
-    impl._c8_length_workspace = lambda: None
+    impl._c8_length_workspace = lambda: None  # type: ignore[method-assign]
     impl.qk_rope_head_dim = impl.index_group_index = 0
     group = NS(followers=[NS()])
     leader = NS(is_group_leader=True, index_group=group, cache_ops=NS(overlap_host_cache=object()))
