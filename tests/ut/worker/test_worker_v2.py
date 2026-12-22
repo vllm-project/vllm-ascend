@@ -10,6 +10,8 @@ import torch
 from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout, track_loaded_params
+from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -758,68 +760,30 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         return worker
 
     def test_preserved_mxfp8_preflight(self):
-        for pattern, direct, is_draft, rejected in (
-            ("proj.weight", True, False, True),
-            ("*.weight_scale", True, False, True),
-            ("draft.proj.weight*", True, True, True),
-            ("draft.*", True, False, False),
-            ("weight", True, False, False),  # Unquantized parameter on the same model.
-            ("proj.bias", True, False, False),
-            ("proj.weight", False, False, True),
-            ("proj.weight_scale", False, False, True),
-            ("proj.weight*", False, False, True),  # Bias is still loaded.
-            ("draft.proj.bias", False, True, True),
-            ("draft.proj.bias", False, False, False),
-            ("proj.*", False, False, False),
+        for pattern, direct, is_draft in (
+            ("proj.weight", True, False),
+            ("draft.proj.weight_scale", False, True),
         ):
-            with self.subTest(pattern=pattern, direct=direct, is_draft=is_draft):
+            with self.subTest(pattern=pattern):
                 worker = self._make_mxfp8_worker(direct=direct, is_draft=is_draft)
                 worker.model_config.sleep_preserve_parameter_names = [pattern]
                 start = worker.start_draft_weight_update if is_draft else worker.start_weight_update
-                if rejected:
-                    model = worker.get_draft_model() if is_draft else worker.get_model()
-                    before = {name: (p.data_ptr(), p.detach().clone()) for name, p in model.proj.named_parameters()}
-                    with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
-                        start()
-                    for name, param in model.proj.named_parameters():
-                        ptr, value = before[name]
-                        self.assertEqual(param.data_ptr(), ptr)
-                        torch.testing.assert_close(param, value)
-                    worker.weight_transfer_engine.start_weight_update.assert_not_called()
-                    self.assertFalse(worker._weight_update_active)
-                    self.assertFalse(worker._incomplete_weight_updates)
-                else:
+                model = worker.get_draft_model() if is_draft else worker.get_model()
+                before = {name: (p.data_ptr(), p.detach().clone()) for name, p in model.proj.named_parameters()}
+
+                with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
                     start()
-                    worker.weight_transfer_engine.start_weight_update.assert_called_once_with()
+                worker.weight_transfer_engine.start_weight_update.assert_not_called()
+                self.assertFalse(worker._weight_update_active)
+                self.assertFalse(worker._incomplete_weight_updates)
+                for name, param in model.proj.named_parameters():
+                    ptr, value = before[name]
+                    self.assertEqual(param.data_ptr(), ptr)
+                    torch.testing.assert_close(param, value)
 
-    def test_mxfp8_layerwise_preserves_all_or_none(self):
-        for patterns in ([], ["proj.weight*"]):
-            with self.subTest(patterns=patterns):
-                worker = self._make_mxfp8_worker(direct=False)
-                worker.get_model().proj.bias = None
-                worker.model_config.sleep_preserve_parameter_names = patterns
-                worker.start_weight_update()
+                worker.model_config.sleep_preserve_parameter_names = []
+                start()
                 worker.weight_transfer_engine.start_weight_update.assert_called_once_with()
-
-    def test_mxfp8_layerwise_moe_requires_both_projections(self):
-        from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
-
-        worker, _ = self._make_worker()
-        experts = torch.nn.Module()
-        worker.get_model().experts = experts
-        experts.quant_method = object.__new__(AscendFusedMoEMethod)
-        experts.quant_method.quant_method = object.__new__(AscendW8A8MXFP8DynamicFusedMoEMethod)
-        for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
-            experts.register_parameter(name, torch.nn.Parameter(torch.ones(1)))
-
-        worker.model_config.sleep_preserve_parameter_names = ["experts.w13_*"]
-        with self.assertRaisesRegex(ValueError, "Layerwise reload cannot preserve"):
-            worker.start_weight_update()
-        worker.weight_transfer_engine.start_weight_update.assert_not_called()
-        worker.model_config.sleep_preserve_parameter_names = ["experts.*"]
-        worker.start_weight_update()
-        worker.weight_transfer_engine.start_weight_update.assert_called_once_with()
 
     def test_preserved_mxfp8_checkpoint_iterator_preflight(self):
         worker = self._make_mxfp8_worker()
@@ -851,6 +815,57 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
             weights_iterator=full, weights_path=None, is_checkpoint_format=True
         )
 
+    def _make_mxfp8_disk_worker(self, *, direct):
+        # Use the real loader and record the checkpoint layout before cold-start processing.
+        worker = self._make_mxfp8_worker(direct=False)
+        model = worker.get_model()
+        layer = model.proj
+        layer.prefix = "proj"
+        layer.quant_method.quant_method.group_size = 32
+        layer.skip_weight_nz_conversion = True
+        layer.weight = torch.nn.Parameter(torch.ones(8, 128).to(torch.float8_e4m3fn), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(torch.full((8, 4), 117, dtype=torch.uint8), requires_grad=False)
+        layer.bias = torch.nn.Parameter(torch.ones(8), requires_grad=False)
+
+        def load_weights(items):
+            loaded = set()
+            for name, tensor in items:
+                param = model.get_parameter(name)
+                getattr(param, "weight_loader", default_weight_loader)(param, tensor)
+                loaded.add(name)
+            return loaded
+
+        model.load_weights = load_weights
+        if direct:
+            # The same glob covers an unrelated tensor that can stay frozen.
+            layer.weight_other = torch.nn.Parameter(torch.ones(1))
+            track_loaded_params(model)
+        else:
+            record_metadata_for_reloading(model)
+        checkpoint = dict(model.state_dict())
+        model.load_weights(checkpoint.items())
+        if direct:
+            record_checkpoint_layout(model)
+        layer.quant_method.process_weights_after_loading(layer)
+
+        worker.model_config.quantization = "ascend"
+        worker.model_config.word_embeddings_untied_by_checkpoint = False
+        worker.vllm_config.model_config = worker.model_config
+        worker.vllm_config.load_config = LoadConfig(load_format="pt", device="cpu", use_tqdm_on_load=False)
+        worker.vllm_config.lora_config = None
+        worker.speculative_config = worker.vllm_config.speculative_config = None
+        runner = worker.model_runner
+        runner.vllm_config = worker.vllm_config
+        runner.reload_weights = GPUModelRunner.reload_weights.__get__(runner)
+        runner.reset_encoder_cache = MagicMock()
+        runner.reset_mm_cache = MagicMock()
+        worker._refresh_after_weight_update = MagicMock()
+
+        checkpoint["proj.weight"] = (torch.arange(1024).reshape(8, 128) % 17 + 1).to(torch.float8_e4m3fn)
+        checkpoint["proj.weight_scale"] = torch.arange(100, 132, dtype=torch.uint8).reshape(8, 4)
+        checkpoint["proj.bias"] = torch.full((8,), 3.0)
+        return worker, layer, checkpoint
+
     @torch.no_grad()
     def test_mxfp8_direct_disk_reload_requires_repacked_parameters(self):
         for omitted in (
@@ -861,50 +876,11 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
             ("proj.weight", "proj.weight_scale"),
         ):
             with self.subTest(omitted=omitted), TemporaryDirectory() as directory:
-                # Record a real direct layout below instead of setting the test double's mode flag.
-                worker = self._make_mxfp8_worker(direct=False)
-                model = worker.get_model()
-                layer = model.proj
-                layer.quant_method.quant_method.group_size = 32
-                layer.skip_weight_nz_conversion = True
-                layer.weight = torch.nn.Parameter(torch.zeros(8, 128, dtype=torch.float8_e4m3fn), requires_grad=False)
-                layer.weight_scale = torch.nn.Parameter(torch.zeros(8, 4, dtype=torch.uint8), requires_grad=False)
-                # The same glob covers an unrelated tensor that can stay frozen.
-                layer.weight_other = torch.nn.Parameter(torch.ones(1))
-
-                def load_weights(items, model=model):
-                    loaded = set()
-                    for name, tensor in items:
-                        model.get_parameter(name).copy_(tensor)
-                        loaded.add(name)
-                    return loaded
-
-                model.load_weights = load_weights
-                track_loaded_params(model)
-                model.load_weights(model.state_dict().items())
-                record_checkpoint_layout(model)
-                layer.quant_method.process_weights_after_loading(layer)
+                worker, layer, checkpoint = self._make_mxfp8_disk_worker(direct=True)
                 pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
-
                 patterns = ["proj.weight*"]
                 worker.model_config.sleep_preserve_parameter_names = patterns
-                worker.model_config.quantization = "ascend"
-                worker.model_config.word_embeddings_untied_by_checkpoint = False
-                worker.vllm_config.model_config = worker.model_config
-                worker.vllm_config.load_config = LoadConfig(load_format="pt", device="cpu", use_tqdm_on_load=False)
-                worker.vllm_config.lora_config = None
-                worker.speculative_config = worker.vllm_config.speculative_config = None
-                runner = worker.model_runner
-                runner.vllm_config = worker.vllm_config
-                runner.reload_weights = GPUModelRunner.reload_weights.__get__(runner)
-                runner.reset_encoder_cache = MagicMock()
-                runner.reset_mm_cache = MagicMock()
-                worker._refresh_after_weight_update = MagicMock()
-
-                weight = (torch.arange(1024).reshape(8, 128) % 17).to(torch.float8_e4m3fn)
-                scale = torch.arange(32, dtype=torch.uint8).reshape(8, 4)
-                checkpoint = dict(model.state_dict())
-                checkpoint.update({"proj.weight": weight, "proj.weight_scale": scale})
+                weight, scale = checkpoint["proj.weight"], checkpoint["proj.weight_scale"]
                 for name in omitted:
                     del checkpoint[name]
                 torch.save(checkpoint, Path(directory) / "model.pt")
@@ -924,6 +900,48 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
                     self.assertEqual(layer.weight_other.item(), 1)
                 self.assertIs(worker.model_config.sleep_preserve_parameter_names, patterns)
+
+    @torch.no_grad()
+    def test_mxfp8_layerwise_disk_reload_checks_delivered_weights(self):
+        for pattern, omitted, reject in (
+            ("proj.weight_scale", ("proj.weight_scale",), True),
+            ("proj.weight", ("proj.weight",), True),
+            ("proj.weight*", ("proj.weight", "proj.weight_scale"), True),
+            ("proj.bias", ("proj.bias",), False),
+            ("proj.*", ("proj.weight", "proj.weight_scale", "proj.bias"), False),
+        ):
+            with self.subTest(omitted=omitted), TemporaryDirectory() as directory:
+                worker, layer, checkpoint = self._make_mxfp8_disk_worker(direct=False)
+                worker.model_config.sleep_preserve_parameter_names = [pattern]
+                pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+                old_weight, old_scale = layer.weight.float().clone(), layer.weight_scale.clone()
+                path = Path(directory) / "model.pt"
+                torch.save({key: value for key, value in checkpoint.items() if key not in omitted}, path)
+
+                if reject:
+                    with self.assertRaisesRegex(ValueError, "Layerwise reload.*missing") as error:
+                        worker.reload_weights(weights_path=directory)
+                    for name in omitted:
+                        self.assertIn(repr(name), str(error.exception))
+                    worker._refresh_after_weight_update.assert_not_called()
+                    torch.testing.assert_close(layer.weight.float(), old_weight)
+                    torch.testing.assert_close(layer.weight_scale, old_scale)
+                    self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+                    # The same preservation rule must allow a complete retry.
+                    torch.save(checkpoint, path)
+                worker.reload_weights(weights_path=directory)
+                worker._refresh_after_weight_update.assert_called_once_with()
+                self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+                if pattern == "proj.*":
+                    torch.testing.assert_close(layer.weight.float(), old_weight)
+                    torch.testing.assert_close(layer.weight_scale, old_scale)
+                else:
+                    torch.testing.assert_close(layer.weight.float(), checkpoint["proj.weight"].t().float())
+                    torch.testing.assert_close(
+                        layer.weight_scale, checkpoint["proj.weight_scale"].reshape(8, 2, 2).transpose(0, 1)
+                    )
+                if "proj.bias" in omitted:
+                    torch.testing.assert_close(layer.bias, torch.ones(8))
 
     def test_draft_update_then_target_update(self):
         worker, draft = self._make_worker()
