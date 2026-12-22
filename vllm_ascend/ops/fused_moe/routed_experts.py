@@ -69,6 +69,8 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
+_MXFP4_RELOAD_PARAMETERS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+
 
 @lru_cache(maxsize=1)
 def _latent_moe_routing_stream() -> torch.npu.Stream:
@@ -455,19 +457,32 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
 
-    def validate_weight_reload(self, prefix: str = "", preserved: Sequence[str] = ()) -> None:
-        if hasattr(self, "_mxfp4_reload_shards"):
-            self._discard_mxfp4_reload()
+    def _is_batched_mxfp4(self) -> bool:
         weight = self._parameters.get("w13_weight")
-        if not (hasattr(weight, "_mxfp4_nz") or hasattr(weight, "_mxfp4_nz_spec")):
+        return hasattr(weight, "_mxfp4_nz") or hasattr(weight, "_mxfp4_nz_spec")
+
+    def validate_preserved_parameters(self, prefix: str, preserved: Sequence[str]) -> None:
+        # A failed layerwise update can leave temporary parameters without NZ metadata.
+        if not self._is_batched_mxfp4() and not hasattr(self, "_mxfp4_reload_shards"):
             return
-        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
-            if getattr(self._parameters.get(name), "_mxfp4_prefetched", False):
-                raise NotImplementedError(f"Cannot reload prefetched MXFP4 expert weights: {self.layer_name}.{name}")
+
+        for name in _MXFP4_RELOAD_PARAMETERS:
             full_name = f"{prefix}.{name}" if prefix else name
             if any(fnmatchcase(full_name, pattern) for pattern in preserved):
                 raise ValueError(f"MXFP4 reload requires a full update and cannot preserve {full_name}")
 
+    def validate_weight_reload(self) -> None:
+        if hasattr(self, "_mxfp4_reload_shards"):
+            self._discard_mxfp4_reload()
+        if not self._is_batched_mxfp4():
+            return
+
+        for name in _MXFP4_RELOAD_PARAMETERS:
+            if getattr(self._parameters.get(name), "_mxfp4_prefetched", False):
+                raise NotImplementedError(f"Cannot reload prefetched MXFP4 expert weights: {self.layer_name}.{name}")
+        self._init_mxfp4_reload_shards()
+
+    def _init_mxfp4_reload_shards(self) -> None:
         config = self.moe_config
         hidden = config.hidden_dim_unpadded or config.hidden_dim
         intermediate = config.intermediate_size

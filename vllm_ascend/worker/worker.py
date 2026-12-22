@@ -119,6 +119,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.model_executor.weight_reload import validate_model_weight_reload
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -530,25 +531,15 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
-        # TODO: remove this local preflight when the pinned vLLM includes
-        # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
-        # lifecycle). This vLLM does not call validate_weight_reload() from
-        # start_reload()/_start_weight_update(), so the worker runs it here before
-        # the engine starts the update.
-        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
-
-        from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-
         model = self.get_draft_model() if is_draft else self.get_model()
-        # The parent rejects a second start. Keep the first update's shard
-        # coverage intact until that check has run.
+        # Let the parent reject a repeated start without resetting the active update.
         if model is not None and not self._weight_update_active:
-            for name, module in model.named_modules():
-                if isinstance(module, AscendRoutedExperts):
-                    prefix = f"draft.{name}".rstrip(".") if is_draft else name
-                    module.validate_weight_reload(prefix, self.model_config.sleep_preserve_parameter_names)
-                elif isinstance(module, WeightReloadValidator):
-                    module.validate_weight_reload()
+            # The pinned vLLM does not yet run reload validators here (vllm-project/vllm#75256).
+            validate_model_weight_reload(
+                model,
+                prefix="draft" if is_draft else "",
+                preserved=self.model_config.sleep_preserve_parameter_names,
+            )
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
