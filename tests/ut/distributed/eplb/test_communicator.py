@@ -14,7 +14,6 @@ from vllm.distributed.eplb.eplb_communicator import (
     EplbCommunicator,
     TorchDistGlooStagedEplbCommunicator,
 )
-from vllm.distributed.eplb.rebalance_execute import TransferMetadata, move_from_buffer
 
 from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator, AscendHcclEplbCommunicator
@@ -558,156 +557,8 @@ def _patch_npu_acl(monkeypatch, *, npu_format=ACL_FORMAT_FRACTAL_NZ, memcpy_side
     return acl, exchange, current_stream
 
 
-@pytest.fixture
-def commit_plan():
-    metadata = TransferMetadata(
-        is_unchanged=np.arange(8) == 0,
-        is_received_locally=np.arange(8) < 2,
-        recv_primary_mask=np.isin(np.arange(8), [2, 3]),
-        recv_count=2,
-        recv_expert_ids=np.array([9, 4, 100]),
-        recv_dst_rows=np.array([2, 3, 7]),
-    )
-    indices = np.array([-1] * 8 + [0, 1, 9, 4, 9, 4, -1, 100])
-    return metadata, indices, 1
-
-
-def test_hccl_commit_coalesces_adjacent_padded_nz_slots(monkeypatch, commit_plan):
-    weights = torch.zeros(8 * 16, dtype=torch.uint8)[:48].view(8, 2, 3)
-    buffer = torch.arange(8 * 16, dtype=torch.uint8)[:48].view(8, 2, 3)
-    acl, _, current_stream = _patch_npu_acl(monkeypatch)
-    comm = AscendHcclEplbCommunicator(_hccl_group(), expert_buffer=[buffer], all_expert_weights=[[weights]])
-
-    comm.commit_from_buffer([weights], [buffer], *commit_plan)
-
-    dst, src = weights.data_ptr(), buffer.data_ptr()
-    assert acl.rt.memcpy_async.call_args_list == [
-        call(dst + 16, 48, src + 16, 48, 3, 123),
-        call(dst + 64, 32, src + 32, 32, 3, 123),
-    ]
-    current_stream.return_value.synchronize.assert_called_once_with()
-    acl.rt.synchronize_stream.assert_called_once_with(123)
-
-
-@pytest.mark.parametrize("same_source", [True, False])
-def test_hccl_commit_keeps_copies_from_same_buffer_row_separate(monkeypatch, same_source):
-    storage = torch.arange(3, dtype=torch.int32)
-    if same_source:
-        weights = EplbExpertTensorList([storage[1:2], storage[2:]])
-        buffer = EplbExpertTensorList([storage[:1], torch.empty_like(storage[:1])])
-        indices = np.array([5, 5])
-        ptr = storage.data_ptr()
-        expected = [call(ptr + 4, 4, ptr, 4, 3, 456), call(ptr + 8, 4, ptr, 4, 3, 456)]
-    else:
-        source = torch.arange(2, dtype=torch.int32)
-        weights = EplbExpertTensorList([storage[:1], storage[2:]])
-        buffer = EplbExpertTensorList([source[:1], source[1:]])
-        indices = np.array([5, 6])
-        dst, src = storage.data_ptr(), source.data_ptr()
-        expected = [call(dst, 4, src, 4, 3, 456), call(dst + 8, 4, src + 4, 4, 3, 456)]
-    recv_count = 1 if same_source else 2
-    metadata = TransferMetadata(
-        is_unchanged=np.zeros(2, dtype=bool),
-        is_received_locally=np.zeros(2, dtype=bool),
-        recv_primary_mask=np.array([True, not same_source]),
-        recv_count=recv_count,
-        recv_expert_ids=indices[:recv_count],
-        recv_dst_rows=np.arange(recv_count),
-    )
-    acl, _, _ = _patch_npu_acl(monkeypatch, npu_format=ACL_FORMAT_FRACTAL_ND)
-    comm = AscendHcclEplbCommunicator(_hccl_group())
-    comm.set_stream(MagicMock(npu_stream=456))
-    comm.commit_from_buffer([weights], [buffer], metadata, indices, 0)
-
-    assert acl.rt.memcpy_async.call_args_list == expected
-
-
-@pytest.mark.parametrize(("strided_weights", "strided_buffer"), [(True, False), (False, True)])
-def test_hccl_commit_strided_nd_copies_from_buffer(monkeypatch, commit_plan, strided_weights, strided_buffer):
-    weights = torch.full((8, 4), -1)[:, ::2] if strided_weights else torch.full((8, 2), -1)
-    buffer = torch.arange(32).view(8, 4)[:, ::2] if strided_buffer else torch.arange(16).view(8, 2)
-    acl, _, current_stream = _patch_npu_acl(monkeypatch, npu_format=ACL_FORMAT_FRACTAL_ND)
-    comm = AscendHcclEplbCommunicator(_hccl_group())
-    stream = MagicMock()
-    comm.set_stream(stream)
-    original_copy = torch.Tensor.copy_
-    copies = []
-
-    def copy(dst, src, *, non_blocking):
-        copies.append((dst.data_ptr(), src.data_ptr(), non_blocking))
-        return original_copy(dst, src, non_blocking=non_blocking)
-
-    monkeypatch.setattr(torch.Tensor, "copy_", copy)
-    comm.commit_from_buffer([weights], [buffer], *commit_plan)
-
-    assert copies == [
-        *[(weights[i].data_ptr(), buffer[i].data_ptr(), True) for i in (1, 2, 3)],
-        *[(weights[i + 2].data_ptr(), buffer[i].data_ptr(), True) for i in (2, 3)],
-    ]
-    expected = [-1, 4, 8, 12, 8, 12, -1, -1] if strided_buffer else [-1, 2, 4, 6, 4, 6, -1, -1]
-    assert weights[:, 0].tolist() == expected
-    stream.__enter__.assert_called_once_with()
-    stream.synchronize.assert_not_called()
-    current_stream.assert_not_called()
-    acl.rt.synchronize_stream.assert_not_called()
-    acl.rt.memcpy_async.assert_not_called()
-
-
-def test_hccl_commit_handles_mixed_acl_and_strided_views(monkeypatch, commit_plan):
-    metadata, indices, rank = commit_plan
-    metadata.is_unchanged[4:] = True
-    weights = torch.zeros(8, 2, dtype=torch.int32)
-    buffer = torch.ones_like(weights)
-    strided = torch.full((8, 4), -1)[:, ::2]
-    acl, _, _ = _patch_npu_acl(monkeypatch, npu_format=ACL_FORMAT_FRACTAL_ND)
-    comm = AscendHcclEplbCommunicator(_hccl_group())
-
-    comm.commit_from_buffer([weights, strided], [buffer, torch.arange(16).view(8, 2)], metadata, indices, rank)
-
-    acl.rt.memcpy_async.assert_called_once_with(weights[1].data_ptr(), 24, buffer[1].data_ptr(), 24, 3, 123)
-    assert strided[:, 0].tolist() == [-1, 2, 4, 6, -1, -1, -1, -1]
-
-
-def test_hccl_commit_skips_empty_weights_and_unchanged_slots_without_sync(monkeypatch, commit_plan):
-    metadata, indices, rank = commit_plan
-    acl, _, current_stream = _patch_npu_acl(monkeypatch)
-    comm = AscendHcclEplbCommunicator(_hccl_group())
-    comm.commit_from_buffer([], [], metadata, indices, rank)
-    metadata.is_unchanged.fill(True)
-    weights = torch.zeros(8, 2)
-    comm.commit_from_buffer([weights], [torch.ones_like(weights)], metadata, indices, rank)
-    assert not weights.any()
-    current_stream.assert_not_called()
-    acl.rt.synchronize_stream.assert_not_called()
-    acl.rt.memcpy_async.assert_not_called()
-
-
-def test_hccl_commit_rejects_mismatched_physical_slot_sizes(monkeypatch, commit_plan):
-    weights = torch.zeros(8 * 16, dtype=torch.uint8)[:48].view(8, 2, 3)
-    buffer = torch.zeros(8 * 32, dtype=torch.uint8)[:48].view(8, 2, 3)
-    acl, _, current_stream = _patch_npu_acl(monkeypatch)
-    comm = AscendHcclEplbCommunicator(_hccl_group(), expert_buffer=[buffer], all_expert_weights=[[weights]])
-    with pytest.raises(ValueError, match="byte sizes differ"):
-        comm.commit_from_buffer([weights], [buffer], *commit_plan)
-    current_stream.assert_not_called()
-    acl.rt.memcpy_async.assert_not_called()
-
-
-def test_hccl_commit_delegates_cpu_weights_to_upstream(monkeypatch, commit_plan):
-    comm = AscendHcclEplbCommunicator(_hccl_group())
-    weights = torch.full((8, 1), -1)
-    buffer = torch.arange(8).view(8, 1)
-    upstream = MagicMock(wraps=move_from_buffer)
-    monkeypatch.setattr(eplb_communicator, "move_from_buffer", upstream)
-    comm.commit_from_buffer([weights], [buffer], *commit_plan)
-    upstream.assert_called_once()
-    assert weights.flatten().tolist() == [-1, 1, 2, 3, 2, 3, -1, -1]
-
-
-@pytest.mark.parametrize(
-    ("stacked", "stream_mode", "max_batch_bytes"), [(False, "none", 64), (True, "generic", 12), (True, "npu", 64)]
-)
-def test_hccl_copies_padded_nz_storage_with_physical_slot_offsets(monkeypatch, stacked, stream_mode, max_batch_bytes):
+@pytest.mark.parametrize(("stacked", "max_batch_bytes"), [(False, 64), (True, 12)])
+def test_hccl_copies_padded_nz_storage_with_physical_slot_offsets(monkeypatch, stacked, max_batch_bytes):
     slots = 3 if stacked else 1
     source = torch.arange(16 * slots, dtype=torch.uint8)
     destination = torch.empty_like(source)
@@ -717,39 +568,25 @@ def test_hccl_copies_padded_nz_storage_with_physical_slot_offsets(monkeypatch, s
         return logical if stacked else EplbExpertTensorList([logical[0]])
 
     weights, buffer = weight_view(source), weight_view(destination)
-    src_slots, dst_slots = ([1], [2]) if stacked else ([0], [0])
-    if max_batch_bytes == 12:
-        src_slots.append(0)
-        dst_slots.append(0)
+    src_slots, dst_slots = ([1, 0], [2, 0]) if stacked else ([0], [0])
     acl, exchange, current_stream = _patch_npu_acl(monkeypatch)
     comm = AscendHcclEplbCommunicator(
         _hccl_group(), _hccl_group(), [buffer], [[weights]], max_batch_bytes=max_batch_bytes
     )
-    if stream_mode == "npu":
-        explicit = MagicMock(npu_stream=456)
-        comm.set_stream(explicit)
-    elif stream_mode == "generic":
-        comm.set_stream(MagicMock(spec=torch.Stream))
     comm.add_send([weights[slot] for slot in src_slots], 0, 7)
     comm.add_recv([buffer[slot] for slot in dst_slots], 0, 7)
     allocate = MagicMock(wraps=torch.empty)
     monkeypatch.setattr(torch, "empty", allocate)
     comm.execute()
 
-    expected_ptr = 456 if stream_mode == "npu" else 123
-    expected_stream = explicit if stream_mode == "npu" else current_stream.return_value
-    if stream_mode == "npu":
-        current_stream.assert_not_called()
-    else:
-        current_stream.assert_called_once_with()
-
-    if max_batch_bytes == 64:
+    current_stream.assert_called_once_with()
+    if not stacked:
         assert exchange.call_count == 1
         recv_buf, send_buf = exchange.call_args.args
         assert recv_buf.numel() == send_buf.numel() == 16
         assert acl.rt.memcpy_async.call_args_list == [
-            call(send_buf.data_ptr(), 16, source.data_ptr() + src_slots[0] * 16, 16, 3, expected_ptr),
-            call(destination.data_ptr() + dst_slots[0] * 16, 16, recv_buf.data_ptr(), 16, 3, expected_ptr),
+            call(send_buf.data_ptr(), 16, source.data_ptr(), 16, 3, 123),
+            call(destination.data_ptr(), 16, recv_buf.data_ptr(), 16, 3, 123),
         ]
         pool_bytes = 16
     else:
@@ -762,20 +599,20 @@ def test_hccl_copies_padded_nz_storage_with_physical_slot_offsets(monkeypatch, s
         src, dst = source.data_ptr(), destination.data_ptr()
         # The 10/11/11-byte rounds cross the slot boundary six bytes into the middle buffer.
         assert acl.rt.memcpy_async.call_args_list == [
-            call(send0.data_ptr(), 10, src + 16, 10, 3, expected_ptr),
-            call(dst + 32, 10, recv0.data_ptr(), 10, 3, expected_ptr),
-            call(send1.data_ptr(), 6, src + 26, 6, 3, expected_ptr),
-            call(send1.data_ptr() + 6, 5, src, 5, 3, expected_ptr),
-            call(dst + 42, 6, recv1.data_ptr(), 6, 3, expected_ptr),
-            call(dst, 5, recv1.data_ptr() + 6, 5, 3, expected_ptr),
-            call(send2.data_ptr(), 11, src + 5, 11, 3, expected_ptr),
-            call(dst + 5, 11, recv2.data_ptr(), 11, 3, expected_ptr),
+            call(send0.data_ptr(), 10, src + 16, 10, 3, 123),
+            call(dst + 32, 10, recv0.data_ptr(), 10, 3, 123),
+            call(send1.data_ptr(), 6, src + 26, 6, 3, 123),
+            call(send1.data_ptr() + 6, 5, src, 5, 3, 123),
+            call(dst + 42, 6, recv1.data_ptr(), 6, 3, 123),
+            call(dst, 5, recv1.data_ptr() + 6, 5, 3, 123),
+            call(send2.data_ptr(), 11, src + 5, 11, 3, 123),
+            call(dst + 5, 11, recv2.data_ptr(), 11, 3, 123),
         ]
         pool_bytes = 11
 
     assert allocate.call_args_list == [call(pool_bytes, dtype=torch.uint8, device=source.device)] * 2
-    assert expected_stream.synchronize.call_count == exchange.call_count + 1
-    assert acl.rt.synchronize_stream.call_args_list == [call(expected_ptr)] * (2 * exchange.call_count)
+    assert current_stream.return_value.synchronize.call_count == exchange.call_count + 1
+    assert acl.rt.synchronize_stream.call_args_list == [call(123)] * (2 * exchange.call_count)
 
 
 def test_hccl_drains_send_only_round_before_reusing_send_pool(monkeypatch):
@@ -810,24 +647,17 @@ def test_hccl_drains_send_only_round_before_reusing_send_pool(monkeypatch):
         (0, "synchronize_stream failed with status 2"),
     ],
 )
-@pytest.mark.parametrize("operation", ["execute", "commit"])
-def test_hccl_reports_first_error_when_stream_sync_fails(monkeypatch, copy_result, message, operation, commit_plan):
-    memcpy_side_effect = None
-    if copy_result != 0:
-        memcpy_side_effect = [0, copy_result] if operation == "commit" else [copy_result]
+def test_hccl_reports_first_error_when_stream_sync_fails(monkeypatch, copy_result, message):
     acl, _, _ = _patch_npu_acl(
         monkeypatch,
         npu_format=ACL_FORMAT_FRACTAL_ND,
-        memcpy_side_effect=memcpy_side_effect,
+        memcpy_side_effect=[copy_result],
         sync_return=2,
     )
     comm = AscendHcclEplbCommunicator(_hccl_group(), _hccl_group())
     with pytest.raises(RuntimeError, match=message):
-        if operation == "execute":
-            comm.add_send([torch.ones(1, dtype=torch.uint8)], 0, 0)
-            comm.execute()
-        else:
-            comm.commit_from_buffer([torch.zeros(8, 1)], [torch.ones(8, 1)], *commit_plan)
+        comm.add_send([torch.ones(1, dtype=torch.uint8)], 0, 0)
+        comm.execute()
 
     acl.rt.synchronize_stream.assert_called_once_with(123)
 

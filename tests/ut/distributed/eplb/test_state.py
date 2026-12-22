@@ -419,10 +419,7 @@ def sync_commits(monkeypatch):
     return messages
 
 
-@pytest.mark.parametrize("use_communicator_commit", [True, False])
-def test_sync_stair_commits_only_changed_layer_with_explicit_sources(
-    sync_eplb, sync_commits, monkeypatch, use_communicator_commit
-):
+def test_sync_stair_commits_only_changed_layer_with_explicit_sources(sync_eplb, sync_commits, monkeypatch):
     state, model_state = sync_eplb
     state.policy = StairEplbPolicy(StairConfig())
     state._initialize_load_stats_state(model_state)
@@ -441,14 +438,8 @@ def test_sync_stair_commits_only_changed_layer_with_explicit_sources(
     state.policy.rebalance_experts = MagicMock(return_value=target)
     stage = MagicMock(wraps=eplb_state.stage_explicit_layer_transfer)
     monkeypatch.setattr(eplb_state, "stage_explicit_layer_transfer", stage)
-    communicator = model_state.communicator
-    if use_communicator_commit:
-        commit = MagicMock(wraps=communicator.commit_from_buffer)
-        monkeypatch.setattr(communicator, "commit_from_buffer", commit)
-    else:
-        monkeypatch.setattr(communicator, "commit_from_buffer", None)
-        commit = MagicMock(wraps=upstream_eplb_state.move_from_buffer)
-        monkeypatch.setattr(upstream_eplb_state, "move_from_buffer", commit)
+    commit = MagicMock(wraps=upstream_eplb_state.move_from_buffer)
+    monkeypatch.setattr(upstream_eplb_state, "move_from_buffer", commit)
 
     assert state.rearrange() is None
 
@@ -712,14 +703,10 @@ def test_sync_step_restarts_interval_after_last_commit(paced_sync, log_stats, in
     assert target.physical_to_logical_map[:, 0].tolist() == [1, 1, 1]
 
 
-@pytest.mark.parametrize(
-    ("budget", "progress"),
-    [(1, [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2), (3, 3)]), (2, [(2, 0), (3, 1), (3, 3)])],
-)
-def test_sync_step_shares_layer_budget_across_models(paced_sync, sync_commits, budget, progress):
+def test_sync_step_paces_multiple_models_one_layer_at_a_time(paced_sync, sync_commits):
     state = paced_sync
-    state._sync_layers_per_step = budget
     state.model_states["draft"] = _paced_model("draft")
+    progress = [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2), (3, 3)]
     for step, expected in enumerate([(0, 0), *progress]):
         state.step()
         assert state.expert_rearrangement_step == (0 if step == len(progress) else step)
@@ -729,7 +716,7 @@ def test_sync_step_shares_layer_budget_across_models(paced_sync, sync_commits, b
     assert not state._has_pending_sync_cycles()
     for message, name in zip(sync_commits, ("target", "draft")):
         assert f"model={name} changed_layers=3" in message
-        assert f"span_steps={3 if budget == 1 else 2}" in message
+        assert "span_steps=3" in message
 
 
 def test_sync_step_validates_all_models_before_publishing_any_layers(paced_sync):
@@ -746,12 +733,21 @@ def test_sync_step_validates_all_models_before_publishing_any_layers(paced_sync)
     target._on_placement_layer_committed.assert_not_called()
 
 
-@pytest.mark.parametrize("entry", ["close", "update_mapping", "reconfigure_physical_expert_slots", "rearrange"])
-def test_sync_cycle_cleared_on_close_or_mapping_change(paced_sync, monkeypatch, entry):
+@pytest.fixture
+def full_window_sync(paced_sync):
     state = paced_sync
+    state.expert_rearrangement_step_interval = state.expert_load_window_size
+    state.expert_rearrangement_step = state.expert_rearrangement_step_interval - 1
+    return state
+
+
+@pytest.mark.parametrize("entry", ["close", "update_mapping", "reconfigure_physical_expert_slots", "rearrange"])
+def test_sync_cycle_cleared_on_close_or_mapping_change(full_window_sync, monkeypatch, entry):
+    state = full_window_sync
     state.step()
     state.step()
     assert state._has_pending_sync_cycles()
+    assert not state.should_record_tensor.item()
     if entry == "close":
         state.close()
     else:
@@ -768,13 +764,17 @@ def test_sync_cycle_cleared_on_close_or_mapping_change(paced_sync, monkeypatch, 
             else:
                 state.rearrange(rank_mapping={0: 0, 1: 1})
             upstream.assert_called_once()
+        if entry != "rearrange":
+            assert state._should_record_value and state.should_record_tensor.item()
     assert not state._has_pending_sync_cycles()
     assert state.model_states["target"].physical_to_logical_map[:, 1].tolist() == [2, 0, 0]
 
 
 @pytest.mark.parametrize("failure", ["transfer", "buffer_commit", "commit", "routing_refresh"])
-def test_sync_step_failure_keeps_committed_prefix_and_discards_all_pending_work(paced_sync, sync_commits, failure):
-    state = paced_sync
+def test_sync_step_failure_keeps_committed_prefix_and_discards_all_pending_work(
+    full_window_sync, sync_commits, failure
+):
+    state = full_window_sync
     target = state.model_states["target"]
     state.model_states["draft"] = _paced_model("draft")
     state.step()
@@ -785,7 +785,7 @@ def test_sync_step_failure_keeps_committed_prefix_and_discards_all_pending_work(
     if failure == "transfer":
         owner, method = torch.distributed, "all_to_all_single"
     elif failure == "buffer_commit":
-        owner, method = target.communicator, "commit_from_buffer"
+        owner, method = upstream_eplb_state, "move_from_buffer"
     elif failure == "routing_refresh":
         owner, method = eplb_state, "refresh_model_routing_tables"
     else:
@@ -795,7 +795,10 @@ def test_sync_step_failure_keeps_committed_prefix_and_discards_all_pending_work(
         state.step()
     assert not state._has_pending_sync_cycles()
     if failure == "transfer":
+        assert state._should_record_value and state.should_record_tensor.item()
+        assert not state._has_fresh_recorded_load
         state.step()
+        assert not state._has_pending_sync_cycles()
     else:
         with pytest.raises(RuntimeError, match="worker must restart"):
             state.step()
@@ -820,11 +823,9 @@ def test_sync_step_failure_keeps_committed_prefix_and_discards_all_pending_work(
     assert not sync_commits
 
 
-def test_direct_sync_rearrange_finishes_all_remaining_layers(paced_sync, sync_commits):
-    state = paced_sync
+def test_direct_sync_rearrange_finishes_all_remaining_layers(full_window_sync, sync_commits):
+    state = full_window_sync
     target = state.model_states["target"]
-    state.expert_rearrangement_step_interval = state.expert_load_window_size
-    state.expert_rearrangement_step = state.expert_rearrangement_step_interval - 1
     state.step()
     state.step()
     assert state._has_pending_sync_cycles()

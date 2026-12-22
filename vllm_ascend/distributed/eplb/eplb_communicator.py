@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Ascend communicators for asynchronous EPLB."""
+"""Ascend communicators for asynchronous and synchronous EPLB."""
 
 import contextlib
 import time
@@ -19,7 +19,6 @@ from vllm.distributed.eplb.eplb_communicator import (
     EplbCommunicator,
     TorchDistGlooStagedEplbCommunicator,
 )
-from vllm.distributed.eplb.rebalance_execute import TransferMetadata, move_from_buffer
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -46,7 +45,7 @@ _STATUS_POLL_SECONDS = 0.0005
 _HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
-_PendingTransfers = dict[int, list[tuple[int, int, list[torch.Tensor]]]]
+_PendingTransfers = dict[int, list[tuple[int, list[torch.Tensor]]]]
 _AclCopy = tuple[int, int, int]
 
 
@@ -976,7 +975,6 @@ class AscendHcclEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
                 self._index_view(view)
         self._pending_sends: _PendingTransfers = {}
         self._pending_recvs: _PendingTransfers = {}
-        self._op_seq = 0
 
     def _index_view(self, view: Any) -> None:
         if not hasattr(view, "data_ptr"):
@@ -1019,14 +1017,12 @@ class AscendHcclEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
     def add_send(self, tensors: list[torch.Tensor], dst_rank: int, expert_id: int) -> None:
         if not 0 <= dst_rank < self._world_size:
             raise ValueError(f"Invalid HCCL EPLB destination rank {dst_rank}")
-        self._pending_sends.setdefault(dst_rank, []).append((expert_id, self._op_seq, list(tensors)))
-        self._op_seq += 1
+        self._pending_sends.setdefault(dst_rank, []).append((expert_id, list(tensors)))
 
     def add_recv(self, tensors: list[torch.Tensor], src_rank: int, expert_id: int) -> None:
         if not 0 <= src_rank < self._world_size:
             raise ValueError(f"Invalid HCCL EPLB source rank {src_rank}")
-        self._pending_recvs.setdefault(src_rank, []).append((expert_id, self._op_seq, list(tensors)))
-        self._op_seq += 1
+        self._pending_recvs.setdefault(src_rank, []).append((expert_id, list(tensors)))
 
     def _describe_internal_tensor(self, tensor: torch.Tensor) -> _RawSegment:
         storage = tensor.untyped_storage()
@@ -1082,7 +1078,7 @@ class AscendHcclEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
             operations = sorted(pending.get(peer, ()), key=lambda item: item[0])
             peer_segments = [
                 self._describe_tensor(tensor, device, for_recv=for_recv, deferred_copies=deferred_copies)
-                for _, _, tensors in operations
+                for _, tensors in operations
                 for tensor in tensors
             ]
             segments.append(peer_segments)
@@ -1090,16 +1086,13 @@ class AscendHcclEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         return segments, totals
 
     def _execution_device(self) -> torch.device:
-        queued = (
-            (seq, tensors[0].device)
-            for pending in (self._pending_sends, self._pending_recvs)
-            for operations in pending.values()
-            for _, seq, tensors in operations
-            if tensors
-        )
-        _, device = min(queued, default=(self._op_seq, self._device))
-        if device is not None:
-            return device
+        if self._device is not None:
+            return self._device
+        for pending in (self._pending_sends, self._pending_recvs):
+            for operations in pending.values():
+                for _, tensors in operations:
+                    if tensors:
+                        return tensors[0].device
         if hasattr(torch, "npu") and torch.npu.is_available():
             return torch.device(f"npu:{torch.npu.current_device()}")
         return torch.device("cpu")
@@ -1189,126 +1182,12 @@ class AscendHcclEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
                 if status != 0:
                     raise RuntimeError(f"HCCL EPLB acl.rt.synchronize_stream failed with status {status}")
 
-    @staticmethod
-    def _duplicate_rows(metadata: TransferMetadata, new_indices: np.ndarray, ep_rank: int) -> list[tuple[int, int]]:
-        count = metadata.recv_count
-        if count == 0:
-            return []
-        num_local_experts = metadata.is_unchanged.shape[0]
-        base = ep_rank * num_local_experts
-        local_experts = new_indices[base + np.arange(num_local_experts, dtype=np.int32)]
-        duplicate_mask = np.logical_and(
-            np.logical_and(~metadata.is_unchanged, ~metadata.is_received_locally),
-            np.logical_and(~metadata.recv_primary_mask, local_experts != -1),
-        )
-        dup_dst_rows = np.nonzero(duplicate_mask)[0]
-        if not dup_dst_rows.size:
-            return []
-        dup_experts = local_experts[dup_dst_rows]
-        prim_experts = metadata.recv_expert_ids[:count]
-        order = np.argsort(prim_experts, kind="stable")
-        prim_experts_sorted = prim_experts[order]
-        prim_dsts_sorted = metadata.recv_dst_rows[:count][order]
-        pos = np.searchsorted(prim_experts_sorted, dup_experts)
-        valid = np.logical_and(
-            pos < prim_experts_sorted.shape[0],
-            prim_experts_sorted[np.minimum(pos, prim_experts_sorted.shape[0] - 1)] == dup_experts,
-        )
-        return list(zip(dup_dst_rows[valid].tolist(), prim_dsts_sorted[pos[valid]].tolist()))
-
-    def _describe_commit_copy(self, dst: torch.Tensor, src: torch.Tensor) -> _AclCopy | None:
-        if dst.device.type != "npu" or dst.device != src.device:
-            return None
-        dst_internal = is_internal_npu_format(dst)
-        src_internal = is_internal_npu_format(src)
-        if dst_internal and src_internal:
-            dst_segment = self._describe_internal_tensor(dst)
-            src_segment = self._describe_internal_tensor(src)
-            if dst_segment.nbytes != src_segment.nbytes:
-                raise ValueError("HCCL EPLB internal-format source and destination byte sizes differ")
-            assert dst_segment.addr is not None and src_segment.addr is not None
-            return dst_segment.addr, src_segment.addr, dst_segment.nbytes
-        if (
-            not dst_internal
-            and not src_internal
-            and dst.is_contiguous()
-            and src.is_contiguous()
-            and dst.dtype == src.dtype
-            and dst.nbytes == src.nbytes
-        ):
-            return dst.data_ptr(), src.data_ptr(), dst.nbytes
-        return None
-
-    @staticmethod
-    def _append_acl_copy(copies: list[_AclCopy], copy: _AclCopy) -> None:
-        dst, src, length = copy
-        if length == 0:
-            return
-        if copies:
-            prev_dst, prev_src, prev_len = copies[-1]
-            if prev_dst + prev_len == dst and prev_src + prev_len == src:
-                copies[-1] = (prev_dst, prev_src, prev_len + length)
-                return
-        copies.append(copy)
-
-    def commit_from_buffer(
-        self,
-        expert_weights: Sequence[torch.Tensor],
-        expert_weights_buffers: list[torch.Tensor],
-        transfer_metadata: TransferMetadata,
-        new_indices: np.ndarray,
-        ep_rank: int,
-    ) -> None:
-        """Copy moved expert weights from the receive buffer into live storage.
-
-        On NPU, coalesces contiguous physical-byte copies (both primaries and
-        duplicate replicas read from ``expert_weights_buffers``) through
-        ``acl.rt.memcpy_async`` to avoid per-slot format-aware PyTorch copy
-        overhead. Strided ND views fall back to ``copy_``, and CPU tensors
-        delegate to upstream ``move_from_buffer``.
-        """
-        metadata = transfer_metadata
-        dest_mask = np.logical_and(
-            ~metadata.is_unchanged, np.logical_or(metadata.is_received_locally, metadata.recv_primary_mask)
-        )
-        dest_rows = np.nonzero(dest_mask)[0].tolist()
-        duplicates = self._duplicate_rows(metadata, new_indices, ep_rank)
-        row_pairs = [(row, row) for row in dest_rows] + duplicates
-        if not expert_weights or not row_pairs:
-            return
-        first = expert_weights[0]
-        if not hasattr(first, "device"):
-            first = first[0]
-        if first.device.type != "npu":
-            move_from_buffer(expert_weights, expert_weights_buffers, metadata, new_indices, ep_rank)
-            return
-
-        acl_copies: list[_AclCopy] = []
-        torch_copies: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for weight, buffer in zip(expert_weights, expert_weights_buffers):
-            for dst_row, src_row in row_pairs:
-                dst, src = weight[dst_row], buffer[src_row]
-                copy = self._describe_commit_copy(dst, src)
-                if copy is None:
-                    torch_copies.append((dst, src))
-                else:
-                    self._append_acl_copy(acl_copies, copy)
-
-        if acl_copies:
-            self._copy_acl(self._resolve_npu_stream(), iter(acl_copies), drain_stream=True)
-        if torch_copies:
-            with self._stream if self._stream is not None else contextlib.nullcontext():
-                for dst, src in torch_copies:
-                    dst.copy_(src, non_blocking=True)
-
     def _resolve_npu_stream(self) -> tuple[torch.Stream, int]:
         # Generic torch.Stream lacks .npu_stream; fall back to the active NPU stream.
-        stream: Any = self._stream if self._stream is not None else torch.npu.current_stream()
-        stream_ptr = getattr(stream, "npu_stream", None)
-        if stream_ptr is None:
-            stream = torch.npu.current_stream()
-            stream_ptr = stream.npu_stream
-        return stream, stream_ptr
+        stream: Any = (
+            self._stream if getattr(self._stream, "npu_stream", None) is not None else torch.npu.current_stream()
+        )
+        return stream, stream.npu_stream
 
     def _plan_round(
         self,
@@ -1402,7 +1281,6 @@ class AscendHcclEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         finally:
             self._pending_sends = {}
             self._pending_recvs = {}
-            self._op_seq = 0
 
     @property
     def needs_profile_buffer_reservation(self) -> bool:

@@ -149,10 +149,9 @@ communicator interface:
 - `AscendHcclEplbCommunicator` (explicit `communicator="hccl"`, synchronous):
   direct NPU-to-NPU transfers over HCCL `all_to_all_single` in lockstep
   byte-bounded rounds (`max_batch_bytes=128 MiB` by default) that reuse one
-  transient send/receive pool per layer. On NPU, raw physical bytes are packed,
-  unpacked, and committed into live expert weights via coalesced
-  `acl.rt.memcpy_async`, preserving internal `FRACTAL_NZ` and ND layouts
-  without persistent staging buffers or HIXL memory registration.
+  transient send/receive pool per layer. On NPU, raw physical bytes are packed
+  and unpacked via `acl.rt.memcpy_async`, preserving internal `FRACTAL_NZ` and
+  ND layouts without persistent staging buffers or HIXL memory registration.
 - `AscendGlooEplbCommunicator` (fallback, asynchronous): CPU-staged P2P over Gloo with
   pinned staging buffers.
 
