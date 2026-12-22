@@ -29,6 +29,7 @@ import multiprocessing
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1671,6 +1672,37 @@ def vllm_runner(request):
     yield runner
 
 
+def _get_dp_master_port() -> int:
+    """Pick a free DP master port outside the kernel ephemeral range.
+
+    All DP ranks run in the same pod and connect to this port. If the port
+    falls inside the ephemeral range, a client connection can grab the same
+    port as its local source port before rank 0 binds the TCPStore server,
+    failing worker startup with EADDRINUSE.
+    """
+    ephemeral_low = 32768
+    try:
+        range_text = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()
+        ephemeral_low = int(range_text[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    lower = 24000
+    upper = min(ephemeral_low, 32000)
+    if upper <= lower:
+        return get_open_port()
+    span = upper - lower
+    start = lower + (os.getpid() % span)
+    for offset in range(span):
+        port = lower + ((start - lower + offset) % span)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("", port))
+            except OSError:
+                continue
+            return port
+    return get_open_port()
+
+
 class DPVllmRunner(VllmRunner):
     def __init__(
         self,
@@ -1778,7 +1810,7 @@ class DPVllmRunner(VllmRunner):
 
     def _start_data_parallel_workers(self, llm_kwargs: dict[str, Any]) -> None:
         ctx = multiprocessing.get_context("spawn")
-        master_port = get_open_port()
+        master_port = _get_dp_master_port()
 
         try:
             for dp_rank in range(self._dp_size):

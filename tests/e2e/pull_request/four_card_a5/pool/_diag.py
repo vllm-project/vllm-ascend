@@ -224,6 +224,8 @@ def dump_startup_state(tag: str, *, full: bool = False) -> None:
         parts = line.split()
         if len(parts) >= 3 and parts[1] in ("/", "/tmp", "/dev/shm"):
             print(f"[diag:{tag}] mount {line}", flush=True)
+    port_range = _read_text(Path("/proc/sys/net/ipv4/ip_local_port_range"), 128).strip()
+    print(f"[diag:{tag}] ip_local_port_range={port_range}", flush=True)
 
     print(f"[diag:{tag}] npu-smi:\n{_run_command(['npu-smi', 'info'], timeout=15, max_lines=80)}", flush=True)
     print(
