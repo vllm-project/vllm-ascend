@@ -1224,6 +1224,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        defer_c8_kv_store: bool = False,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1240,6 +1241,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             seq_lens,
             current_kv,
             dcp_topk,
+            defer_c8_kv_store=defer_c8_kv_store,
         )
 
     def _dispatch_qsa(
@@ -1254,6 +1256,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
+        *,
+        defer_c8_kv_store: bool = False,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -1309,6 +1313,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
         if request_plan is not None:
             table = attn_metadata.block_table
+            c8_store_stream = None
             if kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8:
                 if current_kv is None:
                     raise ValueError("Quantized Union prefill requires current K/V")
@@ -1325,11 +1330,25 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     v_scale=v_scale,
                     restore_indices=layout.restore_indices,
                 )
+                if defer_c8_kv_store and kv_format is QSAKVCacheFormat.INT8_C8:
+                    main_stream = torch.npu.current_stream()
+                    c8_store_stream = attention_calculation_stream()
+                    c8_store_stream.wait_stream(main_stream)
+                    with torch.npu.stream(c8_store_stream):
+                        for tensor in (current_kv[0], current_kv[1], attn_metadata.slot_mapping):
+                            tensor.record_stream(c8_store_stream)
+                        self.do_kv_cache_update(
+                            layer,
+                            current_kv[0],
+                            current_kv[1],
+                            kv_cache,
+                            attn_metadata.slot_mapping,
+                        )
                 if kv_format is QSAKVCacheFormat.MXFP4_C4:
                     logger.info_once("QSA Union prefill uses step-local BF16 pages from the C4 cache.")
                 else:
                     logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
-            return dispatch_qsa_attention(
+            result = dispatch_qsa_attention(
                 query[:num_tokens],
                 key_cache,
                 value_cache,
@@ -1341,6 +1360,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 output[:num_tokens],
                 request_plan,
             )
+            if c8_store_stream is not None:
+                torch.npu.current_stream().wait_stream(c8_store_stream)
+            return result
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
@@ -2660,33 +2682,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
         fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
 
-        overlap_c8_kv_store = (
-            not can_fuse_main_store
-            and not hisparse
-            and not use_dcp
-            and rotated is None
-            and pcp_context is None
-            and source_row_map is None
-            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
-            and num_tokens >= 256
-            and query.device.type == "npu"
-            and not torch.npu.is_current_stream_capturing()
-        )
-        if overlap_c8_kv_store:
-            c8_main_stream = torch.npu.current_stream()
-            c8_aux_stream = attention_calculation_stream()
-            c8_aux_stream.wait_stream(c8_main_stream)
-            with torch.npu.stream(c8_aux_stream):
-                for tensor in (write_key, write_value, main_metadata.slot_mapping):
-                    tensor.record_stream(c8_aux_stream)
-                self.impl.do_kv_cache_update(
-                    self,
-                    write_key,
-                    write_value,
-                    self.kv_cache,
-                    main_metadata.slot_mapping,
-                )
-
         selected = self.topk_indices_buffer[:num_tokens]
         dcp_topk = None
         if use_dcp:
@@ -2729,9 +2724,22 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
             restore_oscar_output_(self, output)
             return
-        if overlap_c8_kv_store:
-            c8_main_stream.wait_stream(c8_aux_stream)
-        elif not can_fuse_main_store:
+        request_plan = getattr(main_metadata, "qsa_request_plan", None)
+        defer_c8_kv_store = (
+            not can_fuse_main_store
+            and not hisparse
+            and not use_dcp
+            and rotated is None
+            and pcp_context is None
+            and source_row_map is None
+            and layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and request_plan is not None
+            and not request_plan.decode_spans
+            and num_tokens >= 256
+            and query.device.type == "npu"
+            and not torch.npu.is_current_stream_capturing()
+        )
+        if not can_fuse_main_store and not defer_c8_kv_store:
             cache_update_args = (
                 self,
                 write_key,
@@ -2758,6 +2766,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 seq_lens=side_metadata.seq_lens,
                 current_kv=(write_key, write_value),
                 dcp_topk=dcp_topk,
+                defer_c8_kv_store=defer_c8_kv_store,
             )
         restore_oscar_output_(self, output)
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
