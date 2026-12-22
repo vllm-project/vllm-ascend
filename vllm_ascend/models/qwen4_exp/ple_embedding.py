@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16, INT8 and MXFP8 PLE tables in CANN-registered host memory."""
 
+from __future__ import annotations
+
 import ctypes
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
@@ -16,7 +20,9 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
+from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
+from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
 
 from vllm_ascend.models.deepseek_v41.engram.npu import (
     CHUNK_ROWS,
@@ -31,6 +37,9 @@ from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMe
 from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
 GIB = 1 << 30
+# Reserve side-stream scheduling for large prompt chunks. The lookup
+# costs only a few microseconds in small decode batches on A3.
+_MIN_PREFETCH_TOKENS = 4096
 
 
 class PLECheckpoint:
@@ -214,8 +223,78 @@ def _fetch_ple_rows(reader, ids, output, vocab_start, vocab_end):
     reader._last_use.record(torch.npu.current_stream())
 
 
+class AscendNGramEmbedding(Qwen4ExpNGramEmbedding):
+    """Prefetch one local table before its decoder layer during eager prefill."""
+
+    _lookup_stream: torch.npu.Stream | None = None
+    _pending: torch.Tensor | None = None
+
+    @contextmanager
+    def prefetch(
+        self, input_ids: torch.Tensor, query_start_loc: torch.Tensor, ngram_context: torch.Tensor
+    ) -> Iterator[None]:
+        # A stream created by a warmup is still unsafe to use during capture.
+        # Small batches have very little lookup work to hide.
+        if input_ids.numel() < _MIN_PREFETCH_TOKENS or torch.npu.is_current_stream_capturing():
+            yield
+            return
+        if self._lookup_stream is None:
+            self._lookup_stream = torch.npu.Stream(device=input_ids.device)
+        table = self.ngram_embedding
+        # The output belongs to the consumer stream. IDs live only on the
+        # producer, and this scope holds all the inputs until the join.
+        rows = torch.empty(
+            (input_ids.numel(), self.ngram_heads, table.embedding_dim), dtype=torch.bfloat16, device=input_ids.device
+        )
+        self._lookup_stream.wait_stream(torch.npu.current_stream())
+        self._pending = rows
+        try:
+            with torch.npu.stream(self._lookup_stream):
+                ids = ple_ngram_ids(
+                    input_ids=input_ids.reshape(-1),
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                    layer_multipliers=self.layer_multipliers,
+                    ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
+                    ngram_heads_offsets=self.ngram_heads_offsets,
+                    eos_token_id=self.eos_token_id,
+                    heads_per_ngram=self.heads_per_ngram,
+                )
+                table._lookup(ids, output=rows)
+            # Avoid retaining the rows in this generator after the consumer
+            # clears _pending. The producer can reuse its ID storage in order.
+            del rows, ids
+            yield
+        finally:
+            # A skipped layer or a failed forward must drain the producer.
+            self._join_prefetch()
+
+    def _join_prefetch(self) -> torch.Tensor | None:
+        rows = self._pending
+        if rows is not None:
+            self._pending = None
+            torch.npu.current_stream().wait_stream(self._lookup_stream)
+        return rows
+
+    def forward(
+        self, input_ids: torch.Tensor, query_start_loc: torch.Tensor, ngram_context: torch.Tensor
+    ) -> torch.Tensor:
+        rows = self._join_prefetch()
+        if rows is None or rows.shape[0] != input_ids.numel():
+            return super().forward(input_ids, query_start_loc, ngram_context)
+        # Consume before the upstream ID kernel. Collectives must still run
+        # in decoder order on the main stream, including TP reduce-scatter.
+        table = self.ngram_embedding
+        if table.reduce_results:
+            rows = table._reduce_etp_embeddings(rows)
+        output = rows.flatten(-2)
+        return self._sp_shard_embeddings(output) if self.use_sequence_parallel else output
+
+
 @Qwen4ExpPLEPinnedHostEmbedding.register_oot
 class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
+    # This flag controls table-level prefetch after ID generation. The
+    # Ascend n-gram module schedules both operations together.
     supports_prefetch = False
 
     def __init__(self, *args, **kwargs):

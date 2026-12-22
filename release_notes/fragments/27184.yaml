@@ -1,0 +1,8 @@
+pr: 27184
+entries:
+  - category: performance
+    text: >-
+      During long prompts, Qwen4-35B-A3B on Ascend A3 can compute n-gram IDs
+      and fetch CPU-offloaded PLE embeddings while earlier decoder layers run.
+      PLE also reuses convolution weights across prompt tokens during prefill.
+      No configuration changes are required.

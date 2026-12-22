@@ -37,7 +37,7 @@ def test_resident_selected_rows_and_graph(mxfp8):
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("width", [160, 256])
+@pytest.mark.parametrize("width", [128, 160, 256])
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_host_lookup_chunk_boundary_and_graph(width, mxfp8):
     if mxfp8 and get_ascend_device_type() != AscendDeviceType.A5:
