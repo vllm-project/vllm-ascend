@@ -60,7 +60,7 @@ public:
                    t.bitmapWords <= HOT_LIMIT / WARP;
         Request req;
         bool prepared = false;
-        bool earlyScore = false;
+        uint32_t earlyReaders = 0;
         if (active) {
             auto blocks = GM<int32_t>(table);
             payload = GM<uint32_t>(ws);
@@ -139,8 +139,8 @@ public:
                     // Keep the existing uniform schedule. For uneven shards
                     // require enough idle readers for every request.
                     const bool readers = uniform ? s.span == 4 : t.usedCoreNum >= 4U * active;
-                    earlyScore = prefetch && readers && t.bitmapWords >= EARLY_WORDS;
-                    if (earlyScore && lane / active > MAX_ROUTES && lane / active <= MAX_ROUTES + EARLY_PARTS) {
+                    if (prefetch && readers) earlyReaders = EarlyReaders(t.usedCoreNum, active, t.bitmapWords);
+                    if (lane / active > MAX_ROUTES && lane / active <= MAX_ROUTES + earlyReaders) {
                         Request r;
                         const uint32_t b = lane % active;
                         if (Read(r, b) && CanPrefetch(r)) {
@@ -149,8 +149,8 @@ public:
                             auto output = (__gm__ uint16_t *)(x.copyDst + uint64_t(b) * PLAN + HOT_START);
                             asc_vf_call<EarlyScore>(dim3(LANES), rev,
                                 (__gm__ const uint16_t *)scores + uint64_t(b) * MAX_ROUTES * t.sourceCapacity,
-                                output, EARLY_WORDS * WARP, t.sourceCapacity, r.a, r.q,
-                                part, EARLY_PARTS);
+                                output, earlyReaders * EARLY_TILE_WORDS * WARP, t.sourceCapacity, r.a, r.q,
+                                part, earlyReaders);
                             VectorPipeBarrier();
                         }
                     }
@@ -173,7 +173,7 @@ public:
             if (Read(r, b) && CanPrefetch(r)) {
                 uint32_t part = lane / active - 1U;
                 uint32_t parts = (2U * t.usedCoreNum - 1U - b) / active;
-                if (earlyScore) part += EARLY_WORDS;
+                part += earlyReaders * EARLY_TILE_WORDS;
                 GatherKeys(r, (__gm__ const uint16_t *)scores, part, parts);
             }
         }
@@ -212,7 +212,20 @@ private:
             (r.a + t.kvBlockSize - 1) / t.kvBlockSize <= t.residentBlocks;
     }
 
-    __aicore__ inline void Bind(const Request &r)
+    __aicore__ inline bool CanPackSlots(const Request &r, uint32_t parts) const
+    {
+        if (parts < 2 || r.first || r.q != MAX_ROUTES || t.indexHeads != 32 ||
+            t.bitmapWords > PACKED_SLOTS / 32 || r.a > SOURCE_MASK + 1U) return false;
+        // Split partitions the common causal prefix in pages. Reserve up
+        // to two extra pages for the last partial page and the draft tokens.
+        constexpr uint32_t limit = PACKED_TILE_TOKENS / BLOCK_SIZE - 2U;
+        const uint32_t pages = (r.a - r.q + 1U) / BLOCK_SIZE;
+        if (!balanced) return pages <= limit * parts;
+        const uint32_t units = (stripes.rows * Stripes::UNITS + stripes.cores - 1U) / stripes.cores;
+        return pages * units <= limit * Stripes::UNITS;
+    }
+
+    __aicore__ inline void Bind(const Request &r, uint32_t parts)
     {
         auto &sink = vec.Sink();
         sink.resident = x.resident + uint64_t(r.b) * t.residentBlocks;
@@ -227,6 +240,9 @@ private:
         sink.pages = (r.a + t.kvBlockSize - 1) / t.kvBlockSize;
         sink.nullBlock = t.nullBlock;
         sink.first = r.first;
+        // A partial payload is private to this merge. Every shard of a
+        // request must agree on its encoding, including the final merger.
+        sink.packed = CanPackSlots(r, parts);
     }
 
     __aicore__ inline void Process(Shard &s, bool merge, uint32_t row = 0)
@@ -241,7 +257,7 @@ private:
         else s.Split(core, visible, active);
         if (merge) {
             if (s.parts < 2) return;
-            Bind(r);
+            Bind(r, s.parts);
             uint32_t first = balanced ? row : lane - 2 * s.base;
             uint32_t stride = balanced ? tile : 2 * s.span;
             for (uint32_t i = first; i < active; i += stride) {
@@ -252,8 +268,8 @@ private:
         }
         if (core - s.base >= s.parts) return;
         if (aiv) {
-            Bind(r);
-            vec.BeginGroup(r.b, r.begin, group, active,
+            Bind(r, s.parts);
+            vec.BeginGroup(r.b, r.begin, group, active, s.parts > 1 ? s.end - s.begin : 0U,
                 (uint64_t(r.b) * MAX_ROUTES + route) * t.sourceCapacity);
         }
         if (visible <= TOPK) {

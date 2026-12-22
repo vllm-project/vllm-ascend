@@ -40,19 +40,16 @@ def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> 
     from vllm_ascend.hisparse.fused_ops import LIM_CACHE_BLOCK_SIZE, fused_ops_enabled
 
     existing = spec.block_stride_alignment
-    # A3 keeps the logical 128-row page. PagedCacheView.bind exposes
-    # the physical pitch in stride(0) when no dense page alias exists.
-    if fused_ops_enabled() and not (
-        spec.dtype == torch.int8 and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_STRIDED_INT8)
-    ):
-        # Prefer a dense whole-page alias when Core can choose the geometry.
-        # An explicitly padded layer view can also be consumed by Copy-SFA
-        # via its physical pitch (AscendHiSparseFusedOps._page_stride).
-        # MultipleOf cannot express this: base >= block_size degenerates to no
-        # constraint. Declare whole LIM pages in absolute bytes, as
-        # _prepare_c8_sources does for the hybrid layout; whole pages still
-        # satisfy the 16-row PA_BSND rule, PA kernels read the padded stride
-        # unchanged, and the host pool stride does not derive from this value.
+    # Keep 128-token pages on A3 INT8 and A5 FP8. PagedCacheView.bind
+    # exposes the physical pitch in stride(0) for sub-page aligned slabs.
+    pitch_capability = (
+        HardwareCapability.HISPARSE_STRIDED_FP8
+        if spec.dtype == torch.float8_e4m3fn
+        else HardwareCapability.HISPARSE_STRIDED_INT8
+    )
+    if fused_ops_enabled() and not get_current_hardware_profile().supports(pitch_capability):
+        # Other kernels need whole-page alignment in bytes. MultipleOf(128)
+        # imposes no constraint on a 128-token block.
         target_bytes = math.lcm(spec.get_block_stride_alignment(), LIM_CACHE_BLOCK_SIZE * packed_row_bytes)
         return replace(spec, block_stride_alignment=target_bytes) if target_bytes != existing else spec
     if existing in (None, 1) or isinstance(existing, MultipleOf):
@@ -67,7 +64,7 @@ def customize_hisparse_source_spec(spec: MLAAttentionSpec) -> MLAAttentionSpec:
     """Declare sub-page/row stride alignment so customize_attention_spec skips MultipleOf(128).
 
     Fused C8 layouts that require a dense whole-page alias retain LIM page alignment.
-    Strided INT8 kernels can use the same sub-page packing as Resolve."""
+    Strided INT8 and FP8 kernels can use the same sub-page packing as Resolve."""
     if is_hisparse_c8_source_spec(spec):
         spec = _align_c8_sparse_mla_spec(spec, spec.head_size)
     if spec.block_stride_alignment is None:

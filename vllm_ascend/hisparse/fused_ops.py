@@ -1144,8 +1144,8 @@ class AscendHiSparseFusedOps:
             raise ValueError("Ascend HiSparse Copy-SFA requires the RoPE part of the query")
         hot = cache.runtime.hot
         host = cache.runtime.host_cache
-        # Both caches hold packed C8 rows. Resident and hot block ids address the
-        # same dense page alias of the layer slab (the tables carry scaled ids).
+        # Both tables address this layer view. For strided pages the kernel
+        # applies the physical pitch, so block IDs stay unscaled.
         hbm_bytes = hot.attention_cache.view(torch.int8).unsqueeze(-2)
         if (
             hbm_bytes.shape[-1] != C8_ROW_BYTES

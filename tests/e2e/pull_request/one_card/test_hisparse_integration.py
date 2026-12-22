@@ -31,8 +31,8 @@ def _require_mapped_host_device():
     AscendHiSparseBackend().check_available()
 
 
-@pytest.mark.parametrize("batch", [1, 6])
-def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa(batch):
+@pytest.mark.parametrize(("batch", "pitch"), [(1, 128), (6, 128), (6, 576)])
+def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa(batch, pitch):
     """Replay MTP3 selection with different queries and check actual Host-to-hot copies."""
     device = torch.device("npu", torch.npu.current_device())
     pages, hot_pages, q, block = 128, 80, 4, 128
@@ -71,7 +71,10 @@ def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa(batch):
     )
     ops = AscendHiSparseFusedOps(device=device, max_num_reqs=batch + 1, max_rows=tokens)
     ops.configure_payload(num_heads=64, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
-    hbm = torch.zeros((batch * hot_pages + 1, block, 656), dtype=torch.int8, device=device)
+    # GLM-5.2 can pack 128-token FP8 pages at a 576-row physical pitch.
+    # Put this layer at a nonzero offset so a dense write would corrupt the gap.
+    slab = torch.zeros((batch * hot_pages + 1, pitch, 656), dtype=torch.int8, device=device)
+    hbm = slab[:, -block:]
     host = allocate_mapped_host(((pages + 1) * block, 656), torch.int8)
     mapping = host._hisparse_registration
     graph = None
@@ -131,6 +134,9 @@ def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa(batch):
             torch.npu.synchronize()
             assert all(0 < n <= q * 2048 for n in ops.miss_counts[:batch].tolist())
             check_mapping()
+
+        if pitch > block:
+            assert not slab[:, :-block].cpu().any()
 
         # An idle DP rank replays with a short dummy query and no resident
         # blocks. The unbound row must bypass FE and preserve the live maps.

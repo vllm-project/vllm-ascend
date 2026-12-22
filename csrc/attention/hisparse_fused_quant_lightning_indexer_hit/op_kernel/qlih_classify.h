@@ -15,6 +15,17 @@ struct HitSink {
     int kvBlock;
     int nullBlock;
     int first;
+    bool packed;
+
+    template<bool Packed>
+    __aicore__ inline void LaunchClassify(const AscendC::LocalTensor<int32_t> &work,
+                                         const AscendC::LocalTensor<int32_t> &ids, uint32_t row)
+    {
+        asc_vf_call<Classify<Packed>>(dim3(LANES), (__ubuf__ int *)work.GetPhyAddr(),
+            (__ubuf__ const int *)ids.GetPhyAddr(), resident, pool, src + row * TOPK, dst + row * TOPK,
+            counts + row, kvBlock, nullBlock, first, pages,
+            protection + (row - start) * ((words + 8) & ~7), words);
+    }
 
     __aicore__ inline void Publish(const AscendC::LocalTensor<uint8_t> &arena,
                                    const AscendC::LocalTensor<int32_t> &ids, uint32_t row)
@@ -39,10 +50,8 @@ struct HitSink {
             SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
         }
         VectorPipeBarrier();
-        asc_vf_call<Classify>(dim3(LANES), (__ubuf__ int *)work.GetPhyAddr(),
-            (__ubuf__ const int *)ids.GetPhyAddr(), resident, pool, out, target,
-            counts + row, kvBlock, nullBlock, first, pages,
-            protection + (row - start) * ((words + 8) & ~7), words);
+        if (packed) LaunchClassify<true>(work, ids, row);
+        else LaunchClassify<false>(work, ids, row);
         SyncLocalPipe<AscendC::HardEvent::V_S>(AscendC::HardEvent::V_S);
         int n = work.GetValue(ROW_TOTAL);
         SyncLocalPipe<AscendC::HardEvent::S_V>(AscendC::HardEvent::S_V);

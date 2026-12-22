@@ -53,6 +53,9 @@ __aicore__ inline bool BuildScoreVectorLayout(
     // The two score groups borrow the front of the idle TopK buffer.
     // SelectRows waits for MTE3 before either TopK layout can reuse it.
     static_assert(2U * 2U * SCORE_STORE_ROW_ELEMENTS <= TOPK_MERGE_SCORE_ELEMENTS);
+    // Even the entire merge buffer ends below the prefetched map.
+    static_assert(UB_BYTES - (TOPK_SCRATCH_WORD_COUNT * sizeof(uint32_t) +
+                  TOPK_MERGE_SCORE_ELEMENTS * sizeof(uint16_t)) <= SLOT_MAP);
     layout.topk.merged = cursor;
     cursor = AlignScoreUbOffset(cursor + TOPK_MERGE_SCORE_ELEMENTS * sizeof(uint16_t));
     layout.topk.indices = cursor;
@@ -103,6 +106,9 @@ public:
         keyScale_ = arena[layout.keyScale].template ReinterpretCast<float>();
         queryScale_ = arena[layout.queryScale].template ReinterpretCast<float>();
         output_ = arena[layout.output].template ReinterpretCast<uint16_t>();
+        // Reuse the idle merge and prefetch regions as two independent
+        // score rows. Neither overlaps indices, selected scores or scratch.
+        localPitch_ = (layout.topk.prefetched - layout.output) / sizeof(uint16_t);
         topk_.Init(arena, layout.topk);
         return true;
     }
@@ -143,13 +149,19 @@ public:
 
     __aicore__ inline void BeginGroup(
         uint32_t batch, uint32_t queryBegin, uint32_t group,
-        uint32_t active, uint64_t scoreBase)
+        uint32_t active, uint32_t splitPages, uint64_t scoreBase)
     {
         batch_ = batch;
         queryBegin_ = queryBegin;
         group_ = group;
         active_ = active;
         scoreBase_ = scoreBase;
+        // Only split rows publish partial TopK. Unsplit HitSink::Publish
+        // also borrows the second score region as classification workspace.
+        // The local second row and the packed forward map share UB.
+        local_ = !topk_.sink.packed && splitPages != 0 &&
+                 splitPages <= TOPK_MERGE_SCORE_ELEMENTS / BLOCK_SIZE;
+        ubPitch_ = local_ ? localPitch_ : SCORE_STORE_ROW_ELEMENTS;
         const uint32_t firstCount = (active + 1U) / 2U;
         firstRow_ = parity_ * firstCount;
         ownedRows_ = parity_ == 0U ? firstCount : active / 2U;
@@ -166,6 +178,7 @@ public:
         if (s2 == beginS2) {
             LoadWeights();
             LoadKeyScale(s2, scanLength);
+            if (topk_.sink.packed) topk_.PrefetchPool(beginS2, endS2);
         }
         if (s2 == beginS2 || s2 % CUBE_TILE_ROWS == 0U) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(scaleReady_);
@@ -179,7 +192,8 @@ public:
         const uint32_t relative = s2 - beginS2;
         const uint32_t group = (relative / SCORE_STORE_PAGES) & 1U;
         const uint32_t page = relative % SCORE_STORE_PAGES;
-        const uint32_t base = group * 2U * SCORE_STORE_ROW_ELEMENTS;
+        const uint32_t base = local_ ? (relative - page) * VECTOR_U16_LANES
+                                     : group * 2U * SCORE_STORE_ROW_ELEMENTS;
         auto output = (__ubuf__ uint16_t *)output_[base + page * VECTOR_U16_LANES].GetPhyAddr();
         auto qk = (__ubuf__ float *)result_[resultSlot * VECTOR_U32_LANES].GetPhyAddr();
         auto weights = (__ubuf__ float *)weight_.GetPhyAddr();
@@ -190,10 +204,10 @@ public:
         }
         if (ownedRows_ == 2U) {
             WeightedScoreSequentialHeads<true>(output, qk, mBase_ * VECTOR_U32_LANES,
-                weights, heads_, scales);
+                weights, heads_, scales, ubPitch_);
         } else {
             WeightedScoreSequentialHeads<false>(output, qk, mBase_ * VECTOR_U32_LANES,
-                weights, heads_, scales);
+                weights, heads_, scales, ubPitch_);
         }
         // FIX may reuse the QK bank as soon as V consumes it. The score
         // output ring is independent and MTE3 only reads that ring.
@@ -209,7 +223,7 @@ public:
         const uint32_t copyBytes = pages * pageBytes;
         // UB gaps count 32-byte blocks, GM gaps count bytes. The final
         // transfer writes exactly the pages owned by this shard.
-        const uint32_t ubGap = (SCORE_STORE_PAGES - pages) * (pageBytes / ALIGNMENT_BYTES);
+        const uint32_t ubGap = (ubPitch_ - pages * BLOCK_SIZE) / (ALIGNMENT_BYTES / sizeof(uint16_t));
         const uint32_t gmGap = scoreRowPitch_ * sizeof(uint16_t) - copyBytes;
         const AscendC::DataCopyExtParams copy{
             static_cast<uint16_t>(ownedRows_), copyBytes, ubGap, gmGap, 0U};
@@ -244,6 +258,11 @@ public:
             const uint64_t output = static_cast<uint64_t>(queryBegin_ + route) * TOPK;
             const uint64_t partial =
                 (static_cast<uint64_t>(partialSlot) * queryTile_ + scoreRow) * TOPK;
+            if (local_ && length >= TOPK) {
+                topk_.ProcessLocalRow(output_[row * ubPitch_], tokenStart, length,
+                    partialPayload, partialScores, partial);
+                continue;
+            }
             topk_.ProcessRow(scoreGm_, scoreBase_ + scoreRow * scoreRowPitch_,
                 tokenStart, length, shardTokens, split,
                 partialPayload, partialScores, partial, output);
@@ -363,6 +382,9 @@ private:
     uint32_t active_ = 0U;
     uint32_t firstRow_ = 0U;
     uint32_t ownedRows_ = 0U;
+    bool local_ = false;
+    uint32_t localPitch_ = 0U;
+    uint32_t ubPitch_ = 0U;
     uint64_t scoreBase_ = 0U;
 };
 

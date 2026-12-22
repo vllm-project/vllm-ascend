@@ -8,8 +8,23 @@ constexpr int PAGE_TABLE = KEY_START + 4 * TOPK;
 constexpr int PAGE_LIMIT = 2048;
 static_assert(ROW_TOTAL < KEY_START);
 
+// A 17-bit id leaves 15 bits for the speculative forward-map value.
+constexpr uint32_t PACKED_SLOTS = 1U << 14;
+constexpr int SLOT_SHIFT = 17;
+constexpr uint32_t SOURCE_MASK = (1U << SLOT_SHIFT) - 1U;
+constexpr uint32_t SLOT_MISS = 0x7ffeU;
+constexpr uint32_t SLOT_INVALID = 0x7ffdU;
+static_assert(PACKED_SLOTS <= SLOT_INVALID && SLOT_INVALID < SLOT_MISS);
+static_assert(SLOT_MISS < (1U << (32 - SLOT_SHIFT)) - 1U); // -1 is padding.
+
+__simt_callee__ inline int UnpackId(int payload, bool packed)
+{
+    return packed && payload != -1 ? int(uint32_t(payload) & SOURCE_MASK) : payload;
+}
+
 // Final TopK is still in UB. Keep retrieval order for every non-miss,
-// including the -1 padding. A resident entry never consults the hot map.
+// including the -1 padding. Resident entries ignore any prefetched slot.
+template<bool Packed>
 __simt_vf__ __launch_bounds__(LANES) inline void Classify(
     __ubuf__ int *work, __ubuf__ const int *ids,
     __gm__ const int *resident, __gm__ const int *pool,
@@ -28,12 +43,17 @@ __simt_vf__ __launch_bounds__(LANES) inline void Classify(
     if (!tid) work[ROW_TOTAL + 1] = 0;
     asc_syncthreads();
     for (int i = tid; i < TOPK; i += LANES) {
-        const int id = ids[i];
+        const int id = UnpackId(ids[i], Packed);
         int slot = -1;
         const int page = kvBlock == 128 ? id >> 7 : id / kvBlock;
         if (id >= 0 && (pages <= PAGE_LIMIT ? work[PAGE_TABLE + page] :
                         L2Load(resident + page)) == nullBlock) {
-            slot = first ? EMPTY : L2Load(pool + id);
+            if constexpr (Packed) {
+                const uint32_t tag = uint32_t(ids[i]) >> SLOT_SHIFT;
+                slot = tag == SLOT_MISS ? EMPTY : int(tag);
+            } else {
+                slot = first ? EMPTY : L2Load(pool + id);
+            }
             // -1 is reserved for resident and padding. Do not allow a bad
             // forward entry to masquerade as resident in the plan validator.
             if (slot == -1) slot = -2;
@@ -61,14 +81,15 @@ __simt_vf__ __launch_bounds__(LANES) inline void Classify(
         L2Store(missCount, n);
     }
     for (int i = tid; i < TOPK; i += LANES) {
+        const int id = UnpackId(ids[i], Packed);
         int rank = MaskRank(masks, offsets, i);
         if (work[i] == EMPTY) {
             // Negative keys sort in ascending source order. All ids fit
             // exactly in float, no score or route bits share this word.
-            keys[rank] = -static_cast<float>(ids[i] + 1);
+            keys[rank] = -static_cast<float>(id + 1);
         } else {
             int out = n + i - rank;
-            L2Store(src + out, ids[i]);
+            L2Store(src + out, id);
             L2Store(dst + out, work[i]);
         }
     }

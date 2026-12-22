@@ -52,9 +52,10 @@ def _c8_spec(**overrides) -> MLAAttentionSpec:
     return MLAAttentionSpec(**fields)
 
 
-def test_subpage_alignment_when_fused_disabled(monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_subpage_alignment_when_fused_disabled(monkeypatch, dtype):
     _set_fused(monkeypatch, False)
-    spec = customize_hisparse_source_spec(_c8_spec())
+    spec = customize_hisparse_source_spec(_c8_spec(dtype=dtype))
     assert spec.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
     # Sub-page packing: strides stay multiples of 16 rows, not whole pages.
     assert spec.get_block_stride_alignment() % (LIM_CACHE_BLOCK_SIZE * C8_ROW_BYTES) != 0
@@ -66,9 +67,11 @@ def test_subpage_alignment_when_fused_disabled(monkeypatch):
         (AscendDeviceType.A3, torch.int8, 16),
         (AscendDeviceType.A3, torch.float8_e4m3fn, 128),
         (AscendDeviceType.A2, torch.int8, 128),
+        (AscendDeviceType.A5, torch.float8_e4m3fn, 16),
+        (AscendDeviceType.A5, torch.int8, 128),
     ],
 )
-def test_fused_int8_pitch(monkeypatch, target, dtype, rows):
+def test_fused_c8_pitch(monkeypatch, target, dtype, rows):
     _set_fused(monkeypatch, True)
     monkeypatch.setattr(
         "vllm_ascend.hisparse.binding.get_current_hardware_profile", lambda: get_hardware_profile(target)
@@ -78,7 +81,15 @@ def test_fused_int8_pitch(monkeypatch, target, dtype, rows):
     assert spec.block_size == LIM_CACHE_BLOCK_SIZE
 
 
-def test_whole_page_alignment_when_fused_enabled(monkeypatch):
+def test_fused_fp8_preserves_stricter_subpage_alignment(monkeypatch):
+    _set_fused(monkeypatch, True)
+    spec = _c8_spec(dtype=torch.float8_e4m3fn, block_stride_alignment=MultipleOf(32))
+    aligned = customize_hisparse_source_spec(spec)
+    assert aligned.get_block_stride_alignment() == 32 * C8_ROW_BYTES
+    assert customize_hisparse_source_spec(aligned) == aligned
+
+
+def test_whole_page_alignment_for_unstrided_dtype(monkeypatch):
     _set_fused(monkeypatch, True)
     spec = customize_hisparse_source_spec(_c8_spec())
     page_bytes = LIM_CACHE_BLOCK_SIZE * C8_ROW_BYTES
