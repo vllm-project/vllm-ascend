@@ -1,16 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.layers.attention import is_deferred_attention_layer
+from vllm.model_executor.model_loader.reload.layerwise import (
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+    record_metadata_for_reloading,
+)
 
+import vllm_ascend.ops.kimi_kda as projection_module
+from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
+from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
-    _PACKED_CONV_WEIGHT_NAME,
     AscendKimiK3DeltaAttention,
+    KimiKDAHostMetadataBackend,
+    KimiKDARecoverSSMMetadataBackend,
     _KDAFusedBFGLinear,
     _prepare_beta,
 )
@@ -22,6 +33,30 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 
 
+def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
+    with (
+        patch("vllm_ascend.ops.kimi_kda.get_head_parallel_rank", return_value=0),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=0),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=2),
+    ):
+        linear = _KDAFusedBFGLinear(
+            hidden_size=6,
+            num_heads=4,
+            head_dim=2,
+            tp_size=2,
+            quant_config=None,
+            prefix="model.layers.0.self_attn.in_proj_gfab",
+            head_parallel=True,
+        )
+    assert tuple(linear.weight.shape) == (10, 6)
+    # The head-parallel path bypasses the merged-layer constructor.
+    assert linear._checkpoint_output_sizes == [4, 8, 8]
+    assert not getattr(linear.weight, "fill_on_reload", False)
+    linear.weight.data.fill_(3)
+    linear._zero_output_padding(linear.weight)
+    torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
+
+
 class _RecordingLinear(nn.Module):
     def __init__(self, output: torch.Tensor) -> None:
         super().__init__()
@@ -29,6 +64,32 @@ class _RecordingLinear(nn.Module):
 
     def forward(self, _input: torch.Tensor):
         return self.output, None
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashkda", "flashinfer"])
+def test_ascend_kda_does_not_advertise_internal_prefill_checkpoints(backend):
+    from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
+
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.kda_prefill_backend = backend
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        compilation_config=SimpleNamespace(static_forward_context={"kda": attention}),
+    )
+    assert attention.get_cache_checkpoint_alignment() is None
+    assert get_kv_cache_checkpoint_alignment(config) is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_kda_backend_selection_is_bound_to_layer_not_ambient_config(enabled):
+    from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
+
+    attention = SimpleNamespace(use_recoverssm=enabled)
+    backend = AscendKimiK3DeltaAttention.get_attn_backend(attention)
+    assert backend is (KimiKDARecoverSSMMetadataBackend if enabled else KimiKDAHostMetadataBackend)
+    if enabled:
+        assert backend.get_builder_cls() is AscendKimiKDARecoverSSMMetadataBuilder
 
 
 class _RecordingStream:
@@ -67,31 +128,46 @@ class _RecordingStreamSwitch:
         self.trace.append(f"exit:{self.stream.name}")
 
 
-def test_kda_output_norm_uses_checkpoint_epsilon():
-    def fake_upstream_init(attention, _config, _vllm_config, _prefix):
+def _make_kda_attention(*, replay_ssm: bool):
+    def fake_upstream_init(attention, _config, vllm_config, _prefix):
         nn.Module.__init__(attention)
+        attention.recoverssm_records = object() if replay_ssm else None
+        attention.local_num_heads = 1
+        attention.head_dim = 128
+        attention.spec_query_len = 4
         attention.o_norm = SimpleNamespace(eps=1e-5)
-        attention.conv_size = 4
-        attention.local_projection_size = 2
-        attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
+        attention.model_config = vllm_config.model_config
+        attention.A_log = nn.Parameter(torch.zeros(attention.local_num_heads))
         attention.conv1d = nn.Module()
-        attention.conv1d.weight = nn.Parameter(torch.empty(6, 1, 4))
-        attention.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
+        attention.conv1d.weight = nn.Parameter(torch.arange(384 * 4, dtype=torch.float32).reshape(384, 1, 4))
 
     config = SimpleNamespace(rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
         model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            quantization=None,
+            word_embeddings_untied_by_checkpoint=False,
             multimodal_config=None,
             enable_prompt_embeds=False,
-        )
+        ),
     )
     with patch(
         "vllm_ascend.ops.kimi_kda.KimiK3DeltaAttention.__init__",
         new=fake_upstream_init,
     ):
-        attention = AscendKimiK3DeltaAttention(config, vllm_config)
+        return AscendKimiK3DeltaAttention(config, vllm_config)
 
-    assert attention.o_norm.eps == config.rms_norm_eps
+
+def test_kda_output_norm_uses_checkpoint_epsilon():
+    attention = _make_kda_attention(replay_ssm=False)
+    assert attention.o_norm.eps == 1e-6
+
+
+def test_kda_replay_preserves_fp32_verify_records():
+    records = _make_kda_attention(replay_ssm=True).recoverssm_records
+    assert records.decay_cache.dtype == torch.float32
+    assert records.normalized_key_cache.dtype == torch.float32
 
 
 def test_prepare_beta_slices_and_applies_sigmoid_in_fp32():
@@ -127,12 +203,16 @@ def test_prepare_beta_does_not_repeat_auxiliary_sigmoid():
 
 
 @pytest.mark.parametrize("f_b_is_local", [False, True])
-def test_fused_bfg_linear_composes_f_and_packs_bfg(f_b_is_local: bool):
+@pytest.mark.parametrize("head_parallel", [False, True], ids=["tp", "pcp"])
+def test_fused_bfg_linear_composes_f_and_packs_bfg(f_b_is_local: bool, head_parallel: bool):
+    # Both cases own shard 2. The PCP case reaches it from TP rank 0.
+    tp_rank, tp_size = (0, 1) if head_parallel else (2, 4)
     with (
-        patch("vllm.model_executor.layers.linear.get_tensor_model_parallel_world_size", return_value=4),
-        patch("vllm.model_executor.layers.linear.get_tensor_model_parallel_rank", return_value=2),
-        patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=2),
-        patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=4),
+        patch("vllm_ascend.ops.kimi_kda.get_head_parallel_rank", return_value=2),
+        patch("vllm.model_executor.layers.linear.get_tensor_model_parallel_world_size", return_value=tp_size),
+        patch("vllm.model_executor.layers.linear.get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=tp_size),
     ):
         linear = _KDAFusedBFGLinear(
             hidden_size=6,
@@ -141,6 +221,7 @@ def test_fused_bfg_linear_composes_f_and_packs_bfg(f_b_is_local: bool):
             tp_size=4,
             quant_config=None,
             prefix="model.layers.0.self_attn.in_proj_gfab",
+            head_parallel=head_parallel,
         )
 
     linear.weight.data.zero_()
@@ -163,6 +244,13 @@ def test_fused_bfg_linear_composes_f_and_packs_bfg(f_b_is_local: bool):
     torch.testing.assert_close(linear.weight[:2], b_weight[4:6])
     torch.testing.assert_close(linear.weight[2:8], expected_f)
     torch.testing.assert_close(linear.weight[8:], g_weight[12:18])
+
+    if head_parallel:
+        assert linear.pop_missing_shards() == []
+        # Start another load with only B and G. F must be reported missing.
+        linear.weight.weight_loader(linear.weight, b_weight, 0)
+        linear.weight.weight_loader(linear.weight, g_weight, 2)
+        assert linear.pop_missing_shards() == ["weight.1"]
 
 
 def test_fused_bfg_linear_recomposes_f_after_source_reload():
@@ -196,10 +284,12 @@ def test_fused_bfg_linear_recomposes_f_after_source_reload():
     torch.testing.assert_close(linear.weight[2:6], reloaded_f_b.float() @ reloaded_f_a.float())
 
 
-def test_fused_bfg_projection_preserves_staged_outputs():
+@pytest.mark.parametrize("recover", [False, True])
+def test_fused_bfg_projection_preserves_staged_outputs(recover):
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
     attention.head_dim = 3
+    attention.use_recoverssm = recover
     attention._fused_bfg_output_sizes = (2, 6, 6)
     hidden_states = torch.randn(4, 5)
     fused_output = torch.arange(56, dtype=torch.float32).reshape(4, 14).to(torch.bfloat16)
@@ -209,16 +299,20 @@ def test_fused_bfg_projection_preserves_staged_outputs():
     assert projected_bfg is fused_output
 
     beta, raw_gate, output_gate = attention._postprocess_bfg(projected_bfg)
-    assert beta.dtype == torch.float32
-    torch.testing.assert_close(beta, fused_output[:, :2].float().sigmoid().unsqueeze(0))
+    expected_beta = fused_output[:, :2] if recover else fused_output[:, :2].float().sigmoid()
+    torch.testing.assert_close(beta, expected_beta.unsqueeze(0))
     torch.testing.assert_close(raw_gate, fused_output[:, 2:8].reshape(4, 2, 3).unsqueeze(0))
     torch.testing.assert_close(output_gate, fused_output[:, 8:].reshape(4, 2, 3))
 
 
-def test_mixed_forward_marks_auxiliary_beta_as_preprocessed():
+@pytest.mark.parametrize("recover", [False, True])
+def test_mixed_forward_marks_auxiliary_beta_as_preprocessed(recover):
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
     attention.uses_mixed_projection = True
+    attention.qkv_layout = None
+    attention.use_recoverssm = recover
+    attention.pcp_size = 1
     attention.local_num_heads = 2
     attention.head_dim = 3
     hidden_states = torch.randn(4, 6)
@@ -236,7 +330,7 @@ def test_mixed_forward_marks_auxiliary_beta_as_preprocessed():
 
     assert actual is projected
     assert attention._forward.call_args.kwargs["beta"] is beta
-    assert attention._forward.call_args.kwargs["beta_is_preprocessed"] is True
+    assert attention._forward.call_args.kwargs["beta_is_preprocessed"] is (not recover)
 
 
 def test_overlapped_qkv_bfg_keeps_two_stage_vector_cube_overlap():
@@ -480,35 +574,44 @@ def test_kda_empty_forward_context_clears_preallocated_output():
     assert torch.equal(core_attn_out, torch.zeros_like(core_attn_out))
 
 
-def test_kda_conv_weight_is_packed_once_in_kernel_layout():
-    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
-    nn.Module.__init__(attention)
-    attention.conv_size = 4
-    attention.local_projection_size = 6
-    attention.conv1d = nn.Module()
-    source = torch.arange(18 * 4, dtype=torch.float32).reshape(18, 1, 4)
-    attention.conv1d.weight = nn.Parameter(source)
-    attention.register_parameter(
-        _PACKED_CONV_WEIGHT_NAME,
-        nn.Parameter(torch.empty(4, 18, dtype=torch.bfloat16), requires_grad=False),
-    )
-    original = attention.get_parameter(_PACKED_CONV_WEIGHT_NAME)
-    original_ptr = original.data_ptr()
+def test_kda_conv_weight_is_repacked_on_layerwise_reload():
+    attention = _make_kda_attention(replay_ssm=False)
+    model = nn.Module()
+    model.kda = attention
+    assert is_deferred_attention_layer(attention)
+    initial_weight = attention.ascend_conv1d_weight
+    assert initial_weight is None
+    record_metadata_for_reloading(model)
 
-    attention._pack_conv_weights()
-
-    packed = attention.get_parameter(_PACKED_CONV_WEIGHT_NAME)
-    assert packed.data_ptr() == original_ptr
-    assert packed.dtype == torch.bfloat16
+    source = attention.conv1d.weight.detach().clone()
+    attention.process_weights_after_loading()
+    packed = attention.ascend_conv1d_weight
+    pointer = packed.data_ptr()
+    assert "ascend_conv1d_weight" not in dict(attention.named_parameters())
+    assert "ascend_conv1d_weight" not in dict(attention.named_buffers())
     assert packed.is_contiguous()
-    torch.testing.assert_close(
-        packed,
-        source[:, 0, :].transpose(0, 1).to(torch.bfloat16),
-    )
+    torch.testing.assert_close(packed, source[:, 0, :].T.bfloat16(), rtol=0, atol=0)
+
+    for offset in (1, 2):
+        initialize_layerwise_reload(model)
+        # Load the attention parameter before its child convolution.
+        a_log = attention.A_log
+        a_log.weight_loader(a_log, torch.full(a_log.shape, offset))
+        conv = attention.conv1d.weight
+        updated = source + offset
+        conv.weight_loader(conv, updated)
+        finalize_layerwise_reload(model, attention.model_config)
+
+        assert attention.ascend_conv1d_weight.data_ptr() == pointer
+        torch.testing.assert_close(packed, updated[:, 0, :].T.bfloat16(), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("mode", ["spec", "decode", "mixed"])
-def test_kda_forward_preserves_live_rows_with_nan_padding(mode):
+@pytest.mark.parametrize(
+    "mode,source_layout",
+    [(mode, layout) for mode in ("spec", "decode", "mixed", "mixed_sparse") for layout in ("contiguous", "strided")]
+    + [("spec", "cast"), ("decode", "cast")],
+)
+def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
     state = torch.zeros(1)
     conv_meta = SimpleNamespace(
         query_start_loc=torch.tensor([0, 4]), cache_indices=torch.tensor([0]), num_accepted_tokens=None
@@ -519,8 +622,8 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode):
         num_decodes=0 if mode == "spec" else 1,
         num_decode_tokens=4,
         spec_sequence_masks=None if mode == "decode" else torch.tensor([True]),
-        spec_token_indx=torch.tensor([0, 2, 4]),
-        non_spec_token_indx=torch.tensor([1, 3, 5]),
+        spec_token_indx=torch.tensor([0, 2] if mode == "mixed_sparse" else [0, 2, 4]),
+        non_spec_token_indx=torch.tensor([1, 3] if mode == "mixed_sparse" else [1, 3, 5]),
         spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv_meta),
         non_spec_decode_metadata=SimpleNamespace(causal_conv1d=conv_meta),
         spec_query_start_loc=torch.tensor([0, 2 if mode == "mixed" else 4]),
@@ -528,25 +631,45 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode):
         spec_state_indices_tensor=torch.tensor([0]),
         non_spec_state_indices_tensor=torch.tensor([0]),
     )
-    values = torch.arange(1, 9, dtype=torch.float32).view(8, 1).repeat(1, 6)
+    values = (torch.arange(1, 9, dtype=torch.float32) / 7).view(8, 1).repeat(1, 6)
     values[4:] = torch.nan
     gate = torch.zeros(8, 1, 2)
     gate[4:] = torch.nan
 
     def recurrent(q, k, v, raw_gate, beta, recurrent_state, query_start_loc, state_indices, **kwargs):
         recurrent_state.add_(1)
+        if source_layout == "strided":
+            storage = torch.empty(*v.shape[:-1], v.shape[-1] * 2)
+            source = storage[..., ::2]
+            source.copy_(v)
+            return source
+        if source_layout == "cast":
+            return v.to(torch.bfloat16)
         return v.clone()
 
+    norm_inputs = []
+
     def norm_into(x, g, *, out):
-        assert out is x
-        out.copy_(x * torch.sigmoid(g))
+        norm_inputs.append(x)
+        assert x.dtype == out.dtype
+        if mode in ("spec", "decode") and source_layout == "contiguous":
+            # The fast path must not clear or copy into the destination first.
+            assert torch.isnan(out).all()
+            assert x.data_ptr() != out.data_ptr()
+        else:
+            assert x.data_ptr() == out.data_ptr()
+        if mode == "mixed_sparse":
+            torch.testing.assert_close(x[:, 4:6], torch.zeros_like(x[:, 4:6]))
+        out[:, : x.shape[1]].copy_(x * torch.sigmoid(g))
+        out[:, x.shape[1] :].zero_()
 
     attention = SimpleNamespace(
         prefix="kda",
         head_dim=2,
         num_spec=3,
+        use_recoverssm=False,
         kv_cache=(torch.zeros(1), state),
-        get_parameter=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *args, **kwargs: x,
         _run_recurrent=recurrent,
         o_norm=SimpleNamespace(forward_oot=norm_into),
@@ -559,6 +682,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode):
             return_value=SimpleNamespace(attn_metadata={"kda": metadata}),
         ),
     ):
+        attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
         AscendKimiK3DeltaAttention._forward(
             attention,
             values,
@@ -567,6 +691,525 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode):
             torch.zeros(1, 8, 1),
             output,
         )
-    torch.testing.assert_close(output[0, :4, 0], values[:4, :2] * 0.5)
+    expected = values[:4, :2]
+    if source_layout == "cast":
+        expected = expected.to(torch.bfloat16).to(output.dtype)
+    torch.testing.assert_close(output[0, :4, 0], expected * 0.5)
     torch.testing.assert_close(output[:, 6:], torch.zeros_like(output[:, 6:]))
-    torch.testing.assert_close(state, torch.tensor([2.0 if mode == "mixed" else 1.0]))
+    torch.testing.assert_close(state, torch.tensor([2.0 if mode.startswith("mixed") else 1.0]))
+    assert len(norm_inputs) == 1
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
+    num_tokens, dim = 4, 2
+    spec_tokens = torch.tensor([0, 2]) if mixed else None
+    non_spec_tokens = torch.tensor([1, 3]) if mixed else None
+    spec_count = 2 if mixed else num_tokens
+    conv_meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, spec_count]),
+        cache_indices=torch.tensor([7]),
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=num_tokens,
+        num_prefills=0,
+        num_decodes=int(mixed),
+        num_decode_tokens=2 if mixed else 0,
+        num_spec_decodes=1,
+        spec_sequence_masks=None,
+        spec_token_indx=spec_tokens,
+        non_spec_token_indx=non_spec_tokens,
+        spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv_meta),
+        non_spec_decode_metadata=SimpleNamespace(causal_conv1d=conv_meta),
+        spec_query_start_loc=torch.tensor([0, spec_count]),
+        non_spec_query_start_loc=torch.tensor([0, 1, 2]),
+        spec_state_indices_tensor=torch.tensor([[7]], dtype=torch.int32),
+        non_spec_state_indices_tensor=torch.tensor([1, 2], dtype=torch.int32),
+    )
+    qkv = torch.arange(num_tokens * dim * 3, dtype=torch.float32).reshape(num_tokens, dim * 3)
+    raw_beta = torch.linspace(-2, 2, num_tokens).reshape(1, num_tokens, 1)
+    records = SimpleNamespace(
+        correction=torch.empty(1), key_gate=torch.empty(1), decay_cache=None, normalized_key_cache=None
+    )
+
+    def verify(*args, **kwargs):
+        expected_beta = raw_beta if spec_tokens is None else raw_beta.index_select(1, spec_tokens)
+        torch.testing.assert_close(args[4], expected_beta)
+        torch.testing.assert_close(args[12], torch.tensor([7], dtype=torch.int32))
+        return args[2] * 2
+
+    def norm_into(x, _gate, *, out):
+        out.copy_(x)
+
+    def native_fn(_q, _k, v, _gate, beta, *_args, **_kwargs):
+        torch.testing.assert_close(beta, raw_beta.sigmoid().index_select(1, non_spec_tokens))
+        return v * 3
+
+    native = MagicMock(side_effect=native_fn)
+    attention = SimpleNamespace(
+        prefix="kda",
+        head_dim=dim,
+        num_spec=3,
+        use_recoverssm=True,
+        recoverssm_records=records,
+        A_log=torch.zeros(1),
+        dt_bias=torch.zeros(dim),
+        gate_lower_bound=-5.0,
+        kv_cache=(torch.empty(1), torch.empty(1)),
+        ascend_conv1d_weight=torch.empty(1),
+        _run_causal_conv1d=lambda x, *_args, **_kwargs: x,
+        _run_recurrent=native,
+        o_norm=SimpleNamespace(forward_oot=norm_into),
+    )
+    output = torch.empty(1, num_tokens, 1, dim)
+    with (
+        patch("vllm_ascend.ops.kimi_kda.GDNAttentionMetadata", SimpleNamespace),
+        patch(
+            "vllm_ascend.ops.kimi_kda.get_forward_context",
+            return_value=SimpleNamespace(attn_metadata={"kda": metadata}),
+        ),
+        patch("vllm_ascend.ops.kimi_kda.kda_recoverssm_verify", side_effect=verify) as recover,
+    ):
+        attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
+        AscendKimiK3DeltaAttention._forward(
+            attention, qkv, torch.zeros(1, num_tokens, 1, dim), torch.zeros(num_tokens, 1, dim), raw_beta, output
+        )
+    assert recover.call_count == 1
+    assert native.call_count == int(mixed)
+    v = qkv[:, 2 * dim :].reshape(1, num_tokens, 1, dim)
+    expected = v * 2
+    if mixed:
+        expected[:, non_spec_tokens] = v[:, non_spec_tokens] * 3
+    torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize("mode", ["prefill", "idle"])
+def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
+    tokens, capacity, heads, dim = 3, 4, 2, 128
+    core = torch.randn(1, tokens, heads, dim)
+    before = core.clone()
+    output = torch.full((1, capacity, heads, dim), torch.nan)
+    gate = torch.randn(capacity, heads, dim)
+    conv_meta = SimpleNamespace(query_start_loc=None, cache_indices=None, initial_state_mode=None)
+    metadata = SimpleNamespace(
+        num_actual_tokens=tokens,
+        num_prefills=int(mode == "prefill"),
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        spec_state_indices_tensor=None,
+        spec_sequence_masks=None,
+        spec_token_indx=None,
+        non_spec_token_indx=None,
+        non_spec_prefill_metadata=SimpleNamespace(causal_conv1d=conv_meta, chunk=None),
+        prefill_state_indices=torch.tensor([0]),
+        prefill_has_initial_state=torch.tensor([False]),
+    )
+    norm = MagicMock()
+
+    def norm_into(x, g, *, out):
+        assert x is core
+        assert out is output
+        assert torch.isnan(out).all()
+        out[:, :tokens].copy_(x * g.sigmoid())
+        out[:, tokens:].zero_()
+
+    norm.side_effect = norm_into
+    attention = SimpleNamespace(
+        prefix="kda",
+        use_recoverssm=recover,
+        head_dim=dim,
+        kv_cache=(torch.empty(1), torch.empty(1)),
+        ascend_conv1d_weight=torch.empty(1),
+        _run_causal_conv1d=lambda x, *args, **kwargs: x,
+        _run_prefill=MagicMock(return_value=core),
+        o_norm=SimpleNamespace(forward_oot=norm),
+    )
+    with (
+        patch("vllm_ascend.ops.kimi_kda.GDNAttentionMetadata", SimpleNamespace),
+        patch(
+            "vllm_ascend.ops.kimi_kda.get_forward_context",
+            return_value=SimpleNamespace(attn_metadata={"kda": metadata}),
+        ),
+    ):
+        attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
+        raw_beta = torch.linspace(-2, 2, tokens).reshape(1, tokens, 1).expand(-1, -1, heads)
+        attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
+        AscendKimiK3DeltaAttention._forward(
+            attention,
+            torch.randn(tokens, 3 * heads * dim),
+            torch.randn(1, tokens, heads, dim),
+            gate,
+            raw_beta,
+            output,
+        )
+    if mode == "idle":
+        norm.assert_not_called()
+        attention._run_prefill.assert_not_called()
+        torch.testing.assert_close(output, torch.zeros_like(output))
+    else:
+        norm.assert_called_once()
+        torch.testing.assert_close(attention._run_prefill.call_args.args[4], raw_beta.sigmoid())
+        torch.testing.assert_close(output[:, :tokens], before * gate[:tokens].sigmoid())
+        torch.testing.assert_close(output[:, tokens:], torch.zeros_like(output[:, tokens:]))
+        torch.testing.assert_close(core, before)
+
+
+def test_packed_kda_requires_conv_state_for_active_tokens(monkeypatch):
+    metadata = SimpleNamespace(num_actual_tokens=1)
+    monkeypatch.setattr(projection_module, "GDNAttentionMetadata", SimpleNamespace)
+    monkeypatch.setattr(
+        projection_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata})
+    )
+    monkeypatch.setattr(projection_module, "wait_for_kv_layer_from_connector", MagicMock())
+    layer = SimpleNamespace(prefix="layer", use_recoverssm=True, kv_cache=(None, None))
+    forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
+    with pytest.raises(RuntimeError, match="KDA convolution state"):
+        forward_core(None, None, None, torch.empty(1, 1, 1, 2), packed_qkv_beta=torch.empty(1, 1, 7))
+
+
+@pytest.mark.parametrize(
+    "groups,packed_eligible",
+    [
+        ("shared", False),
+        ("shared", True),
+        ("distinct", False),
+        ("distinct", True),
+        ("qkv_only", False),
+        ("qkv_only", True),
+        ("gate_only", False),
+    ],
+)
+@pytest.mark.parametrize("mode", ["decode", "verify", "mixed", "idle", "no_metadata"])
+@pytest.mark.parametrize("comm_mode", ["CCU_SCHED", "AIV", "AIV_ONLY"])
+@pytest.mark.parametrize("in_profile_run", [False, True])
+def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, in_profile_run, packed_eligible):
+    """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
+    trace = []
+    main, aux = MagicMock(), MagicMock()
+    active = main
+
+    def mark(name):
+        trace.append((name, "main" if active is main else "aux"))
+
+    @contextmanager
+    def switch(stream):
+        nonlocal active
+        previous, active = active, stream
+        try:
+            yield
+        finally:
+            active = previous
+
+    main.wait_stream.side_effect = lambda stream: mark("join")
+    aux.wait_stream.side_effect = lambda stream: mark("fork")
+    gathered_ready, beta_ready, pack_ready = object(), object(), object()
+    main_events = iter((("gathered_ready", gathered_ready), ("pack_ready", pack_ready)))
+
+    def record_event():
+        name, event = next(main_events)
+        mark(name)
+        return event
+
+    def wait_event(event):
+        mark({gathered_ready: "wait_gathered", pack_ready: "wait_pack"}[event])
+
+    def record_beta():
+        mark("beta_ready")
+        return beta_ready
+
+    def wait_beta(event):
+        assert event is beta_ready
+        mark("wait_beta")
+
+    main.record_event.side_effect = record_event
+    aux.wait_event.side_effect = wait_event
+    aux.record_event.side_effect = record_beta
+    main.wait_event.side_effect = wait_beta
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", comm_mode)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: active)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(projection_module, "_kda_bfg_stream", lambda: aux)
+    monkeypatch.setattr(projection_module, "npu_stream_switch", switch)
+    monkeypatch.setattr(
+        projection_module, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False)
+    )
+    monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2))
+
+    def gather(hidden, dim):
+        mark("AG")
+        return torch.cat([hidden, hidden], dim=dim)
+
+    def gather_async(hidden, group):
+        mark("AG_submit")
+        return torch.cat([hidden, hidden]), SimpleNamespace(wait=lambda: mark("AG_wait"))
+
+    def exchange(out, src, group, async_op=False):
+        is_qkv = src.shape[-1] == 3 * q_layout.width + q_layout.heads
+        assert not async_op
+        mark("QKV_A2A" if is_qkv else "G_A2A")
+        if is_qkv:
+            assert q_group is not None and group is q_group.device_group
+        out.copy_(src)
+
+    monkeypatch.setattr(projection_module, "all_gather_async", gather_async)
+    monkeypatch.setattr(common_projection.dist, "all_to_all_single", exchange)
+    group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
+    q_group = None if groups == "gate_only" else group
+    g_group = None if groups == "qkv_only" else group
+    if groups == "distinct":
+        g_group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
+    layout = common_projection.KDAInputProjectionTPLayout
+    q_layout, g_layout = layout(q_group, 2, 2), layout(g_group, 2, 2)
+    restore_gate = g_layout.restore_gate
+    restore_qkv_beta = q_layout.restore_qkv_beta
+
+    def restore_inputs(received, capacity):
+        torch.testing.assert_close(received, torch.ones_like(received))
+        return restore_qkv_beta(received, capacity)
+
+    monkeypatch.setattr(q_layout, "restore_qkv_beta", restore_inputs)
+
+    def restore(received, capacity):
+        mark("restore_G")
+        return restore_gate(received, capacity)
+
+    monkeypatch.setattr(g_layout, "restore_gate", restore)
+
+    def linear(name, width):
+        def apply(x):
+            mark(name)
+            return x.new_ones((len(x), width)), None
+
+        return apply
+
+    def quantize(hidden):
+        mark("quant")
+        return hidden
+
+    def conv(x, *args, **kwargs):
+        mark("conv")
+        return x
+
+    def recurrent(q, k, v, *args, **kwargs):
+        mark("recurrent")
+        return v.contiguous()
+
+    def verify(q, k, v, *args, **kwargs):
+        mark("verify")
+        return v.contiguous()
+
+    def norm(x, gate, *, out):
+        mark("norm")
+        assert gate.shape == x.shape[1:] == (2, 2, 2)
+        out.copy_(x * gate)
+
+    speculative = mode in ("verify", "mixed")
+    conv_meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 2]), cache_indices=torch.tensor([0]), num_accepted_tokens=None
+    )
+    ids = torch.tensor([0]) if mode == "mixed" else torch.tensor([0, 1])
+    metadata = SimpleNamespace(
+        num_actual_tokens=0 if mode == "idle" else 2,
+        num_prefills=0,
+        num_decodes=int(mode in ("decode", "mixed")),
+        num_decode_tokens=int(mode == "mixed") or 2,
+        num_spec_decodes=int(speculative),
+        spec_sequence_masks=None,
+        spec_token_indx=ids,
+        non_spec_token_indx=torch.tensor([1]),
+        spec_query_start_loc=conv_meta.query_start_loc,
+        non_spec_query_start_loc=conv_meta.query_start_loc,
+        spec_state_indices_tensor=torch.tensor([[0]]),
+        non_spec_state_indices_tensor=torch.tensor([0]),
+        spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv_meta),
+        non_spec_decode_metadata=SimpleNamespace(causal_conv1d=conv_meta),
+    )
+    monkeypatch.setattr(projection_module, "GDNAttentionMetadata", SimpleNamespace)
+    monkeypatch.setattr(
+        projection_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=None if mode == "no_metadata" else {"layer": metadata}),
+    )
+    monkeypatch.setattr(projection_module, "kda_recoverssm_verify", verify)
+    for name in (
+        "maybe_save_kv_layer_to_connector",
+        "wait_for_kv_layer_from_connector",
+    ):
+        monkeypatch.setattr(projection_module, name, MagicMock())
+    layer = SimpleNamespace(
+        qkv_layout=q_layout,
+        gate_layout=g_layout,
+        num_heads=2,
+        local_num_heads=2,
+        head_dim=2,
+        prefix="layer",
+        use_recoverssm=speculative,
+        _packed_conv_eligible=packed_eligible,
+        num_spec=1,
+        kv_cache=(None if mode in ("idle", "no_metadata") else torch.empty(0), None),
+        A_log=torch.zeros(2),
+        dt_bias=None,
+        gate_lower_bound=-5.0,
+        recoverssm_records=SimpleNamespace(
+            correction=None, key_gate=None, decay_cache=torch.empty(1), normalized_key_cache=torch.empty(1)
+        ),
+        ascend_conv1d_weight=torch.empty(1),
+        _run_causal_conv1d=conv,
+        _run_recurrent=recurrent,
+        f_a_proj=linear("F_a", 2),
+        f_b_proj=linear("F_b", 4),
+        b_proj=linear("beta", q_layout.heads),
+        g_proj=linear("G", g_layout.width),
+        _quantize_fused_qkv=quantize,
+        _matmul_fused_qkv=lambda x: linear("QKV", 3 * q_layout.width)(x)[0],
+        o_norm=SimpleNamespace(forward_oot=norm),
+        o_proj=lambda x: (x, None),
+    )
+    layer._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
+    hidden = torch.ones((0 if mode == "idle" else 2, 4))
+    layer._forward_local_tp = AscendKimiK3DeltaAttention._forward_local_tp.__get__(layer)
+    with override_mrv2_in_profile_run(in_profile_run):
+        output = AscendKimiK3DeltaAttention.forward(layer, hidden, torch.arange(len(hidden)))
+    sync_qkv_gather = q_group is not None and in_profile_run
+    sync_gate_gather = g_group is not None and g_group is not q_group
+    assert trace.count(("AG", "main")) == int(sync_qkv_gather) + int(sync_gate_gather)
+    assert trace.count(("AG_submit", "main")) == int(q_group is not None and not in_profile_run)
+    assert trace.count(("AG_wait", "main")) == int(q_group is not None and not in_profile_run)
+    qkv_exchange_stream = "aux" if comm_mode == "CCU_SCHED" else "main"
+    assert trace.count(("QKV_A2A", qkv_exchange_stream)) == int(q_group is not None)
+    assert trace.count(("G_A2A", "aux")) == int(g_group is not None)
+    quant_index = trace.index(("quant", "main"))
+    assert trace[quant_index - 4 : quant_index + 3] == [
+        ("gathered_ready", "main"),
+        ("wait_gathered", "aux"),
+        ("beta", "aux"),
+        ("beta_ready", "aux"),
+        ("quant", "main"),
+        ("wait_beta", "main"),
+        ("QKV", "main"),
+    ]
+    gate_index = trace.index(("G", "main"))
+    assert trace.index(("F_a", "main")) < trace.index(("F_b", "main")) < quant_index < gate_index
+    if q_group is not None:
+        qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
+        if comm_mode == "CCU_SCHED":
+            assert trace.index(("pack_ready", "main")) < trace.index(("wait_pack", "aux")) < qkv_exchange_index
+            assert qkv_exchange_index < gate_index < trace.index(("join", "main"))
+        else:
+            assert gate_index < qkv_exchange_index
+        if in_profile_run:
+            assert trace.index(("AG", "main")) < trace.index(("F_a", "main"))
+        else:
+            assert (
+                trace.index(("AG_submit", "main"))
+                < trace.index(("F_a", "main"))
+                < trace.index(("F_b", "main"))
+                < trace.index(("AG_wait", "main"))
+                < trace.index(("gathered_ready", "main"))
+            )
+    if g_group is not None:
+        gate_exchange_index = trace.index(("G_A2A", "aux"))
+        assert gate_index < gate_exchange_index
+        if q_group is not None:
+            assert qkv_exchange_index < gate_exchange_index
+    if mode in ("idle", "no_metadata"):
+        assert ("restore_G", "main") not in trace
+        assert ("norm", "main") not in trace
+        torch.testing.assert_close(output, torch.zeros_like(hidden))
+    else:
+        first_kernel = "verify" if speculative else "recurrent"
+        assert gate_index < trace.index(("conv", "main")) < trace.index((first_kernel, "main"))
+        assert ("conv", "aux") not in trace
+        if q_group is not None:
+            assert qkv_exchange_index < trace.index(("conv", "main"))
+            if comm_mode == "CCU_SCHED":
+                assert trace.index(("join", "main")) < trace.index(("conv", "main"))
+        if g_group is not None:
+            assert trace.index(("conv", "main")) < gate_exchange_index < trace.index((first_kernel, "main"))
+            assert trace[-3] == ("join", "main")
+        if mode == "mixed":
+            assert trace.index(("recurrent", "main")) < trace.index(("restore_G", "main"))
+        assert trace[-2:] == [("restore_G", "main"), ("norm", "main")]
+        torch.testing.assert_close(output, torch.ones_like(hidden))
+
+
+@pytest.mark.parametrize("dp_tokens", [None, 0])
+def test_local_tp_empty_capacity_skips_both_streams(monkeypatch, dp_tokens):
+    monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=dp_tokens))
+    stream = MagicMock()
+    monkeypatch.setattr(projection_module, "_kda_bfg_stream", stream)
+    layer = SimpleNamespace(qkv_layout=common_projection.KDAInputProjectionTPLayout(None, 2, 2))
+    hidden = torch.empty(0, 3)
+    assert AscendKimiK3DeltaAttention._forward_local_tp(layer, hidden).shape == hidden.shape
+    stream.assert_not_called()
+
+
+def test_local_tp_restores_head_order():
+    receive = torch.tensor(
+        [
+            [[10, 11, 20, 21, 30, 31, 40], [110, 111, 120, 121, 130, 131, 140]],
+            [[12, 13, 22, 23, 32, 33, 41], [112, 113, 122, 123, 132, 133, 141]],
+        ]
+    )
+    layout = common_projection.KDAInputProjectionTPLayout(SimpleNamespace(world_size=2), 2, 2)
+    qkv, beta = layout.restore_qkv_beta(receive, 2)
+    torch.testing.assert_close(
+        qkv,
+        torch.tensor(
+            [
+                [10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33],
+                [110, 111, 112, 113, 120, 121, 122, 123, 130, 131, 132, 133],
+            ]
+        ),
+    )
+    torch.testing.assert_close(beta, torch.tensor([[[40, 41], [140, 141]]]))
+    torch.testing.assert_close(layout.restore_gate(receive[..., :2], 2), qkv[:, :4].view(2, 2, 2))
+
+
+@pytest.mark.parametrize(
+    "qkv_size,gate_size,heads,full_rank,error",
+    [(2, 1, 4, False, "full-rank"), (2, 1, 3, True, "KDA head count"), (1, 2, 3, True, "KDA head count")],
+)
+def test_kimi_projection_checks_its_own_head_contract(qkv_size, gate_size, heads, full_rank, error):
+    def init(attention, config, vllm_config, prefix):
+        nn.Module.__init__(attention)
+        attention.recoverssm_records = None
+        attention.num_heads = heads
+
+    config = SimpleNamespace(linear_attn_config={"use_full_rank_gate": full_rank})
+    vc = SimpleNamespace(
+        quant_config=SimpleNamespace(uses_kimi_k3_mixed_kda_projection=lambda prefix: True),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        additional_config={
+            "finegrained_tp_config": {
+                "qkv_iproj_tensor_parallel_size": qkv_size,
+                "gproj_tensor_parallel_size": gate_size,
+            }
+        },
+    )
+    with (
+        patch("vllm_ascend.ops.kimi_kda.KimiK3DeltaAttention.__init__", init),
+        pytest.raises(ValueError, match=error),
+    ):
+        AscendKimiK3DeltaAttention(config, vc)
+
+
+def test_kda_forward_preserves_core_override():
+    class CustomCore(AscendKimiK3DeltaAttention):
+        def _forward_core(self, *args, **kwargs):
+            return torch.ones(1, 2, 1, 2)
+
+    attention = CustomCore.__new__(CustomCore)
+    nn.Module.__init__(attention)
+    attention.o_norm = SimpleNamespace(forward_oot=MagicMock())
+    gate = torch.zeros(4, 1, 2)
+    output = torch.empty(1, 4, 1, 2)
+    with patch("vllm_ascend.ops.kimi_kda.maybe_save_kv_layer_to_connector"):
+        attention._forward(torch.empty(0), torch.empty(0), gate, torch.empty(0), output)
+    norm_input, owner_gate = attention.o_norm.forward_oot.call_args.args
+    torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
+    torch.testing.assert_close(owner_gate, gate[:2])
+    assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output

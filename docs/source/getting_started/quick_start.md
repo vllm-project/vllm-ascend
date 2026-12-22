@@ -15,13 +15,29 @@ This guide uses [Qwen3-0.6B](../tutorials/models/Qwen3-Dense.md) as an example t
 
     The prebuilt image includes a validated Python and Ascend user-space software stack, including CANN, NNAL, PyTorch, TorchNPU, vLLM, and vLLM Ascend.
 
-    Atlas A2 Products (A2), Atlas A3 Products (A3), and 950DT Products images also include the matching Triton Ascend runtime. Atlas 300I DUO and Atlas 200I Pro do not use Triton Ascend.
+    Atlas A2 Products (A2), Atlas A3 Products (A3), and 950DT Products images also include the matching Triton Ascend runtime. Atlas 300I Duo and Atlas 200I Pro do not use Triton Ascend.
 
     For component roles and the exact validated versions, see [Installation Guide > Hardware and software stack](installation.md#installation-hardware-software-stack).
 
 ## Installation {: #quick-start-installation }
 
 Before using containers, make sure Docker is installed on your system. If Docker is not installed, please refer to the [Docker installation guide](https://docs.docker.com/get-started/get-docker/) for installation instructions.
+
+The container commands below need [Ascend Docker Runtime](installation.md#installation-ascend-docker-runtime) on the **host**: it is the container engine's runtime, it reads `ASCEND_VISIBLE_DEVICES` and binds the selected devices into the container. Install it once on every node that runs containers, then confirm that it is active:
+
+{% raw %}
+
+```bash
+docker info --format 'default={{.DefaultRuntime}}'
+```
+
+{% endraw %}
+
+The output must be `default=ascend`. If it prints `runc`, install or repair the runtime as described in [Use Ascend Docker Runtime](installation.md#installation-ascend-docker-runtime); a container started without it has no NPU inside. If the host cannot install it, use the device and driver flags in [Manual device mapping without Ascend Docker Runtime](installation.md#installation-container-without-runtime).
+
+If the container exits during startup with a Glibc version error, the host Glibc is newer than the one in the image. See [Why does the container fail to start with a Glibc version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
+
+The container commands below mount the model cache from `${HOME}/.cache` on the host instead of `/root/.cache`, so they work when `docker` is run by a non-root host user: the `-v` source is resolved on the host by the user running `docker`, while the process inside the container still runs as root and writes to `/root/.cache`. No `--user` flag is needed for that to work. If you want the container process to run as your own user, add `--user "$(id -u):$(id -g)"` and point both the cache mount and `HF_HOME` at a directory that user can write.
 
 {% include "getting_started/quick_start/ascend_image/atlas-a2.inc.md" %}
 
@@ -70,7 +86,7 @@ The following sections provide offline inference and online serving examples. Ch
 
 {% filter indent(4, true) %}{% include "getting_started/quick_start/offline/qwen3-0.6b.inc.md" %}{% endfilter %}
 
-=== "Atlas 300I DUO / Atlas 200I Pro"
+=== "Atlas 300I Duo / Atlas 200I Pro"
 
     <span id="quick-start-atlas-300i-duo-offline"></span>
     <span id="quick-start-atlas-200i-pro-offline"></span>
@@ -87,7 +103,7 @@ The following sections provide offline inference and online serving examples. Ch
 
 {% filter indent(4, true) %}{% include "getting_started/quick_start/online/qwen3-0.6b.inc.md" %}{% endfilter %}
 
-=== "Atlas 300I DUO / Atlas 200I Pro"
+=== "Atlas 300I Duo / Atlas 200I Pro"
 
     <span id="quick-start-atlas-300i-duo-online"></span>
     <span id="quick-start-atlas-200i-pro-online"></span>

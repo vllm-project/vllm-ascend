@@ -12,7 +12,17 @@ spec:
       metadata:
         labels:
           role: leader
+          ascend-ci.com/required-npu-count: "{{ npu_per_node | default('16') }}"
+          ascend-ci.com/npu-resource-domain: "huawei.com"
+          ascend-ci.com/npu-resource-model: "{{ 'npu' if (soc_version | default('a3') | lower) == 'a5' else 'ascend-1980' }}"
+        annotations:
+          karpenter.sh/do-not-disrupt: "true"
+          liqo.io/api-server-support: "remote"
       spec:
+        serviceAccountName: runner-service-account
+{% if scheduler_name | default('') %}
+        schedulerName: {{ scheduler_name }}
+{% endif %}
         tolerations:
           - key: "dedicated"
             operator: "Equal"
@@ -27,10 +37,16 @@ spec:
                 value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
               - name: CONFIG_BASE_PATH
                 value: "{{ config_base_path | default("") }}"
+{% if tests | default('') %}
+              - name: MULTI_NODE_TEST_PATH
+                value: {{ tests | tojson }}
+{% endif %}
               - name: LOG_PREFIX
                 value: {{ log_prefix | default("/root/.cache/ascend-logs") }}
               - name: DOWNLOAD_SPEC
                 value: {{ download_spec | default("") | tojson }}
+              - name: DEFAULT_DOWNLOAD_PATHS
+                value: {{ default_download_paths | default("[]") | tojson }}
               - name: ASCEND_PROFILE_ROOT
                 value: {{ (log_prefix ~ "/profile_artifact") | tojson }}
 {% for name, value in profile_env.items() %}
@@ -87,7 +103,7 @@ spec:
               - sh
               - -c
               - |
-                bash /root/.cache/tests/run.sh \
+                bash "{{ script_dir | default('/root/.cache/tests') }}/run.sh" \
                   "{{ soc_version | default("") }}" \
                   "{{ max_good_age_days | default("3") }}"
 {% set soc = soc_version | default("a3") | lower %}
@@ -117,6 +133,16 @@ spec:
             volumeMounts:
               - mountPath: /root/.cache
                 name: shared-volume
+{% if recipe_configmap | default("") %}
+              - &recipe-scripts-mount
+                mountPath: "{{ script_dir | default('/root/.cache/tests') }}"
+                name: pd-recipe
+                readOnly: true
+              - &recipe-config-mount
+                mountPath: "{{ config_base_path }}"
+                name: pd-recipe
+                readOnly: true
+{% endif %}
               - mountPath: /usr/local/Ascend/driver
                 name: ascend-driver
               - mountPath: /dev/shm
@@ -139,8 +165,41 @@ spec:
         - name: ascend-driver
           hostPath:
             path: /usr/local/Ascend/driver
+{% if recipe_configmap | default("") %}
+        - &recipe-volume
+          name: pd-recipe
+          configMap:
+            name: "{{ recipe_configmap }}"
+            items:
+              - key: case.yaml
+                path: {{ config_file_path.split("/")[-1] | tojson }}
+              - key: external_dp_config.py
+                path: external_dp/external_dp_config.py
+              - key: runtime.py
+                path: external_dp/runtime.py
+              - key: run.sh
+                path: run.sh
+              - key: download_archive.sh
+                path: download_archive.sh
+              - key: bisect_args.sh
+                path: bisect_args.sh
+              - key: collect_download.py
+                path: collect_download.py
+{% endif %}
     workerTemplate:
+      metadata:
+        labels:
+          ascend-ci.com/required-npu-count: "{{ npu_per_node | default('16') }}"
+          ascend-ci.com/npu-resource-domain: "huawei.com"
+          ascend-ci.com/npu-resource-model: "{{ 'npu' if (soc_version | default('a3') | lower) == 'a5' else 'ascend-1980' }}"
+        annotations:
+          karpenter.sh/do-not-disrupt: "true"
+          liqo.io/api-server-support: "remote"
       spec:
+        serviceAccountName: runner-service-account
+{% if scheduler_name | default('') %}
+        schedulerName: {{ scheduler_name }}
+{% endif %}
         tolerations:
           - key: "dedicated"
             operator: "Equal"
@@ -155,12 +214,18 @@ spec:
                 value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
               - name: CONFIG_BASE_PATH
                 value: "{{ config_base_path | default("") }}"
+{% if tests | default('') %}
+              - name: MULTI_NODE_TEST_PATH
+                value: {{ tests | tojson }}
+{% endif %}
               - name: TEST_FREQUENCY
                 value: "{{ test_frequency | default("nightly") }}"
               - name: LOG_PREFIX
                 value: {{ log_prefix | default("/root/.cache/ascend-logs") }}
               - name: DOWNLOAD_SPEC
                 value: {{ download_spec | default("") | tojson }}
+              - name: DEFAULT_DOWNLOAD_PATHS
+                value: {{ default_download_paths | default("[]") | tojson }}
               - name: ASCEND_PROFILE_ROOT
                 value: {{ (log_prefix ~ "/profile_artifact") | tojson }}
 {% for name, value in profile_env.items() %}
@@ -209,7 +274,7 @@ spec:
               - sh
               - -c
               - |
-                bash /root/.cache/tests/run.sh \
+                bash "{{ script_dir | default('/root/.cache/tests') }}/run.sh" \
                   "{{ soc_version | default("") }}" \
                   "{{ max_good_age_days | default("3") }}"
 {% set soc = soc_version | default("a3") | lower %}
@@ -237,6 +302,10 @@ spec:
             volumeMounts:
               - mountPath: /root/.cache
                 name: shared-volume
+{% if recipe_configmap | default("") %}
+              - *recipe-scripts-mount
+              - *recipe-config-mount
+{% endif %}
               - mountPath: /usr/local/Ascend/driver
                 name: ascend-driver
               - mountPath: /dev/shm
@@ -259,6 +328,9 @@ spec:
         - name: ascend-driver
           hostPath:
             path: /usr/local/Ascend/driver
+{% if recipe_configmap | default("") %}
+        - *recipe-volume
+{% endif %}
 ---
 apiVersion: v1
 kind: Service

@@ -10,7 +10,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.logger import logger
 
-from vllm_ascend.utils import enable_dsa_cp
+from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
 
 if TYPE_CHECKING:
     from .model import DeepseekV41Model
@@ -24,36 +24,80 @@ class AscendDecoderReplayLayers:
         window: int,
         run_layers: Callable[..., tuple[torch.Tensor, ...]],
         row_buffers: list[torch.Tensor],
+        write_batch_kv: Callable[..., None] | None = None,
+        first_swa_prefix: str | None = None,
     ) -> None:
         self.window = window
         self.run_layers = run_layers
         self.row_buffers = row_buffers
+        # PP exports these states in the original, query-local token layout.
+        self.output_row_buffers: list[torch.Tensor] = []
+        self.write_batch_kv = write_batch_kv
+        self.first_swa_prefix = first_swa_prefix
         self.rows: torch.Tensor | None = None
+        self.skip_decoder: bool = False
         self.context_factory: Callable[[], AbstractContextManager[None]] | None = None
         self.num_actual_rows = 0
         self.num_padded_rows: int | None = None
         self.sequence_parallel = False
+        self.smla_plan_ratios: tuple[int, ...] | None = None
+        self.first_swa_plan_ratios: tuple[int, ...] | None = None
 
-    def __call__(self, *states: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        *,
+        num_late_aux: int,
+        image_token_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        states = (hidden_states, pre_mix, positions, input_ids)
+        if self.skip_decoder:
+            replay_outputs = self(*states, num_late_aux=num_late_aux)
+        elif image_token_mask is None:
+            replay_outputs = self(*states)
+        else:
+            # Compact the image mask with the same rows as the routing IDs.
+            replay_outputs = self(*states, image_token_mask)
+        if len(replay_outputs) - 2 != num_late_aux:
+            raise RuntimeError(
+                f"Decoder replay returned {len(replay_outputs) - 2} auxiliary outputs, expected {num_late_aux}"
+            )
+        return replay_outputs
+
+    def __call__(self, *states: torch.Tensor | None, num_late_aux: int = 0) -> tuple[torch.Tensor, ...]:
+        if self.skip_decoder:
+            if self.write_batch_kv is not None:
+                # The cut layer's cache is shared by later layers, so populate it
+                # for every token even when skipping the decoder tail.
+                self.write_batch_kv(*states[:4])
+            hidden_states, pre_mix, positions = states[0], states[1], states[2]
+            assert hidden_states is not None and pre_mix is not None and positions is not None
+            return (
+                hidden_states.new_zeros(hidden_states.shape),
+                pre_mix.new_zeros(pre_mix.shape),
+                *(hidden_states.new_zeros((positions.shape[0], hidden_states.shape[-1])) for _ in range(num_late_aux)),
+            )
         if self.rows is None:
+            if self.context_factory is not None:
+                # A peer DP replica compacted its batch. Keep our original PCP
+                # layout, but use the decoder's new cross-DP token counts.
+                with self.context_factory():
+                    return self.run_layers(*states)
             return self.run_layers(*states)
         assert self.context_factory is not None
         positions = states[2]
         assert positions is not None
+        if self.write_batch_kv is not None:
+            # The cut layer's cache is shared by later layers, so populate it
+            # for every token before switching to replay-only metadata.
+            self.write_batch_kv(*states[:4])
         with self.context_factory():
             rows = self.rows
             for buffer in self.row_buffers:
-                if enable_dsa_cp():
-                    # Indexer outputs use the old CP partition; replay queries
-                    # repartition the retained rows across the same TP group.
-                    tp = get_tp_group()
-                    local_tokens = positions.shape[0] // tp.world_size
-                    global_buffer = tensor_model_parallel_all_gather(buffer[:local_tokens], dim=0)
-                    replay_tokens = rows.numel() // tp.world_size
-                    local_rows = rows[tp.rank_in_group * replay_tokens : (tp.rank_in_group + 1) * replay_tokens]
-                    buffer[:replay_tokens].copy_(global_buffer.index_select(0, local_rows))
-                else:
-                    buffer[: rows.numel()].copy_(buffer.index_select(0, rows))
+                buffer[: rows.numel()].copy_(buffer.index_select(0, rows))
                 if self.num_padded_rows is not None:
                     buffer[rows.numel() : self.num_padded_rows].zero_()
             replay_states: list[torch.Tensor | None] = []
@@ -72,6 +116,11 @@ class AscendDecoderReplayLayers:
                     state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
                 replay_states.append(state)
             row_outputs = self.run_layers(*replay_states)
+            for buffer in self.output_row_buffers:
+                # Clone before clearing: packed values may overlap their final rows.
+                values = buffer[: self.num_actual_rows].clone()
+                buffer[: positions.shape[0]].zero_()
+                buffer.index_copy_(0, rows[: self.num_actual_rows], values)
             outputs = []
             for index, row_output in enumerate(row_outputs):
                 # Hidden states and pre-mix are SP-local; auxiliary states
@@ -98,17 +147,35 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
     draft_window = getattr(draft_hf_config, "sliding_window", None)
     draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
     cut = max(model.config.kv_source_layer_ids)
-    if cut >= model.end_layer - 1:
+    start = getattr(model, "start_layer", 0)
+    # Only the stage owning the last source can run its full-batch KV writer.
+    trim_cut_layer = (
+        start <= cut < model.end_layer
+        and hasattr(model, "layers")
+        and parallel.prefill_context_parallel_size == 1
+        and not model.use_sequence_parallel
+        and cut not in getattr(model.config, "engram_layer_ids", ())
+    )
+    replay_start = max(start, cut if trim_cut_layer else cut + 1)
+    if replay_start >= model.end_layer:
         return None
-    if parallel.prefill_context_parallel_size > 1 and parallel.data_parallel_size > 1:
-        reason = "PCP decoder replay currently requires DP=1"
-    elif (
-        (model.use_sequence_parallel and not enable_dsa_cp())
-        or parallel.pipeline_parallel_size > 1
-        or parallel.decode_context_parallel_size > 1
-        or parallel.use_ubatching
+    dcp = parallel.decode_context_parallel_size
+    if model.use_sequence_parallel:
+        reason = "decoder replay does not support sequence parallelism"
+    elif parallel.use_ubatching:
+        reason = "decoder replay does not support microbatching"
+    # With TP1 and PCP=DCP, the PCP row owners also supply the sharded KV
+    # and index pages, including ranks with no retained queries.
+    elif dcp > 1 and (
+        parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != dcp
     ):
-        reason = "SP without DSA CP, PP, DCP and microbatching need a separate replay layout"
+        reason = "DCP replay requires TP=1, PP=1 and PCP=DCP"
+    elif dcp > 1 and not is_pooled_pcp_producer(config):
+        reason = "DCP replay requires a pure P-to-D producer with layerwise KV pooling"
+    elif dcp > 1 and not config.model_config.enforce_eager:
+        reason = "DCP replay requires enforce_eager"
     elif config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         reason = "replay prefill requires eager execution; use NONE or FULL_DECODE_ONLY"
     elif any(layer > cut for layer in model.config.engram_layer_ids):
@@ -127,24 +194,49 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
     elif config.lora_config is not None:
         reason = "LoRA token mappings need to follow the replay batch"
     else:
-        model.decoder_replay_start = cut + 1
+        model.decoder_replay_start = replay_start
+        row_buffers = []
+        cut_writes_index_outputs = trim_cut_layer and cut in getattr(model.config, "index_source_layer_ids", ())
+        cut_writes_candidate_outputs = trim_cut_layer and cut == getattr(
+            model.config, "candidate_source_layer_id", None
+        )
+        if not cut_writes_index_outputs:
+            row_buffers.append(model.topk_indices_buffer)
+        if not cut_writes_candidate_outputs:
+            row_buffers.extend((model.candidate_indices_buffer, model.candidate_lengths_buffer))
+        if not cut_writes_index_outputs:
+            row_buffers.append(model.topk_lengths_buffer)
+        write_batch_kv = model.layers[cut].write_kv if trim_cut_layer else None
+        first_swa_prefix = model.layers[cut].self_attn.v41_impl.swa_prefix if trim_cut_layer else None
         logger.info_once(
             "Ascend MRV2 decoder bounded replay: layers %d-%d keep each prefill's last %d tokens.",
-            cut + 1,
+            replay_start,
             model.end_layer - 1,
             model.config.sliding_window,
         )
         replay = AscendDecoderReplayLayers(
             model.config.sliding_window,
             model._run_replay_layers,
-            [
-                model.topk_indices_buffer,
-                model.candidate_indices_buffer,
-                model.candidate_lengths_buffer,
-                model.topk_lengths_buffer,
-            ],
+            row_buffers,
+            write_batch_kv=write_batch_kv,
+            first_swa_prefix=first_swa_prefix,
         )
         replay.sequence_parallel = model.use_sequence_parallel
+        ratios = getattr(model.config, "compress_ratios", None)
+        if ratios is not None and parallel.prefill_context_parallel_size == 1:
+            # The cut layer has its own replay floor. Its original full
+            # batch cache writes use the target metadata before compaction.
+            first_regular_layer = replay_start + int(first_swa_prefix is not None)
+            replay.smla_plan_ratios = tuple(dict.fromkeys(ratios[first_regular_layer : model.end_layer]))
+            if first_swa_prefix is not None:
+                replay.first_swa_plan_ratios = (ratios[replay_start],)
+        if parallel.pipeline_parallel_size > 1:
+            replay.output_row_buffers = [
+                model.topk_indices_buffer,
+                model.topk_lengths_buffer,
+                model.candidate_indices_buffer,
+                model.candidate_lengths_buffer,
+            ]
         return replay
     logger.warning_once("Ascend decoder bounded replay is disabled: %s.", reason)
     return None

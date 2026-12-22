@@ -1,0 +1,540 @@
+# Source: https://github.com/vllm-project/vllm/blob/8f01832a3f38c69a6466e414c355348ae66f0d8f/recipes/models/stepfun-ai/Step-5-Preview.yaml
+# Extracted with vllm-project/recipes@f1c5fcbdace396e8a6851c5e33d651681f9c31d8.
+meta:
+  date_updated: 2026-12-14
+  default_variant:
+    ascend_950dt_8x: ascend_w8a8_mxfp8
+  hardware:
+    # The tutorial uses a different image tag for this topology.
+    ascend_950dt_8x: supported
+strategy_hardware:
+  single_node_tp:
+    npu: unsupported
+  single_node_tep:
+    npu: unsupported
+  single_node_dep:
+    npu: unsupported
+  multi_node_tp:
+    npu: unsupported
+  multi_node_tep:
+    npu: unsupported
+  multi_node_dep:
+    npu: unsupported
+  pd_cluster:
+    npu: unsupported
+    ascend_950dt_8x: supported
+  multi_node_tp_dp:
+    npu: unsupported
+    ascend_950dt_8x: supported
+features:
+  spec_decoding:
+    # Native MTP with three draft tokens, as the Ascend commands pass it.
+    hardware_overrides:
+      npu:
+        args:
+          - '--speculative-config'
+          - '{"num_speculative_tokens":3,"method":"mtp"}'
+hardware_overrides:
+  npu:
+    extra_args:
+      - '--trust-remote-code'
+variants:
+  default:
+    hardware_overrides:
+      ascend_950dt_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_shm_size: 60g
+        docker_ub: true
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: For the Ascend tutorial, select the W8A8 MXFP8 checkpoint. Native FP8 is outside its scope.
+  ascend_w8a8_mxfp8:
+    model_id: Eco-Tech/Step-5-Preview-w8a8-mxfp8
+    min_vllm_version: '0.34.0'
+    label: W8A8 MXFP8 (Ascend 950DT)
+    precision: mxfp8
+    # 273 safetensors shards total 658.89 GB on ModelScope, x 1.2 headroom.
+    vram_minimum_gb: 791
+    description: >-
+      Ascend-adapted W8A8-MXFP8 checkpoint of Step-5-Preview (~604B total, 27B
+      active), for Atlas 950DT products with eight 96 GB NPUs per
+      node. The Hugging Face checkpoints use a different quantization format
+      and are not interchangeable with this one.
+    supported_hardware:
+      - ascend_950dt_8x
+    hub: modelscope
+    extra_args:
+      - '--host'
+      - $LOCAL_IP
+      - '--port'
+      - '7778'
+      - '--served-model-name'
+      - step
+      - '--max-num-seqs'
+      - '256'
+      - '--enable-expert-parallel'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--allowed-local-media-path'
+      - /
+      - '--prefix-cache-retention-interval'
+      - '2048'
+      - '--additional-config'
+      - '{"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true}'
+    extra_env:
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: CCU_MS
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    install:
+      pip: false
+      docker:
+        command: docker pull quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        note: Use the same 950DT RC1 image on every host. Check that fastokens >= 0.2.0 is installed in the container.
+    hardware_overrides:
+      ascend_950dt_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_shm_size: 60g
+        docker_ub: true
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              For co-located and direct PD, add `-v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+              -v /etc/hccn.conf:/etc/hccn.conf:ro -v /var/log/npu:/usr/slog -v /lib64:/lib64:ro`
+              before the image as in section 4.1. The pool template includes these mounts.
+              Verify the host libraries match the image before mounting /lib64.
+presets:
+  ascend_950dt_w8a8_mxfp8_colocated:
+    label: 950DT co-located (DP4 x TP4, 2 nodes)
+    hardware: ascend_950dt_8x
+    strategy: multi_node_tp_dp
+    variants: [ascend_w8a8_mxfp8]
+    workload: 1M context, MTP, tool calling, image input
+    default: true
+    description: >-
+      Two 950DT nodes in one data-parallel group: two TP4 ranks per node, DP4
+      across both nodes and expert parallelism over all 16 NPUs (EP16). Node 0
+      serves the API and node 1 joins headless at DP rank 2.
+    source:
+      label: vLLM Ascend Step-5-Preview tutorial, multi-node co-located deployment
+      href: https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L162-L305
+      key: step-5-preview-950dt-colocated
+      revision: '008fe959a4f34777dcf78036f4b2ea72c7793102'
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+    select:
+      nodes: 2
+    data_parallel_lb: internal
+    remove_args: ['--disable-custom-all-reduce', '--data-parallel-backend', '--enable-prefix-caching']
+    args:
+      - '--tensor-parallel-size'
+      - '4'
+      - '--data-parallel-size-local'
+      - '2'
+      - '--data-parallel-rpc-port'
+      - '13389'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    env:
+      HCCL_IF_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+    runbook: |
+      ## Topology
+
+      Two Atlas 950DT nodes with eight NPUs (96 GB) each, one `vllm serve` per
+      node. Each node runs two TP4 data-parallel ranks, so the group is DP4 x
+      TP4, and `--enable-expert-parallel` spreads the experts over all 16 NPUs
+      (EP16). Node 0 serves the HTTP API on port 7778; node 1 joins headless
+      with `--data-parallel-start-rank 2`.
+
+      ## Environment
+
+      Use the same image on both hosts. If you load local weights, mount them
+      at the same absolute path in both containers. Reserve host RAM and
+      shared memory for the two local DP ranks on each host.
+
+      Set `LOCAL_IP` to this node's service IP and `HEAD_IP` to node 0's
+      service IP. Set `NODE_IP` to this node's communication IP and
+      `IFACE_NAME` to the NIC that owns it. Before launching, unset the proxy
+      variables (`http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and their
+      upper-case forms) on both nodes.
+
+      ## Startup
+
+      Start node 0 first and node 1 right after it. The first weight load takes
+      about ten minutes; the service is ready when node 0 logs
+      `Application startup complete`.
+  ascend_950dt_w8a8_mxfp8_pd:
+    label: 950DT 2P4D (direct Mooncake)
+    hardware: ascend_950dt_8x
+    strategy: pd_cluster
+    variants: [ascend_w8a8_mxfp8]
+    default: true
+    router_port: 9000
+    source:
+      label: Step-5-Preview 2P4D on six 950DT hosts
+      href: https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L309-L585
+    select: &step_pd_select
+      frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: 'off'
+      features: { spec_decoding: true, reasoning: false, tool_calling: false }
+    remove_args: ['--disable-custom-all-reduce', '--enable-prefix-caching']
+    args: ['--port', '7778']
+    env: &step_nic
+      HCCL_IF_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+    roles:
+      # Explicit DP1 keeps the model's DEP pool mode and spans one PP4
+      # engine across two hosts. Only the head of each role serves HTTP.
+      prefill:
+        nodes: 2
+        parallelism: dep
+        dp: 1
+        tp: 4
+        pp: 4
+        data_parallel_lb: internal
+        instances: [{ engine_id: prefill-0 }]
+        args: ['--host', '$PREFILL_NODE_1', '--master-port', '7060', '--data-parallel-rpc-port', '13388', '--enforce-eager']
+        env: &step_prefill_env
+          HCCL_IF_BASE_PORT: '55000'
+          VLLM_PP_LAYER_PARTITION: '24,25,25,18'
+        json_args:
+          --kv-transfer-config:
+            kv_port: '48100'
+            kv_connector_extra_config: &step_pp
+              prefill: { pp_layer_partition: '24,25,25,18' }
+      decode:
+        nodes: 4
+        parallelism: dep
+        dp: 8
+        tp: 4
+        data_parallel_lb: internal
+        instances: [{ engine_id: decode-0 }]
+        args: ['--host', '$DECODE_NODE_1', '--data-parallel-rpc-port', '13389', '--max-num-batched-tokens', '2048']
+        env: &step_decode_env
+          HCCL_IF_BASE_PORT: '56000'
+        json_args:
+          --kv-transfer-config:
+            kv_port: '48200'
+            kv_connector_extra_config: *step_pp
+    runbook: |
+      Start P0 followed by P1, then D0 followed immediately by D1–D3.
+      Only P0 and D0 serve HTTP on port 7778. Confirm both /health checks
+      return 200. Add `--workers 1 --max-retries 1` to the proxy command to
+      match the tutorial. Set `ROUTER_PORT` to a free port (9000 here).
+
+      For tools or separate reasoning, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5`
+      to the P0 and D0 commands. D0 parses the response.
+  ascend_950dt_w8a8_mxfp8_pd_memcache:
+    label: 950DT 2P4D with MemCache (DRAM)
+    hardware: ascend_950dt_8x
+    strategy: pd_cluster
+    variants: [ascend_w8a8_mxfp8]
+    router_port: 9000
+    source:
+      label: Step-5-Preview 2P4D with an embedded MemCache client on each host
+      href: https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L587-L936
+    select:
+      <<: *step_pd_select
+      kv_offload: ascend_store_memcache
+    remove_args: ['--disable-custom-all-reduce', '--data-parallel-backend']
+    args: ['--host', '$HOST_IP', '--enable-prefix-caching']
+    env:
+      <<: *step_nic
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      PYTHONHASHSEED: '0'
+      LD_LIBRARY_PATH: ${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    pd_launch:
+      hosts: [p0, p1, d0, d1, d2, d3]
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#53-pd-separation-with-kv-cache-pool
+      memcache_storage: dram
+      unset_env: [http_proxy, https_proxy, ftp_proxy, all_proxy, HTTP_PROXY, HTTPS_PROXY, FTP_PROXY, ALL_PROXY]
+      proxy:
+        host: p0
+        args: ['--workers', '1', '--max-retries', '1']
+      stages:
+        - { start: [p0, p1] }
+        - { start: [d0, d1, d2, d3], wait: { http_ready: [p0, d0] } }
+        - { start: [proxy] }
+      container:
+        name: step5
+        shm_size: 60g
+        note: >-
+          Check the host firmware, /etc/hccn.conf and UB endpoints before launch.
+          Verify /lib64 is compatible with the image and check /dev/uburma inside the container.
+        volumes:
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /var/log/npu:/usr/slog
+          - /lib64:/lib64:ro
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        passthrough_env: [MEMCACHE_CONFIG_DIR]
+      pool_config:
+        - id: meta
+          host: p0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${POOL_META_HOST}:5000
+            ock.mmc.meta_service.config_store_url = tcp://${POOL_META_HOST}:6000
+            ock.mmc.meta_service.metrics_url = http://${POOL_META_HOST}:8000
+            ock.mmc.log_level = info
+        - id: local
+          label: mmc-local.conf
+          path: &step_local_path ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${POOL_META_HOST}:5000
+            ock.mmc.local_service.config_store_url = tcp://${POOL_META_HOST}:6000
+            ock.mmc.log_level = info
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 64GB
+      pool_service:
+        - id: meta_service
+          label: MemCache MetaService
+          host: p0
+          ready_when: Check for HTTP 200 at http://${POOL_META_HOST}:8000/metrics.
+          command: |
+            set -eu
+            unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            export PYTHONUNBUFFERED=1
+            export LD_LIBRARY_PATH="${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            python -c "from memcache_hybrid import MetaService; MetaService.main()"
+    roles:
+      prefill:
+        parallelism: tep
+        tp: 4
+        pp: 4
+        args: ['--master-port', '7060', '--enforce-eager']
+        env: *step_prefill_env
+        json_args:
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_producer
+            kv_port: null
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_producer
+                  kv_port: '48100'
+                  kv_connector_extra_config: &step_transfer
+                    prefill: { dp_size: 1, tp_size: 4, pp_size: 4, pp_layer_partition: '24,25,25,18' }
+                    decode: { dp_size: 8, tp_size: 4, pp_size: 1 }
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '0', use_layerwise: true }
+        processes:
+          - id: p0
+            host: p0
+            group: prefill_mp
+            node_rank: 0
+            devices: &step_devices [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 1
+            http_port: 7778
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
+          - id: p1
+            host: p1
+            group: prefill_mp
+            node_rank: 1
+            devices: *step_devices
+            dp_start: 0
+            local_dp: 1
+            headless: true
+            http_port: 7778
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
+      decode:
+        parallelism: dep
+        tp: 4
+        rank_arg: start_rank
+        data_parallel_lb: internal
+        args: ['--data-parallel-rpc-port', '13389', '--max-num-batched-tokens', '2048']
+        env: *step_decode_env
+        json_args:
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_consumer
+            kv_port: null
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_consumer
+                  kv_port: '48200'
+                  kv_connector_extra_config: *step_transfer
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '1', use_layerwise: false }
+        processes:
+          - id: d0
+            host: d0
+            devices: *step_devices
+            dp_start: 0
+            local_dp: 2
+            http_port: 7778
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
+          - id: d1
+            host: d1
+            devices: *step_devices
+            dp_start: 2
+            local_dp: 2
+            headless: true
+            http_port: 7778
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
+          - id: d2
+            host: d2
+            devices: *step_devices
+            dp_start: 4
+            local_dp: 2
+            headless: true
+            http_port: 7778
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
+          - id: d3
+            host: d3
+            devices: *step_devices
+            dp_start: 6
+            local_dp: 2
+            headless: true
+            http_port: 7778
+            env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
+    runbook: |
+      Set `POOL_META_HOST` to P0's reachable communication IP on all hosts.
+      Use each host's own communication IP for `NODE_IP` and its own
+      service address for the host entry. Prepare the libraries in every
+      launch shell as described in the Ascend guide. On P0, run MetaService
+      in a separate shell and wait for the metrics endpoint before launching
+      the engines. Prefill and Decode must both have local prefix caching on.
+
+      As in direct PD, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5`
+      to P0 and D0 if clients need tools or separate reasoning.
+hardware_notes:
+  ascend_950dt_8x:
+    title: Atlas 950DT runs W8A8-MXFP8 on two or six nodes
+    body: >-
+      Use Atlas 950DT nodes (8 NPUs, 96 GB HBM each) with
+      quay.io/ascend/vllm-ascend:v0.34.0rc1-a5, fastokens >= 0.2.0 and the
+      ModelScope checkpoint Eco-Tech/Step-5-Preview-w8a8-mxfp8. Pick the
+      W8A8 MXFP8 (Ascend 950DT) variant. Use the default co-located preset
+      on two hosts or choose PD separation on six hosts, with an optional
+      MemCache pool.
+    link:
+      label: Ascend 950DT deployment
+      href: '#ascend-950dt-deployment'
+notes:
+  - title: Use the Ascend checkpoint on 950DT
+    when:
+      hardware: [ascend_950dt_8x]
+      variants: [default]
+    body: >-
+      Only Eco-Tech/Step-5-Preview-w8a8-mxfp8 (W8A8 MXFP8, Ascend 950DT variant)
+      is validated on Ascend. The Hugging Face FP8 and NVFP4 checkpoints use a
+      different quantization format and are not interchangeable with it.
+guide_sections:
+  ascend: |
+    ### Ascend 950DT deployment
+
+    The Ascend tutorial covers Atlas 950DT products only (8 x 96 GB NPUs
+    per node), with vLLM Ascend v0.34.0 or later. The Ascend commands load
+    the W8A8-MXFP8 checkpoint
+    [`Eco-Tech/Step-5-Preview-w8a8-mxfp8`](https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8)
+    from ModelScope (273 shards, 659 GB). The Hugging Face checkpoints use a
+    different quantization format. Select the
+    **W8A8 MXFP8 (Ascend 950DT)** variant. The recipe pins
+    `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` and starts the
+    container with host networking and 60g of shared memory.
+
+    | Scenario | Nodes | Layout | Where |
+    | --- | --- | --- | --- |
+    | Co-located, 1M context | 2 | DP4 x TP4 x EP16 | Preset `ascend_950dt_w8a8_mxfp8_colocated` |
+    | PD separation (2P4D) | 6 | Prefill DP1 x TP4 x PP4, Decode DP8 x TP4 | Preset `ascend_950dt_w8a8_mxfp8_pd` |
+    | PD separation with KV cache pool | 6 | 2P4D plus `AscendStoreConnector` | Preset `ascend_950dt_w8a8_mxfp8_pd_memcache` |
+
+    **Before launch.** The [versioned tutorial](https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L75-L148)
+    names a nightly image. This recipe uses the published 950DT RC1 tag.
+    In each container, verify `fastokens>=0.2.0` with `python -m pip show fastokens`
+    and `python -c "import fastokens"` before enabling `VLLM_USE_FASTOKENS=1`.
+    Prepare the host-specific HIXL files and UB route before Docker mounts
+    them read-only. With Ascend Docker Runtime, follow section 4.1 and
+    replace `--privileged` and the device list with `-e ASCEND_VISIBLE_DEVICES=0-7`.
+    Verify that all eight NPUs and the UB devices are visible in the container.
+
+    The example allows local media under `/`. Before exposing the API, remove
+    `--allowed-local-media-path /` or restrict it to a trusted media directory.
+
+    On each host, set `NODE_IP` to its own communication IP and `IFACE_NAME`
+    to the network interface that owns it. Unset `http_proxy`, `https_proxy`,
+    `ftp_proxy`, `all_proxy` and their upper-case forms before launching.
+    **Check the response.** Send [text or image requests](https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L940-L998)
+    with `"model": "step"` to `/v1/chat/completions` on node 0 (port 7778)
+    or the PD proxy (port 9000 by default). With `--reasoning-parser step5`,
+    read the final answer from `choices[0].message.content` and any reasoning
+    from `choices[0].message.reasoning` for non-streaming requests. For streaming,
+    read the corresponding `delta.content` and `delta.reasoning` fields.
+
+    **Two-node co-located deployment.** Set `LOCAL_IP` to this host's service
+    IP and `HEAD_IP` to node 0's service IP on both hosts.
+    Start node 0 first and node 1 right after it, so the
+    data-parallel rendezvous does not time out. The first weight load takes
+    about ten minutes. The service is ready when node 0 logs
+    `Application startup complete`. The co-located preset enables native MTP with three
+    speculative tokens, the `step5` tool-call and reasoning parsers, FlashComm1,
+    shared-expert data parallelism and shared-expert overlap.
+
+    **Six-node PD.** P0 and P1 form one Prefill engine with layer split
+    `24,25,25,18`. D0–D3 share one internally balanced Decode group with
+    two DP ranks per host. Reserve ports 48100–48115 and 48200–48231 for
+    Mooncake. Start P0 and P1 together, then D0 and D1–D3. Wait for HTTP 200
+    from `/health` on port 7778 on P0 and D0 before starting the proxy.
+    The other four hosts are headless.
+
+    Both PD presets leave tool calling and reasoning parsing off by default.
+    Enabling these features in Recipes adds the flags to all six workers.
+    To match the [optional parser setup](https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L585)
+    exactly, leave the toggles off and add the flags only on P0 and D0 as
+    shown in the runbook.
+
+    For [direct transfer](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#52-multi-node-pd-separation-deployment-2p4d),
+    set `PREFILL_NODE_1` through `PREFILL_NODE_2` and `DECODE_NODE_1`
+    through `DECODE_NODE_4` to the respective service IPs. The direct
+    preset explicitly sets DP1 and RPC port 13388 on Prefill. Set
+    `ROUTER_PORT` to a free port (9000 in this example) and append
+    `--workers 1 --max-retries 1` to match the tutorial's proxy settings.
+
+    **Optional MemCache pool.** Select MemCache and use the host entries
+    for the six service IPs. Set `MEMCACHE_CONFIG_DIR` to a local directory
+    mounted into each container. Check `/dev/uburma` and run the following
+    in each engine and MetaService shell before the generated commands.
+
+    ```bash
+    python -c "from memcache_hybrid import MetaService; import memfabric_hybrid"
+    export PYLIB=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+    ```
+
+    For a new pool, use P0's communication IP as `POOL_META_HOST` everywhere.
+    Generate `mmc-meta.conf` on P0. Use the same `mmc-local.conf` template on all six hosts. 
+    With local directories, create the file on each host.
+    With a shared directory and identical settings, write it only once.
+    Start MetaService on P0 and wait for
+    `http://${POOL_META_HOST}:8000/metrics` to return HTTP 200. For an existing
+    pool, verify the shared client file before starting the engines.
+    [The tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#53-pd-separation-with-kv-cache-pool)
+    reserves 64 GB of host DRAM per rank (512 GB per host). The clients run
+    inside the engines. Direct Mooncake transfer stays active alongside
+    AscendStoreConnector, with layerwise transfer enabled only on Prefill.
