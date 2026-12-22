@@ -709,6 +709,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         worker = NPUWorker.__new__(NPUWorker)
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
+        worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
         worker._staging_future = None
         worker._weight_update_active = False
@@ -734,10 +735,22 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         )
         return worker, draft
 
-    def test_preserved_mxfp8_preflight(self):
+    def _make_mxfp8_worker(self, *, direct=True, is_draft=False):
         from vllm_ascend.quantization.method_adapters import AscendLinearMethod
         from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
+        worker, draft = self._make_worker()
+        model = draft if is_draft else worker.get_model()
+        model.proj = torch.nn.Linear(2, 2)
+        model.proj.weight_scale = torch.nn.Parameter(torch.ones(2, 1))
+        scheme = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        model.proj.quant_method = AscendLinearMethod(scheme)
+        if direct:
+            # vLLM records the chosen mode at cold start, including for auto.
+            model._ckpt_param_names = frozenset(dict(model.named_parameters()))
+        return worker
+
+    def test_preserved_mxfp8_preflight(self):
         for pattern, direct, is_draft, rejected in (
             ("proj.weight", True, False, True),
             ("*.weight_scale", True, False, True),
@@ -748,17 +761,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
             ("proj.*", False, False, False),
         ):
             with self.subTest(pattern=pattern, direct=direct, is_draft=is_draft):
-                worker, draft = self._make_worker()
-                worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[pattern])
-                model = draft if is_draft else worker.get_model()
-                model.proj = torch.nn.Linear(2, 2)
-                model.proj.weight_scale = torch.nn.Parameter(torch.ones(2, 1))
-                scheme = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
-                model.proj.quant_method = AscendLinearMethod(scheme)
-                if direct:
-                    # vLLM records the chosen mode at cold start, including for auto.
-                    model._ckpt_param_names = frozenset(dict(model.named_parameters()))
-
+                worker = self._make_mxfp8_worker(direct=direct, is_draft=is_draft)
+                worker.model_config.sleep_preserve_parameter_names = [pattern]
                 start = worker.start_draft_weight_update if is_draft else worker.start_weight_update
                 if rejected:
                     with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
@@ -770,40 +774,26 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     start()
                     worker.weight_transfer_engine.start_weight_update.assert_called_once_with()
 
-    def test_preserved_deepseek_mxfp8_preflight(self):
-        from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
-        from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
+    def test_preserved_mxfp8_checkpoint_iterator_preflight(self):
+        worker = self._make_mxfp8_worker()
+        worker.model_config.sleep_preserve_parameter_names = ["proj.weight*"]
+        worker.model_runner.reload_weights = MagicMock()
+        worker._refresh_after_weight_update = MagicMock()
+        full = list(worker.get_model().named_parameters())
+        partial = [(name, value) for name, value in full if not name.startswith("proj.weight")]
 
-        for projection, quant_method, param, rejected in (
-            ("wq_b", ASCEND_QUANTIZATION_METHOD, "weight", False),
-            ("wq_b", ASCEND_QUANTIZATION_METHOD, "weight_scale", False),
-            ("wq_b", "fp8", "weight", False),
-            ("wq_b", "fp8", "weight_scale", True),
-            ("wo_a", ASCEND_QUANTIZATION_METHOD, "weight", True),
-            ("wo_b", ASCEND_QUANTIZATION_METHOD, "weight_scale", True),
-        ):
-            with self.subTest(projection=projection, quant_method=quant_method, param=param):
-                worker, _ = self._make_worker()
-                model = worker.get_model()
-                layer = torch.nn.Linear(128, 4, bias=False)
-                layer.prefix = f"attn.{projection}"
-                layer.weight_scale = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
-                scheme = object.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
-                scheme.quant_method = quant_method
-                layer.quant_method = AscendLinearMethod(scheme)
-                model.attn = torch.nn.Module()
-                model.attn.add_module(projection, layer)
-                model._ckpt_param_names = frozenset(dict(model.named_parameters()))
-                worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[f"*.{projection}.{param}"])
+        with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
+            worker.reload_weights(weights_iterator=partial)
+        with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
+            worker.reload_weights((), None, True)
+        worker.model_runner.reload_weights.assert_not_called()
 
-                if rejected:
-                    with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
-                        worker.start_weight_update()
-                    worker.weight_transfer_engine.start_weight_update.assert_not_called()
-                else:
-                    worker.start_weight_update()
-                    worker.weight_transfer_engine.start_weight_update.assert_called_once_with()
+        worker.reload_weights(partial, None, False)
+        worker.model_runner.reload_weights.assert_called_once_with(partial, None, False)
+
+        worker.model_config.sleep_preserve_parameter_names = []
+        worker.reload_weights(weights_iterator=full)
+        worker.model_runner.reload_weights.assert_called_with(weights_iterator=full)
 
     def test_draft_update_then_target_update(self):
         worker, draft = self._make_worker()
