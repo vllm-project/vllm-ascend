@@ -455,6 +455,9 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         if self.use_gdn_recoverssm:
             self.use_replayssm = False
+            from vllm_ascend.attention.mega_gdn import configure_mega_gdn
+
+            configure_mega_gdn(self)
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
 

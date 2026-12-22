@@ -475,6 +475,38 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
+#### Experimental MegaGDN on A3 with TP2
+
+For a single TP2 replica with flat QKVZ projections, BF16 activations and
+dynamic INT8 weights, install a compatible A3 FlashInfer wheel that exports
+`flashinfer.qwen.mega_gdn_prefill` and `flashinfer.qwen.mega_gdn_decode`.
+With INT8 KV cache, the wheel must also include the two QFA operators.
+The A3 build from [FlashInfer Ascend PR 124](https://gitcode.com/Ascend/flashinfer-ascend/pull/124)
+includes both Qwen source implementations. Build for the installed TorchNPU ABI.
+
+Use these arguments in the A3 single-node command, merging the switches into
+the existing additional configuration. Keep PP, PCP and DCP at one.
+
+```bash
+--tensor-parallel-size 2 \
+--use-replayssm --mamba-ssm-cache-dtype float32 \
+--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+--additional-config '{"enable_cpu_binding":true,"enable_mega_gdn_prefill":true,"enable_mega_gdn_decode":true}'
+```
+
+The kernels consume eight local K heads and 24 local V heads per rank.
+Native GDN and MegaGDN Prefill use 48 logical BA columns (24 B and 24 A).
+The INT8 Decode interface expects 32-column NZ blocks. During initialization,
+the adapter packs a separate copy into two blocks, zero-filling the last 16
+columns and keeping all 48 scales. The checkpoint stays unchanged.
+Pure prefill updates the convolution and checkpoint caches. Pure MTP verification
+writes the replay cache and leaves accepted-token commit to RecoverSSM.
+Mixed batches and internal prefill checkpoints follow native GDN.
+For `FULL_DECODE_ONLY`, check the worker logs for `MegaGDN Decode captured`
+and confirm `MegaGdnPrefill` and `MegaGdnDecode` in a serving trace.
+Packed INT8 projections use additional device memory. Check KV capacity at startup.
+Disable the two switches independently to isolate the execution paths.
+
 ### 5.2 Prefill-Decode Disaggregation (Atlas 800I A3) {: #52-prefill-decode-disaggregation-atlas-800i-a3 }
 
 For the A2 example, see [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2).

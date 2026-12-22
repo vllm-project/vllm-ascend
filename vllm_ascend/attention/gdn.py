@@ -576,6 +576,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
+        *,
+        _native_only: bool = False,
     ):
         """
         Forward pass with three parts:
@@ -583,6 +585,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
+        if not _native_only and getattr(self, "_use_mega_gdn", False):
+            out = torch.ops.vllm.ascend_mega_gdn_tp2(hidden_states, self.prefix)
+            if output is not None:
+                output[: out.shape[0]].copy_(out)
+            return out
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
