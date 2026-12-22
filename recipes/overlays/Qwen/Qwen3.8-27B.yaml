@@ -8,7 +8,7 @@ meta:
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-21
+  date_updated: 2026-12-22
   hardware:
     ascend_910b: verified
     ascend_910c: supported
@@ -717,8 +717,10 @@ presets:
         args:
         - --port
         - '10000'
+        - --max-num-batched-tokens
+        - '512'
         - --max-num-seqs
-        - '64'
+        - '32'
         json_args:
           --additional-config:
             scheduler_config:
