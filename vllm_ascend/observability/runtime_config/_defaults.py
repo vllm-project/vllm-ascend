@@ -23,15 +23,19 @@ from __future__ import annotations
 
 from typing import Any
 
-# Startup-only / internal knobs (not exposed in runtime_config.json).
-HOT_RELOAD_INTERVAL_SECONDS: float = 3.0
-ACTION_QUEUE_MAX_SIZE: int = 64
-DUMP_FREE_HEADROOM_BYTES: int = 5 * 1024 * 1024 * 1024
-SPEC_SHORT_LOG_INTERVAL_SECONDS: float = 2.0
-LOGITS_FINITE_DEFERRED_QUEUE_MAX: int = 256
+# Startup-only / internal knobs live in the dependency-free _constants module
+# (see its docstring for the import-cycle rationale). Re-exported here so all
+# existing ``from ..._defaults import <CONST>`` consumers keep working.
+from vllm_ascend.observability.runtime_config._constants import (  # noqa: F401
+    ACTION_QUEUE_MAX_SIZE,
+    DUMP_FREE_HEADROOM_BYTES,
+    HOT_RELOAD_INTERVAL_SECONDS,
+    LOGITS_FINITE_DEFERRED_QUEUE_MAX,
+    SPEC_SHORT_LOG_INTERVAL_SECONDS,
+)
 
 # Detector catalog (imports detector classes; only needs constants above).
-from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402
+from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402,F401
     build_detector_defaults,
     detector_param_keys,
 )
