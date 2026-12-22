@@ -173,7 +173,9 @@ def test_rope_reuses_contiguous_storage_across_token_counts(axes):
     second.rotary_emb = first.rotary_emb
     cache = first.rotary_emb.cos_sin_cache
     adapter = input_adapter.Qwen4ExpPreparedInputAdapter([first, second], max_num_tokens=16)
-    positions = torch.arange(axes * 16).view(axes, 16).squeeze(0)
+    positions = torch.arange(axes * 16, dtype=torch.int32).view(axes, 16).squeeze(0)
+    positions[..., 0] = -10
+    positions[..., -1] = cache.shape[0]
     pointers = set()
     for tokens in (2, 16, 1, 0, 9, 2):
         positions = positions + 1
@@ -181,7 +183,7 @@ def test_rope_reuses_contiguous_storage_across_token_counts(axes):
         prepared = first._qsa_prepared_cos_sin
         assert second._qsa_prepared_cos_sin is prepared
         assert prepared.is_contiguous()
-        torch.testing.assert_close(prepared, cache[positions[..., :tokens]])
+        torch.testing.assert_close(prepared, cache[positions[..., :tokens].clamp(0, cache.shape[0] - 1)])
         pointers.add(prepared.untyped_storage().data_ptr())
 
     assert len(pointers) == len(adapter._rope_buffers) == 1

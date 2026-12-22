@@ -200,45 +200,34 @@ class Qwen4ExpPreparedInputAdapter:
         else:
             raise ValueError("QSA positions must be one- or two-dimensional")
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+        layout = tuple(positions.shape[:-1])
         for layer in self._layers:
             if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
                 continue
             cache = layer.rotary_emb.cos_sin_cache
-            buffer_shape = (*positions.shape[:-1], self._max_num_tokens, cache.shape[-1])
-            cache_key = (
-                cache.data_ptr(),
-                buffer_shape,
-                layer.q_norm.weight.dtype,
-                layer.q_norm.weight.device,
-            )
-            prepared = prepared_by_cache.get(cache_key)
-            if prepared is not None:
-                if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
-                    layer.rotary_emb.set_prepared_cos_sin(prepared)
+            weight = layer.q_norm.weight
+            cache_key = (cache.data_ptr(), (*layout, cache.shape[-1]), weight.dtype, weight.device)
+            buffer = prepared_by_cache.get(cache_key)
+            if buffer is None:
+                storage = self._rope_buffers.get(cache_key)
+                if storage is None:
+                    storage = weight.new_empty((math.prod(layout) * self._max_num_tokens, cache.shape[-1]))
+                    self._rope_buffers[cache_key] = storage
+                # Pack the axes into consecutive rows so short batches keep the
+                # captured address and contiguous strides without padding gaps.
+                rows = storage[: positions.numel()]
+                indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
+                if cache.dtype == rows.dtype and cache.device == rows.device:
+                    torch.index_select(cache, 0, indices, out=rows)
                 else:
-                    layer._qsa_prepared_cos_sin = prepared
-                continue
-            safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
-            gathered = cache[safe_positions]
-            target_dtype = layer.q_norm.weight.dtype
-            if gathered.device != layer.q_norm.weight.device:
-                gathered = gathered.to(layer.q_norm.weight.device)
-            if gathered.dtype != target_dtype:
-                gathered = gathered.to(target_dtype)
-            storage = self._rope_buffers.get(cache_key)
-            if storage is None:
-                storage = gathered.new_empty(math.prod(buffer_shape))
-                self._rope_buffers[cache_key] = storage
-            # Slice flat storage so shorter [3, tokens, dim] batches stay
-            # contiguous and every captured shape keeps the same address.
-            buffer = storage[: gathered.numel()].view_as(gathered)
-            torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
-            buffer.copy_(gathered)
+                    rows.copy_(cache[indices])
+                buffer = rows.view(*positions.shape, cache.shape[-1])
+                torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
+                prepared_by_cache[cache_key] = buffer
             if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
                 layer.rotary_emb.set_prepared_cos_sin(buffer)
             else:
                 layer._qsa_prepared_cos_sin = buffer
-            prepared_by_cache[cache_key] = buffer
 
     def prepare_attention_metadata(
         self,
