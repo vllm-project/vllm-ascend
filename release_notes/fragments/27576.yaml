@@ -1,0 +1,8 @@
+pr: 27576
+entries:
+  - category: bugfix
+    text: >-
+      On PD decode nodes with the recompute scheduler enabled and private
+      (non-shared) Engram tables, a recompute chunk larger than the decode
+      batch bound no longer fails with
+      `Engram token count exceeds the DP token slot`.
