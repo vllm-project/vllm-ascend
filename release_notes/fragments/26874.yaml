@@ -1,0 +1,6 @@
+pr: 26874
+entries:
+  - category: feature
+    text: >-
+      Added initial support for Mistral 5 Nano text generation with eager execution
+      or opt-in decode-only ACLGraph (`FULL_DECODE_ONLY`) up to 2,048 tokens.

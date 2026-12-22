@@ -12,6 +12,8 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
+
 if TYPE_CHECKING:
     from .model import DeepseekV41Model
 
@@ -192,8 +194,23 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
     replay_start = max(start, cut if trim_cut_layer else cut + 1)
     if replay_start >= model.end_layer:
         return None
-    if model.use_sequence_parallel or parallel.decode_context_parallel_size > 1 or parallel.use_ubatching:
-        reason = "SP, DCP and microbatching need a separate replay layout"
+    dcp = parallel.decode_context_parallel_size
+    if model.use_sequence_parallel:
+        reason = "decoder replay does not support sequence parallelism"
+    elif parallel.use_ubatching:
+        reason = "decoder replay does not support microbatching"
+    # With TP1 and PCP=DCP, the PCP row owners also supply the sharded KV
+    # and index pages, including ranks with no retained queries.
+    elif dcp > 1 and (
+        parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != dcp
+    ):
+        reason = "DCP replay requires TP=1, PP=1 and PCP=DCP"
+    elif dcp > 1 and not is_pooled_pcp_producer(config):
+        reason = "DCP replay requires a pure P-to-D producer with layerwise KV pooling"
+    elif dcp > 1 and not config.model_config.enforce_eager:
+        reason = "DCP replay requires enforce_eager"
     elif config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         reason = "replay prefill requires eager execution; use NONE or FULL_DECODE_ONLY"
     elif any(layer > cut for layer in model.config.engram_layer_ids):
