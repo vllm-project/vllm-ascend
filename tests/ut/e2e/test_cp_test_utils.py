@@ -2,7 +2,13 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from tests.e2e.common.cp_test_utils import MooncakeReads, _CPWorkload, _WorkloadStats, run_cp_accuracy, run_cp_workload
+from tests.e2e.common.cp_test_utils import (
+    MooncakeReadTracker,
+    _CPSchedulingStats,
+    _CPWorkload,
+    check_cp_accuracy,
+    check_cp_scheduling_and_cache,
+)
 from tests.ut.base import TestBase
 
 
@@ -32,7 +38,7 @@ class TestCPTestUtils(TestBase):
         runner.generate_greedy_logprobs.return_value = [([11, 12, 13], "full completion", None)]
         tokenizer = runner.model.get_tokenizer.return_value
         tokenizer.decode.return_value = " two tokens"
-        run_cp_accuracy(runner, prompts=["A"], max_tokens=32, output_prefix_tokens=2, expected=[["A two tokens"]])
+        check_cp_accuracy(runner, prompts=["A"], max_tokens=32, output_prefix_tokens=2, expected=[["A two tokens"]])
         runner.generate_greedy_logprobs.assert_called_once_with(["A"], 32, num_logprobs=None)
         tokenizer.decode.assert_called_once_with([11, 12], skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
@@ -42,15 +48,15 @@ class TestCPTestUtils(TestBase):
         prompts = ["A", "B"]
         goldens = [("A x", "B y"), ("A z", "B w")]
         generate.return_value = [([1], " z", None), ([2], " w ", None)]
-        reference = run_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected="capture")
+        reference = check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected="capture")
         self.assertEqual(reference, goldens[1])
-        run_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
-        run_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=[reference])
+        check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
+        check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=[reference])
 
         for first, second in [(" x", " w"), (" w", " z"), ("  z", " w")]:
             with self.subTest(first=first, second=second), self.assertRaises(AssertionError):
                 generate.return_value = [([1], first, None), ([2], second, None)]
-                run_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
+                check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
 
     def test_capture_requires_one_nonempty_generation_per_prompt(self):
         runner = Mock()
@@ -63,10 +69,10 @@ class TestCPTestUtils(TestBase):
         ]:
             with self.subTest(outputs=outputs), self.assertRaises(error):
                 runner.generate_greedy_logprobs.return_value = outputs
-                run_cp_accuracy(runner, prompts=["A"], max_tokens=16, expected="capture")
+                check_cp_accuracy(runner, prompts=["A"], max_tokens=16, expected="capture")
 
     def test_mixed_step_and_padded_decode_are_independent(self):
-        stats = _WorkloadStats(max_short=64, long_tokens=2085)
+        stats = _CPSchedulingStats(max_short=64, long_tokens=2085)
 
         def record(prefill, decode, mode, padding, start=0):
             graph = SimpleNamespace(runtime_mode=mode, num_unpadded_tokens=3, num_paddings=padding)
@@ -85,7 +91,7 @@ class TestCPTestUtils(TestBase):
         self.assertTrue(stats.padded_decode)
 
     def test_speculative_padding_requires_three_full_decode_queries(self):
-        stats = _WorkloadStats(max_short=64, long_tokens=2085, decode_query_len=4)
+        stats = _CPSchedulingStats(max_short=64, long_tokens=2085, decode_query_len=4)
         for tokens, is_decode, expected in [(3, True, False), (12, False, False), (12, True, True)]:
             with self.subTest(tokens=tokens, is_decode=is_decode):
                 graph = SimpleNamespace(
@@ -114,7 +120,7 @@ class TestCPTestUtils(TestBase):
 
         runner.model.generate.side_effect = generate
         with self.assertRaisesRegex(AssertionError, "No iteration"):
-            run_cp_workload(runner, virtual_block_size=512, use_pool=False, piecewise=False)
+            check_cp_scheduling_and_cache(runner, virtual_block_size=512, use_pool=False, piecewise=False)
         self.assertFalse(loggers)
 
     def test_short_cache_tails_use_independent_cold_references(self):
@@ -151,7 +157,7 @@ class TestCPTestUtils(TestBase):
             workload.check_cache_reuse(reference, use_pool=False)
 
     def test_pd_transfer_distinguishes_remote_kv_from_local_hits_and_recomputation(self):
-        reads = MooncakeReads(dcp_size=2, interleave=128)
+        reads = MooncakeReadTracker(dcp_size=2, interleave=128)
 
         def read(req, rank, size=4096):
             reads.record(

@@ -30,7 +30,7 @@ from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.v1.metrics.reader import Counter, Vector
 
-from tests.e2e.common.cp_test_utils import run_cp_accuracy
+from tests.e2e.common.cp_test_utils import check_cp_accuracy
 from tests.e2e.conftest import DPVllmRunner, VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
 from tests.e2e.pull_request.utils import run_pd_disaggregation
@@ -117,7 +117,7 @@ class InferenceCase:
 def _run_accuracy_case(case: AccuracyCase) -> None:
     runner_cls = DPVllmRunner if case.runner_kwargs.get("data_parallel_size", 1) > 1 else VllmRunner
     with runner_cls(case.model, **case.runner_kwargs) as runner:
-        run_cp_accuracy(
+        check_cp_accuracy(
             runner,
             prompts=case.prompts,
             max_tokens=case.max_tokens,
