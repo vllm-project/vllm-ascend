@@ -174,7 +174,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [pcp_kv_cache.py](pcp_kv_cache.py) | Model/attention primitive or shared utility |
 | [prepare_indexer_indices.py](prepare_indexer_indices.py) | Model/attention primitive or shared utility |
 | [prepare_nonempty_keypool_inputs.py](prepare_nonempty_keypool_inputs.py) | Model/attention primitive or shared utility |
-| [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
+| [quantize_indexer_query.py](quantize_indexer_query.py) | DeepSeek V4.1 Indexer INT8 query quantization and fused weight scaling; [operator documentation](docs/quantize_indexer_query.md) |
 | [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
 | [qwen4_exp/gate.py](qwen4_exp/gate.py) | Qwen4Exp QSA output gate; [operator contract](docs/qsa_sigmoid_mul.md) |
