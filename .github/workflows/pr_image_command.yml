@@ -226,6 +226,9 @@ jobs:
   build-release:
     name: ${{ matrix.build_meta.name }}
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     if: >-
       github.event.action == 'image-build-command' &&
       needs.prepare.outputs.should_run == 'true'
@@ -247,6 +250,9 @@ jobs:
   build-nightly:
     name: ${{ matrix.build_meta.name }}
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     if: >-
       github.event.action == 'image-nightly-command' &&
       needs.prepare.outputs.should_run == 'true'
