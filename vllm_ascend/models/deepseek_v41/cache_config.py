@@ -55,35 +55,40 @@ SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
 )
 
 
-def supports_a3_block_outermost() -> bool:
-    # SWA specs are constructed before the engine negotiates a layout. Require
-    # the same explicit selection on workers and the planner.
-    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC" and get_current_hardware_profile().supports(
-        HardwareCapability.DSV41_BLOCK_OUTERMOST
-    )
-
-
-def uses_a3_block_outermost(config: VllmConfig) -> bool:
-    """Opt into upstream placement only for the native A3 single-node experiment."""
-    if not supports_a3_block_outermost():
-        return False
-    parallel = config.parallel_config
-    if (
-        config.cache_config.block_size != 128
-        or config.cache_config.kv_cache_layout not in (None, "BLHNC")
-        or config.attention_config.hisparse_config is not None
-        or config.kv_transfer_config is not None
-        or parallel.pipeline_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-    ):
-        raise ValueError("A3 V4.1 BLHNC requires main128, PP=PCP=DCP=1, no HiSparse and no KV transfer.")
-    return True
-
-
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
+
+
+def supports_v41_block_outermost() -> bool:
+    """Shared cache roles must also accept the layout selected by A5 FlashMLA."""
+    return uses_a5_packed_cache() or (
+        vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC"
+        and get_current_hardware_profile().supports(HardwareCapability.DSV41_BLOCK_OUTERMOST)
+    )
+
+
+def uses_v41_block_outermost(config: VllmConfig) -> bool:
+    """Select the same placement before SWA spec construction and during planning."""
+    flashmla = getattr(config.attention_config, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    if flashmla:
+        if not uses_a5_packed_cache():
+            return False
+    elif vllm_envs.VLLM_KV_CACHE_LAYOUT != "BLHNC" or not supports_v41_block_outermost():
+        return False
+    if not uses_a5_packed_cache():
+        if config.kv_transfer_config is not None or config.cache_config.kv_cache_layout not in (None, "BLHNC"):
+            raise ValueError("A3 V4.1 BLHNC requires a single-node BLHNC layout without KV transfer.")
+    parallel = config.parallel_config
+    if (
+        config.cache_config.block_size != 128
+        or config.attention_config.hisparse_config is not None
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+    ):
+        raise ValueError("V4.1 block-outermost requires main128, PP=PCP=DCP=1 and no HiSparse.")
+    return True
 
 
 def validate_topology(parallel: ParallelConfig) -> None:
@@ -141,6 +146,8 @@ def make_swa_cache_spec(
         if use_flashmla:
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
+    if (use_flashmla or vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC") and supports_v41_block_outermost():
+        block_size = 32
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -191,7 +198,6 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype = torch.int8
         scale_dim = 1
         scale_dtype = torch.float16
-    a3_blhnc = supports_a3_block_outermost()
     return AscendMLAAttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -199,11 +205,13 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
+        # Placement advances by state width between equal-spec layers. Include
+        # the packed scale plane so the next layer cannot overwrite it.
+        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize
+        if supports_v41_block_outermost()
+        else None,
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
-        # The upstream planner uses state width for the stride between layers
-        # with the same spec. Include the scale plane so the next K cannot alias it.
-        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize if a3_blhnc else None,
     )
 
 

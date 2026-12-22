@@ -316,6 +316,9 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     if pcp > 1 and dcp > 1 and role == "kv_producer":
         assert f"{prefix}.attn" not in context
         check_attention_cp_compatibility(vllm_config)
+    elif backend is not None:
+        assert f"{prefix}.attn" not in context
+        assert swa.block_size == 32
     else:
         assert context[f"{prefix}.attn"] is layer.dsa_attn.dsa_attn
     assert type(layer.v41_impl) is impl_cls
@@ -456,7 +459,8 @@ def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
         288,
         rows * 288,
     )
-    assert (swa.dtype, swa.head_size, swa.sliding_window) == (torch.uint8, 528, 128)
+    assert long.block_size == 128
+    assert (swa.dtype, swa.head_size, swa.sliding_window, swa.block_size) == (torch.uint8, 528, 128, 32)
 
 
 @pytest.fixture
