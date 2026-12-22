@@ -418,15 +418,8 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
-        # Resolve the backend before cleanup or KV unregistration can change worker state.
-        _ = self.sleep_mode_backend
         rl_config = get_ascend_config().rl_config
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
-            # The parent validates retention patterns too, but only after this teardown.
-            if level == 2:
-                self._discardable_parameters(self.model_runner.model)
-            self.synchronize_device()
-            # A partial teardown also needs recovery on the next wake.
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
 
@@ -457,31 +450,35 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
         from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
-        if tags is None or "weights" in tags:
+        # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
+        # weights are unaffected and only weight-bearing wakes reject NZ.
+        wake_weights = tags is None or "weights" in tags
+        if wake_weights:
             self._check_nz_disabled()
-
         super().wake_up(tags)
-
         wake_kv = tags is None or "kv_cache" in tags
-        if wake_kv and isinstance(self.model_runner, NPUModelRunner):
+        clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
+        if clear_null_block and not wake_weights:
             zeroer = self.model_runner.kv_block_zeroer
             if isinstance(zeroer, MXFPVScaleBlockZeroer):
-                # Skip live scale refill because weights may still be unmapped.
+                # A KV-only wake can leave weights unmapped. Clear block 0 before
+                # restoring all scales from the CPU snapshot, without a live refill.
                 zeroer.delegate.zero_block_ids([0])
-            else:
-                self.model_runner._zero_null_block()
-
+                clear_null_block = False
         restore_mxfp_v_scales(self._forward_context_layers(), tags)
         if wake_kv:
             self._kv_cache_suspended = False
+            if clear_null_block:
+                self.model_runner._zero_null_block()
 
-        # Keep graph recapture pending until KV wakes.
+        # Restore only what a sleep tore down: a discard releases the KV pool
+        # but leaves HCCL groups and ACL graphs valid.
         if self._extra_cleanup_pending:
             self.sleep_wakeup_manager.wakeup(tags)
+            # A weights-only wake restores HCCL but leaves graph recapture to
+            # the KV-cache wake, so the restore is complete only then.
             if wake_kv:
                 self._extra_cleanup_pending = False
-
-        # Ascend-specific work runs after the upstream device barrier.
         self.synchronize_device()
 
     def discard(self, tags: tuple[str, ...]) -> None:

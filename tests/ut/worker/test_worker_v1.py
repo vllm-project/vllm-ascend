@@ -434,9 +434,7 @@ class TestNPUWorker(TestBase):
         worker.model_runner = MagicMock()
         _attach_sleep_backend(worker)
 
-        with patch.object(worker, "synchronize_device") as before_cleanup:
-            worker.sleep()
-        before_cleanup.assert_called_once_with()
+        worker.sleep()
 
         worker.sleep_wakeup_manager.sleep.assert_called_once_with()
         self.assertTrue(worker._extra_cleanup_pending)

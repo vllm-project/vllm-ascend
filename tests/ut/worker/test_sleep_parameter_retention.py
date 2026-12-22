@@ -47,7 +47,7 @@ def worker(monkeypatch):
     return worker
 
 
-def test_unmatched_pattern_fails_before_sleep(worker, monkeypatch):
+def test_unmatched_pattern_fails_after_cleanup_before_suspend(worker, monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.worker.get_ascend_config",
         lambda: SimpleNamespace(rl_config=SimpleNamespace(enabled=True, sleep_mode_extra_cleanup=True)),
@@ -57,9 +57,10 @@ def test_unmatched_pattern_fails_before_sleep(worker, monkeypatch):
     with pytest.raises(ValueError, match="No parameter matches sleep retention: missing"):
         worker.sleep(level=2)
 
+    worker.sleep_wakeup_manager.sleep.assert_called_once_with()
+    assert worker._extra_cleanup_pending
     worker.sleep_mode_backend.suspend.assert_not_called()
-    worker.sleep_wakeup_manager.sleep.assert_not_called()
-    assert not worker._extra_cleanup_pending
+    assert not worker._kv_cache_suspended
 
 
 @pytest.mark.parametrize("level", [1, 2])
