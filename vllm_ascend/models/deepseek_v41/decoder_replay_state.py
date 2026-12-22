@@ -4,6 +4,7 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -12,7 +13,8 @@ import torch.distributed as dist
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available, set_forward_context
+from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
@@ -30,6 +32,7 @@ from vllm_ascend.utils import shared_expert_dp_enabled, should_skip_allreduce_ac
 from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
+from .decoder_replay_aclgraph import replay_bucket
 from .decoder_replay_layers import AscendDecoderReplayLayers
 
 if TYPE_CHECKING:
@@ -99,6 +102,26 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     return max_graph_tokens + 2 * window
 
 
+def replay_tp_pad(vllm_config) -> int:
+    """Factor the replay batch width is padded by for TP-aligned MoE.
+
+    Shared expert DP and sequence-parallel MoE split a batch's tokens across
+    the TP ranks, so the replay execution width must be a multiple of the TP
+    size. The replay graph buckets have to respect the same alignment.
+    """
+    parallel = vllm_config.parallel_config
+    tp_size = getattr(parallel, "tensor_parallel_size", 1)
+    if tp_size <= 1:
+        return 1
+    try:
+        needs_tp_pad = shared_expert_dp_enabled()
+    except RuntimeError:
+        needs_tp_pad = False
+    if not needs_tp_pad:
+        needs_tp_pad = bool(getattr(parallel, "use_sequence_parallel_moe", False))
+    return tp_size if needs_tp_pad else 1
+
+
 @dataclass(frozen=True)
 class DecoderReplayInputs:
     batch: AscendInputBatch
@@ -155,6 +178,11 @@ class DecoderReplayState:
         self.num_actual_tokens = 0
         self.dp_tokens: torch.Tensor | None = None
         self.replay_pcp_context: AscendPCPAttentionContext | None = None
+        # Replay graphs (captured by the model state); None runs eagerly.
+        self.graphs: Any = None
+        # Hit-rate telemetry for the replay graphs, see _record_replay_graph.
+        self.replay_stats = {"break_hit": 0, "eager_hit": 0, "fallback": 0}
+        self.replay_steps = 0
 
     def _pcp_kept_lengths(self, inputs: DecoderReplayInputs) -> tuple[np.ndarray, int, torch.Tensor] | None:
         context = inputs.pcp_context
@@ -338,6 +366,7 @@ class DecoderReplayState:
         self.layers.skip_decoder = False
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
+        self.layers.run_graph = None
         self.replay_pcp_context = None
         self.dp_tokens = None
         self.metadata = {}
@@ -346,7 +375,17 @@ class DecoderReplayState:
         # Initialize before early exits: capture and profile may also need warmup.
         if self.slots is None:
             self._initialize(inputs)
-        if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
+        # A PIECEWISE graph of the decoder replay layers breaks out to the replay
+        # batch when it is wide enough, and the break runs the layers eagerly at
+        # the compacted width. Such a graph needs the compacted batch prepared
+        # here, exactly as an eager step does; other graph modes keep the whole
+        # batch and must not prepare one.
+        breaks_out = (
+            mode == CUDAGraphMode.PIECEWISE
+            and self.layers.trim_threshold is not None
+            and inputs.batch.num_tokens_after_padding >= self.layers.trim_threshold
+        )
+        if for_capture or (mode != CUDAGraphMode.NONE and not breaks_out) or get_mrv2_in_profile_run():
             return
 
         # Compaction requires coordinated execution lengths across DP replicas.
@@ -373,18 +412,67 @@ class DecoderReplayState:
             # PCP retains its existing order because compaction performs device collectives.
             if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None:
                 torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
+            # A captured graph of the stripped batch runs at its bucket's width;
+            # widen the replay metadata so the graph reads its padded inputs.
+            bucket = None
+            if self.graphs is not None and not plan.uses_pcp_replay:
+                # The graph bucket must cover the TP-padded execution width,
+                # not just the kept rows, so the MoE split stays aligned.
+                bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
+                if bucket is not None:
+                    self.num_tokens = bucket
+                    self.layers.num_padded_rows = bucket
+                    self.layers.run_graph = self.graphs.run
+            self._record_replay_graph(mode, bucket)
             self._prepare_compact_replay(inputs, plan)
             return
         if plan.decoder_replay_floor is not None:
             self._prepare_floor_replay(inputs, plan)
             return
         if not any_replica_compacts:
+            if not breaks_out or self.graphs is None:
+                return
+            # The graph breaks out at its captured width even when nothing is
+            # trimmed. Run the whole batch through the captured replay graph
+            # instead of falling back to an eager tail. Batches that cannot be
+            # trimmed (e.g. prompt logprobs or full auxiliary outputs keep every
+            # row) can be wider than every replay bucket; growing the inner
+            # graphs to the outer capture width is a memory trade-off, so those
+            # widths are an explicit eager fallback counted in the stats.
+            # TODO: allow larger replay buckets for these untrimmable batches once
+            # the graph-memory trade-off is measured.
+            bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
+            self._record_replay_graph(mode, bucket)
+            if bucket is None:
+                return
+            self.num_tokens = bucket
+            self.layers.num_padded_rows = bucket
+            self.layers.run_graph = self.graphs.run
+            self._prepare_compact_replay(inputs, plan)
             return
 
         # A peer compacted its batch; only update the cross-DP token counts locally.
         # Keep rows unset to reuse attention metadata, including dummy PCP contexts
         # that need not provide token ownership indices.
         self.layers.context_factory = self.forward_context
+
+    def _record_replay_graph(self, mode: CUDAGraphMode, bucket: int | None) -> None:
+        """Count which replay path a prepared batch takes.
+
+        A graph hit is a PIECEWISE break when the forward runs in a PIECEWISE
+        graph, and an eager hit when it does not (a step beyond the capture
+        range). `bucket is None` means no captured width held the batch, so the
+        replay layers fall back to eager execution.
+        """
+        if bucket is None:
+            self.replay_stats["fallback"] += 1
+        elif mode == CUDAGraphMode.PIECEWISE:
+            self.replay_stats["break_hit"] += 1
+        else:
+            self.replay_stats["eager_hit"] += 1
+        self.replay_steps += 1
+        if self.replay_steps % 1000 == 0:
+            logger.info("Decoder replay graph steps=%d hits=%s", self.replay_steps, self.replay_stats)
 
     def _kv_connector_allows_tail_skip(self) -> bool:
         transfer = getattr(self.config, "kv_transfer_config", None)
@@ -410,16 +498,41 @@ class DecoderReplayState:
         return min_remaining
 
     def _pad_compact_num_tokens(self, num_tokens: int) -> int:
-        tp_size = getattr(self.config.parallel_config, "tensor_parallel_size", 1)
-        if tp_size <= 1:
-            return num_tokens
-        try:
-            needs_tp_pad = shared_expert_dp_enabled()
-        except RuntimeError:
-            needs_tp_pad = False
-        if not needs_tp_pad:
-            needs_tp_pad = bool(getattr(self.config.parallel_config, "use_sequence_parallel_moe", False))
-        return round_up(num_tokens, tp_size) if needs_tp_pad else num_tokens
+        tp_pad = replay_tp_pad(self.config)
+        return round_up(num_tokens, tp_pad) if tp_pad > 1 else num_tokens
+
+    def prepare_capture(self, inputs: DecoderReplayInputs, bucket: int) -> None:
+        """Prepare the replay batch a capture graph is recorded for.
+
+        `inputs` is a dummy batch of `bucket` tokens; the graph reads its inputs
+        from the bucket's static buffers, so the metadata is built at that width.
+        """
+        self.layers.rows = None
+        self.layers.skip_decoder = False
+        self.layers.context_factory = None
+        self.layers.num_padded_rows = None
+        self.layers.run_graph = None
+        self.replay_pcp_context = None
+        self.dp_tokens = None
+        self.metadata = {}
+        self._has_floor_metadata = False
+        if self.slots is None:
+            self._initialize(inputs)
+        plan = self._build_replay_plan(inputs)
+        self.num_actual_tokens = int(plan.kept_lens.sum())
+        self.num_tokens = bucket
+        batch = inputs.batch
+        num_reqs = batch.num_reqs
+        offsets = np.zeros(num_reqs + 1, dtype=np.int32)
+        np.cumsum(plan.kept_lens, out=offsets[1:])
+        self.dropped_before.np[: num_reqs + 1] = batch.query_start_loc_np[: num_reqs + 1] - offsets
+        self.dropped_before.copy_to_gpu(num_reqs + 1)
+        self._gather(inputs)
+        self.metadata = self._build_metadata(inputs, offsets)
+        self.layers.rows = self.rows[: self.num_actual_tokens]
+        self.layers.num_actual_rows = self.num_actual_tokens
+        self.layers.num_padded_rows = bucket
+        self.layers.context_factory = partial(self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
 
     def _build_replay_plan(self, inputs: DecoderReplayInputs) -> _DecoderReplayPlan:
         batch = inputs.batch
@@ -548,10 +661,18 @@ class DecoderReplayState:
         else:
             self._submit_compact_metadata(plan.replay_inputs, offsets, producer)
         # PCP selects valid rows and pads downstream; other paths may include padding row indices.
-        num_selected_rows = self.num_actual_tokens if plan.uses_pcp_replay else plan.num_tokens
+        if plan.uses_pcp_replay or self.layers.run_graph is not None:
+            num_selected_rows = self.num_actual_tokens
+        else:
+            num_selected_rows = plan.num_tokens
         self.layers.rows = self.rows[:num_selected_rows]
         self.layers.num_actual_rows = self.num_actual_tokens
-        self.layers.context_factory = self.forward_context
+        if self.layers.run_graph is not None:
+            # The graph replay is dispatched by its batch descriptor's token
+            # count, so the replay context carries the bucket width and mode.
+            self.layers.context_factory = partial(self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+        else:
+            self.layers.context_factory = self.forward_context
 
     def _prepare_floor_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
         batch = inputs.batch
@@ -716,11 +837,13 @@ class DecoderReplayState:
         return metadata
 
     @contextmanager
-    def forward_context(self) -> Iterator[None]:
+    def forward_context(self, cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE) -> Iterator[None]:
         self.wait_for_metadata()
-        outer = get_forward_context()
+        # Capture of the replay graph runs outside a model forward, so no outer
+        # forward context needs to exist there.
+        outer = get_forward_context() if is_forward_context_available() else None
         compact = self.layers.rows is not None
-        padding = outer.is_padding
+        padding = None if outer is None else outer.is_padding
         full_padding = padding
         if compact or padding is None:
             if padding is not None and self.layers.sequence_parallel:
@@ -741,7 +864,7 @@ class DecoderReplayState:
         mask = get_mc2_mask()
         saved_mask = mask.clone() if mask is not None else None
         attn_metadata: Any
-        if compact:
+        if compact or outer is None:
             attn_metadata = self.metadata
         elif self._has_floor_metadata:
             outer_metadata = outer.attn_metadata if isinstance(outer.attn_metadata, dict) else {}
@@ -754,19 +877,24 @@ class DecoderReplayState:
                 self.config,
                 num_tokens=self.num_tokens,
                 num_tokens_across_dp=self.dp_tokens,
-                cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                slot_mapping=None if compact else outer.slot_mapping,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                slot_mapping=None if compact or outer is None else outer.slot_mapping,
                 is_padding=padding,
             ):
                 context = get_forward_context()
                 # The replay tail continues the outer forward's MoE dispatch order.
-                context.moe_layer_index = outer.moe_layer_index
+                context.moe_layer_index = 0 if outer is None else outer.moe_layer_index
                 replay_mask = context.additional_kwargs.get("mc2_mask")
                 if replay_mask is not None:
                     replay_mask[self.num_actual_tokens :].fill_(False)
                     # Preserve masked rows in untrimmed batches as well as the
                     # new suffix padding. MC2 masks use the pre-SP layout.
-                    if self.layers.sequence_parallel and not compact and outer.is_padding is not None:
+                    if (
+                        self.layers.sequence_parallel
+                        and not compact
+                        and outer is not None
+                        and outer.is_padding is not None
+                    ):
                         full_padding = tensor_model_parallel_all_gather(padding, dim=0)
                     assert full_padding is not None
                     replay_mask[: self.num_tokens].logical_and_(~full_padding)

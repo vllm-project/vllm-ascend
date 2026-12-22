@@ -30,6 +30,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
@@ -197,6 +198,7 @@ class AscendModelState(DefaultModelState):
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
         if self.decoder_replay is None:
             return
+        self._initialize_replay_trim_threshold(self.decoder_replay)
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         max_capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
         capacity = max(self.max_num_tokens, max_capture)
@@ -221,6 +223,221 @@ class AscendModelState(DefaultModelState):
         self._decoder_replay_counts: torch.Tensor | None = None
         self._decoder_replay_counts_device: torch.Tensor | None = None
         self.prompt_logprobs_worker = None
+
+    def _initialize_replay_trim_threshold(self, layers: "AscendDecoderReplayLayers") -> None:
+        """Let PIECEWISE model graphs this wide break out to the replay batch.
+
+        Only breakable capture has a graph break, and only a break lets the tail
+        run at a token count the graph was not captured at. The threshold has to
+        clear the replay window, or the replay batch is the batch it trims.
+
+        Prefill context parallelism is excluded: it rewrites
+        `num_tokens_after_padding` from the global request count and the
+        uniform token count, so it no longer follows the graph's
+        `batch_descriptor.num_tokens`. The break decision reads that descriptor
+        at capture and the padded count at run time, so under PCP the two could
+        disagree about breaking out.
+
+        Data parallelism is excluded too: a replay graph is captured at its
+        bucket width, while the token counts shared across DP ranks still hold
+        the unpadded replay width. Agreeing on a bucket across ranks is not
+        implemented, so DP keeps the pre-existing eager replay behavior.
+
+        Expert parallel MoE is gated when the MoE communication selector would
+        pick AlltoAllV for the widest captured width: its dynamic dispatch
+        synchronizes on the host and cannot run inside an ACL graph replay.
+        Asking `select_moe_comm_method` for that width uses the real MC2
+        capacity and the current hardware policy, rather than a bare
+        `512 * tp` ceiling; MC2, Fused MC2 and AllGather remain graph-safe.
+        `enable_expert_parallel` is checked on its own because DP=1 does not
+        mean there is no EP MoE.
+
+        An Engram lookup producer that cannot be captured would be read stale by
+        a PIECEWISE replay, so those configurations are excluded too.
+
+        The replay graph captures an `input_ids` buffer; a None input id is not
+        equivalent to a zero-filled one for token-id based routing. The runner
+        only keeps raw input ids on non-first PP ranks (and when inputs_embeds
+        are supplied) when the model declares `requires_raw_input_tokens`, so
+        require that declaration instead of restricting PP to the first rank.
+
+        Vision models on MegaMoE pass an extra per-token image token mask to the
+        replay layers, so their steps have five inputs and the four-input replay
+        graphs never run. PIECEWISE trimming and the dedicated replay graphs are
+        disabled for those configurations, while the existing eager bounded
+        replay path is preserved.
+        """
+        from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
+        from vllm_ascend.models.deepseek_v41.decoder_replay_layers import supports_replay_graph_mode
+
+        compilation = self.vllm_config.compilation_config
+        parallel = self.vllm_config.parallel_config
+        model = getattr(self, "model", None)
+        # The state holds the outer CausalLM wrapper; `has_engram` and
+        # `can_capture_engram_producer` live on its inner model. The wrapper only
+        # exposes `supports_engram_graph_producer`, which is also False when
+        # Engram is absent, so read the inner model's attributes.
+        inner_model = getattr(model, "model", model)
+        has_engram = bool(getattr(inner_model, "has_engram", False))
+        can_capture_engram = getattr(inner_model, "can_capture_engram_producer", None)
+        if can_capture_engram is not None:
+            engram_capturable = bool(can_capture_engram())
+        else:
+            engram_capturable = bool(getattr(model, "supports_engram_graph_producer", False))
+        engram_uncapturable = has_engram and not engram_capturable
+        max_capture = getattr(compilation, "max_cudagraph_capture_size", 0)
+        configured_replay = getattr(compilation, "decoder_replay_cudagraph_capture_sizes", None)
+        if configured_replay:
+            max_replay = max(configured_replay)
+        else:
+            scheduler = getattr(self.vllm_config, "scheduler_config", None)
+            max_replay = min(
+                max_capture,
+                getattr(scheduler, "max_num_batched_tokens", 0),
+                getattr(self, "max_num_reqs", 0) * layers.window,
+            )
+        captured_width = max(max_capture, max_replay)
+        ep_capture_unsafe = False
+        if getattr(parallel, "enable_expert_parallel", False):
+            comm_type = select_moe_comm_method(captured_width, self.vllm_config)
+            ep_capture_unsafe = comm_type is None or comm_type == MoECommType.ALLTOALL
+        # TODO(#19286): give the EP MoE custom ops a graph break and choose the
+        # communication method from the replay bucket width, then drop the
+        # AlltoAllV/None gate.
+        # TODO: agree on a replay bucket across DP ranks (upstream's
+        # _agree_across_dp flow) before enabling the feature under DP.
+        # TODO(#19286): refresh Engram lookup inputs before a PIECEWISE replay so
+        # an uncapturable lookup producer does not disable the feature.
+        if (
+            not compilation.cudagraph_decoder_replay
+            or not compilation.cudagraph_mode.has_piecewise_cudagraphs()
+            or not supports_replay_graph_mode(compilation)
+            or parallel.prefill_context_parallel_size > 1
+            or parallel.data_parallel_size > 1
+            or ep_capture_unsafe
+            or engram_uncapturable
+            or getattr(layers, "image_token_mask_replay", False)
+            or not bool(getattr(model, "requires_raw_input_tokens", False))
+            or self.vllm_config.lora_config is not None
+            or self.vllm_config.model_config.enable_prompt_embeds
+        ):
+            return
+        # TODO: measure a per-hardware default for decoder_replay_trim_threshold
+        # (A3/A5 and deployment shapes); upstream's default is 768.
+        threshold = compilation.decoder_replay_trim_threshold
+        if threshold is None:
+            return
+        if threshold <= layers.window:
+            raise ValueError(
+                f"decoder_replay_trim_threshold must exceed the replay window of {layers.window} "
+                "tokens: smaller graphs have nothing to trim"
+            )
+        layers.trim_threshold = threshold
+        logger.info_once(
+            "Decoder bounded replay trims PIECEWISE graphs of %d tokens or more.",
+            threshold,
+        )
+
+    def capture_inner_cudagraphs(
+        self,
+        input_buffers,
+        block_tables,
+        attn_groups,
+        kv_cache_config,
+        stream=None,
+    ) -> None:
+        """Capture the replay tail's per-bucket ACL graphs.
+
+        Runs after the model graphs are captured, on their capture stream, so a
+        replay graph shares the graph pool's free blocks the way the break that
+        calls it expects.
+        """
+        from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import (
+            DecoderReplayAclGraphManager,
+            replay_capture_sizes,
+        )
+        from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, replay_tp_pad
+
+        state = getattr(self, "decoder_replay_state", None)
+        if state is None or state.layers is None:
+            # The base model state replays through `_prepare_decoder_replay`,
+            # which has no captured replay batch to record yet.
+            return
+        layers = state.layers
+        if layers.trim_threshold is None:
+            return
+        if getattr(layers, "image_token_mask_replay", False):
+            # The replay layers take a fifth input for these steps, so the
+            # four-input replay graphs cannot run. Skip the capture instead of
+            # preparing graph buckets the eager break will not replay.
+            logger.info_once(
+                "Ascend decoder replay graphs are disabled: the model passes an image token mask to the replay layers."
+            )
+            return
+        compilation = self.vllm_config.compilation_config
+        sizes = replay_capture_sizes(
+            window=layers.window,
+            max_num_seqs=self.max_num_reqs,
+            max_num_batched_tokens=self.vllm_config.scheduler_config.max_num_batched_tokens,
+            max_cudagraph_capture_size=compilation.max_cudagraph_capture_size,
+            configured=compilation.decoder_replay_cudagraph_capture_sizes,
+            tp_pad=replay_tp_pad(self.vllm_config),
+        )
+        if not sizes:
+            return
+        # A PIECEWISE break only happens in token-keyed (prefill/mixed) graphs, so
+        # the widest graph that can break is the largest prefill capture size.
+        # The global max may belong to the FULL decode graphs when prefill and
+        # decode have separate capture ranges.
+        max_prefill_capture = getattr(compilation, "max_prefill_cudagraph_capture_tokens", None)
+        if max_prefill_capture is None:
+            prefill_sizes = getattr(compilation, "prefill_cudagraph_capture_token_sizes", None)
+            if prefill_sizes is not None:
+                max_prefill_capture = max(prefill_sizes) if prefill_sizes else 0
+            else:
+                max_prefill_capture = compilation.max_cudagraph_capture_size
+        if (
+            max_prefill_capture < layers.trim_threshold
+            and self.vllm_config.scheduler_config.max_num_batched_tokens <= max_prefill_capture
+        ):
+            # No PIECEWISE graph reaches the break threshold and every batch that
+            # can be trimmed (a prefill or mixed batch) fits a captured graph, so
+            # neither a break nor an eager replay batch can select these graphs;
+            # skip the capture instead of paying for graphs that are never used.
+            # Keep the graphs when eager prefill steps can exceed the prefill
+            # capture range: those steps replay them regardless of the threshold,
+            # so a threshold-only "off" configuration still uses the inner graphs
+            # for eager prefills.
+            logger.info_once(
+                "Decoder bounded replay: no captured prefill graph (%d tokens) reaches the trim threshold (%d)",
+                max_prefill_capture,
+                layers.trim_threshold,
+            )
+            return
+        manager = DecoderReplayAclGraphManager(
+            self.vllm_config,
+            self.device,
+            layers,
+            sizes,
+            ids_dtype=input_buffers.input_ids.dtype,
+        )
+
+        def prepare(bucket: int):
+            num_reqs = min(bucket, self.max_num_reqs)
+            batch = AscendInputBatch.make_dummy(num_reqs, bucket, input_buffers)
+            inputs = DecoderReplayInputs(
+                batch,
+                block_tables.get_dummy_block_tables(num_reqs),
+                block_tables.get_dummy_slot_mappings(bucket),
+                attn_groups,
+                torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
+            )
+            state.prepare_capture(inputs, bucket)
+            return state.forward_context(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+
+        manager.capture(prepare, stream)
+        state.graphs = manager
+        logger.info_once("Captured decoder replay ACL graphs for buckets %s.", tuple(sizes))
 
     def _initialize_decoder_replay_metadata(self, attn_groups, kv_cache_config) -> None:
         from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -265,18 +482,27 @@ class AscendModelState(DefaultModelState):
         if layers is None:
             return
         layers.rows = layers.context_factory = None
+        layers.num_padded_rows = None
         if self.vllm_config.parallel_config.data_parallel_size > 1 and should_skip_allreduce_across_dp_group(
             self.vllm_config
         ):
             return
         if not self._decoder_replay_builders:
             self._initialize_decoder_replay_metadata(attn_groups, kv_cache_config)
-        if cudagraph_mode != CUDAGraphMode.NONE or getattr(input_batch, "is_dummy", False):
+        # A PIECEWISE model graph this wide breaks out of its capture to run the
+        # layers here, at the trimmed token count. Captures keep the batch whole:
+        # the graph is sized on it, and the break runs its eager body at replay.
+        force_replay_batch = (
+            cudagraph_mode == CUDAGraphMode.PIECEWISE
+            and layers.trim_threshold is not None
+            and input_batch.num_tokens_after_padding >= layers.trim_threshold
+        )
+        if not force_replay_batch and (cudagraph_mode != CUDAGraphMode.NONE or getattr(input_batch, "is_dummy", False)):
             return
 
         common_by_group = self._decoder_replay_common_metadata
         real_batch = input_batch.num_reqs > 0 and bool(common_by_group)
-        trims = False
+        trims = force_replay_batch
         kept_lens: npt.NDArray[np.int32] = np.empty(0, dtype=np.int32)
         self._decoder_replay_num_actual_tokens = input_batch.num_tokens
         if real_batch:
@@ -289,7 +515,7 @@ class AscendModelState(DefaultModelState):
                 keep_rows = worker.uses_prompt_logprobs[input_batch.idx_mapping_np[:num_reqs]]
             prefills = input_batch.is_prefilling_np[:num_reqs]
             kept_lens = np.where(prefills & ~keep_rows, np.minimum(query_lens, layers.window), query_lens)
-            trims = bool((kept_lens < query_lens).any())
+            trims = force_replay_batch or bool((kept_lens < query_lens).any())
             self._decoder_replay_num_actual_tokens = int(kept_lens.sum())
             kept_offsets = self._decoder_replay_offsets.np[: num_reqs + 1]
             kept_offsets[0] = 0
@@ -316,6 +542,9 @@ class AscendModelState(DefaultModelState):
             self._decoder_replay_metadata = self._build_decoder_replay_metadata(input_batch, kept_lens)
         else:
             num_tokens = input_batch.num_tokens_after_padding
+            # The padded batch is what this forward runs, so the replay width
+            # has to match it, not the unpadded scheduled token count.
+            self._decoder_replay_num_tokens = num_tokens
             torch.arange(num_tokens, out=self._decoder_replay_rows[:num_tokens])
             self._decoder_replay_rows[num_tokens : self._decoder_replay_num_tokens].zero_()
             self._decoder_replay_metadata = self.attn_metadata

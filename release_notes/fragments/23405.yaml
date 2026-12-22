@@ -1,0 +1,16 @@
+pr: 23405
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 decoder replay layers now run in their own ACL graphs, and
+      PIECEWISE prefill graphs of at least `decoder_replay_trim_threshold` tokens
+      (default 768) execute them on each request's trailing sliding window instead
+      of the whole batch. Enable it with breakable ACL graph capture
+      (`VLLM_USE_BREAKABLE_CUDAGRAPH=1`); it stays off under data parallelism,
+      LoRA, prompt embeddings and AlltoAllV expert-parallel MoE. On 8 x
+      Ascend910B3 at TP=8, EP=8, captured PIECEWISE prefill at 2048-token width
+      gained 18% (1790-token prompt) and 27% (4 x 482-token prompts) throughput
+      with `decoder_replay_trim_threshold=2048`, while active breaks on
+      512/1024-token graphs measured 8-13% slower, so choose the threshold for
+      the deployment's capture sizes.
+    model: deepseek-v4.1

@@ -289,6 +289,8 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     if _mc2_tokens_capacity is not None:
         return
 
+    # TODO(#19286): size the MC2 capacity from the replay decode batch so wider
+    # PIECEWISE capture sizes do not trip the MoE dispatch profile tiling.
     ascend_config = get_ascend_config()
     use_mega_moe = use_cann_megamoe(vllm_config)
 

@@ -85,6 +85,12 @@ class EngramModelState(AscendModelState):
         # Engram uses the model-specific replay state instead of preparing
         # a second replay batch in AscendModelState.
         self.decoder_replay = None
+        # Engram replaces where the replay batch is prepared, not the trim gate:
+        # `DecoderReplayState.prepare` prepares the batch for a PIECEWISE graph that
+        # breaks out, and the layers still need the threshold that decides it.
+        layers = getattr(self.model, "decoder_replay_layers", None)
+        if layers is not None:
+            self._initialize_replay_trim_threshold(layers)
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
@@ -174,8 +180,24 @@ class EngramModelState(AscendModelState):
             0,
         ).astype(np.int32)
         has_replay = bool(replay_np.any())
+        # A PIECEWISE break rebuilds the decoder replay metadata from the device
+        # replay_start buffer, so it has to carry this step's boundaries even
+        # when no request replays from the prefix cache: the buffer may still
+        # hold a previous step's replay_start for the same request slot. Only a
+        # graph that actually breaks out reads that metadata; smaller graphs and
+        # configurations whose replay optimization is gated off need no upload.
+        replay_layers = getattr(self.decoder_replay_state, "layers", None)
+        breaks_out = (
+            cudagraph_mode == CUDAGraphMode.PIECEWISE
+            and replay_layers is not None
+            and replay_layers.graph_uses_replay_batch(input_batch.num_tokens_after_padding)
+        )
         needs_decoder_replay_upload = self.decoder_replay_state is not None and (
-            self.decoder_replay_state.slots is None or (cudagraph_mode == CUDAGraphMode.NONE and not for_capture)
+            self.decoder_replay_state.slots is None
+            or (
+                not for_capture
+                and (cudagraph_mode == CUDAGraphMode.NONE or (cudagraph_mode == CUDAGraphMode.PIECEWISE and breaks_out))
+            )
         )
         replay_start = None
         if has_replay or needs_decoder_replay_upload:
