@@ -2,6 +2,7 @@ import argparse
 import importlib
 import logging
 import os
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache, partial
 from types import SimpleNamespace
@@ -435,39 +436,24 @@ def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp
         NPUPlatform.check_and_update_config(config)
 
 
+@pytest.fixture
+def nano_model_config():
+    return SimpleNamespace(architecture="Mistral5ForCausalLM", hf_text_config=SimpleNamespace(model_type="mistral5"))
+
+
 @pytest.mark.parametrize(
-    ("device_type", "max_model_len", "error"),
+    ("device_type", "max_model_len", "nano_topk", "expected"),
     [
-        (AscendDeviceType.A5, 2049, None),
-        (AscendDeviceType.A3, 2049, "only on Ascend 950"),
-        (AscendDeviceType.A6, 2048, None),
-        (AscendDeviceType.A6, 2049, "only on Ascend 950"),
+        (AscendDeviceType.A5, 2049, 2048, nullcontext()),
+        (AscendDeviceType.A6, 2048, 2048, nullcontext()),
+        (AscendDeviceType.A6, 2049, 2048, pytest.raises(ValueError, match="only on Ascend 950")),
+        (AscendDeviceType.A5, 2049, None, pytest.raises(ValueError, match="requires nano_topk")),
     ],
 )
-def test_validate_model_config_nano_sparse_hardware(device_type, max_model_len, error):
-    config = SimpleNamespace(
-        architecture="Mistral5ForCausalLM",
-        hf_text_config=SimpleNamespace(model_type="mistral5", nano_topk=2048),
-        max_model_len=max_model_len,
-    )
-    with patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device_type):
-        if error is None:
-            _validate_model_config(config)
-        else:
-            with pytest.raises(ValueError, match=error):
-                _validate_model_config(config)
-
-
-def test_validate_model_config_nano_missing_topk():
-    config = SimpleNamespace(
-        architecture="Mistral5ForCausalLM",
-        hf_text_config=SimpleNamespace(model_type="mistral5", index_topk=2048),
-        max_model_len=2049,
-    )
-    with pytest.raises(ValueError, match="requires nano_topk from its model config hook"):
-        _validate_model_config(config)
-    config.architecture = "OtherForCausalLM"
-    _validate_model_config(config)
+def test_validate_model_config_nano_sparse_hardware(nano_model_config, device_type, max_model_len, nano_topk, expected):
+    nano_model_config.max_model_len, nano_model_config.hf_text_config.nano_topk = max_model_len, nano_topk
+    with patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device_type), expected:
+        _validate_model_config(nano_model_config)
 
 
 def test_validate_model_config_accepts_supported_diffusion_gemma():

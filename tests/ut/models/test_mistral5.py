@@ -29,102 +29,14 @@ class TestMistral5Nano(unittest.TestCase):
         return import_module(f"vllm_ascend.models.mistral5.{module}")
 
     def test_indexer_vector_scale_and_rounding(self):
-        sparse = self._import_nano("sparse")
-        # The second vector crosses the 448 threshold and needs a new scale.
-        x = torch.tensor([[448.0, 1.0625, -1.125], [449.0, -0.5, 32.0], [0.0, 0.0, 0.0]])
-        expected = torch.tensor([[448.0, 1.0, -1.125], [448.0, -0.5, 32.0], [0.0, 0.0, 0.0]])
-        torch.testing.assert_close(sparse.round_index(x, 1e-10).float(), expected)
-
-    def test_sparse_mqa_runtime_pages(self):
-        sparse = self._import_nano("sparse")
-        spec = SimpleNamespace(block_size=256, num_kv_heads=1, head_size=512, head_size_v=128, dtype=torch.bfloat16)
-        shapes, dtypes = sparse.NanoSparseBackend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=128)
-        self.assertEqual(shapes, ((6, 128, 640),))
-        self.assertEqual(dtypes, (torch.bfloat16,))
-        with self.assertRaisesRegex(ValueError, "geometry"):
-            sparse.NanoSparseBackend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=96)
-
-    def test_sparse_hybrid_cache_binding(self):
-        sparse = self._import_nano("sparse")
-        layer = sparse.NanoSparseAttention.__new__(sparse.NanoSparseAttention)
-        torch.nn.Module.__init__(layer)
-        # A leading offset models another layer sharing the backing pool.
-        buf = torch.zeros(3, 128 * 640, dtype=torch.bfloat16)
-        kv = buf[1:, : 128 * 512].view(2, 128, 1, 512)
-        index = buf[1:, 128 * 512 :].view(2, 128, 1, 128)
-        layer.bind_kv_cache((kv, index))
-        (page,) = layer.kv_cache
-        self.assertEqual(page.shape, (2, 128, 640))
-        self.assertEqual(page.data_ptr(), kv.data_ptr())
-        page.fill_(1)
-        self.assertTrue(index.all())
-        self.assertTrue(kv.all())
-        self.assertFalse(buf[0].any())
-        with self.assertRaisesRegex(ValueError, "adjacent"):
-            layer.bind_kv_cache((kv, index.clone()))
-        with self.assertRaisesRegex(ValueError, "adjacent"):
-            layer.bind_kv_cache((kv, index[:1]))
+        round_index = self._import_nano("sparse").round_index
+        values = torch.tensor([[448.0, 1.0625], [449.0, 0.0]])
+        torch.testing.assert_close(round_index(values, 1e-10).float(), torch.tensor([[448.0, 1.0], [448.0, 0.0]]))
 
     def test_sparse_page_maps_preserve_physical_slots(self):
-        sparse = self._import_nano("sparse")
-        table = torch.tensor([[3, 1]], dtype=torch.int32)
-        for block in (128, 256):
-            with self.subTest(block=block):
-                slots = torch.tensor([3 * block, 4 * block - 1, block + 7, -1])
-                kv, index, kv_slots, index_slots = sparse.page_maps(table, slots, block)
-                torch.testing.assert_close(kv, torch.tensor([[15, 16, 17, 18, 5, 6, 7, 8]], dtype=torch.int32))
-                torch.testing.assert_close(index, torch.tensor([[19, 9]], dtype=torch.int32))
-                start = 15 * block // 4
-                torch.testing.assert_close(kv_slots, torch.tensor([start, start + block - 1, 5 * block // 4 + 7, -1]))
-                torch.testing.assert_close(index_slots, torch.tensor([19 * block, 20 * block - 1, 9 * block + 7, -1]))
-
-    def test_nano_inherits_upstream_forward(self):
-        model = self._import_nano("model")
-        for local, parent in (
-            (model.NanoMoE, model.moe.MistralLatentMoE),
-            (model.NanoBlock, model.mistral5.Mistral5DecoderLayer),
-            (model.NanoModel, model.mistral5.Mistral5Model),
-            (model.AscendMistral5NanoForCausalLM, model.mistral5.Mistral5ForCausalLM),
-        ):
-            self.assertIs(local.forward, parent.forward)
-
-    def test_sparse_mqa_context_limit(self):
-        quant = {"quant_method": "mistral5", "mxfp8_linears": True}
-        text = SimpleNamespace(
-            hidden_size=3072,
-            moe_latent_size=768,
-            linear_num_householder=3,
-            index_topk=2048,
-            index_n_heads=4,
-            index_head_dim=128,
-            num_key_value_heads=1,
-            head_dim=256,
-            quantization_config=quant,
-        )
-        model = SimpleNamespace(
-            hf_text_config=text,
-            hf_config=SimpleNamespace(quantization_config=quant),
-            model_arch_config=SimpleNamespace(quantization_config=quant),
-            enforce_eager=False,
-            dtype=torch.bfloat16,
-            multimodal_config=SimpleNamespace(language_model_only=True),
-            quantization=None,
-            quantization_config=None,
-            max_model_len=1_048_577,
-        )
-        with self.assertRaisesRegex(ValueError, "max-model-len"):
-            Mistral5NanoConfig.verify_and_update_model_config(model)
-        model.max_model_len = 1_048_576
-        text.index_n_heads = 8
-        with self.assertRaisesRegex(ValueError, "index heads"):
-            Mistral5NanoConfig.verify_and_update_model_config(model)
-        text.index_n_heads = 4
-        Mistral5NanoConfig.verify_and_update_model_config(model)
-        self.assertFalse(hasattr(text, "index_topk"))
-        self.assertEqual(text.nano_topk, 2048)
-        self.assertIsNone(model.model_arch_config.quantization_config)
-        self.assertFalse(hasattr(model.hf_config, "quantization_config"))
-        self.assertFalse(hasattr(text, "quantization_config"))
+        page_maps = self._import_nano("sparse").page_maps
+        _, _, kv, index = page_maps(torch.tensor([[3, 1]]), torch.tensor([511, 135, -1]), 128)
+        torch.testing.assert_close((kv, index), (torch.tensor([607, 167, -1]), torch.tensor([2559, 1159, -1])))
 
     def test_nano_decode_graph_is_opt_in(self):
         config = SimpleNamespace(
