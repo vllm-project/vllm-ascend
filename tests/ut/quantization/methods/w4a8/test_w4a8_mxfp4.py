@@ -179,6 +179,71 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                 self.scheme.validate_weight_shapes(layer, 320)
                 self.scheme.validate_weight_shapes(layer, 2304)
 
+    def test_validate_weight_shapes_allows_dsv41_tp_fused_mlp_unpadded(self):
+        def _make_layer(
+            *,
+            hidden_size: int = 5120,
+            num_experts: int = 384,
+            ep_size: int = 1,
+            tp_size: int = 8,
+            activation: MoEActivation = MoEActivation.SILU,
+            deepgemm_mega_moe: bool = False,
+            apply_router_weight_on_input: bool = False,
+        ):
+            layer = nn.Module()
+            layer.hidden_size = hidden_size
+            layer.activation = activation
+            layer.apply_router_weight_on_input = apply_router_weight_on_input
+            layer.moe_config = SimpleNamespace(
+                hidden_dim=hidden_size,
+                num_experts=num_experts,
+                ep_size=ep_size,
+                tp_size=tp_size,
+                activation=activation,
+                deepgemm_mega_moe=deepgemm_mega_moe,
+                moe_parallel_config=SimpleNamespace(ep_size=ep_size, tp_size=tp_size),
+            )
+            return layer
+
+        self.scheme.group_size = 32
+        self.scheme.use_expert_weight_list = False
+
+        with (
+            patch("vllm_ascend.ops.fused_moe.tp_moe_fused_mlp.is_deepseek_v41_vllm_config", return_value=True),
+            patch("vllm_ascend.ops.fused_moe.tp_moe_fused_mlp._has_tp_fused_mlp_op", return_value=True),
+            patch("vllm_ascend.ops.fused_moe.tp_moe_fused_mlp._check_vllm_config_eligible", return_value=True),
+        ):
+            # Target (E=384) and Drafter (E=128) unpadded I=288 are allowed.
+            self.scheme.validate_weight_shapes(_make_layer(num_experts=384), 288)
+            self.scheme.validate_weight_shapes(_make_layer(num_experts=128), 288)
+
+            # SiTU, EP>1, unsupported width, EPLB, or unavailable op must still reject.
+            with self.assertRaises(ValueError):
+                self.scheme.validate_weight_shapes(_make_layer(activation=MoEActivation.SITU), 288)
+            with self.assertRaises(ValueError):
+                self.scheme.validate_weight_shapes(_make_layer(ep_size=8, tp_size=1), 288)
+            with self.assertRaises(ValueError):
+                self.scheme.validate_weight_shapes(_make_layer(), 296)
+            with (
+                patch("vllm_ascend.ops.fused_moe.tp_moe_fused_mlp._has_tp_fused_mlp_op", return_value=False),
+                self.assertRaises(ValueError),
+            ):
+                self.scheme.validate_weight_shapes(_make_layer(), 288)
+
+            self.scheme.use_expert_weight_list = True
+            with self.assertRaises(ValueError):
+                self.scheme.validate_weight_shapes(_make_layer(), 288)
+            self.scheme.use_expert_weight_list = False
+
+        # Non-DSV4.1 models must still reject I=288.
+        with (
+            patch("vllm_ascend.ops.fused_moe.tp_moe_fused_mlp.is_deepseek_v41_vllm_config", return_value=False),
+            patch("vllm_ascend.ops.fused_moe.tp_moe_fused_mlp._has_tp_fused_mlp_op", return_value=True),
+            patch("vllm_ascend.ops.fused_moe.tp_moe_fused_mlp._check_vllm_config_eligible", return_value=True),
+            self.assertRaises(ValueError),
+        ):
+            self.scheme.validate_weight_shapes(_make_layer(), 288)
+
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True

@@ -34,6 +34,11 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
     EplbExpertTensorList,
 )
+from vllm_ascend.ops.fused_moe.tp_moe_fused_mlp import (
+    can_allow_unpadded_tp_fused_mlp_for_layer,
+    can_use_tp_fused_mlp_for_layer,
+    prepare_tp_fused_mlp_weights,
+)
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
 from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
@@ -190,7 +195,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         # With 32-channel MXFP groups, routed GMM2 requires a reduction width
         # divisible by 64. Both SILU and SiTU feed this down projection.
+        # DeepSeek-V4.1 pure-TP MoE (I=288) is handled by the fused Ascend C
+        # tp_moe_fused_mlp kernel without 64-alignment padding.
         if self.group_size == 32 and intermediate_size_per_partition % 64:
+            if not self.use_expert_weight_list:
+                if can_allow_unpadded_tp_fused_mlp_for_layer(layer, self.quant_type, intermediate_size_per_partition):
+                    return
             raise ValueError(
                 "W4A8-MXFP4 routed expert kernels require the per-rank intermediate size "
                 f"to be divisible by 64 for group size 32, but got {intermediate_size_per_partition}. "
@@ -361,6 +371,11 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
         self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
+        if not self.use_expert_weight_list:
+            if can_use_tp_fused_mlp_for_layer(layer, self.quant_type):
+                prepare_tp_fused_mlp_weights(layer)
+                layer._mxfp4_transformed = True
+                return
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
                 "w13_weight": tuple(layer.w13_weight.data.shape),

@@ -170,6 +170,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [msa/msa_m3_index_postprocess.py](msa/msa_m3_index_postprocess.py) | Model sparse attention |
 | [msa/msa_m3_index_topk.py](msa/msa_m3_index_topk.py) | MiniMax-M3 A5 sparse-attention Triton fallback |
 | [msa/remap_index_slots.py](msa/remap_index_slots.py) | [Owner-local Index K slots](docs/remap_index_slots.md) |
+| [moe_init_routing_triton.py](moe_init_routing_triton.py) | DeepSeek-V4.1 small-batch pure-TP MoE routing and unpermute; [operator documentation](docs/moe_init_routing_triton.md) |
 | [mul_add.py](mul_add.py) | Model/attention primitive or shared utility |
 | [muls_add.py](muls_add.py) | Model/attention primitive or shared utility |
 | [mxfp_k_scale.py](mxfp_k_scale.py) | Model/attention primitive or shared utility |

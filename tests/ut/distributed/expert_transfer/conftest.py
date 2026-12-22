@@ -95,6 +95,8 @@ def expert_factory(load_hook_class, monkeypatch):
                 ),
                 "is_internal_npu_format": lambda _: False,
                 "can_use_gmm_swiglu_oai_mx_quant": lambda *a, **k: False,
+                "can_use_tp_fused_mlp_for_layer": lambda *a, **k: False,
+                "prepare_tp_fused_mlp_weights": lambda *a, **k: None,
             },
             helpers={"_process_batched_weights", "_is_situ", "_w13_cast_spec"},
         )()

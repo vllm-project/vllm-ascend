@@ -212,18 +212,46 @@ def dsv4_skips_indexer_topk(config: Any, layer_idx: int, pp_start_layer: int | N
     return skip_topk
 
 
-def is_deepseek_v41(hf_config: Any) -> bool:
+def is_deepseek_v41(hf_config: Any, *, _depth: int = 0) -> bool:
     """Identify the released V4.1 config at the model boundary."""
+    if hf_config is None or _depth > 2:
+        return False
     model_types = ("deepseek_v41", "deepseek_v41_text")
     if isinstance(hf_config, dict):
-        return hf_config.get("model_type") in model_types or is_deepseek_v41(hf_config.get("text_config"))
+        return hf_config.get("model_type") in model_types or is_deepseek_v41(
+            hf_config.get("text_config"), _depth=_depth + 1
+        )
     # SpeculativeConfig may overwrite the instance model_type for DSpark.
     # The upstream flattened config class still identifies the V4.1 checkpoint.
+    text_config = getattr(hf_config, "text_config", None)
     return (
         getattr(type(hf_config), "model_type", None) in model_types
         or getattr(hf_config, "model_type", None) in model_types
-        or (getattr(hf_config, "text_config", None) is not None and is_deepseek_v41(hf_config.text_config))
+        or (
+            text_config is not None and text_config is not hf_config and is_deepseek_v41(text_config, _depth=_depth + 1)
+        )
     )
+
+
+def resolve_target_model_config(vllm_config: Any) -> Any:
+    """Return the target model config, including inside draft config contexts."""
+    model_config = getattr(vllm_config, "model_config", None)
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is not None:
+        draft_model_config = getattr(spec, "draft_model_config", None)
+        if draft_model_config is not None and model_config is draft_model_config:
+            target_model_config = getattr(spec, "target_model_config", None)
+            if target_model_config is not None:
+                return target_model_config
+    return model_config
+
+
+def is_deepseek_v41_vllm_config(vllm_config: Any) -> bool:
+    """Return True when the given vLLM config targets DeepSeek-V4.1."""
+    model_config = resolve_target_model_config(vllm_config)
+    if model_config is None:
+        return False
+    return any(is_deepseek_v41(getattr(model_config, attr, None)) for attr in ("hf_text_config", "hf_config"))
 
 
 def normalize_deepseek_v41_config(hf_config: Any) -> Any:
