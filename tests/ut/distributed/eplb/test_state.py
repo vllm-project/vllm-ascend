@@ -671,7 +671,7 @@ def test_sync_step_restarts_interval_after_last_commit(paced_sync, log_stats, in
     target = state.model_states["target"]
     state.expert_rearrangement_step_interval = interval
     state.expert_rearrangement_step = interval - 1
-    state.parallel_config.eplb_config = SimpleNamespace(log_balancedness_interval=4)
+    state.parallel_config.eplb_config = SimpleNamespace(rebalance=True, log_balancedness_interval=4)
     monkeypatch.setattr(torch, "Event", MagicMock(return_value=MagicMock(query=lambda: False)))
     state._pending_balancedness = deque()
     state._sync_load_pass = MagicMock(return_value=[target.expert_load_pass])
