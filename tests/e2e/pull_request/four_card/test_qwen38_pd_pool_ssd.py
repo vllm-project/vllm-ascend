@@ -138,9 +138,12 @@ SSD_DRAM_TIER = os.environ.get("QWEN38_PD_SSD_DRAM_TIER", "4GB")
 SSD_PRESSURE_PROMPTS = int(os.environ.get("QWEN38_PD_SSD_PRESSURE_PROMPTS", "12"))
 # Let the offload heartbeat (10s default) drain queued writes to the medium.
 SSD_OFFLOAD_DRAIN_S = float(os.environ.get("QWEN38_PD_SSD_DRAIN_S", "30"))
-# Offload directory: default a per-case tempdir; point QWEN38_PD_SSD_ROOT at a
+# Offload root: defaults to the system tempdir; point QWEN38_PD_SSD_ROOT at a
 # host-visible NVMe mount to inspect what lands on the device. Must be absolute
-# and writable; the connector creates per-rank subdirectories under it.
+# and writable. Each run creates a fresh subdirectory under this root and only
+# that subdirectory is cleaned up, so pre-existing files are never touched and
+# never counted by the SSD byte assertion. The connector creates per-rank
+# subdirectories under the per-run directory.
 SSD_OFFLOAD_ROOT = os.environ.get("QWEN38_PD_SSD_ROOT", "")
 # Mooncake's bucket backend defaults to a 256MiB bucket that fails to persist
 # silently on this stack (SSD tier stays empty, master never records a
@@ -223,8 +226,12 @@ def _build_ssd_pool_config(
     }
     ssd_root: str | None = None
     if contribute:
-        ssd_root = SSD_OFFLOAD_ROOT or os.path.join(tempfile.gettempdir(), f"{case_name}_mooncake_ssd")
-        os.makedirs(ssd_root, exist_ok=True)
+        # Fresh per-run subdirectory under the configured root: cleanup must
+        # only remove what this run created (never the caller's directory),
+        # and stale files must not inflate the tier-3 byte-count assertion.
+        base_root = SSD_OFFLOAD_ROOT or tempfile.gettempdir()
+        os.makedirs(base_root, exist_ok=True)
+        ssd_root = tempfile.mkdtemp(prefix=f"{case_name}_mooncake_ssd_", dir=base_root)
         cfg.update(
             {
                 "global_segment_size": SSD_DRAM_TIER,
@@ -461,8 +468,9 @@ def _leg_ssd(case_name: str):
             contribute=True, master_port=master_port, case_name=f"{case_name}_p"
         )
         d_config, _ = _build_ssd_pool_config(contribute=False, master_port=master_port, case_name=f"{case_name}_d")
-        # The tier-3 directory can hold gigabytes of KV; remove it on exit so
-        # repeated CI runs do not leak disk space.
+        # The tier-3 directory can hold gigabytes of KV; remove only this run's
+        # fresh subdirectory on exit (never the configured root itself) so
+        # repeated CI runs do not leak disk space and caller files stay intact.
         if ssd_root:
             stack.callback(shutil.rmtree, ssd_root, ignore_errors=True)
         pool_p = stack.enter_context(SingleNodeMooncakeManager(p_config, f"{case_name}_p"))
@@ -488,7 +496,7 @@ def _leg_ssd(case_name: str):
 
 
 def _ssd_bytes_on_disk(ssd_root: str) -> int:
-    """Total bytes the connector actually persisted under the offload root."""
+    """Total bytes the connector actually persisted under this run's offload dir."""
     total = 0
     for dirpath, _dirnames, filenames in os.walk(ssd_root):
         for filename in filenames:
