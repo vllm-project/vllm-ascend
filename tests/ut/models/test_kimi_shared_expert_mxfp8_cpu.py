@@ -247,6 +247,15 @@ def test_ineligible_layout_delegates_to_parent(runtime, case):
     expected_weight = weight.T.unsqueeze(0) if case == "_single_group_gmm_nz" else weight.T
     torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
 
+    if case == "k_lt_n":
+        # The parent's transpose makes the weight look eligible for NK on a second call.
+        scale = layer.weight_scale.detach().clone()
+        method.process_weights_after_loading(layer)
+        assert not layer._mxfp8_shared_nk_nz_layout
+        runtime.npu.npu_format_cast.assert_called_once()
+        torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
+        torch.testing.assert_close(layer.weight_scale, scale)
+
 
 @pytest.mark.parametrize("k", [160, 256])
 def test_shared_nk_restore_and_reload(runtime, k):
@@ -268,17 +277,3 @@ def test_shared_nk_restore_and_reload(runtime, k):
     torch.testing.assert_close(layer.weight.float(), torch.full((k, 128), 2.0))
     new_scale = F.pad(torch.full_like(scale, 23), (0, scale.shape[1] % 2))
     torch.testing.assert_close(layer.weight_scale, new_scale.reshape(128, -1, 2).transpose(0, 1))
-
-
-def test_k_lt_n_processing_is_idempotent(runtime):
-    shared = make_shared(runtime, k=64, n=128)
-    runtime.scope["_configure_shared_expert_mxfp8"](shared)
-    layer = shared.gate_up_proj
-    layer.quant_method.process_weights_after_loading(layer)
-    weight = layer.weight.detach().clone()
-    scale = layer.weight_scale.detach().clone()
-    layer.quant_method.process_weights_after_loading(layer)
-    assert not layer._mxfp8_shared_nk_nz_layout
-    runtime.npu.npu_format_cast.assert_called_once()
-    torch.testing.assert_close(layer.weight.float(), weight.float())
-    torch.testing.assert_close(layer.weight_scale, scale)
