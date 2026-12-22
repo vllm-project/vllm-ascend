@@ -5,4 +5,4 @@ entries:
       PCP and fine-grained tensor parallelism now recognize unnamed input
       embeddings and LM heads with matching vocabulary dimensions. PCP logits
       gathering restores the full vocabulary for compatible tied weights.
-      Incompatible tied PCP layouts are rejected before inference.
+      Incompatible tied PCP or fine-grained TP layouts are rejected before inference.

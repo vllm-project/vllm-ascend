@@ -1107,22 +1107,40 @@ def test_issue26735_tied_head_respects_ambiguous_input_layout(monkeypatch):
     layer = AscendVocabParallelEmbedding(128, 16)
     assert layer.parallel_mode is VocabParallelMode.STANDARD
     for bias in (False, True):
-        with pytest.raises(ValueError, match="Incompatible tied PCP layout"):
+        with pytest.raises(ValueError, match="Incompatible tied vocabulary layouts"):
             AscendParallelLMHead(128, 16, prefix="lm_head", bias=bias).tie_weights(layer)
 
 
-def test_issue26735_fine_grained_unnamed_vocab_roles(monkeypatch):
+@pytest.mark.parametrize(
+    "embed_tp,head_tp,head_rank", [(1, 1, 0), (2, 2, 0), (2, 1, 0), (1, 2, 0), (2, 4, 0), (2, 2, 1)]
+)
+def test_issue26735_fine_grained_tied_vocab_layout(monkeypatch, embed_tp, head_tp, head_rank):
     from vllm_ascend.ops import vocab_parallel_embedding as ops
 
     model = SimpleNamespace(
         get_vocab_size=lambda: 128, get_inputs_embeds_size=lambda: 16, hf_text_config=SimpleNamespace()
     )
     _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED, model_config=model)
-    monkeypatch.setattr(ops, "lmhead_tp_enable", lambda: True)
-    monkeypatch.setattr(ops, "get_lmhead_tp_group", ops.get_embed_tp_group)
+    head_group = SimpleNamespace(world_size=head_tp, rank_in_group=head_rank)
+    monkeypatch.setattr(ops, "embedding_tp_enable", lambda: embed_tp > 1)
+    monkeypatch.setattr(ops, "lmhead_tp_enable", lambda: head_tp > 1)
+    monkeypatch.setattr(ops, "get_lmhead_tp_group", lambda: head_group)
     layer = AscendVocabParallelEmbedding(128, 16)
     head = AscendParallelLMHead(128, 16)
-    assert layer.parallel_mode is head.parallel_mode is VocabParallelMode.FINE_GRAINED
-    assert layer.token_exchange_group is ops.get_embed_tp_group()
+    fine, standard = VocabParallelMode.FINE_GRAINED, VocabParallelMode.STANDARD
+    assert layer.parallel_mode is (fine if embed_tp > 1 else standard)
+    assert head.parallel_mode is (fine if head_tp > 1 else standard)
+    assert layer.tp_size == embed_tp
+    assert head.tp_size == head_tp
     assert head.token_exchange_group is None
-    assert head.shard_indices == layer.shard_indices
+    if embed_tp > 1:
+        assert layer.token_exchange_group is ops.get_embed_tp_group()
+    if embed_tp != head_tp or head_rank != 0:
+        original = head.weight
+        with pytest.raises(ValueError, match="Incompatible tied vocabulary layouts"):
+            head.tie_weights(layer)
+        assert head.weight is original
+    else:
+        assert head.shard_indices == layer.shard_indices
+        head.tie_weights(layer)
+        assert head.weight is layer.weight

@@ -553,15 +553,21 @@ class AscendParallelLMHead(ParallelLMHead):
     def tie_weights(self, embed_tokens: VocabParallelEmbedding):
         # Sharing a weight cannot change the gather plan selected at initialization.
         mode = getattr(embed_tokens, "parallel_mode", None)
-        if VocabParallelMode.PCP_X_TP in (self.parallel_mode, mode):
+        sharded_modes = (VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED)
+        if self.parallel_mode in sharded_modes or mode in sharded_modes:
             if (
                 self.parallel_mode != mode
+                or self.tp_size != embed_tokens.tp_size
+                or self.tp_rank != embed_tokens.tp_rank
                 or self.num_embeddings != embed_tokens.num_embeddings
                 or self.org_vocab_size != embed_tokens.org_vocab_size
                 or self.embedding_dim != embed_tokens.embedding_dim
                 or self.shard_indices != embed_tokens.shard_indices
             ):
-                raise ValueError("Incompatible tied PCP layout. Disable PCP embedding and LM head weight sharding.")
+                raise ValueError(
+                    "Incompatible tied vocabulary layouts. Use matching embedding and LM head "
+                    "sharding modes, TP sizes and vocabulary partitions."
+                )
         return super().tie_weights(embed_tokens)
 
 
