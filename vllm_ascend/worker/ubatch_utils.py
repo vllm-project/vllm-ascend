@@ -3,6 +3,7 @@
 
 import numpy as np
 from vllm.config import VllmConfig
+from vllm.v1.worker.gpu.cudagraph_utils import get_uniform_token_count
 from vllm.v1.worker.ubatch_utils import UBatchSlice, UBatchSlices, check_ubatch_thresholds
 
 from vllm_ascend.ascend_forward_context import MoECommType
@@ -107,6 +108,7 @@ def maybe_create_ubatch_slices(
     num_reqs_padded: int,
     vllm_config: VllmConfig,
     request_level_split: bool = False,
+    uniform_decode: bool = False,
 ) -> tuple[UBatchSlices | None, UBatchSlices | None]:
     if not should_ubatch:
         return None, None
@@ -117,6 +119,21 @@ def maybe_create_ubatch_slices(
         num_ubatches = 2
 
     split_point = int(num_tokens_padded) // num_ubatches
+    # r61: align uniform-decode split to request boundaries. A midpoint split
+    # (248//2 = 124) cuts through request 16 (15*8 = 120), causing cross-UB
+    # requests to be corrupted downstream.
+    if uniform_decode:
+        try:
+            toks = [int(x) for x in np.asarray(num_scheduled_tokens_per_request).reshape(-1).tolist()]
+        except Exception:  # noqa: BLE001
+            toks = []
+        if toks:
+            total = sum(toks)
+            uniform_token_count = get_uniform_token_count(len(toks), total, max(toks))
+            if uniform_token_count:
+                reqs_per_ubatch = total // (uniform_token_count * num_ubatches)
+                if reqs_per_ubatch > 0:
+                    split_point = reqs_per_ubatch * uniform_token_count
     token_split_points = [split_point * i for i in range(1, num_ubatches)]
 
     ubatch_slices = create_ubatch_slices(num_scheduled_tokens_per_request, token_split_points, request_level_split)

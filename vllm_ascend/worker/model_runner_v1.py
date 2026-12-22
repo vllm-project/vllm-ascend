@@ -1929,6 +1929,7 @@ class NPUModelRunner(GPUModelRunner):
                     num_tokens_padded,
                     num_reqs_padded,
                     self.vllm_config,
+                    uniform_decode=bool(getattr(self, "_dbo_uniform_decode_step", False)),
                 )
                 if self.dynamic_eplb:
                     self.update_eplb_heat_collection_status(num_tokens_padded)
@@ -2807,6 +2808,8 @@ class NPUModelRunner(GPUModelRunner):
             if force_uniform_decode is None
             else force_uniform_decode
         )
+        # r61: remember the uniform-decode decision for maybe_create_ubatch_slices
+        self._dbo_uniform_decode_step = bool(uniform_decode)
         # Encoder-decoder models only support CG for decoder_step > 0 (no enc_output
         # is present). Also, chunked-prefill is disabled, so batch are uniform.
         has_encoder_output = self.model_config.is_encoder_decoder and num_encoder_reqs > 0
@@ -3347,6 +3350,7 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens_padded,
             num_reqs_padded,
             self.vllm_config,
+            uniform_decode=bool(getattr(self, "_dbo_uniform_decode_step", False)),
         )
         logger.debug(
             "ubatch_slices: %s, ubatch_slices_padded: %s",

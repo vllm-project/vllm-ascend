@@ -372,6 +372,11 @@ class AscendUBatchWrapper(UBatchWrapper):
                         capture_error = RuntimeError("UBatch capture thread(s) still alive after join timeout")
                     else:
                         sorted_results = [value for position, value in sorted(results)]
+                        if _cap_join:
+                            # r60: UB1's final write runs on self.comm_stream; join it into
+                            # the capture stream before reading per-UB outputs (r59 residual
+                            # NaN sat on UB1's local first row of every rank).
+                            compute_stream.wait_stream(self.comm_stream)
                         result = _cat_ubatch_outputs(sorted_results)
                         if _cap_join:
                             # 取证：EndCapture 前把 UB1 的流 join 回 capture 流
