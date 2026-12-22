@@ -18,6 +18,7 @@ class LoopMaxProposalGraph:
         pool,
         *,
         sampling: bool = False,
+        nucleus: bool = False,
     ):
         self.anchor = torch.zeros(1, dtype=torch.long, device=device)
         self.prefix_length = torch.zeros((), dtype=torch.long, device=device)
@@ -26,6 +27,8 @@ class LoopMaxProposalGraph:
         self.sampling_inputs = (
             (torch.ones(1, device=device), torch.zeros(1, dtype=torch.long, device=device)) if sampling else ()
         )
+        if nucleus:
+            self.sampling_inputs += (torch.full((1,), 0.7, device=device),)
         self.graph = torch.npu.NPUGraph()
         buffers = (self.anchor, self.prefix_length, self.pages, self.stops, *self.sampling_inputs)
         propose(*buffers)
@@ -48,11 +51,11 @@ class LoopMaxProposalGraph:
         return self.output
 
 
-class LoopMaxGreedyProposalGraph(LoopMaxProposalGraph):
+class LoopMaxConditionalProposalGraph(LoopMaxProposalGraph):
     """Separate the refill so a short proposal can skip the second graph."""
 
-    def __init__(self, prepare, refill, page_count, stop_count, device, pool, refill_pool):
-        super().__init__(prepare, page_count, stop_count, device, pool)
+    def __init__(self, prepare, refill, page_count, stop_count, device, pool, refill_pool, *, nucleus=False):
+        super().__init__(prepare, page_count, stop_count, device, pool, sampling=nucleus, nucleus=nucleus)
         _, _, refill_inputs = self.output
         self.refill_graph = torch.npu.NPUGraph()
         # Populate the captured inputs before warming up the second graph.
@@ -62,8 +65,8 @@ class LoopMaxGreedyProposalGraph(LoopMaxProposalGraph):
         with torch.npu.graph(self.refill_graph, pool=refill_pool):
             self.refilled = refill(self.prefix_length, self.pages, *refill_inputs)
 
-    def replay(self, anchor, prefix_length, pages, stops, *, expect_refill=False):
-        first, extend, _ = super().replay(anchor, prefix_length, pages, stops)
+    def replay(self, anchor, prefix_length, pages, stops, *sampling_inputs, expect_refill=False):
+        first, extend, _ = super().replay(anchor, prefix_length, pages, stops, *sampling_inputs)
         if expect_refill:
             self.refill_graph.replay()
             return torch.where(extend, self.refilled, first), True

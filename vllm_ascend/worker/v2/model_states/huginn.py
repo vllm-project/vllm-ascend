@@ -24,6 +24,14 @@ class HuginnModelState(AscendModelState):
         self.mask = torch.zeros(self.max_num_reqs, 1, dtype=torch.bool, device=device)
         self.output_buffer = None
 
+    def custom_sampler(self, sampler):
+        spec = self.vllm_config.speculative_config
+        if is_loopmax(spec) and spec.draft_sample_method == "probabilistic":
+            from ..spec_decode.loopmax.sampler import LoopMaxRejectionSampler
+
+            return sampler, LoopMaxRejectionSampler(sampler, spec, self.device)
+        return super().custom_sampler(sampler)
+
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
         depth = self.config.request_steps(new_req_data.sampling_params)

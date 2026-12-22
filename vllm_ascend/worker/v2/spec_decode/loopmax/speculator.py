@@ -22,6 +22,8 @@ from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.models.huginn import RavenAttention, RavenForCausalLM
 from vllm_ascend.models.huginn_c220 import load_kernels
+from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.gumbel import gumbel_sample
 
 from .config import (
@@ -33,7 +35,7 @@ from .config import (
     use_batch_invariant_verification,
     validate_loopmax_runner,
 )
-from .graph import LoopMaxGreedyProposalGraph, LoopMaxProposalGraph
+from .graph import LoopMaxConditionalProposalGraph, LoopMaxProposalGraph
 from .verification import shallow_extension
 
 if TYPE_CHECKING:
@@ -56,6 +58,16 @@ class LoopMaxRequest:
     stops: tuple[int, ...] | None
     token_limit: int | None
     sampled: bool = False
+    top_p: float = 1.0
+
+
+def _nucleus_logits(logits: torch.Tensor, temperature: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor:
+    scaled = logits.float() / temperature
+    filtered = apply_top_k_top_p(scaled, k=None, p=top_p.expand(logits.shape[0]).contiguous())
+    cutoff = logits.masked_fill(torch.isneginf(filtered), torch.inf).amin(dim=-1, keepdim=True)
+    # Huginn includes every token tied at the cutoff. Keep raw logits for the
+    # sampler and verifier, which both apply the draft temperature themselves.
+    return logits.masked_fill(logits < cutoff, -torch.inf)
 
 
 def load_drafter(
@@ -224,6 +236,8 @@ class LoopMaxSpeculator(BaseSpeculator):
         self.window_offsets = torch.arange(MAX_DRAFT_TOKENS, device=device)
         self.proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
         self.sampled_proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
+        self.nucleus_proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
+        self.nucleus_first_block_graphs: dict[int, LoopMaxProposalGraph] = {}
         self._sampling_cache: DraftLogitsCache | None = None
         self.graph_enabled = False
         self.batch_invariant_verification = use_batch_invariant_verification()
@@ -253,6 +267,8 @@ class LoopMaxSpeculator(BaseSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode) -> None:
         self.proposal_graphs.clear()
         self.sampled_proposal_graphs.clear()
+        self.nucleus_proposal_graphs.clear()
+        self.nucleus_first_block_graphs.clear()
         self.graph_enabled = self.device.type == "npu" and cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
 
     def capture(self) -> None:
@@ -265,10 +281,10 @@ class LoopMaxSpeculator(BaseSpeculator):
         page_counts.append(max_pages)
         pool = torch.npu.graph_pool_handle()
         conditional_refill = self.greedy_draft and self.batch_invariant_verification
-        refill_pool = torch.npu.graph_pool_handle() if conditional_refill else None
+        refill_pool = torch.npu.graph_pool_handle() if conditional_refill or not self.greedy_draft else None
         for count in page_counts:
             if conditional_refill:
-                self.proposal_graphs[count] = LoopMaxGreedyProposalGraph(
+                self.proposal_graphs[count] = LoopMaxConditionalProposalGraph(
                     self._prepare_draft_window,
                     self._refill_draft_window,
                     count,
@@ -285,26 +301,79 @@ class LoopMaxSpeculator(BaseSpeculator):
                 self.sampled_proposal_graphs[count] = LoopMaxProposalGraph(
                     self._sampled_window, count, MAX_GRAPH_STOP_TOKENS, self.device, pool, sampling=True
                 )
+                self.nucleus_first_block_graphs[count] = LoopMaxProposalGraph(
+                    self._nucleus_first_block,
+                    count,
+                    MAX_GRAPH_STOP_TOKENS,
+                    self.device,
+                    pool,
+                    sampling=True,
+                    nucleus=True,
+                )
+                self.nucleus_proposal_graphs[count] = LoopMaxConditionalProposalGraph(
+                    self._prepare_nucleus_window,
+                    self._refill_nucleus_window,
+                    count,
+                    MAX_GRAPH_STOP_TOKENS,
+                    self.device,
+                    pool,
+                    refill_pool,
+                    nucleus=True,
+                )
         logger.info("Captured Huginn LoopMax proposal ACLGraphs for page counts %s", page_counts)
 
-    def _propose_window(self, anchor, prefix_length, pages, stops, *sampling_inputs, req_id=None, expect_refill=False):
-        graphs = self.sampled_proposal_graphs if sampling_inputs else self.proposal_graphs
+    def _propose_window(
+        self,
+        anchor,
+        prefix_length,
+        pages,
+        stops,
+        *sampling_inputs,
+        nucleus=False,
+        first_block_only=False,
+        req_id=None,
+        expect_refill=False,
+    ):
+        if first_block_only:
+            self.short_draft_req_id = req_id
+            graphs = self.nucleus_first_block_graphs
+            proposal_kind = "sampled nucleus "
+        elif nucleus:
+            graphs = self.nucleus_proposal_graphs
+            proposal_kind = "sampled nucleus "
+        elif sampling_inputs:
+            graphs = self.sampled_proposal_graphs
+            proposal_kind = "sampled "
+        else:
+            graphs = self.proposal_graphs
+            proposal_kind = ""
         if graphs and stops.numel() <= MAX_GRAPH_STOP_TOKENS:
             for count, graph in graphs.items():
                 if count >= pages.numel():
                     logger.info_once(
-                        "Replaying Huginn LoopMax %sproposal ACLGraph with %d KV pages",
-                        "sampled " if sampling_inputs else "",
+                        "Replaying Huginn LoopMax %sproposal ACLGraph with %d KV pages%s",
+                        proposal_kind,
                         count,
+                        " (first block only)" if first_block_only else "",
                     )
-                    if isinstance(graph, LoopMaxGreedyProposalGraph):
+                    if isinstance(graph, LoopMaxConditionalProposalGraph):
                         tokens, refilled = graph.replay(
-                            anchor, prefix_length, pages, stops, expect_refill=expect_refill
+                            anchor, prefix_length, pages, stops, *sampling_inputs, expect_refill=expect_refill
                         )
                         if not refilled:
                             self.short_draft_req_id = req_id
                         return tokens
                     return graph.replay(anchor, prefix_length, pages, stops, *sampling_inputs)
+        if first_block_only:
+            return self._nucleus_first_block(anchor, prefix_length, pages, stops, *sampling_inputs)
+        if nucleus:
+            first, extend, refill_inputs = self._prepare_nucleus_window(
+                anchor, prefix_length, pages, stops, *sampling_inputs
+            )
+            if bool(extend):
+                return self._refill_nucleus_window(prefix_length, pages, *refill_inputs)
+            self.short_draft_req_id = req_id
+            return first
         if sampling_inputs:
             return self._sampled_window(anchor, prefix_length, pages, stops, *sampling_inputs)
         return self._draft_window(anchor, prefix_length, pages, stops)
@@ -319,6 +388,8 @@ class LoopMaxSpeculator(BaseSpeculator):
             # A proposal graph captured the previous context limit and page sizes.
             self.proposal_graphs.clear()
             self.sampled_proposal_graphs.clear()
+            self.nucleus_proposal_graphs.clear()
+            self.nucleus_first_block_graphs.clear()
             self.max_context = max_model_len
 
     def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
@@ -343,7 +414,11 @@ class LoopMaxSpeculator(BaseSpeculator):
             if params.max_tokens is not None:
                 token_limit = new_req_data.prompt_len + params.max_tokens
         self.requests[req_index] = LoopMaxRequest(
-            new_req_data.req_id, stops, token_limit, sampled=params is not None and params.temperature > 0
+            new_req_data.req_id,
+            stops,
+            token_limit,
+            sampled=params is not None and params.temperature > 0,
+            top_p=params.top_p if params is not None else 1.0,
         )
 
     def on_requests_finished(self, finished_req_ids: set[str]) -> None:
@@ -459,19 +534,84 @@ class LoopMaxSpeculator(BaseSpeculator):
         extended = self._refill_draft_window(prefix_length, pages, *inputs)
         return torch.where(extend, extended, first)
 
-    def _draw(self, logits, positions, temperature, seed, *, apply_temperature=True):
-        return gumbel_sample(
+    def _draw(self, logits, positions, temperature, seed, *, apply_temperature=True, is_drafting=True):
+        # Ascend's ordinary target sampler draws one categorical threshold.
+        # Using Gumbels here would consume the same seed differently.
+        sample = gumbel_sample if is_drafting else categorical_sample
+        return sample(
             logits,
             torch.zeros_like(positions),
             temperature,
             seed,
             positions,
             apply_temperature=apply_temperature,
-            is_drafting=True,
+            is_drafting=is_drafting,
         )
 
+    def _draw_nucleus(self, logits, positions, temperature, filter_temperature, seed, top_p):
+        filtered = _nucleus_logits(logits, filter_temperature, top_p)
+        # The target keys the draw by the preceding input token's position.
+        return self._draw(filtered, positions, temperature, seed, is_drafting=False)
+
+    def _first_nucleus_tokens(self, anchor, prefix_length, pages, temperature, seed, top_p):
+        filter_temperature = temperature.masked_fill(temperature == 0, 1.0)
+        attention = PrefixAttention(pages, prefix_length, self.heads, self.head_dim)
+        mask_ids = torch.zeros_like(self.offsets[1:])
+        positions = (prefix_length + self.offsets).clamp(max=self.max_context - 1)
+        first_logits = self._run_blocks(
+            torch.cat((anchor, mask_ids)), positions, attention, draft=True, staged={}, return_logits=True
+        )
+        first = self._draw_nucleus(first_logits, positions[:-1], temperature, filter_temperature, seed, top_p)
+        return first, attention, positions, filter_temperature
+
+    def _pad_nucleus_first_block(self, first, prefix_length, stops):
+        stop = (first[:, None] == stops).any(dim=-1)
+        valid = (prefix_length + BLOCK_SIZE <= self.max_context) & (stop.cumsum(0) - stop.to(torch.long) == 0)
+        return F.pad(torch.where(valid, first, -1), (0, BLOCK_SIZE), value=-1), stop
+
+    def _nucleus_first_block(self, anchor, prefix_length, pages, stops, temperature, seed, top_p):
+        first, _, _, _ = self._first_nucleus_tokens(anchor, prefix_length, pages, temperature, seed, top_p)
+        first_window, _ = self._pad_nucleus_first_block(first, prefix_length, stops)
+        return first_window
+
+    def _prepare_nucleus_window(self, anchor, prefix_length, pages, stops, temperature, seed, top_p):
+        first, attention, positions, filter_temperature = self._first_nucleus_tokens(
+            anchor, prefix_length, pages, temperature, seed, top_p
+        )
+        staged: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        shallow_logits = self._run_blocks(
+            torch.cat((anchor, first)), positions, attention, draft=False, staged=staged, return_logits=True
+        )
+        shallow = self._draw_nucleus(shallow_logits, positions, temperature, filter_temperature, seed, top_p)
+        self._stage_shallow_prefix(staged)
+
+        first_window, stop = self._pad_nucleus_first_block(first, prefix_length, stops)
+        extend = (shallow[:-1] == first).all() & ~stop.any() & (prefix_length + 2 * BLOCK_SIZE <= self.max_context)
+        return first_window, extend, (first, shallow[-1:], staged, stops, temperature, filter_temperature, seed, top_p)
+
+    def _refill_nucleus_window(
+        self, prefix_length, pages, first, bonus, staged, stops, temperature, filter_temperature, seed, top_p
+    ):
+        attention = PrefixAttention(pages, prefix_length, self.heads, self.head_dim)
+        mask_ids = torch.zeros_like(self.offsets[1:])
+        rows = prefix_length.new_full((), BLOCK_SIZE)
+        next_positions = (prefix_length + rows + self.offsets).clamp(max=self.max_context - 1)
+        second_logits = self._run_blocks(
+            torch.cat((bonus, mask_ids)),
+            next_positions,
+            attention,
+            draft=True,
+            staged=staged,
+            staged_rows=rows,
+            return_logits=True,
+        )
+        second = self._draw_nucleus(second_logits, next_positions[:-1], temperature, filter_temperature, seed, top_p)
+        tokens = torch.cat((first, bonus, second))
+        stop = (tokens[:, None] == stops).any(dim=-1)
+        return torch.where(stop.cumsum(0) - stop.to(torch.long) == 0, tokens, -1)
+
     def _sampled_window(self, anchor, prefix_length, pages, stops, temperature, seed):
-        """Sample draft tokens and return their pre-temperature logits in the same order."""
+        """Sample a draft window, with cached logits for probability-ratio verification."""
         # A discarded suffix may be drafted again from a later anchor.
         seed = seed ^ ((prefix_length + 1) * ROUND_SEED_STRIDE)
         attention = PrefixAttention(pages, prefix_length, self.heads, self.head_dim)
@@ -649,7 +789,7 @@ class LoopMaxSpeculator(BaseSpeculator):
         prefix_length = input_batch.seq_lens[0] - num_rejected[0]
         anchor = last_sampled[input_batch.idx_mapping].reshape(-1).long().clamp_min(0)
         pages, _ = self._pages(input_batch, attn_metadata)
-        if request.sampled and not self.greedy_draft:
+        if request.sampled and not self.greedy_draft and request.top_p >= 1.0:
             result, logits = self._propose_window(anchor, prefix_length, pages, stops, temperature, seeds)
             if self._sampling_cache is None:
                 self._sampling_cache = DraftLogitsCache(
@@ -658,6 +798,12 @@ class LoopMaxSpeculator(BaseSpeculator):
             self._sampling_cache.values[slot].copy_(logits)
             self.draft_logits = self._sampling_cache
         else:
+            nucleus = request.sampled and not self.greedy_draft
+            sampling_inputs = (temperature, seeds, temperature.new_full((1,), request.top_p)) if nucleus else ()
+            # The shallow pass only helps decide a refill. Probe it again once a
+            # prior draft reached the extension threshold in full-depth verification.
+            # num_sampled includes the target's correction or bonus token.
+            first_block_only = nucleus and input_batch.num_draft_tokens > 0 and int(num_sampled[0]) <= MIN_MATCH
             # A previously extended window can keep both graph launches
             # asynchronous. Short windows still skip unused refill work.
             result = self._propose_window(
@@ -665,6 +811,9 @@ class LoopMaxSpeculator(BaseSpeculator):
                 prefix_length,
                 pages,
                 stops,
+                *sampling_inputs,
+                nucleus=nucleus,
+                first_block_only=first_block_only,
                 req_id=request.req_id,
                 expect_refill=input_batch.num_draft_tokens > BLOCK_SIZE - 1,
             )

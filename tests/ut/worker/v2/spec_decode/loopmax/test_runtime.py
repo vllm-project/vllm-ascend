@@ -17,12 +17,14 @@ from vllm_ascend.models.huginn_config import HuginnConfig
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.loopmax import config as loopmax_config
 from vllm_ascend.worker.v2.spec_decode.loopmax.config import BLOCK_SIZE, MAX_DRAFT_TOKENS, MIN_MATCH
-from vllm_ascend.worker.v2.spec_decode.loopmax.graph import LoopMaxGreedyProposalGraph, LoopMaxProposalGraph
+from vllm_ascend.worker.v2.spec_decode.loopmax.graph import LoopMaxConditionalProposalGraph, LoopMaxProposalGraph
+from vllm_ascend.worker.v2.spec_decode.loopmax.sampler import LoopMaxRejectionSampler
 from vllm_ascend.worker.v2.spec_decode.loopmax.speculator import (
     MAX_GRAPH_STOP_TOKENS,
     LoopMaxRequest,
     LoopMaxSpeculator,
     PrefixAttention,
+    _nucleus_logits,
 )
 from vllm_ascend.worker.v2.spec_decode.loopmax.verification import (
     extend_draft_window,
@@ -87,10 +89,10 @@ class TestLoopMaxRuntime(TestCase):
         self.assertEqual(speculator.requests[0], LoopMaxRequest("first", (3, 7), 16))
 
         request.req_id = "second"
-        request.sampling_params = SamplingParams(temperature=0.5)
+        request.sampling_params = SamplingParams(temperature=0.5, top_p=0.7)
         speculator.add_request(0, request)
         speculator.on_requests_finished({"first"})
-        self.assertEqual(speculator.requests[0], LoopMaxRequest("second", (), 28, sampled=True))
+        self.assertEqual(speculator.requests[0], LoopMaxRequest("second", (), 28, sampled=True, top_p=0.7))
         speculator.on_requests_finished({"second"})
         self.assertEqual(speculator.requests, {})
 
@@ -168,6 +170,23 @@ class TestLoopMaxRuntime(TestCase):
         torch.testing.assert_close(stopped[: first.numel()], first)
         self.assertTrue((stopped[first.numel() :] == -1).all())
 
+    @patch("vllm_ascend.worker.v2.sample.apply_top_k_top_p._USE_NPU_TOP_K_TOP_P", False)
+    def test_nucleus_uses_temperature_and_keeps_cutoff_ties(self):
+        logits = torch.tensor([[4.0, 2.0, 2.0, -1.0], [2.0, 4.0, 2.0, -1.0]], dtype=torch.bfloat16)
+        top_p = torch.tensor([0.7])
+        torch.testing.assert_close(
+            _nucleus_logits(logits, torch.tensor([2.0]), top_p),
+            torch.tensor([[4.0, 2.0, 2.0, -torch.inf], [2.0, 4.0, 2.0, -torch.inf]], dtype=logits.dtype),
+        )
+        torch.testing.assert_close(
+            _nucleus_logits(logits, torch.tensor([0.5]), top_p),
+            torch.tensor(
+                [[4.0, -torch.inf, -torch.inf, -torch.inf], [-torch.inf, 4.0, -torch.inf, -torch.inf]],
+                dtype=logits.dtype,
+            ),
+        )
+
+    @patch("vllm_ascend.worker.v2.sample.apply_top_k_top_p._USE_NPU_TOP_K_TOP_P", False)
     def test_sampled_extension_caches_the_distribution_that_proposed_each_token(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
         speculator.device = torch.device("cpu")
@@ -200,19 +219,98 @@ class TestLoopMaxRuntime(TestCase):
                 return logits.argmax(-1).zero_()
             return logits.argmax(-1)
 
-        for stops, size, extend in (([], MAX_DRAFT_TOKENS, True), ([1], BLOCK_SIZE, True), ([], BLOCK_SIZE - 1, False)):
+        for stops, size, extend, top_p in (
+            ([], MAX_DRAFT_TOKENS, True, None),
+            ([1], BLOCK_SIZE, True, None),
+            ([], BLOCK_SIZE - 1, False, None),
+            ([], MAX_DRAFT_TOKENS, True, torch.tensor([0.7])),
+            ([0], 1, False, torch.tensor([0.7])),
+        ):
             with (
-                self.subTest(stops=stops),
+                self.subTest(stops=stops, top_p=top_p),
                 patch.object(speculator, "_run_blocks", side_effect=run),
-                patch.object(speculator, "_draw", side_effect=draw),
+                patch.object(speculator, "_draw", side_effect=draw) as sampler,
             ):
-                tokens, logits = speculator._sampled_window(
-                    *args, torch.tensor(stops, dtype=torch.long), torch.tensor([0.7]), torch.tensor([123])
-                )
+                inputs = (*args, torch.tensor(stops, dtype=torch.long), torch.tensor([0.7]), torch.tensor([123]))
                 expected_logits = torch.cat((first_logits, anchor_logits, second_logits))
-                torch.testing.assert_close(logits, expected_logits)
+                if top_p is None:
+                    tokens, logits = speculator._sampled_window(*inputs)
+                    torch.testing.assert_close(logits, expected_logits)
+                else:
+                    tokens, can_refill, refill_inputs = speculator._prepare_nucleus_window(*inputs, top_p)
+                    self.assertEqual(bool(can_refill), extend)
+                    if can_refill:
+                        tokens = speculator._refill_nucleus_window(args[1], args[2], *refill_inputs)
+                    self.assertEqual(sampler.call_count, 3 if extend else 2)
+                    for call, start_position in zip(sampler.call_args_list, (24, 24, 40)):
+                        filtered, positions, _, seed = call.args
+                        self.assertTrue((filtered.isfinite().sum(-1) == 1).all())
+                        self.assertEqual(int(positions[0]), start_position)
+                        self.assertEqual(int(seed[0]), 123)
+                        self.assertFalse(call.kwargs["is_drafting"])
                 torch.testing.assert_close(tokens[:size], expected_logits.argmax(-1)[:size])
                 self.assertTrue((tokens[size:] == -1).all())
+
+    @patch("vllm_ascend.worker.v2.spec_decode.loopmax.speculator.categorical_sample")
+    @patch("vllm_ascend.worker.v2.spec_decode.loopmax.speculator.gumbel_sample")
+    def test_draw_uses_target_sampler_only_for_shared_stream(self, gumbel, categorical):
+        speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
+        logits = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+        positions = torch.tensor([43, 44])
+        temperature = torch.tensor([0.7])
+        seed = torch.tensor([123])
+        self.assertIs(
+            speculator._draw(logits, positions, temperature, seed, is_drafting=False),
+            categorical.return_value,
+        )
+        args, kwargs = categorical.call_args
+        self.assertIs(args[3], seed)
+        self.assertIs(args[4], positions)
+        self.assertFalse(kwargs["is_drafting"])
+        gumbel.assert_not_called()
+        self.assertIs(speculator._draw(logits, positions, temperature, seed), gumbel.return_value)
+        self.assertTrue(gumbel.call_args.kwargs["is_drafting"])
+
+    def test_shared_target_verification_commits_matching_prefix_and_first_difference(self):
+        verifier = LoopMaxRejectionSampler.__new__(LoopMaxRejectionSampler)
+        verifier.num_speculative_steps = MAX_DRAFT_TOKENS
+        logits = torch.zeros(4, 8)
+        target_tokens = torch.tensor([2, 4, 3, 5])
+        sampler = SimpleNamespace(
+            sampling_states=SimpleNamespace(
+                temperature=SimpleNamespace(np=[0.7]),
+                top_p=SimpleNamespace(np=[0.9]),
+            ),
+            sample=Mock(return_value=(target_tokens, logits)),
+            get_logprobs_dims=Mock(return_value=None),
+            trace_replay_state=None,
+        )
+        verifier.sampler = sampler
+        for proposal, expected in (
+            ([1, 2, 7, 3], [2, 4]),
+            ([1, 2, 4, 3], [2, 4, 3, 5]),
+            ([1, -1, 4, 3], [2]),
+        ):
+            with self.subTest(proposal=proposal):
+                indices = torch.zeros(4, dtype=torch.int32)
+                positions = torch.arange(4)
+                processed, committed, count = verifier._verify(
+                    logits,
+                    None,
+                    torch.tensor(proposal),
+                    positions,
+                    torch.tensor([0, 4]),
+                    indices[:1],
+                    [0],
+                    indices,
+                    positions,
+                    [4],
+                )
+                self.assertIs(processed, logits)
+                self.assertEqual(count.tolist(), [len(expected)])
+                self.assertEqual(committed[0, : len(expected)].tolist(), expected)
+                self.assertTrue((committed[0, len(expected) :] == -1).all())
+                sampler.sample.assert_called()
 
     def test_proposal_replay_replaces_previous_request_buffers(self):
         proposal = LoopMaxProposalGraph.__new__(LoopMaxProposalGraph)
@@ -220,7 +318,7 @@ class TestLoopMaxRuntime(TestCase):
         proposal.prefix_length = torch.zeros((), dtype=torch.long)
         proposal.pages = torch.zeros(4, dtype=torch.long)
         proposal.stops = torch.zeros(4, dtype=torch.long)
-        proposal.sampling_inputs = (torch.ones(1), torch.zeros(1, dtype=torch.long))
+        proposal.sampling_inputs = (torch.ones(1), torch.zeros(1, dtype=torch.long), torch.ones(1))
         proposal.output = torch.zeros(MAX_DRAFT_TOKENS, dtype=torch.long)
 
         def replay():
@@ -234,6 +332,7 @@ class TestLoopMaxRuntime(TestCase):
             torch.tensor([6, 5]),
             torch.tensor([0.7]),
             torch.tensor([123]),
+            torch.tensor([0.3]),
         )
         self.assertTrue((result == 7).all())
         proposal.replay(
@@ -243,6 +342,7 @@ class TestLoopMaxRuntime(TestCase):
             torch.tensor([3]),
             torch.tensor([1.2]),
             torch.tensor([321]),
+            torch.tensor([0.9]),
         )
         torch.testing.assert_close(proposal.anchor, torch.tensor([42]))
         torch.testing.assert_close(proposal.prefix_length, torch.tensor(112))
@@ -250,6 +350,7 @@ class TestLoopMaxRuntime(TestCase):
         torch.testing.assert_close(proposal.stops, torch.tensor([3, -1, -1, -1]))
         torch.testing.assert_close(proposal.sampling_inputs[0], torch.tensor([1.2]))
         torch.testing.assert_close(proposal.sampling_inputs[1], torch.tensor([321]))
+        torch.testing.assert_close(proposal.sampling_inputs[2], torch.tensor([0.9]))
 
     def test_proposal_chooses_smallest_page_graph_and_falls_back_for_large_stop_list(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
@@ -267,7 +368,7 @@ class TestLoopMaxRuntime(TestCase):
             self.assertEqual(speculator._propose_window(anchor, prefix, torch.tensor([4]), many_stops), "eager")
 
     def test_greedy_graph_returns_the_window_selected_by_shallow_verification(self):
-        graph = LoopMaxGreedyProposalGraph.__new__(LoopMaxGreedyProposalGraph)
+        graph = LoopMaxConditionalProposalGraph.__new__(LoopMaxConditionalProposalGraph)
         graph.refill_graph = Mock()
         first = torch.arange(MAX_DRAFT_TOKENS)
         graph.refilled = first + MAX_DRAFT_TOKENS
@@ -298,12 +399,16 @@ class TestLoopMaxRuntime(TestCase):
         graph = object()
         speculator.proposal_graphs = {2: graph}
         speculator.sampled_proposal_graphs = {2: graph}
+        speculator.nucleus_proposal_graphs = {2: graph}
+        speculator.nucleus_first_block_graphs = {2: graph}
         speculator.update_max_model_len(256)
         self.assertEqual(speculator.proposal_graphs, {2: graph})
         speculator.update_max_model_len(128)
         self.assertEqual(speculator.max_context, 128)
         self.assertEqual(speculator.proposal_graphs, {})
         self.assertEqual(speculator.sampled_proposal_graphs, {})
+        self.assertEqual(speculator.nucleus_proposal_graphs, {})
+        self.assertEqual(speculator.nucleus_first_block_graphs, {})
 
     def test_verifier_runs_native_rows_through_the_first_draft_rejection(self):
         speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
@@ -399,6 +504,48 @@ class TestLoopMaxRuntime(TestCase):
                 else:
                     draft.assert_called_once()
                     torch.testing.assert_close(result, speculator.window_offsets.unsqueeze(0))
+
+    def test_nucleus_skips_shallow_after_a_short_acceptance(self):
+        speculator = LoopMaxSpeculator.__new__(LoopMaxSpeculator)
+        speculator.device = torch.device("cpu")
+        speculator.model = object()
+        speculator.greedy_draft = False
+        speculator.requests = {0: LoopMaxRequest("request", (), None, sampled=True, top_p=0.7)}
+        speculator.window_offsets = torch.arange(MAX_DRAFT_TOKENS)
+        batch = SimpleNamespace(
+            num_reqs=1,
+            idx_mapping=torch.tensor([0]),
+            idx_mapping_np=[0],
+            num_scheduled_tokens=[BLOCK_SIZE],
+            num_draft_tokens=BLOCK_SIZE - 1,
+            num_computed_prefill_tokens_np=[4],
+            prefill_len_np=[4],
+            seq_lens=torch.tensor([30]),
+        )
+        cases = ((0, 1, False), (BLOCK_SIZE - 1, MIN_MATCH, True), (BLOCK_SIZE - 1, MIN_MATCH + 1, False))
+        with (
+            patch.object(speculator, "_pages", return_value=(torch.tensor([0]), 128)),
+            patch.object(speculator, "_propose_window", return_value=speculator.window_offsets) as draft,
+        ):
+            for previous_drafts, committed, first_block_only in cases:
+                with self.subTest(previous_drafts=previous_drafts, committed=committed):
+                    batch.num_draft_tokens = previous_drafts
+                    speculator.propose(
+                        batch,
+                        {},
+                        None,
+                        None,
+                        None,
+                        num_sampled=torch.tensor([committed]),
+                        num_rejected=torch.tensor([0]),
+                        last_sampled=torch.tensor([1]),
+                        next_prefill_tokens=None,
+                        temperature=torch.tensor([1.0]),
+                        seeds=torch.tensor([123]),
+                        num_speculative_tokens=MAX_DRAFT_TOKENS,
+                    )
+                    self.assertTrue(draft.call_args.kwargs["nucleus"])
+                    self.assertEqual(draft.call_args.kwargs["first_block_only"], first_block_only)
 
     def test_native_verifier_uses_the_exact_slot_and_one_query(self):
         slot_mapping = torch.tensor([7, 8, 9])

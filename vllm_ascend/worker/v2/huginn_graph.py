@@ -25,7 +25,6 @@ class HuginnGraphManager(ModelAclGraphManager):
         self.default_steps = self.batch_steps = config.mean_recurrence
         spec = getattr(self.vllm_config, "speculative_config", None)
         self.loopmax = is_loopmax(spec)
-        self.greedy_loopmax = self.loopmax and spec.draft_sample_method == "greedy"
         self.serial_loopmax = self.loopmax and not use_batch_invariant_verification()
         self.variants = {}
         shapes = self._capture_descs.get(CUDAGraphMode.FULL)
@@ -82,7 +81,7 @@ class HuginnGraphManager(ModelAclGraphManager):
         )
         if desc.cg_mode == CUDAGraphMode.NONE:
             if (
-                self.greedy_loopmax
+                self.loopmax
                 and not self.serial_loopmax
                 and num_reqs == 1
                 and 1 < num_tokens <= BLOCK_SIZE

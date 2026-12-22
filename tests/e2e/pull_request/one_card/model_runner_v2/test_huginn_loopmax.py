@@ -44,6 +44,9 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
     )
     regular = SamplingParams(temperature=0, max_tokens=48, ignore_eos=True)
     single_candidate = SamplingParams(temperature=0.7, top_k=1, max_tokens=8, ignore_eos=True, seed=123)
+    filtered_single_candidate = SamplingParams(
+        temperature=0.7, top_k=1, top_p=0.7, max_tokens=8, ignore_eos=True, seed=123
+    )
     nucleus = SamplingParams(temperature=1.0, top_p=0.7, max_tokens=12, ignore_eos=True, seed=123)
 
     def outputs(runner, prompts, params):
@@ -73,6 +76,7 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
         ]
         reference = outputs(runner, prompts, regular)
         reference_single_candidate = outputs(runner, prompts[:1], single_candidate)[0]
+        reference_nucleus = outputs(runner, prompts[2:], nucleus)[0]
         stop = SamplingParams(
             temperature=0,
             max_tokens=24,
@@ -110,12 +114,14 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
         counters = {metric.name: metric.value for metric in runner.model.get_metrics() if isinstance(metric, Counter)}
         assert 0 < counters["vllm:spec_decode_num_accepted_tokens"] < counters["vllm:spec_decode_num_draft_tokens"]
 
-        sampled = outputs(runner, prompts[:1], single_candidate)[0]
-        assert sampled.token_ids == reference_single_candidate.token_ids
-        assert sampled.finish_reason == reference_single_candidate.finish_reason
+        for params in (single_candidate, filtered_single_candidate):
+            sampled = outputs(runner, prompts[:1], params)[0]
+            assert sampled.token_ids == reference_single_candidate.token_ids
+            assert sampled.finish_reason == reference_single_candidate.finish_reason
         nucleus_outputs = [outputs(runner, prompts[2:], nucleus)[0] for _ in range(2)]
         assert len(nucleus_outputs[0].token_ids) == nucleus.max_tokens
-        assert nucleus_outputs[0].token_ids == nucleus_outputs[1].token_ids
+        assert nucleus_outputs[0].token_ids == nucleus_outputs[1].token_ids == reference_nucleus.token_ids
+        assert nucleus_outputs[0].finish_reason == reference_nucleus.finish_reason
 
         draft_count = next(
             metric.value
@@ -130,4 +136,5 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
         assert "LoopMax uses batched target verification" in worker_logs
         assert "Replaying Huginn LoopMax proposal ACLGraph" in worker_logs
         assert "Replaying Huginn LoopMax sampled proposal ACLGraph" in worker_logs
+        assert "Replaying Huginn LoopMax sampled nucleus proposal ACLGraph" in worker_logs
         assert "Replaying Huginn LoopMax target ACLGraph with 32 rows" in worker_logs
