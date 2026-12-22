@@ -21,7 +21,7 @@ import copy
 import gc
 import logging
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -35,7 +35,7 @@ import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
@@ -1658,33 +1658,31 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
+    def _iter_disk_reload_models(self) -> Iterator[tuple[torch.nn.Module, ModelConfig]]:
+        """Yield models with preservation rules, fetching each model only when needed."""
+        spec = self.speculative_config
+        candidates: list[tuple[ModelConfig | None, Callable[[], torch.nn.Module | None]]] = [
+            (self.model_config, self.get_model)
+        ]
+        # A runner may reload an in-checkpoint draft with its own configuration.
+        if spec is not None and spec.draft_model_config is not self.model_config:
+            candidates.append((spec.draft_model_config, self.get_draft_model))
+
+        for config, get_model in candidates:
+            if config is None or not config.sleep_preserve_parameter_names:
+                continue
+            if (model := get_model()) is not None:
+                yield model, config
+
     @contextmanager
     def _guard_weight_reload(self, *, is_checkpoint_format: bool, from_iterator: bool) -> Iterator[None]:
         """Preflight checkpoint iterators or scope preservation rules to a disk reload."""
-        if not is_checkpoint_format:
-            yield
-            return
-
-        if from_iterator:
-            validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
-            yield
-            return
-
         with ExitStack() as stack:
-            if self.model_config.sleep_preserve_parameter_names:
-                stack.enter_context(require_repacked_mxfp8_weights(self.get_model(), self.model_config))
-
-            # A runner may load an in-checkpoint draft before the target.
-            spec = self.speculative_config
-            draft_config = spec.draft_model_config if spec is not None else None
-            if (
-                draft_config is not None
-                and draft_config is not self.model_config
-                and draft_config.sleep_preserve_parameter_names
-            ):
-                draft = self.get_draft_model()
-                if draft is not None:
-                    stack.enter_context(require_repacked_mxfp8_weights(draft, draft_config))
+            if is_checkpoint_format and from_iterator:
+                validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
+            elif is_checkpoint_format:
+                for model, config in self._iter_disk_reload_models():
+                    stack.enter_context(require_repacked_mxfp8_weights(model, config))
             yield
 
     def reload_weights(
