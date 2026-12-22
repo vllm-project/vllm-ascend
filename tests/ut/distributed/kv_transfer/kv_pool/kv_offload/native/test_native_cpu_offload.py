@@ -397,9 +397,9 @@ def test_ascend_connector_worker_registers_packed_kernel_page_view(
     while it physically lives at ``b * kernel_pages * kernel_page_bytes``, so
     every offloaded block past the first round-trips through the wrong bytes.
 
-    A tuple cache is registered alongside it because that is what puts the
-    worker on the Ascend layout-adaptation path in production; without it the
-    connector delegates to vLLM's generic registration.
+    A tuple cache is registered alongside it here. The gate also recognizes
+    packed single-tensor caches on their own so they cannot fall through to
+    vLLM's generic registration.
     """
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -480,6 +480,57 @@ def test_ascend_connector_worker_registers_packed_kernel_page_view(
         assert torch.equal(view[block], expected), f"manager block {block} addresses the wrong bytes"
 
 
+def test_ascend_connector_worker_adapts_packed_single_tensor_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    layer = "model.layers.0.self_attn.attn_compressed"
+    num_blocks, kernel_pages, kernel_page_bytes = 2, 13, 8192
+    unpadded_page_bytes = kernel_pages * kernel_page_bytes
+    comp_spec = MLAAttentionSpec(
+        block_size=1664,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    assert comp_spec.unpadded_page_size_bytes == unpadded_page_bytes
+    object.__setattr__(comp_spec, "page_size_padded", 2 * unpadded_page_bytes)
+
+    kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[KVCacheGroupSpec([layer], comp_spec)],
+        kv_cache_tensors=[SimpleNamespace(layers=[layer], block_stride=unpadded_page_bytes)],
+        prefix_cacheable_group_ids=(0,),
+        hisparse_host_num_blocks=None,
+    )
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = kv_cache_config
+    worker.vllm_config = object()
+    worker.spec = SimpleNamespace(config=SimpleNamespace(worker_kv_bytes_per_block=unpadded_page_bytes))
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
+    monkeypatch.setattr(
+        connector_mod.OffloadingConnectorWorker,
+        "register_kv_caches",
+        lambda *args, **kwargs: pytest.fail("packed attention cache must not delegate to upstream"),
+    )
+
+    raw = (torch.arange(num_blocks * unpadded_page_bytes, dtype=torch.int32) % 251).to(torch.int8)
+    cache = raw.as_strided((num_blocks * kernel_pages, kernel_page_bytes), (kernel_page_bytes, 1))
+
+    worker.register_kv_caches({layer: cache})
+
+    assert len(captured) == 1
+    view = captured[0].tensors[0].tensor
+    assert view.shape == (num_blocks, unpadded_page_bytes)
+    for block in range(num_blocks):
+        expected = raw[block * unpadded_page_bytes : (block + 1) * unpadded_page_bytes]
+        assert torch.equal(view[block], expected)
+
+
 def test_attention_block_view_packed_kernel_pages_match_source_bytes() -> None:
     num_blocks, kernel_pages, kernel_page_bytes = 2, 13, 8192
     unpadded = kernel_pages * kernel_page_bytes
@@ -493,6 +544,18 @@ def test_attention_block_view_packed_kernel_pages_match_source_bytes() -> None:
     assert view.stride() == (unpadded, 1)
     for block in range(num_blocks):
         assert torch.equal(view[block], raw[block * unpadded : (block + 1) * unpadded])
+
+
+def test_attention_block_view_rejects_gapped_packed_kernel_pages() -> None:
+    num_blocks, kernel_pages, kernel_page_bytes, kernel_stride_bytes = 2, 4, 8, 16
+    raw = torch.empty(num_blocks * kernel_pages * kernel_stride_bytes, dtype=torch.int8)
+    cache = raw.as_strided(
+        (num_blocks * kernel_pages, kernel_page_bytes),
+        (kernel_stride_bytes, 1),
+    )
+
+    with pytest.raises(ValueError, match="packed kernel pages are non-contiguous"):
+        _attention_block_view(cache, num_blocks, kernel_pages * kernel_page_bytes)
 
 
 def test_attention_block_view_padded_nonpacked_tensor_uses_real_stride() -> None:

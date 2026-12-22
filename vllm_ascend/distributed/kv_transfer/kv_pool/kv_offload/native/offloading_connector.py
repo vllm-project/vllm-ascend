@@ -129,6 +129,12 @@ def _attention_block_view(
         expected_stride *= size
     element_size = layer_cache.element_size()
     kernel_pages = layer_cache.shape[0] // num_blocks
+    if kernel_pages > 1 and layer_cache.stride(0) != expected_stride:
+        raise ValueError(
+            "Cannot offload an Ascend KV cache whose packed kernel pages are "
+            f"non-contiguous: shape={tuple(layer_cache.shape)}, "
+            f"stride={layer_cache.stride()}"
+        )
     manager_stride_bytes = layer_cache.stride(0) * element_size * kernel_pages
     if manager_stride_bytes < unpadded_page_size_bytes:
         raise ValueError(
@@ -235,6 +241,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         selected_groups = tuple(
             kv_cache_config.kv_cache_groups[group_id] for group_id in get_offloading_group_ids(kv_cache_config)
         )
+        num_blocks = kv_cache_config.num_blocks
 
         requires_layout_adaptation = False
         for group in selected_groups:
@@ -243,9 +250,13 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             for layer_name in group.layer_names:
                 layer_spec = per_layer_specs.get(layer_name, group_spec)
                 layer_cache = kv_caches[layer_name]
-                if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
-                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
-                ):
+                if (
+                    isinstance(layer_spec, AttentionSpec)
+                    and (
+                        not isinstance(layer_cache, torch.Tensor)
+                        or (layer_cache.ndim >= 1 and layer_cache.shape[0] > num_blocks)
+                    )
+                ) or (isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)):
                     requires_layout_adaptation = True
                     break
             if requires_layout_adaptation:
@@ -255,7 +266,6 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             super().register_kv_caches(kv_caches)  # type: ignore[arg-type]
             return
 
-        num_blocks = kv_cache_config.num_blocks
         mappings = derive_canonical_mappings(
             self.vllm_config,
             kv_cache_config,
