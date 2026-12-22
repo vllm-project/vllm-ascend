@@ -333,8 +333,8 @@ def _kimi_k3_mlp_shapes(config: Any, index: int, prefix: str) -> Iterator[tuple[
         yield moe + "routed_expert_norm.weight", (routed_hidden,)
 
 
-def kimi_k31_checkpoint_name(name: str) -> str:
-    """K3.1 nests both the text tower and LM head under the language model."""
+def language_model_checkpoint_name(name: str) -> str:
+    """Prefix text model and LM head weights with ``language_model.``."""
     if name.startswith(("model.", "lm_head.")):
         return f"language_model.{name}"
     return name

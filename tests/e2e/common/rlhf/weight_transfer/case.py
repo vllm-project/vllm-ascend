@@ -20,7 +20,7 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     expand_fused_expert_params,
     expand_minimax_m3_params,
     kimi_k3_parameter_shapes,
-    kimi_k31_checkpoint_name,
+    language_model_checkpoint_name,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -412,7 +412,7 @@ KIMI_K31_CASE = replace(
     KIMI_K3_CASE,
     id="kimi-k3.1-pro-kda-dsa",
     model=_KIMI_K31_MODEL,
-    checkpoint_name_map=kimi_k31_checkpoint_name,
+    checkpoint_name_map=language_model_checkpoint_name,
     hf_overrides={
         "quantization_config": None,
         "text_config": {
