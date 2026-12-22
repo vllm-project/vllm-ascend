@@ -30,6 +30,7 @@ FP8_E4M3_MAX = 448.0
 # The live FP32 Q tile is capped at 32 KiB to leave UB space for
 # the reductions, rotary halves and cache conversion intermediates.
 _QUERY_ROWS = 4
+_QUERY_ROWS_TL = tl.constexpr(_QUERY_ROWS)
 # Graph replay only starts to benefit once at least eight tiles are active.
 _MIN_DECODE_ROWS = 8 * _QUERY_ROWS
 _MAX_QUERY_TILE_BYTES = 32 * 1024
@@ -418,10 +419,10 @@ def _minimax_qknorm_rope_cache_kernel(
     INDEX_INT8: tl.constexpr,
     KV_INT8: tl.constexpr,
     KS_STRIDE: tl.constexpr,
-    Q_ROWS: tl.constexpr,
     ROWS: tl.constexpr,
 ):
     if ROWS > 1:
+        Q_ROWS: tl.constexpr = min(ROWS, _QUERY_ROWS_TL)
         pid = tl.program_id(0)
         grid = tl.num_programs(0)
         cols = tl.arange(0, HEAD_DIM)
@@ -897,7 +898,6 @@ def minimax_qknorm_rope_cache(
         INDEX_INT8=index_scale is not None,
         KV_INT8=k_scale is not None and v_scale is not None,
         KS_STRIDE=k_scale.stride(0) if k_scale is not None else key_cache.shape[1],
-        Q_ROWS=q_rows,
         ROWS=rows,
         enable_fp_fusion=False,
         **({"multibuffer": False} if rows > 1 else {}),

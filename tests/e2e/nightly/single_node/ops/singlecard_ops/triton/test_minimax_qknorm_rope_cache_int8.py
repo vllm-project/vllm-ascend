@@ -438,14 +438,14 @@ def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
     run = kernel.run
 
     def record(*args, **kwargs):
-        launches.append((kwargs["Q_ROWS"], kwargs["ROWS"]))
+        launches.append(kwargs["ROWS"])
         return run(*args, **kwargs)
 
     monkeypatch.setattr(kernel, "run", record)
     for actual, expected in zip(launch(True), baseline, strict=True):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    expected_tile = (4, 4 if decode else tile)
+    expected_tile = 4 if decode else tile
     if case in ("below", "partial", "decode_short", "decode_tail"):
-        expected_tile = (1, 1)
+        expected_tile = 1
     assert launches == [expected_tile]
     torch.testing.assert_close(packed, original, atol=0, rtol=0)
