@@ -89,9 +89,30 @@ exactness and trace coverage are reported separately.
 
 ## Indexer CP
 
-The sorted postprocess also accepts optional `init_blocks` and
-`local_blocks`. Indexer CP uses them to insert forced pages before the
-ordinary candidates from the shared pack/merge; ordinary candidates must
-exclude these pages. CP supplies contiguous output buffers and preserves
-their addresses across graph replay. Scoring and legacy output layouts
-are unchanged.
+For MiniMax M3 TopK16 Decode at TP2 or TP4, the shared pack kernel filters
+the forced prefix and applies each token's local page limit. After AllGather,
+`merge_index_pages` reads this rank's heads from contiguous INT32 pairs
+`[TP * heads * tokens, 16, 2]` (global page ID and FP32 score bits).
+It uses contiguous INT32 sequence lengths `[batch]` and the query length
+to reserve the visible initial and recent pages for each token.
+
+GBSA needs page order, so the kernel finds the score cutoff and resolves
+ties by smaller global page ID without ranking all score-ID pairs. It adds
+the reserved pages and returns ascending INT32 page IDs
+`[heads / TP, tokens, 16]` padded with `-1` and INT32 valid counts
+`[heads / TP, tokens]`. Both inputs are read-only.
+
+The wrapper launches one program per owned head and token. The two cutoff
+sorts each process `TP * 16` candidates. The final sort uses twice that
+width to include forced pages. Head count, TopK, candidate count, page size,
+forced-page settings and the FP32 sentinel are compile-time constants.
+Token count, first head and query length are runtime arguments. The merge
+kernel uses `do_not_specialize` for token count and query length. Warmup
+and graph capture use the same wrapper as decode.
+
+In `test_msa_m3_index_postprocess.py`, `test_merge_index_pages` constructs
+all peers on one NPU and checks packed bits, ordered IDs and counts against
+a CPU reference. TP4 covers a single token and batches of 7 and 12 requests
+at query length 8. TP2 covers partial tiles and overlapping forced pages
+at query length 1.
+`test_native_sharded_tp_graph_replay` covers HCCL and changed graph inputs.

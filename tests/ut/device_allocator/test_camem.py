@@ -25,7 +25,6 @@ from vllm_ascend.device_allocator.camem import (
     AllocationData,
     CaMemAllocator,
     create_and_map,
-    get_pluggable_allocator,
     unmap_and_release,
 )
 
@@ -93,9 +92,12 @@ class TestCaMem(PytestBase):
 
         mock_init_module.side_effect = side_effect_malloc_and_free
 
-        allocator = get_pluggable_allocator(dummy_malloc, dummy_free)
+        allocator = object.__new__(CaMemAllocator)
+        allocator.python_malloc_callback = dummy_malloc
+        allocator.python_free_callback = dummy_free
+        result = allocator._get_pluggable_allocator()
         mock_init_module.assert_called_once_with(dummy_malloc, dummy_free)
-        assert allocator == mock_allocator_instance
+        assert result == mock_allocator_instance
 
     def test_singleton_behavior(self):
         instance1 = CaMemAllocator.get_instance()
@@ -124,9 +126,8 @@ class TestCaMem(PytestBase):
 
         allocator.release_pools.assert_called_once_with()
 
-    @patch("vllm_ascend.device_allocator.camem.torch.cuda.synchronize")
-    @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
-    def test_python_malloc_and_free_callback(self, mock_npu_sync, mock_cuda_sync):
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.synchronize")
+    def test_python_malloc_and_free_callback(self, mock_accel_sync):
         allocator = CaMemAllocator.get_instance()
 
         # mock allocation_handle
@@ -145,14 +146,14 @@ class TestCaMem(PytestBase):
         data.cpu_backup_tensor = torch.zeros(1)
         result_handle = allocator.python_free_callback(ptr)
         assert result_handle == handle
-        mock_npu_sync.assert_called_once_with(handle[0])
-        mock_cuda_sync.assert_not_called()
+        mock_accel_sync.assert_called_once_with(handle[0])
         assert ptr not in allocator.pointer_to_data
         assert data.cpu_backup_tensor is None
 
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
+    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
         # prepare allocation， one tag match，one not match
@@ -246,7 +247,7 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is None
         assert unregistered == [backup]
 
-    @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.synchronize")
     def test_python_free_callback_releases_cpu_backup(self, _mock_sync, monkeypatch):
         released: list[torch.Tensor] = []
         monkeypatch.setattr(CaMemAllocator, "_release_cpu_backup", staticmethod(released.append))
@@ -283,14 +284,14 @@ class TestCaMem(PytestBase):
         allocator = CaMemAllocator.get_instance()
         old_tag = allocator.current_tag
 
-        # mock use_memory_pool_with_allocator
+        # mock the pool context hook
         pool = MagicMock()
         pool.snapshot.return_value = []
         mock_ctx = MagicMock()
         mock_ctx.__enter__.return_value = (pool, "allocator")
         mock_ctx.__exit__.return_value = None
 
-        with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+        with patch.object(CaMemAllocator, "_use_memory_pool_with_allocator", return_value=mock_ctx):
             with allocator.use_memory_pool(tag="my_tag"):
                 assert allocator.current_tag == "my_tag"
             # restore old tag after context manager exits
@@ -308,10 +309,7 @@ class TestCaMem(PytestBase):
         mock_ctx.__enter__.side_effect = [first, second]
         mock_ctx.__exit__.return_value = None
 
-        with patch(
-            "vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator",
-            return_value=mock_ctx,
-        ):
+        with patch.object(CaMemAllocator, "_use_memory_pool_with_allocator", return_value=mock_ctx):
             with allocator.use_memory_pool("weights"):
                 pass
             with allocator.use_memory_pool(tag="weights"):
