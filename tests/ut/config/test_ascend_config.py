@@ -2804,19 +2804,24 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    @staticmethod
+    def _deepseek_config() -> _VllmConfig:
+        import vllm_ascend.patch.platform.patch_engram_config  # noqa: F401
+
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        assert isinstance(config.model_config, SimpleNamespace)
+        config.model_config.architecture = "DeepseekV41ForCausalLM"
+        config.model_config.hf_text_config.engram_layer_ids = [1]
+        config.model_config.enable_sleep_mode = False
+        return config
+
     @patch(
         "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
     )
     def test_private_engram_loading_strategies(self, _profile):
-        import vllm_ascend.patch.platform.patch_engram_config  # noqa: F401
-
         for encoding, strategy in (("pair79", None), ("pair79", "lazy"), (None, "eager")):
             with self.subTest(encoding=encoding, strategy=strategy):
-                config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-                assert isinstance(config.model_config, SimpleNamespace)
-                config.model_config.architecture = "DeepseekV41ForCausalLM"
-                config.model_config.hf_text_config.engram_layer_ids = [1]
-                config.model_config.enable_sleep_mode = False
+                config = self._deepseek_config()
                 config.load_config.safetensors_load_strategy = strategy
                 options = {"host_encoding": encoding} if encoding else {}
                 config.additional_config = {"engram_config": {"cpu_offload": True, **options}}
@@ -2831,15 +2836,10 @@ class TestEngramSharedMemoryDefaults(TestBase):
     def test_deepseek_cpu_tables_require_sharing_with_dp_or_pcp(self):
         from vllm.config import EngramConfig
 
-        import vllm_ascend.patch.platform.patch_engram_config  # noqa: F401
-
         for dp, pcp in ((2, 1), (1, 2)):
             for shared in (None, False, True):
                 with self.subTest(dp=dp, pcp=pcp, shared=shared):
-                    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-                    assert isinstance(config.model_config, SimpleNamespace)
-                    config.model_config.architecture = "DeepseekV41ForCausalLM"
-                    config.model_config.hf_text_config.engram_layer_ids = [1]
+                    config = self._deepseek_config()
                     config.parallel_config.data_parallel_size = dp
                     config.parallel_config.prefill_context_parallel_size = pcp
                     config.engram_config = None if shared is None else EngramConfig(dp_shared_memory=shared)

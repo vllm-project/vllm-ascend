@@ -176,47 +176,16 @@ def test_engram_rejects_multiple_scaleup_domains_before_buffer_allocation(monkey
 
 @pytest.mark.parametrize("encoding,is_checkpoint_format", [("plain", True), ("plain", False), ("pair79", True)])
 def test_engram_rejects_unsafe_weight_reload_before_consuming_weights(monkeypatch, encoding, is_checkpoint_format):
-    from vllm.config import CompilationMode
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    from tests.deepseek_v41_utils import make_engram_pp_config
 
     # A PP stage with no local Engram rows must still reject a pair79 reload
     # before it replaces dense weights while other stages keep the old table.
-    hf = SimpleNamespace(
-        num_hidden_layers=3,
-        vocab_size=8,
-        hc_mult=1,
-        engram_layer_ids=[0],
-        index_topk=1,
-        compress_ratios=[0, 0, 0],
-        kv_source_layer_ids=[],
-        index_source_layer_ids=[],
-        candidate_source_layer_id=0,
-        candidate_topk_blocks=1,
-        candidate_block_size=1,
+    vc = make_engram_pp_config(
+        monkeypatch, torch.nn.Identity(), engram_layer=0, encoding=encoding, model_path="original"
     )
-    vc = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf, model="original"),
-        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=False),
-        parallel_config=SimpleNamespace(
-            use_sequence_parallel_moe=False, use_ubatching=False, tensor_parallel_size=1, pipeline_parallel_size=3
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=1),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=0, mode=CompilationMode.NONE),
-        quant_config=None,
-        speculative_config=None,
-        additional_config={},
-        cache_config=None,
-    )
-    config = ascend_config.AscendConfig(
-        engram_host_encoding=encoding, sparse_kv_offload_config=SimpleNamespace(enabled=False)
-    )
-    monkeypatch.setattr(model_mod, "get_ascend_config", lambda: config)
     monkeypatch.setattr(model_mod, "current_platform", SimpleNamespace(device_type="cpu"))
-    monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
-    layers = torch.nn.ModuleList([model_mod.PPMissingLayer(), torch.nn.Identity(), model_mod.PPMissingLayer()])
-    monkeypatch.setattr(model_mod, "make_layers", lambda *args, **kwargs: (1, 2, layers))
-    monkeypatch.setattr(model_mod, "make_pp_cache_transport", lambda *args: None)
-    monkeypatch.setattr(model_mod, "select_moe_comm_method", lambda *args: model_mod.MoECommType.MC2)
     model = model_mod.DeepseekV41Model(vllm_config=vc)
     if encoding == "plain":
         model.validate_weight_reload()

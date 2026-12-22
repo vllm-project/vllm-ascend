@@ -29,64 +29,20 @@ def _reference(codes, scales):
 
 @pytest.fixture
 def pair79_config(tmp_path, monkeypatch):
-    from vllm.config import CompilationMode, LoadConfig, set_current_vllm_config
+    from vllm.config import LoadConfig, set_current_vllm_config
 
-    from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig, normalize_engram_config
+    from tests.deepseek_v41_utils import make_engram_pp_config
     from vllm_ascend.models.deepseek_v41 import model
     from vllm_ascend.models.deepseek_v41.engram import embedding
-
-    hf = SimpleNamespace(
-        num_hidden_layers=3,
-        num_attention_heads=1,
-        vocab_size=32,
-        hc_mult=1,
-        n_routed_experts=0,
-        index_topk=1,
-        compress_ratios=[0] * 3,
-        kv_source_layer_ids=[],
-        index_source_layer_ids=[],
-        candidate_source_layer_id=0,
-        candidate_topk_blocks=1,
-        candidate_block_size=1,
-        engram_layer_ids=[1],
-        engram_num_embeddings=[9],
-        engram_head_dim=256,
-        engram_vocab_size=3,
-        engram_max_ngram_size=2,
-        engram_n_heads=2,
-        engram_compressed_vocab_size=32,
-        engram_pad_token_id=0,
-    )
-    vc = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf, model=str(tmp_path), head_dtype=None),
-        additional_config={
-            "engram_config": {"cpu_offload": True, "dp_shared_memory": False, "host_encoding": "pair79"}
-        },
-        engram_config=None,
-        quant_config=None,
-        speculative_config=None,
-        cache_config=None,
-        load_config=LoadConfig(safetensors_load_strategy="lazy"),
-        parallel_config=SimpleNamespace(use_sequence_parallel_moe=False, use_ubatching=False, tensor_parallel_size=1),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=0, mode=CompilationMode.NONE),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=6),
-        attention_config=SimpleNamespace(backend=None),
-    )
-    normalize_engram_config(vc)
-    config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **vc.additional_config)
-    monkeypatch.setattr(model, "get_ascend_config", lambda: config)
 
     # Isolate one decoder block from attention, MoE and tokenizer initialization.
     block = torch.nn.Module()
     block.engram = torch.nn.Module()
     block.mlp = torch.nn.Identity()
     block.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(swa_cache_layer=None))
-    layers = torch.nn.ModuleList([model.PPMissingLayer(), block, model.PPMissingLayer()])
-    monkeypatch.setattr(model, "make_layers", lambda *args, **kwargs: (1, 2, layers))
+    vc = make_engram_pp_config(monkeypatch, block, engram_layer=1, encoding="pair79", model_path=str(tmp_path))
+    vc.load_config = LoadConfig(safetensors_load_strategy="lazy")
     monkeypatch.setattr(model, "create_engram_hash_state", lambda *args, **kwargs: None)
-    monkeypatch.setattr(model, "select_moe_comm_method", lambda *args: model.MoECommType.MC2)
-    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
-    monkeypatch.setattr(model, "make_pp_cache_transport", lambda *args: None)
     for module in (model, embedding):
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -144,6 +100,7 @@ def test_pair79_checkpoint_to_lookup(tmp_path, pair79_config, omit_weight):
 @pytest.fixture(scope="module")
 def pair79_table():
     assert enable_custom_op()
+    init_device_properties_triton()
     device = torch.device("npu", torch.npu.current_device())
     # Rotate all 6,241 pairs through every position.
     alphabet = torch.tensor(
@@ -157,16 +114,14 @@ def pair79_table():
     host = HostUvaBuffer((rows, ROW_BYTES), torch.uint8, device, "_codes_uva", torch.nn.Module())
     try:
         torch.ops._C_ascend.engram_pair79_pack(codes, scales, host.tensor)
-        yield host, pair79_dictionary(device), ref
+        yield host, pair79_dictionary(device), ref, get_vectorcore_num()
     finally:
         host.close()
 
 
 @pytest.mark.parametrize("dtype,first,start", [(torch.int32, 0, 0), (torch.int64, 21, 2**33)])
 def test_pair79_host_lookup(pair79_table, dtype, first, start):
-    host, lut, ref = pair79_table
-    init_device_properties_triton()
-    cores = get_vectorcore_num()
+    host, lut, ref, cores = pair79_table
     heads = 3
     # Cross each dispatch transition with the TP8 head count. The 8,192-token
     # case covers every source row, including the final row of the mapping.
@@ -207,9 +162,7 @@ def test_pair79_host_lookup(pair79_table, dtype, first, start):
 
 def test_pair79_reuses_compiled_variant(pair79_table, monkeypatch):
     """Cross scheduling and shard alignment boundaries with a fixed layout."""
-    host, lut, ref = pair79_table
-    init_device_properties_triton()
-    cores = get_vectorcore_num()
+    host, lut, ref, cores = pair79_table
     original = engram_pair79._lookup_pair79_kernel
     kernel = engram_pair79.triton.jit(original.fn, do_not_specialize=original.do_not_specialize)
     compile_spy = Mock(wraps=kernel._do_compile)

@@ -865,23 +865,27 @@ def pair79_host(monkeypatch):
     monkeypatch.setattr(torch, "device", lambda *_: device)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
     monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", lambda: True)
-    holder = SimpleNamespace(ptrs=torch.zeros(1, dtype=torch.long), close=Mock())
+    holder = SimpleNamespace(ptrs=torch.zeros(1, dtype=torch.long), close=Mock(), lookup=Mock())
 
     def allocate(shape, dtype, device, name, table):
         holder.tensor = torch.full(shape, 31, dtype=dtype, device=device)
         table.register_buffer(f"{name}_ptrs", holder.ptrs, persistent=False)
         return holder
 
-    holder.lookup = Mock()
-    cls = embedding_mod.AscendParallelEngramEmbedding
+    def pack(src, raw, dest):
+        if (src == 17).any():
+            raise RuntimeError("Engram code outside the pair79 alphabet")
+        dest[:, :1].copy_(src[:, :1])
+        dest[:, -8:].copy_(raw)
+
     monkeypatch.setattr(embedding_mod, "HostUvaBuffer", allocate)
-    monkeypatch.setattr(torch.ops._C_ascend, "engram_pair79_pack", Mock(), raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "engram_pair79_pack", pack, raising=False)
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.ops.triton.engram_pair79", SimpleNamespace(lookup_pair79=holder.lookup)
     )
 
     def make_table(heads=(5, 7)):
-        return cls(
+        return embedding_mod.AscendParallelEngramEmbedding(
             sum(heads), 256, heads, 0, checkpoint_layer_id=1, cpu_offload=True, dp_shared_memory=False, pair79=True
         )
 
@@ -889,7 +893,7 @@ def pair79_host(monkeypatch):
 
 
 @pytest.mark.parametrize("problem", ["fp8", "scale_dtype", "scale_rows", "width", "short", None, "writer"])
-def test_pair79_indexed_shard_and_source_checks(tmp_path, monkeypatch, request, problem):
+def test_pair79_indexed_shard_and_source_checks(tmp_path, request, problem):
     key, scale_key = "layers.1.engram.embed.weight", "layers.1.engram.embed.scale"
     width = 128 if problem == "width" else 256
     codes = torch.arange(8, dtype=torch.int8).view(-1, 1).expand(8, width).contiguous()
@@ -910,15 +914,8 @@ def test_pair79_indexed_shard_and_source_checks(tmp_path, monkeypatch, request, 
             embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79_rows={1: 9 if problem == "short" else 7})
         return
 
-    def pack(src, raw, dest):
-        if (src == 17).any():
-            raise RuntimeError("Engram code outside the pair79 alphabet")
-        dest[:, :1].copy_(src[:, :1])
-        dest[:, -8:].copy_(raw)
-
     embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79_rows={1: 7})
     make_table, holder = request.getfixturevalue("pair79_host")
-    monkeypatch.setattr(torch.ops._C_ascend, "engram_pair79_pack", pack)
     with track_host_offload_owners() as owners:
         table = make_table(heads=(2, 5))
         table.bind_checkpoint(tmp_path, key)
@@ -955,43 +952,46 @@ def test_pair79_allocation_failure_keeps_the_buffer_for_cleanup_retry(monkeypatc
     holder.close.assert_called_once_with()
 
 
-@pytest.mark.parametrize("case", ["private", "failure", "disabled", "no_triton"])
-def test_pair79_host_registration_lifetime(monkeypatch, pair79_host, case):
+@pytest.mark.parametrize("triton,packer,reason", [(False, True, "requires Triton"), (True, False, "CPU packer")])
+def test_pair79_requires_backend_before_allocation(monkeypatch, pair79_host, triton, packer, reason):
     make_table, holder = pair79_host
-    if case in ("no_triton", "disabled"):
-        if case == "no_triton":
-            monkeypatch.setattr(sys.modules["vllm.triton_utils"], "HAS_TRITON", False)
-        else:
-            monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", lambda: False)
-        with pytest.raises(RuntimeError, match="requires Triton" if case == "no_triton" else "CPU packer"):
-            make_table()
-        assert not hasattr(holder, "tensor")
-        return
-    if case == "failure":
-        monkeypatch.setattr(embedding_mod, "register_host_offload_storage", Mock(side_effect=TypeError("registration")))
-        with pytest.raises(TypeError, match="registration"):
-            make_table()
-    else:
-        table = make_table()
-        assert table.weight.shape == (7, 224) and table.weight.dtype == torch.uint8
-        assert table.weight_scale_inv is None
-        assert getattr(table.weight, embedding_mod.HOST_OFFLOAD_STORAGE_ATTR) is holder.tensor
-        out = torch.empty((2, 1, 256), dtype=torch.bfloat16)
-        ids = torch.tensor([[0, 5], [2, 11]])
+    monkeypatch.setattr(sys.modules["vllm.triton_utils"], "HAS_TRITON", triton)
+    monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", lambda: packer)
+    with pytest.raises(RuntimeError, match=reason):
+        make_table()
+    assert not hasattr(holder, "tensor")
+
+
+def test_pair79_failed_registration_closes_buffer(monkeypatch, pair79_host):
+    make_table, holder = pair79_host
+    monkeypatch.setattr(embedding_mod, "register_host_offload_storage", Mock(side_effect=TypeError("registration")))
+    with pytest.raises(TypeError, match="registration"):
+        make_table()
+    holder.close.assert_called_once_with()
+
+
+def test_pair79_host_registration_lifetime(monkeypatch, pair79_host):
+    make_table, holder = pair79_host
+    table = make_table()
+    assert table.weight.shape == (7, 224) and table.weight.dtype == torch.uint8
+    assert table.weight_scale_inv is None
+    assert getattr(table.weight, embedding_mod.HOST_OFFLOAD_STORAGE_ATTR) is holder.tensor
+    out = torch.empty((2, 1, 256), dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 5], [2, 11]])
+    table.lookup(ids, out)
+    # TP rank 1 owns the second head and rows [5, 12).
+    launch = holder.lookup.call_args.kwargs
+    assert launch["output"].data_ptr() == out.data_ptr()
+    assert (launch["head_start"], launch["vocab_start"], launch["vocab_end"]) == (1, 5, 12)
+    monkeypatch.setattr(embedding_mod, "weight_update_active", lambda: True)
+    with pytest.raises(NotImplementedError, match="online weight updates"):
+        table.weight.weight_loader(table.weight, torch.empty((12, 256), dtype=torch.int8))
+    table.close_host_offload()
+    table.close_host_offload()
+    with pytest.raises(RuntimeError, match="released"):
         table.lookup(ids, out)
-        # TP rank 1 owns the second head and rows [5, 12).
-        launch = holder.lookup.call_args.kwargs
-        assert launch["output"].data_ptr() == out.data_ptr()
-        assert (launch["head_start"], launch["vocab_start"], launch["vocab_end"]) == (1, 5, 12)
-        monkeypatch.setattr(embedding_mod, "weight_update_active", lambda: True)
-        with pytest.raises(NotImplementedError, match="online weight updates"):
-            table.weight.weight_loader(table.weight, torch.empty((12, 256), dtype=torch.int8))
-        table.close_host_offload()
-        table.close_host_offload()
-        with pytest.raises(RuntimeError, match="released"):
-            table.lookup(ids, out)
-        assert not table.weight.numel() and table._codes_uva is None
-        assert "_codes_uva_ptrs" not in table._buffers and "_pair79_lut" not in table._buffers
+    assert not table.weight.numel() and table._codes_uva is None
+    assert "_codes_uva_ptrs" not in table._buffers and "_pair79_lut" not in table._buffers
     holder.close.assert_called_once_with()
 
 
