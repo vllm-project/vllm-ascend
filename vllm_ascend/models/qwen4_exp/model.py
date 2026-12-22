@@ -120,9 +120,7 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
-    if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
-        return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
-    return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
+    return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
 
 
 # The upstream decoder resolves this module global when it creates each PLE.
