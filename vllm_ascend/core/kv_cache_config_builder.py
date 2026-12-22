@@ -250,10 +250,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
-            elif speculative is not None and speculative.method == "dflash":
-                from vllm_ascend.patch.platform.patch_kv_cache_coordinator import configure_dflash_prefix_cache
-
-                configure_dflash_prefix_cache(vllm_config, groups)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)

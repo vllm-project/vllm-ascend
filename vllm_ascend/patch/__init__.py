@@ -280,9 +280,10 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
-#   Target: DFlash window lookup and HybridKVCacheCoordinator.find_longest_cache_hit_per_group
+#   Target: DFlashSlidingWindowManager prefix lookup, tail caching, copy-on-write
+#   and HybridKVCacheCoordinator.find_longest_cache_hit_per_group
 #   Why: DFlash expects whole blocks and a shorter draft hit can leave a stale tail on load.
-#   How: Select a per-group policy for 64-token hits and reconcile shorter hits before transfer.
+#   How: Delegate fine-grained lookup inside the readable window and reconcile shorter hits before transfer.
 #   Related PR: https://github.com/vllm-project/vllm/pull/67547
 #   Future plan: Remove both when vLLM supports partial DFlash hits and lagging draft windows.
 #

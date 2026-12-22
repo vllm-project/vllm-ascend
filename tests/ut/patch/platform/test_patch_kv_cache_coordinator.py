@@ -15,7 +15,12 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -605,9 +610,9 @@ DFLASH_BLOCK_SIZE = 4608
 DFLASH_MATCH_UNIT = 64
 
 
-def _plan_dflash_cache(unit=DFLASH_MATCH_UNIT, method="dflash", draft_block=DFLASH_BLOCK_SIZE):
+def _plan_dflash_cache(unit=DFLASH_MATCH_UNIT, draft_block=DFLASH_BLOCK_SIZE):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(method=method),
+        speculative_config=SimpleNamespace(method="dflash"),
         cache_config=SimpleNamespace(
             enable_prefix_caching=True,
             prefix_match_unit=unit,
@@ -630,15 +635,17 @@ def _plan_dflash_cache(unit=DFLASH_MATCH_UNIT, method="dflash", draft_block=DFLA
         "gdn": MambaManager.layer_config(state, enable_prefix_caching=True),
     }
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
-    return config, KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
+    return config, KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
 
 
 class TestDFlashPrefixCache(TestCase):
-    def _init_cache(self, draft_block=DFLASH_BLOCK_SIZE, lookahead=0):
-        config, cache = _plan_dflash_cache(draft_block=draft_block)
+    def _init_cache(self, draft_block=DFLASH_BLOCK_SIZE, lookahead=0, unit=DFLASH_MATCH_UNIT):
+        config, cache = _plan_dflash_cache(unit, draft_block)
         sizes = resolve_kv_cache_block_sizes(cache, config)
-        self.assertEqual(sizes, (DFLASH_BLOCK_SIZE, DFLASH_MATCH_UNIT))
-        self.assertEqual(resolve_cache_hit_alignment_tokens(cache, config, *sizes), DFLASH_MATCH_UNIT)
+        scheduler_block_size, hash_block_size = sizes
+        alignment = resolve_cache_hit_alignment_tokens(cache, config, *sizes)
+        if unit is not None:
+            self.assertEqual(alignment, unit)
         self.coordinator = AscendHybridKVCacheCoordinator(
             kv_cache_config=cache,
             max_model_len=32768,
@@ -646,26 +653,31 @@ class TestDFlashPrefixCache(TestCase):
             enable_caching=True,
             enable_kv_cache_events=False,
             dcp_world_size=1,
-            scheduler_block_size=DFLASH_BLOCK_SIZE,
-            hash_block_size=DFLASH_MATCH_UNIT,
+            scheduler_block_size=scheduler_block_size,
+            hash_block_size=hash_block_size,
             num_hash_lookahead_tokens=lookahead,
         )
         self.pool = self.coordinator.block_pool
         self.draft = next(m for m in self.coordinator.single_type_managers if isinstance(m, DFlashSlidingWindowManager))
-        self.hashes = [i.to_bytes(8, "big") for i in range(1, 101)]
+        self.assertIs(type(self.draft), DFlashSlidingWindowManager)
+        self.assertEqual(self.draft.cache_hit_alignment_tokens, alignment)
+        self.hashes = [i.to_bytes(8, "big") for i in range(1, 6400 // hash_block_size + 1)]
         self.request = SimpleNamespace(
-            request_id="prompt", num_prompt_tokens=6000, block_hashes=self.hashes[:93], shared_prefix_boundary=0
+            request_id="prompt",
+            num_prompt_tokens=6000,
+            block_hashes=self.hashes[: 6000 // hash_block_size],
+            shared_prefix_boundary=0,
         )
 
     def _lookup(self, limit=6199, length=6200):
         (blocks,), hit = self.draft.find_longest_cache_hit(
-            self.hashes[: length // DFLASH_MATCH_UNIT],
+            self.hashes[: length // self.pool.hash_block_size],
             limit,
             [self.draft.kv_cache_group_id],
             self.pool,
             self.draft.block_size,
             self.draft.manager_config,
-            DFLASH_MATCH_UNIT,
+            self.draft.cache_hit_alignment_tokens,
             num_request_tokens=length,
         )
         return blocks, hit
@@ -683,13 +695,45 @@ class TestDFlashPrefixCache(TestCase):
         self.assertEqual(hit, 64)
         self.assertEqual(blocks, draft.req_to_blocks["prompt"][:1])
 
-    def test_opt_in_only(self):
-        for unit, method in [(None, "dflash"), (128, "dflash"), (64, "eagle3")]:
-            with self.subTest(unit=unit, method=method):
-                _, cache = _plan_dflash_cache(unit, method)
-                draft = next(g for g in cache.kv_cache_groups if "draft" in g.layer_names)
-                self.assertIs(draft.manager_cls, DFlashSlidingWindowManager)
-                self.assertEqual(draft.block_size, DFLASH_BLOCK_SIZE)
+    def test_prefix_granularity(self):
+        # Include non-powers of two and the native whole-block lookup.
+        for unit in range(1, DFLASH_BLOCK_SIZE + 1):
+            if DFLASH_BLOCK_SIZE % unit:
+                continue
+            with self.subTest(unit=unit):
+                self._init_cache(unit=unit)
+                draft = self.draft
+                blocks = draft.allocate_new_blocks("prompt", 6000, 6000)
+                draft.cache_blocks(self.request, 6000, replay_boundaries=())
+                hit_blocks, hit = self._lookup()
+                self.assertEqual(hit, 5999 // unit * unit)
+                self.assertEqual(hit_blocks, blocks[:1] if hit == DFLASH_BLOCK_SIZE else blocks)
+
+    def test_default_granularity(self):
+        # Mixed pages can match at the GCD while scheduling still uses the LCM.
+        for block, scheduler, alignment, hit in [
+            (4608, 4608, 4608, 4608),
+            (128, 4608, 128, 5888),
+            (1024, 9216, 512, 5632),
+        ]:
+            with self.subTest(block=block):
+                self._init_cache(draft_block=block, unit=None)
+                self.assertEqual(self.coordinator.scheduler_block_size, scheduler)
+                self.assertEqual(self.draft.cache_hit_alignment_tokens, alignment)
+                self.draft.allocate_new_blocks("prompt", 6000, 6000)
+                self.draft.cache_blocks(self.request, 6000, replay_boundaries=())
+                self.assertEqual(self._lookup()[1], hit)
+
+    def test_invalid_unit_and_regular_sliding_window(self):
+        config, cache = _plan_dflash_cache(unit=100)
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            resolve_kv_cache_block_sizes(cache, config)
+
+        config.cache_config.prefix_match_unit = 64
+        draft = next(g for g in cache.kv_cache_groups if "draft" in g.layer_names)
+        draft.manager_config = SlidingWindowManager.config(sliding_window=4096)
+        with self.assertRaisesRegex(ValueError, "SlidingWindowManager"):
+            resolve_kv_cache_block_sizes(cache, config)
 
     def test_chunked_prompt_and_private_tail(self):
         self._init_cache()
