@@ -283,6 +283,7 @@ TITLES = {
         "zh": "LMCache 部署",
     },
     "user_guide/feature_guide/lora.md": {"en": "LoRA", "zh": "LoRA"},
+    "user_guide/feature_guide/moe_expert_offload.md": {"en": "MoE Expert Offload", "zh": "MoE 专家卸载"},
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},

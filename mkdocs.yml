@@ -335,6 +335,7 @@ nav:
         - user_guide/feature_guide/kvpp.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
         - user_guide/feature_guide/encoder_cache_offload.md
+        - user_guide/feature_guide/moe_expert_offload.md
         - user_guide/feature_guide/preempt_offload_connector.md
         - user_guide/feature_guide/qwen_shared_ple.md
         - user_guide/feature_guide/decoder_append_prefill.md
