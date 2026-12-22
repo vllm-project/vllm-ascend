@@ -175,3 +175,38 @@ def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
     check_accuracy(actual, expected, record_property, "strided_verify")
     check_records(replay, records, 128, record_property, "strided_replay")
     torch.testing.assert_close(state, before, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch", [8, 22])
+def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch):
+    if gdn.get_ascend_device_type() != gdn.AscendDeviceType.A3:
+        pytest.skip("A3 fused sigmoid RMSNorm")
+    from vllm_ascend.ops.triton.gdn import gdn_recoverssm_verify_mix as mix
+
+    # Include empty rows, a null page and all four window lengths.
+    lengths = ([4, 0, 1, 3, 2, 1] * 4)[:batch]
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    pages = list(range(1, batch + 1))
+    pages[2] = 0
+    layer, _ = packed_layer(npu, batch + 1, 16, 32, 128, 128, 4, torch.bfloat16, False)
+    _, state, replay = layer.kv_cache
+    before = state.clone()
+    inputs = model_inputs(npu, offsets[-1], 16, 32, 128, 128)
+    starts = torch.tensor(offsets, device=npu, dtype=torch.int32)
+    indices = torch.tensor(pages, device=npu, dtype=torch.int32)
+    z = torch.randn(offsets[-1], 96, 128, device=npu, dtype=torch.bfloat16)[:, -32:]
+    weight = torch.linspace(0.5, 1.5, 128, device=npu)
+    eps = 1e-6
+    raw, _, records = cpu_reference(inputs, state, offsets, pages)
+    x = raw.bfloat16().double()
+    expected = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.cpu() * z.cpu().double().sigmoid()
+    launches = trace_launches(monkeypatch, mix, "_gdn_verify_mix_kernel")
+    out = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
+    actual = verify(inputs, layer, starts, indices, 4, out=out, sigmoid_norm=(z, weight, eps))
+    assert actual is out
+    assert len(launches) == int(batch > 8 and mix.scope is not None)
+    check_accuracy(actual, expected, record_property, "sigmoid_norm")
+    check_records(replay, records, 128, record_property, "sigmoid_replay")
+    torch.testing.assert_close(state, before, atol=0, rtol=0)
