@@ -172,21 +172,24 @@ def verify_release_containment(
     prs: set[int],
     release_ref: str,
     release_patch_ids: dict[str, str],
-) -> tuple[dict[int, str], list[str]]:
+) -> tuple[dict[int, str], dict[int, str], list[str]]:
     """Check that every fragment PR's change ships in the release ref.
 
     A PR counts as contained when its merge commit is an ancestor of the release ref,
-    or when a release-only backport commit carries the same patch. Everything else —
-    including PRs whose merge commit cannot be found locally — is reported with a
-    reason, because archiving those fragments under this version would lose the entry
-    from the next release's notes. Returns the reasons by PR plus lookup errors.
+    or when a release-only backport commit carries the same patch. Returns two refusal
+    maps plus lookup errors: `unshipped` holds PRs proven absent from the release, and
+    `unverifiable` holds PRs whose merge commit cannot be found locally, so containment
+    is unknown rather than disproven. Archiving fragments from either set would risk
+    this release's or the next release's notes, so both refuse unless
+    --allow-uncontained is passed.
     """
-    not_contained: dict[int, str] = {}
+    unshipped: dict[int, str] = {}
+    unverifiable: dict[int, str] = {}
     errors: list[str] = []
     for pr in sorted(prs):
         sha = find_merge_commit(repo_root, pr)
         if sha is None:
-            not_contained[pr] = "merge commit not found in the local git history (fetch the default branch first)"
+            unverifiable[pr] = "merge commit not found in the local git history (fetch the default branch first)"
             continue
         contained = subprocess.run(
             ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", sha, release_ref],
@@ -203,10 +206,10 @@ def verify_release_containment(
         backport = release_patch_ids.get(patch_id) if patch_id else None
         if backport is not None:
             continue
-        not_contained[pr] = (
+        unshipped[pr] = (
             f"merge commit {sha[:12]} is not in '{release_ref}' and no patch-equivalent backport was found"
         )
-    return not_contained, errors
+    return unshipped, unverifiable, errors
 
 
 def parse_fragment(path: Path, errors: list[str]) -> list[Entry]:
@@ -577,25 +580,41 @@ def main():
                 if patch:
                     release_patch_ids[patch] = sha
         fragment_prs = {entry.pr for entry in entries}
-        uncontained, lookup_errors = verify_release_containment(repo_root, fragment_prs, resolved_ref, release_patch_ids)
+        unshipped, unverifiable, lookup_errors = verify_release_containment(
+            repo_root, fragment_prs, resolved_ref, release_patch_ids
+        )
         for error in lookup_errors:
             print(f"Warning: {error}", file=sys.stderr)
-        if uncontained:
-            listing = ", ".join(f"#{pr}" for pr in sorted(uncontained))
+        if unshipped:
+            listing = ", ".join(f"#{pr}" for pr in sorted(unshipped))
             print(
-                f"Error: {len(uncontained)} fragment PR(s) do not ship in {args.release_ref}: {listing}.",
+                f"Error: {len(unshipped)} fragment PR(s) do not ship in {args.release_ref}: {listing}.",
                 file=sys.stderr,
             )
-            for pr in sorted(uncontained):
-                print(f"  - #{pr}: {uncontained[pr]}", file=sys.stderr)
+            for pr in sorted(unshipped):
+                print(f"  - #{pr}: {unshipped[pr]}", file=sys.stderr)
             print(
                 "Their changes are not part of this release; archiving their fragments under this version"
                 " would lose the entries from the next release's notes. Move these fragments back to"
                 " release_notes/fragments/, or re-run with --allow-uncontained to archive anyway.",
                 file=sys.stderr,
             )
-            if not args.allow_uncontained:
-                return 1
+        if unverifiable:
+            listing = ", ".join(f"#{pr}" for pr in sorted(unverifiable))
+            print(
+                f"Error: {len(unverifiable)} fragment PR(s) could not be verified against"
+                f" {args.release_ref} in this checkout: {listing}.",
+                file=sys.stderr,
+            )
+            for pr in sorted(unverifiable):
+                print(f"  - #{pr}: {unverifiable[pr]}", file=sys.stderr)
+            print(
+                "Their containment is unknown, not disproven: fetch the default branch and the release"
+                " ref and re-run before archiving. Re-run with --allow-uncontained to archive anyway.",
+                file=sys.stderr,
+            )
+        if (unshipped or unverifiable) and not args.allow_uncontained:
+            return 1
 
     audit_result = None
     if raw_commits is not None:

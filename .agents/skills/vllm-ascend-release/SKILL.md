@@ -519,12 +519,8 @@ git checkout -b release/${VERSION}
 # Archive the consumed fragments (moves them to release_notes/archive/${VERSION}/,
 # fragments are never deleted: they are the raw material of the release notes).
 # ${RELEASE_REF} is the branch or commit the release ships from (e.g. releases/v0.35.0rc;
-# origin/<ref> is resolved automatically). The containment check verifies every fragment
-# PR ships in the release — its merge commit is contained in the ref, or a
-# patch-equivalent backport commit on the release branch carries the change — so a
-# fragment for a change that missed the release branch is not archived under this
-# version (it would be lost from the next release's notes). Use --allow-uncontained
-# only as a conscious, documented exception.
+# origin/<ref> is resolved automatically). See --release-ref in the Script Reference for
+# the containment criteria; --allow-uncontained is a conscious, documented exception.
 uv run python scripts/collect_release_notes.py \
   --version ${VERSION} \
   --raw-commits output/${VERSION}/0-current-raw-commits.md \
