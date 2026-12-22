@@ -2,61 +2,242 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import logging
+from collections.abc import Mapping
+from contextlib import ExitStack
+from dataclasses import replace
 from typing import Any, cast
 
+import numpy as np
 import torch
+from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
-    DFlashSpeculator,
-)
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.utils import groups_with_metadata_builders
 
+from vllm_ascend.ascend_config import draft_config_context
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
+from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
+from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
+from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
-logger = logging.getLogger(__name__)
+
+def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
+    """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
+    backend = _get_graph_update_backend(attn_groups)
+    if issubclass(backend, AscendMLABackend):
+        builders = [
+            group.get_metadata_builder(0)
+            for groups in attn_groups
+            for group in groups_with_metadata_builders(groups)
+            if issubclass(group.backend, AscendMLABackend)
+        ]
+        use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
+        use_flashmla = all(
+            getattr(builder, "flashmla_state", None) is not None and not getattr(builder, "use_a3_mla_sink", False)
+            for builder in builders
+        )
+        return "MLA", bool(builders) and use_flashmla, bool(builders) and use_a3
+    if issubclass(backend, AscendAttentionBackend):
+        return "GQA", False, False
+    return None, False, False
 
 
-class AscendDFlashSpeculator(DFlashSpeculator):
-    def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
-        num_tokens_padded = num_reqs_padded * self.num_query_per_req
-        with build_attn_metadata_wrapper():
-            attn_metadata = self._build_draft_attn_metadata(
-                num_reqs=self.input_batch.num_reqs,
-                num_reqs_padded=num_reqs_padded,
-                num_tokens_padded=num_tokens_padded,
-                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                step=self.num_query_per_req,
-                causal=self._group_causal,
-            )
-        self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
-        return [attn_metadata]
+def install_ascend_dflash_input_preparation() -> None:
+    # DFlash and DSpark share the input-preparation symbol in the upstream module.
+    dflash_speculator.prepare_dflash_inputs = _prepare_dflash_inputs_with_block_stride
 
-    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
-        """Rebuild ``actual_seq_lengths_q`` from the padded request count,
-        mirroring Eagle's ``_update_decode_attn_metadata``.
 
-        Upstream ``Speculator._build_draft_attn_metadata`` clamps
-        ``query_start_loc`` at the real ``num_reqs`` to keep the cumulative
-        series non-decreasing, so when a batch is padded to a capture size
-        (``num_reqs_padded > num_reqs``) the cumulative query lengths stop at
-        ``num_reqs * num_query_per_req`` instead of ``num_tokens_padded``. The
-        Ascend FIA operator requires, in TND layout, that the last element of
-        ``actual_seq_lengths_q`` equals the query token count of the graph
-        being replayed; otherwise tiling fails with
-        ``queryT != last element of actualSequenceLengthQ``.
+def _prepare_dflash_inputs_with_block_stride(
+    input_buffers: InputBuffers,
+    query_slot_mapping: torch.Tensor,
+    context_positions: torch.Tensor,
+    context_slot_mapping: torch.Tensor,
+    sample_indices: torch.Tensor,
+    sample_pos: torch.Tensor,
+    sample_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    input_batch: InputBatch,
+    num_sampled: torch.Tensor,
+    num_rejected: torch.Tensor,
+    last_sampled: torch.Tensor,
+    next_prefill_tokens: torch.Tensor,
+    input_temperature: torch.Tensor,
+    input_seeds: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    block_stride: int,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    # Upstream main passes block_stride between block_size and cp_rank.
+    prepare_dflash_inputs_triton(
+        input_buffers,
+        query_slot_mapping,
+        context_positions,
+        context_slot_mapping,
+        sample_indices,
+        sample_pos,
+        sample_idx_mapping,
+        temperature,
+        seeds,
+        input_batch,
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        next_prefill_tokens,
+        input_temperature,
+        input_seeds,
+        block_table,
+        block_size,
+        *args,
+        block_stride=block_stride,
+        **kwargs,
+    )
+
+
+class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+    # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
+    draft_graph_replay_metadata: dict[str, Any] | None = None
+
+    use_a3_mla_sink: bool = False
+    _windowed_fia_layers: tuple[str, ...] = ()
+    _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
+
+    if not vllm_version_is("0.33.0"):
+
+        def supports_batch_sharded_draft_logits(self) -> bool:
+            # NPU draft-logits kernels index the cache by request state.
+            return False
+
+    @draft_config_context()
+    def load_draft_model(
+        self,
+        target_model: torch.nn.Module,
+        target_attn_layer_names: set[str],
+    ) -> torch.nn.Module:
+        model = super().load_draft_model(target_model, target_attn_layer_names)
+        # QuaRot targets require draft weights to be aligned after sharing
+        # target layers, using the target Ascend configuration.
+        if hasattr(model, "post_process"):
+            model.post_process(self.vllm_config)
+        return model
+
+    def _build_attn_metadata(
+        self,
+        num_reqs: int,
+        batch_desc: BatchExecutionDescriptor,
+        query_start_loc_np: np.ndarray,
+        seq_lens_cpu_upper_bound: torch.Tensor,
+        step: int,
+        causal: bool | Mapping[int, bool] = True,
+        dcp_local_seq_lens: torch.Tensor | None = None,
+    ) -> dict[str, Any] | None:
+        """Build Ascend draft metadata through the upstream attention hook.
+
+        FIA needs rejection-adjusted host lengths after input preparation.
+        A windowed FlashMLA group consumes the device KV lengths directly
+        and needs the valid Q prefix when a proposal hits the model limit.
         """
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
-        for metadata in attn_metadata.values():
-            metadata.actual_seq_lengths_q = query_lens_list
+        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # The draft forward may process padded inputs outside FULL graphs, but
+        # attention only consumes the tokens owned by real requests there.
+        num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
+        use_fia = self.attn_architecture == "MLA" and not (self.use_flashmla or self.use_a3_mla_sink)
+        use_band = self.attn_architecture == "MLA" and bool(self._windowed_flashmla_builders)
+        valid_queries = None
+        seq_lens_cpu = None
+        with build_attn_metadata_wrapper(), ExitStack() as stack:
+            if use_fia:
+                capped_fia = self._windowed_fia_layers and self.draft_max_seq_len == self.max_model_len
+                seq_lens_cpu, valid_queries = prepare_draft_fia_lengths(
+                    self, num_reqs, num_reqs_padded, window_step=step if capped_fia else None
+                )
+            if use_band and self.draft_max_seq_len == self.max_model_len:
+                # Both DFlash sampling layouts store first Q position + 1 in the first sample slot.
+                stride = self.num_speculative_steps
+                first_positions = self.sample_pos[: num_reqs * stride : stride] - 1
+                for builder in self._windowed_flashmla_builders:
+                    stack.enter_context(builder.limit_query_positions(first_positions, self.max_model_len))
+            if use_fia or use_band:
+                stack.enter_context(
+                    build_attn_metadata_factory(
+                        self.input_buffers.positions,
+                        num_tokens,
+                        seq_lens_cpu=seq_lens_cpu,
+                        attn_state=AscendAttentionState.ChunkedPrefill,
+                        parallel_config=self.attn_vllm_config.parallel_config,
+                    )
+                )
+            attn_metadata = super()._build_attn_metadata(
+                num_reqs=num_reqs,
+                batch_desc=batch_desc,
+                query_start_loc_np=query_start_loc_np,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                step=step,
+                causal=causal,
+                dcp_local_seq_lens=dcp_local_seq_lens,
+            )
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
+            # FULL replay uses the captured padded Q, so FIA needs cumulative
+            # query lengths through every padded request slot. This covers
+            # FIA-backed GQA and MLA drafts alike, as in DSpark.
+            self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+        if use_fia and attn_metadata and valid_queries is not None and any(count < step for count in valid_queries):
+            self._split_window_query_padding(attn_metadata, valid_queries)
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
+            self.draft_graph_replay_metadata = attn_metadata
+        return attn_metadata
+
+    def _split_window_query_padding(self, attn_metadata, valid_queries: list[int]) -> None:
+        """Give FIA the valid query prefix and a separate zero-KV sequence for its padding."""
+        # TODO: Remove this split and _windowed_fia_layers once FIA device tiling
+        # right-aligns the causal window to the valid Q prefix at max_model_len,
+        # including fixed-width padded queries during FULL graph replay.
+        width = self.num_query_per_req
+        by_group = {}
+        for name in self._windowed_fia_layers:
+            metadata = attn_metadata[name]
+            group = id(metadata)
+            if group not in by_group:
+                decode = metadata.decode
+                query_ends, kv_lens, rows = [], [], []
+                for req, end in enumerate(decode.actual_seq_lengths_q):
+                    count = valid_queries[req] if req < len(valid_queries) else 0
+                    if 0 < count < width:
+                        query_ends.append(end - width + count)
+                        kv_lens.append(decode.seq_lens_list[req])
+                        rows.append(req)
+                    query_ends.append(end)
+                    kv_lens.append(decode.seq_lens_list[req] if count == width else 0)
+                    rows.append(req if count == width else 0)
+                # Layers in one attention group share metadata. Leave any other
+                # consumer of that metadata on its original request layout.
+                split = replace(
+                    decode, actual_seq_lengths_q=query_ends, seq_lens_list=kv_lens, block_table=decode.block_table[rows]
+                )
+                by_group[group] = replace(metadata, decode=split)
+            attn_metadata[name] = by_group[group]
+
+    _update_draft_attn_metadata = update_draft_attn_metadata
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
+        if not self.context_kv_only:
+            self._lmhead_tp_validate_draft_sampling()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -75,14 +256,19 @@ class AscendDFlashSpeculator(DFlashSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
+        kernel_block_sizes: list[int],
     ) -> None:
-        super().set_attn(
-            model_state,
-            kv_cache_config,
-            block_tables,
-            target_input_buffers,
-            target_attn_groups,
-        )
+        # Model loading has already restored the backbone tag. Reapply the draft
+        # tag so builder selection accounts for replicated queries even when PCP > 1.
+        with set_model_tag("dflash_head"):
+            super().set_attn(
+                model_state,
+                kv_cache_config,
+                block_tables,
+                target_input_buffers,
+                target_attn_groups,
+                kernel_block_sizes=kernel_block_sizes,
+            )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
             self.max_num_tokens,
@@ -91,6 +277,12 @@ class AscendDFlashSpeculator(DFlashSpeculator):
         )
         # npu needs attn_backends to update full graph params in run_fullgraph.
         attn_backends: dict[str, type[AttentionBackend]] = {}
+        get_layer_names = getattr(self.model, "get_draft_kv_cache_layer_names", None)
+        get_causal = getattr(self.model, "get_draft_attn_causal", None)
+        # Causality belongs to the model layer even when several layers share a KV group.
+        draft_causal = dict(zip(get_layer_names(), get_causal())) if get_layer_names and get_causal else {}
+        windowed_fia_layers: list[str] = []
+        windowed_flashmla_layers: set[str] = set()
         active_layer_names = self.draft_attn_layer_names
         for kv_cache_group_spec in kv_cache_config.kv_cache_groups:
             layer_names = kv_cache_group_spec.layer_names
@@ -101,9 +293,32 @@ class AscendDFlashSpeculator(DFlashSpeculator):
             attn_layers = get_layers_from_vllm_config(self.vllm_config, layer_type, layer_names)
 
             for layer_name in layer_names:
-                attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
+                layer = attn_layers[layer_name]
+                attn_backends[layer_name] = layer.get_attn_backend()
+                impl = getattr(layer, "impl", None)
+                if layer_name not in draft_causal or not isinstance(impl, AscendMLAImpl) or impl.sliding_window is None:
+                    continue
+                if not draft_causal[layer_name]:
+                    raise ValueError(f"Windowed MLA draft layers must be causal (layer {layer_name}).")
+                if isinstance(impl, AscendMlaDCPImpl):
+                    raise ValueError(f"Windowed MLA draft layer {layer_name} cannot use decode context parallelism.")
+                if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False):
+                    windowed_flashmla_layers.add(layer_name)
+                else:
+                    windowed_fia_layers.append(layer_name)
 
         self.attn_backends = attn_backends
+        self._windowed_fia_layers = tuple(windowed_fia_layers)
+        self._windowed_flashmla_builders = tuple(
+            group.get_metadata_builder(0).flashmla_state
+            for groups in self.attn_groups
+            for group in groups_with_metadata_builders(groups)
+            if not windowed_flashmla_layers.isdisjoint(group.layer_names)
+        )
+        install_ascend_dflash_input_preparation()
+        self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
+            self.attn_groups
+        )
 
     def propose(
         self,
@@ -118,340 +333,46 @@ class AscendDFlashSpeculator(DFlashSpeculator):
         next_prefill_tokens: torch.Tensor,
         temperature: torch.Tensor,
         seeds: torch.Tensor,
-        num_tokens_across_dp: torch.Tensor | None = None,
+        dp_sync_state: Any = None,
         dummy_run: bool = False,
         skip_attn_for_dummy_run: bool = False,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
-        # vLLM #53694 replaced num_tokens_across_dp with the DP sync state.
-        dp_sync: Any = None,
+        num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        self.input_batch = input_batch
-        sync_state = num_tokens_across_dp if vllm_version_is("0.28.0") else dp_sync
-        with build_attn_metadata_wrapper():
-            return super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                sync_state,
-                dummy_run,
-                skip_attn_for_dummy_run,
-                mm_inputs,
-                is_profile=is_profile,
+        sync_state = dp_sync_state
+        if self.pcp_manager is not None:
+            # The target's DP sync describes PCP-local requests. The replicated
+            # draft consumes the restored global batch and must negotiate its
+            # own capacity, including on idle/profile steps.
+            sync_state = None
+        if dummy_run and skip_attn_for_dummy_run:
+            # Profiling runs the draft with its own query token count, which
+            # can differ from the target batch. Let forward_context coordinate
+            # the actual draft counts instead of reusing the target DP state.
+            # TODO: Drop the sync_state reset once main2main includes upstream vLLM
+            # #54856 (facd9a74a1), which resets the profiling DP counts.
+            sync_state = None
+            input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
+                input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-
-
-# main2main compat: upstream ``_prepare_dflash_inputs_kernel`` added four
-# ``temperature``/``seeds`` parameters and corresponding stores (see
-# vllm-project/vllm#50000). Ascend keeps its own kernel for NPU, matching
-# the upstream parameter layout.
-
-if vllm_version_is("0.28.0"):
-
-    @triton.jit
-    def _prepare_dflash_inputs_kernel_ascend(
-        # Outputs
-        out_input_ids_ptr,
-        out_query_positions_ptr,
-        out_query_start_loc_ptr,
-        out_seq_lens_ptr,
-        out_query_slot_mapping_ptr,
-        out_context_positions_ptr,
-        out_context_slot_mapping_ptr,
-        out_sample_indices_ptr,
-        out_sample_pos_ptr,
-        out_sample_idx_mapping_ptr,
-        out_temperature_ptr,
-        out_seeds_ptr,
-        # Inputs from target batch
-        target_positions_ptr,
-        target_query_start_loc_ptr,
-        idx_mapping_ptr,
-        last_sampled_ptr,
-        next_prefill_tokens_ptr,
-        num_sampled_ptr,
-        num_rejected_ptr,
-        # Sampling params
-        temperature_ptr,
-        seeds_ptr,
-        # Block table for slot mapping lookup.
-        block_table_ptr,
-        block_table_stride,
-        # Scalars
-        parallel_drafting_token_id,
-        block_size,
-        num_query_per_req,
-        num_speculative_steps,
-        max_num_reqs,
-        max_num_tokens,
-        max_model_len,
-        SAMPLE_FROM_ANCHOR: tl.constexpr,
-        PAD_SLOT_ID: tl.constexpr,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        req_idx = tl.program_id(0)
-        block_idx = tl.program_id(1)
-        num_reqs = tl.num_programs(0)
-
-        if block_idx > 0:
-            return
-
-        req_state_idx = tl.load(idx_mapping_ptr + req_idx)
-
-        ctx_start = tl.load(target_query_start_loc_ptr + req_idx)
-        ctx_end = tl.load(target_query_start_loc_ptr + req_idx + 1)
-        num_ctx = ctx_end - ctx_start
-
-        nrejected = tl.load(num_rejected_ptr + req_idx)
-        valid_ctx_end = ctx_end - nrejected
-
-        nsampled = tl.load(num_sampled_ptr + req_idx)
-        if nsampled > 0:
-            bonus_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
-        else:
-            # Chunked prefilling: splice in the next prefill token.
-            bonus_token = tl.load(next_prefill_tokens_ptr + req_state_idx).to(tl.int32)
-
-        last_valid_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
-        query_base = req_idx * num_query_per_req
-
-        # --- Context positions / slots ---
-        for j in range(0, num_ctx):
-            ctx_pos_idx = ctx_start + j
-            ctx_pos = tl.load(target_positions_ptr + ctx_pos_idx)
-            ctx_block_num = ctx_pos // block_size
-            ctx_block_num = tl.minimum(ctx_block_num, block_table_stride - 1)
-            ctx_block_id = tl.load(block_table_ptr + req_idx * block_table_stride + ctx_block_num).to(tl.int64)
-            ctx_slot = ctx_block_id * block_size + (ctx_pos % block_size)
-            tl.store(out_context_positions_ptr + ctx_pos_idx, ctx_pos)
-            tl.store(out_context_slot_mapping_ptr + ctx_pos_idx, ctx_slot)
-
-        # --- Query positions / input_ids / slots ---
-        for q_off in range(0, num_query_per_req):
-            query_pos = last_valid_pos + 1 + q_off
-            query_idx = query_base + q_off
-            if q_off == 0:
-                input_id = bonus_token
-            else:
-                input_id = parallel_drafting_token_id
-
-            q_block_num = query_pos // block_size
-            q_block_num = tl.minimum(q_block_num, block_table_stride - 1)
-            q_block_id = tl.load(block_table_ptr + req_idx * block_table_stride + q_block_num).to(tl.int64)
-            q_slot = q_block_id * block_size + (query_pos % block_size)
-
-            tl.store(out_input_ids_ptr + query_idx, input_id)
-            clamped_query_pos = tl.minimum(query_pos, max_model_len - 1)
-            tl.store(out_query_positions_ptr + query_idx, clamped_query_pos)
-            tl.store(out_query_slot_mapping_ptr + query_idx, q_slot)
-
-        sample_off = 0 if SAMPLE_FROM_ANCHOR else 1
-        # --- Sample indices / positions / idx_mapping ---
-        for s_off in range(sample_off, num_query_per_req):
-            sample_idx = req_idx * num_speculative_steps + (s_off - sample_off)
-            query_idx = query_base + s_off
-            query_pos = last_valid_pos + 1 + s_off
-            sample_pos = query_pos + 1 if SAMPLE_FROM_ANCHOR else query_pos
-            tl.store(out_sample_indices_ptr + sample_idx, query_idx)
-            tl.store(out_sample_pos_ptr + sample_idx, sample_pos)
-            tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx)
-
-        tl.store(out_query_start_loc_ptr + req_idx, query_base)
-        # seq_lens is the absolute sequence length the draft attention
-        # reads up to (context + query), not just the count of accepted
-        # tokens this step.
-        tl.store(out_seq_lens_ptr + req_idx, last_valid_pos + 1 + num_query_per_req)
-        # Copy sampling state (added upstream in vllm-project/vllm#50000).
-        tl.store(
-            out_temperature_ptr + req_state_idx,
-            tl.load(temperature_ptr + req_state_idx),
+        self.draft_graph_replay_metadata = None
+        return super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            sync_state,
+            dummy_run,
+            skip_attn_for_dummy_run,
+            mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
         )
-        tl.store(
-            out_seeds_ptr + req_state_idx,
-            tl.load(seeds_ptr + req_state_idx),
-        )
-
-        if req_idx == num_reqs - 1:
-            # Pad per-request buffers to max_num_reqs for CUDA graph safety.
-            last_query_end = num_reqs * num_query_per_req
-            for i in range(num_reqs, max_num_reqs + 1):
-                tl.store(out_query_start_loc_ptr + i, last_query_end)
-            for i in range(num_reqs, max_num_reqs):
-                tl.store(out_seq_lens_ptr + i, 0)
-            # Padded sample slots point at query index 0 (a valid row in
-            # last_hidden_states) so CG replay never reads OOB. Padded sample
-            # idx mappings point to -1, which is ignored during sampling.
-            pad_start = num_reqs * num_speculative_steps
-            pad_end = max_num_reqs * num_speculative_steps
-            for i in range(pad_start, pad_end):
-                tl.store(out_sample_indices_ptr + i, 0)
-                tl.store(out_sample_pos_ptr + i, 0)
-                tl.store(out_sample_idx_mapping_ptr + i, -1)
-            # Pad query slot mappings past num_query_tokens with PAD so the
-            # captured CG sees PAD slots (no K/V write) for replay sizes
-            # larger than the current request count.
-            q_pad_start = num_reqs * num_query_per_req
-            for i in range(q_pad_start, max_num_tokens):
-                tl.store(out_query_slot_mapping_ptr + i, PAD_SLOT_ID)
-else:
-    # main2main compat: upstream ``_prepare_dflash_inputs_kernel`` added
-    # ``cp_rank``/``CP_SIZE``/``CP_INTERLEAVE`` for DCP support (see
-    # vllm-project/vllm#52188). The extra parameters are unused: Ascend does not
-    # run dflash with DCP (CP_SIZE is always 1, where upstream ``cp_local_slot``
-    # yields the same slots as this kernel).
-    @triton.jit
-    def _prepare_dflash_inputs_kernel_ascend(
-        # Outputs
-        out_input_ids_ptr,
-        out_query_positions_ptr,
-        out_query_start_loc_ptr,
-        out_seq_lens_ptr,
-        out_query_slot_mapping_ptr,
-        out_context_positions_ptr,
-        out_context_slot_mapping_ptr,
-        out_sample_indices_ptr,
-        out_sample_pos_ptr,
-        out_sample_idx_mapping_ptr,
-        out_temperature_ptr,
-        out_seeds_ptr,
-        # Inputs from target batch
-        target_positions_ptr,
-        target_query_start_loc_ptr,
-        idx_mapping_ptr,
-        last_sampled_ptr,
-        next_prefill_tokens_ptr,
-        num_sampled_ptr,
-        num_rejected_ptr,
-        # Sampling params
-        temperature_ptr,
-        seeds_ptr,
-        # Block table for slot mapping lookup.
-        block_table_ptr,
-        block_table_stride,
-        # Scalars
-        parallel_drafting_token_id,
-        block_size,
-        num_query_per_req,
-        num_speculative_steps,
-        max_num_reqs,
-        max_num_tokens,
-        max_model_len,
-        cp_rank,
-        SAMPLE_FROM_ANCHOR: tl.constexpr,
-        PAD_SLOT_ID: tl.constexpr,
-        CP_SIZE: tl.constexpr,
-        CP_INTERLEAVE: tl.constexpr,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        req_idx = tl.program_id(0)
-        block_idx = tl.program_id(1)
-        num_reqs = tl.num_programs(0)
-
-        if block_idx > 0:
-            return
-
-        req_state_idx = tl.load(idx_mapping_ptr + req_idx)
-
-        ctx_start = tl.load(target_query_start_loc_ptr + req_idx)
-        ctx_end = tl.load(target_query_start_loc_ptr + req_idx + 1)
-        num_ctx = ctx_end - ctx_start
-
-        nrejected = tl.load(num_rejected_ptr + req_idx)
-        valid_ctx_end = ctx_end - nrejected
-
-        nsampled = tl.load(num_sampled_ptr + req_idx)
-        if nsampled > 0:
-            bonus_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
-        else:
-            # Chunked prefilling: splice in the next prefill token.
-            bonus_token = tl.load(next_prefill_tokens_ptr + req_state_idx).to(tl.int32)
-
-        last_valid_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
-        query_base = req_idx * num_query_per_req
-
-        # --- Context positions / slots ---
-        for j in range(0, num_ctx):
-            ctx_pos_idx = ctx_start + j
-            ctx_pos = tl.load(target_positions_ptr + ctx_pos_idx)
-            ctx_block_num = ctx_pos // block_size
-            ctx_block_num = tl.minimum(ctx_block_num, block_table_stride - 1)
-            ctx_block_id = tl.load(block_table_ptr + req_idx * block_table_stride + ctx_block_num).to(tl.int64)
-            ctx_slot = ctx_block_id * block_size + (ctx_pos % block_size)
-            tl.store(out_context_positions_ptr + ctx_pos_idx, ctx_pos)
-            tl.store(out_context_slot_mapping_ptr + ctx_pos_idx, ctx_slot)
-
-        # --- Query positions / input_ids / slots ---
-        for q_off in range(0, num_query_per_req):
-            query_pos = last_valid_pos + 1 + q_off
-            query_idx = query_base + q_off
-            if q_off == 0:
-                input_id = bonus_token
-            else:
-                input_id = parallel_drafting_token_id
-
-            q_block_num = query_pos // block_size
-            q_block_num = tl.minimum(q_block_num, block_table_stride - 1)
-            q_block_id = tl.load(block_table_ptr + req_idx * block_table_stride + q_block_num).to(tl.int64)
-            q_slot = q_block_id * block_size + (query_pos % block_size)
-
-            tl.store(out_input_ids_ptr + query_idx, input_id)
-            clamped_query_pos = tl.minimum(query_pos, max_model_len - 1)
-            tl.store(out_query_positions_ptr + query_idx, clamped_query_pos)
-            tl.store(out_query_slot_mapping_ptr + query_idx, q_slot)
-
-        sample_off = 0 if SAMPLE_FROM_ANCHOR else 1
-        # --- Sample indices / positions / idx_mapping ---
-        for s_off in range(sample_off, num_query_per_req):
-            sample_idx = req_idx * num_speculative_steps + (s_off - sample_off)
-            query_idx = query_base + s_off
-            query_pos = last_valid_pos + 1 + s_off
-            sample_pos = query_pos + 1 if SAMPLE_FROM_ANCHOR else query_pos
-            tl.store(out_sample_indices_ptr + sample_idx, query_idx)
-            tl.store(out_sample_pos_ptr + sample_idx, sample_pos)
-            tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx)
-
-        tl.store(out_query_start_loc_ptr + req_idx, query_base)
-        # seq_lens is the absolute sequence length the draft attention
-        # reads up to (context + query), not just the count of accepted
-        # tokens this step.
-        tl.store(out_seq_lens_ptr + req_idx, last_valid_pos + 1 + num_query_per_req)
-        # Copy sampling state (added upstream in vllm-project/vllm#50000).
-        tl.store(
-            out_temperature_ptr + req_state_idx,
-            tl.load(temperature_ptr + req_state_idx),
-        )
-        tl.store(
-            out_seeds_ptr + req_state_idx,
-            tl.load(seeds_ptr + req_state_idx),
-        )
-
-        if req_idx == num_reqs - 1:
-            # Pad per-request buffers to max_num_reqs for CUDA graph safety.
-            last_query_end = num_reqs * num_query_per_req
-            for i in range(num_reqs, max_num_reqs + 1):
-                tl.store(out_query_start_loc_ptr + i, last_query_end)
-            for i in range(num_reqs, max_num_reqs):
-                tl.store(out_seq_lens_ptr + i, 0)
-            # Padded sample slots point at query index 0 (a valid row in
-            # last_hidden_states) so CG replay never reads OOB. Padded sample
-            # idx mappings point to -1, which is ignored during sampling.
-            pad_start = num_reqs * num_speculative_steps
-            pad_end = max_num_reqs * num_speculative_steps
-            for i in range(pad_start, pad_end):
-                tl.store(out_sample_indices_ptr + i, 0)
-                tl.store(out_sample_pos_ptr + i, 0)
-                tl.store(out_sample_idx_mapping_ptr + i, -1)
-            # Pad query slot mappings past num_query_tokens with PAD so the
-            # captured CG sees PAD slots (no K/V write) for replay sizes
-            # larger than the current request count.
-            q_pad_start = num_reqs * num_query_per_req
-            for i in range(q_pad_start, max_num_tokens):
-                tl.store(out_query_slot_mapping_ptr + i, PAD_SLOT_ID)

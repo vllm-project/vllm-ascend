@@ -176,7 +176,7 @@ private:
     float globalQScale_ = 1.0f;      // quantMode=4时全局query scale
     float globalKScale_ = 1.0f;      // quantMode=4时全局key scale
     uint32_t trunkLen_ = 0;          // ProcessTopK（非LD路径）每次处理的s2长度
-    uint32_t trunkLenLd_ = 0;        // ProcessLD路径每次处理的s2长度，根据sparseCount动态计算以填满UB
+    uint32_t trunkLenLd_ = 0; // ProcessLD路径每次处理的s2长度，根据sparseCount动态计算以填满UB
     bool returnValueFlag = false;
 
     struct QLIV2Common::ConstInfo constInfo_;
@@ -199,8 +199,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitBuffers(TPipe *pipe)
     pipe->InitBuffer(kScaleBuf_, 2 * s2BaseSize_ * 16 * sizeof(SCALE_T));
     kScaleUB_ = kScaleBuf_.Get<SCALE_T>(); // kScale
     // 大小：2(开dB) * 2 * 64 * 4 = 1KB
-    pipe->InitBuffer(qScaleBuf_,
-                     2 * CeilDiv(s1BaseSize_, 2) * UB_BANK_DEPTH_STRIDE);
+    pipe->InitBuffer(qScaleBuf_, 2 * CeilDiv(s1BaseSize_, 2) * UB_BANK_DEPTH_STRIDE);
     qScaleUB_ = qScaleBuf_.Get<SCALE_T>(); // qScale
     // 大小：2(开dB) * 2 * 128 * 4 = 2KB
     pipe->InitBuffer(outBuf_, 2 * CeilDiv(s1BaseSize_, 2) * s2BaseSize_ * sizeof(SCORE_T));
@@ -306,6 +305,30 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitParams(const struct QLIV2Common:
                 constInfo.sparseCount <= TOPK_5K ? TRUNK_LEN_4K :
                 constInfo.sparseCount <= TOPK_6K ? TRUNK_LEN_2K :
                                                    TRUNK_LEN_12K;
+    // 尾迭代合并: 按该核最大可能行宽对齐 trunkLen, 避免最后一段只剩极小尾巴时
+    // 仍走完整 trunk 的 DataCopy+事件对+TopK 开销 (如 L=33792/topk=2048 时 16K*2+1024
+    // 变成 17K*2, 调用数不变但末段不再只有 1/16 的数据)。
+    {
+        uint32_t maxRowLen = constInfo.kSeqSize;
+        if (constInfo.dcpEnable) {
+            // DCP 行宽上界是本地可见长度, decode 下不会超过 kSeqSize
+            maxRowLen = constInfo.kSeqSize;
+        }
+        uint32_t minTrunk = (topkCountAlign256_ > 0U) ? topkCountAlign256_ : 256U;
+        if (maxRowLen > minTrunk && trunkLen_ > minTrunk) {
+            uint32_t loops = (maxRowLen + trunkLen_ - 1U) / trunkLen_;
+            if (loops > 1U) {
+                uint32_t tail = maxRowLen - (loops - 1U) * trunkLen_;
+                if (tail < trunkLen_ / 2U) {
+                    // 均摊尾块: ceil(maxRowLen/loops) 对齐 256
+                    uint32_t evenTrunk = ((maxRowLen + loops - 1U) / loops + 255U) & ~255U;
+                    if (evenTrunk >= minTrunk && evenTrunk < trunkLen_) {
+                        trunkLen_ = evenTrunk;
+                    }
+                }
+            }
+        }
+    }
     topkCount_ = constInfo.sparseCount;
     topkCountAlign256_ = QLIV2Common::Align(constInfo.sparseCount, (uint64_t)256); // topkCount对齐到256
     topkCountAlign16_ = QLIV2Common::Align(constInfo.sparseCount, (uint64_t)16);   // topkCount对齐到16
@@ -431,9 +454,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::DoTndPadding(const QLIV2Common::RunI
 }
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Vector<QLIV2T>::GetKeyScale(const QLIV2Common::RunInfo &runInfo,
-                                                        LocalTensor<SCALE_T> &kScaleUB,
-                                                        int64_t batchId, int64_t startS2,
-                                                        int64_t getLen)
+                                                        LocalTensor<SCALE_T> &kScaleUB, int64_t batchId,
+                                                        int64_t startS2, int64_t getLen)
 {
     // startS2一定能整除kCacheBlockSize_
     AscendC::DataCopyPadExtParams<SCALE_T> padParams{false, 0, 0, 0};
@@ -574,15 +596,13 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                                               curAivS1ProcNum);
     } else if constexpr (IS_WEIGHT_FP16) {
         auto qScaleBase = qScaleUB_[qScalepingpong * (UB_BANK_STRIDE / sizeof(WEIGHT_T))];
-        auto kScaleBase = kScaleUB_[kScalepingpong * 16 * s2BaseSize_ +
-                                    ((info.s2Idx - info.s2Start) % 16) * s2BaseSize_];
-        vector1::BatchMulWeightAndReduceSum(outBase, UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T),
-                                            qkBase, qkVLstride,
-                                            (uint32_t)(gSize_ * UB_BANK_DEPTH_STRIDE / sizeof(QK_T)),
-                                            weightBase, UB_BANK_DEPTH_STRIDE / sizeof(WEIGHT_T), weightTempBase,
-                                            kScaleBase, (uint32_t)0,
-                                            qScaleBase, UB_BANK_DEPTH_STRIDE / sizeof(SCALE_T),
-                                            gSize_, curAivS1ProcNum);
+        auto kScaleBase =
+            kScaleUB_[kScalepingpong * 16 * s2BaseSize_ + ((info.s2Idx - info.s2Start) % 16) * s2BaseSize_];
+        vector1::BatchMulWeightAndReduceSum(outBase, UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T), qkBase, qkVLstride,
+                                            (uint32_t)(gSize_ * UB_BANK_DEPTH_STRIDE / sizeof(QK_T)), weightBase,
+                                            UB_BANK_DEPTH_STRIDE / sizeof(WEIGHT_T), weightTempBase, kScaleBase,
+                                            (uint32_t)0, qScaleBase, UB_BANK_DEPTH_STRIDE / sizeof(SCALE_T), gSize_,
+                                            curAivS1ProcNum);
     } else if (constInfo_.quantMode == 4) { // 4: per_tensor量化
         // quantMode为4时不适用sacle的UB
         float kScaleValue = globalKScale_;
@@ -681,7 +701,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
         uint32_t rowIdx = blockId_ % 2 * CeilDiv(curS1ProcNum, 2) + i;
         uint32_t vecOffset = blockId_ % 2 * CeilDiv(s1BaseSize_, 2) + i;
         int64_t outputIdxOffset = 0;
-        if (info.isOutputIdxOffsetValid) {
+        if (info.isOutputIdxOffsetValid && !constInfo_.useLocalVisibleLengths) {
             outputIdxOffset = outputIdxOffsetGm.GetValue(info.outputIdxCoreOffset + rowIdx * kHeadNum_);
         }
 
@@ -689,7 +709,26 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
         int32_t neg = -1;
         uint32_t scoreAlign = sizeof(SCORE_T) == 4 ? 8 : 16; // int32对应UB对齐数为8，int16需要16
         if (constInfo_.attenMaskFlag) {
-            validAllS2Len = ((int32_t)i + cuRealAcSeq) / static_cast<int32_t>(constInfo_.cmpRatio);
+            if (constInfo_.dcpEnable) {
+                // DCP: 逐行计算本地可见长度, 不能沿用非 DCP 的累加式上界。
+                int64_t signedCausalLimit = static_cast<int64_t>(info.causalGlobalLen) - static_cast<int64_t>(info.actS1Size) +
+                                  static_cast<int64_t>(curAivS1Idx) + static_cast<int64_t>(i) + 1;
+                uint32_t u = (signedCausalLimit <= 0) ? 0U : static_cast<uint32_t>(signedCausalLimit);
+                uint32_t visible = QLIV2Dcp::CalcDcpVisibleLenU32(
+                    u, info.actS2Size, constInfo_.dcpPeriod, constInfo_.dcpRankOffset, constInfo_.cpInterleaveSize,
+                    constInfo_.dcpPeriodShift, constInfo_.dcpPeriodPow2);
+                validAllS2Len = static_cast<int32_t>(visible) / static_cast<int32_t>(constInfo_.cmpRatio);
+            } else {
+                validAllS2Len = ((int32_t)i + cuRealAcSeq) / static_cast<int32_t>(constInfo_.cmpRatio);
+            }
+        }
+        if (constInfo_.useLocalVisibleLengths) {
+            // A DCP shard is ordered by local token ID. Causality therefore
+            // selects a local PREFIX even when global IDs are interleaved.
+            // Apply this before loading scores into TopK; filtering selected
+            // future indices afterwards would lose valid candidates.
+            int32_t visible = outputIdxOffsetGm.GetValue(info.outputIdxCoreOffset + rowIdx * kHeadNum_);
+            validAllS2Len = Max(0, Min(visible, static_cast<int32_t>(info.actS2Size)));
         }
         int32_t validS2Len = validAllS2Len;
         if (info.isNeedLD) {

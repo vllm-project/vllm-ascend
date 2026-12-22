@@ -97,7 +97,8 @@ static std::string ToStringRaw(const gert::Shape &shape)
     return oss.str();
 }
 
-// Keep shape diagnostics consistent without an external opsbase formatting call.
+// A5 Host tiling libraries must not depend on the external opsbase formatter.
+// Preserve its bracketed diagnostics using the existing local formatter.
 static std::string ShapeToStringForLog(const gert::Shape &shape)
 {
     return "[" + ToStringRaw(shape) + "]";
@@ -238,6 +239,13 @@ void QLIV2InfoParser::GetOptionalInputParaInfo()
     opParamInfo_.outputIdxOffset.desc = context_->GetOptionalInputDesc(OUTPUT_IDX_OFFSET_INDEX);
     opParamInfo_.metadata.tensor = context_->GetOptionalInputTensor(METADATA_INDEX);
     opParamInfo_.metadata.desc = context_->GetOptionalInputDesc(METADATA_INDEX);
+    opParamInfo_.candidateTopkIndex.tensor = context_->GetOptionalInputTensor(CANDIDATE_TOPK_INDEX_INPUT_INDEX);
+    opParamInfo_.candidateTopkIndex.desc = context_->GetOptionalInputDesc(CANDIDATE_TOPK_INDEX_INPUT_INDEX);
+    opParamInfo_.candidateBlockLength.tensor = context_->GetOptionalInputTensor(CANDIDATE_BLOCK_LENGTH_INDEX);
+    opParamInfo_.candidateBlockLength.desc = context_->GetOptionalInputDesc(CANDIDATE_BLOCK_LENGTH_INDEX);
+    // DCP (Decode Context Parallel, 解码上下文并行): 每请求全局 exclusive 上界 C
+    opParamInfo_.causalSeqLensKvGlobal.tensor = context_->GetOptionalInputTensor(CAUSAL_SEQLENS_KV_GLOBAL_INDEX);
+    opParamInfo_.causalSeqLensKvGlobal.desc = context_->GetOptionalInputDesc(CAUSAL_SEQLENS_KV_GLOBAL_INDEX);
 }
 
 void QLIV2InfoParser::GetInputParaInfo()
@@ -279,6 +287,20 @@ ge::graphStatus QLIV2InfoParser::GetAttrParaInfo()
     opParamInfo_.sparseMode = attrs->GetAttrPointer<int32_t>(ATTR_MASK_MODE_INDEX);
     opParamInfo_.cmpRatio = attrs->GetAttrPointer<int32_t>(ATTR_CMP_RATIO_INDEX);
     opParamInfo_.returnValue = attrs->GetAttrPointer<int32_t>(ATTR_RETURN_VALUE_INDEX);
+    opParamInfo_.candidateMode = attrs->GetAttrPointer<int32_t>(ATTR_CANDIDATE_MODE_INDEX);
+    opParamInfo_.candidateTopkBlocks = attrs->GetAttrPointer<int32_t>(ATTR_CANDIDATE_TOPK_BLOCKS_INDEX);
+    opParamInfo_.candidateBlockSize = attrs->GetAttrPointer<int32_t>(ATTR_CANDIDATE_BLOCK_SIZE_INDEX);
+    // A11: key 0 轴非连续 — tiling 侧 stride 来源优先级:
+    // 1) GetDynamicInputStride (仅 TensorV2/图模式携带非连续描述时有值)
+    // 2) 显式属性 key_stride0/key_dequant_scale_stride0 (aclnn 动态调用下 1) 恒为空, csrc 从 tensor.stride() 自动传入)
+    // 两路都空 = 紧凑存储
+    opParamInfo_.keyStride0Attr = attrs->GetAttrPointer<int32_t>(ATTR_KEY_STRIDE0_INDEX);
+    opParamInfo_.keyDequantScaleStride0Attr = attrs->GetAttrPointer<int32_t>(ATTR_KEY_DEQUANT_SCALE_STRIDE0_INDEX);
+    // ---- DCP (Decode Context Parallel, 解码上下文并行) ----
+    opParamInfo_.enableDcp = attrs->GetAttrPointer<bool>(ATTR_ENABLE_DCP_INDEX);
+    opParamInfo_.cpWorld = attrs->GetAttrPointer<int32_t>(ATTR_CP_WORLD_INDEX);
+    opParamInfo_.cpRank = attrs->GetAttrPointer<int32_t>(ATTR_CP_RANK_INDEX);
+    opParamInfo_.cpInterleaveSize = attrs->GetAttrPointer<int32_t>(ATTR_CP_KV_CACHE_INTERLEAVE_SIZE_INDEX);
     auto keyStrides = context_->GetDynamicInputStride(KEY_INDEX, 0);
     auto keyDequantScaleStrides = context_->GetDynamicInputStride(KEY_DEQUANT_SCALE_INDEX, 0);
     if (keyStrides != nullptr && keyStrides->GetDimNum() > 0) {
@@ -397,13 +419,29 @@ ge::graphStatus QLIV2InfoParser::CheckAttrParaInfo()
     }
 
     if (npuArch_ == NpuArch::DAV_2201) {
-        OP_CHECK_IF(*opParamInfo_.returnValue, OP_LOGE(opName_, "input attr returnValue only supported False."),
+        // return_value: 1 = DCP/普通 score 输出 (BF16, 无效槽 -inf); 2 = A3 本地候选模式 (FP32)。
+        OP_CHECK_IF((*opParamInfo_.returnValue != 0) && (*opParamInfo_.returnValue != 1) &&
+                        (*opParamInfo_.returnValue != 2),
+                    OP_LOGE(opName_, "Arch22 return_value supports 0, 1 (DCP score) or 2 (local candidates)."),
                     return ge::GRAPH_FAILED);
     } else if (npuArch_ == NpuArch::DAV_3510) {
-        OP_CHECK_IF((*opParamInfo_.returnValue != 0) && (*opParamInfo_.returnValue != 1),
+        OP_CHECK_IF((*opParamInfo_.returnValue < 0) || (*opParamInfo_.returnValue > 2),
                     OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "return_value",
                                                           std::to_string(*opParamInfo_.returnValue).c_str(),
-                                                          "Return_value only supports 0 or 1"),
+                                                          "Return_value only supports 0, 1 or private local-candidate mode 2"),
+                    return ge::GRAPH_FAILED);
+        if (*opParamInfo_.returnValue == 2) {
+            OP_CHECK_IF(*opParamInfo_.sparseMode != 0 || *opParamInfo_.cmpRatio != 1 ||
+                            *opParamInfo_.quantMode != QUANT_MODE_FP8 ||
+                            opParamInfo_.outputIdxOffset.tensor == nullptr,
+                        OP_LOGE(opName_, "Local candidates require FP8, mask_mode=0, cmp_ratio=1 and local visible lengths."),
+                        return ge::GRAPH_FAILED);
+        }
+    }
+    if (npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2) {
+        OP_CHECK_IF(*opParamInfo_.sparseMode != 0 || *opParamInfo_.cmpRatio != 1 ||
+                        opParamInfo_.outputIdxOffset.tensor == nullptr,
+                    OP_LOGE(opName_, "Local candidates require mask_mode=0, cmp_ratio=1 and local visible lengths."),
                     return ge::GRAPH_FAILED);
     }
     OP_CHECK_IF(
@@ -411,6 +449,187 @@ ge::graphStatus QLIV2InfoParser::CheckAttrParaInfo()
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "max_seqlen_q", std::to_string(*opParamInfo_.maxSeqlenQ).c_str(),
                                               "Max_seqlen_q must >= -1"),
         return ge::GRAPH_FAILED);
+
+    // -------------------candidate (two-level topk) 校验-------------------
+    uint32_t candidateMode = (opParamInfo_.candidateMode != nullptr) ?
+                                 static_cast<uint32_t>(*opParamInfo_.candidateMode) : CANDIDATE_MODE_OFF;
+    OP_CHECK_IF(npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2 &&
+                    candidateMode != CANDIDATE_MODE_OFF,
+                OP_LOGE(opName_, "Local candidates require candidate_mode=3 (off)."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF((candidateMode != CANDIDATE_MODE_SOURCE) && (candidateMode != CANDIDATE_MODE_CONSUMER) &&
+                    (candidateMode != CANDIDATE_MODE_OFF),
+                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "candidate_mode",
+                                                      std::to_string(candidateMode),
+                                                      "Candidate_mode only supports 1(source), 2(consumer) or 3(off)"),
+                return ge::GRAPH_FAILED);
+    if (candidateMode != CANDIDATE_MODE_OFF) {
+        // candidate 功能当前仅在 arch22 (910b/910_93) 实现
+        OP_CHECK_IF(npuArch_ == NpuArch::DAV_3510,
+                    OP_LOGE(opName_, "candidate_mode only supported on ascend910b/ascend910_93."),
+                    return ge::GRAPH_FAILED);
+        // A12: layout_q 支持 BSND 与 TND (TND 需 cu_seqlens_q; layout_k 固定 PA_BBND — K 仅支持分页布局)
+        OP_CHECK_IF(std::string(opParamInfo_.layOutQuery) != "BSND" && std::string(opParamInfo_.layOutQuery) != "TND",
+                    OP_LOGE(opName_, "candidate_mode only supports layout_q=BSND/TND, but got %s.",
+                            layout_query.c_str()),
+                    return ge::GRAPH_FAILED);
+        if (std::string(opParamInfo_.layOutQuery) == "TND") {
+            OP_CHECK_IF(std::string(opParamInfo_.layOutKey) != "PA_BBND",
+                        OP_LOGE(opName_, "candidate_mode with layout_q=TND requires layout_k=PA_BBND, but got %s.",
+                                layout_key.c_str()),
+                        return ge::GRAPH_FAILED);
+            OP_CHECK_IF(opParamInfo_.cuSeqLensQ.tensor == nullptr,
+                        OP_LOGE(opName_, "candidate_mode with layout_q=TND requires cu_seqlens_q."),
+                        return ge::GRAPH_FAILED);
+        }
+        uint32_t candBlocks = (opParamInfo_.candidateTopkBlocks != nullptr) ?
+                                  static_cast<uint32_t>(*opParamInfo_.candidateTopkBlocks) :
+                                  CANDIDATE_TOPK_BLOCKS_FIX;
+        // 放宽为 (0, 2048] 内 64 的倍数: 累加器/抽取/拷出逻辑均按 64 对齐设计
+        OP_CHECK_IF(candBlocks == 0 || candBlocks > CANDIDATE_TOPK_BLOCKS_FIX || (candBlocks % 64) != 0,
+                    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "candidate_topk_blocks",
+                                                          std::to_string(candBlocks),
+                                                          "Candidate_topk_blocks must be a multiple of 64 in (0, 2048]"),
+                    return ge::GRAPH_FAILED);
+        uint32_t candBlkSize = (opParamInfo_.candidateBlockSize != nullptr) ?
+                                   static_cast<uint32_t>(*opParamInfo_.candidateBlockSize) :
+                                   CANDIDATE_BLOCK_SIZE_DEFAULT;
+        // 当前仅支持 8: BlockReduceMax 以 32B 块 (8 fp32) 为归约粒度
+        OP_CHECK_IF(candBlkSize != CANDIDATE_BLOCK_SIZE_DEFAULT,
+                    OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "candidate_block_size",
+                                                          std::to_string(candBlkSize),
+                                                          "Candidate_block_size only supports 8 currently"),
+                    return ge::GRAPH_FAILED);
+        if (candidateMode == CANDIDATE_MODE_CONSUMER) {
+            OP_CHECK_IF(opParamInfo_.candidateTopkIndex.tensor == nullptr,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(opName_, "candidate_topk_index",
+                                                                 "candidate_topk_index input is required when "
+                                                                 "candidate_mode=2(consumer)"),
+                        return ge::GRAPH_FAILED);
+        }
+        // candidate_block_length（候选块长度，DSL 契约）：int32，元素数 = query 行数
+        //   TND → query 0 轴（所有序列拼接的 token 总数）；BSND → B × S1。
+        //   取值上界（≤ candidate_topk_blocks）由 kernel 侧钳位（host 读不到 device 张量数值）。
+        if (opParamInfo_.candidateBlockLength.tensor != nullptr) {
+            OP_CHECK_IF(opParamInfo_.candidateBlockLength.desc == nullptr ||
+                            opParamInfo_.candidateBlockLength.desc->GetDataType() != ge::DT_INT32,
+                        OP_LOGE(opName_, "candidate_block_length dtype only supports int32."),
+                        return ge::GRAPH_FAILED);
+            const gert::StorageShape *candLenStorageShape =
+                context_->GetOptionalInputShape(CANDIDATE_BLOCK_LENGTH_INDEX);
+            OP_CHECK_IF(candLenStorageShape == nullptr,
+                        OP_LOGE(opName_, "candidate_block_length shape is nullptr."), return ge::GRAPH_FAILED);
+            const gert::Shape &candLenShape = candLenStorageShape->GetStorageShape();
+            int64_t expectRows = 0;
+            if (std::string(opParamInfo_.layOutQuery) == "TND") {
+                expectRows = opParamInfo_.query.shape->GetStorageShape().GetDim(0);
+            } else {
+                expectRows = opParamInfo_.query.shape->GetStorageShape().GetDim(0) *
+                             opParamInfo_.query.shape->GetStorageShape().GetDim(1);
+            }
+            OP_CHECK_IF(candLenShape.GetShapeSize() != expectRows,
+                        OP_LOGE(opName_,
+                                "candidate_block_length numel (%s) must equal query row count (%s).",
+                                std::to_string(candLenShape.GetShapeSize()).c_str(),
+                                std::to_string(expectRows).c_str()),
+                        return ge::GRAPH_FAILED);
+        }
+        // candidate_block_length_out（mode=1 输出，DSL candidate_length 语义：每行有效候选块数）：
+        //   int32、形状 [行数, N2]。可选：调用方未传时 kernel 侧指针为空、跳过写入。
+        if (candidateMode == CANDIDATE_MODE_SOURCE) {
+            const gert::CompileTimeTensorDesc *candLenOutDesc =
+                context_->GetOutputDesc(CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX);
+            if (candLenOutDesc != nullptr) {
+                OP_CHECK_IF(candLenOutDesc->GetDataType() != ge::DT_INT32,
+                            OP_LOGE(opName_, "candidate_block_length_out dtype only supports int32."),
+                            return ge::GRAPH_FAILED);
+                const gert::StorageShape *candLenOutShape =
+                    context_->GetOutputShape(CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX);
+                if (candLenOutShape != nullptr && candLenOutShape->GetStorageShape().GetShapeSize() > 0) {
+                    int64_t expectRows = 0;
+                    if (std::string(opParamInfo_.layOutQuery) == "TND") {
+                        expectRows = opParamInfo_.query.shape->GetStorageShape().GetDim(0);
+                    } else {
+                        expectRows = opParamInfo_.query.shape->GetStorageShape().GetDim(0) *
+                                     opParamInfo_.query.shape->GetStorageShape().GetDim(1);
+                    }
+                    // N2 口径与 infershape 一致：layout_k=TND 取 key.dim1，PA_BBND 取 key.dim2
+                    const int64_t keyHeadNum = (std::string(opParamInfo_.layOutKey) == "TND") ?
+                        opParamInfo_.key.shape->GetStorageShape().GetDim(1) :
+                        opParamInfo_.key.shape->GetStorageShape().GetDim(2);
+                    const int64_t expectNumel = expectRows * keyHeadNum;
+                    OP_CHECK_IF(candLenOutShape->GetStorageShape().GetShapeSize() != expectNumel,
+                                OP_LOGE(opName_,
+                                        "candidate_block_length_out numel (%s) must equal rows x N2 (%s).",
+                                        std::to_string(candLenOutShape->GetStorageShape().GetShapeSize()).c_str(),
+                                        std::to_string(expectNumel).c_str()),
+                                return ge::GRAPH_FAILED);
+                }
+            }
+        }
+    }
+
+    // -------------------DCP (Decode Context Parallel, 解码上下文并行) 校验-------------------
+    // 关闭时做反向严格校验, 保证既有调用零变化; 开启时开放 arch22/arch35 的 TND + PA 路径。
+    bool enableDcp = (opParamInfo_.enableDcp != nullptr) ? *opParamInfo_.enableDcp : false;
+    int32_t cpWorld = (opParamInfo_.cpWorld != nullptr) ? *opParamInfo_.cpWorld : 1;
+    int32_t cpRank = (opParamInfo_.cpRank != nullptr) ? *opParamInfo_.cpRank : 0;
+    int32_t cpInterleaveSize =
+        (opParamInfo_.cpInterleaveSize != nullptr) ? *opParamInfo_.cpInterleaveSize : 1;
+    if (enableDcp) {
+        OP_CHECK_IF((npuArch_ != NpuArch::DAV_2201) && (npuArch_ != NpuArch::DAV_3510),
+                    OP_LOGE(opName_,
+                            "enable_dcp is only supported on ascend910b/ascend910_93/ascend950, but got "
+                            "NpuArch[%d].",
+                            static_cast<int32_t>(npuArch_)),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(std::string(opParamInfo_.layOutQuery) != "TND",
+                    OP_LOGE(opName_, "enable_dcp requires layout_q=TND, but got %s.",
+                            std::string(opParamInfo_.layOutQuery).c_str()),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(std::string(opParamInfo_.layOutKey) != "PA_BBND",
+                    OP_LOGE(opName_, "enable_dcp requires layout_k=PA_BBND, but got %s.",
+                            std::string(opParamInfo_.layOutKey).c_str()),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(*opParamInfo_.cmpRatio != 1,
+                    OP_LOGE(opName_, "enable_dcp requires cmp_ratio=1, but got %ld.", *opParamInfo_.cmpRatio),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(
+            candidateMode != CANDIDATE_MODE_OFF,
+            OP_LOGE(opName_, "enable_dcp is mutually exclusive with candidate_mode, but got %u.", candidateMode),
+            return ge::GRAPH_FAILED);
+        OP_CHECK_IF(*opParamInfo_.returnValue != 1,
+                    OP_LOGE(opName_, "enable_dcp requires return_value=1 (cross-rank global TopK needs scores)."),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(opParamInfo_.causalSeqLensKvGlobal.tensor == nullptr,
+                    OP_LOGE(opName_, "causal_seqlens_kv_global is required when enable_dcp=true."),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(cpWorld < 1, OP_LOGE(opName_, "cp_world must >= 1, but got %d.", cpWorld), return ge::GRAPH_FAILED);
+        OP_CHECK_IF((cpRank < 0) || (cpRank >= cpWorld),
+                    OP_LOGE(opName_, "cp_rank must be in [0, cp_world), but got rank=%d world=%d.", cpRank, cpWorld),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(cpInterleaveSize < 1,
+                    OP_LOGE(opName_, "cp_kv_cache_interleave_size must >= 1, but got %d.", cpInterleaveSize),
+                    return ge::GRAPH_FAILED);
+        // kernel 用 32 位 period = cp_world * cp_kv_cache_interleave_size 做可见长度计算;
+        // 限制在 int32 内, 保证 rem / rankOffset 的 int32 转换不溢出
+        OP_CHECK_IF(static_cast<int64_t>(cpWorld) * static_cast<int64_t>(cpInterleaveSize) > 0x7FFFFFFFLL,
+                    OP_LOGE(opName_, "cp_world * cp_kv_cache_interleave_size must fit in int32, but got %d * %d.",
+                            cpWorld, cpInterleaveSize),
+                    return ge::GRAPH_FAILED);
+        // DCP 下索引保持本地逻辑序号, 由框架统一转全局; 再叠加 output_idx_offset 会重复偏移。
+        OP_CHECK_IF(opParamInfo_.outputIdxOffset.tensor != nullptr,
+                    OP_LOGE(opName_, "output_idx_offset must be null when enable_dcp=true."), return ge::GRAPH_FAILED);
+    } else {
+        OP_CHECK_IF((cpWorld != 1) || (cpRank != 0) || (cpInterleaveSize != 1),
+                    OP_LOGE(opName_, "cp_world/cp_rank/cp_kv_cache_interleave_size must be 1/0/1 when "
+                                     "enable_dcp=false, but got %d/%d/%d.",
+                            cpWorld, cpRank, cpInterleaveSize),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(opParamInfo_.causalSeqLensKvGlobal.tensor != nullptr,
+                    OP_LOGE(opName_, "causal_seqlens_kv_global must be null when enable_dcp=false."),
+                    return ge::GRAPH_FAILED);
+    }
 
     return ge::GRAPH_SUCCESS;
 }
@@ -512,10 +731,13 @@ ge::graphStatus QLIV2InfoParser::GetAndCheckInOutDataType()
                                                       QLIV2DataTypeToSerialString(outputType_).c_str(),
                                                       "The dtype of sparse_indices must be int32"),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(valuesOutType_ != ge::DT_BF16,
+    const ge::DataType expectedValuesType =
+        npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2 ? ge::DT_FLOAT : ge::DT_BF16;
+    OP_CHECK_IF(valuesOutType_ != expectedValuesType,
                 OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(opName_, "sparse_values",
                                                       QLIV2DataTypeToSerialString(valuesOutType_).c_str(),
-                                                      "The dtype of sparse_values must be bfloat16"),
+                                                      expectedValuesType == ge::DT_FLOAT ? "A3 local sparse_values must be float32" :
+                                                          "The dtype of sparse_values must be bfloat16"),
                 return ge::GRAPH_FAILED);
 
     return ge::GRAPH_SUCCESS;
@@ -732,6 +954,16 @@ ge::graphStatus QLIV2InfoParser::GetAndCheckOptionalInput()
                         return ge::GRAPH_FAILED);
         }
     }
+    if (npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2) {
+        if (opParamInfo_.outputIdxOffset.tensor != nullptr) {
+            OP_CHECK_IF(opParamInfo_.outputIdxOffset.desc->GetDataType() != ge::DT_INT32,
+                        OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
+                            opName_, "output_idx_offset",
+                            QLIV2DataTypeToSerialString(opParamInfo_.outputIdxOffset.desc->GetDataType()).c_str(),
+                            "The dtype of output_idx_offset only supports int32"),
+                        return ge::GRAPH_FAILED);
+        }
+    }
     // metadata 必传
     OP_CHECK_IF(opParamInfo_.metadata.tensor == nullptr,
                 OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(opName_, "metadata", "Metadata must not be null"),
@@ -782,12 +1014,34 @@ ge::graphStatus QLIV2InfoParser::CheckShapeDim()
                                          std::to_string(expectShapeDim - 1).c_str()),
             return ge::GRAPH_FAILED);
     }
-    if (npuArch_ == NpuArch::DAV_3510 && *opParamInfo_.returnValue == 1) {
+    if (npuArch_ == NpuArch::DAV_3510 && *opParamInfo_.returnValue != 0) {
         uint32_t sparseValuesShapeDim = opParamInfo_.sparseValues.shape->GetStorageShape().GetDimNum();
         OP_CHECK_IF(sparseValuesShapeDim != expectShapeDim,
                     OP_LOGE_FOR_INVALID_SHAPEDIM(opName_, "sparse_values", std::to_string(sparseValuesShapeDim).c_str(),
                                                  std::to_string(expectShapeDim).c_str()),
                     return ge::GRAPH_FAILED);
+    }
+    if (npuArch_ == NpuArch::DAV_2201 && *opParamInfo_.returnValue == 2) {
+        // The Arch22 private mode writes one score per index and reads one visible
+        // length per output row. Validate every dimension before GM access.
+        uint32_t sparseValuesShapeDim = opParamInfo_.sparseValues.shape->GetStorageShape().GetDimNum();
+        OP_CHECK_IF(sparseValuesShapeDim != expectShapeDim,
+                    OP_LOGE_FOR_INVALID_SHAPEDIM(opName_, "sparse_values", std::to_string(sparseValuesShapeDim).c_str(),
+                                                 std::to_string(expectShapeDim).c_str()),
+                    return ge::GRAPH_FAILED);
+        const auto &indexShape = opParamInfo_.attenOut.shape->GetStorageShape();
+        const auto &valueShape = opParamInfo_.sparseValues.shape->GetStorageShape();
+        const auto &visibleShape = opParamInfo_.outputIdxOffset.tensor->GetStorageShape();
+        for (uint32_t dim = 0; dim < expectShapeDim; dim++) {
+            OP_CHECK_IF(valueShape.GetDim(dim) != indexShape.GetDim(dim),
+                        OP_LOGE(opName_, "Local candidate score shape must match sparse_indices."),
+                        return ge::GRAPH_FAILED);
+            if (dim + 1 < expectShapeDim) {
+                OP_CHECK_IF(visibleShape.GetDim(dim) != indexShape.GetDim(dim),
+                            OP_LOGE(opName_, "Local visible lengths must match sparse_indices row dimensions."),
+                            return ge::GRAPH_FAILED);
+            }
+        }
     }
     OP_CHECK_IF(!(weightsShapeDim == expectShapeDim - 1),
                 OP_LOGE_FOR_INVALID_SHAPEDIM(opName_, "w", std::to_string(weightsShapeDim).c_str(),
@@ -861,8 +1115,9 @@ ge::graphStatus QLIV2InfoParser::GetGSize()
                         "The value of (the head num of q divided by the head num of k) must <= 64"),
                     return ge::GRAPH_FAILED);
     } else {
-        OP_CHECK_IF(gSize_ != G_SIZE_LIMIT,
-                    OP_LOGE(opName_, "N1 is %u, N2 is %u, N1 divided by N2 must equal 64.", n1Size_, n2Size_),
+        // 910b/910_93: 支持 gSize=64/32 (32 参照 v1 quant_lightning_indexer, mBaseSize=4*gSize 推导)
+        OP_CHECK_IF((gSize_ != G_SIZE_LIMIT) && (gSize_ != G_SIZE_LIMIT_32_950),
+                    OP_LOGE(opName_, "N1 is %u, N2 is %u, N1 divided by N2 must equal 64 or 32.", n1Size_, n2Size_),
                     return ge::GRAPH_FAILED);
     }
 
@@ -947,6 +1202,12 @@ ge::graphStatus QLIV2InfoParser::GetS1Size()
 {
     if (qLayout_ == DataLayout::BSND) {
         s1Size_ = opParamInfo_.query.shape->GetStorageShape().GetDim(1);
+    } else if (qLayout_ == DataLayout::TND) {
+        // A12: TND 的 q 为 [T, G, D] 拼接, s1Size = 总行数 T。
+        // 注意: TND 主路径的批前缀/行数均由 kernel 从 cu_seqlens_q(GM) 逐批读取, 不消费 s1Size;
+        // tiling 阶段禁止读 tensor 数据 (gert::Tensor data 未就绪, 读取直接段错误);
+        // consumer shape 校验式已用 TND 专分支 (query.shape[0] x N2 x candBlocks), 与 s1Size 解耦
+        s1Size_ = opParamInfo_.query.shape->GetStorageShape().GetDim(0);
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -1070,7 +1331,7 @@ ge::graphStatus QLIV2InfoParser::ValidateInputShapesMatch()
                             " respectively, they must be same"),
                     return ge::GRAPH_FAILED);
         if (npuArch_ == NpuArch::DAV_3510) {
-            if (*opParamInfo_.returnValue == 1 && opParamInfo_.sparseValues.shape != nullptr) {
+            if (*opParamInfo_.returnValue != 0 && opParamInfo_.sparseValues.shape != nullptr) {
                 OP_CHECK_IF((opParamInfo_.sparseValues.shape->GetStorageShape().GetDim(0) != qTsize),
                             OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                                 opName_, "q and sparse_values",
@@ -1211,9 +1472,26 @@ ge::graphStatus QLIV2InfoParser::ValidateInputShapesMatch()
                 "The shape size of cmp_residual_k must be equal to batch_size (" + std::to_string(bSize_) + ")"),
             return ge::GRAPH_FAILED);
     }
+    // -----------------------check causal_seqlens_kv_global (DCP)-------------------
+    if (opParamInfo_.causalSeqLensKvGlobal.tensor != nullptr) {
+        OP_CHECK_IF(
+            (opParamInfo_.causalSeqLensKvGlobal.desc == nullptr) ||
+                (opParamInfo_.causalSeqLensKvGlobal.desc->GetDataType() != ge::DT_INT32),
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(opName_, "causal_seqlens_kv_global", "not int32",
+                                                  "The dtype of causal_seqlens_kv_global only supports int32"),
+            return ge::GRAPH_FAILED);
+        OP_CHECK_IF(
+            (opParamInfo_.causalSeqLensKvGlobal.tensor->GetShapeSize() != bSize_),
+            OP_LOGE_FOR_INVALID_SHAPESIZE_WITH_REASON(
+                opName_, "causal_seqlens_kv_global",
+                std::to_string(opParamInfo_.causalSeqLensKvGlobal.tensor->GetShapeSize()),
+                "The shape size of causal_seqlens_kv_global must be equal to batch_size (" +
+                    std::to_string(bSize_) + ")"),
+            return ge::GRAPH_FAILED);
+    }
     // -----------------------check sparse_values------------------
     if (npuArch_ == NpuArch::DAV_3510) {
-        if (*opParamInfo_.returnValue == 1) {
+        if (*opParamInfo_.returnValue != 0) {
             OP_CHECK_IF((opParamInfo_.sparseValues.shape->GetStorageShape().GetDim(outN2Dim) != n2Size_),
                         OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                             opName_, "k and sparse_values",
@@ -1385,8 +1663,10 @@ ge::graphStatus QLIV2InfoParser::CheckKeyContiguous() const
 {
     bool keyNonContiguous = false;
     bool scaleNonContiguous = false;
-    // PA_BBND: axis 0 may be non-contiguous (paged cache stride0); remaining axes must be contiguous.
-    // Non-PA_BBND: every axis must be contiguous.
+    // A5/A11 PA_BBND: 0轴允许非连续，从1轴开始检查；非PA_BBND: 从0轴开始检查
+    // (A11 起不限 arch35 — arch22 kernel 已按 keyStride0/keyDequantScaleStride0 寻址, 紧凑值兜底)
+    // PA_BBND: axis 0 allows non-contiguous, check starts from axis 1
+    // Non-PA_BBND: check starts from axis 0
     size_t checkStartIdx = (kLayout_ == DataLayout::PA_BBND) ? 1 : 0;
     if (!keyStridesVec_.empty() && opParamInfo_.key.shape != nullptr) {
         auto &shape = opParamInfo_.key.shape->GetStorageShape();
@@ -1449,8 +1729,28 @@ ge::graphStatus QLIV2InfoParser::CheckKeyContiguous() const
                                 opName_, "k",
                                 "When layout_k is PA_BBND, key stride0 must be positive, but got " +
                                     std::to_string(keyStridesVec_[0])),
-                            return ge::GRAPH_FAILED);
+                    return ge::GRAPH_FAILED);
             }
+        }
+        // A11 校验: 显式属性 stride0 不得小于紧凑值 (0 轴只允许 padding 型非连续)
+        if (opParamInfo_.keyStride0Attr != nullptr && *opParamInfo_.keyStride0Attr > 0) {
+            uint64_t compactKey0 = static_cast<uint64_t>(blockSize_) * n2Size_ * headDim_;
+            OP_CHECK_IF(static_cast<uint64_t>(*opParamInfo_.keyStride0Attr) < compactKey0,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            opName_, "key_stride0",
+                            "key_stride0 (" + std::to_string(*opParamInfo_.keyStride0Attr) +
+                                ") is smaller than the compact value (" + std::to_string(compactKey0) +
+                                "); only 0-axis padding (stride >= compact) is supported"),
+                        return ge::GRAPH_FAILED);
+        }
+        if (opParamInfo_.keyDequantScaleStride0Attr != nullptr && *opParamInfo_.keyDequantScaleStride0Attr > 0) {
+            uint64_t compactScale0 = static_cast<uint64_t>(blockSize_) * n2Size_;
+            OP_CHECK_IF(static_cast<uint64_t>(*opParamInfo_.keyDequantScaleStride0Attr) < compactScale0,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            opName_, "key_dequant_scale_stride0",
+                            "key_dequant_scale_stride0 (" + std::to_string(*opParamInfo_.keyDequantScaleStride0Attr) +
+                                ") is smaller than the compact value (" + std::to_string(compactScale0) + ")"),
+                        return ge::GRAPH_FAILED);
         }
         if (isMxQuantMode && !keyDequantScaleStridesVec_.empty()) {
             OP_CHECK_IF(
@@ -1499,6 +1799,22 @@ void QLIV2InfoParser::GenerateInfo(QLIV2TilingInfo &QLIV2Info)
     QLIV2Info.cmpRatio = *opParamInfo_.cmpRatio;
     QLIV2Info.returnValue = *opParamInfo_.returnValue;
     QLIV2Info.maxSeqlenQ = (opParamInfo_.maxSeqlenQ != nullptr) ? *opParamInfo_.maxSeqlenQ : -1;
+    QLIV2Info.candidateMode = (opParamInfo_.candidateMode != nullptr) ?
+                                  static_cast<uint32_t>(*opParamInfo_.candidateMode) : CANDIDATE_MODE_OFF;
+    QLIV2Info.candidateTopkBlocks = (opParamInfo_.candidateTopkBlocks != nullptr) ?
+                                        static_cast<uint32_t>(*opParamInfo_.candidateTopkBlocks) :
+                                        CANDIDATE_TOPK_BLOCKS_FIX;
+    QLIV2Info.candidateBlockSize = (opParamInfo_.candidateBlockSize != nullptr) ?
+                                       static_cast<uint32_t>(*opParamInfo_.candidateBlockSize) :
+                                       CANDIDATE_BLOCK_SIZE_DEFAULT;
+    // ---- DCP (Decode Context Parallel, 解码上下文并行) ----
+    QLIV2Info.dcpEnable = (opParamInfo_.enableDcp != nullptr) ? *opParamInfo_.enableDcp : false;
+    QLIV2Info.cpWorld = (opParamInfo_.cpWorld != nullptr) ?
+                            static_cast<uint32_t>(*opParamInfo_.cpWorld) : 1U;
+    QLIV2Info.cpRank = (opParamInfo_.cpRank != nullptr) ?
+                           static_cast<uint32_t>(*opParamInfo_.cpRank) : 0U;
+    QLIV2Info.cpInterleaveSize = (opParamInfo_.cpInterleaveSize != nullptr) ?
+                                     static_cast<uint32_t>(*opParamInfo_.cpInterleaveSize) : 1U;
 
     QLIV2Info.keyStridesVec = keyStridesVec_;
     QLIV2Info.keyDequantScaleStridesVec = keyDequantScaleStridesVec_;
@@ -1509,16 +1825,24 @@ void QLIV2InfoParser::GenerateInfo(QLIV2TilingInfo &QLIV2Info)
             keyStride0 /= MXFP4_PACK_NUM;
         }
         QLIV2Info.keyStride0 = keyStride0;
+    } else if (opParamInfo_.keyStride0Attr != nullptr && *opParamInfo_.keyStride0Attr > 0) {
+        // A11: aclnn 动态调用下 GetDynamicInputStride 恒空, 由显式属性兜底 (csrc 自动取 tensor.stride(0) 传入)
+        QLIV2Info.keyStride0 = static_cast<uint32_t>(*opParamInfo_.keyStride0Attr);
     } else {
-        QLIV2Info.keyStride0 = 0; // 非PA无需使用stride
+        QLIV2Info.keyStride0 = 0; // 紧凑存储
     }
     if (!keyDequantScaleStridesVec_.empty()) {
         QLIV2Info.keyDequantScaleStride0 = static_cast<uint32_t>(keyDequantScaleStridesVec_[0]);
+    } else if (opParamInfo_.keyDequantScaleStride0Attr != nullptr &&
+               *opParamInfo_.keyDequantScaleStride0Attr > 0) {
+        QLIV2Info.keyDequantScaleStride0 = static_cast<uint32_t>(*opParamInfo_.keyDequantScaleStride0Attr);
     } else if ((*opParamInfo_.quantMode == QUANT_MODE_MXFP8) || (*opParamInfo_.quantMode == QUANT_MODE_MXFP4)) {
         QLIV2Info.keyDequantScaleStride0 = static_cast<uint32_t>(blockSize_) * (headDim_ / MX_SCALE_GROUP_SIZE);
     } else {
         QLIV2Info.keyDequantScaleStride0 = 0;
     }
+    // A11 校验: 显式/描述的 stride0 不得小于紧凑值 (1 轴起必须连续, 由 CheckKeyContiguous 保证;
+    // 0 轴 stride < 块紧凑值意味着块内跨块, 不支持) — 见 CheckKeyContiguous 内 PA_BBND 段
 
     QLIV2Info.inputQLayout = qLayout_;
     QLIV2Info.inputKLayout = kLayout_;
@@ -1599,17 +1923,80 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
     } else {
         uint32_t mm1ResSize = M_BASE_SIZE * S2_BASE_SIZE;
         workspaceSize += mm1ResSize * MM1_RES_ELEM_SIZE * DOUBLE_BUFFER * aicNum;
+        // W 区（AIV 写、AIC 读）：对应 kernel Init 的 weightWorkspaceGm，
+        // 每核 BLOCK_CUBE × mBaseSize(=S1_BASE_SIZE×gSize) × 2(双缓冲) × 2B。
+        // 此前 host 漏算该区，kernel 的 offset 累计比 host 大 8~16KB/核，尾部候选区会越界。
+        {
+            constexpr uint32_t BLOCK_CUBE = 16;
+            uint64_t weightMemSize = static_cast<uint64_t>(BLOCK_CUBE) *
+                                     (static_cast<uint64_t>(S1_BASE_SIZE) * tilingInfo->gSize) * DOUBLE_BUFFER *
+                                     sizeof(uint16_t);
+            workspaceSize += weightMemSize * aicNum;
+        }
         // Decode流程(LD)需要Workspace大小
         // 临时存储Decode中间结果大小: 2(头/尾)*8(s1Base)*2(idx/value)*2048(K)*sizeof(int32)*24=6M
         workspaceSize +=
             V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * TOPK_MAX_SIZE * V1_RES_ELEM_SIZE * aicNum;
         // 临时存储Decode中间参数信息大小: 2(头/尾)*8(s1Base)*16(paramNum)*sizeof(int64_t)*24=48k
         workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_DECODE_PARAM_NUM * V1_DECODE_PARAM_ELEM_SIZE * aicNum;
+        // mode=1（candidate source）+ LD：块级 topk 分段结果备份区（与上面位置级那项同构，
+        // 但每行槽位宽 = 2 × candidate_topk_blocks 个 float，是位置级的 2 倍）
+        if (tilingInfo->candidateMode == CANDIDATE_MODE_SOURCE) {
+            constexpr uint32_t CAND_TOPK_BLOCKS_MAX = 2048;       // 块级 topk 最大块数
+            uint64_t candPairWidth = 2ULL * CAND_TOPK_BLOCKS_MAX; // 每行 value+index 对宽 (float 个数)
+            workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * candPairWidth *
+                             V1_RES_ELEM_SIZE * aicNum;
+        }
+        // D3a: 候选驱动 staging（mode=2 且传入 candidate_block_length 时）：
+        // v4 单 id 计数信号量，槽数不再受 flag id 限制（8 槽流水深度），与 kernel Init 一致
+        if (tilingInfo->candidateMode == CANDIDATE_MODE_CONSUMER &&
+            tilingInfo->opParamInfo.candidateBlockLength.tensor != nullptr) {
+            constexpr uint32_t CAND_STAGING_SLOTS = 8;    // v4 ring 深度（CAND_RING_SLOTS）
+            constexpr uint32_t CAND_STAGING_TOKENS = 512; // tile = 64 块 × 8 token
+            constexpr uint32_t CAND_HEAD_DIM = 128;
+            // staging scale 区已删（V1 探针残留：AIC 不消费 staging scale，kscale 由 AIV 消费侧乘）
+            workspaceSize += static_cast<uint64_t>(aicNum) * CAND_STAGING_SLOTS *
+                             (CAND_STAGING_TOKENS * CAND_HEAD_DIM);
+            // D3b: 候选分数区（s1Base 行 × 32 tile × 512 float = 256KB/核；v4 按任务奇偶双缓冲 = 512KB/核）
+            constexpr uint32_t CAND_SCORE_TILES_MAX = 32; // ceil(2048 块 × 8 / 512)
+            constexpr uint32_t CAND_SCORE_DOUBLE_BUF = 2; // v4 跨任务延迟消费
+            workspaceSize += static_cast<uint64_t>(aicNum) * CAND_SCORE_DOUBLE_BUF * S1_BASE_SIZE *
+                             CAND_SCORE_TILES_MAX * 256 * sizeof(float);
+            // v22: 候选 kscale 辅助区奇偶周期 2→4（X6 根因：produce 侧单 AIV 可越过对侧
+            // drain-read 覆写同 parity aux，score 区无此问题因 AIC 写被 READY 链拴住）。
+            // 512KB → 1MB/核，与 kernel Init 的 CAND_AUX_SCALE_BYTES 保持一致。
+            constexpr uint32_t CAND_AUX_SCALE_TILES = 128; // 4 行 × 32 tile
+            constexpr uint32_t CAND_AUX_SCALE_BYTES_PER_TILE = 64 * 16 * sizeof(uint16_t); // 2KB
+            constexpr uint32_t CAND_AUX_SCALE_QUAD_BUF = 4;  // aux 奇偶周期（score 仍为 2）
+            workspaceSize += static_cast<uint64_t>(aicNum) * CAND_AUX_SCALE_QUAD_BUF * CAND_AUX_SCALE_TILES *
+                             CAND_AUX_SCALE_BYTES_PER_TILE;
+        }
     }
     size_t *workSpaces = context_->GetWorkspaceSizes(1);
     workSpaces[0] = workspaceSize;
 
     // -------------set tilingdata-----------------
+    // candidate (two-level topk) 输入校验: mode=2 时 candidate_topk_index 必须为 [B, S1, N2, candBlocks] int32
+    if (tilingInfo->candidateMode == CANDIDATE_MODE_CONSUMER) {
+        OP_CHECK_IF(tilingInfo->opParamInfo.candidateTopkIndex.desc == nullptr ||
+                        tilingInfo->opParamInfo.candidateTopkIndex.desc->GetDataType() != ge::DT_INT32,
+                    OP_LOGE("QuantLightningIndexerV2", "candidate_topk_index dtype only supports int32."),
+                    return ge::GRAPH_FAILED);
+        int64_t expectSize = 0;
+        if (tilingInfo->inputQLayout == DataLayout::TND) {
+            // A12 修正: TND 输出布局为 [T, N2, K], T = query.shape[0], 非 B x s1Size (会双重计数)
+            expectSize = tilingInfo->opParamInfo.query.shape->GetStorageShape().GetDim(0) *
+                         tilingInfo->n2Size * tilingInfo->candidateTopkBlocks;
+        } else {
+            expectSize = static_cast<int64_t>(tilingInfo->bSize) * tilingInfo->s1Size * tilingInfo->n2Size *
+                         tilingInfo->candidateTopkBlocks;
+        }
+        int64_t actualSize = tilingInfo->opParamInfo.candidateTopkIndex.tensor->GetShapeSize();
+        OP_CHECK_IF(actualSize != expectSize,
+                    OP_LOGE("QuantLightningIndexerV2",
+                            "candidate_topk_index shape size must be %ld, but got %ld.", expectSize, actualSize),
+                    return ge::GRAPH_FAILED);
+    }
     tilingData_.set_bSize(tilingInfo->bSize);
     tilingData_.set_s2Size(tilingInfo->s2Size);
     tilingData_.set_s1Size(tilingInfo->s1Size);
@@ -1625,6 +2012,15 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
     tilingData_.set_keyDequantScaleStride0(tilingInfo->keyDequantScaleStride0);
     tilingData_.set_quantMode(*tilingInfo->opParamInfo.quantMode);
     tilingData_.set_usedCoreNum(blockDim);
+    // ---- candidate (two-level topk) ----
+    tilingData_.set_candidateMode(tilingInfo->candidateMode);
+    tilingData_.set_candidateTopkBlocks(tilingInfo->candidateTopkBlocks);
+    tilingData_.set_candidateBlockSize(tilingInfo->candidateBlockSize);
+    // ---- DCP (Decode Context Parallel, 解码上下文并行) ----
+    tilingData_.set_dcpEnable(static_cast<uint32_t>(tilingInfo->dcpEnable));
+    tilingData_.set_cpWorld(tilingInfo->cpWorld);
+    tilingData_.set_cpRank(tilingInfo->cpRank);
+    tilingData_.set_cpInterleaveSize(tilingInfo->cpInterleaveSize);
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());
     context_->GetRawTilingData()->SetDataSize(tilingData_.GetDataSize());
 
@@ -1659,7 +2055,7 @@ ge::graphStatus TilingForQuantLightningIndexerV2(gert::TilingContext *context)
 }
 
 // --------------------------Tiling及函数TilingPrepare函数注册--------
-IMPL_OP_OPTILING(QuantLightningIndexerV2)
+IMPL_OP_OPTILING(VllmAscendQuantLightningIndexerV2)
     .Tiling(TilingForQuantLightningIndexerV2)
     .TilingParse<QLIV2CompileInfo>(TilingPrepareForQuantLightningIndexerV2);
 

@@ -3,22 +3,25 @@
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
 
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import (
     AscendIndexerMetadata,
     AscendIndexerOps,
     DeepseekV4Indexer,
     IndexerOverlapPlan,
+    get_indexer_k_dtype,
     hadamard_linear,
     hadamard_scale,
     rotate_activation,
 )
+from vllm_ascend.utils import super_kernel_scope
 
 
 def _make_indexer(topk_indices_buffer: torch.Tensor | None) -> DeepseekV4Indexer:
@@ -260,6 +263,36 @@ class TestIndexerForward:
             multistream_compute.assert_not_called()
             multistream_select.assert_not_called()
 
+    @pytest.mark.parametrize(("capture", "fail"), [(False, False), (True, False), (True, True)])
+    def test_multistream_exclusion_only_during_superkernel_capture(self, capture, fail):
+        indexer = _make_indexer(None)
+        indexer.skip_topk = False
+        indexer.use_index_cache = False
+        indexer._cv_compute_query_and_update_cache_multistream = MagicMock()
+        topk = torch.zeros((2, 1, 3), dtype=torch.int32)
+        indexer._select_topk_multistream = MagicMock(
+            return_value=topk, side_effect=RuntimeError("indexer failure") if fail else None
+        )
+        metadata, _, _ = _make_forward_metadata()
+        overlap_plan = IndexerOverlapPlan(
+            compute_attention_compressed_kv=MagicMock(return_value=(torch.empty(0), torch.empty(0))),
+            scatter_attention_compressed_kv=MagicMock(),
+            aux_stream=object(),
+        )
+        with (
+            patch.object(torch.npu, "super_kernel_scope_begin") as begin,
+            patch.object(torch.npu, "super_kernel_scope_end") as end,
+        ):
+            with super_kernel_scope("full_model", capture):
+                if fail:
+                    with pytest.raises(RuntimeError, match="indexer failure"):
+                        indexer("layer", torch.ones((2, 4)), torch.ones((2, 4)), (), metadata, overlap_plan)
+                else:
+                    assert indexer("layer", torch.ones((2, 4)), torch.ones((2, 4)), (), metadata, overlap_plan) is topk
+
+            assert begin.call_args_list == ([call("full_model"), call(None)] if capture else [])
+            assert end.call_args_list == ([call(None), call("full_model")] if capture else [])
+
     def test_skip_topk_reuses_cache_and_updates_attention_cache(self):
         topk_indices_buffer = torch.tensor(
             [[1, 2, 3], [4, 5, 6], [7, 8, 9]],
@@ -449,8 +482,78 @@ class TestIndexerOps:
         assert qli_kwargs["block_table"] is metadata.block_table
         assert qli_kwargs["metadata"] is metadata.qli_metadata
         assert qli_kwargs["topk"] == 3
-        assert qli_kwargs["quant_mode"] == 2
+        assert qli_kwargs["quant_mode"] == DeviceOperator.get_dsa_indexer_quant_mode()
         assert qli_kwargs["layout_q"] == "TND"
         assert qli_kwargs["layout_k"] == "PA_BBND"
         assert qli_kwargs["mask_mode"] == 3
         assert qli_kwargs["cmp_ratio"] == 4
+
+
+def _make_vllm_config_for_k_dtype(indexer_kv_dtype: str) -> SimpleNamespace:
+    attention_config = SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype)
+    attention_config.resolve_indexer_kv_dtype = lambda default: (
+        default if attention_config.indexer_kv_dtype == "auto" else attention_config.indexer_kv_dtype
+    )
+    return SimpleNamespace(
+        attention_config=attention_config,
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+
+
+class TestGetIndexerKDtype:
+    @pytest.mark.parametrize(
+        ("indexer_kv_dtype", "supports_compressed_cache", "expected_dtype"),
+        [
+            ("auto", False, torch.int8),
+            ("int8", False, torch.int8),
+            ("auto", True, torch.float8_e4m3fn),
+            ("fp8", True, torch.float8_e4m3fn),
+        ],
+    )
+    def test_resolves_auto_to_platform_default_and_keeps_explicit_values(
+        self,
+        indexer_kv_dtype: str,
+        supports_compressed_cache: bool,
+        expected_dtype: torch.dtype,
+    ):
+        vllm_config = _make_vllm_config_for_k_dtype(indexer_kv_dtype)
+
+        with patch(
+            "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
+            return_value=SimpleNamespace(
+                supports=lambda capability: (
+                    supports_compressed_cache and capability == HardwareCapability.DSV4_COMPRESSED_CACHE
+                )
+            ),
+        ):
+            actual = get_indexer_k_dtype(vllm_config)
+
+        assert actual == expected_dtype
+
+    @pytest.mark.parametrize(
+        ("indexer_kv_dtype", "supports_compressed_cache"),
+        [
+            ("bf16", False),
+            ("fp8", False),
+            ("int8", True),
+        ],
+    )
+    def test_rejects_unsupported_dtype_with_actionable_error(
+        self,
+        indexer_kv_dtype: str,
+        supports_compressed_cache: bool,
+    ):
+        vllm_config = _make_vllm_config_for_k_dtype(indexer_kv_dtype)
+
+        with (
+            patch(
+                "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
+                return_value=SimpleNamespace(
+                    supports=lambda capability: (
+                        supports_compressed_cache and capability == HardwareCapability.DSV4_COMPRESSED_CACHE
+                    )
+                ),
+            ),
+            pytest.raises(ValueError, match="is not supported by the DeepSeek V4"),
+        ):
+            get_indexer_k_dtype(vllm_config)

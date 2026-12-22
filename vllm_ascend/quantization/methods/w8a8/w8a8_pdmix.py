@@ -26,8 +26,9 @@ from typing import Any
 
 import torch
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kInt8StaticTensorSym
 
-from ..base import AscendLinearScheme
+from ..base import AscendLinearScheme, PreparedLinearInput
 from ..registry import register_scheme
 from .w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from .w8a8_static import AscendW8A8LinearMethod
@@ -67,10 +68,24 @@ class AscendW8A8PDMixLinearMethod(AscendLinearScheme):
     ) -> dict[str, Any]:
         return self._static_method.get_perchannel_param(output_size, params_dtype)
 
-    def apply(
+    def prepare_input_for_overlap(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
+    ) -> PreparedLinearInput | None:
+        method = self._static_method if layer.is_kv_consumer else self._dynamic_method
+        return method.prepare_input_for_overlap(layer, x)
+
+    def input_quant_key(self):
+        if self._is_kv_consumer:
+            return kInt8StaticTensorSym
+        else:
+            return kInt8DynamicTokenSym
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | PreparedLinearInput,
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:

@@ -35,6 +35,8 @@ bool QuantLightningIndexerV2MetadataCpuKernel::Prepare(CpuKernelContext &ctx)
     sequsedQ_ = ctx.Input(static_cast<uint32_t>(ParamId::seqUsedQ));
     sequsedK_ = ctx.Input(static_cast<uint32_t>(ParamId::seqUsedK));
     cmpResidualK_ = ctx.Input(static_cast<uint32_t>(ParamId::cmpResidualK));
+    candidateBlockLength_ = ctx.Input(static_cast<uint32_t>(ParamId::candidateBlockLength));
+    causalSeqlensKvGlobal_ = ctx.Input(static_cast<uint32_t>(ParamId::causalSeqLensKvGlobal));
     // output
     metadata_ = ctx.Output(static_cast<uint32_t>(ParamId::metadata));
 
@@ -55,13 +57,16 @@ bool QuantLightningIndexerV2MetadataCpuKernel::Prepare(CpuKernelContext &ctx)
     GetAttrValueOpt(ctx, "layout_k", layoutK_);
     GetAttrValueOpt(ctx, "mask_mode", maskMode_);
     GetAttrValueOpt(ctx, "cmp_ratio", cmpRatio_);
+    GetAttrValueOpt(ctx, "enable_dcp", enableDcp_);
+    GetAttrValueOpt(ctx, "cp_world", cpWorld_);
+    GetAttrValueOpt(ctx, "cp_rank", cpRank_);
+    GetAttrValueOpt(ctx, "cp_kv_cache_interleave_size", cpInterleaveSize_);
 
     return (ParamsCheck() && ParamsInit());
 }
 
 bool QuantLightningIndexerV2MetadataCpuKernel::ParamsCheck()
 {
-    // 校验输出 metadata 是否为空
     if (metadata_ == nullptr) {
         KERNEL_LOG_ERROR("Output metadata is nullptr");
         return false;
@@ -69,113 +74,195 @@ bool QuantLightningIndexerV2MetadataCpuKernel::ParamsCheck()
         KERNEL_LOG_ERROR("Output metadata data is nullptr");
         return false;
     }
-    int32_t batchSize = GetQueryBatchSize();
-    // 校验 cu_seqlens_q 元素
-    if (layoutQ_ == "TND") {
-        if (cuSeqlensQ_ != nullptr && cuSeqlensQ_->GetData() != nullptr) {
-            const int32_t *cuSeqlensQPtr = static_cast<const int32_t *>(cuSeqlensQ_->GetData());
-            // 校验 cu_seqlens_q 首元素为 0
-            if (cuSeqlensQPtr[0] != 0) {
-                KERNEL_LOG_ERROR("The first element of cu_seqlens_q should be 0, but got %d", cuSeqlensQPtr[0]);
+    const int32_t batchSize = GetQueryBatchSize();
+    return CheckCuSeqlensQ(batchSize) && CheckCuSeqlensK(batchSize) && CheckSequsedQ(batchSize) &&
+           CheckSequsedK(batchSize) && CheckCmpResidualK(batchSize) && CheckCandidateBlockLength() &&
+           CheckCausalSeqlensKvGlobal(batchSize);
+}
+
+bool QuantLightningIndexerV2MetadataCpuKernel::CheckCausalSeqlensKvGlobal(int32_t batchSize) const
+{
+    if (enableDcp_ == 0) {
+        return true;
+    }
+    // A2/A3: enable_dcp 仅用于打开 FD/LD, metadata 仍按本地 L 切分, C/P/r/S 不参与.
+    if (socVersion_.find("Ascend950") == std::string::npos) {
+        return true;
+    }
+    if (causalSeqlensKvGlobal_ == nullptr || causalSeqlensKvGlobal_->GetData() == nullptr) {
+        KERNEL_LOG_ERROR("causal_seqlens_kv_global is required when enable_dcp=1 on A5");
+        return false;
+    }
+    if ((causalSeqlensKvGlobal_->GetTensorShape() == nullptr) ||
+        (causalSeqlensKvGlobal_->GetTensorShape()->GetDimSize(0) != batchSize)) {
+        KERNEL_LOG_ERROR("The element num of causal_seqlens_kv_global should equal batch size %d", batchSize);
+        return false;
+    }
+    if ((cpWorld_ < 1) || (cpRank_ < 0) || (cpRank_ >= cpWorld_) || (cpInterleaveSize_ < 1)) {
+        KERNEL_LOG_ERROR("Invalid DCP params: cp_world=%d cp_rank=%d cp_interleave_size=%d", cpWorld_, cpRank_,
+                         cpInterleaveSize_);
+        return false;
+    }
+    return true;
+
+}
+
+bool QuantLightningIndexerV2MetadataCpuKernel::CheckCuSeqlensQ(int32_t batchSize) const
+{
+    if (layoutQ_ != "TND" || cuSeqlensQ_ == nullptr || cuSeqlensQ_->GetData() == nullptr) {
+        return true;
+    }
+    const int32_t *cuSeqlensQPtr = static_cast<const int32_t *>(cuSeqlensQ_->GetData());
+    if (cuSeqlensQPtr[0] != 0) {
+        KERNEL_LOG_ERROR("The first element of cu_seqlens_q should be 0, but got %d", cuSeqlensQPtr[0]);
+        return false;
+    }
+    for (int32_t i = 1; i < batchSize + 1; ++i) {
+        if (cuSeqlensQPtr[i - 1] > cuSeqlensQPtr[i]) {
+            KERNEL_LOG_ERROR("The elements in cu_seqlens_q must be in ascending order, "
+                             "but got cu_seqlens_q[%d] = %d, cu_seqlens_q[%d] = %d",
+                             i - 1, cuSeqlensQPtr[i - 1], i, cuSeqlensQPtr[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool QuantLightningIndexerV2MetadataCpuKernel::CheckCuSeqlensK(int32_t batchSize) const
+{
+    if (layoutK_ != "TND" || cuSeqlensK_ == nullptr || cuSeqlensK_->GetData() == nullptr) {
+        return true;
+    }
+    const int32_t *cuSeqlensKPtr = static_cast<const int32_t *>(cuSeqlensK_->GetData());
+    if (cuSeqlensKPtr[0] != 0) {
+        KERNEL_LOG_ERROR("The first element of cu_seqlens_k should be 0, but got %d", cuSeqlensKPtr[0]);
+        return false;
+    }
+    for (int32_t i = 1; i < batchSize + 1; ++i) {
+        if (cuSeqlensKPtr[i - 1] > cuSeqlensKPtr[i]) {
+            KERNEL_LOG_ERROR("The elements in cu_seqlens_k must be in ascending order, "
+                             "but got cu_seqlens_k[%d] = %d, cu_seqlens_k[%d] = %d",
+                             i - 1, cuSeqlensKPtr[i - 1], i, cuSeqlensKPtr[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool QuantLightningIndexerV2MetadataCpuKernel::CheckSequsedQ(int32_t batchSize) const
+{
+    if (sequsedQ_ == nullptr || sequsedQ_->GetData() == nullptr) {
+        return true;
+    }
+    const int32_t *sequsedQPtr = static_cast<const int32_t *>(sequsedQ_->GetData());
+    const int32_t *cuSeqlensQPtr = (layoutQ_ == "TND" && cuSeqlensQ_ != nullptr && cuSeqlensQ_->GetData() != nullptr) ?
+                                       static_cast<const int32_t *>(cuSeqlensQ_->GetData()) :
+                                       nullptr;
+    for (int32_t i = 0; i < batchSize; ++i) {
+        if (sequsedQPtr[i] < 0) {
+            KERNEL_LOG_ERROR("The elements in seqused_q should be >= 0, but got seqused_q[%d] = %d", i, sequsedQPtr[i]);
+            return false;
+        }
+        if (layoutQ_ == "BSND" && sequsedQPtr[i] > maxSeqlenQ_) {
+            KERNEL_LOG_ERROR("The elements in seqused_q should not be greater than max_seqlen_q %d, "
+                             "but got seqused_q[%d] = %d",
+                             maxSeqlenQ_, i, sequsedQPtr[i]);
+            return false;
+        }
+        if (cuSeqlensQPtr != nullptr) {
+            const int32_t seqLen = cuSeqlensQPtr[i + 1] - cuSeqlensQPtr[i];
+            if (sequsedQPtr[i] > seqLen) {
+                KERNEL_LOG_ERROR("The elements in seqused_q should not be greater than the sequence length "
+                                 "from cu_seqlens_q %d, but got seqused_q[%d] = %d",
+                                 seqLen, i, sequsedQPtr[i]);
                 return false;
-            }
-            for (int i = 0; i < batchSize + 1; i++) {
-                // 校验 cu_seqlens_q 元素递增
-                if (i > 0 && cuSeqlensQPtr[i - 1] > cuSeqlensQPtr[i]) {
-                    KERNEL_LOG_ERROR("The elements in cu_seqlens_q must be in ascending order, "
-                                     "but got cu_seqlens_q[%d] = %d, cu_seqlens_q[%d] = %d",
-                                     i - 1, cuSeqlensQPtr[i - 1], i, cuSeqlensQPtr[i]);
-                    return false;
-                }
             }
         }
     }
-    // 校验 cu_seqlens_k 元素
-    if (layoutK_ == "TND") {
-        if (cuSeqlensK_ != nullptr && cuSeqlensK_->GetData() != nullptr) {
-            const int32_t *cuSeqlensKPtr = static_cast<const int32_t *>(cuSeqlensK_->GetData());
-            // 校验 cu_seqlens_k 首元素为 0
-            if (cuSeqlensKPtr[0] != 0) {
-                KERNEL_LOG_ERROR("The first element of cu_seqlens_k should be 0, but got %d", cuSeqlensKPtr[0]);
+    return true;
+}
+
+bool QuantLightningIndexerV2MetadataCpuKernel::CheckSequsedK(int32_t batchSize) const
+{
+    if (sequsedK_ == nullptr || sequsedK_->GetData() == nullptr) {
+        return true;
+    }
+    const int32_t *sequsedKPtr = static_cast<const int32_t *>(sequsedK_->GetData());
+    const int32_t *cuSeqlensKPtr = (layoutK_ == "TND" && cuSeqlensK_ != nullptr && cuSeqlensK_->GetData() != nullptr) ?
+                                       static_cast<const int32_t *>(cuSeqlensK_->GetData()) :
+                                       nullptr;
+    for (int32_t i = 0; i < batchSize; ++i) {
+        if (sequsedKPtr[i] < 0) {
+            KERNEL_LOG_ERROR("The elements in seqused_k should be >= 0, but got seqused_k[%d] = %d", i, sequsedKPtr[i]);
+            return false;
+        }
+        if (layoutK_ == "BSND" && sequsedKPtr[i] > maxSeqlenK_) {
+            KERNEL_LOG_ERROR("The elements in seqused_k should not be greater than max_seqlen_k %d, "
+                             "but got seqused_k[%d] = %d",
+                             maxSeqlenK_, i, sequsedKPtr[i]);
+            return false;
+        }
+        if (cuSeqlensKPtr != nullptr) {
+            const int32_t seqLen = cuSeqlensKPtr[i + 1] - cuSeqlensKPtr[i];
+            if (sequsedKPtr[i] > seqLen) {
+                KERNEL_LOG_ERROR("The elements in seqused_k should not be greater than the sequence length "
+                                 "from cu_seqlens_k %d, but got seqused_k[%d] = %d",
+                                 seqLen, i, sequsedKPtr[i]);
                 return false;
-            }
-            for (int i = 0; i < batchSize + 1; i++) {
-                // 校验 cu_seqlens_k 元素递增
-                if (i > 0 && cuSeqlensKPtr[i - 1] > cuSeqlensKPtr[i]) {
-                    KERNEL_LOG_ERROR("The elements in cu_seqlens_k must be in ascending order, "
-                                     "but got cu_seqlens_k[%d] = %d, cu_seqlens_k[%d] = %d",
-                                     i - 1, cuSeqlensKPtr[i - 1], i, cuSeqlensKPtr[i]);
-                    return false;
-                }
             }
         }
     }
-    // 校验 seqused_q 元素非负
-    if (sequsedQ_ != nullptr && sequsedQ_->GetData() != nullptr) {
-        const int32_t *sequsedQPtr = static_cast<const int32_t *>(sequsedQ_->GetData());
-        const int32_t *cuSeqlensQPtr = (layoutQ_ == "TND" && cuSeqlensQ_ != nullptr &&
-                                        cuSeqlensQ_->GetData() != nullptr) ?
-                                           static_cast<const int32_t *>(cuSeqlensQ_->GetData()) : nullptr;
-        for (int i = 0; i < batchSize; i++) {
-            if (sequsedQPtr[i] < 0) {
-                KERNEL_LOG_ERROR("The elements in seqused_q should be >= 0, but got seqused_q[%d] = %d", i,
-                                 sequsedQPtr[i]);
-                return false;
-            }
-            // 校验 seqused_q 元素不大于 max_seqlen_q (BSND) 或 cu_seqlens_q 序列长度 (TND)
-            if (layoutQ_ == "BSND" && sequsedQPtr[i] > maxSeqlenQ_) {
-                KERNEL_LOG_ERROR("The elements in seqused_q should not be greater than max_seqlen_q %d, "
-                                 "but got seqused_q[%d] = %d", maxSeqlenQ_, i, sequsedQPtr[i]);
-                return false;
-            }
-            if (cuSeqlensQPtr != nullptr) {
-                int32_t seqLen = cuSeqlensQPtr[i + 1] - cuSeqlensQPtr[i];
-                if (sequsedQPtr[i] > seqLen) {
-                    KERNEL_LOG_ERROR("The elements in seqused_q should not be greater than the sequence length "
-                                     "from cu_seqlens_q %d, but got seqused_q[%d] = %d", seqLen, i, sequsedQPtr[i]);
-                    return false;
-                }
-            }
-        }
+    return true;
+}
+
+// candidate_block_length（预留输入）的校验与统计：语义与 DSL 一致 —— 每行有效候选块数。
+// 本期不参与 cost model：当前 mode=2 的 kernel 是"全量 S2 扫描"，每行工作量与候选数无关，
+// 若按 L 估工作量会把核分给"行多但候选少"的 batch，反而失衡（设计见 prof_output/qli_v2_caseopt/DESIGN_window.md）。
+// 这里只校验取值范围并把 max/sum 记录到成员，供后续"按候选块取工作量"的 kernel 使用。
+bool QuantLightningIndexerV2MetadataCpuKernel::CheckCandidateBlockLength()
+{
+    if (candidateBlockLength_ == nullptr || candidateBlockLength_->GetData() == nullptr) {
+        return true; // 可选输入，缺省不启用
     }
-    // 校验 seqused_k 元素非负
-    if (sequsedK_ != nullptr && sequsedK_->GetData() != nullptr) {
-        const int32_t *sequsedKPtr = static_cast<const int32_t *>(sequsedK_->GetData());
-        const int32_t *cuSeqlensKPtr = (layoutK_ == "TND" && cuSeqlensK_ != nullptr &&
-                                        cuSeqlensK_->GetData() != nullptr) ?
-                                           static_cast<const int32_t *>(cuSeqlensK_->GetData()) : nullptr;
-        for (int i = 0; i < batchSize; i++) {
-            if (sequsedKPtr[i] < 0) {
-                KERNEL_LOG_ERROR("The elements in seqused_k should be >= 0, but got seqused_k[%d] = %d", i,
-                                 sequsedKPtr[i]);
-                return false;
-            }
-            // 校验 seqused_k 元素不大于 max_seqlen_k (BSND) 或 cu_seqlens_k 序列长度 (TND)
-            if (layoutK_ == "BSND" && sequsedKPtr[i] > maxSeqlenK_) {
-                KERNEL_LOG_ERROR("The elements in seqused_k should not be greater than max_seqlen_k %d, "
-                                 "but got seqused_k[%d] = %d", maxSeqlenK_, i, sequsedKPtr[i]);
-                return false;
-            }
-            if (cuSeqlensKPtr != nullptr) {
-                int32_t seqLen = cuSeqlensKPtr[i + 1] - cuSeqlensKPtr[i];
-                if (sequsedKPtr[i] > seqLen) {
-                    KERNEL_LOG_ERROR("The elements in seqused_k should not be greater than the sequence length "
-                                     "from cu_seqlens_k %d, but got seqused_k[%d] = %d", seqLen, i, sequsedKPtr[i]);
-                    return false;
-                }
-            }
-        }
+    // 预留输入：本期不参与调度，故取值问题只记录、不置失败（AICPU 里返回 false 会变成 507018 异常，
+    // 对"暂时不消费的可选输入"代价过大；等它真正参与 cost model 时再收紧为硬校验）。
+    if (candidateBlockLength_->GetDataType() != DataType::DT_INT32) {
+        KERNEL_LOG_ERROR("candidate_block_length should be int32, ignored this time");
+        return true;
     }
-    // 校验 cmp_residual_k 元素
-    if (cmpResidualK_ != nullptr && cmpResidualK_->GetData() != nullptr) {
-        const int32_t *cmpResidualKPtr = static_cast<const int32_t *>(cmpResidualK_->GetData());
-        for (int i = 0; i < batchSize; i++) {
-            if (cmpResidualKPtr[i] < 0 || cmpResidualKPtr[i] >= cmpRatio_) {
-                KERNEL_LOG_ERROR("The elements in cmp_residual_k should be in [0, cmpRatio_(%d)), but got "
-                                 "cmp_residual_k[%d] = %d", cmpRatio_,
-                                 i, cmpResidualKPtr[i]);
-                return false;
-            }
+    const int64_t dimNum = candidateBlockLength_->GetTensorShape() == nullptr ?
+                               0 :
+                               static_cast<int64_t>(candidateBlockLength_->GetTensorShape()->GetDimSize(0));
+    if (dimNum <= 0) {
+        return true;
+    }
+    const int32_t *lenPtr = static_cast<const int32_t *>(candidateBlockLength_->GetData());
+    for (int64_t i = 0; i < dimNum; ++i) {
+        const int32_t len = lenPtr[i];
+        if (len < 0) {
+            KERNEL_LOG_ERROR("candidate_block_length[%ld] = %d should be >= 0, ignored", static_cast<long>(i), len);
+            candLenMax_ = 0;
+            candLenSum_ = 0;
+            return true;
+        }
+        candLenMax_ = (len > candLenMax_) ? len : candLenMax_;
+        candLenSum_ += len;
+    }
+    return true;
+}
+
+bool QuantLightningIndexerV2MetadataCpuKernel::CheckCmpResidualK(int32_t batchSize) const
+{
+    if (cmpResidualK_ == nullptr || cmpResidualK_->GetData() == nullptr) {
+        return true;
+    }
+    const int32_t *cmpResidualKPtr = static_cast<const int32_t *>(cmpResidualK_->GetData());
+    for (int32_t i = 0; i < batchSize; ++i) {
+        if (cmpResidualKPtr[i] < 0 || cmpResidualKPtr[i] >= cmpRatio_) {
+            KERNEL_LOG_ERROR("The elements in cmp_residual_k should be in [0, cmpRatio_(%d)), but got "
+                             "cmp_residual_k[%d] = %d",
+                             cmpRatio_, i, cmpResidualKPtr[i]);
+            return false;
         }
     }
     return true;
@@ -224,13 +311,13 @@ bool QuantLightningIndexerV2MetadataCpuKernel::ParamsInit()
     } else if (mode == SparseMode::BAND) {
         attentionMode_ = 1;
     }
-    groupSize_ = numHeadsQ_ / numHeadsK_;
+    groupSize_ = static_cast<uint32_t>(numHeadsQ_) / static_cast<uint32_t>(numHeadsK_);
     ValidSocVersion validSocVersion = ProcessSocVersion();
     if (validSocVersion == ValidSocVersion::ASCEND910B) {
         mBaseSize_ = s1BaseSize_ * groupSize_;
         s2BaseSize_ = 2048U;
     } else if (validSocVersion == ValidSocVersion::ASCEND950) {
-        if (topk_ > TOPK_6K) {
+        if (static_cast<uint32_t>(topk_) > TOPK_6K) {
             s1BaseSize_ = S1_BASE_SIZE_SMALL;
         }
         mBaseSize_ = s1BaseSize_ * groupSize_;
@@ -280,12 +367,23 @@ uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetS2SeqSize(uint32_t bIdx)
     return static_cast<uint32_t>(maxSeqlenK_);
 }
 
+uint32_t QuantLightningIndexerV2MetadataCpuKernel::GetGlobalCausalLen(uint32_t bIdx)
+{
+    if (enableDcp_ == 0 || causalSeqlensKvGlobal_ == nullptr || causalSeqlensKvGlobal_->GetData() == nullptr) {
+        return 0U;
+    }
+    const int32_t *causalPtr = static_cast<const int32_t *>(causalSeqlensKvGlobal_->GetData());
+    int32_t value = causalPtr[bIdx];
+    return (value <= 0) ? 0U : static_cast<uint32_t>(value);
+}
+
 uint64_t QuantLightningIndexerV2MetadataCpuKernel::GetRevertS2Size(uint32_t bIdx)
 {
     uint32_t cmpS2Size = GetS2SeqSize(bIdx);
     if (cmpResidualK_ != nullptr && cmpResidualK_->GetData() != nullptr) {
         const int32_t *residualPtr = static_cast<const int32_t *>(cmpResidualK_->GetData());
-        return static_cast<uint64_t>(cmpS2Size) * static_cast<uint64_t>(cmpRatio_) + residualPtr[bIdx];
+        return static_cast<uint64_t>(cmpS2Size) * static_cast<uint64_t>(cmpRatio_) +
+               static_cast<uint64_t>(residualPtr[bIdx]);
     } else {
         return static_cast<uint64_t>(cmpS2Size) * static_cast<uint64_t>(cmpRatio_);
     }
@@ -295,10 +393,22 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitInfo(SplitContext &split
 {
     // 计算每个batch的切分，统计是否为空batch，记录最后有效batch（每个batch的每个N2切分是一样的）
     SplitInfo &splitInfo = splitContext.splitInfo;
-    for (uint32_t bIdx = 0; bIdx < batchSize_; bIdx++) {
+    for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(batchSize_); bIdx++) {
         uint32_t s1Size = GetS1SeqSize(bIdx);
         uint32_t s2Size = GetS2SeqSize(bIdx);
-        maxS2Size_ = std::max(maxS2Size_, s2Size);
+        uint32_t effectiveS2Size = s2Size;
+        if (enableDcp_ != 0 && attentionMode_ != 0 && cpWorld_ > 0 && cpInterleaveSize_ > 0) {
+            // DCP: 可见长度对 u 单调, batch 内最大值在最后一行 (u = C)。FD 阈值必须用真实
+            // 可见长度, 否则 seqused_k padding 很大、实际可见很小时会白白打开 FD 和 S2 切分。
+            // arch22 (A2/A3) 与 arch35 共用该判据, 两边的 s2End 都已按 DCP 换算。
+            uint32_t globalCausalLen = GetGlobalCausalLen(bIdx);
+            uint32_t localS2Len = static_cast<uint32_t>(GetRevertS2Size(bIdx));
+            effectiveS2Size = QLIV2Dcp::CalcDcpVisibleLen(globalCausalLen, localS2Len,
+                                                          static_cast<uint32_t>(cpWorld_),
+                                                          static_cast<uint32_t>(cpRank_),
+                                                          static_cast<uint32_t>(cpInterleaveSize_));
+        }
+        maxS2Size_ = std::max(maxS2Size_, effectiveS2Size);
         splitInfo.s1GBaseNum[bIdx] = (static_cast<uint64_t>(s1Size) * groupSize_ + (mBaseSize_ - 1U)) / mBaseSize_;
         splitInfo.s1GTailSize[bIdx] = (static_cast<uint64_t>(s1Size) * groupSize_) % mBaseSize_;
         splitInfo.s2BaseNum[bIdx] = (s2Size + s2BaseSize_ - 1U) / s2BaseSize_;
@@ -308,8 +418,39 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitInfo(SplitContext &split
         }
     }
     ValidSocVersion validSocVersion = ProcessSocVersion();
-    if (validSocVersion == ValidSocVersion::ASCEND950) {
-        if (maxS2Size_ < topk_) {
+    // FD/LD (Flash Decode, 跨核 S2 切分 + TopK 归约) 的 SoC 门禁:
+    // - 950 维持原有行为 (不区分场景);
+    // - A2/A3 (910B/910_93) 仅在 DCP (Decode Context Parallel, 解码上下文并行) 场景打开。
+    //   DCP 下每个核拿到的是本地完整 L 的一个连续 S2 段, 每行的可见前缀是绝对长度, 段内自行裁剪,
+    //   因此切分与归约语义自洽; 非 DCP 的 S2 上界与 DCP 不同, 不在 A2/A3 上启用。
+    // - 仅限 cmp_ratio==1: 压缩路径 + FD 尚未验证。
+    // - 仅限 attentionMode_ != 0 (mask_mode=3 因果 / band): mask_mode=0 时 metadata 的
+    //   CalcS2TokenRange 直接返回全本地 S2, 不做因果/DCP 上界换算, 且该组合的 LD 分支
+    //   (尤其 A3 local-candidates 路径) 未做硬件验证, 强制开启会 aicore timeout。
+    bool enableFdCurrentScene =
+        (validSocVersion == ValidSocVersion::ASCEND950) ||
+        ((validSocVersion == ValidSocVersion::ASCEND910B) && (enableDcp_ != 0) && (cmpRatio_ == 1U) &&
+         (attentionMode_ != 0));
+    if (enableFdCurrentScene) {
+        if (validSocVersion == ValidSocVersion::ASCEND910B) {
+            // 强制打开: A2/A3 的 DCP 场景不再套 fdToleranceRatio 阈值, 也不受 topk 下限约束,
+            // 只要进入 DCP 场景就允许 S2 跨核切分与 QLD 归约 (950 行为保持原样)。
+            supportFd_ = true;
+            return;
+        }
+        if (maxS2Size_ < static_cast<uint32_t>(topk_)) {
+            supportFd_ = false;
+            return;
+        }
+        if (maxS2Size_ > fdToleranceRatio * s2BaseSize_) {
+            supportFd_ = true;
+            return;
+        }
+    } else {
+        // 910B（arch22）：按用户要求放开 LD/归约（S2 跨核切分 + AIV 归约）开关，判定条件与 950 一致。
+        // 前提：maxS2Size ≥ topk（每段都要能选出完整 topk 才能归约），且 S2 足够大以摊薄归约开销
+        // （910B 的 s2BaseSize_=2048，阈值 = 5×2048 = 10240）。
+        if (maxS2Size_ < static_cast<uint32_t>(topk_)) {
             supportFd_ = false;
             return;
         }
@@ -320,7 +461,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitInfo(SplitContext &split
     }
 }
 
-int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcPreTokenLeftUp(uint32_t s1Size, uint64_t s2Size)
+int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcPreTokenLeftUp(uint32_t s1Size, uint64_t s2Size) const
 {
     auto mode = static_cast<SparseMode>(maskMode_);
     if (mode == SparseMode::BAND) {
@@ -329,7 +470,7 @@ int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcPreTokenLeftUp(uint32_t s1
     return preToken_;
 }
 
-int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size)
+int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size) const
 {
     auto mode = static_cast<SparseMode>(maskMode_);
     switch (mode) {
@@ -346,7 +487,7 @@ int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcNextTokenLeftUp(uint32_t s
     }
 }
 
-int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcCost(uint32_t basicM, uint32_t basicS2)
+int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcCost(uint32_t basicM, uint32_t basicS2) const
 {
     uint32_t alignCoefM = 16U;
     uint32_t alignCoefS2 = 64U;
@@ -356,7 +497,8 @@ int64_t QuantLightningIndexerV2MetadataCpuKernel::CalcCost(uint32_t basicM, uint
 }
 
 BlockCost<int64_t> QuantLightningIndexerV2MetadataCpuKernel::CalcCostTable(uint32_t s1NormalSize, uint32_t s2NormalSize,
-                                                                           uint32_t s1GTailSize, uint32_t s2TailSize)
+                                                                           uint32_t s1GTailSize,
+                                                                           uint32_t s2TailSize) const
 {
     BlockCost<int64_t> typeCost{};
     typeCost[NORMAL_BLOCK][NORMAL_BLOCK] = CalcCost(s1NormalSize, s2NormalSize);
@@ -395,6 +537,26 @@ Range<int64_t> QuantLightningIndexerV2MetadataCpuKernel::CalcS2TokenRange(uint32
         }
     }
 
+    // A2/A3 与 A5 共用 DCP-aware 的 S2 上界: metadata 和 kernel 必须用同一闭式,
+    // 否则 FD 切分范围会超出真实可见前缀 (padding 场景白算, 或分片越界漏写 partial)。
+    if (enableDcp_ != 0) {
+        // A5 DCP-aware: 行组最后一行的全局 exclusive 上界, 与 arch35 kernel 的块级公式保持一致。
+        int64_t signedCausalLimit = static_cast<int64_t>(batchCache.causalGlobalLen) - static_cast<int64_t>(batchCache.s1Size) +
+                          s1LastToken + 1;
+        uint32_t u = (signedCausalLimit <= 0) ? 0U : static_cast<uint32_t>(signedCausalLimit);
+        uint32_t visible = QLIV2Dcp::CalcDcpVisibleLen(u, static_cast<uint32_t>(batchCache.revertS2Size),
+                                                       static_cast<uint32_t>(cpWorld_), static_cast<uint32_t>(cpRank_),
+                                                       static_cast<uint32_t>(cpInterleaveSize_));
+        // 与 kernel 一致: 本地 L>0 时至少保留 1 个块, 避免 s2End==0 被误判为“需要重算”。
+        if ((visible == 0U) && (batchCache.revertS2Size > 0U)) {
+            visible = 1U;
+        }
+        if (visible == 0U) {
+            return std::make_pair(0, static_cast<int64_t>(-1));
+        }
+        return std::make_pair(0, static_cast<int64_t>(visible - 1U));
+    }
+
     int64_t s2FirstToken = s1FirstToken - batchCache.preTokenLeftUp;
     int64_t s2LastToken = s1LastToken + batchCache.nextTokenLeftUp;
 
@@ -409,6 +571,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcBatchCache(uint32_t bIdx, con
     batchCache.bIdx = bIdx;
     batchCache.s1Size = GetS1SeqSize(bIdx);
     batchCache.revertS2Size = GetRevertS2Size(bIdx);
+    batchCache.causalGlobalLen = GetGlobalCausalLen(bIdx);
     batchCache.preTokenLeftUp = CalcPreTokenLeftUp(batchCache.s1Size, batchCache.revertS2Size);
     batchCache.nextTokenLeftUp = CalcNextTokenLeftUp(batchCache.s1Size, batchCache.revertS2Size);
 }
@@ -430,6 +593,16 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcS1GCache(uint32_t s1GIdx, con
     }
 
     auto s2TokenRange = CalcS2TokenRange(s1GIdx, batchCache);
+    if (s2TokenRange.second < 0) {
+        // A5 DCP 下整组零可见: 不分配块, 由 kernel 的零可见行分支清理输出。
+        s1GCache.s2Start = 0U;
+        s1GCache.s2End = 0U;
+        s1GCache.s1GBlock = 0;
+        s1GCache.s1GCost = 0;
+        s1GCache.s1GLastBlockCost = 0;
+        s1GCache.s1GNormalBlockCost = 0;
+        return;
+    }
     int64_t s2FirstToken = s2TokenRange.first;
     int64_t s2LastToken = s2TokenRange.second;
     // get valid range
@@ -523,10 +696,10 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcCostInfo(SplitContext &splitC
     }
 
     // 计算batch的负载并记录，用于按batch分配，需要按行计算起止点，统计块数、负载
-    for (uint32_t bIdx = 0; bIdx < batchSize_; bIdx++) {
+    for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(batchSize_); bIdx++) {
         CalcBatchCost(bIdx, splitContext, costInfo);
         costInfo.totalCost += costInfo.bN2CostOfEachBatch[bIdx] * numHeadsK_;
-        costInfo.totalBlockNum += costInfo.bN2BlockOfEachBatch[bIdx] * numHeadsK_;
+        costInfo.totalBlockNum += costInfo.bN2BlockOfEachBatch[bIdx] * static_cast<uint32_t>(numHeadsK_);
     }
 }
 
@@ -553,15 +726,16 @@ void QuantLightningIndexerV2MetadataCpuKernel::UpdateCursor(const SplitContext &
     }
 
     // Update Batch
-    if (assignContext.curBN2Idx == batchSize_ * numHeadsK_) { // 所有负载全部分配完，设置最后一个核的右开区间，返回
+    if (assignContext.curBN2Idx ==
+        static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_)) { // 所有负载全部分配完
         assignContext.curS1GIdx = 0U;
         assignContext.curS2Idx = 0U;
         assignContext.isFinished = true;
         return;
     }
 
-    if (assignContext.curBN2Idx / numHeadsK_ != assignContext.curBIdx) {
-        assignContext.curBIdx = assignContext.curBN2Idx / numHeadsK_;
+    if (assignContext.curBN2Idx / static_cast<uint32_t>(numHeadsK_) != assignContext.curBIdx) {
+        assignContext.curBIdx = assignContext.curBN2Idx / static_cast<uint32_t>(numHeadsK_);
         assignContext.curS1GIdx = 0U;
         UpdateBatch = true;
         UpdateS1G = true;
@@ -595,7 +769,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::AssignByBatch(const SplitContext 
         assignContext.curBN2Idx++;
 
         // to the end
-        if (assignContext.curBN2Idx == batchSize_ * numHeadsK_) {
+        if (assignContext.curBN2Idx == static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_)) {
             assignContext.curS1GIdx = 0U;
             assignContext.curS2Idx = 0U;
             assignContext.isFinished = true;
@@ -603,8 +777,8 @@ void QuantLightningIndexerV2MetadataCpuKernel::AssignByBatch(const SplitContext 
         }
 
         // next batch
-        if (assignContext.curBN2Idx / numHeadsK_ != assignContext.curBIdx) {
-            assignContext.curBIdx = assignContext.curBN2Idx / numHeadsK_;
+        if (assignContext.curBN2Idx / static_cast<uint32_t>(numHeadsK_) != assignContext.curBIdx) {
+            assignContext.curBIdx = assignContext.curBN2Idx / static_cast<uint32_t>(numHeadsK_);
             CalcBatchCache(assignContext.curBIdx, splitContext, assignContext.batchCache);
         }
 
@@ -721,7 +895,7 @@ void QuantLightningIndexerV2MetadataCpuKernel::RecordFDInfo(const SplitContext &
 {
     const SplitInfo &splitInfo = splitContext.splitInfo;
     // 需要规约的行是上一个核的切分点所在位置
-    uint32_t splitBIdx = result.bN2End[assignContext.curCoreIdx - 1U] / numHeadsK_;
+    uint32_t splitBIdx = result.bN2End[assignContext.curCoreIdx - 1U] / static_cast<uint32_t>(numHeadsK_);
     uint32_t splitS1GIdx = result.gS1End[assignContext.curCoreIdx - 1U];
     uint32_t s1Size = GetS1SeqSize(splitBIdx);
 
@@ -811,6 +985,13 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitPlan(int64_t costLimit, 
         }
         assignContext.curCoreIdx = i;
         AssignBlockToCore(splitContext, assignContext, result);
+        // Keep trailing zero-cost batches in the last AIC range so their outputs are initialized.
+        if (!assignContext.isFinished && assignContext.unassignedCost <= 0) {
+            result.bN2End[i] = static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_);
+            result.gS1End[i] = 0U;
+            result.s2End[i] = 0U;
+            assignContext.isFinished = true;
+        }
     }
     result.usedCoreNum = assignContext.curCoreIdx + 1;
 }
@@ -867,7 +1048,7 @@ bool QuantLightningIndexerV2MetadataCpuKernel::BalanceSchedule(SplitResult &spli
     // 全空case
     if (splitContext.splitInfo.isKvSeqAllZero) {
         splitRes.usedCoreNum = 1U;
-        splitRes.bN2End[0] = batchSize_ * numHeadsK_;
+        splitRes.bN2End[0] = static_cast<uint32_t>(batchSize_) * static_cast<uint32_t>(numHeadsK_);
         splitRes.gS1End[0] = 0U;
         splitRes.s2End[0] = 0U;
         return true;
@@ -927,7 +1108,7 @@ bool QuantLightningIndexerV2MetadataCpuKernel::GenMetadata(SplitResult &splitRes
 }
 
 namespace {
-static const char *kernelType = "QuantLightningIndexerV2Metadata";
+static const char *kernelType = "VllmAscendQuantLightningIndexerV2Metadata";
 REGISTER_CPU_KERNEL(kernelType, QuantLightningIndexerV2MetadataCpuKernel);
 } // namespace
 }; // namespace aicpu

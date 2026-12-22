@@ -17,18 +17,20 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend._310p.ops.fla.gdn_310 import (
+from vllm_ascend._310p.attention.gdn_310 import (
     AscendGatedDeltaNetAttention310,
-    _mask_padded_recurrent_accepted_tokens,
     _zero_padded_tokens,
 )
-from vllm_ascend._310p.ops.gdn_attn_builder_310 import (
+from vllm_ascend._310p.attention.gdn_attn_builder_310 import (
     AscendGDNAttentionBackend310,
     AscendGDNAttentionMetadataBuilder310,
 )
+from vllm_ascend._310p.ops.fla.gdn_310 import _mask_padded_recurrent_accepted_tokens
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 
 
 def test_ascend_gdn_attention_310_uses_310p_backend():
@@ -45,6 +47,31 @@ def test_zero_padded_tokens_masks_only_padded_token_positions():
     assert torch.count_nonzero(masked[:, 2:]) == 0
 
 
+@pytest.mark.parametrize("with_spec", [False, True])
+def test_builder_prefill_shares_state_filtering(with_spec):
+    assert (
+        AscendGDNAttentionMetadataBuilder310._build_prefill_has_initial_state
+        is AscendGDNAttentionMetadataBuilder._build_prefill_has_initial_state
+    )
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder310)
+    result = builder._build_prefill_has_initial_state(
+        context_lens_tensor=torch.tensor([0, 4, 9]),
+        non_spec_sequence_indices=torch.tensor([0, 2]) if with_spec else None,
+    )
+    assert result.tolist() == ([False, True] if with_spec else [False, True, True])
+
+
+@pytest.mark.parametrize(
+    "requests,tokens,expected",
+    [(4, 4, True), (4, 16, True), (5, 16, False), (4, 17, False)],
+)
+def test_builder310_spec_padding_checks_request_and_token_capacities(requests, tokens, expected):
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder310)
+    builder.decode_cudagraph_max_bs = 4
+    builder.spec_token_indx = torch.empty(16, dtype=torch.int32)
+    assert builder._can_pad_spec_decode(requests, tokens) is expected
+
+
 def test_mask_padded_recurrent_accepted_tokens_zeros_dummy_requests():
     accepted_tokens = torch.tensor([2, 3, 4], dtype=torch.int64)
     actual_seq_lengths = torch.tensor([4, 0, 1], dtype=torch.int32)
@@ -58,7 +85,8 @@ def test_mask_padded_recurrent_accepted_tokens_zeros_dummy_requests():
     assert masked.tolist() == [2, 0, 4]
 
 
-def test_builder310_pads_spec_decode_metadata_with_dummy_requests():
+@pytest.mark.parametrize("overflow", [None, "spec", "non_spec"])
+def test_builder310_pads_spec_decode_metadata_with_dummy_requests(overflow):
     builder = object.__new__(AscendGDNAttentionMetadataBuilder310)
     builder.spec_state_indices_tensor = torch.full((4, 2), -1, dtype=torch.int32)
     builder.spec_sequence_masks = torch.empty(4, dtype=torch.bool)
@@ -66,7 +94,7 @@ def test_builder310_pads_spec_decode_metadata_with_dummy_requests():
     builder.spec_token_indx = torch.empty(8, dtype=torch.int32)
     builder.spec_query_start_loc = torch.empty(5, dtype=torch.int32)
     builder.num_accepted_tokens = torch.empty(4, dtype=torch.int32)
-    builder.spec_actual_seq_lengths = torch.empty(5, dtype=torch.int32)
+    builder.spec_actual_seq_lengths = None
     builder.use_full_cuda_graph = True
     attn_metadata = SimpleNamespace(
         num_prefills=0,
@@ -83,19 +111,33 @@ def test_builder310_pads_spec_decode_metadata_with_dummy_requests():
         spec_token_indx=torch.arange(8, dtype=torch.int32),
     )
 
-    builder._pad_spec_decode_metadata(attn_metadata, graph_batch_size=4)
+    if overflow is not None:
+        if overflow == "spec":
+            attn_metadata.spec_token_indx = torch.arange(9, dtype=torch.int32)
+        else:
+            attn_metadata.non_spec_token_indx = torch.arange(1, dtype=torch.int32)
+        before = builder.spec_state_indices_tensor.clone()
+        with pytest.raises(ValueError, match="graph token buffer capacity"):
+            builder._pad_spec_decode_metadata(attn_metadata, graph_request_count=4)
+        torch.testing.assert_close(builder.spec_state_indices_tensor, before)
+        return
 
+    builder._pad_spec_decode_metadata(attn_metadata, graph_request_count=4)
+    builder._attach_spec_decode_metadata(attn_metadata)
+
+    # 310P pads with PAD_SLOT_ID (-1), not NULL_BLOCK_ID (0), so FULL replay
+    # does not write into mamba block 0. Pad accepted tokens stay 1 (not 0).
     assert attn_metadata.spec_state_indices_tensor.tolist() == [
         [3, 30],
         [4, 40],
-        [NULL_BLOCK_ID, NULL_BLOCK_ID],
-        [NULL_BLOCK_ID, NULL_BLOCK_ID],
+        [PAD_SLOT_ID, PAD_SLOT_ID],
+        [PAD_SLOT_ID, PAD_SLOT_ID],
     ]
     assert attn_metadata.spec_sequence_masks.tolist() == [True, True, False, False]
     assert attn_metadata.spec_query_start_loc.tolist() == [0, 4, 8, 8, 8]
-    assert attn_metadata.num_accepted_tokens.tolist() == [2, 3, 0, 0]
+    assert attn_metadata.num_accepted_tokens.tolist() == [2, 3, 1, 1]
     spec_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
     assert spec_meta.query_start_loc.data_ptr() == attn_metadata.spec_query_start_loc.data_ptr()
     assert spec_meta.cache_indices.data_ptr() == attn_metadata.spec_state_indices_tensor.data_ptr()
     assert spec_meta.num_accepted_tokens.data_ptr() == attn_metadata.num_accepted_tokens.data_ptr()
-    assert attn_metadata.spec_decode_metadata.actual_seq_lengths.tolist() == [0, 4, 4, 0, 0]
+    assert attn_metadata.spec_decode_metadata.actual_seq_lengths is None

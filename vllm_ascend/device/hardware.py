@@ -20,6 +20,7 @@ class AscendDeviceType(Enum):
     A3 = 1
     _310P = 2
     A5 = 3
+    A6 = 4
 
 
 _SOC_VERSION_TO_DEVICE_TYPE = {
@@ -38,6 +39,7 @@ _SOC_VERSION_TO_DEVICE_TYPE = {
     "ascend910_9392": AscendDeviceType.A3,
     "ascend910_9382": AscendDeviceType.A3,
     "ascend910_9362": AscendDeviceType.A3,
+    "ascend910_9363": AscendDeviceType.A3,
     "ascend310p1": AscendDeviceType._310P,
     "ascend310p3": AscendDeviceType._310P,
     "ascend310p5": AscendDeviceType._310P,
@@ -55,6 +57,8 @@ def device_type_from_soc_version(soc_version: str) -> AscendDeviceType:
     normalized = soc_version.strip().lower()
     if "ascend950" in normalized:
         return AscendDeviceType.A5
+    if "ascend960" in normalized:
+        return AscendDeviceType.A6
     try:
         return _SOC_VERSION_TO_DEVICE_TYPE[normalized]
     except KeyError as exc:
@@ -66,10 +70,12 @@ def device_type_from_runtime_soc(soc_version: int) -> AscendDeviceType:
 
     if 220 <= soc_version <= 225:
         return AscendDeviceType.A2
-    if 250 <= soc_version <= 255:
+    if 250 <= soc_version <= 256:
         return AscendDeviceType.A3
     if 200 <= soc_version <= 205:
         return AscendDeviceType._310P
     if soc_version == 260:
         return AscendDeviceType.A5
+    if soc_version == 270:
+        return AscendDeviceType.A6
     raise RuntimeError(f"Cannot support runtime soc_version: {soc_version}.")

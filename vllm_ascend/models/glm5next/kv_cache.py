@@ -2,23 +2,38 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache layers and metadata helpers for the GLM-Next pooled indexer."""
 
-from typing import Any
-
 import torch
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolStateSpec,
-    AscendMLAAttentionSpec,
+    AscendIndexerKPoolSpec,
+    AscendIndexerKPoolTailSpec,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def is_glm5_next_cache_spec(spec: KVCacheSpec) -> bool:
     return getattr(spec, "model_version", None) == "glm5_next"
+
+
+def get_kpool_tail_ring_capacity(vllm_config: VllmConfig, compress_ratio: int) -> int:
+    """Keep the open pool plus every not-yet-accepted speculative token.
+
+    Target verification writes all draft rows before rejection sampling is
+    known.  The first row is the already-sampled token and is committed; the
+    remaining ``num_speculative_tokens`` rows are lookahead.  Retaining that
+    lookahead in addition to one full pool prevents rejected rows from wrapping
+    around and destroying committed history that a replayed boundary token
+    still needs.
+    """
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    lookahead = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    if lookahead < 0:
+        raise ValueError(f"num_speculative_tokens must be nonnegative, got {lookahead}.")
+    return compress_ratio + lookahead
 
 
 def format_indexer_kpool_slot_mapping(
@@ -69,6 +84,8 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
                 f"and {compress_ratio}."
             )
         self.head_dim = head_dim
+        if dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
+            raise ValueError(f"GLM KPool cache requires BF16, FP8 or INT8, got {dtype}.")
         self.dtype = dtype
         self.cache_role = cache_role
         self.cache_config = cache_config
@@ -81,22 +98,23 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return FullAttentionManager.layer_config(spec)
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
         del vllm_config
-        ratio_kwargs: dict[str, Any] = (
-            {"compress_ratio": self.compress_ratio}
-            if vllm_version_is("0.28.0")
-            else {"tokens_per_state": self.compress_ratio}
-        )
-        return AscendMLAAttentionSpec(
+        return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
+            scale_dim=1 if self.dtype in (torch.float8_e4m3fn, torch.int8) else 0,
+            scale_dtype={torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8),
             cache_dtype_str=None,
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
-            **ratio_kwargs,
+            tokens_per_state=self.compress_ratio,
         )
 
     def get_attn_backend(self):
@@ -109,35 +127,32 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
     def forward(self): ...
 
 
-class Glm5NextStateCache(nn.Module, AttentionLayerBase):
-    """Paged FP32 ``[K, gate]`` state for incomplete GLM-Next pools."""
+class Glm5NextTailCache(nn.Module, AttentionLayerBase):
+    """Fixed per-request FP32 ring containing raw keys and gate scores."""
 
     align_kv_cache_with_mamba = False
 
     def __init__(
         self,
         *,
-        state_dim: int,
+        head_dim: int,
         dtype: torch.dtype,
         compress_ratio: int,
-        cache_config: CacheConfig,
         prefix: str,
+        ring_capacity: int | None = None,
     ) -> None:
         super().__init__()
         if dtype != torch.float32:
-            raise ValueError(f"GLM-Next compressor state must use torch.float32, got {dtype}.")
+            raise ValueError(f"GLM-Next tail must use torch.float32, got {dtype}.")
         if compress_ratio <= 1:
-            raise ValueError(
-                f"GLM-Next compressor state requires compress_ratio greater than one, got {compress_ratio}."
-            )
-        self.state_dim = state_dim
+            raise ValueError(f"GLM-Next tail requires compress_ratio greater than one, got {compress_ratio}.")
+        self.ring_capacity = compress_ratio if ring_capacity is None else ring_capacity
+        if self.ring_capacity < compress_ratio or head_dim <= 0:
+            raise ValueError("Tail requires a positive head_dim and ring_capacity >= compress_ratio.")
+        self.head_dim = head_dim
         self.dtype = dtype
         self.prefix = prefix
         self.compress_ratio = compress_ratio
-        self.block_size = compress_ratio
-        self.sliding_window = compress_ratio
-        self.cache_config = cache_config
-        self.cache_role = "indexer_state"
         current_config = get_current_vllm_config()
         self.kv_cache = [torch.tensor([]) for _ in range(current_config.parallel_config.pipeline_parallel_size)]
         static_context = current_config.compilation_config.static_forward_context
@@ -145,25 +160,33 @@ class Glm5NextStateCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return KpoolTailManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
-        return AscendIndexerKPoolStateSpec(
-            block_size=self.block_size,
+        return AscendIndexerKPoolTailSpec(
+            block_size=self.compress_ratio,
+            ring_capacity=self.ring_capacity,
             num_kv_heads=1,
-            head_size=self.state_dim,
+            head_size=self.head_dim,
             dtype=self.dtype,
-            sliding_window=self.sliding_window,
-            cache_dtype_str=None,
-            model_version="glm5_next",
-            cache_role=self.cache_role,
-            indexes_kv_by_block_stride=True,
+            sliding_window=self.compress_ratio,
+            compress_ratio=self.compress_ratio,
         )
 
     def get_attn_backend(self):
         from vllm_ascend.attention.indexer_kpool import (
-            AscendIndexerKPoolStateBackend,
+            AscendIndexerKPoolTailBackend,
         )
 
-        return AscendIndexerKPoolStateBackend
+        return AscendIndexerKPoolTailBackend
 
     def forward(self): ...
+
+
+class KpoolTailManager(CircularBufferManager):
+    """Reserve one zeroed ring block per request."""
+
+    zeroes_new_blocks = True

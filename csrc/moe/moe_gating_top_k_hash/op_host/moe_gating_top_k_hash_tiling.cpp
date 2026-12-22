@@ -37,6 +37,8 @@ const static int64_t X_INPUT_INDEX = 0;
 const static int64_t BIAS_INPUT_INDEX = 1;
 const static int64_t INPUT_IDS_INPUT_INDEX = 2;
 const static int64_t TID_TO_EID_INPUT_INDEX = 3;
+const static int64_t BIAS_VL_INPUT_INDEX = 4;
+const static int64_t ROUTING_TABLE_INPUT_INDEX = 5;
 const static int64_t Y_OUTPUT_INDEX = 0;
 const static int64_t EXPERT_IDX_OUTPUT_INDEX = 1;
 const static int64_t OUT_OUTPUT_INDEX = 2;
@@ -49,6 +51,8 @@ const static int64_t NORM_TYPE_ATTR_INDEX = 5;
 const static int64_t OUT_FLAG_ATTR_INDEX = 6;
 const static int64_t ROUTED_SCALING_FACTOR_ATTR_INDEX = 7;
 const static int64_t EPS_ATTR_INDEX = 8;
+const static int64_t IMAGE_SENTINEL_LO_ATTR_INDEX = 9;
+const static int64_t IMAGE_SENTINEL_COUNT_ATTR_INDEX = 10;
 const static int64_t DEFAULT_WORKSPACE_SIZE = 16777216; // 预留16M空间
 const static uint32_t DATATYPESIZE_FLOAT = 4;
 const static bool IS_LARGEST = true;
@@ -106,7 +110,7 @@ public:
     // 4、计算高阶API的TilingData
     ge::graphStatus DoLibApiTiling() ;
     // 5、计算TilingKey
-    uint64_t GetTilingKey() const ;
+    uint64_t GetTilingKey();
     // 6、计算Workspace 大小
     ge::graphStatus GetWorkspaceSize() ;
     // 7、保存Tiling数据
@@ -124,16 +128,18 @@ private:
     const gert::Shape *biasShape_ = nullptr;
     const gert::Shape *inputIdsShape_ = nullptr;
     const gert::Shape *tid2eidShape_ = nullptr;
+    const gert::Shape *biasVlShape_ = nullptr;
     const gert::Shape *yShape_ = nullptr;
     const gert::Shape *expertIdxShape_ = nullptr;
     const gert::Shape *outShape_ = nullptr;
-    ge::DataType inputIdsDtype;
-    ge::DataType tid2eidDtype;
+    ge::DataType inputIdsDtype = ge::DataType::DT_INT32;
+    ge::DataType tid2eidDtype = ge::DataType::DT_INT32;
 
     uint64_t coreNum_ = 0;
     int64_t rows_ = 0;
     int64_t expertCount_ = 0;
     int64_t addBias_ = 0;
+    int64_t addBiasVl_ = 0;
 
     int64_t k_ = 0;
     int64_t kGroup_ = 0;
@@ -144,6 +150,8 @@ private:
     int64_t normType_ = NORM_TYPE_SOFTMAX;
     int64_t outFlag_ = OUT_FLAG_FALSE;
     int64_t hashFlag_ = 0;
+    int64_t imageSentinelLo_ = 129257;
+    int64_t imageSentinelCount_ = 5;
     float routedScalingFactor_ = 1.0;
     float eps_ = 1e-20f;
 
@@ -179,12 +187,19 @@ ge::graphStatus MoeGatingTopKHashTilingBase::CheckInputShape()
     }
     moeGatingTopKTilingData_.set_addBias(addBias_);
 
-    if (inputIdsShape_ != nullptr) {
+    if (biasVlShape_ != nullptr) {
+        addBiasVl_ = 1;
+        size_t biasVlDimNum = biasVlShape_->GetDimNum();
         OPS_ERR_IF(
-            tid2eidShape_ == nullptr,
-            OPS_LOG_E(context_, "The tid2eid should not be empty when inputIds has value."),
+            biasVlDimNum != BIAS_INPUT_DIMS || biasVlShape_->GetDim(0) != expertCount_,
+            OPS_LOG_E(context_, "bias_vl must be a 1D tensor with expertCount elements."),
+            return ge::GRAPH_FAILED);
+        OPS_ERR_IF(inputIdsShape_ == nullptr,
+            OPS_LOG_E(context_, "input_ids is required when bias_vl is present."),
             return ge::GRAPH_FAILED);
     }
+    moeGatingTopKTilingData_.set_addBiasVl(addBiasVl_);
+
     if (tid2eidShape_ != nullptr) {
         OPS_ERR_IF(
             inputIdsShape_ == nullptr,
@@ -231,13 +246,27 @@ ge::graphStatus MoeGatingTopKHashTilingBase::CheckAttr()
                 OPS_LOG_E(context_, "norm type softplus only supported when groupCount equals 1, but got %ld.", groupCount_),
                 return ge::GRAPH_FAILED);
 
+    OPS_ERR_IF(addBiasVl_ && groupCount_ != 1,
+                OPS_LOG_E(context_, "bias_vl routing currently requires groupCount=1, but got %ld.", groupCount_),
+                return ge::GRAPH_FAILED);
+    OPS_ERR_IF(addBiasVl_ && imageSentinelCount_ <= 0,
+                OPS_LOG_E(context_, "image_sentinel_count must be positive when bias_vl is present."),
+                return ge::GRAPH_FAILED);
+
     OPS_ERR_IF(groupSelectMode_ != GROUP_SELECT_MODE_SUM && groupSelectMode_ != GROUP_SELECT_MODE_MAX,
                 OPS_LOG_E(context_, "group select mode is: %ld, but currently only support %ld and %ld.", groupSelectMode_,
                      GROUP_SELECT_MODE_SUM, GROUP_SELECT_MODE_MAX),
                 return ge::GRAPH_FAILED);
 
-    OPS_ERR_IF(renorm_ != RENORM_NO,
-                OPS_LOG_E(context_, "renorm is: %ld, but currently only support %ld.", renorm_, RENORM_NO),
+    OPS_ERR_IF((normType_ == NORM_TYPE_SOFTMAX || normType_ == NORM_TYPE_SIGMOID) &&
+                   (renorm_ == 1 || moeGatingTopKTilingData_.get_routingTableRows() > 0) &&
+                   (inputIdsShape_ != nullptr || tid2eidShape_ != nullptr || addBiasVl_),
+               OPS_LOG_E(context_, "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs"),
+               return ge::GRAPH_FAILED);
+
+    OPS_ERR_IF(renorm_ != RENORM_NO &&
+                   !(renorm_ == 1 && (normType_ == NORM_TYPE_SOFTMAX || normType_ == NORM_TYPE_SIGMOID)),
+                OPS_LOG_E(context_, "renorm must be 0, or 1 for softmax/sigmoid"),
                 return ge::GRAPH_FAILED);
 
     OPS_ERR_IF(expertCount_ % groupCount_ != 0,
@@ -288,6 +317,21 @@ ge::graphStatus MoeGatingTopKHashTilingBase::GetShapeAttrsInfo()
     auto tid2eidShapePtr = context_->GetOptionalInputShape(TID_TO_EID_INPUT_INDEX);
     tid2eidShape_ = tid2eidShapePtr == nullptr ? nullptr : &tid2eidShapePtr->GetStorageShape();
 
+    auto biasVlShapePtr = context_->GetOptionalInputShape(BIAS_VL_INPUT_INDEX);
+    biasVlShape_ = biasVlShapePtr == nullptr ? nullptr : &biasVlShapePtr->GetStorageShape();
+
+    auto routingShape = context_->GetOptionalInputShape(ROUTING_TABLE_INPUT_INDEX);
+    moeGatingTopKTilingData_.set_routingTableRows(0);
+    if (routingShape != nullptr) {
+        const auto& shape = routingShape->GetStorageShape();
+        OPS_ERR_IF(shape.GetDimNum() != 2 || shape.GetDim(0) <= 0 ||
+                       shape.GetDim(1) != xShape_->GetDim(1),
+                   OPS_LOG_E(context_, "Invalid EPLB routing table shape"), return ge::GRAPH_FAILED);
+        OPS_ERR_IF(context_->GetOptionalInputDesc(ROUTING_TABLE_INPUT_INDEX)->GetDataType() != ge::DT_INT32,
+                   OPS_LOG_E(context_, "EPLB routing table must be int32"), return ge::GRAPH_FAILED);
+        moeGatingTopKTilingData_.set_routingTableRows(shape.GetDim(0));
+    }
+
     // 获取输出shape
     auto yShapePtr = context_->GetOutputShape(Y_OUTPUT_INDEX);
     OPS_LOG_E_IF_NULL(context_, yShapePtr, return ge::GRAPH_FAILED);
@@ -313,6 +357,14 @@ ge::graphStatus MoeGatingTopKHashTilingBase::GetShapeAttrsInfo()
         OPS_ERR_IF((biasDtype != xDtype),
                     OPS_LOG_E(context_, "bias dtype %s not equal x dtype %s, please check.",
                          ge::TypeUtils::DataTypeToSerialString(biasDtype).c_str(),
+                         ge::TypeUtils::DataTypeToSerialString(xDtype).c_str()),
+                    return ge::GRAPH_FAILED);
+    }
+    if (biasVlShapePtr != nullptr) {
+        auto biasVlDtype = context_->GetOptionalInputDesc(BIAS_VL_INPUT_INDEX)->GetDataType();
+        OPS_ERR_IF((biasVlDtype != xDtype),
+                    OPS_LOG_E(context_, "bias_vl dtype %s not equal x dtype %s, please check.",
+                         ge::TypeUtils::DataTypeToSerialString(biasVlDtype).c_str(),
                          ge::TypeUtils::DataTypeToSerialString(xDtype).c_str()),
                     return ge::GRAPH_FAILED);
     }
@@ -421,6 +473,18 @@ ge::graphStatus MoeGatingTopKHashTilingBase::GetShapeAttrsInfo()
         moeGatingTopKTilingData_.set_eps(eps_);
     }
     OPS_LOG_I(context_, "Attr eps is: %f ", eps_);
+
+    const int64_t *imageSentinelLoPtr = attrs->GetAttrPointer<int64_t>(IMAGE_SENTINEL_LO_ATTR_INDEX);
+    if (imageSentinelLoPtr != nullptr) {
+        imageSentinelLo_ = *imageSentinelLoPtr;
+    }
+    moeGatingTopKTilingData_.set_imageSentinelLo(imageSentinelLo_);
+
+    const int64_t *imageSentinelCountPtr = attrs->GetAttrPointer<int64_t>(IMAGE_SENTINEL_COUNT_ATTR_INDEX);
+    if (imageSentinelCountPtr != nullptr) {
+        imageSentinelCount_ = *imageSentinelCountPtr;
+    }
+    moeGatingTopKTilingData_.set_imageSentinelCount(imageSentinelCount_);
 
     inputDtypeSize_ = static_cast<int64_t>(ge::GetSizeByDataType(context_->GetInputDesc(0)->GetDataType()));
     return ge::GRAPH_SUCCESS;
@@ -570,12 +634,12 @@ ge::graphStatus MoeGatingTopKHashTilingBase::PostTiling()
     return ge::GRAPH_SUCCESS;
 }
 
-uint64_t MoeGatingTopKHashTilingBase::GetTilingKey() const
+uint64_t MoeGatingTopKHashTilingBase::GetTilingKey()
 {
-    // DeepSeekV3排序对齐高性能场景
+    // EKFullLoad does not apply the EPLB routing table.
     if (expertCount_ == 256 && groupCount_ == 8 && kGroup_ == 4 && k_ <= 32 && addBias_ &&
         groupSelectMode_ == GROUP_SELECT_MODE_SUM && renorm_ == RENORM_NO && normType_ == NORM_TYPE_SIGMOID &&
-        !outFlag_) {
+        !outFlag_ && moeGatingTopKTilingData_.get_routingTableRows() == 0) {
         // DeepSeekV3排序对齐高性能场景
         return TILING_KEY_EXPERTNUM_GROUPNUM_ALIGN_HIGH_PERF;
     } else if (groupCount_ == 1 || groupCount_ == expertCount_ || kGroup_ == groupCount_) {

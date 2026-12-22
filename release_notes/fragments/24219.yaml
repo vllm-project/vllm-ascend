@@ -1,0 +1,4 @@
+pr: 24219
+entries:
+  - category: breaking
+    text: The legacy mla_preprocess custom operator has been removed. Static W8A8 models using Sparse Flash Attention now use native preprocessing automatically. The enable_mlapo setting continues to apply to eligible dense MLA layers.

@@ -38,6 +38,7 @@ ALLOWED_VALUES: dict[str, set[str]] = {
         "multimodal",
     },
     "feature": {
+        "kvpp",
         "lora",
         "multi_lora",
         "runtime_lora",
@@ -49,7 +50,6 @@ ALLOWED_VALUES: dict[str, set[str]] = {
         "sfa_dsa",
         "sfa_pcp",
         "dsa_pcp",
-        "dsa_cp",
         "prefix_caching",
         "chunked_prefill",
         "cpu_offloading",
@@ -73,7 +73,6 @@ ALLOWED_VALUES: dict[str, set[str]] = {
         "mixed_lengths",
         "long_sequence",
         "eplb",
-        "dynamic_eplb",
         "multistream_moe",
         "mo_routing_replay",
     },

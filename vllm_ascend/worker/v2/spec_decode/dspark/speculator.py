@@ -15,38 +15,79 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
+import numpy as np
 import torch
+from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
     DSparkSpeculator,
 )
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.models.qwen3_dspark import process_weight
-from vllm_ascend.utils import (
-    get_rotation_matrix,
-    get_rotation_path,
-    vllm_version_is,
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
+    DSparkContextChunk,
+    initialize_draft_context_chunk,
 )
+from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
+from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
+    build_attn_metadata_factory,
     build_attn_metadata_wrapper,
-    build_draft_attn_metadata_factory,
 )
-from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_pcp_config
+from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
+    detect_draft_attn_architecture,
+    install_ascend_dflash_input_preparation,
+)
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
+from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
 
-class AscendDSparkSpeculator(DSparkSpeculator):
+class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+    # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
+    draft_graph_replay_metadata: dict[str, Any] | None = None
+
     _speculator_name = "DSpark"
+    # DSpark samples via compute_draft_logits and never calls sample_draft, so
+    # the mixin's speculator-level logits hook is not used; load_draft_model
+    # wraps the draft model's compute_draft_logits to pad the LM-head input to
+    # the group-agreed capacity and trim the logits back (no _sample_sequential
+    # override, upstream sampling logic untouched).
+    _lmhead_tp_sample_draft_supported = True
+
+    def supports_batch_sharded_draft_logits(self) -> bool:
+        # NPU draft-logits kernels index the cache by request state.
+        return False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        vllm_config, self.replicated_pcp = prepare_replicated_pcp_config(vllm_config)
         super().__init__(vllm_config, device)
-        self.input_batch: InputBatch | None = None
+        if not self.context_kv_only:
+            self._lmhead_tp_validate_draft_sampling()
+        self.attn_architecture: str | None = None
+        self.use_flashmla: bool = False
+        self.use_a3_mla_sink: bool = False
+        self._init_dcp()
+
+    def _init_dcp(self) -> None:
+        self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
+        self.dcp_manager: DCPManager | None = None
+        if not self.use_dcp:
+            return
+        self.dcp_manager = DCPManager(
+            dcp_world_size=self.attn_vllm_config.parallel_config.decode_context_parallel_size,
+            dcp_rank=get_dcp_group().rank_in_group,
+            vllm_config=self.attn_vllm_config,
+        )
 
     def load_draft_model(
         self,
@@ -54,19 +95,55 @@ class AscendDSparkSpeculator(DSparkSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
-        # Upstream load_dspark_model overrides the drafter's quant_config with
-        # get_draft_quant_config (None for a bf16 drafter), so the drafter's
-        # __init__ derives rotation_path=None and its fc projection is loaded
-        # unrotated. The target is QuaRot-quantized, so the aux hidden states it
-        # feeds the drafter are in rotated space; fc must be rotated (W @ R) to
-        # project them back to model space.
-        rotation_path = get_rotation_path(self.vllm_config)
-        if rotation_path is not None and hasattr(model.model, "fc"):
-            rotation_weight = get_rotation_matrix(rotation_path)
-            fc = model.model.fc
-            with torch.no_grad():
-                fc.weight.data.copy_(process_weight(fc.weight.data.cpu(), rotation_weight))
+        from vllm_ascend.ops.fused_moe.mega_moe_context import try_share_dspark_mega_moe_buffer
+
+        try_share_dspark_mega_moe_buffer(
+            target_model,
+            model,
+            self.vllm_config,
+            self.draft_model_config,
+            context_kv_only=self.context_kv_only,
+        )
+        if hasattr(model, "post_process"):
+            model.post_process(self.vllm_config)
+        if hasattr(model, "configure_target_aux_hidden_capture"):
+            model.configure_target_aux_hidden_capture(target_model)
+
+        self._lmhead_tp_wrap_draft_logits(model)
+
         return model
+
+    def _lmhead_tp_wrap_draft_logits(self, model: torch.nn.Module) -> None:
+        """Pad/trim the DSpark draft LM head around its collectives.
+
+        DSpark feeds its vocab-sharded draft LM head directly through
+        ``compute_draft_logits`` (inside upstream ``_sample_sequential`` /
+        ``_sample_sequential_topk``), which bypasses the mixin's
+        speculator-level logits hook. Wrap the method instead of overriding the
+        sampling loop: every rank feeds the group-agreed capacity
+        (``max_num_reqs * num_speculative_steps``) into the LM-head
+        collectives, then the logits are trimmed back to the real rows.
+        """
+        if not lmhead_tp_enable() or self.context_kv_only:
+            return
+
+        original = model.compute_draft_logits
+        capacity = lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps)
+
+        def aligned(hidden_states: torch.Tensor) -> torch.Tensor:
+            num_logits = hidden_states.shape[0]
+            if num_logits > capacity:
+                raise ValueError(
+                    f"lmhead TP DSpark draft rows ({num_logits}) exceed the group-agreed "
+                    f"capacity ({capacity} = max_num_reqs * num_speculative_steps)."
+                )
+            padded = hidden_states
+            if num_logits < capacity:
+                # Zero rows carry no draft token; they are trimmed back off.
+                padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, capacity - num_logits))
+            return original(padded)[:num_logits]
+
+        model.compute_draft_logits = aligned
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -78,6 +155,70 @@ class AscendDSparkSpeculator(DSparkSpeculator):
         self.query_cudagraph_manager.speculator = self
         self.query_cudagraph_manager.update_stream = self.update_stream
 
+    @torch.inference_mode()
+    def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
+        """Return the loaded draft's actual layer-to-cache-group mapping."""
+        layer_names = self.model.get_draft_kv_cache_layer_names()
+        group_ids = tuple(self.draft_kv_cache_group_ids)
+        if self._layer_group_idx is None:
+            if len(group_ids) != 1:
+                raise ValueError("DSpark requires an explicit cache-group map for multiple draft KV groups")
+            layer_group_ids = (group_ids[0],) * len(layer_names)
+        else:
+            if len(self._layer_group_idx) != len(layer_names):
+                raise ValueError("DSpark cache-group map does not match the loaded draft layers")
+            layer_group_ids = tuple(group_ids[index] for index in self._layer_group_idx)
+        if not group_ids or not layer_group_ids:
+            raise ValueError("DSpark context initialization requires loaded draft attention layers")
+        block_sizes = {group_id: self.kv_cache_config.kv_cache_groups[group_id].block_size for group_id in group_ids}
+        return group_ids, layer_group_ids, block_sizes
+
+    @torch.inference_mode()
+    def initialize_local_context(
+        self,
+        chunk: DSparkContextChunk,
+        aux_hidden_states: torch.Tensor,
+        draft_block_ids_by_group: Mapping[int, Sequence[int]],
+    ) -> None:
+        """Write this P worker's draft KV for a chunk of prompt auxiliary states.
+
+        The feature tensor never leaves P. Run between the target prefill and
+        MemFabric read notification, then synchronize before the draft pages
+        may be read or reused.
+        """
+        if self.attn_architecture != "MLA" or self.use_dcp:
+            raise ValueError("P-side DSpark prompt initialization requires MLA without DCP")
+        parallel = self.attn_vllm_config.parallel_config
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("P-side DSpark prompt initialization does not support context parallelism")
+        expected_layers = get_eagle3_aux_layers_from_config(self.speculative_config)
+        descriptor = chunk.descriptor
+        if (
+            not expected_layers
+            or descriptor.aux_layer_ids != tuple(expected_layers)
+            or descriptor.hidden_size != self.vllm_config.model_config.get_hidden_size()
+            or descriptor.prompt_tokens > self.max_model_len
+        ):
+            raise ValueError("P-side DSpark context does not match the loaded target/draft schema")
+        if aux_hidden_states.dtype != torch.bfloat16 or tuple(aux_hidden_states.shape) != (
+            chunk.num_tokens,
+            descriptor.feature_width,
+        ):
+            raise ValueError("P-side DSpark context must contain ordered BF16 auxiliary features")
+        group_ids, layer_group_ids, block_sizes_by_group = self.get_draft_context_group_layout()
+        block_ids = {group_id: tuple(draft_block_ids_by_group[group_id]) for group_id in group_ids}
+        with set_current_vllm_config(self.attn_vllm_config):
+            initialize_draft_context_chunk(
+                self.model,
+                chunk,
+                aux_hidden_states.to(device=self.device),
+                draft_group_ids=group_ids,
+                draft_block_ids_by_group=block_ids,
+                block_sizes_by_group=block_sizes_by_group,
+                layer_group_ids=layer_group_ids,
+                device=self.device,
+            )
+
     def set_attn(
         self,
         model_state: Any,
@@ -85,16 +226,20 @@ class AscendDSparkSpeculator(DSparkSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
+        kernel_block_sizes: list[int],
     ) -> None:
-        # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
-            super().set_attn(
-                model_state,
-                kv_cache_config,
-                block_tables,
-                target_input_buffers,
-                target_attn_groups,
-            )
+            # Model loading has already restored the backbone tag. Reapply the draft
+            # tag so builder selection accounts for replicated queries even when PCP > 1.
+            with set_model_tag("dspark_head"):
+                super().set_attn(
+                    model_state,
+                    kv_cache_config,
+                    block_tables,
+                    target_input_buffers,
+                    target_attn_groups,
+                    kernel_block_sizes=kernel_block_sizes,
+                )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
             attn_backends: dict[str, type[AttentionBackend]] = {}
@@ -102,7 +247,9 @@ class AscendDSparkSpeculator(DSparkSpeculator):
             for kv_cache_group_spec in kv_cache_config.kv_cache_groups:
                 layer_names = kv_cache_group_spec.layer_names
                 if active_layer_names is not None:
-                    layer_names = list(active_layer_names.intersection(layer_names))
+                    # Preserve cache-group order so captured graph tasks and
+                    # runtime metadata stay aligned.
+                    layer_names = [name for name in layer_names if name in active_layer_names]
 
                 layer_type = cast(type[Any], AttentionLayerBase)
                 attn_layers = get_layers_from_vllm_config(self.vllm_config, layer_type, layer_names)
@@ -111,50 +258,73 @@ class AscendDSparkSpeculator(DSparkSpeculator):
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
 
             self.attn_backends = attn_backends
+            self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
+                self.attn_groups
+            )
+            install_ascend_dflash_input_preparation()
 
-    def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
-        num_tokens_padded = num_reqs_padded * self.num_query_per_req
-        assert self.input_batch is not None
-        # The draft attention metadata is built through the generic
-        # (Ascend) build_attn_metadata path; the factory forwards the draft
-        # query positions that the DSA metadata builder needs for RoPE.
+    def _prepare_draft_dcp_metadata_inputs(self, num_reqs: int, num_reqs_padded: int) -> torch.Tensor | None:
+        needs_host_lengths = not self.use_flashmla if self.attn_architecture == "MLA" else self.use_dcp
+        if getattr(self, "use_a3_mla_sink", False) or not needs_host_lengths:
+            return None
+        seq_lens_cpu, _ = prepare_draft_fia_lengths(self, num_reqs, num_reqs_padded)
+        return seq_lens_cpu
+
+    def _build_attn_metadata(
+        self,
+        num_reqs: int,
+        batch_desc: BatchExecutionDescriptor,
+        query_start_loc_np: np.ndarray,
+        seq_lens_cpu_upper_bound: torch.Tensor,
+        step: int,
+        causal: bool | Mapping[int, bool] = True,
+        dcp_local_seq_lens: torch.Tensor | None = None,
+    ) -> dict[str, Any] | None:
+        """Build Ascend draft metadata through the upstream attention hook."""
+        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # The draft forward may process padded inputs outside FULL graphs, but
+        # attention only consumes the tokens owned by real requests there.
+        num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
+        # Preserve pre-refactor behavior: prepare draft lengths and attention state
+        # in every mode for GQA and MLA, but only for FULL replay on sparse backends.
+        if self.attn_architecture in ("GQA", "MLA") or batch_desc.cg_mode == CUDAGraphMode.FULL:
+            seq_lens_cpu = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded)
+            attn_state = AscendAttentionState.ChunkedPrefill
+        else:
+            # Keep the upstream length bound and leave the attention state unset.
+            seq_lens_cpu = None
+            attn_state = None
+        transform_model_metadata = getattr(getattr(self, "model_state", None), "with_idle_dp_attn_metadata", None)
         with (
             build_attn_metadata_wrapper(),
-            build_draft_attn_metadata_factory(
+            build_attn_metadata_factory(
                 self.input_buffers.positions,
-                num_tokens_padded,
-                torch.from_numpy(self.input_batch.is_prefilling_np),
+                num_tokens,
+                seq_lens_cpu=seq_lens_cpu,
+                attn_state=attn_state,
+                parallel_config=self.attn_vllm_config.parallel_config,
+                transform_model_metadata=transform_model_metadata,
             ),
         ):
-            attn_metadata = self._build_draft_attn_metadata(
-                num_reqs=self.input_batch.num_reqs,
-                num_reqs_padded=num_reqs_padded,
-                num_tokens_padded=num_tokens_padded,
+            attn_metadata = super()._build_attn_metadata(
+                num_reqs=num_reqs,
+                batch_desc=batch_desc,
+                query_start_loc_np=query_start_loc_np,
                 seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                step=self.num_query_per_req,
-                causal=self._group_causal,
+                step=step,
+                causal=causal,
+                dcp_local_seq_lens=dcp_local_seq_lens,
             )
-        return [self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)]
-
-    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
-        """Rebuild ``actual_seq_lengths_q`` from the padded request count,
-        mirroring Eagle's ``_update_decode_attn_metadata``.
-
-        DSpark inherits DFlash's full-graph path, and upstream
-        ``Speculator._build_draft_attn_metadata`` clamps ``query_start_loc`` at
-        the real ``num_reqs`` to keep the cumulative series non-decreasing, so
-        when a batch is padded to a capture size (``num_reqs_padded >
-        num_reqs``) the cumulative query lengths stop at
-        ``num_reqs * num_query_per_req`` instead of ``num_tokens_padded``. The
-        Ascend FIA operator requires, in TND layout, that the last element of
-        ``actual_seq_lengths_q`` equals the query token count of the graph
-        being replayed; otherwise tiling fails with
-        ``queryT != last element of actualSequenceLengthQ``.
-        """
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
-        for metadata in attn_metadata.values():
-            metadata.actual_seq_lengths_q = query_lens_list
+        if self.attn_architecture not in ("GQA", "MLA"):
+            return attn_metadata
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
+            # FULL replay uses the captured padded Q, so FIA needs cumulative
+            # query lengths through every padded request slot.
+            self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+            self.draft_graph_replay_metadata = attn_metadata
         return attn_metadata
+
+    _update_draft_attn_metadata = update_draft_attn_metadata
 
     def propose(
         self,
@@ -169,38 +339,51 @@ class AscendDSparkSpeculator(DSparkSpeculator):
         next_prefill_tokens: torch.Tensor,
         temperature: torch.Tensor,
         seeds: torch.Tensor,
-        num_tokens_across_dp: torch.Tensor | None = None,
+        dp_sync_state: Any = None,
         dummy_run: bool = False,
         skip_attn_for_dummy_run: bool = False,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
-        # vLLM #53694 replaced num_tokens_across_dp with the DP sync state.
-        dp_sync: Any = None,
+        num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        self.input_batch = input_batch
-        assert self.input_batch is not None
-        sync_state = num_tokens_across_dp if vllm_version_is("0.28.0") else dp_sync
-        with (
-            build_attn_metadata_wrapper(),
-            build_draft_attn_metadata_factory(
-                self.input_buffers.positions, self.max_num_tokens, torch.from_numpy(self.input_batch.is_prefilling_np)
-            ),
-        ):
-            return super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                sync_state,
-                dummy_run,
-                skip_attn_for_dummy_run,
-                mm_inputs,
-                is_profile=is_profile,
+        # PCP restores global requests for the replicated draft, whereas the
+        # target DP sync describes its rank-local batch. Negotiate draft
+        # capacity independently for PCP.
+        sync_state = None if self.pcp_manager is not None else dp_sync_state
+        if dummy_run and skip_attn_for_dummy_run:
+            # Profiling runs the draft with its own query token count, which
+            # can differ from the target batch. Let forward_context coordinate
+            # the actual draft counts instead of reusing the target DP state.
+            # TODO: Drop the sync_state reset once main2main includes upstream vLLM
+            # #54856 (facd9a74a1), which resets the profiling DP counts.
+            sync_state = None
+            input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
+                input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
+        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
+            # Fine-grained vocabulary collectives need the same query pass on
+            # active and idle DP peers. The runner discards local K=0 drafts.
+            if getattr(sync_state, "skip_drafts", False):
+                num_speculative_tokens = 0
+            elif num_speculative_tokens == 0:
+                num_speculative_tokens = None
+        self.draft_graph_replay_metadata = None
+        return super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            sync_state,
+            dummy_run,
+            skip_attn_for_dummy_run,
+            mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+        )

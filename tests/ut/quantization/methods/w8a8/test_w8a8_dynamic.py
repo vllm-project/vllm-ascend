@@ -2,6 +2,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import (
@@ -64,6 +66,26 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.data.shape, (256,))
         self.assertEqual(layer.weight_offset.data.shape, (256,))
         self.assertEqual(layer.weight.data.shape, (256, 128))
+
+    @patch("torch_npu.npu_quant_matmul")
+    @patch("torch_npu.npu_dynamic_quant")
+    def test_apply_consumes_quantized_activation(self, mock_dyn_quant, mock_matmul):
+        layer = SimpleNamespace(
+            weight=torch.zeros(128, 256, dtype=torch.int8),
+            weight_scale=torch.zeros(256, dtype=torch.float32),
+        )
+        qa = QuantizedActivation(
+            data=torch.zeros(32, 128, dtype=torch.int8),
+            scale=torch.zeros(32, 1, dtype=torch.float32),
+            orig_dtype=torch.bfloat16,
+            orig_shape=torch.Size((32, 128)),
+            quant_key=kInt8DynamicTokenSym,
+        )
+        mock_matmul.return_value = torch.zeros(32, 256, dtype=torch.bfloat16)
+        self.method.apply(layer, qa)
+
+        mock_dyn_quant.assert_not_called()
+        self.assertEqual(mock_matmul.call_args.kwargs["pertoken_scale"].numel(), 32)
 
 
 class TestAscendW8A8FusedMoEEplbWeights(TestBase):
@@ -185,7 +207,6 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         layer.apply_router_weight_on_input = True
         layer.ascend_expert_map = None
         layer.global_redundant_expert_num = 0
-        layer.log2phy = None
         layer.ascend_mc2_mask = mc2_mask
         layer.ascend_pertoken_scale = pertoken_scale
         layer.swiglu_alpha = 1.0
@@ -239,3 +260,48 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         self.assertIs(weight_views[1], layer.w2_weight_list)
         self.assertIs(weight_views[-2], layer.fused_w1_scale_list)
         self.assertIs(weight_views[-1], layer.fused_w2_scale_list)
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
+    def test_process_weights_after_loading_megamoe_keeps_fp32_scale(
+        self, mock_get_config, mock_vllm_config, mock_megamoe
+    ):
+        mock_config = MagicMock()
+        mock_config.enable_fused_mc2 = 1
+        mock_get_config.return_value = mock_config
+        self.quant_method.use_expert_weight_list = False
+        layer = create_moe_layer(
+            num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
+        )
+        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
+            self.quant_method.process_weights_after_loading(layer)
+
+        # Per-expert MegaMoe lists are built from the fused int64 scales.
+        self.assertEqual(len(layer.cann_mega_moe_w13_weight_list), self.num_experts)
+        self.assertEqual(len(layer.cann_mega_moe_w2_weight_list), self.num_experts)
+        self.assertEqual(len(layer.cann_mega_moe_fused_w1_scale_list), self.num_experts)
+        self.assertEqual(len(layer.cann_mega_moe_fused_w2_scale_list), self.num_experts)
+        self.assertTrue(all(scale.dtype == torch.int64 for scale in layer.cann_mega_moe_fused_w1_scale_list))
+        # The non-fused prefill path still reads the fp32 scale copy.
+        self.assertTrue(hasattr(layer, "w13_weight_scale_fp32"))
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
+    def test_process_weights_after_loading_megamoe_keeps_swigluoai_scale(
+        self, mock_get_config, mock_vllm_config, mock_megamoe
+    ):
+        mock_config = MagicMock()
+        mock_config.enable_fused_mc2 = 1
+        mock_get_config.return_value = mock_config
+        self.quant_method.use_expert_weight_list = False
+        layer = create_moe_layer(
+            num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
+        )
+        layer.activation = "swigluoai_uninterleave"
+        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
+            self.quant_method.process_weights_after_loading(layer)
+
+        # The non-fused activation path still consumes the fp32 scale copy.
+        self.assertTrue(hasattr(layer, "w13_weight_scale_fp32"))

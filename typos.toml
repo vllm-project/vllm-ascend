@@ -36,12 +36,15 @@ nin_shortcut = "nin_shortcut"
 UperNetDecoder = "UperNetDecoder"
 subtile = "subtile"
 SFOuput = "SFOuput"
+# CANN operator build cache environment variable used by the DeepSeek A3 recipe.
+CANN_OP_BUIDER_NO_FREINT_CACHE = "CANN_OP_BUIDER_NO_FREINT_CACHE"
 # huggingface transformers repo uses these words
 depthwise_seperable_out_channel = "depthwise_seperable_out_channel"
 DepthWiseSeperableConv1d = "DepthWiseSeperableConv1d"
 depthwise_seperable_CNN = "depthwise_seperable_CNN"
 
 [default.extend-words]
+clos = "clos"
 mata = "mata"
 iy = "iy"
 tendencias = "tendencias"
@@ -52,6 +55,8 @@ dout = "dout"
 Pn = "Pn"
 arange = "arange"
 ptd = "ptd"
+# AscendC operator build tree of the fla_npu OPP (op_impl/ai_core/tbe)
+tbe = "tbe"
 
 [type.py]
 extend-glob = []

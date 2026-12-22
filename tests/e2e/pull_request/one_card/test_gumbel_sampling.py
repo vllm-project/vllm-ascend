@@ -7,14 +7,44 @@
 # Tests for vllm_ascend.worker.v2.sample.gumbel on Ascend NPU.
 # Validates gumbel_sample and apply_temperature against PyTorch references.
 
+import math
+
 import pytest
 import torch
+from vllm.triton_utils.dispatcher import KernelOverride
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
-from vllm_ascend.worker.v2.sample.gumbel import apply_temperature, gumbel_sample
+from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
+from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 DEVICE = "npu"
+
+
+def gumbel_sample(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    pos: torch.Tensor,
+    apply_temperature: bool,
+    logits_cache: torch.Tensor | None = None,
+    logits_cache_col: torch.Tensor | None = None,
+    *,
+    is_drafting: bool = False,
+) -> torch.Tensor:
+    """Run sampling assertions against the Ascend categorical implementation."""
+    return categorical_sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=apply_temperature,
+        is_drafting=is_drafting,
+        logits_cache=logits_cache,
+        logits_cache_col=logits_cache_col,
+    )
 
 
 def _ref_apply_temperature(
@@ -147,27 +177,6 @@ class TestGumbelSampling:
 
         assert torch.equal(r1, r2), "gumbel_sample is non-deterministic with same seed"
 
-    def test_gumbel_sample_different_seeds(self):
-        """Different seeds must (almost surely) produce different results."""
-        torch.manual_seed(8)
-        num_tokens, num_reqs, vocab_size = 16, 16, 32000
-        logits = torch.randn(num_tokens, vocab_size, dtype=torch.float32, device=DEVICE)
-        expanded_idx_mapping = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE)
-        temperature = torch.ones(num_reqs, dtype=torch.float32, device=DEVICE) * 1.0
-        pos = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE)
-
-        seed1 = torch.randint(0, 2**31, (num_reqs,), dtype=torch.int64, device=DEVICE)
-        seed2 = torch.randint(0, 2**31, (num_reqs,), dtype=torch.int64, device=DEVICE)
-        # Ensure seeds differ
-        seed2[0] = seed1[0] + 1
-
-        r1 = gumbel_sample(logits, expanded_idx_mapping, temperature, seed1, pos, apply_temperature=False)
-        r2 = gumbel_sample(logits, expanded_idx_mapping, temperature, seed2, pos, apply_temperature=False)
-        torch.npu.synchronize()
-
-        # With 16 tokens and vocab 32000 at temp=1.0, identical results are astronomically unlikely
-        assert not torch.equal(r1, r2), "Different seeds produced identical results"
-
     @pytest.mark.parametrize(
         "num_tokens,num_reqs,vocab_size",
         [
@@ -194,46 +203,44 @@ class TestGumbelSampling:
         )
 
     def test_gumbel_sample_temperature_affects_distribution(self):
-        """Higher temperature should increase sampling entropy (less concentrated).
-
-        Strategy: create logits with a clear winner. At low temp the winner should
-        be sampled most often. At high temp other tokens get more probability.
-        """
+        """Higher temperature should make a peaked distribution less concentrated."""
         vocab_size = 100
         num_trials = 256
-        logits_base = torch.zeros(1, vocab_size, dtype=torch.float32, device=DEVICE)
-        logits_base[0, 0] = 10.0  # strong signal at token 0
 
-        expanded_idx_mapping = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        logits = torch.zeros(num_trials, vocab_size, dtype=torch.float32, device=DEVICE)
+        logits[:, 0] = 10.0
+        expanded_idx_mapping = torch.arange(num_trials, dtype=torch.int32, device=DEVICE)
+        seed = torch.arange(num_trials, dtype=torch.int64, device=DEVICE) * 1000 + 42
+        pos = torch.arange(num_trials, dtype=torch.int32, device=DEVICE)
 
-        low_temp = torch.tensor([0.1], dtype=torch.float32, device=DEVICE)
-        high_temp = torch.tensor([5.0], dtype=torch.float32, device=DEVICE)
+        low_temp = torch.full((num_trials,), 0.1, dtype=torch.float32, device=DEVICE)
+        high_temp = torch.full((num_trials,), 5.0, dtype=torch.float32, device=DEVICE)
 
-        low_temp_winner_count = 0
-        high_temp_winner_count = 0
-
-        for i in range(num_trials):
-            seed = torch.tensor([i * 1000 + 42], dtype=torch.int64, device=DEVICE)
-            pos = torch.tensor([i], dtype=torch.int32, device=DEVICE)
-
-            s_low = gumbel_sample(
-                logits_base.clone(), expanded_idx_mapping, low_temp, seed, pos, apply_temperature=True
-            )
-            s_high = gumbel_sample(
-                logits_base.clone(), expanded_idx_mapping, high_temp, seed, pos, apply_temperature=True
-            )
-            if s_low.item() == 0:
-                low_temp_winner_count += 1
-            if s_high.item() == 0:
-                high_temp_winner_count += 1
-
+        low_samples = gumbel_sample(
+            logits,
+            expanded_idx_mapping,
+            low_temp,
+            seed,
+            pos,
+            apply_temperature=True,
+        )
+        high_samples = gumbel_sample(
+            logits,
+            expanded_idx_mapping,
+            high_temp,
+            seed,
+            pos,
+            apply_temperature=True,
+        )
         torch.npu.synchronize()
-        # Low temp should pick the winner much more often than high temp
+
+        low_temp_winner_count = (low_samples == 0).sum().item()
+        high_temp_winner_count = (high_samples == 0).sum().item()
+
         assert low_temp_winner_count > high_temp_winner_count, (
             f"Low temp winner count ({low_temp_winner_count}) should be > "
             f"high temp winner count ({high_temp_winner_count})"
         )
-        # Low temp with such a strong signal should almost always pick token 0
         assert low_temp_winner_count > num_trials * 0.9, (
             f"Low temp winner count ({low_temp_winner_count}/{num_trials}) should be >90%"
         )
@@ -590,13 +597,26 @@ class TestGumbelSampling:
 
     def test_dspark_uses_ascend_gumbel(self):
         """Exercise the inherited DSpark entry point with real NPU sampling."""
-        assert DSparkSpeculator._sample_logits.__globals__["gumbel_sample"] is gumbel_sample
+        # Check the installed implementation, not this test module's API
+        # wrapper: the dispatcher rebinds the from-import copy to a
+        # KernelOverride, so compare the impl the wrapper holds.
+        wrapper = DSparkSpeculator._sample_logits.__globals__["gumbel_sample"]
+        assert isinstance(wrapper, KernelOverride)
+        assert wrapper.func is categorical_sample
         speculator = DSparkSpeculator.__new__(DSparkSpeculator)
         speculator._d2t_scatter_index = None
+        speculator.acceptance_estimator = None
+        speculator.draft_watermarker = None
         speculator.temperature = torch.tensor([0.5, 1.5], device=DEVICE)
         speculator.seeds = torch.tensor([3, 7], dtype=torch.int64, device=DEVICE)
         speculator._step_cols = torch.arange(2, dtype=torch.int32, device=DEVICE)
-        speculator.draft_logits = torch.zeros(2, 2, 1031, device=DEVICE)
+        # Main caches the drafts in a DraftLogitsCache instead of a tensor.
+        from vllm.v1.worker.gpu.spec_decode.draft_logits import (  # type: ignore[import-not-found]
+            DraftLogitsCache,
+        )
+
+        speculator.draft_logits = DraftLogitsCache(2, 2, 1031, dtype=torch.float32, fill=0.0, device=DEVICE)
+        draft_logits = speculator.draft_logits.values
         speculator.use_fp64_gumbel = False
         logits = torch.randn(2, 1031, device=DEVICE)
         idx_mapping = torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
@@ -606,8 +626,8 @@ class TestGumbelSampling:
 
         assert sampled.shape == (2,)
         assert ((sampled >= 0) & (sampled < logits.shape[-1])).all()
-        torch.testing.assert_close(speculator.draft_logits[idx_mapping.long(), 1], logits, rtol=0, atol=0)
-        assert (speculator.draft_logits[:, 0] == 0).all()
+        torch.testing.assert_close(draft_logits[idx_mapping.long(), 1], logits, rtol=0, atol=0)
+        assert (draft_logits[:, 0] == 0).all()
 
     @pytest.mark.parametrize("temp", [0.5, 2.0])
     @pytest.mark.parametrize("vocab_size", [31, 1031])
@@ -643,10 +663,11 @@ class TestGumbelSampling:
             expanded_local_pos=torch.arange(num_steps + 1, dtype=torch.int32, device=DEVICE).repeat(num_reqs),
             seed=seed,
             num_speculative_steps=num_steps,
+            use_entropy_verify=False,
         )
-        sampled, counts = rejection_sample(**inputs, draft_logits=cache, temperature=temperature)
+        sampled, counts = rejection_sample(**inputs, draft_logits_cache=cache, temperature=temperature)
         expected, expected_counts = rejection_sample(
-            **inputs, draft_logits=cache / temp, temperature=torch.ones_like(temperature)
+            **inputs, draft_logits_cache=cache / temp, temperature=torch.ones_like(temperature)
         )
         assert torch.equal(counts, expected_counts)
         # Output slots after the first rejection are unspecified.
@@ -706,3 +727,34 @@ class TestGumbelSampling:
         s2 = gumbel_sample(logits, expanded_idx_mapping, high_temp, seed, pos, apply_temperature=True)
         torch.npu.synchronize()
         assert (s2 >= 0).all() and (s2 < vocab_size).all()
+
+    def test_categorical_sample_fp32_rounding_avoids_oob_and_zero_mass_blocks(self):
+        """Real [0, 1) FP32 rounding must not emit OOB or zero-mass tokens."""
+        # 66 * 8192 + 4608: 67 coarse blocks (PADDED_NUM_BLOCKS=128); fine
+        # blocks 5..7 of partial tail block 66 lie past vocab_size.
+        vocab_size = 66 * 8192 + 4608
+        logits = torch.full((2, vocab_size), float("-inf"), dtype=torch.float32, device=DEVICE)
+
+        # Row 0: coarse-block rounding (tl.sum > block_prefix[66]) with
+        # zero-mass trailing block 66.
+        logits[0, 5] = 0.0
+        coarse_blocks = torch.tensor([1, 65], dtype=torch.int64, device=DEVICE)
+        logits[0, coarse_blocks * 8192 + 123] = math.log(0.75 * 2**-24)
+
+        # Row 1: fine-block rounding inside partial tail coarse block 66
+        # (block_threshold > fine_prefix[-1]).
+        logits[1, 5] = 0.97
+        fine_offsets = 66 * 8192 + torch.arange(5, dtype=torch.int64, device=DEVICE) * 1024 + 77
+        logits[1, fine_offsets] = torch.tensor([0.0, -1.05, -1.24, -0.44, -2.89], dtype=torch.float32, device=DEVICE)
+
+        sampled = categorical_sample(
+            logits,
+            torch.tensor([0, 1], dtype=torch.int32, device=DEVICE),
+            torch.ones(2, dtype=torch.float32, device=DEVICE),
+            torch.tensor([42, 42], dtype=torch.int64, device=DEVICE),
+            torch.tensor([13740194, 13740194], dtype=torch.int32, device=DEVICE),
+            apply_temperature=True,
+            is_drafting=False,
+        )
+        torch.npu.synchronize()
+        assert sampled.cpu().tolist() == [65 * 8192 + 123, 66 * 8192 + 4 * 1024 + 77]

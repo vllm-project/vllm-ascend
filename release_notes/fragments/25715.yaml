@@ -1,0 +1,9 @@
+pr: 25715
+entries:
+  - category: feature
+    text: >-
+      Added embedded HY4 Flash DFly speculative decoding on Ascend with a
+      compatible HY4 target adapter. Enable it with
+      --speculative-config '{"method":"dfly","num_speculative_tokens":5}';
+      a compatible target adapter is required to provide paged KV and sparse
+      Top-K reuse.
