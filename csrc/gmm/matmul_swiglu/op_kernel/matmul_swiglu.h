@@ -298,14 +298,17 @@ private:
         LocalTensor<inT> a1Local, LocalTensor<inT> a2Local, uint32_t mBlockIdx, uint32_t kOffsetInChunkA)
     {
         uint32_t srcAddr = kOffsetInChunkA * kBaseK * kBaseM;
-        uint32_t curMAlign = (mBlockIdx != baseMCount_) ? kBaseM : tailMAlign_;
+        // Always load the full base-M tile. The last (partial) tile's rows beyond
+        // tailM read stale L1 and produce garbage C rows that are simply dropped at
+        // the Y write; keeping L0A/L0C/Fixpipe geometry identical to the validated
+        // full-tile path is what makes arbitrary M work.
         LoadData2DParamsV2 loadDataParams;
         loadDataParams.mStartPosition = 0;
         loadDataParams.kStartPosition = 0;
-        loadDataParams.mStep = Std::ceil_division(curMAlign, kCubeBlock);
+        loadDataParams.mStep = Std::ceil_division(kBaseM, kCubeBlock);
         loadDataParams.kStep = Std::ceil_division(kBaseK, kCubeBlock);
         loadDataParams.srcStride = Std::ceil_division(kBaseM, kCubeBlock);
-        loadDataParams.dstStride = Std::ceil_division(curMAlign, kCubeBlock);
+        loadDataParams.dstStride = Std::ceil_division(kBaseM, kCubeBlock);
         loadDataParams.sid = 0;
         loadDataParams.ifTranspose = false;
         LoadData(a2Local, a1Local[srcAddr], loadDataParams);
@@ -333,10 +336,9 @@ private:
     {
         SetFlag<HardEvent::MTE1_M>(mte1DBFlag_);
         WaitFlag<HardEvent::MTE1_M>(mte1DBFlag_);
-        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
         MmadParams mmadParams;
-        mmadParams.m = curM;
+        mmadParams.m = kBaseM;  // full tile; partial-tile rows dropped at WriteY
         mmadParams.n = curN;
         mmadParams.k = kBaseK;
         mmadParams.cmatrixInitVal = (kBlockIdx == 0);
@@ -351,17 +353,18 @@ private:
     // tile (0x9) before re-fixpiping (skip the very first tile).
     __aicore__ inline void CopyOutAic(LocalTensor<float> cLocal, uint32_t mBlockIdx, uint32_t nBlockIdx)
     {
-        uint32_t curMAlign = (mBlockIdx != baseMCount_) ? kBaseM : tailMAlign_;
-        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
 
         if (fixIter_ > 0) {
             CrossCoreWaitFlag<0x2>(0x9);
         }
         FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> fixpipeParams;
-        fixpipeParams.mSize = Std::ceil_division(curM, 2) * 2;
+        // Full-tile geometry: mSize=256 (even, required by dualDstCtl=0b01 split-by-M),
+        // srcStride=kBaseM (= CeilAlign(baseM,16), the fixed L0C M-row pitch). Valid-row
+        // filtering for the partial tile happens at WriteY, not here.
+        fixpipeParams.mSize = kBaseM;
         fixpipeParams.nSize = curN;
-        fixpipeParams.srcStride = curMAlign;
+        fixpipeParams.srcStride = kBaseM;
         fixpipeParams.dstStride = curN;
         fixpipeParams.dualDstCtl = 0b01;
         fixpipeParams.unitFlag = 3;
@@ -389,9 +392,9 @@ private:
     {
         CrossCoreWaitFlag<0x2>(0x8);
 
-        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
+        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;  // valid rows in this tile
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
-        uint32_t halfM = curM / 2;
+        uint32_t halfM = kBaseM / 2;   // xUB_ holds full-tile rows split 128/128 across the 2 AIV
         uint32_t bw2 = curN / 2;
         uint32_t localSubIdx = GetSubBlockIdx() % 2;
 
@@ -402,9 +405,17 @@ private:
         PipeBarrier<PIPE_V>();
         CrossCoreSetFlag<0x2, PIPE_V>(0x9);
 
+        // This AIV sub-block covers tile rows [localSubIdx*halfM, +halfM); commit only
+        // the rows that exist in the (possibly partial) tile.
+        int32_t remain = static_cast<int32_t>(curM) - static_cast<int32_t>(localSubIdx * halfM);
+        if (remain <= 0) {
+            return;
+        }
+        uint32_t validM = (static_cast<uint32_t>(remain) < halfM) ? static_cast<uint32_t>(remain) : halfM;
+
         uint32_t yOffset = mBlockIdx * kBaseM * N_OUT_ + nBlockIdx * (kBaseN / 2) +
                            localSubIdx * (kBaseM / 2) * N_OUT_;
-        WriteY(halfM, bw2, yOffset);
+        WriteY(validM, bw2, yOffset);
     }
 
 private:
