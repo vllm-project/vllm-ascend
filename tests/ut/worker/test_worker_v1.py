@@ -69,6 +69,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     worker.model_runner.pp_handler.sequence_parallel = frozenset()
                     worker._pp_recv_specs = worker_module._build_pp_recv_specs(worker.model_runner)
                     worker._pp_send_specs = worker._pp_recv_specs
+                    worker._pp_recv_check = worker._pp_send_check = None
                     worker.model_runner.execute_model_state.input_batch = SimpleNamespace(
                         num_tokens=2, num_tokens_after_padding=2
                     )
@@ -1187,6 +1188,7 @@ class TestNPUWorker(TestBase):
 
             mock_get_tp_group.return_value.world_size = 1
             worker._pp_send_specs = worker._pp_recv_specs
+            worker._pp_recv_check = worker._pp_send_check = None
             worker.model_runner.execute_model_state.input_batch = SimpleNamespace(
                 num_tokens=1, num_tokens_after_padding=1
             )

@@ -8,7 +8,8 @@
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -519,49 +520,31 @@ def test_update_physical_experts_metadata_updates_moe_layers():
         moe.experts.update_expert_map.assert_called_once_with()
 
 
-# ---------------------------------------------------------------------------
-# AscendStep5Model.make_empty_intermediate_tensors
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("fp32_residual_connection", "expected_dtype"),
-    [
-        (True, torch.float32),
-        (False, torch.bfloat16),
-    ],
-)
-@pytest.mark.parametrize("use_sequence_parallel", [False, True])
-def test_step5_make_empty_intermediate_tensors_preserves_residual_dtype_and_full_rows(
-    monkeypatch, fp32_residual_connection, expected_dtype, use_sequence_parallel
-):
-    # Construct a middle stage. The original bug was an instance attribute
-    # installed by __init__ that shadowed the inherited FP32 factory.
-    monkeypatch.setattr(step5_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
-    monkeypatch.setattr(step5_model, "make_layers", lambda *args, **kwargs: (1, 2, []))
-    config = SimpleNamespace(
-        hidden_size=16,
-        vocab_size=32,
-        num_hidden_layers=3,
-        moe_num_experts=2,
-        tie_word_embeddings=False,
-        fp32_residual_connection=fp32_residual_connection,
-    )
-    model = AscendStep5ForCausalLM(
-        vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=config),
-            parallel_config=SimpleNamespace(use_sequence_parallel_moe=use_sequence_parallel),
-            compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+class TestStep5Pipeline(TestCase):
+    def test_middle_stage_preserves_residual_dtype_and_full_rows(self):
+        # Construct through the wrapper: the constructor used to shadow the FP32 factory.
+        pp = SimpleNamespace(is_first_rank=False, is_last_rank=False)
+        config = SimpleNamespace(
+            hidden_size=16, vocab_size=32, num_hidden_layers=3, moe_num_experts=2, tie_word_embeddings=False
         )
-    )
-
-    intermediate = model.make_empty_intermediate_tensors(
-        batch_size=6,
-        dtype=torch.bfloat16,
-        device=torch.device("cpu"),
-    )
-
-    assert set(intermediate.tensors.keys()) == {"hidden_states"}
-    hidden_states = intermediate["hidden_states"]
-    assert hidden_states.dtype == expected_dtype
-    assert hidden_states.shape == (6, 16)
+        with (
+            patch.object(step5_model, "get_pp_group", return_value=pp),
+            patch.object(step5_model, "make_layers", return_value=(1, 2, [])),
+        ):
+            for fp32, expected in ((True, torch.float32), (False, torch.bfloat16)):
+                for sp in (False, True):
+                    with self.subTest(fp32=fp32, sp=sp):
+                        config.fp32_residual_connection = fp32
+                        model = AscendStep5ForCausalLM(
+                            vllm_config=SimpleNamespace(
+                                model_config=SimpleNamespace(hf_config=config),
+                                parallel_config=SimpleNamespace(use_sequence_parallel_moe=sp),
+                                compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+                            )
+                        )
+                        tensors = model.make_empty_intermediate_tensors(
+                            batch_size=6, dtype=torch.bfloat16, device=torch.device("cpu")
+                        )
+                        self.assertEqual(set(tensors.tensors), {"hidden_states"})
+                        self.assertEqual(tensors["hidden_states"].dtype, expected)
+                        self.assertEqual(tensors["hidden_states"].shape, (6, config.hidden_size))
