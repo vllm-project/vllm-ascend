@@ -227,6 +227,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
     export HCCL_BUFFSIZE=1024
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_IF_IP=127.0.0.1
 
     # Model from Section 3.1; replace the path with the directory recorded
     # during download
@@ -252,6 +253,8 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}'  \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
     ```
+
+    `HCCL_IF_IP=127.0.0.1` keeps HCCL on the loopback interface for this single-node deployment. Without it, startup without a multi-node HCCL fabric can fail with `hcclGetRootInfo` error code 19.
 
 Key Parameter Descriptions:
 
@@ -1555,23 +1558,36 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         Decode nodes:
 
         ```python
+        import sys
         import time
 
         from memcache_hybrid import DistributedObjectStore
 
+        _TAG = "MEMCACHE-STANDALONE"
+        _LINE = "=" * 78
 
+
+        def _banner(msg, *, error=False):
+            stream = sys.stderr if error else sys.stdout
+            print(f"\n{_LINE}\n[{_TAG}] {msg}\n{_LINE}", file=stream, flush=True)
+
+
+        _banner("Initializing Memcache; initialization logs follow ...")
         store = DistributedObjectStore()
         result = store.init(0)
         if result != 0:
-            raise RuntimeError(f"Failed to initialize Memcache: {result}")
-        print("Successfully initialized Memcache")
+            _banner("FAILED: Memcache initialization failed", error=True)
+            print(f"Failed to initialize Memcache: {result}", file=sys.stderr, flush=True)
+            raise SystemExit(1)
+
+        _banner("SUCCESS: Memcache initialized and ready")
 
         while True:
             time.sleep(1)
         ```
 
         After MetaService is ready, start the standalone Memcache process on both
-        Prefill and Decode nodes and wait for successful initialization:
+        Prefill and Decode nodes and wait for the `[MEMCACHE-STANDALONE] SUCCESS` marker:
 
         ```shell
         export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
@@ -1615,7 +1631,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         python3 memcache_standalone.py
         ```
 
-        Wait for `Successfully initialized Memcache` before starting vLLM. vLLM processes continue to use `mmc-local.conf`, not the standalone configuration. Follow [Memcache SSD instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-7-enable-memcache-ssd-cache) for SDK requirements, storage ownership and capacity constraints. Verify real cache restore and backend hit activity; enabling an SSD flag or seeing HTTP 200 alone does not prove three-level cache reuse.
+        Wait for `[MEMCACHE-STANDALONE] SUCCESS: Memcache initialized and ready` before starting vLLM. vLLM processes continue to use `mmc-local.conf`, not the standalone configuration. Follow [Memcache SSD instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-7-enable-memcache-ssd-cache) for SDK requirements, storage ownership and capacity constraints. Verify real cache restore and backend hit activity; enabling an SSD flag or seeing HTTP 200 alone does not prove three-level cache reuse.
 
     2. <a id="532-start-the-prefill-node-with-pooling"></a>**Start the Prefill Node with Pooling**
 

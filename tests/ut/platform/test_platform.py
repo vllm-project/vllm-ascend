@@ -444,6 +444,14 @@ def test_diffusion_gemma_restrictions_skip_other_models():
     NPUPlatform.validate_model_config(config, TestNPUPlatform.mock_vllm_ascend_config())
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Host-pinned KV cache was introduced in vLLM #60843")
+def test_platform_rejects_host_pinned_kv_cache():
+    config = TestNPUPlatform.mock_vllm_config()
+    config.cache_config.kv_cache_host_pinned = True
+    with pytest.raises(ValueError, match="kv_cache_host_pinned"):
+        NPUPlatform.check_and_update_config(config)
+
+
 @pytest.mark.parametrize("method", ["dflash", "dspark", "eagle", "eagle3", "mtp"])
 def test_platform_rejects_probabilistic_speculative_watermarking(method):
     config = TestNPUPlatform.mock_vllm_config()
@@ -1157,7 +1165,7 @@ class TestNPUPlatform(TestBase):
             use_async=True,
             communicator=None,
         )
-        mock_vllm_config.cache_config = MagicMock()
+        mock_vllm_config.cache_config = MagicMock(kv_cache_host_pinned=False)
         mock_vllm_config.attention_config.hisparse_config = None
         mock_vllm_config.scheduler_config = MagicMock(
             max_num_batched_tokens=4096,

@@ -641,7 +641,8 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def _glm5_next_hf_processor(self):
         from vllm_ascend.models.glm5next.processor import Glm5NextProcessor
 
-        return Glm5NextProcessor.from_pretrained(self.ctx.model_config.model)
+        config = self.ctx.model_config
+        return Glm5NextProcessor.from_pretrained(config.model, revision=config.revision, tokenizer=self.ctx.tokenizer)
 
     def get_hf_processor(self, **kwargs: object):
         return self._glm5_next_hf_processor
@@ -724,7 +725,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def _get_video_second_idx_glm46v(
         self,
         metadata: dict[str, Any],
-        total_frames: int,
+        total_frames: int | None,
         *,
         video_kwargs: Mapping[str, Any] | None = None,
     ) -> list[int]:
@@ -737,17 +738,18 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             raise ValueError("Video metadata must contain a finite, positive fps.")
 
         if not metadata.get("do_sample_frames", True):
-            frame_indices = [int(index) for index in metadata.get("frames_indices", [])]
-            num_frames = total_frames
-            if len(frame_indices) != num_frames:
+            indices = metadata.get("frames_indices")
+            if indices is None or (total_frames is not None and len(indices) != total_frames):
                 raise ValueError("Pre-sampled video frames and frame indices must have the same length.")
+            frame_indices = [int(index) for index in indices]
+            num_frames = len(frame_indices)
         else:
             # BaseVideoProcessor.preprocess fills omitted kwargs from the
             # processor before calling sample_frames. Match that resolution,
             # including an explicitly supplied fps=None / target_fps pair.
             sampling_kwargs = {
                 key: video_kwargs.get(key, getattr(video_processor, key, None))
-                for key in ("fps", "target_fps", "max_frames")
+                for key in ("fps", "target_fps", "max_frames", "max_frame_count_dynamic")
             }
             frame_indices = video_processor.sample_frames(
                 VideoMetadata(**{key: value for key, value in metadata.items() if key != "do_sample_frames"}),
@@ -855,6 +857,21 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
     (image token repeat, video frame/timestamp structure) is owned by vLLM's
     prompt-update machinery. Video updates carry request-local sampling
     parameters; image updates retain the inherited behavior."""
+
+    def _with_video_timestamps(self, processed, mm_items, metadata_overrides=None):
+        if not metadata_overrides or "timestamps" in processed:
+            return super()._with_video_timestamps(processed, mm_items, metadata_overrides)
+
+        timestamps = []
+        for i, sampled in enumerate(metadata_overrides):
+            video, metadata = mm_items["video"].get(i)
+            # Only HF sampling pairs a full-length video with a shorter index list.
+            if sampled is not None and metadata.get("do_sample_frames", True):
+                timestamps.append(self.info._get_video_second_idx_glm46v(sampled, None))
+            else:
+                timestamps.append(self.info._video_timestamps(video, metadata))
+        processed["timestamps"] = timestamps
+        return processed
 
     def _get_prompt_updates(
         self,
