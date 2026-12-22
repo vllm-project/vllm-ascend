@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from typing import ClassVar
 
 import torch
+import torch.distributed as dist
 import vllm.envs as envs_vllm
 from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
     flash_attn_with_kvcache,
     get_scheduler_metadata,
 )
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
+from vllm.distributed import get_tp_group, model_parallel_is_initialized
 from vllm.logger import logger
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -137,25 +139,32 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
 _FA3_WARMUP_KEYS: set[tuple] = set()
 
 
+def _warmup_fa3_tp_group(device: torch.device) -> None:
+    """Warm up TP before FA3 tiling, independently of the per-spec cache."""
+    if not (dist.is_available() and dist.is_initialized() and model_parallel_is_initialized()):
+        return
+
+    tp_group = get_tp_group()
+    if tp_group.world_size <= 1:
+        return
+
+    device_id = device.index if device.index is not None else torch.npu.current_device()
+    comm = tp_group.device_communicator
+    if getattr(comm, "_fa3_warmed_device", None) == device_id:
+        return
+
+    dist.barrier(group=tp_group.device_group, device_ids=[device_id])
+    if comm is not None:
+        comm._fa3_warmed_device = device_id
+
+
 def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple], block_size: int) -> None:
     """Initialize generic FA3 registration on the caller-validated NPU device.
 
     Registration belongs to the FA3 backend, irrespective of the model or
     speculative method. The constructor owns config and device eligibility.
     """
-    import torch.distributed as dist
-    from vllm.distributed import get_tp_group, model_parallel_is_initialized
-
-    # Warm up the TP communicator before FA3 tiling, independently of the per-spec cache.
-    if dist.is_available() and dist.is_initialized() and model_parallel_is_initialized():
-        tp_group = get_tp_group()
-        if tp_group.world_size > 1:
-            device_id = device.index if device.index is not None else torch.npu.current_device()
-            comm = tp_group.device_communicator
-            if getattr(comm, "_fa3_warmed_device", None) != device_id:
-                dist.barrier(group=tp_group.device_group, device_ids=[device_id])
-                if comm is not None:
-                    comm._fa3_warmed_device = device_id
+    _warmup_fa3_tp_group(device)
 
     key = (device.index, frozenset(scheduler_specs), block_size)
     if key in _FA3_WARMUP_KEYS:

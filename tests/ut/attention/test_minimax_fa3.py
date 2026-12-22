@@ -59,6 +59,24 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     assert scheduler.call_count == 2 and sync.call_count == 4
 
 
+def test_fa3_warms_tp_once_across_scheduler_specs(fa3, monkeypatch):
+    group = NS(world_size=2, device_group=object(), device_communicator=NS())
+    ns = fa3._initialize_fa3_scheduler.__globals__
+    monkeypatch.setitem(ns, "get_tp_group", lambda: group)
+    monkeypatch.setitem(ns, "torch", Mock())
+    monkeypatch.setitem(ns, "logger", Mock())
+    device = NS(index=0)
+    for heads in (32, 16):
+        specs = {(heads, 4, 128, torch.bfloat16, 0.1, 0.0, None)}
+        fa3._initialize_fa3_scheduler(device, specs, 128)
+    fa3.dist.barrier.assert_called_once_with(group=group.device_group, device_ids=[0])
+
+    group.device_group, group.device_communicator = object(), NS()
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+    assert fa3.dist.barrier.call_count == 2
+    fa3.dist.barrier.assert_called_with(group=group.device_group, device_ids=[0])
+
+
 def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
     namespace = fa3._initialize_fa3_scheduler.__globals__
     sync = Mock(side_effect=[None, RuntimeError("registration failed"), None, None])
@@ -293,6 +311,9 @@ def fa3(monkeypatch):
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
         "get_current_vllm_config_or_none": lambda: None,
+        "dist": NS(is_available=lambda: True, is_initialized=lambda: True, barrier=Mock()),
+        "model_parallel_is_initialized": lambda: True,
+        "get_tp_group": lambda: NS(world_size=1),
         "_FA3_WARMUP_KEYS": set(),
         "flash_attn_with_kvcache": Mock(),
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
@@ -311,6 +332,7 @@ def fa3(monkeypatch):
     names = {
         "_get_window_size",
         "_uses_hnd_kv_cache",
+        "_warmup_fa3_tp_group",
         "_initialize_fa3_scheduler",
         "AscendFlashAttentionBackend",
         "AscendFlashAttentionMetadata",
