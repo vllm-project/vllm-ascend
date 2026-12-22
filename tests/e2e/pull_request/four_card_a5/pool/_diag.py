@@ -107,8 +107,12 @@ def dump_startup_state(tag: str, *, full: bool = False) -> None:
     print(f"[diag:{tag}] python={sys.executable}", flush=True)
     print(f"[diag:{tag}] sys.path={sys.path}", flush=True)
     for module_name in ("ops", "ops.indexer_prologue_qw_vllm", "cann_ops_transformer", "deep_select"):
-        spec = importlib_util.find_spec(module_name)
-        print(f"[diag:{tag}] find_spec({module_name})={spec.origin if spec else None}", flush=True)
+        try:
+            spec = importlib_util.find_spec(module_name)
+            origin = spec.origin if spec else None
+        except Exception as exc:
+            origin = f"<{type(exc).__name__}: {exc}>"
+        print(f"[diag:{tag}] find_spec({module_name})={origin}", flush=True)
 
     stat_lines = _read_text(CGROUP_ROOT / "memory.stat", 16384).splitlines()
     wanted = (
