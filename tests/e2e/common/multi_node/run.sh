@@ -736,6 +736,9 @@ main() {
     else
         echo "Multi-node launch path: SIT (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
     fi
+    # Keep each pod's vLLM cache off the /root/.cache volume.
+    VLLM_CACHE_ROOT=$(mktemp -d)
+    export VLLM_CACHE_ROOT
     run_tests_with_log
 }
 
