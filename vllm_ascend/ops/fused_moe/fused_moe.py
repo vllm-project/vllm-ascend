@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import weakref
+from functools import wraps
 
 import torch
 import torch.nn.functional as F
@@ -249,6 +250,33 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     expert_ids_per_ep_rank,
                     persistent=False,
                 )
+
+        if getattr(routed_experts, "_expert_rotation_enabled", False) is True:
+            self._init_expert_rotation()
+
+    def _init_expert_rotation(self) -> None:
+        from vllm_ascend.distributed.expert_transfer.expert_offload_utils import loading_policy
+
+        manager = loading_policy()
+        if manager is None:
+            raise RuntimeError("static expert offload requires the V2 model loading context")
+        manager.configure(self)
+        manager.register_runner(self)
+        self._expert_rotation_manager = manager
+        self.routed_experts.moe_instance_id = self.moe_instance_id
+        self.routed_experts._expert_rotation_manager = manager
+        if manager.config.pre_sized:
+            manager.pre_create_layer(self)
+        process_weights = self._quant_method.process_weights_after_loading
+
+        @wraps(process_weights)
+        def split_after_loading(*args, **kwargs):
+            self._quant_method.process_weights_after_loading = process_weights
+            result = process_weights(*args, **kwargs)
+            manager.split_layer(self)
+            return result
+
+        self._quant_method.process_weights_after_loading = split_after_loading
 
     def restore_routed_experts_rows(self, topk_ids: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         return collect_local_routing_rows(

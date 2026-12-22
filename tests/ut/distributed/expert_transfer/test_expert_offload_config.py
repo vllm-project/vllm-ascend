@@ -63,6 +63,7 @@ def test_default_off_and_explicit_enable(options):
     validate_expert_offload_config(disabled, None, None)
     config = TypeAdapter(ExpertOffloadConfig).validate_python(options)
     assert config.enabled is True and config.num_device_experts == 4
+    assert not config.wrap_prefetch
     validate_expert_offload_config(config, *make_configs())
     validate_expert_offload_layer(config, 8, 2)
 
@@ -207,3 +208,60 @@ def test_pool_validation_runs_during_config_derivation():
 def test_cache_tuning_is_not_public_config(field, value):
     with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
+
+
+@pytest.mark.parametrize(
+    "allocator,backend",
+    [("torch", "acl"), ("va0", "acl"), ("linux_hugetlb_2m", "acl"), ("memfabric", "acl"), ("memfabric", "memfabric")],
+)
+def test_static_local_capacity_and_native_ep(allocator, backend):
+    vc, ac = make_configs()
+    vc.parallel_config.enable_expert_parallel = True
+    vc.parallel_config.pipeline_parallel_size = 2
+    vc.parallel_config.prefill_context_parallel_size = 8
+    vc.load_config.load_format = "k31_full_stream"
+    cfg = ExpertOffloadConfig(
+        enabled=True,
+        residency_policy="static",
+        num_device_experts=1,
+        host_allocator=allocator,
+        host_numa_nodes=(2, 2, 0, 1, 0, 1, 3, 3) if allocator == "linux_hugetlb_2m" else None,
+        transfer_backend=backend,
+        memfabric_pool_size_gb=64 if allocator == "memfabric" else None,
+    )
+    validate_expert_offload_config(cfg, vc, ac)
+    validate_expert_offload_layer(cfg, 112, 8)
+    with pytest.raises(ValueError, match="local_num_experts"):
+        validate_expert_offload_layer(cfg, 1, 8)
+    vc.model_config.enable_sleep_mode = True
+    with pytest.raises(ValueError, match="fixed weights"):
+        validate_expert_offload_config(cfg, vc, ac)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"transfer_backend": "memfabric"},
+        {"host_allocator": "va0", "transfer_backend": "memfabric"},
+        {"host_allocator": "va0", "host_numa_nodes": [0]},
+        {"host_allocator": "linux_hugetlb_2m"},
+        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": []},
+        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [-1]},
+        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [64]},
+        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [True]},
+        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [0], "transfer_backend": "memfabric"},
+        {"host_allocator": "memfabric"},
+        {"host_allocator": "memfabric", "memfabric_pool_size_gb": 0.0001},
+        {"memfabric_pool_size_gb": 32},
+        {"wrap_prefetch": True, "num_layer_buffers": 4},
+        {"wrap_prefetch": True, "prefetch_enabled": False},
+        {"protected_positions": 2, "suffix_experts": 0},
+        {"residency_policy": "dynamic", "host_allocator": "va0"},
+        {"residency_policy": "dynamic", "prefetch_enabled": False},
+        {"residency_policy": "dynamic", "merged_gmm": False},
+        {"residency_policy": "dynamic", "list_layout": True},
+    ],
+)
+def test_reject_unsupported_placement_combinations(options):
+    with pytest.raises(ValueError):
+        ExpertOffloadConfig(enabled=True, num_device_experts=4, **{"residency_policy": "static", **options})

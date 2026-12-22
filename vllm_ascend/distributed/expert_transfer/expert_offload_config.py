@@ -15,6 +15,10 @@ def validate_expert_offload_layer(expert_offload_config: ExpertOffloadConfig, nu
     if not expert_offload_config.enabled:
         return
     num_device_experts = expert_offload_config.num_device_experts
+    if expert_offload_config.residency_policy == "static":
+        if num_device_experts is None or not 0 < num_device_experts < num_experts:
+            raise ValueError("static offload requires 0 < num_device_experts < local_num_experts")
+        return
     if num_device_experts is None or not top_k <= num_device_experts < num_experts:
         raise ValueError(
             "expert offload requires top_k <= num_device_experts < num_experts; "
@@ -34,7 +38,19 @@ def validate_expert_offload_config(
     pool_enabled = protected_positions is not None
     if pool_enabled and not expert_offload_config.enabled:
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
-    if not expert_offload_config.enabled:
+    legacy = getattr(getattr(ascend_config, "expert_rotation_config", None), "enabled", False) is True
+    if not (expert_offload_config.enabled or legacy):
+        return
+    if legacy or expert_offload_config.residency_policy == "static":
+        # Fixed placement keeps native EP/PCP dispatch and K31 checkpoint loading.
+        # Validate the final normalized MC2 mode after AscendConfig derives it.
+        offload = vllm_config.offload_config
+        if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
+            raise ValueError("expert offload cannot be combined with generic CPU weight offload")
+        if vllm_config.model_config.enable_sleep_mode or ascend_config.rl_config.enabled:
+            raise ValueError("static expert addresses require fixed weights without sleep or reload")
+        if ascend_config.mix_placement or ascend_config.enable_force_eplb:
+            raise ValueError("static expert offload requires fixed EP placement")
         return
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
         raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
