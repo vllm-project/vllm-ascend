@@ -2,7 +2,7 @@
 
 ## v0.35.0rc1 - 2026.12.22
 
-This is the first release candidate of vLLM Ascend v0.35.0, aligned with upstream vLLM v0.35.0. The verified stack moves to PyTorch 2.13.0 / torch_npu 2.13.0.post1+dev20261216 with CANN 9.3.0_20261203200000. The release is model-driven on 950DT (A5) products: **DeepSeek-V4.1-Flash** gains the largest set of inference optimizations, **Hy4-Flash** and **Qwen4-35B-A3B** are added as supported models, and **Qwen3.8-Flash-Next** and **MiniMax-M3.1-Flash** get new KV cache and sparse-attention capabilities. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.35.0rc/) to get started.
+This is the first release candidate of vLLM Ascend v0.35.0, aligned with upstream vLLM v0.35.0. The verified stack moves to PyTorch 2.13.0 / torch_npu 2.13.0.post1+dev20261216 with CANN 9.3.0_20261203200000. The release is model-driven on 950DT products: **DeepSeek-V4.1-Flash** gains the largest set of inference optimizations, **Hy4-Flash** and **Qwen4-35B-A3B** are added as supported models, and **Qwen3.8-Flash-Next** and **MiniMax-M3.1-Flash** get new KV cache and sparse-attention capabilities. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.35.0rc/) to get started.
 
 The table below describes the model and hardware scope of this release. Features are hardware- and deployment-specific; follow the linked model guide for checkpoint selection and supported combinations.
 
