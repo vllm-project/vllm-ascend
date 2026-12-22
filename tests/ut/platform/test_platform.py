@@ -32,6 +32,7 @@ from vllm_ascend.platform import (
     _force_fx_aot_cache,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
+    _normalize_mistral_large4_kv_cache_dtype,
     _normalize_sleep_backend,
     _setup_compile_backend,
     _validate_adaptive_verification_config,
@@ -39,6 +40,7 @@ from vllm_ascend.platform import (
     _validate_draft_decode_context_parallel_config,
     _validate_draft_early_exit_config,
     _validate_eplb_config,
+    _validate_full_graph_ep_lora,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
     _validate_speculative_watermarking,
@@ -917,6 +919,41 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
         _validate_parallel_config(config)
+
+
+@pytest.mark.parametrize(
+    "tp,dp,pcp,sp,placement,mixed,error",
+    [
+        (2, 1, 1, False, "linear", False, None),
+        (1, 1, 1, False, "round_robin", False, None),
+        (2, 2, 1, True, "linear", False, "enable_flashcomm1"),
+        (1, 1, 2, False, "linear", False, "--prefill-context-parallel-size 1"),
+        (1, 2, 1, False, "round_robin", False, "--expert-placement-strategy linear"),
+        (2, 1, 1, False, "linear", True, "mix_placement"),
+    ],
+)
+def test_full_graph_ep_lora_layout(tp, dp, pcp, sp, placement, mixed, error):
+    config = SimpleNamespace(
+        lora_config=SimpleNamespace(),
+        model_config=SimpleNamespace(is_moe=True, enforce_eager=False),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
+            prefill_context_parallel_size=pcp,
+            use_sequence_parallel_moe=sp,
+            expert_placement_strategy=placement,
+        ),
+        compilation_config=SimpleNamespace(),
+    )
+    ascend_config = SimpleNamespace(mix_placement=mixed)
+    for mode in CUDAGraphMode:
+        config.compilation_config.cudagraph_mode = mode
+        if error and mode.has_full_cudagraphs():
+            with pytest.raises(ValueError, match=error):
+                _validate_full_graph_ep_lora(config, ascend_config)
+        else:
+            _validate_full_graph_ep_lora(config, ascend_config)
 
 
 def test_visible_device_id_to_physical_device_id():
@@ -3197,6 +3234,26 @@ class TestNPUPlatform(TestBase):
                 mock_max_memory.assert_called_once_with(device)
                 mock_reset_stats.reset_mock()
                 mock_max_memory.reset_mock()
+
+
+@pytest.mark.parametrize(
+    "architecture, text_model_type, cache_dtype, expected",
+    [
+        ("MistralLarge4ForCausalLM", "mistral_large4", "fp8_ds_mla", "fp8"),
+        ("PixtralForConditionalGeneration", "mistral_large_4", "fp8_ds_mla", "fp8"),
+        ("PixtralForConditionalGeneration", "mistral", "fp8_ds_mla", "fp8_ds_mla"),
+        ("MistralLarge4ForCausalLM", "mistral_large_4", "auto", "auto"),
+    ],
+)
+def test_normalize_mistral_large4_kv_cache_dtype(architecture, text_model_type, cache_dtype, expected):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.architecture = architecture
+    config.model_config.hf_text_config.model_type = text_model_type
+    config.cache_config.cache_dtype = cache_dtype
+
+    _normalize_mistral_large4_kv_cache_dtype(config)
+
+    assert config.cache_config.cache_dtype == expected
 
 
 @pytest.mark.parametrize(

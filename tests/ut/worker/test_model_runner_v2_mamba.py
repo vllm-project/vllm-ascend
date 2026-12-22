@@ -886,13 +886,14 @@ def test_glm_kpool_pcp_advances_mamba_align_state_once_per_global_request(mock_k
     assert mock_kernel.__getitem__.return_value.call_args.kwargs["MAMBA_BLOCK_SIZE"] == spec.block_size
 
 
-@patch(
-    "vllm_ascend.worker.v2.attn_utils.get_current_vllm_config",
-    return_value=SimpleNamespace(
-        kv_transfer_config=None, additional_config={}, model_config=SimpleNamespace(hf_config=SimpleNamespace())
-    ),
-)
-def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
+@pytest.mark.parametrize("kv_transfer", [False, True])
+@patch("vllm_ascend.worker.v2.attn_utils.get_current_vllm_config")
+def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_transfer):
+    mock_config.return_value = SimpleNamespace(
+        kv_transfer_config=object() if kv_transfer else None,
+        additional_config={},
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+    )
     spec = _mamba_spec()
     kv_cache_config = _kv_cache_config(spec)
 
@@ -903,7 +904,12 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
     )
     raw_cache = raw_caches["linear_attn"]
     assert isinstance(raw_cache, torch.Tensor)
+    assert raw_cache.dtype == torch.int8
     assert raw_cache.numel() == 3 * spec.page_size_bytes
+    if kv_transfer:
+        assert raw_cache.data_ptr() % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
+    else:
+        assert raw_cache.untyped_storage().nbytes() == raw_cache.nbytes
 
     caches = _reshape_kv_cache_v2(
         attn_groups=[_group(spec)],
