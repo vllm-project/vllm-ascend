@@ -1,0 +1,8 @@
+pr: 27812
+entries:
+  - category: feature
+    text: >-
+      Set `VLLM_KV_CACHE_LAYOUT=BLHNC` for local Qwen3.5 DFlash inference
+      on the Ascend attention backend to pack mixed KV cache page sizes
+      and use larger sliding-window blocks. This mode requires device-resident
+      KV without context parallelism, KVPP or KV transfer.
