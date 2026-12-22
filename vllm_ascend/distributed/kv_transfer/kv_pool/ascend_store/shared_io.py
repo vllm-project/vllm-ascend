@@ -3,7 +3,7 @@
 """MemCache object sessions shared by bulk and layerwise Store execution."""
 
 from bisect import bisect_right
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from heapq import merge
 
@@ -39,8 +39,9 @@ class StoreIOSession:
     layer_ranges: dict[frozenset[str], list[tuple[int, int, PoolRange]]] | None = None
     logical_read_segments: int = 0
     submitted_read_segments: int = 0
-    # Only layerwise GET sessions defer a read failure to finish_step.
-    read_failed: bool | None = None
+    # Only layerwise GETs opt into request recovery. Other I/O still raises.
+    on_read_failure: Callable[[], None] | None = None
+    read_failed: bool = False
 
 
 class MemcacheStoreLayoutIO:
@@ -163,8 +164,10 @@ class MemcacheStoreLayoutIO:
                 gvas = []
             if not writing and keys:
                 infos = self.backend.batch_get_key_info(keys)
-                if len(infos) != len(plans) or any(
-                    info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True)
+                if (
+                    infos is None
+                    or len(infos) != len(plans)
+                    or any(info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True))
                 ):
                     raise RuntimeError("MemCache object size differs from the local StoreLayout")
                 gvas = [info.gva_list()[0] for info in infos]
@@ -270,10 +273,11 @@ class MemcacheStoreLayoutIO:
                 if result != 0:
                     raise RuntimeError(f"MemCache copy failed: result={result}")
             except Exception:
-                if session.read_failed is None:
+                if session.on_read_failure is None:
                     raise
                 logger.exception("Shared pool layerwise GET failed")
                 session.read_failed = True
+                session.on_read_failure()
                 return
             for i, j, _ in batch:
                 completed[i][j] = 1

@@ -388,22 +388,35 @@ class GvaDataPlane(LayerwiseDataPlane):
 
     def _fail_load_preparation(self, request: ReqMeta, groups: list[_LoadGroup] | None = None) -> None:
         logger.error("Memcache load preparation failed for %s", request.req_id)
-        assert request.load_spec is not None
-        failures = self._worker.load_failures
+        worker = self._worker
+        load = request.load_spec
+        assert load is not None
+        load.can_load = False
+        failures = worker.load_failures
         if failures is None:
-            self._worker._record_failed_request(request)
-        else:
-            # A running restore may read before vllm_cached_tokens. Use the
-            # actual plan whenever available, including its partial page.
-            for group, ids in enumerate(request.block_ids_by_group):
-                if groups is not None:
-                    failures.record(group, (ids[i] for i in groups[group].block_indices))
-                elif group in self._worker.cacheable_group_ids:
-                    size = self._worker.grouped_block_size[group]
-                    start = 0 if self._worker.layerwise_offload else request.load_spec.vllm_cached_tokens // size
-                    end = (request.load_spec.kvpool_cached_tokens + size - 1) // size
-                    failures.record(group, ids[start:end])
-        request.load_spec.can_load = False
+            worker._record_failed_request(request)
+            return
+        if groups is not None:
+            for group, (ids, plan) in enumerate(zip(request.block_ids_by_group, groups)):
+                failures.record(group, (ids[i] for i in plan.block_indices))
+            return
+
+        # Planning itself failed. A running restore only needs the groups
+        # whose buffers were reused, including their partial last pages.
+        tokens = self._load_tokens(request)
+        for group, ids in enumerate(request.block_ids_by_group):
+            if group not in worker.cacheable_group_ids:
+                continue
+            if (
+                worker.layerwise_offload
+                and load.layerwise_previous_step
+                and group not in worker._reused_layers_by_group
+            ):
+                continue
+            size = worker.grouped_block_size[group]
+            start = 0 if worker.layerwise_offload else load.vllm_cached_tokens // size
+            end = (tokens + size - 1) // size
+            failures.record(group, ids[start:end])
 
     def _lease_step_load_gvas(self, plans: list[_LoadPlan]) -> Iterable[list[list[int]] | None]:
         public_keys: dict[str, None] = {}
@@ -546,12 +559,15 @@ class GvaDataPlane(LayerwiseDataPlane):
                         gvas[index] = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
         return gvas
 
+    def _load_tokens(self, request: ReqMeta) -> int:
+        load = request.load_spec
+        assert load is not None
+        return load.kvpool_cached_tokens if getattr(self._worker, "use_eagle", False) else load.pool_hit_tokens
+
     def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
         worker = self._worker
         assert request.load_spec is not None
-        cached_tokens = request.load_spec.kvpool_cached_tokens
-        if not getattr(worker, "use_eagle", False):
-            cached_tokens = request.load_spec.pool_hit_tokens
+        cached_tokens = self._load_tokens(request)
         if (
             getattr(worker, "use_eagle", False)
             and request.load_spec.kvpool_cached_tokens == request.target_token_len - 1

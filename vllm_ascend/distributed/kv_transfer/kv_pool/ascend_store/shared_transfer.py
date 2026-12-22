@@ -14,6 +14,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 
 import torch
 from vllm.logger import logger
@@ -334,7 +335,6 @@ class SharedPoolTransfer:
         self.worker = worker
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
-        self.load_failures: LayerwiseLoadFailures | None = None
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
         self._coalesce_prefix_reads = (
             extra.get("coalesce_prefix_reads", False)
@@ -652,7 +652,7 @@ class SharedPoolTransfer:
             raise RuntimeError("Previous shared pool step is not drained")
         self.step = metadata
         if self.layerwise:
-            self.load_failures = LayerwiseLoadFailures(
+            self.worker.load_failures = LayerwiseLoadFailures(
                 metadata.requests, len(self.worker.kv_cache_config.kv_cache_groups)
             )
         seen: set[str] = set()
@@ -692,13 +692,11 @@ class SharedPoolTransfer:
     def _record_failed_load(self, request):
         # The session stops at the first failed batch, so the remaining
         # objects are also incomplete. Keep the local APC prefix intact.
-        assert self.load_failures is not None
-        groups = {id(layout): gid for gid, layout, _ in self.prefix_layouts()}
         blocks: dict[int, set[int]] = {}
         for layout, _, block, _ in self._chunks(request, writing=False):
-            blocks.setdefault(groups[id(layout)], set()).add(block)
+            blocks.setdefault(layout.metadata.kv_cache_group_id, set()).add(block)
         for gid, ids in blocks.items():
-            self.load_failures.record(gid, ids)
+            self.worker.load_failures.record(gid, ids)
 
     def start_load(self, metadata):
         try:
@@ -714,7 +712,9 @@ class SharedPoolTransfer:
                         self._record_failed_load(request)
                         continue
                     if self.layerwise:
-                        session.read_failed = False
+                        # With deferred save finalization, worker metadata is
+                        # collected before finish_step(). Report at copy time.
+                        session.on_read_failure = partial(self._record_failed_load, request)
                     self.loads.append((request, session))
                     if not self.layerwise:
                         self.io.copy(session)
@@ -917,8 +917,7 @@ class SharedPoolTransfer:
             self._drain_prefetch()
             self.drain_saves()
             for request, session in self.loads:
-                if self.layerwise and session.read_failed:
-                    self._record_failed_load(request)
+                if session.read_failed:
                     self.io.abort(session)
                     continue
                 self.io.finish(session)
@@ -939,7 +938,7 @@ class SharedPoolTransfer:
             for request, session in self.saves:
                 if not self.layerwise:
                     self.io.copy(session)
-                if self.load_failures is not None and request.req_id in self.load_failures.affected:
+                if self.layerwise and request.req_id in self.worker.load_failures.affected:
                     # Release the pin without publishing incomplete objects.
                     self.io.abort(session)
                 else:

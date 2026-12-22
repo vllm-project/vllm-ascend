@@ -455,14 +455,12 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             "aggregate worker metadata must be type of AscendStoreKVConnectorWorkerMetadata"
         )
 
-        merged: dict[int, int] = dict(self.completed_events)
-        for event_id in other.completed_events:
-            if event_id not in merged:
-                merged[event_id] = other.completed_events[event_id]
-            else:
-                merged[event_id] = merged[event_id] + other.completed_events[event_id]
+        merged = self.completed_events.copy()
+        for event_id, count in other.completed_events.items():
+            merged[event_id] = merged.get(event_id, 0) + count
+
         left, right = self.invalid_block_ids_by_group, other.invalid_block_ids_by_group
         invalid = left or right
         if left and right:
             invalid = tuple(a | b for a, b in zip(left, right, strict=True))
-        return AscendStoreKVConnectorWorkerMetadata(merged, invalid)
+        return AscendStoreKVConnectorWorkerMetadata(completed_events=merged, invalid_block_ids_by_group=invalid)
