@@ -280,6 +280,11 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#   Target: HybridKVCacheCoordinator.find_longest_cache_hit_per_group
+#   Why: A shorter DFlash hit can leave a shared partial block stale on load.
+#   How: Reconcile the local hit before handing it to a connector in this case.
+#   Related PR: https://github.com/vllm-project/vllm/pull/67547
+#   Future plan: Remove the fallback when vLLM handles lagging draft windows.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

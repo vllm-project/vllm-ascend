@@ -335,6 +335,13 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+For hybrid targets with GDN prefix caching and a sliding-window DFlash draft,
+use `--enable-prefix-caching --prefix-match-unit 64` with DCP size 1 to reuse
+cached prompt tails on 64-token boundaries. All cacheable block sizes must be
+multiples of 64. This keeps the physical block sizes and sliding window intact.
+A hit requires the target state and all draft blocks needed by the window.
+Omit `--prefix-match-unit` to keep the default matching granularity.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,

@@ -24,8 +24,10 @@ import os
 from unittest.mock import patch
 
 import pytest
+from vllm import SamplingParams
 from vllm.config import CompilationConfig
 
+from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, _run_speculative_decoding
 
 QWEN36_MOE_MODEL = "Qwen/Qwen3.6-35B-A3B"
@@ -93,3 +95,25 @@ def test_qwen36_35b_dflash_acceptance_tp2(
         is_moe=True,
         max_tokens=8192,
     )
+
+
+@wait_until_npu_memory_free(0.8)
+def test_qwen36_dflash_prompt_tail_tp2():
+    """Replay a prompt ending inside a block, with one token left for logits."""
+    with VllmRunner(
+        QWEN36_MOE_MODEL,
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enforce_eager=True,
+        max_model_len=4096,
+        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+        enable_prefix_caching=True,
+        prefix_match_unit=64,
+        speculative_config={"method": "dflash", "model": QWEN36_DFLASH_DRAFT_MODEL, "num_speculative_tokens": 7},
+    ) as runner:
+        llm = runner.model
+        prefix = llm.get_tokenizer().encode("The quick brown fox jumps over the lazy dog. " * 64)[:320]
+        sampling = SamplingParams(temperature=0.0, max_tokens=8)
+        llm.generate([{"prompt_token_ids": prefix + [13]}], sampling)
+        (warm,) = llm.generate([{"prompt_token_ids": prefix + [42]}], sampling)
+        assert warm.num_cached_tokens == 320
