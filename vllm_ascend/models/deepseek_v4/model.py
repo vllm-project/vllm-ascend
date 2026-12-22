@@ -969,8 +969,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(forward_context.is_padding, hidden_states)
             hidden_states = sp_shard(hidden_states)
-            # Non-first PP ranks receive None input_ids (the embedding was
-            # done upstream); only shard on the rank that owns the tokens.
+            # Keep routing IDs aligned with hidden states on every PP rank.
             if input_ids is not None:
                 input_ids = sp_shard(input_ids)
 
@@ -1079,6 +1078,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
     model_cls = DeepseekV4Model
+    # Hash-MoE routing needs token IDs on later PP stages.
+    requires_raw_input_tokens = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={re.compile(r"^(?!model)"): "model."},

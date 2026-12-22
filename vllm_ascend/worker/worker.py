@@ -435,12 +435,6 @@ class NPUWorker(GPUWorker):
             self.sleep_wakeup_manager.sleep()
         self.synchronize_device()
 
-        # Unregister Mooncake before the KV connector hook, matching discard()
-        # (which unregisters Mooncake before delegating to super().discard()).
-        # sleep() and wake_up() do not call super() yet, so they repeat the KV
-        # connector hooks of upstream's GPUWorker by hand; RFC #22572 P6
-        # converges both to super(), which drops these copies.
-        global_te.unregister_buffer()
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
         backend.suspend(discardable)
@@ -499,12 +493,8 @@ class NPUWorker(GPUWorker):
         restore_mxfp_v_scales(self._forward_context_layers(), tags)
         if wake_kv:
             self._kv_cache_suspended = False
-            # Reverse the sleep/discard unregister order (and match future
-            # super().wake_up() in RFC #22572 P6): restore KV connector caches
-            # before re-registering Mooncake buffers.
             if has_kv_transfer_group():
                 get_kv_transfer_group().restore_kv_caches()
-            global_te.reregister_buffer()
             if clear_null_block:
                 self.model_runner._zero_null_block()
 
@@ -524,11 +514,7 @@ class NPUWorker(GPUWorker):
             # matching weights wake would reject FRACTAL_NZ.
             self._check_nz_disabled()
         if "kv_cache" in tags:
-            # Mooncake hands KV-cache device addresses to the NIC for one-sided
-            # reads. Unregister them before the memory is released, as sleep
-            # does; wake_up(["kv_cache"]) registers them again.
             self.synchronize_device()
-            global_te.unregister_buffer()
         super().discard(tags)
         if "kv_cache" in tags:
             self._kv_cache_suspended = True
