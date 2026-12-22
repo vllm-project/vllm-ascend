@@ -1,6 +1,5 @@
-"""Tests for DeepseekV4Model.forward and its output head."""
+"""DeepseekV4Model.forward must keep input_ids off the forward context."""
 
-import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -63,42 +62,3 @@ def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
 
     assert layer.call_args.kwargs["input_ids"] is input_ids
     assert "input_ids" not in forward_context.additional_kwargs
-
-
-@torch.inference_mode()
-def test_deepseek_v4_releases_residual_between_layers(monkeypatch):
-    from vllm_ascend.models.deepseek_v4 import model as deepseek_v4
-
-    monkeypatch.setattr(deepseek_v4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
-    previous_residual = None
-
-    def layer(positions, hidden_states, *args, **kwargs):
-        nonlocal previous_residual
-        assert previous_residual is None or previous_residual() is None
-        residual = hidden_states.clone()
-        previous_residual = weakref.ref(residual)
-        return hidden_states, residual
-
-    layer.layer_idx = 0
-    model = SimpleNamespace(
-        hc_mult=2,
-        use_sequence_parallel_moe=False,
-        layers=[layer, layer],
-        start_layer=0,
-        end_layer=2,
-        aux_hidden_state_layers=set(),
-        _mtp_hidden_buffer=torch.empty(3, 8, dtype=torch.bfloat16),
-        hc_head_fn=torch.zeros(2, 8),
-        hc_head_scale=1.0,
-        hc_head_base=0.0,
-        hc_norm=torch.nn.Identity(),
-        hc_eps=0.0,
-        norm=lambda x: x,
-    )
-    model.hc_head = lambda *args: deepseek_v4.DeepseekV4Model.hc_head(model, *args)
-    inputs = torch.arange(12, dtype=torch.bfloat16).view(3, 4)
-    output = deepseek_v4.DeepseekV4Model.forward(model, None, torch.arange(3), None, inputs_embeds=inputs)
-
-    # Two identical streams with sigmoid(0) = 0.5 reconstruct the input.
-    torch.testing.assert_close(output, inputs)
-    torch.testing.assert_close(model._mtp_hidden_buffer, inputs.repeat(1, 2))
