@@ -148,8 +148,9 @@ communicator interface:
   across all participating models; larger sets fail before backend registration.
 - `AscendHcclEplbCommunicator` (explicit `communicator="hccl"`, synchronous):
   direct NPU-to-NPU transfers over HCCL `all_to_all_single` in lockstep
-  byte-bounded rounds (`max_batch_bytes=64 MiB` by default). On NPU, raw
-  physical bytes are copied into transient round buffers via
+  byte-bounded rounds (`max_batch_bytes=128 MiB` by default) that reuse one
+  transient send/receive pool per layer. On NPU, raw physical bytes are packed,
+  unpacked, and committed into live expert weights via coalesced
   `acl.rt.memcpy_async`, preserving internal `FRACTAL_NZ` and ND layouts
   without persistent staging buffers or HIXL memory registration.
 - `AscendGlooEplbCommunicator` (fallback, asynchronous): CPU-staged P2P over Gloo with
@@ -173,9 +174,10 @@ Initialization confirms engine creation, registration, metadata exchange, and co
 Asynchronous mode (`hixl` / `torch_gloo`) publishes one layer at a time from
 the background worker and waits for the model-runner thread to commit the
 placement and refresh the layer's device lookup before reusing the receive
-workspace. Synchronous mode (`hccl`) runs at step boundaries via
-`AscendEplbState._rearrange_sync`, transferring, committing, and refreshing
-each changed layer in place before the next forward step.
+workspace. Synchronous mode (`hccl`) plans changed layers on the trigger step
+and paces their weight transfer, map commit, and in-place lookup refresh across
+consecutive step boundaries (one changed layer per step by default), resetting
+the next rearrangement interval after the final changed layer commits.
 
 ## Invariants
 
