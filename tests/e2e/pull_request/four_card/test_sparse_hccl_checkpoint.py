@@ -33,6 +33,7 @@ from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import (
     SparseWeightPatch,
     checkpoint_loader_views,
 )
+from vllm_ascend.utils import vllm_version_is
 
 PATCH_PARTITIONS = 2
 NUM_EXPERTS = 8
@@ -132,8 +133,9 @@ class SparseCheckpointOracle:
         for name, parameter in self.get_model().named_parameters():
             raw = parameter.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
             hashes[name] = hashlib.sha256(raw).hexdigest()
-        # The HTTP utility API broadcasts to all DP engines but returns only
-        # DP0's results. Gather matching TP ranks across DP to verify every owner.
+        # Main already returns every DP engine's workers. Only release needs a gather.
+        if not vllm_version_is("0.35.0"):
+            return [hashes]
         group = get_dp_group()
         gathered = [None] * group.world_size
         torch.distributed.all_gather_object(gathered, hashes, group=group.cpu_group)
