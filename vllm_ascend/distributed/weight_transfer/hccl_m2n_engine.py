@@ -63,8 +63,7 @@ try:
     from vllm.model_executor.model_loader.reload.direct import direct_reload_active, mark_loaded
 except ImportError as exc:
     raise ImportError(
-        "hccl_m2n requires vLLM with M2N transfer routes and destination agreement "
-        "(e.g. vLLM commit 9d86a6a3)."
+        "hccl_m2n requires vLLM with M2N transfer routes and destination agreement (e.g. vLLM commit 9d86a6a3)."
     ) from exc
 
 if TYPE_CHECKING:
@@ -90,9 +89,7 @@ SUPPORTED_DTYPES: frozenset[torch.dtype] = frozenset(
 ACL_FORMAT_ND = 2
 
 
-def _hccl_routes(
-    params: Sequence[M2NWireParam], dst_mesh: M2NMesh, world_size: int
-) -> tuple[M2NTransferRoute, ...]:
+def _hccl_routes(params: Sequence[M2NWireParam], dst_mesh: M2NMesh, world_size: int) -> tuple[M2NTransferRoute, ...]:
     routes = build_m2n_transfer_routes(
         params,
         num_trainer_ranks=dst_mesh.start_rank,
@@ -365,6 +362,8 @@ def _open_session(
 class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
     """Reuse upstream orchestration and send local shards over HCCL."""
 
+    _metas: list[M2NParamMeta]
+    _wire_params: list[M2NWireParam]
     init_info_cls = HCCLM2NTrainerInitInfo
     _failed: bool = False
     _handle: _TransferSession | None = None
@@ -492,6 +491,8 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
 class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
     """Receive local shards directly or reconstruct checkpoint weights for the loader."""
 
+    _metas: list[M2NParamMeta]
+    _index: dict[str, int]
     init_info_cls = HCCLM2NWeightTransferInitInfo
     _failed: bool = False
     _handle: _TransferSession | None = None
