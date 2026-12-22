@@ -373,8 +373,6 @@ jobs:
     permissions:
       contents: read
       security-events: read
-    container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     env:
       CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
     needs: [prepare]
@@ -399,13 +397,16 @@ jobs:
           ref: ${{ needs.prepare.outputs.head_sha }}
           persist-credentials: false
 
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           tools: linked
-          ram: 4096
+          ram: 3072
           threads: 2
 
       - name: Perform CodeQL analysis
@@ -415,7 +416,7 @@ jobs:
           output: sarif-results
           upload: never
           upload-database: false
-          ram: 4096
+          ram: 3072
           threads: 2
 
       - name: Checkout gate script from the base commit
