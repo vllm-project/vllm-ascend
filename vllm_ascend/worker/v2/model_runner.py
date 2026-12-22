@@ -139,9 +139,11 @@ from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_comp
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
+    bind_packed_block_strides,
     build_attn_state,
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
+    uses_dflash_blhnc,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
@@ -200,7 +202,7 @@ class NPUModelRunner(GPUModelRunner):
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
-        self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
+        self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] | None = {}
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -573,6 +575,16 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            if uses_dflash_blhnc(self.vllm_config) and allocation_config.kv_cache_tensors:
+                pool = bind_packed_block_strides(
+                    allocation_config,
+                    self.attn_groups,
+                    getattr(self.speculator, "attn_groups", ()),
+                    self.block_tables,
+                    self.kv_caches_by_layer,
+                )
+                self.kv_caches = [pool]
+                self._cow_page_views = None
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (

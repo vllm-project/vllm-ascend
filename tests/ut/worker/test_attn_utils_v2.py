@@ -3400,6 +3400,96 @@ def test_qfa_int8_only_packs_plain_full_attention(monkeypatch):
     assert planned["hidden"].spec.state_content_bytes is None
 
 
+@pytest.mark.parametrize(("unit", "window_size"), [(64, 256), (512, 512)])
+def test_dflash_blhnc_kernel_pages(monkeypatch, unit, window_size):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups, get_kv_cache_groups
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+
+    config = _c8_mxfp_vllm_config("int8")
+    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+    config.model_config.hf_text_config.model_type = "qwen3_5_moe_text"
+    config.model_config.use_mla = False
+    config.additional_config = {}
+    config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
+    config.speculative_config = SimpleNamespace(method="dflash")
+    config.cache_config.block_size = 512
+    config.cache_config.prefix_match_unit = unit
+    config.cache_config.prefix_cache_retention_interval = None
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC
+
+    draft = _plain_full_attention_spec()
+    target = replace(draft, dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
+    window = DFlashSlidingWindowManager.layer_config(
+        replace(draft, block_size=128, page_size_padded=draft.page_size_bytes), sliding_window=4096
+    )
+    layer_configs = {
+        "target": FullAttentionManager.layer_config(target),
+        "draft": FullAttentionManager.layer_config(draft),
+        "swa0": window,
+        "swa1": window,
+    }
+    layers = {
+        name: SimpleNamespace(
+            is_draft_layer=name != "target",
+            get_attn_backend=lambda: AscendAttentionBackend,
+            get_kv_cache_config=lambda _, cfg=cfg: cfg,
+        )
+        for name, cfg in layer_configs.items()
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    with set_current_vllm_config(config):
+        planned = attn_utils.get_kv_cache_layer_configs(config)
+        assert planned["swa0"].spec.block_size == window_size
+        assert planned["swa0"].manager_cls is DFlashSlidingWindowManager
+        groups = get_kv_cache_groups(config, planned)
+        plan = get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+        sizes = [g.block_size for g in groups]
+        caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.BLHNC, sizes)
+
+    runtime = attn_utils._get_cache_attention_groups(plan, layers, {}, sizes)
+    target_group, draft_group = (next(g for g in runtime if name in g.layer_names) for name in ("target", "draft"))
+    assert target_group.kv_cache_group_id == draft_group.kv_cache_group_id
+    draft_groups = [g for g in runtime if g is not target_group]
+    tables = SimpleNamespace(block_sizes_tensor=torch.tensor(sizes, dtype=torch.int32))
+    pool = attn_utils.bind_packed_block_strides(plan, [runtime], [draft_groups], tables, caches)
+    assert tables.block_strides_tensor[target_group.kv_cache_group_id] == target_group.kernel_block_stride * 128
+    assert draft_group.kernel_block_stride != target_group.kernel_block_stride
+
+    pool.zero_()
+    for group in runtime:
+        group.kernel_block_table = torch.empty((1, 1, 4), dtype=torch.int32)
+        group.kernel_block_offsets = torch.arange(group.kv_cache_spec.block_size // 128, dtype=torch.int32)
+        pages = group.map_to_kernel_block_table(torch.tensor([[1]], dtype=torch.int32))
+        for name in group.layer_names:
+            descriptor = next(d for d in plan.kv_cache_tensors if name in d.layers)
+            start = descriptor.offset + descriptor.layer_stride * descriptor.layers.index(name)
+            page = caches[name][0][pages[0, 0]]
+            assert page.data_ptr() == pool[1].data_ptr() + start
+
+    key, descale, value = caches["target"]
+    draft_key, draft_value = caches["draft"]
+    stride = draft_group.kernel_block_stride
+    draft_key[stride + 3].fill_(1)
+    assert all(torch.count_nonzero(t[target_group.kernel_block_stride :][:4]) == 0 for t in (key, descale, value))
+    assert torch.count_nonzero(draft_value[stride : stride + 4]) == 0
+    copy_kv_cache_blocks_inplace([pool], 3, [KVCacheBlockCopy(src_block_id=1, dst_block_id=2)])
+    assert torch.all(draft_key[2 * stride + 3] == 1)
+    assert not torch.count_nonzero(pool[0])
+    config.kv_transfer_config = SimpleNamespace()
+    with pytest.raises(ValueError, match="local Ascend attention"):
+        attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, runtime)
+
+
+def test_dflash_blhnc_rejects_misaligned_row():
+    spec = _plain_full_attention_spec()
+    with pytest.raises(ValueError, match="integral number"):
+        attn_utils._packed_kernel_stride(spec, spec.page_size_bytes + 1, 128)
+
+
 def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)

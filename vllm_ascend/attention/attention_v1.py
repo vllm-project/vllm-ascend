@@ -124,7 +124,7 @@ class AscendAttentionBackend(AttentionBackend):
             or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
         ):
             raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
-        if layout is KVCacheLayout.LBHNC:
+        if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
             prefix = (runtime_blocks, spec.num_kv_heads, block_size)
         elif layout is KVCacheLayout.LBNHC:
             prefix = (runtime_blocks, block_size, spec.num_kv_heads)

@@ -30,6 +30,7 @@ def _compute_slot_mappings_kernel(
     dcp_sharded,
     slot_mapping_enabled=None,
     HAS_SLOT_MAPPING_ENABLED: tl.constexpr = False,
+    block_strides=None,
 ):
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
@@ -56,6 +57,7 @@ def _compute_slot_mappings_kernel(
     block_table_ptr = _load_ptr(block_table_ptrs + group_id, tl.int32)
     block_table_stride = tl.load(block_table_strides + group_id)
     kv_block_size = tl.load(block_sizes + group_id)
+    slot_stride = kv_block_size if block_strides is None else tl.load(block_strides + group_id)
     req_state_idx = tl.load(idx_mapping + batch_idx)
     # vLLM #56734: idx_mapping == -1 marks a dummy (or CUDA-graph padding)
     # request that owns no blocks: never read its block-table row and emit
@@ -109,7 +111,7 @@ def _compute_slot_mappings_kernel(
         relative_block_indices = tl.where(valid & is_local, block_indices - block_idx_base, 0)
         block_numbers = tl.gather(block_table_window, relative_block_indices, 0).to(tl.int32)
 
-        slot_ids = block_numbers * kv_block_size + block_offsets
+        slot_ids = block_numbers * slot_stride + block_offsets
         if CP_SIZE != 1:
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
         slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)

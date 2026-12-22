@@ -140,7 +140,8 @@ def test_compute_slot_mapping_npu_kernel_cp(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-def test_ascend_block_tables_compute_slot_mappings_out() -> None:
+@pytest.mark.parametrize("stride", [None, 12])
+def test_ascend_block_tables_compute_slot_mappings_out(stride) -> None:
     """Exercise the V2 override, including its current ``out`` argument."""
     device = torch.device("npu")
     block_table = torch.tensor(
@@ -156,6 +157,8 @@ def test_ascend_block_tables_compute_slot_mappings_out() -> None:
     block_tables.block_table_ptrs = torch.tensor([block_table.data_ptr()], dtype=torch.uint64, device=device)
     block_tables.block_table_strides = torch.tensor([block_table.stride(0)], dtype=torch.int64, device=device)
     block_tables.block_sizes_tensor = torch.tensor([4], dtype=torch.int32, device=device)
+    if stride is not None:
+        block_tables.block_strides_tensor = torch.tensor([stride], dtype=torch.int32, device=device)
     block_tables.cp_rank = 0
     block_tables.cp_size = 1
     block_tables.cp_interleave = 1
@@ -176,7 +179,10 @@ def test_ascend_block_tables_compute_slot_mappings_out() -> None:
     assert result.data_ptr() == out.data_ptr()
     torch.testing.assert_close(
         result.cpu(),
-        torch.tensor([[120, 123, 124, 40, 44, 47, -1, -1]], dtype=torch.int32),
+        torch.tensor(
+            [[120, 123, 124, 40, 44, 47, -1, -1]] if stride is None else [[360, 363, 372, 120, 132, 135, -1, -1]],
+            dtype=torch.int32,
+        ),
     )
     torch.testing.assert_close(out[:, 8:].cpu(), torch.full((1, 4), -1, dtype=torch.int32))
 

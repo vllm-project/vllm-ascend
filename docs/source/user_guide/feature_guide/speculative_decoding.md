@@ -335,6 +335,11 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+For local Qwen3.5 DFlash inference with the Ascend attention backend, set
+`VLLM_KV_CACHE_LAYOUT=BLHNC` to pack different KV page sizes in one pool.
+Sliding-window layers keep their window and share larger management blocks.
+This mode requires device-resident KV without context parallelism, KVPP or KV transfer.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,

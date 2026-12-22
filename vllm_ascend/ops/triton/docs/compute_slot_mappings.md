@@ -9,7 +9,8 @@
   attention metadata.
 - **Formula**: For manager block size `B` and rank-local position `p`,
   `block_index = p // B`, `offset = p - block_index * B`, and
-  `slot = block_table[request, block_index] * B + offset`.
+  `slot = block_table[request, block_index] * stride + offset`.
+  The stride defaults to `B`. Packed target pages use their physical distance in token slots.
 - **Algorithm flow**:
   1. For a context-parallel sharded group, find the virtual block of size
      `B * CP_SIZE`, assign interleaved positions to ranks, and compact each
@@ -35,6 +36,7 @@
 | `pos` | Input | Logical positions of scheduled tokens, converted to int32 in the kernel. | int64 | 1-D tensor |
 | `block_table_ptrs`, `block_table_strides` | Input | Base addresses of the int32 manager block tables and their row strides in entries, one per KV-cache group. | uint64 addresses, int64 strides | 1-D tensors |
 | `block_sizes` | Input | Manager block size for each KV-cache group. | int32 | 1-D tensor |
+| `block_strides` | Input | Optional physical slot stride per group. | int32 | 1-D tensor or None |
 | `dcp_sharded` | Input | Per-group flag selecting rank-local positions for sharded KV. Replicated groups keep global positions. | bool | 1-D tensor |
 | `slot_mapping_enabled` | Input | Per-group flag enabling token-position slot mapping, used when `HAS_SLOT_MAPPING_ENABLED` is true. | bool | 1-D tensor or None |
 | `slot_mappings_ptr` | Output | Preallocated flat slot IDs. The wrapper writes its persistent buffer or the caller's `out` in place, and returns the requested output prefix. | int32 | 2-D tensor with contiguous columns |
