@@ -108,6 +108,8 @@ With FCFS, any single threshold leaves at least two of these prompts in the same
 
 A steady stream of smaller prompts can delay larger prompts in the short queue indefinitely. The `long_max_wait_ms` setting only promotes requests in the long queue.
 
+If `cache_aware_admission_window` is active, enabling SJF disables cache-aware admission and logs a warning. Repeatedly reordering requests by cached prefix length can reset the `long_max_wait_ms` timer and prevent long requests from being promoted. Prefix caching stays enabled. FCFS leaves the window unchanged.
+
 ## Degradation warning
 
 If long requests are promoted ahead of waiting short requests for three consecutive dispatches, vLLM Ascend emits a warning. This indicates the feature is drifting toward long-request priority, usually because the threshold is too small for the current traffic mix.

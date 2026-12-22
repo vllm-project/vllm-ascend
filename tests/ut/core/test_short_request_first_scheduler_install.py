@@ -69,6 +69,22 @@ def test_installs_queue_on_empty_fcfs_scheduler():
     assert scheduler.waiting is queue
 
 
+@pytest.mark.parametrize("policy,window,expected", [("sjf", 3, 0), ("fcfs", 3, 3), ("sjf", 0, 0)])
+def test_cache_aware_admission_window(policy, window, expected):
+    scheduler = make_scheduler()
+    scheduler.cache_aware_window = window
+    scheduler.cache_config = SimpleNamespace(enable_prefix_caching=True)
+
+    with patch("vllm_ascend.core.short_request_first_scheduler.logger.warning") as warning:
+        install_short_request_first_waiting_queue(
+            scheduler, threshold=256, long_max_wait_ms=100, short_queue_policy=policy
+        )
+
+    assert scheduler.cache_aware_window == expected
+    assert scheduler.cache_config.enable_prefix_caching
+    assert warning.called == (window != expected)
+
+
 def test_install_is_idempotent():
     scheduler = make_scheduler()
     queue = install_short_request_first_waiting_queue(

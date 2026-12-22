@@ -410,6 +410,12 @@ def install_short_request_first_waiting_queue(
         immediate_predicate=is_recovery_request,
         short_queue_policy=short_queue_policy,
     )
+    if short_queue_policy == "sjf" and getattr(scheduler, "cache_aware_window", 0) > 0:
+        scheduler.cache_aware_window = 0
+        logger.warning(
+            "Disabling cache-aware admission for ShortRequestFirst SJF because repeated reordering "
+            "can reset long request wait times. Prefix caching is unchanged."
+        )
     scheduler.waiting = queue
     logger.info(
         "ShortRequestFirst waiting queue installed: threshold=%d, long_max_wait_ms=%.3f",
