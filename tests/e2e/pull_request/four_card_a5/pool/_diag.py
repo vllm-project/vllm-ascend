@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
+from importlib import util as importlib_util
 from pathlib import Path
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -95,9 +97,18 @@ def dump_startup_state(tag: str, *, full: bool = False) -> None:
         "memory.oom.group",
         "pids.max",
         "pids.current",
+        "memory/memory.limit_in_bytes",
+        "memory/memory.usage_in_bytes",
+        "memory/memory.failcnt",
+        "memory/memory.oom_control",
     ):
         value = _read_text(CGROUP_ROOT / rel, 1024).strip()
         print(f"[diag:{tag}] cgroup/{rel}={value}", flush=True)
+    print(f"[diag:{tag}] python={sys.executable}", flush=True)
+    print(f"[diag:{tag}] sys.path={sys.path}", flush=True)
+    for module_name in ("ops", "ops.indexer_prologue_qw_vllm", "cann_ops_transformer", "deep_select"):
+        spec = importlib_util.find_spec(module_name)
+        print(f"[diag:{tag}] find_spec({module_name})={spec.origin if spec else None}", flush=True)
 
     stat_lines = _read_text(CGROUP_ROOT / "memory.stat", 16384).splitlines()
     wanted = (
