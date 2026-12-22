@@ -2,10 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Adapter for flash-attention-npu v4 varlen paged attention.
 
-The head_dim=512 large-head MTP layers cannot use the shared FIA TND path, and
-do not use the stock PagedAttention layout outside FULL cudagraph mode. They run
-through flash-attention-npu v4 instead: varlen queries over a paged KV cache in
-BBND layout, with ``seqused_k`` carrying the per-request context lengths.
+The head_dim=512 large-head MTP layers cannot use the shared FIA TND path. They
+run through flash-attention-npu v4 instead: varlen queries over a paged KV cache
+in BBND layout, with ``seqused_k`` carrying the per-token context lengths.
+
+FULL cudagraph steps use the same geometry as the stock PagedAttention capture:
+one query per row, the row's ``seqused_k`` being its causal position in the
+request. The v4 kernel binds the ``page_table``/``seqused_k`` device pointers at
+capture time, so the capture-time buffers are pre-created once per geometry and
+refreshed in place before every replay (``update_fa4_graph_buffers``). The
+kernel's scheduler metadata is not cached: its split plan is derived from the
+per-row ``seqused_k``, and a plan frozen at capture time would describe KV
+lengths that no replay presents.
 
 The adapter is intentionally thin and lazy so that the package never becomes a
 hard dependency: importing this module must not import ``flash_attn_npu_4`` or
@@ -26,8 +34,6 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-
 # TODO(fa4-api): align with the published flash-attention-npu v4 package name.
 _FA4_MODULE_NAME = "flash_attn_npu_4"
 _FA4_MODULE = None
@@ -45,11 +51,40 @@ class Fa4GraphBuffers:
     """Capture-time tensors that must keep stable addresses inside a graph.
 
     ``cu_seqlens_q`` is derived from the capture batch and the maximum query
-    length. It never changes between replays, so it lives outside metadata and
-    is shared across layers with the same shape.
+    length and never changes between replays. ``page_table`` and ``seqused_k``
+    keep their addresses too -- the captured kernel only stores the pointers --
+    so replay refreshes their contents in place. ``max_seqlen_k`` is a host
+    scalar, so it is frozen into the launch and has to bound every replay.
     """
 
     cu_seqlens_q: torch.Tensor
+    page_table: torch.Tensor
+    seqused_k: torch.Tensor
+    max_seqlen_k: int
+
+
+def update_fa4_graph_buffers(
+    buffers: Fa4GraphBuffers,
+    page_table: torch.Tensor,
+    seqused_k: torch.Tensor,
+) -> None:
+    """Refresh the captured paged-view buffers in place, before a replay.
+
+    New tensors cannot be bound at replay time: the captured launch carries the
+    capture-time device pointers. A step that presents fewer rows than the
+    capture pads the tail by repeating the last live row, so every captured row
+    keeps a real page; the tail only writes to the discarded end of the output.
+    """
+    rows = min(page_table.shape[0], buffers.page_table.shape[0])
+    buffers.page_table[:rows].copy_(page_table[:rows])
+    buffers.seqused_k[:rows].copy_(seqused_k[:rows])
+    tail = buffers.page_table.shape[0] - rows
+    if tail > 0 and rows > 0:
+        # The kernel runs over every captured row. Repeating the last live row
+        # keeps the tail on a real page instead of a zero-length batch entry;
+        # those rows only write to the discarded tail of the output buffer.
+        buffers.page_table[rows:].copy_(buffers.page_table[rows - 1 : rows].expand(tail, -1))
+        buffers.seqused_k[rows:].copy_(buffers.seqused_k[rows - 1 : rows].expand(tail))
 
 
 def fa4_available() -> bool:
@@ -91,18 +126,22 @@ def _fa4_buffer_key(
     capture_size: int,
     max_qlen: int,
     num_heads: int,
+    num_kv_heads: int,
     head_dim: int,
     block_table_width: int,
     dtype: torch.dtype,
+    max_seqlen_k: int,
 ) -> tuple:
     return (
         device,
         capture_size,
         max_qlen,
         num_heads,
+        num_kv_heads,
         head_dim,
         block_table_width,
         dtype,
+        max_seqlen_k,
     )
 
 
@@ -112,9 +151,11 @@ def lookup_fa4_graph_buffers(
     capture_size: int,
     max_qlen: int,
     num_heads: int,
+    num_kv_heads: int,
     head_dim: int,
     block_table_width: int,
     dtype: torch.dtype,
+    max_seqlen_k: int,
 ) -> Fa4GraphBuffers | None:
     """Return the pre-created buffers for one capture geometry, if any.
 
@@ -128,9 +169,11 @@ def lookup_fa4_graph_buffers(
             capture_size=capture_size,
             max_qlen=max_qlen,
             num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             block_table_width=block_table_width,
             dtype=dtype,
+            max_seqlen_k=max_seqlen_k,
         )
     )
 
@@ -141,23 +184,30 @@ def get_fa4_graph_buffers(
     capture_size: int,
     max_qlen: int,
     num_heads: int,
+    num_kv_heads: int,
     head_dim: int,
     block_table_width: int,
     dtype: torch.dtype,
+    max_seqlen_k: int,
 ) -> Fa4GraphBuffers:
     """Return the capture-time buffers for one large-head capture geometry.
 
     The cache is keyed by every argument that can change the buffer contents or
-    the captured kernel launch, and bounded by ``_FA4_BUFFER_CACHE_MAX``.
+    the captured kernel launch, and bounded by ``_FA4_BUFFER_CACHE_MAX``. The
+    kernel's scheduler metadata is deliberately left to the launch itself: it is
+    derived from the per-row ``seqused_k`` that the replay refreshes, so a plan
+    built here from any fixed length would describe a batch that never replays.
     """
     key = _fa4_buffer_key(
         device=device,
         capture_size=capture_size,
         max_qlen=max_qlen,
         num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
         head_dim=head_dim,
         block_table_width=block_table_width,
         dtype=dtype,
+        max_seqlen_k=max_seqlen_k,
     )
     buffers = _FA4_BUFFER_CACHE.get(key)
     if buffers is not None:
@@ -170,7 +220,14 @@ def get_fa4_graph_buffers(
         dtype=torch.int32,
         device=device,
     )
-    buffers = Fa4GraphBuffers(cu_seqlens_q=cu_seqlens_q)
+    page_table = torch.zeros((capture_size, block_table_width), dtype=torch.int32, device=device)
+    seqused_k = torch.zeros((capture_size,), dtype=torch.int32, device=device)
+    buffers = Fa4GraphBuffers(
+        cu_seqlens_q=cu_seqlens_q,
+        page_table=page_table,
+        seqused_k=seqused_k,
+        max_seqlen_k=max_seqlen_k,
+    )
     _FA4_BUFFER_CACHE[key] = buffers
     if len(_FA4_BUFFER_CACHE) > _FA4_BUFFER_CACHE_MAX:
         _FA4_BUFFER_CACHE.popitem(last=False)
@@ -180,49 +237,6 @@ def get_fa4_graph_buffers(
 def clear_fa4_buffer_cache() -> None:
     """Drop all capture-time buffers. Call when the capture shapes change."""
     _FA4_BUFFER_CACHE.clear()
-
-
-def get_fa4_scheduler_metadata(
-    *,
-    num_heads: int,
-    num_kv_heads: int,
-    head_size: int,
-    seqused_k: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    max_seqlen_q: int,
-    max_seqlen_k: int,
-    causal: bool = True,
-) -> torch.Tensor:
-    """Build the static scheduler metadata for a paged varlen capture.
-
-    Must run outside the capture stream (the builder calls it before
-    ``torch.npu.graph()`` opens), because the FA4 helper inspects host values
-    and allocates workspace. The max lengths are passed in from host metadata so
-    the call never synchronizes a device tensor.
-    """
-    try:
-        capturing = _EXTRA_CTX.capturing
-    except AssertionError:
-        # Graph-capture metadata is built before any forward context exists,
-        # and that build is exactly where this helper must run.
-        capturing = False
-    if capturing:
-        raise RuntimeError(
-            "get_fa4_scheduler_metadata() must be called outside the capture stream; "
-            "build it in the metadata builder before torch.npu.graph() opens."
-        )
-    fa4 = _load_fa4()
-    return fa4.get_scheduler_metadata(
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        nheads=num_heads,
-        nheads_kv=num_kv_heads,
-        headdim=head_size,
-        num_splits=1,
-        causal=causal,
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_k=seqused_k,
-    )
 
 
 def fa4_varlen_paged_attention(
@@ -237,15 +251,18 @@ def fa4_varlen_paged_attention(
     out: torch.Tensor | None = None,
     softmax_scale: float | None = None,
     causal: bool = True,
-    scheduler_metadata: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Varlen queries against a paged KV cache in BBND layout.
 
     ``key_cache``/``value_cache`` are ``[num_blocks, block_size, num_kv_heads,
-    head_dim]``; ``seqused_k`` holds the per-request context lengths and
+    head_dim]``; ``seqused_k`` holds the per-row context lengths and
     ``cu_seqlens_q`` the cumulative query lengths. ``out`` is the static output
     buffer captured by the graph. Both max lengths are host scalars so the call
     stays valid inside a capture stream.
+
+    ``scheduler_metadata`` is left to the kernel: the plan is derived from the
+    per-row ``seqused_k``, which a graph replay refreshes in place, so a plan
+    built once at capture time would describe lengths no replay presents.
     """
     fa4 = _load_fa4()
     # FA4 takes the paged KV cache as (num_pages, page_size, num_kv_heads,
@@ -263,7 +280,7 @@ def fa4_varlen_paged_attention(
         softmax_scale=softmax_scale,
         causal=causal,
         num_splits=1,
-        scheduler_metadata=scheduler_metadata,
+        scheduler_metadata=None,
     )
     if out is None:
         return result
@@ -277,6 +294,6 @@ __all__ = [
     "fa4_available",
     "fa4_varlen_paged_attention",
     "get_fa4_graph_buffers",
-    "get_fa4_scheduler_metadata",
     "lookup_fa4_graph_buffers",
+    "update_fa4_graph_buffers",
 ]

@@ -428,7 +428,8 @@ def expand_pa_per_token_rows(metadata) -> bool:
     which binds one block-table row per request. The per-request view
     therefore has to stay intact; only ``full_graph_pa`` and the PA param
     provider read the expanded fields. Zero-query rows (the pad row the runner
-    appends) contribute nothing.
+    appends) contribute no PA rows unless every real query is single-token, in
+    which case the per-request view already is the one-query-per-row view.
     """
     if getattr(metadata, "pa_rows_expanded", False):
         return True
@@ -447,9 +448,10 @@ def expand_pa_per_token_rows(metadata) -> bool:
     num_tokens = int(query_lengths[-1])
     if sum(query_lens) != num_tokens:
         return False
-    if all(q == 1 for q in query_lens):
-        # Already one query per row; the per-request view is exact, so the PA
-        # view aliases it instead of copying.
+    if query_lens and max(query_lens) <= 1:
+        # Already one query per row (zero-query rows are padded graph rows that
+        # still own a query row); the per-request view is exact, so the PA view
+        # aliases it instead of copying.
         metadata.pa_block_tables = block_tables
         metadata.pa_seq_lens = getattr(metadata, "seq_lens", None)
         metadata.pa_rows_expanded = True

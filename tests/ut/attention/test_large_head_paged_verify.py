@@ -24,6 +24,7 @@ import torch
 
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/attention_v2_large_head.py"
 UTILS_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/utils.py"
+FA4_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/flash_attention_v4.py"
 
 HELPERS = (
     "_pa_graph_tables",
@@ -42,15 +43,20 @@ BUILDER_METHODS = (
     "_verify_len",
     "_large_head_eligible",
     "_attach_large_head_metadata",
-    "_prepare_fa4_capture",
+    "_is_single_query_decode",
+    "_full_fa4_eligible",
+    "_fa4_geometry",
+    "_attach_fa4_full",
+    "_attach_fa4_eager",
 )
 IMPL_METHODS = (
     "_is_large_head_layer",
     "_strategy",
     "_eager_pa_tables",
     "_fa4_kv_caches",
-    "_fa4_scheduler_metadata",
+    "_fa4_qo_views",
     "full_graph_fa4",
+    "eager_fa4",
     "forward_paged_attention",
     "forward_fused_infer_attention",
 )
@@ -64,7 +70,20 @@ def _exec_nodes(nodes, scope):
     exec(compile(module, str(SOURCE), "exec"), scope)
 
 
+def _fa4_buffers(capture_size=2, max_qlen=1, block_table_width=4):
+    """Stand-in for the capture-time FA4 buffers of one geometry."""
+    return SimpleNamespace(
+        cu_seqlens_q=torch.arange(
+            0, (capture_size + 1) * max_qlen, max_qlen, dtype=torch.int32
+        ),
+        page_table=torch.zeros((capture_size, block_table_width), dtype=torch.int32),
+        seqused_k=torch.zeros((capture_size,), dtype=torch.int32),
+        max_seqlen_k=4096,
+    )
+
+
 def _load_scope():
+    buffers = _fa4_buffers()
     scope = {
         "torch": torch,
         "dataclass": dataclass,
@@ -77,11 +96,12 @@ def _load_scope():
         "FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE": 512,
         "AscendAttentionState": SimpleNamespace(PrefillNoCache=PREFILL_NO_CACHE),
         "_EXTRA_CTX": SimpleNamespace(capturing=False),
+        "_log_strategy": Mock(),
         "in_full_cudagraph_mode": Mock(return_value=False),
         "expand_pa_per_token_rows": Mock(return_value=True),
-        "get_fa4_scheduler_metadata": Mock(return_value="scheduler-metadata"),
-        "get_fa4_graph_buffers": Mock(return_value="fa4-buffers"),
-        "lookup_fa4_graph_buffers": Mock(return_value=None),
+        "get_fa4_graph_buffers": Mock(return_value=buffers),
+        "lookup_fa4_graph_buffers": Mock(return_value=buffers),
+        "update_fa4_graph_buffers": Mock(),
         "register_task": Mock(),
         "fa4_varlen_paged_attention": Mock(return_value="fa4-output"),
         "fa4_available": Mock(return_value=True),
@@ -158,7 +178,8 @@ def _metadata(**overrides):
         fa4_seqused_k=None,
         fa4_cu_seqlens_q=None,
         fa4_max_qlen=1,
-        fa4_scheduler_metadata=None,
+        fa4_max_seqlen_k=0,
+        fa4_static_view=False,
     )
     for key, value in overrides.items():
         setattr(metadata, key, value)
@@ -169,18 +190,26 @@ def _builder(scope, *, head_size=512, num_speculative_tokens=1, use_fa4=False):
     builder = SimpleNamespace(
         kv_cache_spec=SimpleNamespace(head_size=head_size),
         model_config=SimpleNamespace(
+            dtype=torch.float16,
             get_num_attention_heads=lambda parallel_config: 8,
             get_num_kv_heads=lambda parallel_config: 2,
         ),
         vllm_config=SimpleNamespace(
             speculative_config=SimpleNamespace(num_speculative_tokens=num_speculative_tokens),
             parallel_config=object(),
+            model_config=SimpleNamespace(max_model_len=4096),
         ),
         speculative_config=None,
     )
     builder._is_large_head = types.MethodType(scope["_is_large_head"], builder)
     builder._verify_len = types.MethodType(scope["_verify_len"], builder)
     builder._large_head_eligible = types.MethodType(scope["_large_head_eligible"], builder)
+    builder._is_single_query_decode = types.MethodType(scope["_is_single_query_decode"], builder)
+    builder._full_fa4_eligible = types.MethodType(scope["_full_fa4_eligible"], builder)
+    builder._fa4_geometry = types.MethodType(scope["_fa4_geometry"], builder)
+    builder._attach_fa4_full = types.MethodType(scope["_attach_fa4_full"], builder)
+    builder._attach_fa4_eager = types.MethodType(scope["_attach_fa4_eager"], builder)
+    builder._attach_large_head_metadata = types.MethodType(scope["_attach_large_head_metadata"], builder)
     builder._use_fa4 = Mock(return_value=use_fa4)
     return builder
 
@@ -435,18 +464,369 @@ def test_attach_skips_non_large_head_layers(scope):
     assert metadata.large_head_strategy == ""
 
 
-def test_attach_full_cudagraph_expands_the_pa_view(scope):
+def test_attach_full_verify_routes_to_fa4(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    update = scope["update_fa4_graph_buffers"]
+    get_buffers = scope["get_fa4_graph_buffers"]
+    builder = _builder(scope, use_fa4=True)
+    metadata = _metadata(actual_seq_lengths_q=[2, 4], seq_lens_list=[3, 4])
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=True)
+
+    assert metadata.large_head_strategy == "fa4"
+    assert metadata.b1_pa_graph is False
+    assert metadata.fa4_max_qlen == 1
+    assert metadata.fa4_max_seqlen_k == 4096
+    assert metadata.fa4_block_table is get_buffers.return_value.page_table
+    assert metadata.fa4_seqused_k is get_buffers.return_value.seqused_k
+    assert metadata.fa4_cu_seqlens_q is get_buffers.return_value.cu_seqlens_q
+    assert metadata.fa4_static_view is True
+    update.assert_called_once()
+    get_buffers.assert_called_once_with(
+        device=metadata.block_tables.device,
+        capture_size=4,
+        max_qlen=1,
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=512,
+        block_table_width=4,
+        dtype=torch.float16,
+        max_seqlen_k=4096,
+    )
+
+
+def test_attach_full_fa4_refreshes_the_per_token_view(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    update = scope["update_fa4_graph_buffers"]
+    builder = _builder(scope, use_fa4=True)
+    block_tables = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[2, 4],
+        block_tables=block_tables,
+        seq_lens_list=[3, 4],
+        seq_lens=torch.tensor([3, 4], dtype=torch.int32),
+    )
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=True)
+
+    buffers, page_table, seqused_k = update.call_args.args
+    assert page_table.tolist() == [[1, 2], [1, 2], [3, 4], [3, 4]]
+    # The per-token context lengths are the request prefix plus the causal
+    # position of the token inside the verify block.
+    assert seqused_k.tolist() == [2, 3, 3, 4]
+    assert seqused_k.dtype == torch.int32
+    assert buffers is scope["get_fa4_graph_buffers"].return_value
+
+
+def test_attach_full_capture_binds_fa4_for_single_query_buckets(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    get_buffers = scope["get_fa4_graph_buffers"]
+    builder = _builder(scope, use_fa4=True)
+    metadata = _metadata(
+        actual_seq_lengths_q=[1, 2, 3, 4],
+        block_tables=torch.zeros((4, 4), dtype=torch.int32),
+        seq_lens_list=[1, 1, 1, 1],
+        seq_lens=torch.tensor([1, 1, 1, 1], dtype=torch.int32),
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=True)
+
+    assert metadata.large_head_strategy == "fa4"
+    assert metadata.b1_pa_graph is False
+    get_buffers.assert_called_once()
+    assert get_buffers.call_args.kwargs["capture_size"] == 4
+    buffers, page_table, seqused_k = scope["update_fa4_graph_buffers"].call_args.args
+    assert buffers is get_buffers.return_value
+    assert page_table.tolist() == [[0, 0, 0, 0]] * 4
+    assert seqused_k.tolist() == [1, 1, 1, 1]
+
+
+def test_attach_full_capture_binds_fa4_for_multi_query_bucket(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    get_buffers = scope["get_fa4_graph_buffers"]
+    builder = _builder(scope, use_fa4=True)
+    block_tables = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[2, 4, 6, 8],
+        block_tables=block_tables,
+        seq_lens_list=[2, 2, 2, 2],
+        seq_lens=torch.tensor([2, 2, 2, 2], dtype=torch.int32),
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=True)
+
+    assert metadata.large_head_strategy == "fa4"
+    get_buffers.assert_called_once()
+    assert get_buffers.call_args.kwargs["capture_size"] == 8
+    _, page_table, seqused_k = scope["update_fa4_graph_buffers"].call_args.args
+    assert page_table.tolist() == [[1, 2], [1, 2], [3, 4], [3, 4], [5, 6], [5, 6], [7, 8], [7, 8]]
+    assert seqused_k.tolist() == [1, 2, 1, 2, 1, 2, 1, 2]
+
+
+def test_attach_full_replay_verify_refreshes_fa4_buffers(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    lookup = scope["lookup_fa4_graph_buffers"]
+    builder = _builder(scope, num_speculative_tokens=3, use_fa4=True)
+    metadata = _metadata(
+        actual_seq_lengths_q=[4, 8, 12, 16],
+        block_tables=torch.tensor([[1], [2], [3], [4]], dtype=torch.int32),
+        seq_lens_list=[7, 7, 7, 7],
+        seq_lens=torch.tensor([7, 7, 7, 7], dtype=torch.int32),
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    assert metadata.large_head_strategy == "fa4"
+    lookup.assert_called_once()
+    assert lookup.call_args.kwargs["capture_size"] == 16
+    buffers, _, seqused_k = scope["update_fa4_graph_buffers"].call_args.args
+    assert buffers is lookup.return_value
+    assert seqused_k.tolist() == [4, 5, 6, 7] * 4
+    scope["get_fa4_graph_buffers"].assert_not_called()
+
+
+def test_attach_full_replay_single_token_prefill_uses_fa4(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    lookup = scope["lookup_fa4_graph_buffers"]
+    builder = _builder(scope, use_fa4=True)
+    metadata = _metadata(
+        actual_seq_lengths_q=[1, 2, 3, 4],
+        block_tables=torch.zeros((4, 4), dtype=torch.int32),
+        seq_lens=torch.tensor([3, 4, 0, 0], dtype=torch.int32),
+        seq_lens_list=[3, 4, 0, 0],
+        num_prefills=4,
+        num_decodes=0,
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    assert metadata.large_head_strategy == "fa4"
+    lookup.assert_called_once()
+    assert lookup.call_args.kwargs["capture_size"] == 4
+    _, _, seqused_k = scope["update_fa4_graph_buffers"].call_args.args
+    # Padding rows carry a zero context length; they are clamped without
+    # touching the per-request metadata tensor.
+    assert seqused_k.tolist() == [3, 4, 1, 1]
+    assert metadata.seq_lens.tolist() == [3, 4, 0, 0]
+
+
+def test_attach_full_replay_prefill_miss_runs_eager_fa4(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    lookup = scope["lookup_fa4_graph_buffers"]
+    lookup.return_value = None
+    builder = _builder(scope, use_fa4=True)
+    block_tables = torch.zeros((2, 4), dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[10, 16],
+        block_tables=block_tables,
+        seq_lens_list=[10, 0],
+        seq_lens=torch.tensor([10, 0], dtype=torch.int32),
+        num_prefills=1,
+        num_decodes=0,
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    # No capture bucket matches this row count, so the eager step binds its own
+    # per-request tensors instead of falling back to PA.
+    assert metadata.large_head_strategy == "fa4"
+    assert metadata.b1_pa_graph is False
+    assert metadata.fa4_static_view is False
+    assert metadata.fa4_seqused_k is None
+    assert metadata.fa4_block_table.tolist() == block_tables.tolist()
+    assert metadata.fa4_cu_seqlens_q.tolist() == [0, 10, 16]
+    assert metadata.fa4_max_qlen == 10
+    assert metadata.fa4_max_seqlen_k == 10
+    lookup.assert_called_once()
+    assert lookup.call_args.kwargs["capture_size"] == 16
+    scope["get_fa4_graph_buffers"].assert_not_called()
+    scope["update_fa4_graph_buffers"].assert_not_called()
+
+
+def test_attach_full_eager_prefill_over_bucket_uses_fa4(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    lookup = scope["lookup_fa4_graph_buffers"]
+    lookup.return_value = None
+    builder = _builder(scope, num_speculative_tokens=3, use_fa4=True)
+    block_tables = torch.tensor([[1, 2]], dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[58],
+        block_tables=block_tables,
+        seq_lens_list=[59],
+        seq_lens=torch.tensor([59], dtype=torch.int32),
+        num_prefills=1,
+        num_decodes=0,
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    assert metadata.large_head_strategy == "fa4"
+    assert metadata.b1_pa_graph is False
+    assert metadata.fa4_static_view is False
+    assert metadata.fa4_block_table.tolist() == [[1, 2]]
+    assert metadata.fa4_cu_seqlens_q.tolist() == [0, 58]
+    assert metadata.fa4_max_qlen == 58
+    assert metadata.fa4_max_seqlen_k == 59
+    lookup.assert_called_once()
+    assert lookup.call_args.kwargs["capture_size"] == 58
+    scope["update_fa4_graph_buffers"].assert_not_called()
+
+
+def test_attach_full_eager_mixed_batch_uses_fa4(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    scope["lookup_fa4_graph_buffers"].return_value = None
+    builder = _builder(scope, num_speculative_tokens=3, use_fa4=True)
+    block_tables = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[4, 63],
+        block_tables=block_tables,
+        seq_lens_list=[64, 59],
+        seq_lens=torch.tensor([64, 59], dtype=torch.int32),
+        num_prefills=1,
+        num_decodes=1,
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    assert metadata.large_head_strategy == "fa4"
+    assert metadata.b1_pa_graph is False
+    assert metadata.fa4_static_view is False
+    assert metadata.fa4_block_table.tolist() == [[1, 2], [3, 4]]
+    assert metadata.fa4_cu_seqlens_q.tolist() == [0, 4, 63]
+    assert metadata.fa4_max_qlen == 59
+    assert metadata.fa4_max_seqlen_k == 64
+    scope["update_fa4_graph_buffers"].assert_not_called()
+
+
+def test_attach_full_eager_fa4_failure_falls_back_to_pa(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    scope["lookup_fa4_graph_buffers"].return_value = None
+    builder = _builder(scope, use_fa4=True)
+    builder._attach_fa4_eager = Mock(return_value=False)
+    metadata = _metadata(
+        actual_seq_lengths_q=[58],
+        block_tables=torch.zeros((1, 4), dtype=torch.int32),
+        seq_lens_list=[59],
+        seq_lens=torch.tensor([59], dtype=torch.int32),
+        num_prefills=1,
+        num_decodes=0,
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    assert metadata.large_head_strategy == "pa"
+    assert metadata.b1_pa_graph is True
+
+
+def test_attach_fa4_eager_slices_block_tables_to_query_rows(scope):
+    builder = _builder(scope, use_fa4=True)
+    block_tables = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[1, 5],
+        block_tables=block_tables,
+        seq_lens_list=[2, 5],
+    )
+
+    assert scope["_attach_fa4_eager"](builder, metadata) is True
+
+    assert metadata.fa4_block_table.tolist() == [[1, 2], [3, 4]]
+    assert metadata.fa4_cu_seqlens_q.tolist() == [0, 1, 5]
+    assert metadata.fa4_max_qlen == 4
+    assert metadata.fa4_max_seqlen_k == 5
+
+
+def test_attach_fa4_eager_requires_query_rows(scope):
+    builder = _builder(scope, use_fa4=True)
+
+    assert scope["_attach_fa4_eager"](builder, _metadata(actual_seq_lengths_q=[])) is False
+    assert scope["_attach_fa4_eager"](builder, _metadata(block_tables=None)) is False
+
+
+def test_attach_full_decode_keeps_the_pa_view(scope):
     scope["in_full_cudagraph_mode"].return_value = True
     expand = scope["expand_pa_per_token_rows"]
     builder = _builder(scope, use_fa4=True)
-    metadata = _metadata(actual_seq_lengths_q=[2, 4])
+    metadata = _metadata(actual_seq_lengths_q=[1, 2])
 
     scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
 
     assert metadata.large_head_strategy == "pa"
     assert metadata.b1_pa_graph is True
     expand.assert_called_once_with(metadata)
-    builder._use_fa4.assert_not_called()
+    scope["update_fa4_graph_buffers"].assert_not_called()
+
+
+def test_attach_full_padded_draft_decode_keeps_the_pa_view(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    lookup = scope["lookup_fa4_graph_buffers"]
+    lookup.return_value = None
+    builder = _builder(scope, use_fa4=True)
+    block_tables = torch.tensor([[1], [2], [3], [0]], dtype=torch.int32)
+    seq_lens = torch.tensor([5, 6, 7, 0], dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[1, 2, 3, 3],
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        seq_lens_list=[5, 6, 7, 0],
+        num_prefills=0,
+        num_decodes=3,
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    # The draft decode graph is captured as PA; its padded bucket rows (which
+    # carry zero-length queries) must not be mistaken for an eager prefill that
+    # binds per-step FA4 tensors.
+    assert metadata.large_head_strategy == "pa"
+    assert metadata.b1_pa_graph is True
+    assert metadata.fa4_seqused_k is None
+    assert metadata.pa_block_tables is block_tables
+    assert metadata.pa_seq_lens is seq_lens
+    lookup.assert_not_called()
+
+    params = scope["large_head_decode_graph_params"](metadata, [5, 6, 7, 0])
+    assert params["block_table"].shape == (4, 1)
+    assert params["context_lens"].tolist() == [5, 6, 7, 0]
+
+
+def test_attach_full_replay_miss_uses_eager_fa4_without_capture_buffers(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    scope["lookup_fa4_graph_buffers"].return_value = None
+    builder = _builder(scope, use_fa4=True)
+    block_tables = torch.tensor([[1, 2]], dtype=torch.int32)
+    metadata = _metadata(
+        actual_seq_lengths_q=[2],
+        block_tables=block_tables,
+        seq_lens_list=[3],
+        seq_lens=torch.tensor([3], dtype=torch.int32),
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    # A replay that cannot reach the capture-time buffers must not bind new
+    # ones: the captured launch would keep reading the old addresses. An
+    # uncaptured step has no captured launch, so it binds its own tensors.
+    assert metadata.large_head_strategy == "fa4"
+    assert metadata.b1_pa_graph is False
+    assert metadata.fa4_static_view is False
+    assert metadata.fa4_block_table.tolist() == [[1, 2]]
+    assert metadata.fa4_cu_seqlens_q.tolist() == [0, 2]
+    assert metadata.fa4_max_qlen == 2
+    assert metadata.fa4_max_seqlen_k == 3
+    scope["get_fa4_graph_buffers"].assert_not_called()
+    scope["update_fa4_graph_buffers"].assert_not_called()
 
 
 def test_attach_full_cudagraph_requires_expansion(scope):
@@ -455,6 +835,16 @@ def test_attach_full_cudagraph_requires_expansion(scope):
 
     with pytest.raises(RuntimeError, match="could not be expanded"):
         scope["_attach_large_head_metadata"](_builder(scope), _metadata(), for_capture=False)
+
+
+def test_attach_full_fa4_requires_expansion(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].return_value = False
+
+    with pytest.raises(RuntimeError, match="could not be expanded"):
+        scope["_attach_large_head_metadata"](
+            _builder(scope, use_fa4=True), _metadata(actual_seq_lengths_q=[2, 4]), for_capture=True
+        )
 
 
 def test_attach_keeps_the_base_backend_for_pure_prefill(scope):
@@ -498,7 +888,6 @@ def test_attach_fa4_populates_the_graph_tensors(scope):
     assert metadata.fa4_seqused_k is metadata.seq_lens
     assert metadata.fa4_cu_seqlens_q.tolist() == [0, 2, 4]
     assert metadata.fa4_max_qlen == 2
-    scope["get_fa4_scheduler_metadata"].assert_not_called()
 
 
 def test_attach_capture_routes_to_pa_without_fa4_metadata(scope):
@@ -510,7 +899,6 @@ def test_attach_capture_routes_to_pa_without_fa4_metadata(scope):
 
     assert metadata.large_head_strategy == "pa"
     assert metadata.b1_pa_graph is True
-    scope["get_fa4_scheduler_metadata"].assert_not_called()
 
 
 def test_attach_fa4_materializes_host_seq_lens_on_cache_device(scope):
@@ -546,49 +934,6 @@ def test_attach_pa_rollback_requires_expansion(scope):
 
     with pytest.raises(RuntimeError, match="backend='pa'"):
         scope["_attach_large_head_metadata"](_builder(scope, use_fa4=False), _metadata(), for_capture=False)
-
-
-def test_prepare_fa4_capture_precreates_buffers_and_pa_fallback(scope):
-    builder = _builder(scope)
-    builder.model_config = SimpleNamespace(
-        dtype=torch.float16,
-        get_num_attention_heads=Mock(return_value=8),
-    )
-    builder.vllm_config = SimpleNamespace(
-        parallel_config="parallel",
-        speculative_config=SimpleNamespace(num_speculative_tokens=1),
-    )
-    builder._prepare_fa4_capture = types.MethodType(scope["_prepare_fa4_capture"], builder)
-    block_table = torch.zeros((2, 4), dtype=torch.int32)
-    metadata = _metadata(
-        large_head_strategy="fa4",
-        fa4_block_table=block_table,
-        fa4_max_qlen=2,
-    )
-
-    builder._prepare_fa4_capture(metadata)
-
-    scope["expand_pa_per_token_rows"].assert_called_once_with(metadata)
-    scope["get_fa4_graph_buffers"].assert_called_once_with(
-        device=block_table.device,
-        capture_size=2,
-        max_qlen=2,
-        num_heads=8,
-        head_dim=512,
-        block_table_width=4,
-        dtype=torch.float16,
-    )
-    builder.model_config.get_num_attention_heads.assert_called_once_with("parallel")
-
-
-def test_prepare_fa4_capture_ignores_non_fa4_strategy(scope):
-    builder = _builder(scope)
-    builder._prepare_fa4_capture = types.MethodType(scope["_prepare_fa4_capture"], builder)
-
-    builder._prepare_fa4_capture(_metadata(large_head_strategy="pa"))
-
-    scope["expand_pa_per_token_rows"].assert_not_called()
-    scope["get_fa4_graph_buffers"].assert_not_called()
 
 
 def test_expand_pa_per_token_rows_splits_multi_query_rows(scope):
@@ -627,6 +972,26 @@ def test_expand_pa_per_token_rows_aliases_single_query_rows(scope):
 
     assert expand(metadata) is True
 
+    assert metadata.pa_block_tables is block_table
+    assert metadata.pa_seq_lens is seq_lens
+
+
+def test_expand_pa_per_token_rows_aliases_padded_single_query_rows(scope):
+    expand = scope["real_expand_pa_per_token_rows"]
+    block_table = torch.zeros((4, 4), dtype=torch.int32)
+    seq_lens = torch.tensor([2, 3, 4, 0], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        block_tables=block_table,
+        actual_seq_lengths_q=[1, 2, 3, 3],
+        seq_lens_list=[2, 3, 4, 0],
+        seq_lens=seq_lens,
+        pa_rows_expanded=False,
+    )
+
+    assert expand(metadata) is True
+
+    # Padded graph rows still own one query row each, so the per-request view
+    # (including the padded block-table row) is the exact PA view.
     assert metadata.pa_block_tables is block_table
     assert metadata.pa_seq_lens is seq_lens
 
@@ -672,6 +1037,37 @@ def test_expand_pa_per_token_rows_is_idempotent(scope):
     assert metadata.pa_block_tables is existing
 
 
+def _load_fa4_buffer_update():
+    tree = ast.parse(FA4_SOURCE.read_text())
+    scope = {"torch": torch, "Fa4GraphBuffers": SimpleNamespace}
+    _exec_nodes(
+        [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "update_fa4_graph_buffers"
+        ],
+        scope,
+    )
+    return scope["update_fa4_graph_buffers"]
+
+
+def test_update_fa4_graph_buffers_refreshes_in_place_and_repeats_the_tail():
+    update = _load_fa4_buffer_update()
+    buffers = SimpleNamespace(
+        page_table=torch.full((4, 2), -1, dtype=torch.int32),
+        seqused_k=torch.full((4,), -1, dtype=torch.int32),
+    )
+    page_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    seqused_k = torch.tensor([5, 6], dtype=torch.int32)
+
+    update(buffers, page_table, seqused_k)
+
+    # Rows keep the capture-time addresses; only their contents move.
+    assert buffers.page_table.tolist() == [[1, 2], [3, 4], [3, 4], [3, 4]]
+    # Padding repeats the last live row instead of a zero-length batch entry.
+    assert buffers.seqused_k.tolist() == [5, 6, 6, 6]
+
+
 def test_is_large_head_layer_requires_global_attention(scope):
     impl = _load_impl(scope)()
     impl.head_size = 512
@@ -687,13 +1083,18 @@ def test_is_large_head_layer_requires_global_attention(scope):
     assert impl._is_large_head_layer() is False
 
 
-def test_strategy_prefers_full_pa_then_fa4_then_pa(scope):
+def test_strategy_prefers_full_fa4_then_fa4_then_pa(scope):
     impl = _load_impl(scope)()
     impl.head_size = 512
     impl.sliding_window = None
     impl.vllm_config = SimpleNamespace()
 
+    scope["fa4_available"].return_value = True
     scope["in_full_cudagraph_mode"].return_value = True
+    assert impl._strategy(_metadata(large_head_strategy="fa4")) == "fa4"
+    assert impl._strategy(_metadata(large_head_strategy="pa")) == "pa"
+
+    scope["fa4_available"].return_value = False
     assert impl._strategy(_metadata(large_head_strategy="fa4")) == "pa"
 
     scope["in_full_cudagraph_mode"].return_value = False
@@ -725,6 +1126,23 @@ def test_eager_pa_tables_rebuilds_decode_lengths_without_expanding(scope):
     assert tables is block_table
     assert context_lens.dtype == torch.int32
     assert context_lens.tolist() == [5, 6]
+    scope["expand_pa_per_token_rows"].assert_not_called()
+
+
+def test_eager_pa_tables_rebuilds_padded_decode_lengths_without_expanding(scope):
+    impl = _load_impl(scope)()
+    block_table = torch.zeros((4, 4), dtype=torch.int32)
+    metadata = _metadata(
+        block_tables=block_table,
+        actual_seq_lengths_q=[1, 2, 3, 3],
+        seq_lens_list=[5, 6, 7, 0],
+        pa_rows_expanded=True,
+    )
+
+    tables, context_lens = impl._eager_pa_tables(metadata)
+
+    assert tables is block_table
+    assert context_lens.tolist() == [5, 6, 7, 0]
     scope["expand_pa_per_token_rows"].assert_not_called()
 
 
@@ -774,7 +1192,6 @@ def _fa4_impl(scope):
     impl.scale = 0.125
     impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096))
     impl._fa4_kv_caches = Mock(return_value=("k", "v"))
-    impl._fa4_scheduler_metadata = Mock(return_value="scheduler")
     impl.full_graph_pa = Mock(return_value="pa-output")
     return impl
 
@@ -786,7 +1203,7 @@ def _fa4_capture_metadata(**overrides):
         "fa4_seqused_k": torch.tensor([3, 4], dtype=torch.int32),
         "fa4_cu_seqlens_q": torch.tensor([0, 1, 2], dtype=torch.int32),
         "fa4_max_qlen": 1,
-        "fa4_scheduler_metadata": "scheduler",
+        "fa4_max_seqlen_k": 4096,
         "pa_block_tables": torch.zeros((2, 4), dtype=torch.int32),
         "pa_seq_lens": torch.tensor([3, 4], dtype=torch.int32),
     }
@@ -794,46 +1211,34 @@ def _fa4_capture_metadata(**overrides):
     return _metadata(**values)
 
 
-def test_full_graph_fa4_falls_back_to_pa_on_buffer_miss(scope):
-    scope["lookup_fa4_graph_buffers"].return_value = None
+def test_full_graph_fa4_runs_the_capture_time_buffers_inline(scope):
     impl = _fa4_impl(scope)
     metadata = _fa4_capture_metadata()
     query = torch.zeros((2, 8, 512), dtype=torch.float16)
+    output = torch.zeros((2, 8, 512), dtype=torch.float16)
 
-    assert impl.full_graph_fa4(query, metadata, "out") == "pa-output"
-    impl.full_graph_pa.assert_called_once_with(query, metadata, "out")
+    assert impl.full_graph_fa4(query, metadata, output) is output
+
+    # No graph task: the kernel keeps the capture-time pointers, and refreshing
+    # those buffers is what re-binds the step.
     scope["register_task"].assert_not_called()
-
-
-def test_full_graph_fa4_binds_precreated_buffers(scope):
-    buffers = SimpleNamespace(cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32))
-    scope["lookup_fa4_graph_buffers"].return_value = buffers
-    impl = _fa4_impl(scope)
-    metadata = _fa4_capture_metadata()
-    query = torch.zeros((2, 8, 512), dtype=torch.float16)
-
-    impl.full_graph_fa4(query, metadata, "out")
-
-    task, kwargs, provider = scope["register_task"].call_args.args
-    assert task is scope["fa4_varlen_paged_attention"]
-    assert kwargs["cu_seqlens_q"] is buffers.cu_seqlens_q
+    impl.full_graph_pa.assert_not_called()
+    kwargs = scope["fa4_varlen_paged_attention"].call_args.kwargs
+    assert kwargs["block_table"] is metadata.fa4_block_table
+    assert kwargs["seqused_k"] is metadata.fa4_seqused_k
+    assert kwargs["cu_seqlens_q"] is metadata.fa4_cu_seqlens_q
+    assert kwargs["max_seqlen_q"] == 1
     assert kwargs["max_seqlen_k"] == 4096
-    assert kwargs["scheduler_metadata"] == "scheduler"
-    assert provider.layer_name == "layer"
-
-
-def test_full_graph_fa4_miss_without_pa_view_fails_fast(scope):
-    scope["lookup_fa4_graph_buffers"].return_value = None
-    impl = _fa4_impl(scope)
-    metadata = _fa4_capture_metadata(pa_block_tables=None, pa_seq_lens=None)
-
-    with pytest.raises(RuntimeError, match="no pre-created graph buffers"):
-        impl.full_graph_fa4(torch.zeros((2, 8, 512), dtype=torch.float16), metadata)
+    # FA4 takes (total_q, nheads, headdim), so the packed vLLM tensors are viewed.
+    assert kwargs["query"].shape == (2, 8, 512)
+    assert kwargs["out"].shape == (2, 8, 512)
+    assert kwargs["out"].data_ptr() == output.data_ptr()
+    assert kwargs["causal"] is True
 
 
 def test_forward_paged_attention_dispatches_on_strategy(scope):
     impl = _load_impl(scope)()
-    metadata = _metadata()
+    metadata = _metadata(fa4_static_view=True)
     impl._strategy = Mock(return_value="fa4")
     impl.full_graph_fa4 = Mock(return_value="full-fa4")
     impl.eager_fa4 = Mock(return_value="eager-fa4")
@@ -841,9 +1246,13 @@ def test_forward_paged_attention_dispatches_on_strategy(scope):
     impl.eager_pa = Mock(return_value="eager-pa")
     context = scope["_EXTRA_CTX"]
 
-    context.capturing = True
-    assert impl.forward_paged_attention("query", metadata, "out") == "full-fa4"
+    # The static capture buffers drive the FA4 choice, not the capturing flag:
+    # the aclgraph warm-up pass runs with capturing=False but must stay on the
+    # capture-time per-token buffers.
     context.capturing = False
+    assert impl.forward_paged_attention("query", metadata, "out") == "full-fa4"
+    metadata.fa4_static_view = False
+    context.capturing = True
     assert impl.forward_paged_attention("query", metadata, "out") == "eager-fa4"
 
     impl._strategy.return_value = "pa"
@@ -875,10 +1284,39 @@ def test_forward_fused_infer_attention_keeps_512_out_of_shared_fia(scope):
     assert impl.forward_fused_infer_attention("q", "k", "v", metadata, "out") == "full-pa"
 
     impl._strategy.return_value = "fa4"
-    context.capturing = False
+    metadata.fa4_static_view = False
     assert impl.forward_fused_infer_attention("q", "k", "v", metadata, "out") == "eager-fa4"
-    context.capturing = True
+    metadata.fa4_static_view = True
     assert impl.forward_fused_infer_attention("q", "k", "v", metadata, "out") == "full-fa4"
 
     impl._strategy.return_value = None
     assert impl.forward_fused_infer_attention("q", "k", "v", metadata, "out") == "base-fia"
+
+
+def test_eager_fa4_rebuilds_seqused_k_from_cpu_lengths(scope):
+    impl = _fa4_impl(scope)
+    block_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 4, 63], dtype=torch.int32)
+    metadata = _metadata(
+        fa4_static_view=False,
+        fa4_block_table=block_table,
+        fa4_seqused_k=None,
+        fa4_cu_seqlens_q=cu_seqlens_q,
+        fa4_max_qlen=59,
+        fa4_max_seqlen_k=0,
+        seq_lens_list=[64, 59],
+    )
+    query = torch.zeros((63, 8, 512), dtype=torch.float16)
+    output = torch.zeros((63, 8, 512), dtype=torch.float16)
+
+    assert impl.eager_fa4(query, metadata, output) is output
+
+    kwargs = scope["fa4_varlen_paged_attention"].call_args.kwargs
+    assert kwargs["block_table"] is block_table
+    assert kwargs["cu_seqlens_q"] is cu_seqlens_q
+    assert kwargs["seqused_k"].tolist() == [64, 59]
+    assert kwargs["max_seqlen_q"] == 59
+    assert kwargs["max_seqlen_k"] == 64
+    assert kwargs["query"].shape == (63, 8, 512)
+    assert kwargs["out"].shape == (63, 8, 512)
+    assert kwargs["causal"] is True

@@ -16,7 +16,7 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 
 Gemma4 supports both eager execution and ACLGraph execution on Atlas A2, Atlas A3, and 950PR&950DT Products. For graph execution, `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, while `PIECEWISE` is also supported. MXFP4 quantization is supported on 950PR&950DT Products.
 
-Speculative decoding with the Gemma4 MTP draft requires the opt-in large-head paged-verify backend. Enable it with `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'`. The backend uses expanded PagedAttention in `FULL` cudagraph mode and flash-attention-npu v4 in the other graph modes; set `"backend": "pa"` to keep the PagedAttention fallback when flash-attention-npu v4 is not installed. See [Additional Configuration](../configuration/additional_config.md) for the full option list.
+Speculative decoding with the Gemma4 MTP draft requires the opt-in large-head paged-verify backend. Enable it with `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'`. The backend uses flash-attention-npu v4 for `FULL` cudagraph capture/replay and eager prefill/mixed steps, and in the other graph modes; single-query decode steps and the fallback keep expanded PagedAttention. Set `"backend": "pa"` to use the PagedAttention path for every step when flash-attention-npu v4 is not installed. See [Additional Configuration](../configuration/additional_config.md) for the full option list.
 
 ## 3 Prerequisites
 
@@ -344,7 +344,7 @@ Recommended tuning order:
 | Tensor parallelism | `--tensor-parallel-size` | Splits model computation across multiple NPUs. | Adjust according to model size and available devices. |
 | Expert parallelism | `--enable-expert-parallel` | Distributes experts for MoE variants. | Enable only for MoE deployment plans that use EP. |
 | MXFP4 quantization | `--quantization ascend` | Reduces weight and activation memory and uses Ascend MXFP4 operators. | Required for the MXFP4 checkpoints; omit it for BF16 weights. |
-| Large-head MTP paged verify | `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` | Enables Gemma4 MTP speculative decoding on head_dim=512 verify layers. | FULL cudagraph uses expanded PagedAttention; other graph modes use flash-attention-npu v4. Validated on Atlas A2/A3 with FULL cudagraph; 950PR&950DT is not enabled by this option yet. |
+| Large-head MTP paged verify | `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` | Enables Gemma4 MTP speculative decoding on head_dim=512 verify layers. | FULL cudagraph capture/replay and eager prefill/mixed steps use flash-attention-npu v4; single-query decode steps and the fallback use expanded PagedAttention; other graph modes use flash-attention-npu v4. Validated on Atlas A2/A3 with FULL cudagraph; 950PR&950DT is not enabled by this option yet. |
 
 ## 10 FAQ
 

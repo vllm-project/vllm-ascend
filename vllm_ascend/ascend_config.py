@@ -682,8 +682,11 @@ class ExpertOffloadConfig:
 class LargeHeadPagedVerifyConfig:
     """Opt-in paged verify for head_dim=512 MTP layers.
 
-    FULL cudagraph mode keeps the stock PagedAttention path with per-token row
-    expansion; the other graph modes use flash-attention-npu v4.
+    FULL cudagraph capture/replay and eager prefill/mixed steps run
+    flash-attention-npu v4; single-query decode steps keep the stock
+    PagedAttention expansion, which ``backend="pa"`` (or a missing v4 install)
+    uses for every step instead. The other graph modes and eager steps use the
+    v4 varlen path.
     """
 
     enabled: bool = False

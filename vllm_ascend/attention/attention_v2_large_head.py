@@ -14,13 +14,25 @@ specialized there, so this module provides a dedicated backend that
 
 Two strategies serve the group, chosen per step by the metadata builder:
 
-* FULL cudagraph: capture the stock PagedAttention op over a one-query-per-row
-  view of the metadata (``expand_pa_per_token_rows``). Replay re-binds the
-  expanded block table and context lengths.
-* Other graph modes: flash-attention-npu v4 varlen paged attention. Replay
-  re-binds the block table, ``seqused_k`` and ``cu_seqlens_q``.
+* FULL cudagraph verify/prefill captures and their replays: flash-attention-npu
+  v4 over a one-query-per-row paged view. Token-keyed capture buckets are not
+  always verify-shaped (4-token: 4x1, 8-token: 8x1, 16-token: 8x2), but the
+  captured graph still runs the one-query-per-row kernel over the whole bucket,
+  so every capture bucket binds the per-token ``page_table``/``seqused_k``
+  buffers, and every replay refreshes their contents in place before the graph
+  replays.
+* FULL cudagraph steps that miss those buffers (e.g. prefill or mixed batches
+  larger than the largest token-keyed bucket, which run eagerly): the same v4
+  kernel over the step's per-request block table and cumulative query lengths,
+  using tensors allocated for that step.
+* FULL cudagraph single-query decode steps (draft decode graphs), and any step
+  without flash-attention-npu v4: the stock PagedAttention op over the same
+  one-query-per-row view. Replay re-binds the expanded block table and context
+  lengths through the graph tasks.
+* Other graph modes and eager: flash-attention-npu v4 varlen paged attention.
+  Replay re-binds the block table, ``seqused_k`` and ``cu_seqlens_q``.
 
-Geometries that neither strategy can serve (pure prefill, mixed prefill/decode,
+Geometries that no strategy can serve (pure prefill outside FULL mode,
 non-causal steps) keep an empty strategy and fall through to the base backend,
 which owns the head_dim=512 prefill helper.
 """
@@ -44,8 +56,8 @@ from vllm_ascend.attention.flash_attention_v4 import (
     fa4_available,
     fa4_varlen_paged_attention,
     get_fa4_graph_buffers,
-    get_fa4_scheduler_metadata,
     lookup_fa4_graph_buffers,
+    update_fa4_graph_buffers,
 )
 from vllm_ascend.attention.utils import (
     FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE,
@@ -56,9 +68,27 @@ from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
     register_task,
 )
+from vllm_ascend.logger import init_logger_ascend
+
+logger = init_logger_ascend(__name__)
 
 LARGE_HEAD_STRATEGY_PA = "pa"
 LARGE_HEAD_STRATEGY_FA4 = "fa4"
+# Strategy/capture combinations already reported, so the log stays one line per
+# decision instead of one line per step.
+_LOGGED_STRATEGIES: set[tuple[str, bool]] = set()
+
+
+def _log_strategy(strategy: str, for_capture: bool) -> None:
+    key = (strategy, for_capture)
+    if key in _LOGGED_STRATEGIES:
+        return
+    _LOGGED_STRATEGIES.add(key)
+    logger.info(
+        "large-head head_dim=512 attention: strategy=%s capture=%s",
+        strategy or "base-backend",
+        for_capture,
+    )
 
 
 @dataclass
@@ -85,8 +115,11 @@ class AscendLargeHeadMetadata(AscendMetadata):
     fa4_seqused_k: torch.Tensor | None = None
     fa4_cu_seqlens_q: torch.Tensor | None = None
     fa4_max_qlen: int = 1
-    # Built once at capture time, outside the capture stream.
-    fa4_scheduler_metadata: torch.Tensor | None = None
+    # True when the per-token FA4 tensors are the capture-time buffers that the
+    # replay must refresh in place, instead of per-step tensors.
+    fa4_static_view: bool = False
+    # KV-length upper bound frozen into the captured launch.
+    fa4_max_seqlen_k: int = 0
 
 
 def _pa_graph_tables(metadata) -> tuple[torch.Tensor, torch.Tensor]:
@@ -237,20 +270,10 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
     def _use_fa4(self) -> bool:
         # Imported lazily: ascend_config pulls in the vLLM config graph.
-        from vllm.config import CUDAGraphMode
         from vllm_ascend.ascend_config import get_ascend_config
 
         config = get_ascend_config().large_head_paged_verify_config
         if config.backend == "pa":
-            return False
-        mode = getattr(
-            getattr(self.vllm_config, "compilation_config", None),
-            "cudagraph_mode",
-            None,
-        )
-        if mode is not None and mode != CUDAGraphMode.NONE:
-            # FA4's runtime tiling kernel does stream-bound work that cannot be
-            # captured, so every graph mode keeps the large-head group on PA.
             return False
         available = fa4_available()
         if config.backend == "fa4" and not available:
@@ -286,14 +309,141 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         verify_len = self._verify_len()
         return query_len == 1 or (verify_len is not None and query_len == verify_len)
 
+    def _is_single_query_decode(self, metadata: AscendLargeHeadMetadata) -> bool:
+        """True for one-token-per-request decode steps (draft decode graphs).
+
+        A partially filled graph batch repeats the last cumulative query end
+        for its padded rows, so those rows carry zero-length queries; the step
+        is still one query per request row.
+        """
+        if getattr(metadata, "num_prefills", 0) > 0:
+            return False
+        query_lens = _query_lengths(metadata.actual_seq_lengths_q)
+        return bool(query_lens) and max(query_lens) == 1
+
+    def _full_fa4_eligible(self, metadata: AscendLargeHeadMetadata, *, for_capture: bool) -> bool:
+        """Whether a FULL step should bind the per-token FA4 buffers.
+
+        Token-keyed FULL capture buckets are not always verify-shaped (4-token:
+        4x1, 8-token: 8x1, 16-token: 8x2), but the captured graph still runs the
+        one-query-per-row kernel over the whole bucket, which is exactly what a
+        replay into that bucket presents, so every causal decode-like capture
+        binds FA4. Replays refresh those buffers for verify-width decode and
+        prefill steps; single-query decode steps (draft decode graphs) keep PA,
+        because their context lengths are rebuilt per draft step outside this
+        builder.
+        """
+        if not metadata.causal or metadata.block_tables is None:
+            return False
+        if for_capture:
+            return True
+        return not self._is_single_query_decode(metadata)
+
+    def _fa4_geometry(self, page_table: torch.Tensor) -> dict[str, Any]:
+        """The capture geometry of the per-token FA4 view."""
+        return {
+            "device": page_table.device,
+            "capture_size": page_table.shape[0],
+            "max_qlen": 1,
+            "num_heads": self.model_config.get_num_attention_heads(self.vllm_config.parallel_config),
+            "num_kv_heads": self.model_config.get_num_kv_heads(self.vllm_config.parallel_config),
+            "head_dim": self.kv_cache_spec.head_size,
+            "block_table_width": page_table.shape[1],
+            "dtype": self.model_config.dtype,
+            # The capture-time tiling data freezes the maximum KV length, so it
+            # is built for the largest length any replay can present.
+            "max_seqlen_k": self.vllm_config.model_config.max_model_len,
+        }
+
+    def _attach_fa4_full(self, metadata: AscendLargeHeadMetadata, *, for_capture: bool) -> bool:
+        """Bind a FULL step to the per-token FA4 paged view.
+
+        The v4 kernel stores the ``page_table``/``seqused_k``/``cu_seqlens_q``
+        device pointers in the captured launch, so a replay can only observe new
+        values through those same buffers. The step's one-query-per-row view is
+        therefore copied into the capture-time buffers here, on the step's own
+        stream and before the graph replays. ``cu_seqlens_q`` stays constant:
+        every row carries exactly one query.
+
+        Returns ``False`` when no capture-time buffer matches this geometry.
+        A captured graph always replays into a bucket it captured, so a miss is
+        an eager step: the caller then binds the step's own per-request tensors
+        (``_attach_fa4_eager``) instead of keeping the PagedAttention strategy.
+        """
+        if not expand_pa_per_token_rows(metadata):
+            raise RuntimeError(
+                "The FULL large-head FA4 capture needs one query per row, but the metadata "
+                f"layout could not be expanded (actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
+                f"seq_lens_list={metadata.seq_lens_list})."
+            )
+        page_table = metadata.pa_block_tables
+        assert page_table is not None, "expand_pa_per_token_rows() must fill the expanded view"
+        assert metadata.pa_seq_lens is not None, "expand_pa_per_token_rows() must fill the context lengths"
+        # Padding rows of a partially filled bucket can carry a zero context
+        # length; clamp without mutating the source tensor.
+        seqused_k = metadata.pa_seq_lens.to(device=page_table.device, dtype=torch.int32).clamp(min=1)
+        geometry = self._fa4_geometry(page_table)
+        if for_capture:
+            buffers = get_fa4_graph_buffers(**geometry)
+        else:
+            buffers = lookup_fa4_graph_buffers(**geometry)
+            if buffers is None:
+                return False
+        update_fa4_graph_buffers(buffers, page_table, seqused_k)
+        metadata.large_head_strategy = LARGE_HEAD_STRATEGY_FA4
+        metadata.b1_pa_graph = False
+        metadata.fa4_block_table = buffers.page_table
+        metadata.fa4_seqused_k = buffers.seqused_k
+        metadata.fa4_cu_seqlens_q = buffers.cu_seqlens_q
+        metadata.fa4_max_qlen = geometry["max_qlen"]
+        metadata.fa4_static_view = True
+        metadata.fa4_max_seqlen_k = buffers.max_seqlen_k
+        return True
+
+    def _attach_fa4_eager(self, metadata: AscendLargeHeadMetadata) -> bool:
+        """Bind an uncaptured FULL step to the v4 kernel with per-step tensors.
+
+        Prefill and mixed batches larger than the largest token-keyed capture
+        bucket run eagerly, so no captured launch holds the v4 buffer pointers:
+        the step can pass its own per-request block table and cumulative query
+        lengths. ``eager_fa4`` rebuilds ``seqused_k`` from the CPU lengths, so
+        only the static per-step geometry is bound here.
+        """
+        actual_seq_lengths_q = metadata.actual_seq_lengths_q
+        block_tables = metadata.block_tables
+        if not actual_seq_lengths_q or block_tables is None:
+            return False
+        device = block_tables.device
+        metadata.large_head_strategy = LARGE_HEAD_STRATEGY_FA4
+        metadata.b1_pa_graph = False
+        # query_start_loc_gpu can be shorter than the padded block-table rows;
+        # the cumulative query list always matches the live request rows.
+        metadata.fa4_block_table = block_tables[: len(actual_seq_lengths_q)]
+        metadata.fa4_seqused_k = None
+        metadata.fa4_cu_seqlens_q = _cumulative_q_lens(actual_seq_lengths_q, device)
+        metadata.fa4_max_qlen = _max_query_len(actual_seq_lengths_q)
+        metadata.fa4_static_view = False
+        metadata.fa4_max_seqlen_k = max(metadata.seq_lens_list, default=0)
+        return True
+
     def _attach_large_head_metadata(self, metadata: AscendLargeHeadMetadata, *, for_capture: bool) -> None:
         if not self._is_large_head():
             return
-        if in_full_cudagraph_mode(self.vllm_config) or for_capture:
-            # Captured graphs (FULL and FULL_DECODE_ONLY alike) go through
-            # full_graph_pa: FA4's runtime tiling kernel is not capturable, and
-            # the decode-only PA op needs one query per row, so re-lay
-            # multi-query steps into the separate PA view.
+        if in_full_cudagraph_mode(self.vllm_config):
+            # Captured FULL graphs cannot rebind a freshly allocated paged view,
+            # so both strategies use one-query-per-row metadata. Every capture
+            # bucket runs the v4 kernel (replays refresh its buffers in place);
+            # eager steps that miss a bucket (prefill or mixed batches larger
+            # than the largest bucket) run the v4 kernel over their per-request
+            # tensors; single-query decode steps keep the stock PagedAttention
+            # op, whose arguments the graph task update can still rebind.
+            if self._use_fa4() and self._full_fa4_eligible(metadata, for_capture=for_capture):
+                if self._attach_fa4_full(metadata, for_capture=for_capture):
+                    _log_strategy(LARGE_HEAD_STRATEGY_FA4, for_capture)
+                    return
+                if not for_capture and self._attach_fa4_eager(metadata):
+                    _log_strategy(LARGE_HEAD_STRATEGY_FA4, for_capture)
+                    return
             metadata.large_head_strategy = LARGE_HEAD_STRATEGY_PA
             metadata.b1_pa_graph = True
             if not expand_pa_per_token_rows(metadata):
@@ -303,6 +453,22 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
                     f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
                     f"seq_lens_list={metadata.seq_lens_list})."
                 )
+            _log_strategy(LARGE_HEAD_STRATEGY_PA, for_capture)
+            return
+
+        if for_capture:
+            # Non-FULL graph captures keep the PagedAttention op: their replay is
+            # driven by the graph task update, which re-binds the expanded view.
+            metadata.large_head_strategy = LARGE_HEAD_STRATEGY_PA
+            metadata.b1_pa_graph = True
+            if not expand_pa_per_token_rows(metadata):
+                raise RuntimeError(
+                    "Captured large-head PA graphs need one query per PA row, but the "
+                    "metadata layout could not be expanded "
+                    f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
+                    f"seq_lens_list={metadata.seq_lens_list})."
+                )
+            _log_strategy(LARGE_HEAD_STRATEGY_PA, for_capture)
             return
 
         if not self._large_head_eligible(metadata):
@@ -324,6 +490,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
                     f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
                     f"seq_lens_list={metadata.seq_lens_list})."
                 )
+            _log_strategy(LARGE_HEAD_STRATEGY_PA, for_capture)
             return
 
         if self._use_fa4():
@@ -340,20 +507,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             # rows; the cumulative query list always matches the rows.
             metadata.fa4_cu_seqlens_q = _cumulative_q_lens(metadata.actual_seq_lengths_q, device)
             metadata.fa4_max_qlen = _max_query_len(metadata.actual_seq_lengths_q)
-            if for_capture:
-                # Must run outside the capture stream; build_for_cudagraph_capture
-                # is called before torch.npu.graph() opens.
-                metadata.fa4_scheduler_metadata = get_fa4_scheduler_metadata(
-                    num_heads=self.model_config.get_num_attention_heads(
-                        self.vllm_config.parallel_config
-                    ),
-                    num_kv_heads=self.model_config.get_num_kv_heads(self.vllm_config.parallel_config),
-                    head_size=self.kv_cache_spec.head_size,
-                    seqused_k=metadata.fa4_seqused_k,
-                    cu_seqlens_q=metadata.fa4_cu_seqlens_q,
-                    max_seqlen_q=metadata.fa4_max_qlen,
-                    max_seqlen_k=max(metadata.seq_lens_list, default=0),
-                )
+            _log_strategy(LARGE_HEAD_STRATEGY_FA4, for_capture)
             return
 
         # backend="pa" rollback (or FA4 unavailable in auto mode): eager PA.
@@ -365,28 +519,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
                 f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
                 f"seq_lens_list={metadata.seq_lens_list})."
             )
-
-    def _prepare_fa4_capture(self, metadata: AscendLargeHeadMetadata) -> None:
-        """Pre-create the FA4 buffers and the PA fallback view outside capture.
-
-        ``full_graph_fa4`` must never allocate or build host tensors while the
-        graph is open. Creating the entry here also lets a key miss (different
-        query-head count, dtype, ...) fall back to ``full_graph_pa`` instead of
-        failing inside the capture stream, so keep the expanded PA view too.
-        """
-        if metadata.large_head_strategy != LARGE_HEAD_STRATEGY_FA4:
-            return
-        expand_pa_per_token_rows(metadata)
-        block_table = metadata.fa4_block_table
-        get_fa4_graph_buffers(
-            device=block_table.device,
-            capture_size=block_table.shape[0],
-            max_qlen=metadata.fa4_max_qlen,
-            num_heads=self.model_config.get_num_attention_heads(self.vllm_config.parallel_config),
-            head_dim=self.kv_cache_spec.head_size,
-            block_table_width=block_table.shape[1],
-            dtype=self.model_config.dtype,
-        )
+        _log_strategy(LARGE_HEAD_STRATEGY_PA, for_capture)
 
     def build(
         self,
@@ -407,14 +540,14 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         common_attn_metadata,
         **kwargs,
     ) -> AscendLargeHeadMetadata:
-        # Bypass the base capture hook and use the same attach path as build(),
-        # but build the static FA4 scheduler metadata here, before capture opens.
+        # Bypass the base capture hook and use the same attach path as build();
+        # the FULL FA4 path creates its capture-time buffers there, before
+        # torch.npu.graph() opens.
         metadata = cast(
             AscendLargeHeadMetadata,
             super().build(0, common_attn_metadata),
         )
         self._attach_large_head_metadata(metadata, for_capture=True)
-        self._prepare_fa4_capture(metadata)
         return metadata
 
     def build_for_graph_capture(
@@ -423,25 +556,10 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
     ) -> AscendLargeHeadMetadata:
         # The base hook calls self.build(), which already attaches the strategy.
-        # Add the FA4 scheduler metadata here, still outside the capture stream.
-        metadata = cast(
+        return cast(
             AscendLargeHeadMetadata,
             super().build_for_graph_capture(common_attn_metadata, attn_state),
         )
-        if metadata.large_head_strategy == LARGE_HEAD_STRATEGY_FA4:
-            metadata.fa4_scheduler_metadata = get_fa4_scheduler_metadata(
-                num_heads=self.model_config.get_num_attention_heads(
-                    self.vllm_config.parallel_config
-                ),
-                num_kv_heads=self.model_config.get_num_kv_heads(self.vllm_config.parallel_config),
-                head_size=self.kv_cache_spec.head_size,
-                seqused_k=metadata.fa4_seqused_k,
-                cu_seqlens_q=metadata.fa4_cu_seqlens_q,
-                max_seqlen_q=metadata.fa4_max_qlen,
-                max_seqlen_k=max(metadata.seq_lens_list, default=0),
-            )
-            self._prepare_fa4_capture(metadata)
-        return metadata
 
 
 class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
@@ -453,11 +571,13 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
     def _strategy(self, attn_metadata) -> str | None:
         if not self._is_large_head_layer():
             return None
-        if in_full_cudagraph_mode(self.vllm_config):
-            return LARGE_HEAD_STRATEGY_PA
         strategy = getattr(attn_metadata, "large_head_strategy", "")
         if strategy == LARGE_HEAD_STRATEGY_FA4 and fa4_available():
             return LARGE_HEAD_STRATEGY_FA4
+        if in_full_cudagraph_mode(self.vllm_config):
+            # FULL captures refresh the FA4 buffers in the metadata builder, so a
+            # step that was not attached to them must stay on PagedAttention.
+            return LARGE_HEAD_STRATEGY_PA
         if strategy == LARGE_HEAD_STRATEGY_PA:
             return LARGE_HEAD_STRATEGY_PA
         if getattr(attn_metadata, "num_decodes", 0) > 0:
@@ -469,10 +589,11 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
     def _eager_pa_tables(self, metadata: AscendLargeHeadMetadata) -> tuple[torch.Tensor, torch.Tensor]:
         """PA inputs for an eager step, refreshed from the live CPU lengths."""
         query_lens = _query_lengths(metadata.actual_seq_lengths_q)
-        if query_lens and all(q == 1 for q in query_lens):
-            # Decode steps keep one query per request: ``pa_seq_lens`` would
-            # alias the device ``seq_lens`` tensor, which the draft speculator
-            # does not refresh after capture, so rebuild from the CPU list.
+        if query_lens and max(query_lens) <= 1:
+            # Decode steps keep one query per request (padded rows carry a
+            # zero-length query): ``pa_seq_lens`` would alias the device
+            # ``seq_lens`` tensor, which the draft speculator does not refresh
+            # after capture, so rebuild from the CPU list.
             return metadata.block_tables, torch.tensor(
                 metadata.seq_lens_list, dtype=torch.int32, device=metadata.block_tables.device
             )
@@ -493,6 +614,12 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
             value_cache = value_cache.transpose(1, 2)
         return key_cache, value_cache
 
+    def _fa4_qo_views(self, query: torch.Tensor, output: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """FA4 takes (total_q, num_heads, head_dim); vLLM passes packed 2-D."""
+        q = query.view(-1, self.num_heads, self.head_size)
+        out = None if output is None else output.view(-1, self.num_heads, self.head_size)
+        return q, out
+
     def forward_paged_attention(
         self,
         query: torch.Tensor,
@@ -502,7 +629,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
         metadata = cast(AscendLargeHeadMetadata, attn_metadata)
         strategy = self._strategy(metadata)
         if strategy == LARGE_HEAD_STRATEGY_FA4:
-            if _EXTRA_CTX.capturing:
+            if metadata.fa4_static_view:
                 return self.full_graph_fa4(query, metadata, output)
             return self.eager_fa4(query, metadata, output)
         if strategy == LARGE_HEAD_STRATEGY_PA:
@@ -523,7 +650,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
         metadata = cast(AscendLargeHeadMetadata, attn_metadata)
         strategy = self._strategy(metadata)
         if strategy == LARGE_HEAD_STRATEGY_FA4:
-            if _EXTRA_CTX.capturing:
+            if metadata.fa4_static_view:
                 return self.full_graph_fa4(query, metadata, output)
             return self.eager_fa4(query, metadata, output)
         if strategy == LARGE_HEAD_STRATEGY_PA:
@@ -599,61 +726,35 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
         )
         return output
 
-    def _fa4_scheduler_metadata(self, metadata: AscendLargeHeadMetadata) -> torch.Tensor:
-        scheduler_metadata = metadata.fa4_scheduler_metadata
-        if scheduler_metadata is None:
-            raise RuntimeError(
-                "The large-head FA4 capture has no scheduler metadata; the metadata builder must "
-                "build it in build_for_cudagraph_capture() before torch.npu.graph() opens."
-            )
-        return scheduler_metadata
-
     def full_graph_fa4(
         self,
         query: torch.Tensor,
         attn_metadata: AscendLargeHeadMetadata,
         output: torch.Tensor | None = None,
     ):
-        """Capture the large-head group through flash-attention-npu v4."""
-        block_table, seqused_k, _ = _fa4_graph_tensors(attn_metadata, self._layer_name)
-        buffers = lookup_fa4_graph_buffers(
-            device=query.device,
-            capture_size=block_table.shape[0],
-            max_qlen=attn_metadata.fa4_max_qlen,
-            num_heads=self.num_heads,
-            head_dim=self.head_size,
-            block_table_width=block_table.shape[1],
-            dtype=query.dtype,
-        )
-        if buffers is None:
-            if attn_metadata.pa_block_tables is None or attn_metadata.pa_seq_lens is None:
-                raise RuntimeError(
-                    "The large-head FA4 capture has no pre-created graph buffers for "
-                    f"layer {self._layer_name!r} and no expanded PA fallback view. The "
-                    "metadata builder must call get_fa4_graph_buffers() and "
-                    "expand_pa_per_token_rows() before torch.npu.graph() opens."
-                )
-            return self.full_graph_pa(query, attn_metadata, output)
+        """Capture the large-head group through flash-attention-npu v4.
+
+        The per-token ``page_table``/``seqused_k`` buffers are the ones the
+        metadata builder refreshed for this step, so the captured launch reads
+        the step's values through the same addresses at replay. No graph task is
+        registered: the kernel cannot take new pointers from a task update, and
+        refreshing the buffers is what rebinds the step.
+        """
+        block_table, seqused_k, cu_seqlens_q = _fa4_graph_tensors(attn_metadata, self._layer_name)
         key_cache, value_cache = self._fa4_kv_caches()
-        register_task(
-            fa4_varlen_paged_attention,
-            {
-                "query": query,
-                "key_cache": key_cache,
-                "value_cache": value_cache,
-                "block_table": block_table,
-                "seqused_k": seqused_k,
-                "cu_seqlens_q": buffers.cu_seqlens_q,
-                "max_seqlen_q": attn_metadata.fa4_max_qlen,
-                # Static upper bound: the captured graph must stay valid as
-                # context lengths grow, and a device-side max would sync.
-                "max_seqlen_k": self.vllm_config.model_config.max_model_len,
-                "out": output,
-                "softmax_scale": self.scale,
-                "causal": True,
-                "scheduler_metadata": self._fa4_scheduler_metadata(attn_metadata),
-            },
-            LargeHeadFa4ParamProvider(self._layer_name),
+        query_view, out_view = self._fa4_qo_views(query, output)
+        fa4_varlen_paged_attention(
+            query=query_view,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=block_table,
+            seqused_k=seqused_k,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=attn_metadata.fa4_max_qlen,
+            max_seqlen_k=attn_metadata.fa4_max_seqlen_k,
+            out=out_view,
+            softmax_scale=self.scale,
+            causal=True,
         )
         return output
 
@@ -673,8 +774,9 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
             )
         seqused_k = torch.tensor(attn_metadata.seq_lens_list, dtype=torch.int32, device=query.device)
         key_cache, value_cache = self._fa4_kv_caches()
-        return fa4_varlen_paged_attention(
-            query=query,
+        query_view, out_view = self._fa4_qo_views(query, output)
+        fa4_varlen_paged_attention(
+            query=query_view,
             key_cache=key_cache,
             value_cache=value_cache,
             block_table=block_table,
@@ -682,11 +784,11 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=attn_metadata.fa4_max_qlen,
             max_seqlen_k=max(attn_metadata.seq_lens_list, default=0),
-            out=output,
+            out=out_view,
             softmax_scale=self.scale,
             causal=True,
-            scheduler_metadata=attn_metadata.fa4_scheduler_metadata,
         )
+        return output
 
 
 class AscendLargeHeadAttentionBackend(AscendAttentionBackend):

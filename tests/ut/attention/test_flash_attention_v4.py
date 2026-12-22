@@ -16,30 +16,20 @@ import pytest
 import torch
 
 MODULE_PATH = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/flash_attention_v4.py"
-CTX_MODULE = "vllm_ascend.ascend_forward_context"
 FA4_MODULE_NAME = "flash_attn_npu_4"
 
 
 @pytest.fixture()
 def fa4(monkeypatch):
-    package = types.ModuleType("vllm_ascend")
-    package.__path__ = []
-    ctx_module = types.ModuleType(CTX_MODULE)
-    ctx_module._EXTRA_CTX = types.SimpleNamespace(capturing=False)
-    monkeypatch.setitem(sys.modules, "vllm_ascend", package)
-    monkeypatch.setitem(sys.modules, CTX_MODULE, ctx_module)
-
     spec = importlib.util.spec_from_file_location("fa4_adapter_under_test", MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
+    # Register before executing: dataclasses resolves the owning module through
+    # sys.modules while it processes the string annotations of the module.
+    monkeypatch.setitem(sys.modules, "fa4_adapter_under_test", module)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "_FA4_MODULE", None)
     monkeypatch.setattr(module, "_FA4_AVAILABLE", None)
     return module
-
-
-@pytest.fixture()
-def ctx(fa4):
-    return sys.modules[CTX_MODULE]._EXTRA_CTX
 
 
 def test_fa4_available_false_when_package_missing(fa4, monkeypatch):
@@ -71,9 +61,11 @@ def _geometry(**overrides):
         "capture_size": 2,
         "max_qlen": 3,
         "num_heads": 8,
+        "num_kv_heads": 2,
         "head_dim": 512,
         "block_table_width": 4,
         "dtype": torch.float16,
+        "max_seqlen_k": 4096,
     }
     geometry.update(overrides)
     return geometry
@@ -124,56 +116,6 @@ def test_lookup_returns_precreated_buffers(fa4):
     assert fa4.lookup_fa4_graph_buffers(**_geometry()) is created
 
 
-def _scheduler_args():
-    return {
-        "num_heads": 8,
-        "num_kv_heads": 2,
-        "head_size": 512,
-        "seqused_k": torch.tensor([3, 4], dtype=torch.int32),
-        "cu_seqlens_q": torch.tensor([0, 1, 2], dtype=torch.int32),
-        "max_seqlen_q": 1,
-        "max_seqlen_k": 9,
-    }
-
-
-def test_scheduler_metadata_rejects_capture_context(fa4, ctx, monkeypatch):
-    monkeypatch.setattr(ctx, "capturing", True)
-
-    with pytest.raises(RuntimeError, match="outside the capture stream"):
-        fa4.get_fa4_scheduler_metadata(**_scheduler_args())
-
-
-def test_scheduler_metadata_forwards_host_lengths(fa4, ctx, monkeypatch):
-    monkeypatch.setattr(ctx, "capturing", False)
-    fake_fa4 = types.SimpleNamespace(get_scheduler_metadata=Mock(return_value="metadata"))
-    monkeypatch.setattr(fa4, "_load_fa4", lambda: fake_fa4)
-
-    result = fa4.get_fa4_scheduler_metadata(**_scheduler_args())
-
-    assert result == "metadata"
-    kwargs = fake_fa4.get_scheduler_metadata.call_args.kwargs
-    assert kwargs["nheads"] == 8
-    assert kwargs["nheads_kv"] == 2
-    assert kwargs["headdim"] == 512
-    assert kwargs["num_splits"] == 1
-    assert kwargs["max_seqlen_q"] == 1
-    assert kwargs["max_seqlen_k"] == 9
-    assert kwargs["causal"] is True
-
-
-def test_scheduler_metadata_allows_missing_forward_context(fa4, monkeypatch):
-    class _NoForwardContext:
-        @property
-        def capturing(self):
-            raise AssertionError("Forward context is not set")
-
-    monkeypatch.setattr(fa4, "_EXTRA_CTX", _NoForwardContext())
-    fake_fa4 = types.SimpleNamespace(get_scheduler_metadata=Mock(return_value="metadata"))
-    monkeypatch.setattr(fa4, "_load_fa4", lambda: fake_fa4)
-
-    assert fa4.get_fa4_scheduler_metadata(**_scheduler_args()) == "metadata"
-
-
 def test_varlen_op_forwards_paged_arguments(fa4, monkeypatch):
     op_result = torch.ones((2, 8, 512), dtype=torch.float16)
     fake_fa4 = types.SimpleNamespace(flash_attn_varlen_func=Mock(return_value=op_result))
@@ -195,7 +137,6 @@ def test_varlen_op_forwards_paged_arguments(fa4, monkeypatch):
         max_seqlen_k=7,
         out=out,
         softmax_scale=0.125,
-        scheduler_metadata="metadata",
     )
 
     assert result is out
@@ -207,5 +148,5 @@ def test_varlen_op_forwards_paged_arguments(fa4, monkeypatch):
     assert kwargs["page_table"] is block_table
     assert kwargs["causal"] is True
     assert kwargs["num_splits"] == 1
-    assert kwargs["scheduler_metadata"] == "metadata"
+    assert kwargs["scheduler_metadata"] is None
     assert "out" not in kwargs
