@@ -1497,6 +1497,7 @@ def test_routed_experts_forward_impl_keeps_publishing_when_a_peer_can_send_adapt
     routed_experts.enable_npugraph_ex_static_kernel = False
     routed_experts.router = SimpleNamespace(
         _select_experts=MagicMock(return_value=(torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int64))),
+        eplb_state=None,
     )
     routed_experts.moe_config = SimpleNamespace(num_experts=3, ep_rank=0, ep_size=2, is_sequence_parallel=False)
     routed_experts._expert_map = None
@@ -1587,6 +1588,7 @@ def test_routed_experts_forward_impl_publishes_lora_context_only_for_active_batc
     routed_experts.enable_npugraph_ex_static_kernel = False
     routed_experts.router = SimpleNamespace(
         _select_experts=MagicMock(return_value=(torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int64))),
+        eplb_state=None,
     )
     routed_experts.moe_config = SimpleNamespace(num_experts=3, ep_rank=0, ep_size=1, is_sequence_parallel=False)
     routed_experts._expert_map = None
