@@ -149,7 +149,8 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
           2. If TP > 1, split along token dim and select current TP rank's slice.
           3. Save splits for later all-gather in finalize.
 
-        Skips if `replace_allreduce` is True.
+        With `replace_allreduce`, the model has already sharded the inputs.
+        Only the per-token LoRA mapping still needs to be sharded.
 
         Returns:
             MoEPrepareOutput where `mc2_mask` is None for All2All path.
@@ -157,7 +158,18 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         self.replace_allreduce = replace_allreduce
 
         padded_hidden_states_shape = hidden_states.shape
-        if not self.replace_allreduce:
+        if self.replace_allreduce:
+            if self.lora_context is not None:
+                # SP pads to equal TP shards. Punica still holds the full mapping for this DP rank.
+                num_tokens = self.lora_context.punica_wrapper.token_lora_indices.numel()
+                prepare_lora_indices(
+                    self.lora_context,
+                    num_tokens=num_tokens,
+                    pad_size=hidden_states.shape[0] * self.tp_size - num_tokens,
+                    tp_size=self.tp_size,
+                    tp_rank=self.tp_rank,
+                )
+        else:
             self.num_tokens, _ = hidden_states.shape
             pad_size = self.tp_size - self.num_tokens  # Pad to TP size (cyclic)
             if self.lora_context is not None:
