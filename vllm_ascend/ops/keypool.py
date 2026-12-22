@@ -44,6 +44,16 @@ class KeyPoolOp(ABC):
         self.compress_ape = compress_ape
         self.k_norm = k_norm
 
+    def update_parameters(self, *, compress_gate: torch.Tensor, compress_ape: torch.Tensor) -> None:
+        """Refresh cached parameter references from the owning module.
+
+        The offloader may temporarily replace parameters via functional_call,
+        so reading them from the owning module at execution/refit time avoids
+        retaining stale CPU or unloaded parameter objects.
+        """
+        self.compress_gate = compress_gate
+        self.compress_ape = compress_ape
+
     @abstractmethod
     def bind_ops(
         self,
@@ -114,13 +124,19 @@ class CANNKeyPoolOp(KeyPoolOp):
             return
         key = self.wk_weights_proj.weight[: self.head_dim].detach()
         gate = self.compress_gate.detach()
-        if key.dtype == gate.dtype and key.shape == gate.shape:
-            if self._kg_weight is None:
-                self._kg_weight = torch.cat((key, gate), dim=0)
-            else:
-                # Preserve the address used by captured graphs on refit.
-                self._kg_weight[: self.head_dim].copy_(key)
-                self._kg_weight[self.head_dim :].copy_(gate)
+        if key.dtype != gate.dtype or key.shape != gate.shape:
+            if self._kg_weight is not None:
+                raise RuntimeError(
+                    "Cannot refit packed KeyPool weights: key/gate dtype or shape changed "
+                    f"(key={key.dtype}{tuple(key.shape)}, gate={gate.dtype}{tuple(gate.shape)})."
+                )
+            return
+        if self._kg_weight is None:
+            self._kg_weight = torch.cat((key, gate), dim=0)
+        else:
+            # Preserve the address used by captured graphs on refit.
+            self._kg_weight[: self.head_dim].copy_(key)
+            self._kg_weight[self.head_dim :].copy_(gate)
 
     def _project_tail_key_gate(
         self,
@@ -269,6 +285,10 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
             )
         )
 
+    def update_parameters(self, *, compress_gate: torch.Tensor, compress_ape: torch.Tensor) -> None:
+        super().update_parameters(compress_gate=compress_gate, compress_ape=compress_ape)
+        self._fallback.update_parameters(compress_gate=compress_gate, compress_ape=compress_ape)
+
     def bind_ops(
         self,
         *,
@@ -294,13 +314,19 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
             return
         key = self.wk_weights_proj.weight[: self.head_dim].detach()
         gate = self.compress_gate.detach()
-        if key.dtype == gate.dtype and key.shape == gate.shape:
-            if self._key_gate_weight is None:
-                self._key_gate_weight = torch.cat((key, gate), dim=0)
-            else:
-                # Preserve the address used by captured decode graphs on refit.
-                self._key_gate_weight[: self.head_dim].copy_(key)
-                self._key_gate_weight[self.head_dim :].copy_(gate)
+        if key.dtype != gate.dtype or key.shape != gate.shape:
+            if self._key_gate_weight is not None:
+                raise RuntimeError(
+                    "Cannot refit packed KeyPool weights: key/gate dtype or shape changed "
+                    f"(key={key.dtype}{tuple(key.shape)}, gate={gate.dtype}{tuple(gate.shape)})."
+                )
+            return
+        if self._key_gate_weight is None:
+            self._key_gate_weight = torch.cat((key, gate), dim=0)
+        else:
+            # Preserve the address used by captured decode graphs on refit.
+            self._key_gate_weight[: self.head_dim].copy_(key)
+            self._key_gate_weight[self.head_dim :].copy_(gate)
 
     def is_eligible(
         self,
