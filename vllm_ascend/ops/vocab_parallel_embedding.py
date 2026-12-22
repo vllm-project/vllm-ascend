@@ -162,8 +162,8 @@ def _resolve_vocab_parallel_plan(
     if (
         (is_token_embedding or is_lm_head)
         and config is not None
-        and config.parallel_config.prefill_context_parallel_size > 1
         and enable_pcp_embedding_lmhead_weight_sharding()
+        and config.parallel_config.prefill_context_parallel_size > 1
     ):
         pcp_group = get_pcp_group()
         if is_token_embedding and embedding_tp_enable():

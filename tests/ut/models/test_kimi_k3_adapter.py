@@ -887,7 +887,7 @@ def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_pat
         ),
     )
     model.post_process(config)
-    assert prefixes == ["", "lm_head" if lmhead_tp else ""]
+    assert prefixes == ["", "lm_head" if lmhead_tp else "draft.projection"]
 
     torch.testing.assert_close(
         model.model.context_proj.weight,

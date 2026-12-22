@@ -124,7 +124,7 @@ def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_nam
         patch.object(quarot_utils, "ParallelLMHead", side_effect=vocab_layer),
     ):
         model.post_process(config)
-    expected_head_prefix = "lm_head" if lmhead_tp else ""
+    expected_head_prefix = "lm_head" if lmhead_tp else "draft.projection"
     assert prefixes == ["", expected_head_prefix]
     assert model.model.embed_tokens is not original_embed
     assert model.lm_head is not original_head
