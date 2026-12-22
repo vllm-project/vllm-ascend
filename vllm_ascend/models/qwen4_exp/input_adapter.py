@@ -158,7 +158,7 @@ class Qwen4ExpPreparedInputAdapter:
 
     def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
         self._layers: tuple[Any, ...] = ()
-        self._rope_buffers: dict[tuple[int, int, torch.dtype, torch.device], torch.Tensor] = {}
+        self._rope_buffers: dict[tuple[int, tuple[int, ...], int, torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
@@ -221,11 +221,12 @@ class Qwen4ExpPreparedInputAdapter:
             if gathered.dtype != target_dtype:
                 gathered = gathered.to(target_dtype)
             # Eager prefill schedules almost every step with a new token count. Round the row count up
-            # to a power of two and share one storage per capacity: otherwise one buffer per count is
+            # to a power of two and share storage per layout and capacity: otherwise one buffer per count is
             # retained for the whole process. A storage never moves, so graph replay keeps valid addresses.
             num_rows = gathered.shape[-2]
             capacity = 1 << max(num_rows - 1, 0).bit_length()
-            key = (cache.data_ptr(), capacity, gathered.dtype, gathered.device)
+            # RoPE and MRoPE can have equal capacity but incompatible leading dimensions.
+            key = (cache.data_ptr(), tuple(gathered.shape[:-2]), capacity, gathered.dtype, gathered.device)
             storage = self._rope_buffers.get(key)
             if storage is None:
                 shape = list(gathered.shape)
