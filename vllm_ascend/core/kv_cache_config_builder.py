@@ -33,7 +33,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
@@ -81,6 +80,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     group_layer_configs,
     is_deepseek_v41_cache,
     place_deepseek_v41_cache,
+    uses_v41_block_outermost,
 )
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -295,7 +295,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
-            if vllm_config.cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.BLHNC:
+            if uses_v41_block_outermost(vllm_config):
                 return super().get_kv_cache_groups(vllm_config, configs)
             return group_layer_configs(configs)
 
@@ -355,10 +355,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config.kv_cache_groups = kv_cache_groups
                 config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
-            if hisparse_enabled or (
-                is_deepseek_v41_cache(kv_cache_groups)
-                and vllm_config.cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.BLHNC
-            ):
+            if hisparse_enabled or (is_deepseek_v41_cache(kv_cache_groups) and uses_v41_block_outermost(vllm_config)):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
@@ -426,10 +423,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
-        if (
-            is_deepseek_v41_cache(kv_cache_groups)
-            and vllm_config.cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.BLHNC
-        ):
+        if is_deepseek_v41_cache(kv_cache_groups) and uses_v41_block_outermost(vllm_config):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups)
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]

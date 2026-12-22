@@ -508,14 +508,15 @@ def test_v41_planner_keeps_ascend_groups_outside_a5_flashmla(runtime, monkeypatc
     runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: packed)
     specs = collect_specs(runtime)
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
     assert [list(get_group_layer_layouts(g)) for g in groups] == [
         list(g.kv_cache_specs) for g in group_cache_specs(specs)
     ]
 
 
-def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
+@pytest.mark.parametrize("flashmla", [False, True])
+def test_a5_uses_upstream_cache_plan(runtime, monkeypatch, flashmla):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -523,25 +524,36 @@ def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
     from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLASWABackend
     from vllm_ascend.worker.v2 import attn_utils
 
-    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None if flashmla else "BLHNC")
     runtime.model_config.supports_kv_cache_grouping = False
-    runtime.cache_config.block_size = 128
-    layout = FlashMLASWABackend.supported_kv_cache_layouts()[0]
-    assert layout is KVCacheLayout.BLHNC
-    runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
+    swa_backend = FlashMLASWABackend if flashmla else dsa_v41.DeepseekV41SWABackend
+    supported = get_supported_kv_cache_layouts([swa_backend, dsa_v41.DeepseekV41IndexerBackend])
+    runtime.cache_config = CacheConfig(block_size=128)
 
     prefix = "model.layers.2.self_attn."
     specs = {
         prefix + "long_kv_cache": make_mla_cache_spec(
-            block_size=128, head_size=512, compress_ratio=2, use_flashmla=True
+            block_size=128, head_size=512, compress_ratio=2, use_flashmla=flashmla
         ),
         prefix + "indexer.k_cache": make_index_cache_spec(block_size=128, head_size=128, compress_ratio=2),
         prefix + "swa_cache": make_swa_cache_spec(
-            block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto", use_flashmla=True
+            block_size=128,
+            window_size=128,
+            head_size=512,
+            dtype=torch.bfloat16,
+            cache_dtype="auto",
+            use_flashmla=flashmla,
         ),
     }
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    assert specs[prefix + "swa_cache"].block_size == 32
+    c2 = [f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in (2, 8, 14)]
+    for name in c2[1:]:
+        specs[name] = specs[c2[0]]
+    inputs = make_layer_cache_configs(specs)
+    layout = resolve_kv_cache_layout(runtime, [[m.name for m in supported]], inputs.values())
+    assert layout is KVCacheLayout.BLHNC
     upstream = DefaultKVCacheConfigBuilder()
     ascend = AscendKVCacheConfigBuilder()
     groups = ascend.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
@@ -564,13 +576,21 @@ def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
     block_sizes = [next(iter(get_group_layer_layouts(group).values())).block_size for group in groups]
     caches = attn_utils.allocate_kv_cache_main(actual, torch.device("cpu"), layout, block_sizes)
     (long_kv,) = caches[prefix + "long_kv_cache"]
-    key, scales = caches[prefix + "indexer.k_cache"]
     long_kv.zero_()
-    key.zero_()
-    scales.zero_()
-    scales[1].fill_(7)
-    assert torch.all(scales[1] == 7)
-    assert not any(t.count_nonzero() for t in (long_kv, key, scales[0], scales[2]))
+    for i, name in enumerate(c2):
+        key, scales = caches[name]
+        assert key.data_ptr() - caches[c2[0]][0].data_ptr() == i * 4352
+        assert scales.data_ptr() - key.data_ptr() == 4096
+        key.zero_()
+        scales.zero_()
+        key[1].fill_(i + 1)
+        scales[1].fill_(i + 4)
+    for i, name in enumerate(c2):
+        key, scales = caches[name]
+        assert torch.all(key[1] == i + 1)
+        assert torch.all(scales[1] == i + 4)
+        assert not any(t.count_nonzero() for t in (key[0], key[2], scales[0], scales[2]))
+    assert not long_kv.count_nonzero()
 
 
 def test_production_layout_matches_design(config, runtime):
@@ -1706,26 +1726,32 @@ def test_dspark_v41_indices_keep_capture_addresses(runtime):
     assert first.ori_topk_length.tolist() == [131, 131, 131, 5]
 
 
-def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch):
+@pytest.mark.parametrize("device", ["A3", "A5"])
+def test_dspark_swa_shares_logical_window_across_groups(runtime, monkeypatch, device):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
     runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=3)
-    monkeypatch.setattr(dsa_v41, "supports_a3_block_outermost", lambda: True)
-    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
-    spec = AscendSlidingWindowMLASpec(
-        block_size=32,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=torch.bfloat16,
-        sliding_window=128,
-        cache_dtype_str="bfloat16",
-        model_version="deepseek_v41",
-    )
+    runtime.cache_config = CacheConfig(block_size=128)
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLHNC")
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: profile)
+    smla = Mock(return_value=torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32))
+    packed = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=smla) if device == "A5" else None
+    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: packed)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
+    spec = make_swa_cache_spec(block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto")
     builders = [AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu")) for _ in range(3)]
     for builder in builders:
-        builder._supports_device_ops = True
+        if packed is None:
+            builder._supports_device_ops = True
+        else:
+            # CPU builders skip allocation of the A5 plan buffers.
+            builder._a5_smla_metadata = torch.empty_like(smla.return_value)
+            builder._a5_smla_length_rows = torch.empty((builder._max_tokens, 1), dtype=torch.int32)
     indices = Mock(wraps=dsa_v41.build_dspark_swa_indices)
-    smla = Mock(return_value=torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32))
     monkeypatch.setattr(dsa_v41, "build_dspark_swa_indices", indices)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
     common = _cp_common().replace(causal=False)
     for step in range(2):
         shared = {}
@@ -2165,8 +2191,11 @@ def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, histo
             assert not replay[prefix + "compressor.state_cache"].c2_complete_mask.any()
 
 
-@pytest.mark.parametrize("device,layout,enabled", [("A3", None, False), ("A3", "BLHNC", True), ("A5", "BLHNC", False)])
-def test_a3_blhnc_selection(monkeypatch, device, layout, enabled):
+@pytest.mark.parametrize(
+    "device,layout,enabled",
+    [("A3", None, False), ("A3", "BLHNC", True), ("A5", "BLHNC", True), ("A5", None, False), ("A2", "BLHNC", False)],
+)
+def test_native_blhnc_selection(runtime, monkeypatch, device, layout, enabled):
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
     from vllm_ascend.models.deepseek_v41 import cache_config
@@ -2174,7 +2203,16 @@ def test_a3_blhnc_selection(monkeypatch, device, layout, enabled):
     profile = get_hardware_profile(AscendDeviceType[device])
     monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", layout)
-    assert (KVCacheLayout.BLHNC in dsa_v41.DeepseekV41CacheBackend.supported_kv_cache_layouts()) is enabled
+    runtime.cache_config = CacheConfig(block_size=128)
+    assert (KVCacheLayout.BLHNC in dsa_v41.DeepseekV41SWABackend.supported_kv_cache_layouts()) is enabled
+    assert cache_config.uses_v41_block_outermost(runtime) is enabled
+    if enabled:
+        runtime.kv_transfer_config = object()
+        if device == "A3":
+            with pytest.raises(ValueError, match="without KV transfer"):
+                cache_config.uses_v41_block_outermost(runtime)
+        else:
+            assert cache_config.uses_v41_block_outermost(runtime)
 
 
 @pytest.mark.parametrize("with_dspark", [False, True])

@@ -231,6 +231,17 @@ vLLM Ascend revision.
 
 ### 5.1 Highlights
 
+On A3 and Ascend 950, native MLA uses layer-major KV storage by default.
+To enable block-outermost storage, export `VLLM_KV_CACHE_LAYOUT=BLHNC`
+before launch and keep `--block-size 128`. vLLM plans 128-token main and
+indexer pages and 32-token sliding-window pages. The attention window
+remains 128 tokens. This layout requires `PP=PCP=DCP=1` and HiSparse
+disabled. On A3, it also requires KV transfer disabled.
+
+On Ascend 950, `--attention-backend FLASHMLA_MEGA_ATTN_DSV41` selects
+block-outermost storage automatically. FlashMLA additionally requires
+`TP=1` and sequence parallelism disabled.
+
 #### 5.1.1 Fixed Acceptance Length and Peak-to-Mean Load Ratio
 
 To reduce run-to-run variation and make performance measurements more
@@ -335,15 +346,6 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     This configuration runs Prefill and Decode on one Atlas 800I A3 server. It
     uses DP4/TP4 across all 16 logical devices, expert parallelism, Engram host
     offload, asynchronous scheduling, and `FULL_DECODE_ONLY` ACL Graph.
-
-    To test block-outermost KV placement on A3, set
-    `VLLM_KV_CACHE_LAYOUT=BLHNC` before launch and keep `--block-size 128`.
-    This selects upstream cache planning with 128-token main pages and
-    32-token sliding-window pages. Leave the variable unset for the
-    layer-major baseline with 128-token sliding-window pages. Both use
-    native A3 attention. This experiment requires PP, PCP and DCP sizes
-    of one and disables neither prefix caching nor DSpark. It does not
-    support HiSparse or KV transfer.
 
     Set `MODEL_PATH` to the local `DeepSeek-V4.1-Flash-1214-w4a8` checkpoint
     directory described in Section 3.1. The `--quantization ascend` option
