@@ -15,6 +15,7 @@ from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.models.deepseek_v41.replay_attn import ReplayAttnMetadata
 
 builders = pcp_builders
 
@@ -28,6 +29,17 @@ class TestRoleMetadata:
         prefix = "AscendDSAV41PCP" if pcp else "AscendDSAV41"
         backend = getattr(dsa_v41, f"DeepseekV41{role}Backend")
         assert backend.get_builder_cls() is getattr(module, f"{prefix}{role}MetadataBuilder")
+
+    @pytest.mark.parametrize("specialized", [False, True])
+    def test_replay_start_only_reaches_swa_builders(self, builders, specialized):
+        replay = ReplayAttnMetadata(torch.tensor([16, 0, 32], dtype=torch.int32))
+        for group, (kind, builder) in enumerate(builders(specialized=specialized).items()):
+            assert replay.get_extra_common_attn_kwargs(group, 2) == {}
+            extra = replay.get_extra_attn_kwargs(builder, 2)
+            if kind == "swa":
+                assert extra["replay_start"].tolist() == [16, 0]
+            else:
+                assert extra == {}
 
     @pytest.mark.parametrize("scenario", ["prefill", "mixed", "decode", "dummy"])
     @pytest.mark.parametrize("ratio", [1, 2])
@@ -159,11 +171,8 @@ class TestSharedPCPMetadata:
             metadata.append(
                 owner.build(
                     0,
-                    batch.local.replace(
-                        replay_start=replay_start,
-                        pcp_context=batch.context,
-                        pcp_cache_group_idx=group,
-                    ),
+                    batch.local.replace(pcp_context=batch.context, pcp_cache_group_idx=group),
+                    replay_start=replay_start,
                     common_v41_metadata={},
                     common_v41_batch_metadata=batch_cache,
                 )

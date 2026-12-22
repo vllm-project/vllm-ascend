@@ -1334,8 +1334,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         separate_smla = (
             kwargs.get("v41_smla_override", False)
             or getattr(common, "causal", True) is not True
-            or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache)
-            or kwargs.get("replay_start") is not None
+            or (kwargs.get("replay_start") is not None and not self._uses_a5_packed_cache)
+            or kwargs.get("decoder_replay_start") is not None
             or kwargs.get("ori_sparse_indices") is not None
             or kwargs.get("num_query_heads") is not None
         )
@@ -1495,16 +1495,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         window_size = self._window_size
         req.ori_sparse_indices = kwargs.get("ori_sparse_indices")
         req.ori_topk_length = None
-        replay_start = kwargs.get("replay_start")
+        decoder_replay_start = kwargs.get("decoder_replay_start")
         req.replay_seq_lens = req.replay_block_table = req.replay_cache_blocks = req.replay_cache_offsets = None
         max_ori_seq_len = int(getattr(common, "max_seq_len", 0))
-        if replay_start is not None:
-            req.replay_seq_lens = (req.seq_lens - replay_start).clamp_min(0)
+        if decoder_replay_start is not None:
+            req.replay_seq_lens = (req.seq_lens - decoder_replay_start).clamp_min(0)
             max_ori_seq_len = kwargs["replay_max_seq_len"]
             if req.cache_kind == "swa":
                 blocks_per_req = (max_ori_seq_len + req.storage_block_size - 1) // req.storage_block_size
                 capacity = blocks_per_req * req.storage_block_size
-                cache_positions = replay_start[:, None] + torch.arange(capacity, device=req.seq_lens.device)
+                cache_positions = decoder_replay_start[:, None] + torch.arange(capacity, device=req.seq_lens.device)
                 cache_positions = torch.minimum(cache_positions, kwargs["replay_seq_lens"][:, None] - 1).clamp_min(0)
                 req.replay_cache_blocks = (
                     common.block_table_tensor[: req.num_reqs]
@@ -1544,7 +1544,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             indices_view.copy_(req.ori_sparse_indices)
             lengths_view.copy_(req.ori_topk_length)
             req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
-        replay_start = getattr(common, "replay_start", None)
+        replay_start = kwargs.get("replay_start")
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":
             # Physical cache groups can share query coordinates and a replay
@@ -1814,13 +1814,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
             # Noncausal/replay masks may differ even at equal Q shapes.
-            mask_key = (
-                id(req.ori_topk_length)
-                if noncausal
-                or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache)
-                or kwargs.get("replay_start") is not None
-                else 0
-            )
+            mask_key = id(req.ori_topk_length) if noncausal or kwargs.get("decoder_replay_start") is not None else 0
             visible = None
             visible_submission = None
             for plan_ratio in ratios:

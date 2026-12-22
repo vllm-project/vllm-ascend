@@ -512,7 +512,13 @@ def build_attn_metadata(
                 # Only query overrides affect SMLA; unrelated model-specific
                 # fields must not disable sharing of batch coordinates or RoPE.
                 smla_override = bool(
-                    {"replay_start", "replay_max_seq_len", "replay_seq_lens", "ori_sparse_indices", "num_query_heads"}
+                    {
+                        "decoder_replay_start",
+                        "replay_max_seq_len",
+                        "replay_seq_lens",
+                        "ori_sparse_indices",
+                        "num_query_heads",
+                    }
                     & attn_metadata_extra_kwargs.keys()
                 )
                 attn_metadata_extra_kwargs.update(

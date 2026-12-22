@@ -31,6 +31,7 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from .decoder_replay_layers import AscendDecoderReplayLayers
+from .replay_attn import ReplayAttnMetadata
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -649,6 +650,7 @@ class DecoderReplayState:
             )
         )
         max_query_len = max(int(np.diff(offsets).max(initial=0)), batch.max_query_len or 0)
+        replay_metadata = ReplayAttnMetadata(self.replay_start)
         for group_id, layer_names, builder in self.builders:
             common = AscendCommonAttentionMetadata(
                 query_start_loc=query_start_loc,
@@ -665,7 +667,6 @@ class DecoderReplayState:
                 positions=positions,
                 attn_state=batch.attn_state,
                 is_prefilling=is_prefilling,
-                replay_start=self.replay_start[:num_reqs],
                 pcp_context=self.replay_pcp_context,
                 pcp_cache_group_idx=group_id if self.replay_pcp_context is not None else None,
             )
@@ -679,6 +680,7 @@ class DecoderReplayState:
                 # PCP replay starts after the last KV source layer.
                 build_compressor_metadata=self.replay_pcp_context is None,
                 smla_plan_ratios=self.layers.smla_plan_ratios,
+                **replay_metadata.get_extra_attn_kwargs(builder, num_reqs),
             )
             build_tasks = builder.take_device_metadata_tasks()
             if tasks is None:
@@ -692,18 +694,17 @@ class DecoderReplayState:
                 first_group_id, _, first_builder = self.first_swa_builder
                 first_swa_prefix = self.layers.first_swa_prefix
                 if group_id == first_group_id and first_swa_prefix in layer_names:
-                    first_common = replace(
-                        common,
-                        replay_start=inputs.encoder_replay_start[:num_reqs],
-                    )
+                    # The first SWA layer wrote every row before compaction.
+                    first_replay = ReplayAttnMetadata(inputs.encoder_replay_start)
                     first_value = first_builder.build(
                         0,
-                        first_common,
+                        common,
                         num_actual_reqs=num_reqs,
                         common_v41_batch_metadata={},
                         common_v41_metadata={},
                         rope_views=rope,
                         smla_plan_ratios=self.layers.first_swa_plan_ratios,
+                        **first_replay.get_extra_attn_kwargs(first_builder, num_reqs),
                     )
                     build_tasks = first_builder.take_device_metadata_tasks()
                     if tasks is None:

@@ -40,7 +40,6 @@ def _inputs(scope, a5=True):
     )
     common = SimpleNamespace(
         query_start_loc=torch.tensor([0, 128, 130, 131], dtype=torch.int32),
-        replay_start=None,
         max_seq_len=33920,
         causal=True,
     )
@@ -69,12 +68,12 @@ def test_a5_replay_forwards_visible_lengths_and_bypasses_cached_windows(prime_ca
     visible_builder.return_value = visible_lengths
     if prime_cache:
         prepare(builder, common, req)
-    common.replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
+    replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
 
-    assert prepare(builder, common, req) == common.max_seq_len
+    assert prepare(builder, common, req, replay_start=replay_start) == common.max_seq_len
 
     visible_builder.assert_called_once()
-    assert visible_builder.call_args.args[3] is common.replay_start
+    assert visible_builder.call_args.args[3] is replay_start
     assert backend.call_count == 1 + int(prime_cache)
     assert backend.call_args.kwargs.get("visible_lengths") is visible_lengths
     assert req.ori_sparse_indices is backend.return_value[0]
@@ -99,8 +98,8 @@ def test_scalar_band_replay_keeps_its_per_token_lengths():
     builder, common, req, backend = _inputs(scope, a5=False)
     visible_lengths = torch.empty((req.num_actual_tokens, 1), dtype=torch.int32)
     scope["build_replay_swa_visible_lens"].return_value = visible_lengths
-    common.replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
-    prepare(builder, common, req)
+    replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
+    prepare(builder, common, req, replay_start=replay_start)
     backend.assert_not_called()
     assert req.ori_sparse_indices is None
     assert req.ori_topk_length is visible_lengths

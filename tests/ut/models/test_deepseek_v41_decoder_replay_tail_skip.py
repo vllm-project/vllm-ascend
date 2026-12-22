@@ -10,6 +10,8 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41SWAMetadataBuilder
+from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
@@ -204,18 +206,18 @@ def test_floor_only_preserves_padding_phase_and_cut_visibility(state, monkeypatc
     seen: dict[str, Any] = {}
 
     def entry(tag):
-        return (
-            0,
-            ["cut.swa", "dec.swa"],
-            SimpleNamespace(build=lambda _i, c, **_k: seen.setdefault(tag, c), take_device_metadata_tasks=lambda: []),
-        )
+        builder = Mock(spec=AscendDSAV41SWAMetadataBuilder)
+        builder.kv_cache_spec = Mock(spec=AscendSlidingWindowMLASpec)
+        builder.build.side_effect = lambda _i, common, **kw: seen.setdefault(tag, (common, kw["replay_start"]))
+        builder.take_device_metadata_tasks.return_value = []
+        return 0, ["cut.swa", "dec.swa"], builder
 
     state.builders, state.first_swa_builder = [entry("dec")], entry("cut")
     monkeypatch.setattr(state, "_build_metadata", replay_mod.DecoderReplayState._build_metadata.__get__(state))
     state.prepare(_chunk(q, seq, 500, runs_as_decode=runs_as_decode, padded=padded), CUDAGraphMode.NONE)
-    dec, cut = seen["dec"], seen["cut"]
+    (dec, dec_start), (_, cut_start) = seen["dec"], seen["cut"]
     assert not state.layers.skip_decoder and state.layers.rows is None and state.layers.context_factory is not None
-    assert (dec.replay_start.tolist(), cut.replay_start.tolist(), dec.is_prefilling.tolist()) == (
+    assert (dec_start.tolist(), cut_start.tolist(), dec.is_prefilling.tolist()) == (
         [244],
         [0],
         [not bool(runs_as_decode)],

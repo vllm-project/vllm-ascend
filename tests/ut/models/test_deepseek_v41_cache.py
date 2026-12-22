@@ -1653,8 +1653,7 @@ REPLAY_START = 64  # a 96-token hit, whose last window is recomputed
 REPLAY_SEQ_LEN = 100
 
 
-def _replay_common(replay_starts, *, query_lens, seq_lens):
-    """A prefill batch, whose requests replay whatever ``replay_starts`` says."""
+def _replay_common(*, query_lens, seq_lens):
     query_start_loc = torch.tensor([0, *query_lens], dtype=torch.int32).cumsum(0).to(torch.int32)
     return _cp_common().replace(
         slot_mapping=torch.full((sum(query_lens),), -1, dtype=torch.int64),
@@ -1671,7 +1670,6 @@ def _replay_common(replay_starts, *, query_lens, seq_lens):
         positions=torch.cat([torch.arange(seq - qlen, seq) for seq, qlen in zip(seq_lens, query_lens)]),
         is_prefilling=torch.tensor([True] * len(seq_lens)),
         causal=True,
-        replay_start=None if replay_starts is None else torch.tensor(replay_starts, dtype=torch.int32),
     )
 
 
@@ -1706,9 +1704,10 @@ def test_a_replayed_window_is_floored_at_the_replay_start(runtime):
     group holds nothing, so no count may cover it."""
     builder = _swa_builder(runtime)
     query_len = REPLAY_SEQ_LEN - REPLAY_START
-    common = _replay_common([REPLAY_START], query_lens=[query_len], seq_lens=[REPLAY_SEQ_LEN])
+    common = _replay_common(query_lens=[query_len], seq_lens=[REPLAY_SEQ_LEN])
 
-    metadata = builder.build(0, common)
+    metadata = builder.build(0, common, replay_start=torch.tensor([REPLAY_START], dtype=torch.int32))
+    assert metadata.replay_block_table is None
 
     positions = range(REPLAY_START, REPLAY_SEQ_LEN)
     assert _built_lens(metadata) == _expected_lens(REPLAY_WINDOW, REPLAY_START, positions)
@@ -1743,12 +1742,11 @@ def test_only_the_request_that_replays_is_floored(runtime):
     band would have produced."""
     builder = _swa_builder(runtime)
     common = _replay_common(
-        [REPLAY_START, 0],
         query_lens=[REPLAY_SEQ_LEN - REPLAY_START, 5],
         seq_lens=[REPLAY_SEQ_LEN, 20],
     )
 
-    metadata = builder.build(0, common)
+    metadata = builder.build(0, common, replay_start=torch.tensor([REPLAY_START, 0], dtype=torch.int32))
 
     lens = _built_lens(metadata)
     assert lens[: REPLAY_SEQ_LEN - REPLAY_START] == _expected_lens(
@@ -1757,17 +1755,27 @@ def test_only_the_request_that_replays_is_floored(runtime):
     assert lens[REPLAY_SEQ_LEN - REPLAY_START :] == _expected_lens(REPLAY_WINDOW, 0, range(15, 20))
 
 
-@pytest.mark.parametrize("drop_field", [False, True])
-def test_a_step_that_does_not_replay_reports_no_length(runtime, drop_field):
-    """The runner reports "nothing replays" as ``None`` rather than as zeros, and
-    a lane without the field does not report at all. Both have to leave the
-    operator exactly as it was configured before this feature."""
+def test_decoder_replay_start_rebases_kv_without_clamping_visibility(runtime):
     builder = _swa_builder(runtime)
-    common = _replay_common(None, query_lens=[REPLAY_SEQ_LEN], seq_lens=[REPLAY_SEQ_LEN])
-    if drop_field:
-        del common.replay_start
+    common = _replay_common(query_lens=[4], seq_lens=[REPLAY_SEQ_LEN])
+    metadata = builder.build(
+        0,
+        common,
+        decoder_replay_start=torch.tensor([REPLAY_START], dtype=torch.int32),
+        replay_seq_lens=common.seq_lens,
+        replay_max_seq_len=REPLAY_SEQ_LEN - REPLAY_START,
+    )
+    assert metadata.replay_seq_lens.tolist() == [REPLAY_SEQ_LEN - REPLAY_START]
+    assert metadata.replay_block_table.tolist() == [[0]]
+    assert metadata.replay_cache_offsets[0, :4].tolist() == list(range(REPLAY_START, REPLAY_START + 4))
+    assert metadata.ori_topk_length is None
 
-    metadata = builder.build(0, common)
+
+@pytest.mark.parametrize("kwargs", [{}, {"replay_start": None}])
+def test_a_step_that_does_not_replay_reports_no_length(runtime, kwargs):
+    builder = _swa_builder(runtime)
+    common = _replay_common(query_lens=[REPLAY_SEQ_LEN], seq_lens=[REPLAY_SEQ_LEN])
+    metadata = builder.build(0, common, **kwargs)
 
     assert metadata.ori_topk_length is None
     assert metadata.ori_sparse_indices is None
@@ -1780,9 +1788,9 @@ def test_an_all_zero_replay_start_reproduces_the_band(runtime):
     So an all-zero vector has to be *equivalent* to the band rather than skipped
     -- which is what makes this a floor and nothing else."""
     builder = _swa_builder(runtime)
-    common = _replay_common([0], query_lens=[6], seq_lens=[REPLAY_SEQ_LEN])
+    common = _replay_common(query_lens=[6], seq_lens=[REPLAY_SEQ_LEN])
 
-    metadata = builder.build(0, common)
+    metadata = builder.build(0, common, replay_start=torch.zeros(1, dtype=torch.int32))
 
     assert _built_lens(metadata) == _expected_lens(REPLAY_WINDOW, 0, range(REPLAY_SEQ_LEN - 6, REPLAY_SEQ_LEN))
 
@@ -1805,9 +1813,9 @@ def test_only_the_sliding_window_group_carries_the_length(runtime):
         runtime,
         torch.device("cpu"),
     )
-    common = _replay_common([REPLAY_START], query_lens=[4], seq_lens=[REPLAY_SEQ_LEN])
+    common = _replay_common(query_lens=[4], seq_lens=[REPLAY_SEQ_LEN])
 
-    metadata = long_kv.build(0, common)
+    metadata = long_kv.build(0, common, replay_start=torch.tensor([REPLAY_START], dtype=torch.int32))
 
     assert metadata.ori_topk_length is None
     assert metadata.ori_mask_mode == 4
