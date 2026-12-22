@@ -216,7 +216,7 @@ No configuration change is needed: the precision-testing recommendation and `--a
 
 2. Add one line for the file under `estimated_times:` in `estimated_times.yaml`. A rough estimate in seconds is enough. `coverage.py` fails the `select-tests` job when a PR E2E test file has no entry.
 
-3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` and append the file to `curated_tests.a5` in `test_config.yaml`.
+3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` in `test_config.yaml`.
 
 The directory decides the default runner. The routing metadata needs no other change.
 
@@ -226,12 +226,14 @@ Add a named list to `curated_tests` in `.github/workflows/configs/test_config.ya
 
 ```yaml
 curated_tests:
-  a5:
-    - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
+  kvpp:
+    - tests/e2e/pull_request/two_card/test_kvpp.py
 ```
 
-Then run it with `select_tests.py --curated a5` (optionally combined with
-`--runner-label-override`).
+Then run it with `select_tests.py --curated kvpp` (optionally combined with
+`--runner-label-override`). Note `curated_tests.a5` is kept for manual local
+runs only; no workflow references it since the A5 tests joined the regular
+selection.
 
 ## Running Selective Tests Locally
 
@@ -254,7 +256,7 @@ python3 .github/workflows/scripts/select_tests.py \
 python3 .github/workflows/scripts/select_tests.py --all-tests
 
 # Run a curated suite
-python3 .github/workflows/scripts/select_tests.py --curated a5
+python3 .github/workflows/scripts/select_tests.py --curated kvpp
 ```
 
 ## Testing Changes to the CI Workflow Scripts

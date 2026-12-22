@@ -838,12 +838,6 @@ def main():
         "for the remaining runners. The PR workflow runs UT only when has_ut "
         "is true, then runs E2E after that UT succeeds.",
     )
-    parser.add_argument(
-        "--skip-a5",
-        action="store_true",
-        help="Exclude A5 runner groups. PR precision/full runs use this while "
-        "A5 capacity is limited; A5 tests run separately under ready-a5.",
-    )
     args = parser.parse_args()
     if args.skip_cpu_ut and args.separate_cpu_ut:
         parser.error("--skip-cpu-ut and --separate-cpu-ut cannot be used together")
@@ -961,8 +955,6 @@ def main():
             parser.error(str(exc))
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
-    if args.skip_a5:
-        test_groups = [group for group in test_groups if group["npu_type"] != NpuType.A5.value]
 
     ut_groups = None
     if args.separate_cpu_ut:
