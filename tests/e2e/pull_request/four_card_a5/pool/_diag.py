@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""Temporary startup diagnostics for the A5 KV-pool A/B watch cases.
+
+The DP workers die during engine startup without a Python traceback in the
+regular logs, so dump the container memory state, per-rank engine logs, the
+mooncake service log and kernel messages when the runner fails to start.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+DP_LOG_ROOT = Path("/tmp/vllm_dp_runner")
+POOL_LOG_ROOT = Path("/tmp/vllm_ascend_single_node_kv_pool")
+ERROR_KEYWORDS = (
+    "Traceback",
+    "Error",
+    "error",
+    "Exception",
+    "SIG",
+    "Killed",
+    "kill",
+    "OOM",
+    "oom",
+    "No CLOS",
+    "CLOS",
+    "hixl",
+    "HIXL",
+    "UB",
+    "ub_",
+    "Failed",
+    "failed",
+    "abort",
+)
+
+
+def _read_text(path: Path, limit: int = 8192) -> str:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.read(limit)
+    except OSError as exc:
+        return f"<unreadable: {exc}>"
+
+
+def _run_command(cmd: list[str], timeout: int = 15, max_lines: int = 120) -> str:
+    try:
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"<command {cmd[0]} failed: {exc}>"
+    output = (completed.stdout + completed.stderr).splitlines()
+    return "\n".join(output[-max_lines:]) or "<empty>"
+
+
+def _tail_lines(path: Path, max_lines: int = 60) -> str:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(size - 32768, 0))
+            content = handle.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        return f"<unreadable: {exc}>"
+    return "\n".join(content.splitlines()[-max_lines:])
+
+
+def _error_lines_from(paths: list[Path], max_matches: int = 60) -> list[str]:
+    matches: list[str] = []
+    for path in paths:
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for lineno, line in enumerate(handle, 1):
+                    if any(keyword in line for keyword in ERROR_KEYWORDS):
+                        matches.append(f"{path.name}:{lineno}: {line.rstrip()}")
+                        if len(matches) >= max_matches:
+                            return matches
+        except OSError:
+            continue
+    return matches
+
+
+def dump_startup_state(tag: str, *, full: bool = False) -> None:
+    """Print a compact, structured snapshot of the runtime state."""
+    print(f"[diag:{tag}] ===== startup state begin (full={full}) =====", flush=True)
+    for rel in (
+        "memory.max",
+        "memory.current",
+        "memory.high",
+        "memory.events",
+        "memory.swap.max",
+        "memory.swap.current",
+        "memory.oom.group",
+        "pids.max",
+        "pids.current",
+    ):
+        value = _read_text(CGROUP_ROOT / rel, 1024).strip()
+        print(f"[diag:{tag}] cgroup/{rel}={value}", flush=True)
+
+    stat_lines = _read_text(CGROUP_ROOT / "memory.stat", 16384).splitlines()
+    wanted = (
+        "anon ",
+        "file ",
+        "shmem ",
+        "kernel ",
+        "slab ",
+        "pagetables ",
+        "sock ",
+        "unevictable ",
+    )
+    for line in stat_lines:
+        if line.startswith(wanted):
+            print(f"[diag:{tag}] memory.stat {line}", flush=True)
+
+    meminfo = _read_text(Path("/proc/meminfo"), 8192).splitlines()
+    for line in meminfo:
+        if line.startswith(("MemTotal:", "MemFree:", "MemAvailable:", "Shmem:", "HugePages_Total:", "HugePages_Free:")):
+            print(f"[diag:{tag}] /proc/meminfo {line}", flush=True)
+
+    for path in ("/dev/shm", "/tmp", "/"):
+        try:
+            stat = os.statvfs(path)
+            total = stat.f_blocks * stat.f_frsize
+            free = stat.f_bavail * stat.f_frsize
+            print(f"[diag:{tag}] statvfs {path} total={total >> 30}GiB free={free >> 30}GiB", flush=True)
+        except OSError as exc:
+            print(f"[diag:{tag}] statvfs {path} failed: {exc}", flush=True)
+
+    print(f"[diag:{tag}] npu-smi:\n{_run_command(['npu-smi', 'info'], timeout=15, max_lines=80)}", flush=True)
+    print(
+        f"[diag:{tag}] top memory processes:\n"
+        f"{_run_command(['ps', '-eo', 'pid,ppid,stat,rss,vsz,comm,args', '--sort=-rss'], timeout=10, max_lines=20)}",
+        flush=True,
+    )
+
+    if not full:
+        print(f"[diag:{tag}] ===== startup state end =====", flush=True)
+        return
+
+    dp_dirs = sorted(DP_LOG_ROOT.glob("*"), key=lambda p: p.stat().st_mtime if p.exists() else 0)
+    if dp_dirs:
+        newest = dp_dirs[-1]
+        rank_logs = sorted(newest.glob("rank-*.log"))
+        print(f"[diag:{tag}] dp log dir={newest} files={[p.name for p in rank_logs]}", flush=True)
+        for path in rank_logs:
+            size = path.stat().st_size if path.exists() else -1
+            print(f"[diag:{tag}] --- tail {path.name} size={size} ---", flush=True)
+            print(_tail_lines(path, max_lines=80), flush=True)
+        matches = _error_lines_from(rank_logs)
+        print(f"[diag:{tag}] error keyword matches in rank logs:", flush=True)
+        print("\n".join(matches) or "<none>", flush=True)
+    else:
+        print(f"[diag:{tag}] no dp log dirs under {DP_LOG_ROOT}", flush=True)
+
+    for path in sorted(POOL_LOG_ROOT.glob("*/mooncake.log")):
+        print(f"[diag:{tag}] --- tail {path} ---", flush=True)
+        print(_tail_lines(path, max_lines=40), flush=True)
+
+    print(f"[diag:{tag}] dmesg tail:\n{_run_command(['dmesg'], timeout=10, max_lines=60)}", flush=True)
+    print(f"[diag:{tag}] ===== startup state end =====", flush=True)

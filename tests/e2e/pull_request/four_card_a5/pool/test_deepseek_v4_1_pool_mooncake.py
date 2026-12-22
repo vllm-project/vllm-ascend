@@ -17,6 +17,7 @@ from vllm.utils.network_utils import get_open_port
 from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
+from tests.e2e.pull_request.four_card_a5.pool._diag import dump_startup_state
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_accuracy_prompt,
@@ -128,7 +129,14 @@ def _leg(use_pool: bool, case_name: str):
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
             kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
         print(f"[kv_pool_leg] {case_name} pool={use_pool} {_host_memory()}", flush=True)
-        yield stack.enter_context(DPVllmRunner(MODEL, **kwargs))
+        dump_startup_state(f"{case_name}_pool{int(use_pool)}_before")
+        try:
+            runner = stack.enter_context(DPVllmRunner(MODEL, **kwargs))
+        except BaseException:
+            dump_startup_state(f"{case_name}_pool{int(use_pool)}_fail", full=True)
+            raise
+        print(f"[kv_pool_leg] {case_name} pool={use_pool} runner ready {_host_memory()}", flush=True)
+        yield runner
 
 
 @pytest.mark.e2e_model(MODEL)
