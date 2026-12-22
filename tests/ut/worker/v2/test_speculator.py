@@ -702,7 +702,8 @@ def test_build_draft_attn_metadatas_decode_updates_each_step():
 def test_draft_decode_skips_host_metadata_updates():
     """Device-managed metadata does not expose host FIA lengths."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    for architecture in ("DSA", "SFA", "FA3"):
+    for architecture in ("DSA", "SFA", "GQA"):
+        speculator._uses_device_seq_lens = architecture == "GQA"
         speculator.attn_architecture = architecture
         assert speculator._init_decode_draft_attn_metadatas({"draft": object()}, 4) == []
         speculator._update_decode_attn_metadata({"draft": object()}, 1)
@@ -864,18 +865,16 @@ def test_set_attn_detects_architecture():
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 
-    class FA3Backend:
-        @staticmethod
-        def full_cls_name():
-            return "vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"
+    class DeviceLengthBackend:
+        uses_device_seq_lens = True
 
     cases = [
         (AscendDSABackend, "DSA"),
         (AscendMLABackend, "MLA"),
         (AscendSFABackend, "SFA"),
         (AscendAttentionBackend, "GQA"),
-        (FA3Backend, "FA3"),
-        (AscendFlashAttentionBackend, "CANN_FLASH_ATTN"),
+        (DeviceLengthBackend, "GQA"),
+        (AscendFlashAttentionBackend, "GQA"),
     ]
     for backend, expected in cases:
         speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
@@ -899,6 +898,7 @@ def test_set_attn_detects_architecture():
             speculator.set_attn(object(), object(), object(), object(), object(), kernel_block_sizes=[128])
         assert speculator.attn_backend is backend
         assert speculator.attn_architecture == expected
+        assert speculator._uses_device_seq_lens == (backend in (DeviceLengthBackend, AscendFlashAttentionBackend))
 
 
 def test_capture_single_step_only_captures_prefill():

@@ -96,7 +96,7 @@ def runner_cls(mamba_state_cls):
         "Parent": Parent,
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
-        "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
+        "_QWEN_FA3_CPU_SYNC_TARGETS": {"Qwen3_5ForConditionalGeneration"},
         "contextmanager": contextmanager,
         "np": np,
     }
@@ -315,6 +315,7 @@ def fa3_runner(runner_cls):
         (),
         {
             "__module__": "vllm_ascend.attention.flash_attention_v3",
+            "uses_device_seq_lens": True,
             "full_cls_name": Mock(
                 return_value=("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
             ),
@@ -325,13 +326,26 @@ def fa3_runner(runner_cls):
     runner.model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=["OtherModel"]))
     runner.speculative_config = SimpleNamespace(method="mtp")
     runner.model_state = SimpleNamespace(initialize_spec_cpu_length_sync=Mock())
+    runner.attn_groups = [[SimpleNamespace(backend=fa3)]]
     # set_attn initializes nested draft groups, not an attn_backends mapping.
     runner.speculator = SimpleNamespace(attn_groups=[[SimpleNamespace(backend=fa3)], [SimpleNamespace(backend=fa3)]])
     return runner
 
 
 @pytest.mark.parametrize(
-    "case", ["fa3", "empty", "empty_group", "missing", "cann", "mixed", "no_speculator", "sync_pp"]
+    "case",
+    [
+        "fa3",
+        "empty",
+        "empty_group",
+        "missing",
+        "cann",
+        "mixed",
+        "no_speculator",
+        "sync_pp",
+        "mixed_target",
+        "empty_target",
+    ],
 )
 def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
     runner = fa3_runner
@@ -357,7 +371,10 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
         runner.speculator = None
     elif case == "sync_pp":
         runner.sync_spec_pp_cpu_counts = True
-    # No target groups or model-specific draft config: only draft backends matter.
+    elif case == "mixed_target":
+        runner.attn_groups[0].append(SimpleNamespace(backend=object))
+    elif case == "empty_target":
+        runner.attn_groups = []
     assert not runner._can_skip_spec_cpu_length_sync()
     runner.initialize_spec_cpu_length_sync()
     runner.model_state.initialize_spec_cpu_length_sync.assert_called_once_with(runner)

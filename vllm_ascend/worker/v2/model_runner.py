@@ -117,7 +117,6 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -158,6 +157,20 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
+
+
+# These hybrid models have additional CPU length consumers outside dense attention.
+_QWEN_FA3_CPU_SYNC_TARGETS = frozenset(
+    {
+        "Qwen3NextForCausalLM",
+        "Qwen3_5ForCausalLM",
+        "Qwen3_5MoeForCausalLM",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+    }
+)
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -1490,6 +1503,11 @@ class NPUModelRunner(GPUModelRunner):
             initialize_cpu_lengths(self)
 
         draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
+        # A device-only draft does not imply that every target group can skip host lengths.
+        target_backends = [group.backend for groups in getattr(self, "attn_groups", []) for group in groups]
+        self._target_uses_device_seq_lens = bool(target_backends) and all(
+            getattr(backend, "uses_device_seq_lens", False) is True for backend in target_backends
+        )
         # FA3 consumes corrected device lengths. The full class name distinguishes
         # it from fa_v1 without importing the optional FA3 package.
         self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
@@ -1555,7 +1573,7 @@ class NPUModelRunner(GPUModelRunner):
 
         if getattr(self, "_skip_fa3_cpu_length_sync", False):
             architecture = getattr(self.model_config, "architecture", None)
-            if architecture in QWEN_FA3_TARGETS:
+            if architecture in _QWEN_FA3_CPU_SYNC_TARGETS:
                 # Only this Qwen hybrid has been validated without the runner's CPU length snapshot.
                 return (
                     architecture == "Qwen3_5ForConditionalGeneration"
@@ -1566,7 +1584,8 @@ class NPUModelRunner(GPUModelRunner):
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )
-            return True
+            if self._target_uses_device_seq_lens:
+                return True
 
         if spec is None or self.speculator is None or spec.method != "dspark" or spec.draft_model_config is None:
             return False

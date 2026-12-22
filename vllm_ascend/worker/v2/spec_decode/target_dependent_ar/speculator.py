@@ -45,7 +45,6 @@ from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
-from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
@@ -59,7 +58,11 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
-from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
+    active_draft_request_count,
+    draft_metadata_request_count,
+    uses_device_seq_lens,
+)
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
 
@@ -82,6 +85,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     """
 
     model_state: "AscendModelState"
+    _uses_device_seq_lens: bool = False
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
@@ -401,6 +405,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_backend = _get_graph_update_backend(self.attn_groups)
         from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
+        self._uses_device_seq_lens = uses_device_seq_lens(self.attn_backend)
         if issubclass(self.attn_backend, AscendDSABackend):
             self.attn_architecture = "DSA"
         elif issubclass(self.attn_backend, AscendMLABackend):
@@ -409,15 +414,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_architecture = "SFA"
         elif issubclass(self.attn_backend, AscendQSABackend):
             self.attn_architecture = "QSA"
-        elif self.attn_backend is AscendFlashAttentionBackend:
-            self.attn_architecture = "CANN_FLASH_ATTN"
-        elif issubclass(self.attn_backend, AscendAttentionBackend):
+        elif self._uses_device_seq_lens or issubclass(self.attn_backend, AscendAttentionBackend):
             self.attn_architecture = "GQA"
-        elif self.attn_backend.full_cls_name() == (
-            "vllm_ascend.attention.flash_attention_v3",
-            "AscendFlashAttentionBackend",
-        ):
-            self.attn_architecture = "FA3"
         else:
             raise ValueError(f"Unsupported attention backend: {self.attn_backend}")
 
@@ -690,7 +688,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return
 
         # These backends build their own per-step metadata during draft decode.
-        if self.attn_architecture in ("DSA", "SFA", "FA3", "CANN_FLASH_ATTN"):
+        if self._uses_device_seq_lens or self.attn_architecture in ("DSA", "SFA"):
             return []
 
         # TODO: _build_attn_metadata pulls data (seq_lens, block_table,
@@ -743,7 +741,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return
 
         # These backends have no host-side FIA lengths to patch.
-        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3", "CANN_FLASH_ATTN"):
+        if self._uses_device_seq_lens or self.attn_architecture in ("DSA", "SFA", "QSA"):
             return
 
         attn_meta = next(iter(attn_metadata.values()))

@@ -192,7 +192,7 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
                 ["draft"],
                 MagicMock(),
                 1,
-                metadata_builders=[SimpleNamespace(flashmla_state=object() if enabled else None)],
+                metadata_builders=[SimpleNamespace(uses_device_seq_lens=enabled, use_a3_mla_sink=False)],
             )
             for enabled in flashmla_choices
         ],

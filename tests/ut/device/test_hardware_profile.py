@@ -14,7 +14,6 @@ from vllm_ascend.device.hardware_profile import (
     CPUBindingMode,
     DeviceAdaptorFamily,
     DeviceAddressingMode,
-    FlashAttentionNpu3Model,
     HardwareCapability,
     MoECommPolicy,
     QuantizationBackendFamily,
@@ -89,6 +88,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.FLASH_ATTN_NPU_3,
+        HardwareCapability.FA3_LOCAL_DSPARK,
         HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
@@ -386,22 +386,3 @@ def test_unknown_device_type_is_rejected() -> None:
 def test_every_device_type_has_a_profile() -> None:
     for device_type in AscendDeviceType:
         assert get_hardware_profile(device_type)._device_type is device_type
-
-
-@pytest.mark.parametrize(
-    ("device_type", "models"),
-    [
-        (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
-        (
-            AscendDeviceType.A3,
-            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
-        ),
-        (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
-        (AscendDeviceType.A6, frozenset()),
-        (AscendDeviceType._310P, frozenset()),
-    ],
-)
-def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
-    profile = get_hardware_profile(device_type)
-    assert profile.flash_attn_npu_3_models == models
-    assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)

@@ -170,11 +170,24 @@ def test_fullgraph_update_preserves_non_fia_kv_metadata(kind, backend, cpu_lengt
 
     assert fia.seq_lens_list == [101, 202, 303, 0]
     assert fia.block_tables.shape[0] == 4
+    if backend in (AscendFlashAttentionBackend, NativeFA3Backend):
+        assert vars(other).keys() == before.keys()
+        for name, value in before.items():
+            assert getattr(other, name) is value
+        return
     assert other.actual_seq_lengths_q == [5, 10, 15, 20]
     assert set(vars(other)) == set(before) | {"actual_seq_lengths_q"}
     for name, value in before.items():
         if name != "actual_seq_lengths_q":
             assert getattr(other, name) is value
+
+
+@pytest.mark.parametrize("kind", ["dspark_gqa", "dflash"])
+def test_device_only_draft_does_not_build_host_query_lengths(kind):
+    spec = _speculator(kind, None)
+    spec.attn_backends = {"a": AscendFlashAttentionBackend, "b": NativeFA3Backend}
+    layers = {"a": object(), "b": object()}
+    assert spec._update_draft_attn_metadata(layers, 4) is layers
 
 
 def test_dspark_mla_keeps_original_q_rewrite_without_trimming_kv():
