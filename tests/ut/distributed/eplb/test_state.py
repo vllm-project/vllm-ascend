@@ -362,8 +362,13 @@ def sync_eplb_state(monkeypatch):
     state.async_worker = None
     state.is_async = False
     state._has_fresh_recorded_load = True
-    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.parallel_config = SimpleNamespace(
+        enable_elastic_ep=False,
+        eplb_config=SimpleNamespace(rebalance=True),
+    )
     state.expert_load_window_size = 2
+    state.step_has_prefill = False
+    state.expert_load_window_has_prefill = torch.zeros(state.expert_load_window_size, dtype=torch.bool)
     state._rank_node_ids = np.array([0, 1])
     return state
 
