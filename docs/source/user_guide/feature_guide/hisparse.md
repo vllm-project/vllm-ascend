@@ -95,35 +95,23 @@ For a `MultiConnector` configuration, put `transfer_backend` in the
 the private Host allocator. Omitting it uses native ACL Host-memory registration.
 
 For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnector` with `MooncakeConnectorV2` on Decode.
-Keep HiSparse disabled on the ordinary Prefill producer. Enable `hisparse_config`
-and `HiSparseConnector` on Decode, alongside its P/D connector.
+Enable `hisparse_config` only on Decode; keep HiSparse disabled on Prefill.
 On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
 `kv_connector_extra_config`. By default, Decode pulls KV. Set `use_layerwise` to `true`
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
-For non-MLA Prefill producers with `MooncakeConnectorV2`, `transfer_backend="memfabric"`,
-multiple KV heads per rank and ordinary FP16/BF16 KV pages, the connector requests
-block-compact head-major `BLHNC` before allocation. This preference applies to
-`--kv-cache-dtype float16`, `bfloat16` and `auto`; it does not depend on model dtype
-or enforce PCP/DCP limits. A manual `VLLM_KV_CACHE_LAYOUT` export is not needed.
-Core checks backend support. Before publishing buffers, registration requires a
-resolved `BLHNC` or `LBHNC` layout and validates the actual attention specs and tensor
-dtypes. Quantized/packed `auto` caches and dtype mismatches are rejected rather than
-inferred from model dtype. The existing worker checks page shape, stride and
-contiguity. Single-head producers, MLA and other transports retain their existing
-layout selection. Model and kernel dtype requirements remain independent: the
-quantized PLE configuration used for validation requires BF16 activations, so this
-change does not establish FP16 full-model support for that checkpoint.
+For non-MLA MemFabric producers with multiple KV heads per rank, Mooncake requests
+head-major `BLHNC` automatically; no `VLLM_KV_CACHE_LAYOUT` override is needed.
+Supported KV pages are ordinary FP16/BF16 (`--kv-cache-dtype float16`, `bfloat16`,
+or `auto` resolving to either). Registration validates the resolved `BLHNC`/`LBHNC`
+layout, actual KV dtype and page geometry. Layout selection is independent of model
+dtype; model and kernel dtype requirements still apply.
 
-Keep Decode's HiSparse layout selection unchanged. HiSparse Pull receives the
-separate K/V planes and reorders them into token-major Host rows; layerwise Push
-writes each head's K/V components into those same rows. The QSA HiSparse transfer
-adapter still requires matching P/D TP and PCP=DCP=1. Moving layout selection out
-of those topology checks does not enable new HiSparse PCP/DCP configurations,
-TP-size mismatch or quantized multi-head transfer.
-Ordinary K/V planes retained by a HiSparse instance keep their token-major
-Decode layout; the boundary adapter maps their heads without changing the cache writer.
+QSA HiSparse P/D transfer requires matching TP sizes and PCP=DCP=1 on both endpoints.
+Pull reorders received K/V into token-major Host rows; Push writes each head directly
+into those rows. Decode's cache layout is unchanged. Quantized multi-head transfer
+is not supported.
 
 #### Prefill DCP with HiSparse on Decode
 
