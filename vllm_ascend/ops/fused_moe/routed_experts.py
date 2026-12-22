@@ -67,7 +67,10 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
-_BF16_NZ_TILE_SIZE = 16
+# Standard BF16 FRACTAL_NZ uses 16 rows and
+# 32 bytes / 2 bytes per BF16 element = 16 columns.
+_BF16_NZ_BLOCK_ROWS = 16
+_BF16_NZ_BLOCK_COLS = 16
 
 
 @lru_cache(maxsize=1)
@@ -471,8 +474,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 and weight.device.type == "npu"
                 and weight.is_contiguous()
                 and weight.storage_offset() == 0
-                and weight.shape[-2] % _BF16_NZ_TILE_SIZE == 0
-                and weight.shape[-1] % _BF16_NZ_TILE_SIZE == 0
+                and weight.shape[-2] % _BF16_NZ_BLOCK_ROWS == 0
+                and weight.shape[-1] % _BF16_NZ_BLOCK_COLS == 0
                 and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ
             ):
                 flattened_weights.append(weight)
