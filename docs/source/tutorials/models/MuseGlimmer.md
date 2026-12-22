@@ -21,6 +21,7 @@ The current validated hardware is Ascend 950DT. Validation on Ascend A2 and A3 i
 | Prefill | Chunked prefill enabled, prefix caching disabled |
 | Model context capacity | 1,048,576 tokens |
 | Context in the examples | Text: 131,072 tokens; multimodal: 8,192 tokens including completion |
+| Tool calling | `--enable-auto-tool-choice --tool-call-parser muse_glimmer` |
 
 See [Supported Models](../../user_guide/support_matrix/supported_models.md) and the
 [Feature Guide](../../user_guide/feature_guide/index.md) for the wider support matrix and configuration options.
@@ -110,7 +111,8 @@ vllm serve "$MODEL_PATH" \
     --tensor-parallel-size 4 --enforce-eager \
     --block-size 128 --no-enable-prefix-caching --enable-chunked-prefill \
     --max-num-batched-tokens 2048 --max-num-seqs 32 \
-    --max-model-len 131072 --gpu-memory-utilization 0.8
+    --max-model-len 131072 --gpu-memory-utilization 0.8 \
+    --enable-auto-tool-choice --tool-call-parser muse_glimmer
 ```
 
 The scheduler can process up to 2,048 tokens per iteration across at most 32 sequences.
@@ -121,6 +123,14 @@ For chat completions, add `--reasoning-parser muse_glimmer` to the launch comman
 The built-in vLLM parser separates `to=self` reasoning from the `to=user` answer.
 Display `choices[0].message.content` as the final answer. The raw text completions
 in Section 6 do not require this flag.
+
+For function calling, the startup commands also include
+`--enable-auto-tool-choice --tool-call-parser muse_glimmer`. The `muse_glimmer`
+tool parser converts `to=tool` messages into OpenAI-compatible `tool_calls`.
+Add both tool-calling flags only when requests use `tools`; for PD deployment,
+put them on the API-serving role. See
+[Tool Calling](../../user_guide/support_matrix/supported_features.md#tool-calling)
+for a request example.
 
 Check readiness from another terminal. If the check fails, inspect the startup log and the
 [FAQ](#10-faq) before sending requests.
@@ -146,6 +156,7 @@ vllm serve "<YOUR_MODEL_PATH>" \
     --tensor-parallel-size 4 --dtype bfloat16 --enforce-eager \
     --max-model-len 8192 --max-num-seqs 2 --max-num-batched-tokens 4096 \
     --gpu-memory-utilization 0.7 --no-enable-prefix-caching \
+    --enable-auto-tool-choice --tool-call-parser muse_glimmer \
     --reasoning-parser muse_glimmer --limit-mm-per-prompt '{"image":1,"video":1}'
 ```
 

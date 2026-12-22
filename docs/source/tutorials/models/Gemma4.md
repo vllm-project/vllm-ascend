@@ -90,6 +90,9 @@ export MODEL_PATH=/root/.cache/path/to/gemma4
 vllm serve ${MODEL_PATH} \
   --served-model-name gemma4 \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser gemma4 \
+  --chat-template examples/tool_chat_template_gemma4.jinja \
   --tensor-parallel-size 4 \
   --max-model-len 32768 \
   --enforce-eager
@@ -106,6 +109,9 @@ export MODEL_PATH=/root/.cache/path/to/gemma4
 vllm serve ${MODEL_PATH} \
   --served-model-name gemma4 \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser gemma4 \
+  --chat-template examples/tool_chat_template_gemma4.jinja \
   --tensor-parallel-size 4 \
   --max-model-len 32768 \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
@@ -125,6 +131,9 @@ The following commands use TP4DP2 across all 8 NPUs on one 950DT Products node. 
     vllm serve ${MODEL_PATH} \
       --served-model-name gemma4 \
       --trust-remote-code \
+      --enable-auto-tool-choice \
+      --tool-call-parser gemma4 \
+      --chat-template examples/tool_chat_template_gemma4.jinja \
       --tensor-parallel-size 4 \
       --data-parallel-size 2 \
       --quantization ascend \
@@ -142,6 +151,9 @@ The following commands use TP4DP2 across all 8 NPUs on one 950DT Products node. 
     vllm serve ${MODEL_PATH} \
       --served-model-name gemma4 \
       --trust-remote-code \
+      --enable-auto-tool-choice \
+      --tool-call-parser gemma4 \
+      --chat-template examples/tool_chat_template_gemma4.jinja \
       --tensor-parallel-size 4 \
       --data-parallel-size 2 \
       --enable-expert-parallel \
@@ -162,6 +174,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--enforce-eager`: enables eager execution for baseline verification.
 - `--compilation-config`: configures graph execution. `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, and `PIECEWISE` is also supported.
 - `--trust-remote-code`: allows vLLM to load model-specific code when required by the model repository.
+- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template examples/tool_chat_template_gemma4.jinja`: enable function calling for Gemma4's native tool-call protocol. The chat template path is relative to the vLLM source tree; use the matching template from your vLLM installation. Add these flags only when requests use `tools`.
 
 #### Service Verification
 

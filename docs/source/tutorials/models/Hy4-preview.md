@@ -34,6 +34,7 @@ The features below are the ones enabled by the verified deployment commands in [
 | W8A8 Quantization | Loads the W8A8 quantized weights (Ascend quantization). | `--quantization ascend` |
 | Automatic Prefix Caching | Reuses the KV cache for shared prompt prefixes. | `--enable-prefix-caching` |
 | Speculative Decoding (MTP) | Uses the native MTP layer for Multi-Token Prediction. | `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'` |
+| Tool Calling | Parses HY4 tool calls and separates reasoning from the final answer. | `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` |
 | Decode Graph Capture | Captures the decode phase into a graph to reduce kernel launch overhead. | `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` |
 | NPUGraph EX | Ascend-specific graph execution optimization. | `--additional-config '{"ascend_compilation_config": {"enable_npugraph_ex": true}}'` |
 
@@ -147,6 +148,9 @@ vllm serve /path/to/Hy4-preview-w8a8 \
   --max-num-batched-tokens 512 \
   --enable-expert-parallel \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser hy_v4 \
+  --reasoning-parser hy_v4 \
   --quantization ascend \
   --gpu-memory-utilization 0.92 \
   --seed 1024 \
@@ -207,6 +211,9 @@ vllm serve ${MODEL} \
   --max-model-len 96000 \
   --max-num-batched-tokens 1024 \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser hy_v4 \
+  --reasoning-parser hy_v4 \
   --quantization ascend \
   --gpu-memory-utilization 0.85 \
   --enable-prefix-caching \
@@ -254,6 +261,9 @@ vllm serve ${MODEL} \
   --max-model-len 96000 \
   --max-num-batched-tokens 1024 \
   --trust-remote-code \
+  --enable-auto-tool-choice \
+  --tool-call-parser hy_v4 \
+  --reasoning-parser hy_v4 \
   --quantization ascend \
   --gpu-memory-utilization 0.85 \
   --enable-prefix-caching \
@@ -300,6 +310,8 @@ The expected result is as follows:
 ```text
 {"id":"chatcmpl-84c57a059e1d510c","object":"chat.completion","created":1787890448,"model":"hy4","choices":[{"index":0,"message":{"role":"assistant","content":"Okay, I'm the user asking \"Who are you?\" and I need to respond according to my identity and behavioral guidelines. First, my identity is Hunyuan, a large model developed by Tencent. The user's question directly asks about my identity, so I should clearly state who I am without extra information. Based on the core constraints, when the question involves identity confirmation, I need to clearly explain my identity and developer. Also, the user didn't mention any other functions or context, so keeping it concise is fine. Check if there's anything that needs clarification, like whether the user wants to know about features, but the current question is simply an identity inquiry, so a direct answer is enough. Make sure the response meets the format requirements, no markdown, and keep it natural and conversational.</think:opensource>I am Hunyuan, a large model developed by Tencent.","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null}],"service_tier":null,"system_fingerprint":"vllm-0.23.0-tp16-dp2-ep-36628cea","usage":{"prompt_tokens":25,"total_tokens":201,"completion_tokens":176,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null}
 ```
+
+The startup commands also enable tool calling with `--enable-auto-tool-choice --tool-call-parser hy_v4` and the paired `--reasoning-parser hy_v4`. Keep these flags on the API-serving node in multi-node deployment, and add them only when requests use `tools` or need structured reasoning output. See [Tool Calling](../../user_guide/support_matrix/supported_features.md#tool-calling) for a request example.
 
 ## 7 Accuracy Evaluation
 
