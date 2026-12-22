@@ -2,7 +2,6 @@ test_cases:
   - name: Qwen3.8-27B-w8a8-PP2-TP2-AIME2025
     model: Eco-Tech/Qwen3.8-27B-w8a8
     envs:
-      VLLM_CACHE_ROOT: "$(mktemp -d)"
       SERVER_PORT: "DEFAULT_PORT"
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
       TASK_QUEUE_ENABLE: "1"

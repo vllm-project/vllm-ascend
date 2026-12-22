@@ -42,6 +42,11 @@ on:
         type: boolean
         default: false
         description: Try a Recipe-rendered SIT config before the original config
+      isolate_vllm_cache:
+        required: false
+        type: boolean
+        default: false
+        description: Use a fresh VLLM_CACHE_ROOT for this test job
       soc_version:
         required: true
         type: string
@@ -390,6 +395,12 @@ jobs:
         run: |
           rm -rf /root/ascend/log
           mkdir -p /root/ascend/log
+
+      - name: Isolate vLLM cache
+        if: ${{ inputs.isolate_vllm_cache }}
+        run: |
+          cache_root=$(mktemp -d)
+          echo "VLLM_CACHE_ROOT=$cache_root" >> "$GITHUB_ENV"
 
       - name: Run Pytest (py-driven)
         id: pytest-driven

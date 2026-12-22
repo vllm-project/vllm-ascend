@@ -1,9 +1,6 @@
 import logging
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-from tempfile import TemporaryDirectory
 from typing import Any
 
 import regex as re
@@ -90,17 +87,6 @@ class SingleNodeConfig:
             return str(envs.get(key, m.group(0)))
 
         return [pattern.sub(repl, str(arg)) for arg in values]
-
-    @contextmanager
-    def server_env(self, overrides: dict[str, str]) -> Iterator[dict[str, Any]]:
-        env = {**self.envs, **overrides}
-        # Popen receives an env mapping. Resolve only this marker, never execute YAML as shell code.
-        if env.get("VLLM_CACHE_ROOT") == "$(mktemp -d)":
-            with TemporaryDirectory() as cache_root:
-                env["VLLM_CACHE_ROOT"] = cache_root
-                yield env
-        else:
-            yield env
 
     def _get_required_port(self, key: str) -> int:
         value = self.envs.get(key)
