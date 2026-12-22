@@ -373,6 +373,8 @@ jobs:
     permissions:
       contents: read
       security-events: read
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     env:
       CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
     needs: [prepare]
@@ -386,7 +388,7 @@ jobs:
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
     runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -403,6 +405,8 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           tools: linked
+          ram: 4096
+          threads: 2
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@v4
@@ -410,6 +414,9 @@ jobs:
           category: "/language:${{ matrix.language }}"
           output: sarif-results
           upload: never
+          upload-database: false
+          ram: 4096
+          threads: 2
 
       - name: Checkout gate script from the base commit
         uses: actions/checkout@v7
