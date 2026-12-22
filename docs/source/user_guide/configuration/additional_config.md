@@ -539,6 +539,18 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 }
 ```
 
+## GDN indexed checkpoint pages
+
+| Key | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `gdn_indexed_checkpoint_pages` | bool | false | Allow A5 CHUNK32 FLA to read and update the scheduler's recurrent pages during checkpoint prefill. |
+
+Enable only with a matching **GDN2 indexed-page wheel and OPP**.
+The older FP32 snapshot signature cannot identify the installed OPP ABI.
+This requires `gdn_internal_prefill_checkpoints`, APC, TP1, non-speculative
+decoding and `VLLM_ASCEND_GDN_PREFILL_REUSE=1`. Other configurations keep
+their existing dispatch. See [GDN prefill reuse](../feature_guide/gdn_prefill_reuse.md).
+
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.

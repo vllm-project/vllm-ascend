@@ -82,6 +82,13 @@ def initialize_gdn_checkpoints(layer) -> None:
         and _supports_chunk32_export(layer)
     ):
         layer._reuse_gdn_prefill = True
+        if getattr(get_ascend_config(), "gdn_indexed_checkpoint_pages", False):
+            # A BF16 intermediate-state kernel alone cannot accept snapshot outputs.
+            from vllm_ascend.attention.gdn import _fla_prefill_exports_checkpoints, _get_fla_gdn_prefill_op
+
+            if not _fla_prefill_exports_checkpoints(_get_fla_gdn_prefill_op(), torch.float32):
+                raise ValueError("Indexed GDN pages require a matching A5 CHUNK32 FLA wheel and OPP")
+            layer._gdn_indexed_pages = True
         logger.info_once("Enabled A5 GDN prefill workspace reuse for checkpoint layers")
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
     layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_kernel_size - 1)
@@ -90,7 +97,8 @@ def initialize_gdn_checkpoints(layer) -> None:
 def ensure_gdn_checkpoint_workspace(layer, tensor):
     if getattr(layer, "_exports_checkpoints", False) and layer._ascend_checkpoint_workspace is None:
         # Allocate during the profiling forward, including when its metadata is
-        # None, so KV-cache sizing accounts for the persistent FP32 snapshots.
+        # None, so KV-cache sizing accounts for the persistent snapshots.
+        dtype = layer.get_state_dtype()[1] if getattr(layer, "_gdn_indexed_pages", False) else torch.float32
         shape = (
             layer.vllm_config.scheduler_config.max_num_seqs,
             layer.num_v_heads // layer.tp_size,
@@ -106,12 +114,12 @@ def ensure_gdn_checkpoint_workspace(layer, tensor):
                 workspace is not None
                 and getattr(candidate, "vllm_config", None) is layer.vllm_config
                 and tuple(workspace.shape) == shape
-                and workspace.dtype == torch.float32
+                and workspace.dtype == dtype
                 and workspace.device == tensor.device
             ):
                 layer._ascend_checkpoint_workspace = workspace
                 return
-        layer._ascend_checkpoint_workspace = tensor.new_empty(shape, dtype=torch.float32)
+        layer._ascend_checkpoint_workspace = tensor.new_empty(shape, dtype=dtype)
 
 
 @dataclass(frozen=True)

@@ -119,3 +119,70 @@ def try_store_gdn_states(x, conv, snapshot, state, final, cu, checkpoint, select
         tile,
     )
     return True
+
+
+@triton.jit
+def _pack_gdn_pages(
+    desc,
+    offsets,
+    dest,
+    active,
+    restored,
+    stride: tl.int64,
+    pages,
+    elements,
+    active_stride,
+    restore_stride,
+    count,
+    BLOCK: tl.constexpr,
+):
+    # GDN2 header (12 int32 words): marker, page stride (low, high),
+    # page count, addressable elements, ABI tag and six reserved words.
+    # Each sequence supplies offset, checkpoint page, active page and restore flag.
+    lane = tl.arange(0, BLOCK)
+    mask = lane < count
+    tl.store(desc + lane, tl.full((BLOCK,), 0, tl.int32), mask=(lane >= 6) & (lane < 12))
+    tl.store(desc, -2147483647 - 1)
+    tl.store(desc + 1, stride)
+    tl.store(desc + 2, 0)
+    tl.store(desc + 3, pages)
+    tl.store(desc + 4, elements)
+    tl.store(desc + 5, 0x47444E32)
+    base = desc + 12 + 4 * lane
+    tl.store(base, tl.load(offsets + lane, mask, 0), mask)
+    tl.store(base + 1, tl.load(dest + lane, mask, 0), mask)
+    tl.store(base + 2, tl.load(active + lane * active_stride, mask, 0), mask)
+    tl.store(base + 3, tl.load(restored + lane * restore_stride, mask, 0).to(tl.int32), mask)
+
+
+@triton.jit
+def _copy_checkpoint_history(
+    x,
+    conv,
+    cu,
+    offsets,
+    dest,
+    sx: tl.int64,
+    sc: tl.int64,
+    sh,
+    pages,
+    WIDTH: tl.constexpr,
+    HIST: tl.constexpr,
+    NULL: tl.constexpr,
+    B: tl.constexpr,
+):
+    i, j = tl.program_id(0), tl.program_id(1)
+    idx = i * B + tl.arange(0, B)
+    dst = tl.load(dest + j).to(tl.int64)
+    step = tl.load(offsets + j)
+    end = tl.load(cu + j) + step
+    mask = (
+        (dst != NULL)
+        & (dst >= 0)
+        & (dst < pages)
+        & (step >= HIST)
+        & (step <= tl.load(cu + j + 1) - tl.load(cu + j))
+        & (idx < WIDTH * HIST)
+    )
+    v = tl.load(x + (end - HIST + idx // WIDTH).to(tl.int64) * sx + idx % WIDTH, mask, 0)
+    tl.store(conv + dst * sc + (idx // WIDTH) * sh + idx % WIDTH, v, mask)

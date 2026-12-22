@@ -60,3 +60,50 @@ def test_incompatible_selection_keeps_export_fallback():
         assert not gp._store_states(layer, metadata, None, None, None)
         export.assert_called_once_with(layer, metadata, None, None, None)
         assert not hasattr(metadata, "_gdn_store_layout")
+
+
+def test_indexed_pages_reuse_descriptors_but_address_each_layer_storage():
+    batch = _batch(2)
+    batch.prefill_query_start_loc = torch.tensor([0, 64, 128], dtype=torch.int32)
+    batch.prefill_state_indices = torch.tensor([1, 2], dtype=torch.int32)
+    batch.checkpoint = SimpleNamespace(
+        offsets=[32, 0],
+        query_lens=[64, 64],
+        checkpoint_offsets=torch.tensor([32, 0], dtype=torch.int32),
+        state_indices=torch.tensor([3, 0], dtype=torch.int32),
+    )
+    raw = torch.empty(128, 16)
+    layer = SimpleNamespace(kv_cache=(torch.empty(5, 3, 16),), conv_kernel_size=4)
+    for dtype in (torch.bfloat16, torch.float32):
+
+        def state(dtype=dtype):
+            # A layer can start at a nonzero offset and contain padding between pages.
+            return torch.empty(6, 33, 128, 128, dtype=dtype)[1:, :32]
+
+        first, second = state(), state()
+        with patch.object(gp, "_pack_gdn_pages") as pack:
+            desc, view = gp._indexed_checkpoint_plan(layer, batch, raw, first)
+            other_desc, other_view = gp._indexed_checkpoint_plan(layer, batch, raw, second)
+            assert desc.shape == (5, 4) and desc is other_desc
+            assert view.data_ptr() == first.data_ptr() and other_view.data_ptr() == second.data_ptr()
+            assert other_view.numel() == 4 * second.stride(0) + second[0].numel()
+            assert pack.__getitem__.call_count == 1
+            batch.checkpoint.state_indices = torch.tensor([4, 0], dtype=torch.int32)
+            assert gp._indexed_checkpoint_plan(layer, batch, raw, second)[0] is not desc
+            assert pack.__getitem__.return_value.call_args.args[2] is batch.checkpoint.state_indices
+
+    for offset in (1, 31, 64, 96):
+        batch.checkpoint.offsets[0] = offset
+        assert gp._indexed_checkpoint_plan(layer, batch, raw, first) is None
+
+
+def test_indexed_gather_bypass_does_not_leak_into_the_next_prefill():
+    batch = _batch(2)
+    state = torch.empty((4, 32, 8, 8), dtype=torch.bfloat16)
+    a = torch.empty((32, 32), dtype=torch.bfloat16)
+    with patch.object(gp, "get_vectorcore_num", return_value=24), patch.object(gp, "_launch") as launch:
+        gp._prepare_inputs(batch, state, a, a, a, a, indexed=True)
+        assert launch.call_count == 1
+        assert launch.call_args.args[0] is gp.fused_gdn_gating_kernel
+        gp._prepare_inputs(batch, state, a, a, a, a)
+        assert launch.call_args.args[0] is gp._gather_ssm_states_kernel

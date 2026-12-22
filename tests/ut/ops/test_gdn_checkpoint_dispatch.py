@@ -162,6 +162,12 @@ def test_workspace_sharing_and_fallback():
     assert first._ascend_checkpoint_workspace.shape == (2, 2, 8, 4)
     assert first._ascend_checkpoint_workspace.dtype == torch.float32
     assert fallback._ascend_checkpoint_workspace is None
+    indexed = layer()
+    indexed._gdn_indexed_pages = True
+    indexed.get_state_dtype = lambda: (torch.bfloat16, torch.bfloat16)
+    gdn_checkpoint.ensure_gdn_checkpoint_workspace(indexed, torch.empty(1))
+    assert indexed._ascend_checkpoint_workspace.dtype == torch.bfloat16
+    assert indexed._ascend_checkpoint_workspace is not first._ascend_checkpoint_workspace
 
 
 @pytest.mark.parametrize("suppress_level", [0, 3])
