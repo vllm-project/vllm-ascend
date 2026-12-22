@@ -68,7 +68,8 @@ _DEFAULTS: dict[str, Any] = {
         "dump_dir": None,
     },
     "ascend_log": {
-        "level": "INFO",
+        # None: follow VLLM_LOGGING_LEVEL instead of pinning a level.
+        "level": None,
         # Relative module paths under vllm_ascend forced to DEBUG, e.g. ["runtime_guard"].
         "debug": [],
         # Per-logger overrides, e.g. {"vllm.worker": "WARNING", "runtime_guard": "DEBUG"}.

@@ -378,9 +378,9 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
         data["report"][max_key] = int(max_val)
     if "max_per_req" in data["report"] and data["report"]["max_per_req"] is not None:
         data["report"]["max_per_req"] = int_field(data["report"]["max_per_req"], "report.max_per_req", min_value=1)
-    level = data["ascend_log"].get("level", "INFO")
-    if not isinstance(level, str):
-        raise ValueError("ascend_log.level must be str")
+    level = data["ascend_log"].get("level")
+    if level is not None and not isinstance(level, str):
+        raise ValueError("ascend_log.level must be str or null")
     unknown_ascend = sorted(set(data["ascend_log"]) - ASCEND_LOG_KEYS)
     if unknown_ascend:
         raise ValueError(f"ascend_log has unknown key(s) {unknown_ascend}; allowed={sorted(ASCEND_LOG_KEYS)}")
@@ -975,7 +975,13 @@ class RuntimeConfig:
         return True
 
     def ascend_log_level(self) -> str:
-        return str(self.ascend_log.get("level", "INFO")).upper()
+        """Base level for the ``vllm_ascend`` tree; unset follows ``VLLM_LOGGING_LEVEL``."""
+        level = self.ascend_log.get("level")
+        if level is None:
+            from vllm import envs
+
+            level = getattr(envs, "VLLM_LOGGING_LEVEL", None) or "INFO"
+        return str(level).upper()
 
     def ascend_log_debug_modules(self) -> list[str]:
         raw = self.ascend_log.get("debug", [])
