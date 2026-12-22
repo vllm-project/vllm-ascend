@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import torch
 import torch_npu
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageEntry, StorageRecord, storage_bytes
+from vllm.preload.protocol import WeightCacheUnavailableError
 
 NPU_IPC_BACKEND = "npu_ipc"
 # torch_ipc is the upstream CLI default; on NPU it selects the NPU backend.
@@ -61,7 +62,20 @@ class NPUStorageEntry:
             args = list(self.ipc_args)
             # The daemon and engine can map different visible devices.
             args[IPC_DEVICE_INDEX] = device_index
-            buffer = rebuild_npu_tensor(*args)
+            try:
+                buffer = rebuild_npu_tensor(*args)
+            except torch.OutOfMemoryError:
+                raise
+            except RuntimeError as exc:
+                # A producer exit can invalidate either the event or the memory
+                # key. Match the failing call too, since 507899 is a generic
+                # driver error and later CANN diagnostics may list other calls.
+                call, _, code = str(exc).partition("\n")[0].rpartition(", error code is ")
+                if ("AclIpcOpenEventHandle(" in call and code == "107017") or (
+                    "AclrtIpcMemImportByKey(" in call and code == "507899"
+                ):
+                    raise WeightCacheUnavailableError(str(exc)) from exc
+                raise
             if buffer.device.type != "npu":
                 raise ValueError("Rebuilt preload storage is not on an NPU")
         return StorageRecord(owner=buffer, storage=buffer.untyped_storage())

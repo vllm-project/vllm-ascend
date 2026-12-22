@@ -54,8 +54,8 @@ class AscendIpcWeightCacheLoader(IpcWeightCacheLoader):
         return model
 
     def _fallback_load(self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str) -> torch.nn.Module:
-        # The upstream exception handler has exited, so failed constructor
-        # tracebacks and model cycles can be reclaimed before disk allocation.
+        # Upstream clears partially rebuilt records before calling us from
+        # its exception handler. Reclaim unused memory before disk allocation.
         gc.collect()
         torch.accelerator.empty_cache()
         return super()._fallback_load(vllm_config, model_config, prefix)

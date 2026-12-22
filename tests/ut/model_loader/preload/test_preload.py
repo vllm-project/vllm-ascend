@@ -188,6 +188,42 @@ def loader_setup(monkeypatch):
     return upstream
 
 
+@pytest.mark.parametrize(
+    "error,recoverable",
+    [
+        (RuntimeError("acl::AclIpcOpenEventHandle(*handle, &event_), error code is 107017"), True),
+        (RuntimeError("acl::AclrtIpcMemImportByKey(...), error code is 507899"), True),
+        (torch.OutOfMemoryError("NPU out of memory"), False),
+        (RuntimeError("acl::AclrtIpcMemImportByKey(...), error code is 207001"), False),
+        (RuntimeError("unrelated operation, error code is 507899"), False),
+    ],
+)
+def test_ipc_rebuild_failure_policy(monkeypatch, loader_setup, error, recoverable):
+    upstream = loader_setup
+    loader = _loader()
+    entry = npu_ipc.NPUStorageEntry(ipc_args=tuple(range(15)))
+    response = {"status": "ok", "gpu_uuid": "uuid", "backend": "torch_ipc", "storages": [entry]}
+    monkeypatch.setattr(upstream, "build_weight_cache_key", Mock())
+    monkeypatch.setattr(loader, "_connect", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(loader, "_check_gpu_uuid", Mock())
+    monkeypatch.setattr(upstream, "send_msg", Mock())
+    monkeypatch.setattr(upstream, "recv_msg", lambda _: response)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu.multiprocessing.reductions", SimpleNamespace(rebuild_npu_tensor=Mock(side_effect=error))
+    )
+    disk_load = Mock(return_value=torch.nn.Module())
+    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_fallback_load", disk_load)
+    if recoverable:
+        assert loader.load_model(SimpleNamespace(), SimpleNamespace()) is disk_load.return_value
+        disk_load.assert_called_once()
+    else:
+        with pytest.raises(RuntimeError) as exc:
+            loader.load_model(SimpleNamespace(), SimpleNamespace())
+        assert exc.value is error
+        disk_load.assert_not_called()
+
+
 def test_zero_copy_load_marks_daemon_owned_weights(monkeypatch, loader_setup):
     from vllm_ascend.ops import rotary_embedding as rope
 
