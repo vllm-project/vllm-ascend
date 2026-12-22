@@ -106,9 +106,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # requests offset the cap only with non-NULL blocks held exclusively by that
 # request; releasing shared blocks does not return capacity to the pool.
 # Uncapped allocation and full-attention managers retain upstream behavior.
-# Upstream plan: contribute physical-block accounting to vLLM and remove this
-# patch once both supported vLLM versions cover first-time and shared-block
-# admission accounting.
+# vLLM #75724 handles physical-block accounting on main. Remove this patch
+# when v0.35.0 is no longer supported.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 

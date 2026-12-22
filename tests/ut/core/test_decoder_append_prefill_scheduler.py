@@ -220,6 +220,7 @@ def make_scheduler(cls):
         manager.coordinator.get_num_blocks_to_allocate.return_value = 0
     else:
         manager.get_request_remaining_blocks.return_value = 0
+        manager.num_recyclable_hit_blocks.return_value = 0
     manager.get_num_common_prefix_blocks.return_value = [0]
     manager.take_boundary_state_offloads.return_value = {}
     manager.take_kv_cache_block_copies.return_value = ([], [])

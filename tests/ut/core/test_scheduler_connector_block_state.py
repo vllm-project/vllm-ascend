@@ -63,6 +63,30 @@ def test_failed_async_load_yields_to_kv_holder(async_load_scheduler):
     assert failed in scheduler.waiting
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Unified KV admission requires vLLM #75724")
+@pytest.mark.parametrize("decode_tokens, shared_blocks", [(3, 0), (0, 1)])
+def test_async_load_reserves_decode_and_shared_blocks(monkeypatch, async_load_scheduler, decode_tokens, shared_blocks):
+    scheduler = async_load_scheduler
+    scheduler.scheduler_reserve_full_isl = False
+    scheduler._decode_step_tokens = decode_tokens
+    manager = scheduler.kv_cache_manager
+    # Four free blocks fit the prompt alone, but not the first decode step
+    # or the reservation lost by sharing a recyclable prefix block.
+    monkeypatch.setattr(manager.block_pool, "get_num_free_blocks", lambda: 4)
+    monkeypatch.setattr(manager, "num_recyclable_hit_blocks", lambda blocks: shared_blocks)
+    request = create_request(1, num_tokens=64, block_size=16)
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert request in scheduler.waiting
+    assert request not in scheduler._parked_reservations
+    scheduler.connector.update_state_after_alloc.assert_not_called()
+
+    monkeypatch.setattr(manager.block_pool, "get_num_free_blocks", lambda: 5)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.connector.update_state_after_alloc.assert_called_once()
+
+
 @pytest.mark.parametrize("chunk_budget", [16, 64])
 def test_async_kv_load_transfers_parked_reservation(monkeypatch, async_load_scheduler, chunk_budget):
     scheduler = async_load_scheduler

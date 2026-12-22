@@ -201,6 +201,18 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             if not load_async or not ext_tokens:
                 continue
 
+            num_recyclable_hit_blocks = 0
+            full_sequence_must_fit = self.scheduler_reserve_full_isl
+            admission_kwargs: dict[str, Any] = {}
+            if not vllm_version_is("0.35.0"):
+                num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
+                full_sequence_must_fit = True
+                admission_kwargs["reserved_blocks"] = (
+                    self._inflight_prefill_reserved_blocks() + num_recyclable_hit_blocks
+                )
+                admission_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+                admission_kwargs["has_scheduled_reqs"] = bool(self.running)
+
             new_blocks = self.kv_cache_manager.allocate_slots(
                 request,
                 0,
@@ -209,11 +221,16 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 num_lookahead_tokens=0,
                 num_external_computed_tokens=ext_tokens,
                 delay_cache_blocks=True,
-                full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                full_sequence_must_fit=full_sequence_must_fit,
+                **admission_kwargs,
             )
             if new_blocks is None:
                 kv_not_ready_req_ids.add(request.request_id)
                 continue
+
+            if num_recyclable_hit_blocks:
+                for parked in self._parked_reservations:
+                    self._reserve_parked(parked)
 
             self.connector.update_state_after_alloc(
                 request,
@@ -1113,13 +1130,18 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
                     num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
 
+                # Sharing a prefix consumes blocks another request would recycle.
+                num_recyclable_hit_blocks = 0
+                full_sequence_must_fit = self.scheduler_reserve_full_isl
+                admission_kwargs: dict[str, Any] = {}
+                if not vllm_version_is("0.35.0"):
+                    num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
+                    full_sequence_must_fit = full_sequence_must_fit or load_kv_async
+                    admission_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+
                 reserved_blocks = 0
                 if load_kv_async:
-                    # An async load holds its blocks for the whole transfer with
-                    # no forward progress and isn't preemptible here. Admit it
-                    # only if it fits in (free - other in-flight reservations), to
-                    # avoid deadlock and predictable preemptions.
-                    reserved_blocks = self._inflight_prefill_reserved_blocks()
+                    reserved_blocks = self._inflight_prefill_reserved_blocks() + num_recyclable_hit_blocks
 
                 skip_zeroing_group_ids: tuple[int, ...] = ()
                 if load_kv_async and self.connector is not None:
@@ -1139,9 +1161,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     delay_cache_blocks=load_kv_async,
                     skip_zeroing_group_ids=skip_zeroing_group_ids,
                     num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                    full_sequence_must_fit=full_sequence_must_fit,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
+                    **admission_kwargs,
                 )
 
                 if new_blocks is None:
@@ -1152,6 +1175,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.35.0")):
                         self.encoder_cache_manager.free(request)
                     break
+
+                if num_recyclable_hit_blocks:
+                    for parked in self._parked_reservations:
+                        self._reserve_parked(parked)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that

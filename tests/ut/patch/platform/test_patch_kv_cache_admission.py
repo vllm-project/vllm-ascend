@@ -26,6 +26,7 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.patch.platform import patch_kv_cache_admission  # noqa: F401
+from vllm_ascend.utils import vllm_version_is
 
 
 def _manager_layout(kind):
@@ -206,8 +207,10 @@ def test_uncached_inflight_prefill_reserves_only_remaining_capacity(kind):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.kv_cache_manager = cache
     scheduler.max_model_len = max_model_len
-    scheduler.num_spec_tokens = 0
-    scheduler._parked_reserved_blocks = 0
+    if vllm_version_is("0.35.0"):
+        scheduler.num_spec_tokens = 0
+    else:
+        scheduler._decode_step_tokens = 0
     scheduler._inflight_prefills = {request}
     scheduler._parked_reserved_blocks = 0
     expected = manager.max_admission_blocks_per_request - len(blocks)
@@ -258,8 +261,10 @@ def test_async_remote_admission_leaves_capacity_to_resume_prefill():
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.kv_cache_manager = cache
     scheduler.max_model_len = 200000
-    scheduler.num_spec_tokens = 0
-    scheduler._parked_reserved_blocks = 0
+    if vllm_version_is("0.35.0"):
+        scheduler.num_spec_tokens = 0
+    else:
+        scheduler._decode_step_tokens = 0
     scheduler._inflight_prefills = set()
     scheduler._parked_reserved_blocks = 0
     admitted = []
