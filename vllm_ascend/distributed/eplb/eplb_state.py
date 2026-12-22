@@ -7,11 +7,10 @@ import inspect
 import sys
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, fields
+from dataclasses import fields
 from datetime import timedelta
 from typing import Any
 
@@ -65,23 +64,6 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 # mask per micro-batch. Read directly rather than through _EXTRA_CTX: the
 # proxy cannot create the list atomically, which DBO needs.
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
-
-
-@dataclass
-class _PendingSyncCycle:
-    model_key: str
-    model_state: _eplb_state.EplbModelState
-    old_mapping: torch.Tensor
-    cycle_target: torch.Tensor
-    new_mapping: torch.Tensor
-    new_logical_map: torch.Tensor
-    new_replica_count: torch.Tensor
-    remaining_layers: deque[int]
-    total_changed_layers: int
-    rank_node_ids: np.ndarray
-    total_transfer_ms: float = 0.0
-    max_step_ms: float = 0.0
-    span_steps: int = 0
 
 
 def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
@@ -385,9 +367,6 @@ class AscendEplbState(_eplb_state.EplbState):
         # Main creates and resets this event in the upstream worker lifecycle.
         self._stop_async = self.async_worker_stop
         self._suspended = False
-        self._pending_sync_cycles: deque[_PendingSyncCycle] = deque()
-        self._stepping_sync_rearrange: bool = False
-        self._deferred_sync_step: int | None = None
         self._close_error: Exception | None = None
         self._sync_commit_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
@@ -658,7 +637,6 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def close(self) -> None:
         """Close EPLB while its CPU groups and NPU mappings are still alive."""
-        self._clear_pending_sync_cycles()
         self.raise_if_close_failed()
         try:
             self._suspended = True
@@ -852,58 +830,7 @@ class AscendEplbState(_eplb_state.EplbState):
                         self._load_stats_window_start_index + 1
                     ) % self.expert_load_window_size
                 self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
-        if is_profile or getattr(self, "_suspended", False) or getattr(self, "static_mode", False):
-            super().step(is_dummy=is_dummy, is_profile=is_profile, log_stats=log_stats)
-            return
-
-        # Pace synchronous cycles across consecutive step boundaries: the
-        # trigger step only plans and queues changed layers, and subsequent
-        # steps (including dummy steps so DP/EP collectives stay in lockstep)
-        # commit one layer per step before resetting the rearrangement interval.
-        had_pending_sync = self._has_pending_sync_cycles()
-        next_step_count = getattr(self, "expert_rearrangement_step", 0) + 1
-        self._stepping_sync_rearrange = True
-        self._deferred_sync_step = next_step_count if had_pending_sync else None
-        try:
-            super().step(is_dummy=is_dummy, is_profile=is_profile, log_stats=log_stats)
-            if had_pending_sync:
-                self._advance_pending_sync_step()
-                if not self._has_pending_sync_cycles():
-                    self._finish_sync_cycle_reset(log_stats=log_stats)
-        except Exception:
-            if (
-                had_pending_sync
-                and getattr(self, "_sync_commit_error", None) is None
-                and not self._has_pending_sync_cycles()
-            ):
-                self._refresh_should_record(log_stats=log_stats)
-            raise
-        finally:
-            self._stepping_sync_rearrange = False
-            self._deferred_sync_step = None
-
-    def _should_record_current_step(self, log_stats: bool = False) -> bool:
-        # Pause load recording while a paced sync cycle is in flight so mixed
-        # placements are not sampled; keep recording only for balancedness logs.
-        if self._has_pending_sync_cycles():
-            if not log_stats:
-                return False
-            log_interval = self.parallel_config.eplb_config.log_balancedness_interval
-            steps_until_next_log = (log_interval - (self.expert_rearrangement_step % log_interval)) % log_interval
-            return steps_until_next_log <= self.expert_load_window_size
-        return super()._should_record_current_step(log_stats=log_stats)
-
-    def _finish_sync_cycle_reset(self, *, log_stats: bool | None = None) -> None:
-        self.expert_rearrangement_step = 0
-        self._has_fresh_recorded_load = False
-        self._refresh_should_record(log_stats=log_stats)
-
-    def _refresh_should_record(self, *, log_stats: bool | None = None) -> None:
-        if hasattr(self, "expert_rearrangement_step_interval") and hasattr(self, "expert_load_window_size"):
-            if log_stats is None:
-                eplb_config = getattr(getattr(self, "parallel_config", None), "eplb_config", None)
-                log_stats = bool(getattr(eplb_config, "log_balancedness", False))
-            self._update_layer_should_record(log_stats=log_stats)
+        super().step(is_dummy=is_dummy, is_profile=is_profile, log_stats=log_stats)
 
     def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
         """Observability hook point; upstream owns the behaviour.
@@ -1028,36 +955,13 @@ class AscendEplbState(_eplb_state.EplbState):
         all_reduce(flag, group=device_group)
         return bool(flag.item())
 
-    def _get_pending_sync_cycles(self) -> deque[_PendingSyncCycle]:
-        if getattr(self, "_pending_sync_cycles", None) is None:
-            self._pending_sync_cycles = deque()
-        return self._pending_sync_cycles
-
-    def _has_pending_sync_cycles(self) -> bool:
-        return bool(getattr(self, "_pending_sync_cycles", None))
-
-    def _clear_pending_sync_cycles(self) -> None:
-        self._get_pending_sync_cycles().clear()
-
     def rearrange(
         self,
         is_profile: bool = False,
         rank_mapping: dict[int, int] | None = None,
     ) -> torch.Tensor | None:
         self._raise_if_sync_commit_failed()
-        if rank_mapping is not None:
-            self._clear_pending_sync_cycles()
         if getattr(self, "_suspended", False) or getattr(self, "static_mode", False):
-            return None
-        stepping = bool(getattr(self, "_stepping_sync_rearrange", False))
-        if not is_profile and rank_mapping is None and self._has_pending_sync_cycles():
-            if stepping:
-                deferred_step = getattr(self, "_deferred_sync_step", None)
-                if deferred_step is not None:
-                    self.expert_rearrangement_step = deferred_step
-            else:
-                self._advance_pending_sync_step(drain_all=True)
-                self._finish_sync_cycle_reset()
             return None
         use_custom_async_stats = (
             self.is_async and not is_profile and rank_mapping is None and self.uses_custom_load_stats
@@ -1084,7 +988,7 @@ class AscendEplbState(_eplb_state.EplbState):
             )
         )
         if use_ascend_sync:
-            self._rearrange_sync(pace_per_step=stepping)
+            self._rearrange_sync()
             result = None
         elif use_custom_async_stats:
             self._last_included_load_steps = None
@@ -1203,13 +1107,18 @@ class AscendEplbState(_eplb_state.EplbState):
         return weights, layer_buffer, metadata
 
     @staticmethod
-    def _log_sync_commit(cycle: _PendingSyncCycle) -> None:
-        model_name = getattr(cycle.model_state, "model_name", cycle.model_key)
-        cycle_target = cycle.cycle_target
+    def _log_sync_commit(
+        model_key: str,
+        model_state: Any,
+        cycle_target: Any,
+        changed_layers: int,
+        elapsed_ms: float,
+        rank_node_ids: np.ndarray,
+    ) -> None:
+        model_name = getattr(model_state, "model_name", model_key)
         summary = getattr(cycle_target, "predicted_imbalance_summary", None)
         extra = ""
         if summary is not None and hasattr(cycle_target, "source_rank_ids"):
-            rank_node_ids = cycle.rank_node_ids
             source_ranks = np.asarray(cycle_target.source_rank_ids)
             destination_ranks = np.arange(source_ranks.shape[-2]).reshape(1, -1, 1)
             rank_transfers = np.count_nonzero(source_ranks != destination_ranks)
@@ -1220,23 +1129,22 @@ class AscendEplbState(_eplb_state.EplbState):
                 f" rank_transfers={rank_transfers} cross_node_transfers={cross_node_transfers}"
             )
         logger.info(
-            "%s: model=%s changed_layers=%d elapsed_ms=%.3f%s max_step_ms=%.3f span_steps=%d",
+            "%s: model=%s changed_layers=%d elapsed_ms=%.3f%s",
             SYNC_EPLB_CYCLE_COMMITTED_LOG,
             model_name,
-            cycle.total_changed_layers,
-            cycle.total_transfer_ms,
+            changed_layers,
+            elapsed_ms,
             extra,
-            cycle.max_step_ms,
-            cycle.span_steps,
         )
 
-    def _rearrange_sync(self, *, pace_per_step: bool = False) -> None:
-        """Run synchronous step-boundary EPLB rearrangement for changed layers."""
-        self._plan_sync_cycles()
-        if not pace_per_step:
-            self._advance_pending_sync_step(drain_all=True)
+    def _rearrange_sync(self) -> None:
+        """Run synchronous step-boundary EPLB rearrangement for changed layers.
 
-    def _plan_sync_cycles(self) -> None:
+        Validates every model's target placement before committing any layer.
+        Staging failures leave live weights intact, whereas failures while
+        writing live weights or updating routing tables latch an unrecoverable
+        error so subsequent steps cannot run against inconsistent state.
+        """
         global_load_stats = None
         if self.uses_custom_load_stats:
             self._last_included_load_steps = None
@@ -1261,7 +1169,7 @@ class AscendEplbState(_eplb_state.EplbState):
                 num_nodes,
             )
             policy_num_nodes = 1
-        planned_cycles = []
+        planned = []
         for model_key, model_state in self.model_states.items():
             with gpu_sync_allowed():
                 old_mapping = model_state.physical_to_logical_map.to("cpu", copy=True)
@@ -1280,82 +1188,53 @@ class AscendEplbState(_eplb_state.EplbState):
             changed_layers = torch.nonzero((old_mapping != cycle_target).any(dim=1)).flatten().tolist()
             if not changed_layers:
                 continue
-            new_mapping, new_logical_map, new_replica_count = prepare_commit_maps(model_state, cycle_target)
-            planned_cycles.append(
-                _PendingSyncCycle(
-                    model_key=model_key,
-                    model_state=model_state,
-                    old_mapping=old_mapping,
-                    cycle_target=cycle_target,
-                    new_mapping=new_mapping,
-                    new_logical_map=new_logical_map,
-                    new_replica_count=new_replica_count,
-                    remaining_layers=deque(changed_layers),
-                    total_changed_layers=len(changed_layers),
-                    rank_node_ids=rank_node_ids,
-                )
-            )
-        self._get_pending_sync_cycles().extend(planned_cycles)
+            commit_maps = prepare_commit_maps(model_state, cycle_target)
+            planned.append((model_key, model_state, old_mapping, cycle_target, changed_layers, commit_maps))
 
-    def _advance_pending_sync_step(self, *, drain_all: bool = False) -> None:
-        """Commit one queued sync layer, or drain all queued layers when ``drain_all`` is set.
-
-        Staging failures discard remaining queued cycles while leaving live
-        weights intact; failures while writing live weights or updating routing
-        tables latch an unrecoverable error so subsequent steps cannot run
-        against inconsistent state.
-        """
-        cycles = self._get_pending_sync_cycles()
-        if not cycles:
+        if not planned:
             return
         eplb_group = get_eplb_group().device_group
         ep_rank = eplb_group.rank()
         mutating_live_state = False
         try:
-            while cycles:
-                cycle = cycles[0]
-                model_state = cycle.model_state
+            for model_key, model_state, old_mapping, cycle_target, changed_layers, commit_maps in planned:
+                new_mapping, new_logical_map, new_replica_count = commit_maps
                 started_at = time.perf_counter()
-                while cycle.remaining_layers:
-                    layer_idx = cycle.remaining_layers.popleft()
+                for layer_idx in changed_layers:
                     set_stream = getattr(model_state.communicator, "set_stream", None)
                     if callable(set_stream):
                         set_stream(None)
                     weights, layer_buffer, metadata = self._stage_sync_layer(
-                        model_state, layer_idx, cycle.old_mapping, cycle.cycle_target, eplb_group, ep_rank
+                        model_state, layer_idx, old_mapping, cycle_target, eplb_group, ep_rank
                     )
                     mutating_live_state = True
                     _eplb_state.move_from_buffer(
                         expert_weights=weights,
                         expert_weights_buffers=layer_buffer,
                         transfer_metadata=metadata,
-                        new_indices=cycle.cycle_target[layer_idx].numpy(),
+                        new_indices=cycle_target[layer_idx].numpy(),
                         ep_rank=ep_rank,
                     )
                     commit_ascend_maps_for_layer(
                         model_state,
-                        cycle.new_mapping[layer_idx],
-                        cycle.new_logical_map[layer_idx],
-                        cycle.new_replica_count[layer_idx],
+                        new_mapping[layer_idx],
+                        new_logical_map[layer_idx],
+                        new_replica_count[layer_idx],
                         layer_idx,
                     )
                     refresh_model_routing_tables(model_state, layer_idx)
                     mutating_live_state = False
-                    record_placement_commit(model_state, layer_idx, cycle.cycle_target[layer_idx], cycle.cycle_target)
-                    if not drain_all:
-                        break
-                step_ms = (time.perf_counter() - started_at) * 1000
-                cycle.total_transfer_ms += step_ms
-                cycle.max_step_ms = max(cycle.max_step_ms, step_ms)
-                cycle.span_steps += 1
-                if not cycle.remaining_layers:
-                    cycles.popleft()
-                    if ep_rank == 0:
-                        self._log_sync_commit(cycle)
-                if not drain_all:
-                    break
+                    record_placement_commit(model_state, layer_idx, cycle_target[layer_idx], cycle_target)
+                if ep_rank == 0:
+                    self._log_sync_commit(
+                        model_key,
+                        model_state,
+                        cycle_target,
+                        len(changed_layers),
+                        (time.perf_counter() - started_at) * 1000,
+                        rank_node_ids,
+                    )
         except Exception as error:
-            self._clear_pending_sync_cycles()
             if mutating_live_state:
                 self._sync_commit_error = error
             raise
@@ -1428,22 +1307,11 @@ class AscendEplbState(_eplb_state.EplbState):
         return False
 
     def update_mapping(self, model_config, expanded_physical_to_logical: torch.Tensor) -> None:
-        had_pending = self._has_pending_sync_cycles()
-        self._clear_pending_sync_cycles()
-        if had_pending:
-            self._refresh_should_record()
         super().update_mapping(model_config, expanded_physical_to_logical)
         # Verified main updates a live state during elastic EP. Refresh the
         # Ascend replica table in place so captured graphs use the new mapping.
         key = hash_config_cached(model_config)
         refresh_model_routing_tables(self.model_states[key])
-
-    def reconfigure_physical_expert_slots(self, model_config, num_physical_experts: int) -> None:
-        had_pending = self._has_pending_sync_cycles()
-        self._clear_pending_sync_cycles()
-        if had_pending:
-            self._refresh_should_record()
-        super().reconfigure_physical_expert_slots(model_config, num_physical_experts)
 
     @classmethod
     def from_mapping(
