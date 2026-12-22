@@ -36,7 +36,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     input must contain this rank's local feature shard and the result is
     the PCP token shard. The caller can supply rank-ordered row
     indices, or omit them if the input is already in scatter order. Any
-    independent TP reduction belongs to the caller.
+    independent TP reduction belongs to the caller. Pass no attention
+    layer name to use the unfused projection and ReduceScatter only.
 
     Every gate is evaluated dynamically in _can_fuse, keeping the only
     fused/fallback branch in run(). Facts that cannot change after loading
@@ -57,7 +58,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def __init__(
         self,
         layer,
-        attention_layer_name: str,
+        attention_layer_name: str | None,
         *,
         min_tokens: int,
         max_tokens: int,
@@ -81,6 +82,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
         layer = self.layer
+        if self.attention_layer_name is None:
+            return "no attention layer configured for fusion"
         if self._previous_op is not None:
             return "an existing custom linear op owns the communication"
         if self._pcp_group is None:
@@ -201,9 +204,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             output = self.try_run_pcp(input_, token_indices=token_indices)
             if output is not None:
                 return output
-            assert self.quant_method is not None
-            bias = None if self.layer.tp_rank > 0 or self.skip_bias_add else self.bias
-            output = self.quant_method.apply(self.layer, input_, bias)
+            layer = self.layer
+            assert layer.quant_method is not None
+            bias = None if layer.tp_rank > 0 or layer.skip_bias_add else layer.bias
+            output = layer.quant_method.apply(layer, input_, bias)
             if token_indices is not None:
                 output = output[token_indices]
             return self._pcp_group.reduce_scatter(output, dim=0)
@@ -245,7 +249,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return self._run_fused(x if token_indices is None else x[token_indices])
 
     def _get_attention_metadata(self):
-        if not is_forward_context_available():
+        if self.attention_layer_name is None or not is_forward_context_available():
             return None
         metadata = get_forward_context().attn_metadata
         return metadata.get(self.attention_layer_name) if isinstance(metadata, dict) else metadata
