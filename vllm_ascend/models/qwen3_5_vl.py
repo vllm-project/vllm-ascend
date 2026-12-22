@@ -60,6 +60,7 @@ from vllm.model_executor.models.qwen3_vl import (
 from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
@@ -206,6 +207,7 @@ class _AscendVLPreprocessMixin:
     """Device-side resize/patchify + normalize for Qwen3.5-VL."""
 
     supports_mm_device_do_normalize = True
+    supports_rank_local_image_pixels = True
 
     def __init__(self, *, vllm_config, prefix="model"):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -230,7 +232,25 @@ class _AscendVLPreprocessMixin:
         # CANN's antialias bicubic kernel rejects uint8 anyway (the float
         # kernel differs slightly from the HF/PIL one), and one cast kernel
         # beats one per image inside the loop.
-        flat = image_input["pixel_values"].to(self.visual.device, non_blocking=True).float()
+        flat = image_input["pixel_values"]
+        device = self.visual.device
+        if isinstance(flat, list):
+            if len(flat) == 1:
+                flat = flat[0]
+            else:
+                # Pack only this rank's images, directly into the staging buffer.
+                packed = torch.empty(
+                    sum(pixels.numel() for pixels in flat),
+                    dtype=flat[0].dtype,
+                    device="cpu",
+                    pin_memory=PIN_MEMORY and device.type != "cpu",
+                )
+                flat = torch.cat(flat, out=packed)
+            if device.type != "cpu":
+                flat = async_tensor_h2d(flat, device=device)
+        else:
+            flat = flat.to(device, non_blocking=True)
+        flat = flat.float()
         hw_list = image_input["image_hw"].tolist()
         c, ps, tps, ms = self._c, self._ps, self._tps, self._ms
         sizes = [c * h * w for h, w in hw_list]
@@ -296,9 +316,7 @@ class _AscendVLPreprocessMixin:
         graph-ready patches, exactly like the stock selector's output.
         """
         if "image_hw" in mm_kwargs:
-            # Raw flat uint8: element offsets are (C*H*W) per item, not patch
-            # counts, so the stock slicing logic does not apply.
-            flat = mm_kwargs["pixel_values"]
+            pixels = mm_kwargs["pixel_values"]
             hw_list = mm_kwargs["image_hw"].tolist()
             grid_thw = self._get_grid_thw_by_modality(mm_kwargs)
             selected_hw = [hw_list[i] for i in indices]
@@ -314,15 +332,17 @@ class _AscendVLPreprocessMixin:
                     "image_grid_thw": [],
                     _DEVICE_PREPROCESS_DONE: True,
                 }
-            c = self._c
-            sizes = [c * h * w for h, w in hw_list]
-            cum = [0]
-            for s in sizes:
-                cum.append(cum[-1] + s)
-            selected_flat = torch.cat([flat[cum[i] : cum[i + 1]] for i in indices])
+            if isinstance(pixels, list):
+                selected_pixels = [pixels[i] for i in indices]
+            else:
+                # Raw flat uint8 uses C*H*W offsets, rather than patch counts.
+                offsets = [0]
+                for h, w in hw_list:
+                    offsets.append(offsets[-1] + self._c * h * w)
+                selected_pixels = torch.cat([pixels[offsets[i] : offsets[i + 1]] for i in indices])
             image_input = {
                 "type": "pixel_values",
-                "pixel_values": selected_flat,
+                "pixel_values": selected_pixels,
                 "image_grid_thw": torch.tensor(selected_grid, dtype=torch.long),
                 "image_hw": torch.tensor(selected_hw, dtype=torch.long),
             }
