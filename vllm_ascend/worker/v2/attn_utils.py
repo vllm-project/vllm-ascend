@@ -186,9 +186,37 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = config.spec
         # Full and sliding-window managers can both expose a plain AttentionSpec.
         full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        if full_attention and is_qfa_int8_kv_quant(vllm_config):
+        # HiSparse C8 already defines an opaque packed row, including scales.
+        opaque_hisparse = (
+            getattr(attn_module, "hisparse_cache", None) is not None
+            and getattr(spec, "state_content_bytes", None) is not None
+        )
+        if full_attention and not opaque_hisparse and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
+        if (
+            hisparse_enabled
+            and attn_module.is_draft_layer
+            and getattr(attn_module.get_attn_backend(), "uses_qsa_page_major_kv_view", False)
+            and spec.dtype == torch.bfloat16
+        ):
+            from vllm_ascend.hisparse.binding import QSA_DRAFT_PAGES_PER_BLOCK
+            from vllm_ascend.models.qwen4_exp.cache_config import qsa_resident_max_len
+            from vllm_ascend.models.qwen4_exp.gbsa import GBSA_PAGE_SIZE
+
+            # Only standalone C8 uses the compact draft layout. Keep the
+            # original connector ABI when the draft can be imported from P.
+            pages = 1
+            if spec.num_kv_heads == 1 and spec.head_size == 256 and qsa_resident_max_len(vllm_config) is not None:
+                pages = QSA_DRAFT_PAGES_PER_BLOCK
+            kernel_spec = replace(spec, block_size=GBSA_PAGE_SIZE, page_size_padded=None)
+            token_bytes = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+            kv_cache_spec[layer_name] = replace(
+                kernel_spec,
+                block_size=GBSA_PAGE_SIZE * pages,
+                block_stride_alignment=pages * math.lcm(kernel_spec.get_block_stride_alignment(), token_bytes),
+            )
+            continue
         kv_cache_spec[layer_name] = spec
 
     if hisparse_enabled:

@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import groupby
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import regex as re
 import torch
@@ -52,6 +52,9 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MX_GROUP_SIZE,
     MX_SCALE_PACK_SIZE,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 QSA_MAIN: Final = "qsa_main"
 QSA_RAW: Final = "qsa_raw"
@@ -1077,6 +1080,93 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
         return False
     model_config = vllm_config.model_config
     return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+
+
+def align_qsa_indexer_pages(configs: dict[str, KVCacheLayerConfig]) -> dict[str, KVCacheLayerConfig]:
+    """Size Core's shared indexer stride for both quantized and BF16 draft pages."""
+    from vllm.v1.kv_cache_interface import SparseCacheRole
+
+    indexers = {
+        name: config.spec
+        for name, config in configs.items()
+        if isinstance(config.spec, MLAAttentionSpec) and config.spec.cache_role is SparseCacheRole.INDEXER
+    }
+    widths = {spec.page_size_bytes for spec in indexers.values()}
+    if len(widths) < 2:
+        return configs
+
+    # Core sizes a uniform slot from the mean page size before spreading
+    # indexers over a device block. Pad only the planning inputs so the slot
+    # fits the widest layer without changing its logical rows or dtype.
+    width = max(widths)
+    return configs | {
+        name: replace(configs[name], spec=replace(spec, page_size_padded=width))
+        for name, spec in indexers.items()
+        if spec.page_size_bytes < width
+    }
+
+
+def qsa_resident_max_len(vllm_config: VllmConfig) -> int | None:
+    """Opt in only when every KV row is generated locally, including the prompt."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    limit = extra.get("qsa_resident_max_len")
+    if limit is None:
+        return None
+    if transfer.kv_connector != "HiSparseConnector" or transfer.kv_role != "kv_consumer":
+        raise ValueError("Resident QSA requires standalone Decode HiSparseConnector without imported KV")
+    if vllm_config.cache_config.enable_prefix_caching:
+        raise ValueError("Resident QSA requires local prefill without prefix caching")
+    if type(limit) is not int or limit <= 0 or limit != vllm_config.model_config.max_model_len:
+        raise ValueError("qsa_resident_max_len must match the positive max_model_len")
+    return limit
+
+
+QSA_COLD_PAGES_PER_BLOCK = 6
+
+
+def qsa_cold_range(vllm_config: VllmConfig) -> tuple[int, int]:
+    """Half-open interval of logical 128-token pages backed by Host KV."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    if "qsa_cold_pages" not in extra and "qsa_cold_start" not in extra:
+        return 0, 0
+    limit = qsa_resident_max_len(vllm_config)
+    if limit is None:
+        raise ValueError("QSA cold pages require qsa_resident_max_len")
+    start = extra.get("qsa_cold_start", 64)
+    pages = extra.get("qsa_cold_pages")
+    if type(start) is not int or start < 0:
+        raise ValueError("qsa_cold_start must be a nonnegative page index")
+    if type(pages) is not int or pages <= 0 or pages % QSA_COLD_PAGES_PER_BLOCK:
+        raise ValueError("qsa_cold_pages must be a positive multiple of 6")
+    end = start + pages
+    if end >= limit // GBSA_PAGE_SIZE:
+        raise ValueError("QSA cold range must leave at least one full resident tail page")
+    return start, end
+
+
+def validate_qsa_c8_hisparse_transfer(vllm_config: VllmConfig) -> None:
+    """C8 QSA can import its Host Source only through the Decode-side Pull adapter."""
+    qsa_cold_range(vllm_config)
+    if qsa_resident_max_len(vllm_config) is not None:
+        return
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.kv_connector == "MultiConnector" and transfer.kv_role == "kv_consumer":
+        children = transfer.kv_connector_extra_config.get("connectors", ())
+        consumer = {child.get("kv_connector"): child for child in children if child.get("kv_role") == "kv_consumer"}
+        mooncake = consumer.get("MooncakeConnectorV2", {}).get("kv_connector_extra_config") or {}
+        if (
+            "HiSparseConnector" in consumer
+            and mooncake.get("transfer_backend") == "memfabric"
+            and not mooncake.get("use_layerwise", False)
+        ):
+            return
+    raise NotImplementedError(
+        "QSA HiSparse requires BF16 KV outside Decode-side Mooncake MemFabric Pull. "
+        "For C8, configure a kv_consumer MultiConnector with HiSparseConnector and "
+        "MooncakeConnectorV2 using transfer_backend='memfabric' without layerwise transfer."
+    )
 
 
 def get_qwen4_exp_pool_bytes_per_block(

@@ -2686,6 +2686,115 @@ Use the startup `CacheConfig` log and Memcache / MemFabric / UBS IO metrics (`me
 | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
 | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
+### 5.6 C8 HiSparse on disaggregated Decode
+
+Use Model Runner V2 with the vLLM revision in `.github/vllm-main-verified.commit`.
+Load the same calibrated checkpoint on both roles. Use equal TP sizes with one
+local QSA KV head per rank, set PP, PCP and DCP to 1, and leave `--block-size`
+unset so the roles can negotiate 128-token kernel pages.
+
+| Platform | Checkpoint | KV cache options |
+| --- | --- | --- |
+| A3 | ModelSlim QSA INT8 C8 | `--kv-cache-dtype auto` |
+| A5 | QSA MXFP8 C8 | `--kv-cache-dtype mxfp8` |
+
+Use Mooncake MemFabric Pull with `memfabric_transfer_protocol=device_urma` on
+both roles. On A5 networks using UB over Ethernet, export
+`MF_DEVICE_URMA_ENABLE_UBOE=1` on both roles. See the
+[HiSparse guide](../../user_guide/feature_guide/hisparse.md) for host memory setup.
+
+Keep Prefill on native C8. Configure `MooncakeConnectorV2` with
+`kv_role=kv_producer`, `transfer_backend=memfabric` and `use_layerwise=false`.
+
+On Decode, put `HiSparseConnector` first. Keep the ports and topology settings
+from your PD deployment in the Mooncake connector.
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"host_pool_gib": 32, "transfer_backend": "memfabric"}
+      },
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "transfer_backend": "memfabric",
+          "memfabric_transfer_protocol": "device_urma",
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+Set `--attention-config '{"hisparse_config":{}}'` on Decode for automatic buffer
+sizing. With MTP2, size a manual buffer for three queries per step. For a top-k
+of 2,048 and three tail slots, the minimum is 6,153 rows. Rounding up to whole
+128-token pages gives 6,272 rows.
+
+For the A5 checkpoint with a BF16 draft at layer 48, apply
+`--kv-cache-dtype-skip-layers 48` and
+`--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2}'`
+on both roles. To run Decode with graph replay, use the following options.
+
+```bash
+--attention-config '{"hisparse_config":{"device_buffer_size":6272}}' \
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+Check the Decode metrics for imported prefix tokens. Requests that access
+evicted rows should also increase the Host-to-device refill counter.
+
+### 5.7 Standalone A5 C8 Decode with local prefill
+
+To study Host refills without a Prefill server, use a single
+`HiSparseConnector` on Decode and disable prefix caching. The local model
+computes all prompt KV. Keep the MXFP8 KV, BF16 draft and MTP2 options
+from Section 5.6. Set `--max-model-len 134144` for 128K input and up to
+3,072 new tokens. The following example configures a 426-page cold
+interval for the two-TP2-service, 112-request experiment.
+
+```json
+{
+  "kv_connector": "HiSparseConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "host_pool_gib": 128,
+    "qsa_resident_max_len": 134144,
+    "qsa_cold_start": 256,
+    "qsa_cold_pages": 426
+  }
+}
+```
+
+Pass this object to `--kv-transfer-config`. The following options belong to
+`kv_connector_extra_config` and apply only to this local path.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `qsa_resident_max_len` | Unset | Positive integer equal to `--max-model-len`. Enables native GBSA reads from HiSparse-managed C8 pages. |
+| `qsa_cold_start` | 64 | Nonnegative logical page index. Each page contains 128 tokens. |
+| `qsa_cold_pages` | Unset | Positive multiple of six. Leave at least one complete resident page at the end. |
+
+Omit both cold options for fully resident local Decode. With a cold
+interval, the model writes those pages to Host during prefill. During
+Decode it fetches only the selected four-token groups, once per layer
+and step across the three MTP2 verification positions. A shared
+management block holds six BF16 draft pages in the TP2 configuration.
+The disaggregated Pull path retains the original draft layout.
+
+For a complete launcher, trace capture and CPU replay, see
+`benchmarks/hisparse_c8/README.md` in this checkout. Replay compares
+possible cache policies offline. It does not enable a persistent Hot pool
+in the model.
+
 ## 6 Functional Verification
 
 Verify generation through `/v1/chat/completions`, using the API address and model name for your deployment:

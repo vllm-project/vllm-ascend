@@ -1794,9 +1794,13 @@ def _store_qsa_mxfp8_kv_kernel(
     value_cache,
     scale_cache,
     slots,
+    v_scale,
+    v_scale_cache,
     capacity: tl.constexpr,
     K_PAGE: tl.constexpr,
     V_PAGE: tl.constexpr,
+    SCALE_PAGE: tl.constexpr,
+    V_SCALE_PAGE: tl.constexpr,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr = GBSA_PAGE_SIZE,
@@ -1818,7 +1822,19 @@ def _store_qsa_mxfp8_kv_kernel(
     tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid, 0), valid)
     tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid, 0), valid)
     scales = tl.load(scale + row * K_SCALES_PER_HEAD + scale_dims, valid, 0)
-    tl.store(scale_cache + (page * PAGE_SIZE * HEADS + index) * K_SCALES_PER_HEAD + scale_dims, scales, valid)
+    tl.store(scale_cache + page * SCALE_PAGE + index * K_SCALES_PER_HEAD + scale_dims, scales, valid)
+    if V_SCALE_PAGE:
+        # A recycled block can have held another cache group. Restore the static
+        # channel scale once per run of writes to a page, even for partial pages.
+        update = row // HEADS
+        prev = tl.load(slots + tl.maximum(update - 1, 0)).to(tl.int64)
+        if valid & ((update == 0) | (prev < 0) | (prev // PAGE_SIZE != page)):
+            channels = tl.load(v_scale + head * HEAD_DIM + dims)
+            pairs = tl.join(channels, channels).reshape(HEAD_DIM * 2)
+            offsets = tl.arange(0, HEAD_DIM * 2)
+            base = v_scale_cache + page * V_SCALE_PAGE + head * (2 if HND else 1) * HEAD_DIM * 2
+            tl.store(base + offsets, pairs)
+            tl.store(base + (1 if HND else HEADS) * HEAD_DIM * 2 + offsets, pairs)
 
 
 def store_qsa_mxfp8_kv(
@@ -1829,8 +1845,11 @@ def store_qsa_mxfp8_kv(
     value_cache: torch.Tensor,
     scale_cache: torch.Tensor,
     slots: torch.Tensor,
+    *,
+    v_scale: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> None:
-    """Store quantized K, V and K scales in one launch for page-internally contiguous NHD or HND caches."""
+    """Write MXFP8 pages, optionally restoring static V scales in recycled shared blocks."""
     if key.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA MXFP8 cache writes require NPU and Triton")
     heads, layout = resolve_qsa_kv_layout(key_cache)
@@ -1841,15 +1860,36 @@ def store_qsa_mxfp8_kv(
         or scale.shape != (key.shape[0], heads, _MXFP8_K_SCALES_PER_HEAD)
         or key_cache.ndim != 4
         or key_cache.shape[-1] != MXFP8_HEAD_DIM
-        or any(not t[:1].is_contiguous() for t in (key_cache, value_cache))
         or value_cache.shape != key_cache.shape
         or scale_cache.shape != (*key_cache.shape[:3], _MXFP8_K_SCALES_PER_HEAD)
-        or not all(t.is_contiguous() for t in (key, value, scale, scale_cache))
+        or any(
+            not t[:1].is_contiguous() or (t.shape[0] > 1 and t.stride(0) * t.shape[0] < t.numel())
+            for t in (key_cache, value_cache, scale_cache)
+        )
+        or not all(t.is_contiguous() for t in (key, value, scale))
     ):
         raise ValueError(
             f"QSA MXFP8 requires D{MXFP8_HEAD_DIM} KV heads, "
-            f"packed {GBSA_PAGE_SIZE}-token pages and contiguous K scales"
+            f"packed {GBSA_PAGE_SIZE}-token pages and page-contiguous K scales"
         )
+    v_scale_page = 0
+    if v_scale is not None or v_scale_cache is not None:
+        axes = (heads, 2) if layout == "PA_BNBD" else (2, heads)
+        if (
+            v_scale is None
+            or v_scale_cache is None
+            or v_scale.numel() != heads * MXFP8_HEAD_DIM
+            or v_scale_cache.shape != (key_cache.shape[0], *axes, MXFP8_HEAD_DIM, 2)
+            or v_scale.device != key.device
+            or v_scale_cache.device != key.device
+            or v_scale.element_size() != 1
+            or v_scale_cache.element_size() != 1
+            or not v_scale.is_contiguous()
+            or not v_scale_cache[:1].is_contiguous()
+            or (v_scale_cache.shape[0] > 1 and v_scale_cache.stride(0) < 4 * heads * MXFP8_HEAD_DIM)
+        ):
+            raise ValueError("QSA MXFP8 requires per-channel V scales and disjoint, contiguous V scale pages")
+        v_scale_page = v_scale_cache.stride(0) if v_scale_cache.shape[0] > 1 else 4 * heads * MXFP8_HEAD_DIM
     slots = slots.reshape(-1).contiguous()
     updates = min(slots.numel(), key.shape[0])
     if updates:
@@ -1861,9 +1901,13 @@ def store_qsa_mxfp8_kv(
             value_cache.view(torch.uint8),
             scale_cache,
             slots,
+            v_scale.view(torch.uint8) if v_scale is not None else scale,
+            v_scale_cache.view(torch.uint8) if v_scale_cache is not None else scale_cache,
             key_cache.shape[0] * GBSA_PAGE_SIZE,
             key_cache.stride(0),
             value_cache.stride(0),
+            scale_cache.stride(0),
+            v_scale_page,
             heads,
             layout == "PA_BNBD",
             num_warps=1,

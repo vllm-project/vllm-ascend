@@ -113,8 +113,18 @@ def qsa_gbsa_attention(
         for scale, shape in zip((q_scale, k_scale, v_scale), expected_shapes):
             if scale.shape != shape:
                 raise ValueError("QSA MX scale shapes do not match the GBSA contract")
-            if scale.dtype != torch.float8_e8m0fnu or not scale.is_contiguous():
-                raise ValueError("QSA MX scales must be contiguous E8M0 tensors")
+            if scale.dtype != torch.float8_e8m0fnu:
+                raise ValueError("QSA MX scales must be E8M0 tensors")
+        if not q_scale.is_contiguous():
+            raise ValueError("QSA MX query scales must be contiguous")
+        # A shared physical block can hold other layers between two pages.
+        # Keep the original page pitch for CANN, without materializing the pool.
+        for scale in (k_scale, v_scale):
+            page = scale[:1]
+            if not page.is_contiguous() or (scale.shape[0] > 1 and scale.stride(0) < page.numel()):
+                raise ValueError("QSA MX paged scales require disjoint, contiguous pages")
+        if v_scale.shape[0] > 1 and (v_scale.stride(0) * v_scale.element_size()) % 512:
+            raise ValueError("QSA MX V scale page stride must be aligned to 512 bytes for CANN GBSA")
     elif k_scale is not None or v_scale is not None:
         raise ValueError("QSA MX GBSA requires all three scales")
     elif query.dtype not in (torch.float16, torch.bfloat16):

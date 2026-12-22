@@ -9,6 +9,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
@@ -34,6 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
     LayerTransferRequest,
     MooncakePushConnectorWorker,
 )
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_key_scale_bytes, qsa_c8_row_width
 
 from .mooncake.helpers import (
     make_circular_spec,
@@ -392,6 +394,93 @@ def test_pull_reorders_split_page_before_bucket_completes(
     assert local_pages.raw[: 2 * local_stride] == expected
 
 
+def test_pull_reorder_empty_host_pages():
+    _HiSparsePullThread._reorder_host_pages({})
+
+
+@pytest.mark.parametrize(
+    "kv_format,dim,scale_shape",
+    [
+        (QSAKVCacheFormat.INT8_C8, 256, (1, 128)),
+        (QSAKVCacheFormat.INT8_C8, 256, (1, 128, 1)),
+        (QSAKVCacheFormat.MXFP8_C8, 192, (1, 128, 6)),
+        (QSAKVCacheFormat.MXFP8_C8, 256, (1, 128, 8)),
+    ],
+)
+def test_qsa_c8_pull_interleaves_native_pages(kv_format, dim, scale_shape):
+    tokens = 128
+    widths = [dim, dim, qsa_c8_key_scale_bytes(kv_format, dim)]
+    row_bytes = qsa_c8_row_width(kv_format, 1, dim)
+    page_bytes = tokens * row_bytes
+    host = np.full((4, page_bytes + 23), 255, dtype=np.uint8)
+    spec = replace(make_full_spec(256), head_size=dim, head_size_v=0, state_content_bytes=row_bytes)
+    thread = make_thread(
+        thread_cls=_QSAHiSparsePullThread,
+        tp_rank=1,
+        tp_size=2,
+        kv_cache_specs=[spec],
+        layer_block_sizes=[256],
+        kv_caches_base_addr=[[host.ctypes.data]],
+        block_size_scales=[[2]],
+        block_shapes=[[(1, tokens, row_bytes // 2)]],
+        block_strides=[[host.strides[0]]],
+        block_lens=[[page_bytes]],
+    )
+    thread.kv_cache_config.kv_cache_groups[0].host_resident = True
+    thread.kv_cache_config.hisparse_host_num_blocks = 2
+    thread.local_metadata = NS(hisparse_host_layers=tuple(thread.layer_names))
+    context = {thread.layer_names[0]: NS(qsa_kv_format=kv_format)}
+    thread.vllm_config = NS(compilation_config=NS(static_forward_context=context))
+    with patch.object(_HiSparsePullThread, "__init__", return_value=None):
+        thread.__init__()
+
+    shapes = [(1, tokens, dim)] * 2 + [scale_shape]
+    sizes = [tokens * width for width in widths]
+    if kv_format is QSAKVCacheFormat.MXFP8_C8:
+        shapes.append((1, 2, dim * 2))
+        sizes.append(4 * dim)
+    strides = [size + 19 * (i + 1) for i, size in enumerate(sizes)]
+    planes = [np.arange(8 * stride, dtype=np.uint8).reshape(2, 4, stride) for stride in strides]
+    producer = make_pp_metadata(
+        layer_block_sizes=[512],
+        block_shapes=[shapes],
+        block_lens=[sizes],
+        block_strides=[strides],
+        block_size_scales=[[4] * len(shapes)],
+        tp_base_addrs={rank: [[plane[rank].ctypes.data for plane in planes]] for rank in (0, 1)},
+    )
+    groups, _ = thread._build_remote_transfer_layout(make_metadata_groups(tp_size=2, pp_metadata=producer))
+    assert groups == {0: {(0, 0): [[1]]}}
+
+    local, remote, lens = [], [], []
+    entries = {(0, 0): [("request", [1, 2], [2, 3])]}
+    reorder = thread._append_spec_transfer_addresses(0, 0, 1, 1, 2, 1, entries, producer, local, remote, lens)
+    assert reorder is not None
+    addresses = _flatten_chunks(local, remote, lens)
+    assert addresses[2] == sizes[:3] * 2  # Static V scale stays on D.
+    for dst, src, size in zip(*addresses, strict=True):
+        ctypes.memmove(dst, src, size)
+    reorder()
+    expected = np.full_like(host, 255)
+    rows = expected[1:3, :page_bytes].reshape(2, tokens, row_bytes)
+    rows.fill(0)
+    start = 0
+    for plane, width in zip(planes[:3], widths, strict=True):
+        rows[..., start : start + width] = plane[1, 2:, : tokens * width].reshape(2, tokens, width)
+        start += width
+    np.testing.assert_array_equal(host, expected)
+
+    with pytest.raises(ValueError, match="outside the advertised page pool"):
+        thread._append_spec_transfer_addresses(
+            0, 0, 1, 1, 2, 1, {(0, 0): [("request", [4], [0])]}, producer, [], [], []
+        )
+    with pytest.raises(ValueError, match="matching producer TP rank"):
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, entries, producer, [], [], [])
+    with pytest.raises(ValueError, match="producer components"):
+        bad = replace(producer, block_strides=[[1, *strides[1:]]])
+        thread._append_spec_transfer_addresses(0, 0, 1, 1, 2, 1, entries, bad, [], [], [])
+
+
 def test_pull_rejects_conflicting_host_page_sources():
     thread, remote = pull_layout()
     entries = {(0, 0): [("a", [1], [2]), ("b", [1], [3])]}
@@ -539,6 +628,18 @@ def qsa_pd_cache():
     return NS(kv_cache_groups=groups, host_group_ids=(0,), hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
 
 
+def test_qsa_pull_accepts_gdn_with_decoder_local_replay(qsa_pd_cache):
+    spec = make_mamba_spec()
+    replay = replace(
+        spec,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        shapes=(*spec.shapes, (2, 4, 4)),
+        dtypes=(*spec.dtypes, torch.float32),
+    )
+    qsa_pd_cache.kv_cache_groups[-1] = KVCacheGroupSpec(["gdn"], replay)
+    validate_hisparse_pd_config(QSA_CONFIG.kv_transfer_config, qsa_pd_cache, qsa=True)
+
+
 @pytest.mark.parametrize("state", ["ring", "gdn"])
 @pytest.mark.parametrize("missing", [True, False], ids=["missing", "disabled-owner"])
 def test_qsa_pd_requires_all_state_owners(qsa_pd_cache, state, missing):
@@ -644,6 +745,64 @@ def test_qsa_pull_and_push_skip_gaps_between_packed_indexer_blocks(qsa_pd_cache)
         "indexer", spec, [req], [src], [dst], [64], [128], [128], [512], scales=layout.block_size_scales
     )
     assert writes == reads
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8], ids=["int8", "mxfp8"])
+def test_qsa_c8_pull_maps_indexer_codes_and_scales_in_packed_pages(dtype):
+    from vllm_ascend.models.qwen4_exp.qsa import QSAIndexerBackend
+
+    # D packs two P pages into a single QLI packet with codes before all scales.
+    name = "model.layers.3.self_attn.indexer.compressed_key_cache"
+    packet = torch.zeros((2, 64, 1, 132), dtype=dtype)
+    spec = MLAAttentionSpec(block_size=256, num_kv_heads=1, head_size=132, dtype=dtype, tokens_per_state=4)
+    config = KVCacheConfig(
+        num_blocks=2,
+        hisparse_host_num_blocks=4,
+        kv_cache_groups=[
+            KVCacheGroupSpec(["source"], make_full_spec(128), host_resident=True),
+            KVCacheGroupSpec([name], spec, role="hisparse_indexer"),
+        ],
+        kv_cache_tensors=[KVCacheTensor(packet.nbytes, [name], packet.nbytes, packet[0].nbytes)],
+    )
+    layer = NS(kv_cache=packet, get_attn_backend=lambda: QSAIndexerBackend)
+    worker = make_consumer_worker(config, {name: layer}, qsa=True)
+    worker._register_transfer_buffers = MagicMock()
+    caches = {name: packet}
+    worker._prepare_destination_caches(caches, {1})
+    MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
+    worker._set_host_handshake_layout()
+    layout = worker.xfer_handshake_metadata
+    assert layer.kv_cache is packet
+    worker._register_transfer_buffers.assert_called_once_with([packet.data_ptr()], [packet.nbytes])
+    if dtype == torch.uint8:
+        # A5 P exposes disjoint K and FP32 scale buffers.
+        bases, sizes = [10000, 50000], [4096, 128]
+        expected_sources = [10000, 50000]
+        scale_bytes = 128
+    else:
+        # A3 P exposes one packet with K, FP16 scales and reserved bytes.
+        bases, sizes = [10000], [4224]
+        expected_sources = [10000, 14096]
+        scale_bytes = 64
+    assert layout.block_size_scales == [[2] * len(bases)]
+    thread = make_thread(
+        thread_cls=_QSAHiSparsePullThread,
+        kv_cache_specs=[spec],
+        block_size_scales=layout.block_size_scales,
+        block_lens=layout.block_lens,
+        block_strides=layout.block_strides,
+        kv_caches_base_addr=layout.kv_caches_base_addr,
+    )
+    producer = make_pp_metadata(block_lens=[sizes], block_strides=[sizes], tp_base_addrs={0: [bases]})
+    local, peer, lengths = [], [], []
+    entries = {(0, 0): [("request", [3], [0])]}
+    thread._append_spec_transfer_addresses(0, 0, 0, 1, 1, 1, entries, producer, local, peer, lengths)
+    block = packet[1].data_ptr()
+    assert _flatten_chunks(local, peer, lengths) == (
+        [block + 4096, block + 8192 + scale_bytes],
+        expected_sources,
+        [4096, scale_bytes],
+    )
 
 
 def test_qsa_pd_rejects_gaps_inside_host_pages(qsa_pd_cache):

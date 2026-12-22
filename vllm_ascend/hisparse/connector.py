@@ -4,6 +4,8 @@
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
+from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 from vllm_ascend.utils import vllm_version_is
@@ -16,7 +18,24 @@ def _has_pending_restore(coordinator, state) -> bool:
 
 
 class HiSparseConnector(CoreHiSparseConnector):
+    _resident_max_len: int | None = None
+    _cold_range = (0, 0)
+
     def __init__(self, vllm_config, role, kv_cache_config):
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+        if extra.get("qsa_resident_max_len") is not None or "qsa_cold_pages" in extra or "qsa_cold_start" in extra:
+            # Keep Qwen-specific modules out of unrelated connector processes.
+            from vllm_ascend.models.qwen4_exp.cache_config import (
+                is_qsa_hisparse_enabled,
+                qsa_cold_range,
+                qsa_resident_max_len,
+            )
+
+            self._resident_max_len = qsa_resident_max_len(vllm_config)
+            self._cold_range = qsa_cold_range(vllm_config)
+            if not is_qsa_hisparse_enabled(vllm_config):
+                raise ValueError("Resident QSA requires Qwen4Exp HiSparse")
         if role != KVConnectorRole.WORKER:
             super().__init__(vllm_config, role, kv_cache_config)
             return
@@ -25,6 +44,71 @@ class HiSparseConnector(CoreHiSparseConnector):
             raise ValueError("HiSparseConnector requires a HiSparse host pool")
         self.connector_scheduler = None
         self.connector_worker = AscendHiSparseConnectorWorker(vllm_config, kv_cache_config)
+
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self._resident_max_len is None:
+            return
+        assert self.connector_scheduler is not None
+        coordinator = self.connector_scheduler.coordinator
+        if coordinator is None or not coordinator.device_managers:
+            raise RuntimeError("Resident QSA requires device-managed HiSparse pages")
+        if self._cold_range[1]:
+            from vllm_ascend.hisparse.qsa import QSADeviceManager
+
+            policy = QSADeviceManager.config(cold_start=self._cold_range[0], cold_end=self._cold_range[1])
+            if any(manager.manager_config != policy for manager in coordinator.device_managers):
+                raise RuntimeError("QSA cold range does not match the device allocation policy")
+        else:
+            # Core's default admission assumes older pages can spill to Host.
+            for manager in coordinator.device_managers:
+                manager.max_admission_blocks_per_request = cdiv(self._resident_max_len, manager.block_size)
+        kv_cache_manager.reclaim_blocks = None
+
+    def build_connector_meta(self, scheduler_output):
+        if self._resident_max_len is None:
+            return super().build_connector_meta(scheduler_output)
+        assert self.connector_scheduler is not None
+        coordinator = self.connector_scheduler.coordinator
+        assert coordinator is not None
+        scheduled = scheduler_output.num_scheduled_tokens
+        cached = scheduler_output.scheduled_cached_reqs
+        computed = dict(zip(cached.req_ids, cached.num_computed_tokens))
+        computed.update((req.req_id, req.num_computed_tokens) for req in scheduler_output.scheduled_new_reqs)
+        requests = ((req_id, computed[req_id], count) for req_id, count in scheduled.items())
+        all_resident = True
+        if self._cold_range[1]:
+            # Check physical coverage in the compact device table, leaving the
+            # Host group and scheduler token positions in logical coordinates.
+            first = coordinator.device_managers[0]
+            policy = first.manager_config.params
+            requests = (
+                (req_id, 0, policy.physical_pages(start + count) * first.block_size)
+                for req_id, start, count in requests
+            )
+            all_resident = all(
+                computed[req_id] + count <= policy.cold_start * first.block_size for req_id, count in scheduled.items()
+            )
+        if not coordinator.all_context_pages_on_device(requests):
+            raise RuntimeError("Resident QSA cannot read a missing HiSparse device page")
+        # Bind the new page IDs before graph replay. The native planes are
+        # authoritative, so never schedule packed mirrors, spills or hot buffers.
+        scheduler_output.has_sync_kv_loads = True
+        return HiSparseConnectorMetadata(
+            command=None,
+            host_cow_copies=(),
+            host_block_ids=(),
+            row_mirrors={},
+            all_context_pages_on_device=all_resident,
+            residency_updates=coordinator.take_residency_updates(scheduled),
+        )
+
+    def start_load_kv(self, forward_context, **kwargs):
+        if self._resident_max_len is not None:
+            # Core uses this count only to stage mirror slots on the CPU.
+            # Keep request indices and the real attention metadata intact.
+            kwargs["num_tokens"] = 0
+        return super().start_load_kv(forward_context, **kwargs)
 
     _restoring: set[str] | None = None
 

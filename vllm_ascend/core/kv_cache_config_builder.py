@@ -98,10 +98,12 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_pool_bytes,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    align_qsa_indexer_pages,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
+    qsa_cold_range,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -259,12 +261,26 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
+                if is_qsa_hisparse_enabled(vllm_config):
+                    configs = align_qsa_indexer_pages(configs)
                 hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
                 speculative = getattr(vllm_config, "speculative_config", None)
                 if speculative is not None and speculative.method == "dspark":
                     hisparse_groups = select_hisparse_groups_for_dspark(
                         vllm_config, configs, hisparse_groups, builder=self
                     )
+            if is_qsa_hisparse_enabled(vllm_config):
+                start, end = qsa_cold_range(vllm_config)
+                if end:
+                    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+
+                    from vllm_ascend.hisparse.qsa import QSADeviceManager
+
+                    policy = QSADeviceManager.config(cold_start=start, cold_end=end)
+                    return [
+                        replace(group, manager_config=policy) if group.manager_cls is HiSparseDeviceManager else group
+                        for group in hisparse_groups
+                    ]
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):

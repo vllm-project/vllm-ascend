@@ -51,6 +51,41 @@ def test_mxfp8_operator_attributes(gbsa_ops, heads, hnd):
         assert op.call_args.kwargs["mask_mode"] == 1
 
 
+def test_mxfp8_gbsa_preserves_shared_block_pitch(gbsa_ops):
+    # The HiSparse pool interleaves the four planes and the other layers of a block.
+    pitch = 852992
+    backing = torch.empty((2, pitch), dtype=torch.uint8)
+    q = torch.empty(1, 12, 256, dtype=torch.float8_e4m3fn)
+    k = backing[:, :32768].view(q.dtype).view(2, 128, 1, 256)
+    v = backing[:, 32768:65536].view(q.dtype).view_as(k)
+    scale = torch.float8_e8m0fnu
+    k_scale = backing[:, 65536:66560].view(scale).view(2, 128, 1, 4, 2)
+    v_scale = backing[:, 66560:67584].view(scale).view(2, 2, 1, 256, 2)
+    args = (
+        q,
+        k,
+        v,
+        torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+        torch.tensor([[1, 0]], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        torch.empty_like(q, dtype=torch.bfloat16),
+    )
+    scales = dict(q_scale=torch.empty(1, 12, 4, 2, dtype=scale), k_scale=k_scale, v_scale=v_scale)
+    gbsa.qsa_gbsa_attention(*args, **scales)
+    call = gbsa_ops[1].call_args
+    assert call.args[1] is k and call.args[2] is v
+    assert call.kwargs["k_dequant_scale"] is k_scale and call.kwargs["v_dequant_scale"] is v_scale
+    scales["v_scale"] = v_scale.as_strided(v_scale.shape, (pitch - 256, *v_scale.stride()[1:]))
+    with pytest.raises(ValueError, match="512 bytes"):
+        gbsa.qsa_gbsa_attention(*args, **scales)
+    scales["v_scale"] = v_scale
+    scales["k_scale"] = k_scale[:1].expand_as(k_scale)
+    with pytest.raises(ValueError, match="disjoint"):
+        gbsa.qsa_gbsa_attention(*args, **scales)
+
+
 @pytest.mark.parametrize("group_ids", [(0, 1), (31, 32), (95, 96)])
 @pytest.mark.parametrize("storage_page_size", [128, 384, 768])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

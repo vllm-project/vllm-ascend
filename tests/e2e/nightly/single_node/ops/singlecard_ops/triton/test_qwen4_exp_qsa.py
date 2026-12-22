@@ -139,22 +139,38 @@ def test_qsa_indexer_fp8_rounding(tokens, heads):
 
 
 @requires_a5
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
-def test_qsa_mxfp8_store_across_pages(heads, hnd):
-    # Keep different K/V page pitches and check untouched padding as well.
+def test_qsa_mxfp8_store_across_pages(heads, hnd, shared):
+    # Keep different K/V/scale page pitches and check untouched padding as well.
+    scale_pitch = 131 if shared else 128
     rows = [torch.randint(1, 255, (4, heads, width), dtype=torch.uint8) for width in (256, 256, 8)]
     backing = [
         torch.zeros((2, size, heads, width), dtype=torch.uint8, device="npu")
-        for size, width in ((129, 256), (130, 256), (128, 8))
+        for size, width in ((129, 256), (130, 256), (scale_pitch, 8))
     ]
     axes = (heads, 128) if hnd else (128, heads)
     caches = [x[:, :128].view(2, *axes, x.shape[-1]) for x in backing]
     key, value, scale = (row.npu() for row in rows)
     fp8 = torch.float8_e4m3fn
     slots = torch.tensor([127, -1, 256, 128], device="npu")
+    extra = {}
+    if shared:
+        # Start in the middle of a recycled page. An invalid slot between
+        # writes must not suppress the V scale update for the next page.
+        v_axes = (heads, 2) if hnd else (2, heads)
+        channels = torch.randint(1, 255, (heads, 256), dtype=torch.uint8)
+        arena = torch.zeros((2, 852992), dtype=torch.uint8, device="npu")
+        plane = arena[:, : heads * 1024].view(2, *v_axes, 256, 2)
+        extra = dict(v_scale=channels.flatten().npu(), v_scale_cache=plane.view(torch.float8_e8m0fnu))
     store_qsa_mxfp8_kv(
-        key.view(fp8), value.view(fp8), scale, caches[0].view(fp8), caches[1].view(fp8), caches[2], slots
+        key.view(fp8), value.view(fp8), scale, caches[0].view(fp8), caches[1].view(fp8), caches[2], slots, **extra
     )
+    if shared:
+        expected = torch.zeros(arena.shape, dtype=torch.uint8)
+        pages = expected[:, : heads * 1024].view_as(plane)
+        (pages.transpose(1, 2) if hnd else pages).copy_(channels[:, :, None])
+        assert torch.equal(arena.cpu(), expected)
     for cache, row in zip(backing, rows):
         expected = torch.zeros(cache.shape, dtype=torch.uint8)
         view = expected[:, :128].view(2, *axes, row.shape[-1])

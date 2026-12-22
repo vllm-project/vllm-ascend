@@ -73,6 +73,7 @@ def _cache_configs(
     in_flight_blocks=2,
     block_size=BLOCK_SIZE,
     hot_units=1,
+    qsa_extra=None,
 ):
     # Register Core types before the combined builder adds its import-only spec.
     register_all_kvcache_specs(None)
@@ -95,6 +96,16 @@ def _cache_configs(
         kv_transfer_config=_transfer_config(pool_connector),
         max_in_flight_tokens=in_flight_blocks * block_size,
     )
+    if qsa_extra is not None:
+        hf_text_config.model_type = "qwen4_exp"
+        config.cache_config.enable_prefix_caching = False
+        config.kv_transfer_config.kv_role = "kv_consumer"
+        config.kv_transfer_config.kv_connector_extra_config.update(
+            qsa_resident_max_len=config.model_config.max_model_len, **qsa_extra
+        )
+        config.scheduler_config.async_scheduling = True
+        config.speculative_config = None
+        config.num_lookahead_tokens = config.num_speculative_tokens = config.num_reprefillable_tokens = 0
     specs = {
         f"source{index}": MLAAttentionSpec(
             block_size=block_size,
@@ -140,6 +151,96 @@ def _cache_manager(config, cache):
         max_in_flight_tokens=config.max_in_flight_tokens,
         enable_caching=False,
     )
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires Core's device residency table")
+def test_resident_qsa_admission_and_page_lifetime():
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config, cache = _cache_configs(pool_connector=None, device_blocks=14, host_blocks=20, qsa_extra={})
+    manager = _cache_manager(config, cache)
+    connector = HiSparseConnector(config, KVConnectorRole.SCHEDULER, cache)
+    connector.bind_kv_cache_manager(manager)
+    free = manager.block_pool.get_num_free_blocks()
+    # Two in-flight pages would fit, but eight pinned pages plus the indexer cannot.
+    long = Request("long", list(range(8 * BLOCK_SIZE)), SamplingParams(max_tokens=1), None)
+    assert manager.allocate_slots(long, num_new_tokens=BLOCK_SIZE, full_sequence_must_fit=True) is None
+    req = Request("ok", list(range(4 * BLOCK_SIZE)), SamplingParams(max_tokens=1), None)
+    assert manager.allocate_slots(req, num_new_tokens=3 * BLOCK_SIZE, full_sequence_must_fit=True) is not None
+    step = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="ok", num_computed_tokens=0)],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+        num_scheduled_tokens={"ok": 3 * BLOCK_SIZE},
+        has_sync_kv_loads=False,
+    )
+    meta = connector.build_connector_meta(step)
+    _, _, resident, hot = manager.get_blocks("ok").blocks
+    assert step.has_sync_kv_loads and meta.all_context_pages_on_device
+    assert meta.residency_updates["ok"].block_ids == ([b.block_id for b in resident],)
+    assert not hot and not meta.row_mirrors and meta.command is None
+    step.scheduled_new_reqs = []
+    step.scheduled_cached_reqs = SimpleNamespace(req_ids=["ok"], num_computed_tokens=[3 * BLOCK_SIZE])
+    step.num_scheduled_tokens = {"ok": BLOCK_SIZE}
+    with pytest.raises(RuntimeError, match="missing HiSparse device page"):
+        connector.build_connector_meta(step)
+    req.num_computed_tokens = 3 * BLOCK_SIZE
+    assert manager.allocate_slots(req, num_new_tokens=BLOCK_SIZE) is not None
+    next_meta = connector.build_connector_meta(step)
+    assert next_meta.residency_updates["ok"].pages == [3]
+    assert not manager.get_blocks("ok").blocks[3]
+    manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == free
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires Core's device residency table")
+def test_qsa_cold_chunks_keep_logical_host_and_append_physical_pages():
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config, cache = _cache_configs(
+        pool_connector=None,
+        device_blocks=20,
+        host_blocks=20,
+        max_model_blocks=14,
+        block_size=128,
+        qsa_extra={"qsa_cold_start": 1, "qsa_cold_pages": 12},
+    )
+    manager = _cache_manager(config, cache)
+    connector = HiSparseConnector(config, KVConnectorRole.SCHEDULER, cache)
+    connector.bind_kv_cache_manager(manager)
+    coordinator = get_hisparse_coordinator(manager)
+    (device,) = coordinator.device_managers
+    assert device.max_admission_blocks_per_request == 4
+    assert device.max_num_blocks_per_req(device.manager_config, 128, False, config, 14 * 128) == 14
+    pools = manager.block_pool, coordinator.host_manager.block_pool
+    free = [pool.get_num_free_blocks() for pool in pools]
+    req = Request("q", list(range(14 * 128)), SamplingParams(max_tokens=1), None)
+    physical_ids = []
+    for tokens, expected in [(128, 1), (129, 2), (7 * 128, 2), (7 * 128 + 1, 3), (13 * 128, 3), (14 * 128, 4)]:
+        count = tokens - req.num_computed_tokens
+        assert manager.allocate_slots(req, num_new_tokens=count, full_sequence_must_fit=True) is not None
+        step = SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=["q"], num_computed_tokens=[req.num_computed_tokens]),
+            num_scheduled_tokens={"q": count},
+        )
+        meta = connector.build_connector_meta(step)
+        assert meta.all_context_pages_on_device == (tokens <= 128)
+        assert not meta.row_mirrors and meta.command is None
+        if "q" in meta.residency_updates:
+            update = meta.residency_updates["q"]
+            assert update.pages == list(range(len(physical_ids), expected))
+            physical_ids.extend(update.block_ids[0])
+        host, _, physical, hot = manager.get_blocks("q").blocks
+        assert len(host) == (tokens + 127) // 128
+        assert len(physical) == expected and not hot
+        assert physical_ids == [block.block_id for block in physical]
+        req.num_computed_tokens = tokens
+    manager.free(req)
+    assert [pool.get_num_free_blocks() for pool in pools] == free
 
 
 def test_hybrid_ascendstore_admission_only_replaces_resident():
