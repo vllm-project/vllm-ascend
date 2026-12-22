@@ -19,6 +19,42 @@ _TOKEN_TOPK = 2048
 _SUPPORTED_HEAD_COUNTS = (8, 16, 24, 32, 64)
 
 
+# Step-invariant constants of the per-layer QSA LightningIndexer call
+# (query_cu_seqlens arange and indexer score weights) are kept in a small
+# persistent pool keyed by (name, rows, ...). Decode FULL-graph capture is
+# always preceded by an eager warmup pass of the same padded shapes
+# (cudagraph_utils.capture -> forward_fn(warmup=True)), so these constants
+# already exist when the graph is captured: the Range/Fill kernels are never
+# recorded and every decode replay skips them. Capture-safe eviction policy:
+#   - a hit is always reused;
+#   - a miss inside a capturing stream is ALWAYS stored (a captured graph
+#     holds raw pointers, so its backing storage must never be dropped);
+#   - an eager miss stores only decode-shaped constants (rows <= bound), so
+#     prefill's widely varying shapes stay uncached and bounded.
+_CONST_TENSOR_CACHE: dict[tuple, torch.Tensor] = {}
+_CONST_MAX_CACHED_ROWS = 512
+
+
+def _is_stream_capturing() -> bool:
+    is_cap = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if is_cap is None:
+        return False
+    try:
+        return bool(is_cap())
+    except Exception:
+        return False
+
+
+def _cached_constant(key: tuple, factory) -> torch.Tensor:
+    tensor = _CONST_TENSOR_CACHE.get(key)
+    if tensor is not None:
+        return tensor
+    tensor = factory()
+    if _is_stream_capturing() or key[1] <= _CONST_MAX_CACHED_ROWS:
+        _CONST_TENSOR_CACHE[key] = tensor
+    return tensor
+
+
 def is_qsa_lightning_cache_compatible(cache: torch.Tensor) -> bool:
     """Return whether a dynamically sized QSA page satisfies the LI ABI."""
     return bool(cache.ndim == 4 and cache.shape[0] > 0 and cache.shape[1] > 0 and cache.shape[2:] == (1, _HEAD_DIM))
@@ -106,19 +142,27 @@ def qsa_select_paged_tokens_lightning(
         row_sequence_lengths.floor_divide(compress_ratio),
     ).to(torch.int32)
     row_block_table = block_table[row_requests]
-    query_cu_seqlens = torch.arange(
-        1,
-        rows + 1,
-        dtype=torch.int32,
-        device=query.device,
+    query_cu_seqlens = _cached_constant(
+        ("qsa_cu_seqlens", rows, str(query.device)),
+        lambda: torch.arange(1, rows + 1, dtype=torch.int32, device=query.device),
     )
     original_heads = query.shape[1]
     padded_heads = next(heads for heads in _SUPPORTED_HEAD_COUNTS if heads >= original_heads)
-    weights = torch.full(
-        (rows, original_heads),
-        score_weight,
-        dtype=query.dtype,
-        device=query.device,
+    weights = _cached_constant(
+        (
+            "qsa_score_weights",
+            rows,
+            original_heads,
+            str(query.dtype),
+            str(query.device),
+            score_weight,
+        ),
+        lambda: torch.full(
+            (rows, original_heads),
+            score_weight,
+            dtype=query.dtype,
+            device=query.device,
+        ),
     )
     if padded_heads != original_heads:
         query = torch.cat(

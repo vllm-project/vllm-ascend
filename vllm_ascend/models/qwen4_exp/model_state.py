@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
+
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
@@ -55,6 +57,53 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Keep the D2H producer and consumer on the same stable decision."""
         return getattr(self, "_skip_spec_cpu_length_sync", False) is True
+
+    def _prepare_ngram_context(
+        self,
+        input_batch: Any,
+        req_states: Any,
+    ) -> "torch.Tensor":
+        """Ascend variant of the upstream PLE n-gram context gather.
+
+        Upstream indexes the [max_num_reqs, max_model_len] int32 history
+        table with two broadcast index tensors ([num_reqs, 1] rows and
+        [num_reqs, ngram_len] columns). That shape combination makes the
+        aclnn Index kernel fall back to its AICPU implementation, which
+        costs ~180-380us of device time per decode step. Building one flat
+        row-major index (col + row * row_stride) keeps the gather on the
+        AICore Index kernel, and the EOS sentinel becomes a persistent
+        0-dim buffer instead of a per-step new_full temporary. Semantics
+        are bitwise identical: the flat index equals ``row * stride + col``
+        on the contiguous table, and the out-of-place mul below must not
+        mutate input_batch.idx_mapping (already int64 in production, so
+        .long() is an aliasing no-op).
+        """
+        num_reqs = input_batch.num_reqs
+        context = self.ngram_context
+        context.fill_(self.ngram_eos_token_id)
+        if num_reqs == 0:
+            return context
+
+        request_indices = input_batch.idx_mapping[:num_reqs].long()
+        context_end = req_states.num_computed_tokens.gpu[request_indices].long()
+        token_indices = context_end.unsqueeze(1) + self.ngram_context_offsets
+        valid_tokens = token_indices >= 0
+        token_indices.clamp_min_(0)
+        table = req_states.all_token_ids.gpu
+        if table.is_contiguous():
+            row_stride = table.stride(0)
+            flat_indices = token_indices + request_indices.mul(row_stride).unsqueeze(1)
+            context_tokens = table.view(-1)[flat_indices]
+        else:
+            context_tokens = table[request_indices.unsqueeze(1), token_indices]
+        eos_scalar = getattr(self, "_ngram_eos_scalar", None)
+        if eos_scalar is None:
+            eos_scalar = torch.full(
+                (), self.ngram_eos_token_id, dtype=table.dtype, device=table.device
+            )
+            self._ngram_eos_scalar = eos_scalar
+        context[:num_reqs].copy_(torch.where(valid_tokens, context_tokens, eos_scalar))
+        return context
 
 
 __all__ = ["AscendQwen4ExpModelState"]
