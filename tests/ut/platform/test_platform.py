@@ -34,6 +34,7 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_mistral_large4_kv_cache_dtype,
     _normalize_sleep_backend,
+    _set_pytorch_npu_alloc_env,
     _setup_compile_backend,
     _validate_adaptive_verification_config,
     _validate_deepseek_v4_tp_config,
@@ -1129,6 +1130,12 @@ def test_platform_startup_log_directory(tmp_path, monkeypatch, use_custom_path):
 
 
 class TestNPUPlatform(TestBase):
+    def test_generic_alloc_conf_does_not_create_npu_conf(self):
+        config = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
+        with patch.dict(os.environ, {"PYTORCH_ALLOC_CONF": "expandable_segments:True"}, clear=True):
+            _set_pytorch_npu_alloc_env(config)
+            self.assertNotIn("PYTORCH_NPU_ALLOC_CONF", os.environ)
+
     @staticmethod
     def mock_vllm_config():
         mock_vllm_config = MagicMock()

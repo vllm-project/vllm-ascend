@@ -2253,8 +2253,11 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
     # Set "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True" by default to optimize NPU memory management.
     # Find more details at https://docs.vllm.ai/projects/ascend/en/latest/faqs.html#how-to-handle-the-out-of-memory-issue
-    # NOTE: We should not set this environment variable in RL (sleep mode) scenarios.
+    # Sleep mode preserves the user's allocator settings, including an explicit opt-in.
     # Find more details about how to configure this environment variable at https://www.hiascend.com/document/detail/zh/Pytorch/720/comref/Envvariables/Envir_012.html
+    # torch_npu rejects simultaneous generic and NPU allocator configuration.
+    if os.getenv("PYTORCH_ALLOC_CONF"):
+        return
     if vllm_config.model_config and not vllm_config.model_config.enable_sleep_mode:
         npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
         # This environment variable may have more than one key-value pairs.
@@ -2270,23 +2273,6 @@ def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
             npu_alloc_configs += ",expandable_segments:True"
         os.environ["PYTORCH_NPU_ALLOC_CONF"] = npu_alloc_configs
         logger.info("Set PYTORCH_NPU_ALLOC_CONF=%s", npu_alloc_configs)
-
-
-def _disable_expandable_segments() -> None:
-    """Remove the allocator option that conflicts with sleep mode."""
-    npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "")
-    if not npu_alloc_configs:
-        return
-
-    filtered_configs = [
-        config.strip()
-        for config in npu_alloc_configs.split(",")
-        if config.strip() and not config.strip().startswith("expandable_segments:")
-    ]
-    updated_configs = ",".join(filtered_configs)
-    if updated_configs != npu_alloc_configs:
-        os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
-        logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:

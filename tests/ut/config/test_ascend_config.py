@@ -713,9 +713,11 @@ class TestAscendConfig(TestBase):
     def test_rl_config_enabled_applies_runtime_defaults(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {"rl_config": {"enabled": True}}
-        with patch.dict(os.environ, {}, clear=True):
+        conf = "expandable_segments:True,max_non_split_rounding_mb:64"
+        with patch.dict(os.environ, {"PYTORCH_NPU_ALLOC_CONF": conf}, clear=True):
             ascend_config = init_ascend_config(test_vllm_config)
 
+            self.assertEqual(os.environ["PYTORCH_NPU_ALLOC_CONF"], conf)
             self.assertTrue(ascend_config.rl_config.enabled)
             self.assertEqual(ascend_config.weight_nz_mode, 0)
             self.assertNotIn("VLLM_ASCEND_ENABLE_NZ", os.environ)

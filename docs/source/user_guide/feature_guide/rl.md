@@ -35,9 +35,8 @@ vllm serve Qwen/Qwen3-0.6B \
     --additional-config '{"rl_config": {"enabled": true}}'
 ```
 
-The master switch applies the common RL defaults: it disables FRACTAL_NZ,
-enables the development endpoints, and removes `expandable_segments` from
-`PYTORCH_NPU_ALLOC_CONF`. The optional fields are:
+The master switch disables FRACTAL_NZ and enables the development endpoints.
+It preserves your allocator configuration. The optional fields are:
 
 | Field | When to enable it |
 | --- | --- |
@@ -112,10 +111,15 @@ vllm serve Qwen/Qwen3-0.6B \
 ```
 
 Extra cleanup reduces sleep-time NPU memory use, but HCCL groups must be
-restored and ACL graphs must be recaptured during wake-up. RL mode removes
-`expandable_segments` from `PYTORCH_NPU_ALLOC_CONF` because it is incompatible
-with the sleep-mode memory pool. The former top-level
+restored and ACL graphs must be recaptured during wake-up. The former top-level
 `enable_sleep_mode_extra_cleanup` option has been removed.
+
+To use expandable segments with sleep mode, set either
+`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` or
+`PYTORCH_ALLOC_CONF=expandable_segments:True`. Set only one of these variables.
+The default NPU pool can use expandable segments. Sleep-mode pools use their
+own allocator so that vLLM can release and remap their memory. Entering or
+leaving a sleep-mode pool preserves the live allocator settings.
 
 ### Weight transfer
 
@@ -906,7 +910,7 @@ The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect th
 
 | Setting | When to use it | Purpose |
 | --- | --- | --- |
-| `rl_config.enabled=true` | All RL deployments | Apply RL defaults: disable NZ, enable development endpoints, and remove `expandable_segments` |
+| `rl_config.enabled=true` | All RL deployments | Disable NZ and enable development endpoints |
 | `--enable-sleep-mode` | Trainer and rollout engine share NPUs | Enable the CaMemAllocator memory pool |
 | `VLLM_WORKER_MULTIPROC_METHOD=spawn` | Sleep mode | Use the supported worker start method |
 | `rl_config.sleep_mode_extra_cleanup=true` | Optional for sleep mode | Release HCCL and ACL graph resources at the cost of slower wake-up |

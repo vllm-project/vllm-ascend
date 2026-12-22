@@ -28,6 +28,16 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_cumem.py (installed on demand by CaMemAllocator):
+#   Target: vllm.device_allocator.cumem.current_alloc_conf
+#   Why: The CUDA fallback may overwrite live NPU settings before the pool hook.
+#   How: Skip CuMem's global toggle on NPU when the fallback enables it.
+#        torch_npu routes pluggable pools independently of the default pool.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/26419
+#   Future plan: Remove when both supported vLLM versions delegate the toggle
+#                to the backend or skip it for NPU pluggable pools.
+#                Tracker: https://github.com/vllm-project/vllm-ascend/issues/26187
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
