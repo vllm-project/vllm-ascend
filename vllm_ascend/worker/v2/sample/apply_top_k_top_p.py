@@ -10,7 +10,9 @@ if TYPE_CHECKING or not vllm_version_is("0.35.0"):
     try:
         from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
     except ImportError:
-        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+        from vllm.v1.sample.ops.topk_topp_sampler import (  # type: ignore[import-not-found]
+            apply_top_k_top_p_pytorch,
+        )
 else:
     from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
