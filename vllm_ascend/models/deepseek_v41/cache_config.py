@@ -61,8 +61,11 @@ def uses_a5_packed_cache() -> bool:
 
 
 def validate_topology(parallel: ParallelConfig) -> None:
-    if parallel.pipeline_parallel_size != 1:
-        raise ValueError("V4.1 producer DCP requires PP=1.")
+    if parallel.pipeline_parallel_size > 1 and (
+        parallel.tensor_parallel_size != 1
+        or parallel.prefill_context_parallel_size != parallel.decode_context_parallel_size
+    ):
+        raise ValueError("V4.1 producer DCP with PP requires TP=1 and PCP=DCP.")
 
 
 def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:

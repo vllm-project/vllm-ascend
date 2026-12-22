@@ -166,12 +166,8 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
         reason = "decoder replay does not support microbatching"
     # With TP1 and PCP=DCP, the PCP row owners also supply the sharded KV
     # and index pages, including ranks with no retained queries.
-    elif dcp > 1 and (
-        parallel.tensor_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
-        or parallel.prefill_context_parallel_size != dcp
-    ):
-        reason = "DCP replay requires TP=1, PP=1 and PCP=DCP"
+    elif dcp > 1 and (parallel.tensor_parallel_size != 1 or parallel.prefill_context_parallel_size != dcp):
+        reason = "DCP replay requires TP=1 and PCP=DCP"
     elif dcp > 1 and not is_pooled_pcp_producer(config):
         reason = "DCP replay requires a pure P-to-D producer with layerwise KV pooling"
     elif dcp > 1 and not config.model_config.enforce_eager:
@@ -208,7 +204,7 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
             row_buffers.append(model.topk_lengths_buffer)
         write_batch_kv = model.layers[cut].write_kv if trim_cut_layer else None
         first_swa_prefix = model.layers[cut].self_attn.v41_impl.swa_prefix if trim_cut_layer else None
-        logger.info_once(
+        logger.info(
             "Ascend MRV2 decoder bounded replay: layers %d-%d keep each prefill's last %d tokens.",
             replay_start,
             model.end_layer - 1,

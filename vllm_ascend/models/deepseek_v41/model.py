@@ -866,6 +866,13 @@ def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer,
         return None
     partitions = tuple(get_pp_indices(config.num_hidden_layers, rank, pp_size) for rank in range(pp_size))
     plans = topology.pp_boundaries(partitions)
+    # A PP mirror cannot safely import DCP-sharded cache rows using the
+    # query-local PP payload. Check every boundary on every rank.
+    if vllm_config.parallel_config.decode_context_parallel_size > 1 and any(plan.cache_sources for plan in plans):
+        raise ValueError(
+            "V4.1 producer DCP requires PP boundaries that keep each KV source and its consumers "
+            "on the same stage. For the 40-layer Flash model with PP=2, use a 20,20 split."
+        )
     rank = partitions.index((start_layer, end_layer))
     incoming = plans[rank - 1] if rank else V41PPBoundaryPlan(start_layer)
     outgoing = plans[rank] if rank < len(plans) else V41PPBoundaryPlan(end_layer)

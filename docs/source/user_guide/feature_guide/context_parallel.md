@@ -187,6 +187,9 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 - **MLA and SFA**: Support `DCP_SIZE = PCP_SIZE` and `DCP_SIZE = PCP_SIZE * TP_SIZE`.
 - **GQA**: Decode Context Parallelism (DCP) is not supported for GQA models.
+- **DeepSeek V4.1 on Ascend 950**: To combine pipeline parallelism with producer DCP, set `TP_SIZE = 1` and `PCP_SIZE = DCP_SIZE`. For example, use `--pipeline-parallel-size 2 --tensor-parallel-size 1 --prefill-context-parallel-size 2 --decode-context-parallel-size 2` on the prefill instance. Use the packed KV cache with whole-block interleaving and keep DCP at 1 on the decode instance.
+    - Keep every shared KV source and all of its consumers on the same pipeline stage. For the 40-layer Flash model, use the default 20/20 split with PP=2. A split such as 23/17 would require a cross-stage cache mirror and is rejected when producer DCP is enabled.
+    - For SWA bounded replay, use `--enforce-eager --swa-bounded-replay` on a dedicated prefill producer with layerwise KV pooling. The tested setup combines layerwise Memcache through `AscendStoreConnector` with layerwise transfer through `MooncakeConnectorV2`. Each pipeline stage runs replay only for its own layers after the last KV source.
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
