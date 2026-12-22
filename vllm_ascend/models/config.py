@@ -73,12 +73,25 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
 
 
 def _validate_model_config(model_config: ModelConfig) -> None:
+    # TODO: Replace model-specific hardware checks once each attention backend
+    # can validate its own hardware requirements.
     is_mistral_large4 = model_config.architecture == "MistralLarge4ForCausalLM" or (
         model_config.architecture == "PixtralForConditionalGeneration"
         and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
     )
     if is_mistral_large4 and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
         raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
+
+    # Dense MQA covers all causal keys within Nano's top-k budget.
+    config = model_config.hf_text_config
+    nano_topk = getattr(config, "nano_topk", None)
+    if (
+        getattr(config, "model_type", None) == "mistral5"
+        and nano_topk is not None
+        and model_config.max_model_len > nano_topk
+        and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+    ):
+        raise ValueError("Sparse Mistral 5 Nano is currently supported only on Ascend 950 (A5).")
 
 
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:

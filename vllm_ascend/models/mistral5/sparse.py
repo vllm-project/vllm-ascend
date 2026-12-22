@@ -11,7 +11,6 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear, Replic
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _KV_WIDTH = 512
 _INDEX_WIDTH = 128
@@ -20,10 +19,8 @@ _KV_SUBBLOCKS = _KV_WIDTH // _INDEX_WIDTH
 _PAGE_SUBBLOCKS = _KV_SUBBLOCKS + 1
 
 
-def validate_sparse_runtime() -> None:
-    """Reject unsupported sparse execution before allocating model weights."""
-    if not get_current_hardware_profile().supports(HardwareCapability.PACKED_BF16_SPARSE_MQA):
-        raise ValueError("Sparse Mistral 5 Nano requires Ascend 950 with packed BF16 sparse MQA support")
+def validate_sparse_operators() -> None:
+    """Check that the CANN sparse operators are available before loading weights."""
     if not all(
         callable(getattr(torch_npu, name, None)) for name in ("npu_lightning_indexer", "npu_sparse_flash_attention")
     ):
