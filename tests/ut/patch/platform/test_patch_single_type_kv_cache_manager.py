@@ -48,7 +48,7 @@ def _make_manager(kind: str, *, block_size: int = 4, num_gpu_blocks: int = 12, e
             block_size=block_size,
             shapes=((1,),),
             dtypes=(torch.float32,),
-            mamba_cache_mode="all",
+            mamba_cache_mode="align",
         )
     else:
         cls = FullAttentionManager
@@ -218,7 +218,7 @@ def test_hybrid_external_allocation_preserves_skipped_swa_prefix():
     # Phase-2 external allocation needs 5 blocks (3 full + 2 SWA). Without the
     # skipped-block refresh, warm's SWA blocks stay at the LRU head and are evicted.
     ext_req = make_req("ext", shared_prefix + list(range(200, 200 + 3 * block_size + 1)))
-    computed_blocks, num_local_computed = kv_mgr.get_computed_blocks(ext_req)
+    computed_blocks, num_local_computed, _ = kv_mgr.get_computed_blocks(ext_req)
     assert num_local_computed == 3 * block_size
     allocated = kv_mgr.allocate_slots(
         ext_req,
@@ -232,5 +232,5 @@ def test_hybrid_external_allocation_preserves_skipped_swa_prefix():
 
     # 4. Subsequent request sharing the same prefix must still hit locally.
     probe = make_req("probe", shared_prefix + [777])
-    _, probe_local_hit = kv_mgr.get_computed_blocks(probe)
+    _, probe_local_hit, _ = kv_mgr.get_computed_blocks(probe)
     assert probe_local_hit == 3 * block_size
