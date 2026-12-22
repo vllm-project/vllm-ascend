@@ -7,6 +7,7 @@ import ctypes
 import numpy as np
 import pytest
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import GvaDataPlane, make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import ChunkedTokenDatabase
 
@@ -35,6 +36,12 @@ def _worker(layer_entries, offset=42, total_layers=78, dcp_size=1, dcp_rank=0, b
     worker.num_kv_cache_groups = 1
     worker.use_layerwise_transfer = not block_key
     worker.use_block_key_layerwise = block_key
+    worker.kv_role = "kv_both"
+    worker.backend_name = "mooncake" if block_key else "memcache"
+    worker.kv_cache_config = None
+    worker.cacheable_group_ids = [0]
+    worker.layerwise_data_plane = "block_key" if block_key else "gva"
+    worker._data_plane = make_data_plane(worker)
     worker.dcp_size = dcp_size
     worker.dcp_rank = dcp_rank
     worker.put_step = 8 if dcp_size > 1 else 1
@@ -52,6 +59,11 @@ def _worker(layer_entries, offset=42, total_layers=78, dcp_size=1, dcp_rank=0, b
     return worker
 
 
+def _gva_alloc_size(worker: LayerwiseKVPoolWorker, group_id: int = 0) -> int:
+    assert isinstance(worker._data_plane, GvaDataPlane)
+    return worker._data_plane.group_alloc_size(group_id)
+
+
 @pytest.mark.parametrize(
     ("layer_entries", "num_layers"),
     [
@@ -67,7 +79,7 @@ def test_unsharded_object_contains_group_payload_without_global_padding(layer_en
     worker.num_layers = num_layers
     worker.put_step = 16
     builder = worker._build_group_layer_builders()[0]
-    allocated = worker._global_group_alloc_size(0)
+    allocated = _gva_alloc_size(worker, 0)
     assert allocated == sum(size for entries in layer_entries for size in entries)
     assert builder.page_size_bytes == allocated
     assert builder.layer_byte_offset == 0
@@ -100,7 +112,7 @@ def test_pp_group_payload_is_packed_into_aligned_dcp_shards(offset, dcp_size, dc
     builder = worker._build_group_layer_builders()[0]
     shared_dcp = dcp_size > 1 and put_step > 1
     stride = (8 if shared_dcp else 7) * mib
-    allocated = worker._global_group_alloc_size(0)
+    allocated = _gva_alloc_size(worker, 0)
     assert allocated == stride * (dcp_size if shared_dcp else 1)
     assert builder.page_size_bytes == allocated
     assert builder.layer_byte_offset == (dcp_rank * stride if shared_dcp else 0)
@@ -129,7 +141,7 @@ def test_pp_group_payload_is_packed_into_aligned_dcp_shards(offset, dcp_size, dc
 def test_pp_physical_copies_fit_allocated_object(layer_entries, offset, block_id):
     worker = _worker(layer_entries, offset=offset)
     builder = worker._build_group_layer_builders()[0]
-    allocated = worker._global_group_alloc_size(0)
+    allocated = _gva_alloc_size(worker, 0)
     base = 1_000_000_000
     copied_bytes = 0
     for layer, entries in enumerate(layer_entries):
@@ -156,7 +168,7 @@ def test_dcp_stride_aligns_stage_payload_including_mtp(dcp_rank):
     mib = 1024 * 1024
     worker = _worker([[mib]] * 37, dcp_size=4, dcp_rank=dcp_rank)
     builder = worker._build_group_layer_builders()[0]
-    allocated = worker._global_group_alloc_size(0)
+    allocated = _gva_alloc_size(worker, 0)
     assert allocated == 4 * 38 * mib
     stride = allocated // 4
     base = 1_000_000_000
@@ -194,12 +206,13 @@ def test_block_key_layout_keeps_stage_local_object():
 @pytest.mark.parametrize("total_layers", [None, 0])
 def test_missing_global_metadata_preserves_local_fallback(total_layers):
     worker = _worker([[13, 7], [29]], total_layers=total_layers)
-    assert worker._global_group_alloc_size(0) == 49
+    assert _gva_alloc_size(worker, 0) == 49
 
 
-def test_pp_allocation_uses_exact_entry_lengths():
-    worker = _worker([[2], [1]], offset=0, total_layers=2)
-    assert worker._global_group_alloc_size(0) == 3
+@pytest.mark.parametrize("offset", [0, 23])
+def test_pp_allocation_uses_exact_entry_lengths(offset):
+    worker = _worker([[2], [1]], offset=offset, total_layers=2)
+    assert _gva_alloc_size(worker, 0) == 3
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])
@@ -221,7 +234,7 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
             (writer._build_group_layer_builders()[0], reader._build_group_layer_builders()[0], source, restored)
         )
 
-    allocated = writer._global_group_alloc_size(0)
+    allocated = _gva_alloc_size(writer, 0)
     pool = np.full(allocated, 255, dtype=np.uint8)
     base = pool.ctypes.data
     for writer_builder, _, source, _ in transfers:

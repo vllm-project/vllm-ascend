@@ -78,6 +78,56 @@ class GvaDataPlane(LayerwiseDataPlane):
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
 
+    def group_alloc_size(self, group_id: int) -> int:
+        worker = self._worker
+        gbl = worker.group_block_len.get(group_id) or []
+        if not gbl:
+            return worker.page_size_bytes
+        # Backward compatibility: when total_layers is not set (unit tests,
+        # partial init), fall back to the LOCAL sum (pre-PP behavior).
+        total_layers = getattr(worker, "total_layers", None)
+        if not total_layers or not isinstance(total_layers, int):
+            return sum(gbl)
+        n_local = int(worker.group_num_layers.get(group_id, 0))
+        if n_local <= 0:
+            return sum(gbl)
+        shard_bytes = sum(gbl)
+        # DCP shard-major layout: ranks sharing head_or_tp_rank (put_step>1,
+        # e.g. MLA) hold different context shards of the same logical block
+        # and share ONE region, so the region must cover all shards. The
+        # per-shard stride covers the stage-local group payload, aligned
+        # up to the GVA hugepage size. Hybrid DSA groups have non-uniform
+        # per-layer bytes, and an unaligned stride yields GVA addresses that
+        # SDMA rejects. With put_step == 1 every rank owns a distinct region
+        # key and no shard separation is needed.
+        if worker.put_step > 1 and worker.dcp_size > 1:
+            gva_align = 2 * 1024 * 1024
+            shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
+            return shard_stride * worker.dcp_size
+        return shard_bytes
+
+    def group_object_layout(self, group_id: int) -> tuple[int, int]:
+        worker = self._worker
+        group_page_size = self.group_alloc_size(group_id)
+        # Byte offsets within each GVA object:
+        #   PP: stages have distinct keys, so no PP byte offset is added.
+        #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
+        #       hold different context shards of the same logical block
+        #       and share ONE region; shard d's payload starts at d * shard_stride
+        #       within [d * shard_stride, (d+1) * shard_stride), where the stride
+        #       is the group byte total aligned up to the GVA hugepage
+        #       size (unaligned strides yield misaligned GVA addresses).
+        #       With put_step == 1 every rank owns a distinct region key
+        #       and no shard separation is needed.
+        layer_byte_offset = 0
+        gbl = worker.group_block_len.get(group_id) or []
+        group_num_layers: int = worker.group_num_layers.get(group_id, worker.num_layers)
+        if gbl and group_num_layers > 0 and worker.dcp_size > 1 and worker.put_step > 1:
+            # Derive shard origins from the same aligned allocation size.
+            shard_stride = group_page_size // worker.dcp_size
+            layer_byte_offset = worker.dcp_rank * shard_stride
+        return group_page_size, layer_byte_offset
+
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """GVA opens no pool sessions; resolve the transfer targets instead.
 
@@ -140,7 +190,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         cached across steps. Blocks already committed in the pool are filtered
         out with a medium-agnostic exists check to avoid re-transferring them.
         """
-        worker = self._worker
+        worker: LayerwiseKVPoolWorker = self._worker
         if not worker.use_layerwise_transfer:
             return None
         if not worker.can_put:
@@ -173,7 +223,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     endpoint_block = (request.target_token_len - 1) // effective_block_size
                     if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
-                alloc_size = worker._global_group_alloc_size(group_id)
+                alloc_size = self.group_alloc_size(group_id)
                 group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
 
                 save_start_block = request.save_start_token // effective_block_size
