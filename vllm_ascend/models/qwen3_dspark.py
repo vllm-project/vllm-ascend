@@ -6,6 +6,10 @@ from vllm_ascend.models.quarot_utils import align_draft_weights
 
 
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
+    # The replicated FC projects each token independently. For five BF16
+    # inputs of width 7168 this bounds the concatenation to 280 MiB.
+    aux_projection_chunk_size = 4096
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 

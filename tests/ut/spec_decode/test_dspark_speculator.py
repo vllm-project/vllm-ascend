@@ -69,6 +69,39 @@ def _draft():
     return draft
 
 
+@pytest.mark.parametrize("graph_rows", [0, 2])
+def test_dspark_aux_projection_preserves_rows_and_graph_prefix(graph_rows):
+    spec = _spec(_vllm_config(quarot=False), _gqa_config())
+    spec.model = _draft()
+    chunk_size = spec.model.aux_projection_chunk_size
+    num_tokens = 2 * chunk_size + 1
+    spec.dtype = torch.float32
+    # Strided inputs with two padding rows after the live tokens.
+    target = torch.arange((num_tokens + 2) * _HIDDEN, dtype=spec.dtype).view(-1, _HIDDEN)
+    aux = [target[:, ::2], target[:, 1::2]]
+    spec.hidden_states = torch.full((num_tokens + 2, 2), -1.0)
+    spec._aux_staging = torch.empty(graph_rows, _HIDDEN) if graph_rows else None
+    weight = torch.arange(2 * _HIDDEN, dtype=spec.dtype).view(2, _HIDDEN)
+    calls = []
+
+    def project(rows):
+        calls.append((len(rows), rows.data_ptr()))
+        return torch.nn.functional.linear(rows, weight)
+
+    spec.model.combine_hidden_states = project
+    spec._store_hidden_states(num_tokens, target, aux, num_graph_tokens=graph_rows)
+
+    packed = torch.cat(aux, dim=-1)
+    expected = torch.full_like(spec.hidden_states, -1.0)
+    expected[graph_rows:num_tokens] = torch.nn.functional.linear(packed[graph_rows:num_tokens], weight)
+    torch.testing.assert_close(spec.hidden_states, expected)
+    if graph_rows:
+        torch.testing.assert_close(spec._aux_staging, packed[:graph_rows])
+    else:
+        assert [size for size, _ in calls] == [chunk_size, chunk_size, 1]
+        assert len({ptr for _, ptr in calls}) == 1
+
+
 @pytest.mark.parametrize("architecture", ["Qwen3DSparkModel", "Qwen3OmniDSparkModel", "DSparkDraftModel"])
 def test_registered_draft_class_declares_capabilities(architecture, monkeypatch):
     monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())

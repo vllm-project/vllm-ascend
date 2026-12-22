@@ -1,0 +1,7 @@
+pr: 26778
+entries:
+  - category: performance
+    text: >-
+      Long prefills with Qwen3 GQA DSpark drafts on Ascend now pack auxiliary
+      hidden states in chunks of up to 4,096 tokens outside graph replay,
+      reducing temporary memory use on the last pipeline stage.
