@@ -55,6 +55,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     infer_cache_transfer_granularity,
     infer_dcp_mismatch_info,
     infer_group_block_sizes,
+    infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
 
@@ -1054,6 +1055,38 @@ class TestAscendConnectorMetadata(unittest.TestCase):
         meta.add_request(req)
         self.assertEqual(len(meta.requests), 1)
         self.assertEqual(meta.requests[0].req_id, "r1")
+
+
+class TestInferTpMismatchInfo(unittest.TestCase):
+    def test_rejects_partial_sub_keys_on_either_peer(self):
+        for role, key in (("kv_producer", "decode_tp_size"), ("kv_consumer", "prefill_tp_size")):
+            for local, peer in ((4, 6), (6, 4)):
+                message = f"local_tp={local}, peer_tp={peer}.*integer multiple"
+                with self.subTest(role=role, local=local, peer=peer), self.assertRaisesRegex(ValueError, message):
+                    infer_tp_mismatch_info(role, {key: peer}, local, 12, use_mla=False)
+
+    def test_divisible_layouts_cover_all_heads_and_key_ranks(self):
+        for local, peer, sub_keys in ((2, 4, 2), (4, 2, 1), (2, 6, 3), (6, 2, 1)):
+            with self.subTest(local=local, peer=peer):
+                info = infer_tp_mismatch_info("kv_producer", {"decode_tp_size": peer}, local, 12, use_mla=False)
+                self.assertTrue(info.enabled)
+                self.assertEqual(info.num_sub_keys, sub_keys)
+                self.assertEqual(local * info.num_sub_keys, max(local, peer))
+                self.assertEqual(info.effective_heads_per_rank * info.num_sub_keys, info.local_heads_per_rank)
+
+    def test_inactive_paths_skip_divisibility_check(self):
+        for extra, heads, mla, hybrid in (
+            ({}, 12, False, False),
+            ({"decode_tp_size": 4}, 12, False, False),
+            ({"decode_tp_size": 6}, 12, True, False),
+            ({"decode_tp_size": 6}, 12, False, True),
+            ({"decode_tp_size": 6}, 4, False, False),
+            ({"decode_tp_size": 6}, 8, False, False),
+        ):
+            with self.subTest(extra=extra, heads=heads, mla=mla, hybrid=hybrid):
+                info = infer_tp_mismatch_info("kv_producer", extra, 4, heads, use_mla=mla, use_hybrid=hybrid)
+                self.assertFalse(info.enabled)
+                self.assertEqual(info.num_sub_keys, 1)
 
 
 if __name__ == "__main__":

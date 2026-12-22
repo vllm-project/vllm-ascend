@@ -101,6 +101,12 @@ def infer_tp_mismatch_info(
         and num_kv_heads >= effective_tp_size
         and num_kv_heads % effective_tp_size == 0
     )
+    # Both peers must cover the same key ranks with whole sub-keys per local rank.
+    if enabled and effective_tp_size % min(local_tp_size, peer_tp_size) != 0:
+        raise ValueError(
+            f"AscendStore TP mismatch (local_tp={local_tp_size}, peer_tp={peer_tp_size}): "
+            "the larger TP size must be an integer multiple of the smaller TP size."
+        )
     local_heads_per_rank = num_kv_heads // local_tp_size if local_tp_size <= num_kv_heads else 1
     effective_heads_per_rank = num_kv_heads // effective_tp_size if enabled else local_heads_per_rank
     num_sub_keys = local_heads_per_rank // effective_heads_per_rank if enabled else 1
