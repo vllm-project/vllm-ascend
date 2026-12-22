@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -64,6 +64,8 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+    # CPU slices before padding, in the exact order used to partition this step.
+    segments_by_rank: list[list[RankSegment]] | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -167,6 +169,7 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
+        self._segments_by_rank: list[list[RankSegment]] | None = None
 
         if max_num_reqs is not None and max_num_tokens is not None:
             # Global draft input rows overwritten while the rank-local draft
@@ -376,6 +379,11 @@ class AscendPCPManager(PCPManager):
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and global_batch.num_draft_tokens == 0
         )
+
+    def _build_batch_layout(self, *args, **kwargs):
+        segments, counts = super()._build_batch_layout(*args, **kwargs)
+        self._segments_by_rank = segments
+        return segments, counts
 
     def partition_batch(
         self,
@@ -809,6 +817,7 @@ class AscendPCPManager(PCPManager):
         return AscendPCPAttentionContext(
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
+            segments_by_rank=self._segments_by_rank,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
