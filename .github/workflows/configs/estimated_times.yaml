@@ -351,7 +351,9 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_layernorm_gated.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_lightning_attn.py: 60
   tests/e2e/pull_request/two_card/ops/triton/test_log_softmax.py: 30
+  tests/e2e/pull_request/two_card/ops/triton/test_lora_expand.py: 60
   tests/e2e/pull_request/two_card/ops/triton/test_lora_linear.py: 60
+  tests/e2e/pull_request/two_card/ops/triton/test_lora_shrink.py: 60
   tests/e2e/pull_request/two_card/ops/triton/test_mamba_aligned_indices.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_mamba_cached_decode.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_mamba_graph_state.py: 45
@@ -362,6 +364,9 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_minimax_qknorm_rope_cache_fp8.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_minimax_qknorm_rope_cache_int8.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_minimax_union_prefill.py: 45
+  tests/e2e/pull_request/two_card/ops/triton/test_mistral_indexer_q.py: 45
+  tests/e2e/pull_request/two_card/ops/triton/test_mistral_mla_k_rope.py: 45
+  tests/e2e/pull_request/two_card/ops/triton/test_mistral_mla_q.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_mrope_vit_setup.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_msa_m3_index_postprocess.py: 50
   tests/e2e/pull_request/two_card/ops/triton/test_msa_m3_index_topk.py: 45

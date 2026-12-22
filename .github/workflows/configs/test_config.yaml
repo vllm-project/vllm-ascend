@@ -131,6 +131,12 @@ curated_tests:
     - tests/e2e/pull_request/two_card/ops/triton/test_ple_quant_lookup.py
     - tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_qsa.py
     - tests/e2e/pull_request/two_card/ops/triton/test_rope.py
+    # Shared A3/A5 LoRA and A5 Mistral fusion regressions.
+    - tests/e2e/pull_request/two_card/ops/triton/test_lora_expand.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_lora_shrink.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_mistral_indexer_q.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_mistral_mla_k_rope.py
+    - tests/e2e/pull_request/two_card/ops/triton/test_mistral_mla_q.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -253,6 +259,13 @@ runner_mapping:
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
+  # Production Mistral fusion kernels require Ascend 950.
+  tests/e2e/pull_request/two_card/ops/triton/test_mistral_indexer_q\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_mistral_mla_k_rope\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/ops/triton/test_mistral_mla_q\.py$:
+    default: a5-4
   # Single-card operator tests. Longer than the two_card pattern so it
   # wins, and pinned to the generic A3 2-card pool rather than 800i.
   tests/e2e/pull_request/two_card/ops:

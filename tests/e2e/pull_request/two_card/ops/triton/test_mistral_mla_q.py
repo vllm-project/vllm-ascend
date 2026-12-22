@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch_npu
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.mistral_fusion_test_utils import (
+from tests.e2e.pull_request.two_card.ops.triton.mistral_fusion_test_utils import (
     assert_bf16_accuracy,
     query_inputs,
     rope_tables,
