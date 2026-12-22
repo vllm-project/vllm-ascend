@@ -306,6 +306,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_eplb.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_fill_logprob_token_ids_kernel.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_flash_attention_gate.py: 45
+  tests/e2e/pull_request/two_card/ops/triton/test_fused_add_argmax_to_blk.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_fused_eh_norm.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_fused_gdn_gating.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_fused_gdn_prepare.py: 60
@@ -434,4 +435,5 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/two_card/ops/triton/test_triton_ple.py: 110
   tests/e2e/pull_request/two_card/ops/triton/test_triton_ple_spec.py: 45
+  tests/e2e/pull_request/two_card/ops/triton/test_xpress_latent_pass.py: 45
   tests/e2e/pull_request/four_card/fault_tolerance/test_fault_tolerance_e2e.py: 900

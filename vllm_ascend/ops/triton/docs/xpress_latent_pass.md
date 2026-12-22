@@ -130,7 +130,7 @@ import pytest
 from vllm_ascend.triton_kernel_overrides import register_triton_kernels
 
 register_triton_kernels()
-test = "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_xpress_latent_pass.py"
+test = "tests/e2e/pull_request/two_card/ops/triton/test_xpress_latent_pass.py"
 raise SystemExit(pytest.main(["-q", test]))
 PY
 ```
