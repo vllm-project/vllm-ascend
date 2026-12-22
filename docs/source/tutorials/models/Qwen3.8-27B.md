@@ -162,6 +162,8 @@ If you want to deploy a multi-node service, install the same version of vLLM and
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+For both single-node and disaggregated deployments, kernel tuning is optional. The host administrator can set `vm.swappiness=0` and `kernel.numa_balancing=0` on each host before launch. Set `kernel.sched_migration_cost_ns=50000` only if the kernel exposes it. These settings affect all workloads on the host. The serving containers do not need write access to `/proc/sys`.
+
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment completes both Prefill and Decode within the same node, suitable for development, testing, and medium-scale inference scenarios. On Atlas 300I Duo, at least 2 devices are required.
@@ -181,9 +183,6 @@ Before starting the service:
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
 
     vllm serve $MODEL_PATH \
         --host 0.0.0.0 \
@@ -245,9 +244,6 @@ Before starting the service:
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
 
     vllm serve $MODEL_PATH \
         --enable-auto-tool-choice \
@@ -310,9 +306,6 @@ Before starting the service:
     export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
 
     vllm serve $MODEL_PATH \
         --enable-auto-tool-choice \
@@ -378,9 +371,6 @@ Before starting the service:
     export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
 
     vllm serve $MODEL_PATH \
         --enable-auto-tool-choice \
@@ -487,15 +477,6 @@ INFO:     Application startup complete.
 
 PD disaggregation separates Prefill and Decode into different service groups. Prefill groups process large prompt chunks with a large `--max-num-batched-tokens` in eager mode; Decode groups serve token generation with a small `--max-num-batched-tokens`, `FULL_DECODE_ONLY` aclgraph, and the recompute scheduler. A Pull proxy forwards each request to Prefill first and then to Decode, and Decode pulls the KV cache from Prefill through Mooncake.
 
-The launch scripts below tune kernel parameters with `sysctl`. This requires `root` **and** write permission on `/proc/sys` — inside a container, being `root` (`id -u` returning `0`) is not sufficient by default: a non-privileged container mounts `/proc/sys` read-only. Use a privileged container (`--privileged`), or configure these kernel parameters on the host beforehand. Verify with a dry-run write before starting:
-
-```shell
-id -u          # must print 0 for root
-sysctl -w vm.swappiness=0 && echo OK   # dry-run the write permission; "OK" means /proc/sys is writable
-```
-
-The scripts run under `set -euo pipefail`; a `sysctl` call that fails (for example `kernel.sched_migration_cost_ns`, which the EEVDF scheduler removed in Linux 6.6+) aborts the launch, so the scripts guard each tuning call with `|| true`.
-
 We recommend using Mooncake for deployment. Refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. The A3 and 950PR&950DT examples use `MooncakeConnectorV2`; the A2 example uses `MooncakeConnectorV1` (verified on hardware). Both are listed in [Section 5.3](#53-request-forwarding).
 
 Each hardware profile has its own tab below.
@@ -538,9 +519,6 @@ Each hardware profile has its own tab below.
     export ASCEND_RT_VISIBLE_DEVICES=0
     export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
     export OMP_NUM_THREADS=1
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
     export TASK_QUEUE_ENABLE=1
 
     # Single-host deployment; use the host service IP for multi-host deployment
@@ -605,9 +583,6 @@ Each hardware profile has its own tab below.
     export ASCEND_RT_VISIBLE_DEVICES=4
     export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
     export OMP_NUM_THREADS=1
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
     export TASK_QUEUE_ENABLE=1
 
     export HCCL_IF_IP="127.0.0.1"
@@ -732,7 +707,6 @@ Each hardware profile has its own tab below.
     Before starting:
 
     - Run P and D in separate terminals. P0, P1, and P2 use the same Prefill script with different `ASCEND_RT_VISIBLE_DEVICES`, HTTP port, Mooncake `kv_port`, and `engine_id` values.
-    - Confirm the host-wide `sysctl` settings above once per host.
 
     **Prefill:**
 
@@ -751,9 +725,6 @@ Each hardware profile has its own tab below.
     export ASCEND_RT_VISIBLE_DEVICES=8,9
     export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
     export OMP_NUM_THREADS=1
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
     export TASK_QUEUE_ENABLE=2
 
     # HCCL_OP_EXPANSION_MODE="AIV" is only used on the Decode side; unset any
@@ -829,9 +800,6 @@ Each hardware profile has its own tab below.
     export ASCEND_RT_VISIBLE_DEVICES=14,15
     export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
     export OMP_NUM_THREADS=1
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
     export TASK_QUEUE_ENABLE=1
 
     export HCCL_IF_IP="127.0.0.1"
@@ -960,7 +928,7 @@ Each hardware profile has its own tab below.
 
     This example deploys **1P1D on one 8-NPU Atlas 800I A2 host**, with each service group using TP2 on 2 NPUs. On A2 (8 x 64GB per node), TP2 is the recommended group size: TP1 does not provide enough HBM headroom for the 262144-token context, and TP4 would leave only 2 NPUs for the whole PD cluster.
 
-    The launch flow follows the Atlas 800I A3 tab: the same `sysctl` prerequisites, the same Mooncake workflow, and the standard Pull proxy in [Section 5.3](#53-request-forwarding). The differences are listed below.
+    The launch flow follows the Atlas 800I A3 tab: the same Mooncake workflow and the standard Pull proxy in [Section 5.3](#53-request-forwarding). The differences are listed below.
 
     | Service group | Physical devices | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
     |---------------|-----------------|----|----|-----------|------------------|-------------|
@@ -990,9 +958,6 @@ Each hardware profile has its own tab below.
     export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
     export OMP_NUM_THREADS=1
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
     export TASK_QUEUE_ENABLE=2
     export HCCL_BUFFSIZE=1024
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
@@ -1063,9 +1028,6 @@ Each hardware profile has its own tab below.
     export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
     export OMP_NUM_THREADS=1
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
-    sysctl -w vm.swappiness=0 || true
-    sysctl -w kernel.numa_balancing=0 || true
-    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_BUFFSIZE=1024

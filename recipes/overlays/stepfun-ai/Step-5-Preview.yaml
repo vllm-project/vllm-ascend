@@ -453,7 +453,7 @@ guide_sections:
     and `python -c "import fastokens"` before enabling `VLLM_USE_FASTOKENS=1`.
     Prepare the host-specific HIXL files and UB route before Docker mounts
     them read-only. With Ascend Docker Runtime, follow section 4.1 and
-    replace `--privileged` and the device list with `-e ASCEND_VISIBLE_DEVICES=0-7`.
+    use `-e ASCEND_VISIBLE_DEVICES=0-7` in place of the Davinci device list.
     Verify that all eight NPUs and the UB devices are visible in the container.
 
     The example allows local media under `/`. Before exposing the API, remove

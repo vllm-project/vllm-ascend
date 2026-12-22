@@ -56,7 +56,7 @@ Refer to [using Docker](../../getting_started/installation.md#installation-ascen
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
     export NAME=vllm-ascend
 
-    docker run --runtime=runc -u root -it --name $NAME --net=host --privileged=true --shm-size=2g \
+    docker run --runtime=runc -u root -it --name $NAME --net=host --shm-size=2g \
       --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
       --device=/dev/davinci0 \
       --device=/dev/davinci1 \
@@ -90,6 +90,8 @@ Refer to [using Docker](../../getting_started/installation.md#installation-ascen
 
 === "A3 Series"
 
+    The single-node example uses dies 0 and 1. The disaggregated examples also use dies 2 and 3. For pooled deployment, add `-v /etc/hccn.conf:/etc/hccn.conf:ro` before the image name.
+
     ```bash
 
     # Download the model weight to /root/.cache in advance.
@@ -97,11 +99,14 @@ Refer to [using Docker](../../getting_started/installation.md#installation-ascen
 
     docker run -dit -u root \
       --name vllm-ascend \
+      --device=/dev/davinci0 \
+      --device=/dev/davinci1 \
+      --device=/dev/davinci2 \
+      --device=/dev/davinci3 \
       --device=/dev/davinci_manager \
       --device=/dev/devmm_svm \
       --device=/dev/hisi_hdc \
       -e ASCEND_RUNTIME_OPTIONS=NODRV \
-      --privileged=true \
       -v /usr/local/Ascend/driver/:/usr/local/Ascend/driver/ \
       -v /usr/local/Ascend/firmware/:/usr/local/Ascend/firmware/ \
       -v /root:/root \
@@ -177,6 +182,8 @@ You can also build and install `vllm-ascend` from source. Refer to [set up using
 ### 5.1 Single-Node Online Deployment
 
 Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-35B-A3B-w8a8` can be deployed on 1 A3 Series (64GB x 16) or 1 A2 Series (64GB x 8), or Atlas 300I Duo. `Qwen3.6-35B-A3B-w8a8-mxfp8` can be deployed on a single NPU of a 950DT Products (96GB x 8) node. The quantized versions need `--quantization ascend`.
+
+For optional A2 and A3 tuning, the host administrator can select the `performance` CPU frequency governor and set `vm.swappiness=0` and `kernel.numa_balancing=0` before launch. Set `kernel.sched_migration_cost_ns=50000` only if the kernel exposes it. These settings affect all workloads on the host.
 
 === "950DT Products"
 
@@ -258,15 +265,6 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     export OPENBLAS_NUM_THREADS=1
     export TASK_QUEUE_ENABLE=1
 
-    # Reduce memory fragmentation and avoid out-of-memory errors.
-    echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-    sysctl -w vm.swappiness=0
-    sysctl -w kernel.numa_balancing=0
-    # Apply this optional tuning when the kernel exposes a writable setting.
-    if [ -w /proc/sys/kernel/sched_migration_cost_ns ]; then
-      sysctl -w kernel.sched_migration_cost_ns=50000 || true
-    fi
-
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --enable-auto-tool-choice \
@@ -324,15 +322,6 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export TASK_QUEUE_ENABLE=1
-
-    # Reduce memory fragmentation and avoid out-of-memory errors.
-    echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-    sysctl -w vm.swappiness=0
-    sysctl -w kernel.numa_balancing=0
-    # Apply this optional tuning when the kernel exposes a writable setting.
-    if [ -w /proc/sys/kernel/sched_migration_cost_ns ]; then
-      sysctl -w kernel.sched_migration_cost_ns=50000 || true
-    fi
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \

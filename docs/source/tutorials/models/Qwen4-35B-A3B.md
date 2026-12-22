@@ -103,7 +103,6 @@ Select the container image for your target hardware (`nightly-main`, or a later 
     export NAME=vllm-ascend
 
     docker run --rm \
-      --privileged \
       -e ASCEND_VISIBLE_DEVICES=0-7 \
       --name $NAME \
       --net=host \

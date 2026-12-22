@@ -40,7 +40,7 @@ notes:
   - when: {hardware: [ascend_950dt], variants: [ascend_a5_w4a8c8_mxfp]}
     title: 950DT W4A8C8-MXFP setup
     body: |-
-      Start the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L90-L110) with `docker run` and 500g of shared memory. For P/D, follow the Mooncake and HIXL environment setup described in the runbook.
+      Follow the [950DT container setup](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen4-35B-A3B.html#41-docker-image-installation) with the recipe image, `-e ASCEND_VISIBLE_DEVICES=0-7` and 500g of shared memory. For P/D, follow the Mooncake and HIXL environment setup described in the runbook.
       Inside the container, initialize CANN and ATB, then set `LOCAL_SERVICE_IP` to the host IP in the serving shell.
       Run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133), then run the generated shell `vllm serve` command in that shell.
       The colocated preset uses device 2.

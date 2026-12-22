@@ -176,9 +176,8 @@ guide_sections:
     Follow [section 4.1](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#41-docker-image-installation)
     to set up Ascend Docker Runtime. Use its container launch command with
     `ASCEND_VISIBLE_DEVICES=0-15` and 100g shared memory on A3, or
-    `ASCEND_VISIBLE_DEVICES=0-7` and 60g on 950DT. The generated Docker
-    command uses privileged device mounts. For the tutorial setup, run the
-    generated shell command inside the tutorial container.
+    `ASCEND_VISIBLE_DEVICES=0-7` and 60g on 950DT. Run the generated
+    shell command inside the tutorial container.
     The [installation guide](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-prebuilt-image)
     uses the following release candidate images for A3 and 950DT.
 
