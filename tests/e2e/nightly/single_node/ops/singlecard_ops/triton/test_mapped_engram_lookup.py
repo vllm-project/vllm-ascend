@@ -8,6 +8,9 @@ import torch_npu  # noqa: F401
 from vllm_ascend.ops.triton.engram_lookup import mapped_engram_gather_dequant
 
 
+# Regression guard for #20734: the MXFP8 sign-bit tl.where must use a boolean
+# condition, otherwise Triton warns on every compile of this kernel.
+@pytest.mark.filterwarnings("error:tl.where with a non-boolean condition")
 @pytest.mark.parametrize("dtype", [torch.int8, torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("tokens", [0, 1, 17, 2048])
 @pytest.mark.parametrize("single_owner", [False, True])
