@@ -2189,6 +2189,47 @@ class TestNPUWorkerWeightUpdate(TestBase):
             self.assertTrue(torch.all(linear.weight == value))
             self.assertTrue(torch.all(linear.weight_scale == value))
 
+    @unittest.skipIf(vllm_version_is("0.35.0"), "This runner only reloads the target from disk.")
+    def test_mxfp4_draft_transfer_after_failed_disk_reload(self):
+        from functools import partial
+
+        from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+        worker, linear, _ = self._make_mxfp4_linear()
+        self._enable_inplace_reload(worker)
+        runner = worker.model_runner
+        # The existing transfer engine targets the draft. Disk reload also sees the target.
+        draft = worker.get_model()
+        runner.get_draft_model.return_value = draft
+        runner.get_model.return_value = runner.model = torch.nn.Module()
+        config = runner.vllm_config = worker.vllm_config
+        config.model_config.model = "shared"
+        worker.speculative_config = config.speculative_config = SimpleNamespace(
+            prefill_context_kv_only=False,
+            draft_model_config=SimpleNamespace(model="shared", quantization="ascend"),
+            draft_load_config=config.load_config,
+            apply_draft_overrides=lambda current: current,
+        )
+        runner.reload_weights.side_effect = partial(GPUModelRunner.reload_weights, runner)
+        weight_name = "self_attn.o_proj.weight"
+        stale = torch.full((64, 32), 55, dtype=torch.uint8)
+        loader = MagicMock()
+        loader.reload_model.side_effect = partial(BaseModelLoader.reload_model, loader)
+        loader.get_all_weights.return_value = iter([(weight_name, stale), ("self_attn.o_proj.unknown_key", stale)])
+        with (
+            patch("vllm.model_executor.model_loader.reload.inplace._get_reload_loader", return_value=loader),
+            self.assertRaisesRegex(ValueError, "unknown_key"),
+        ):
+            worker.reload_weights()
+        loader.get_all_weights.assert_called_once_with(config.speculative_config.draft_model_config, draft)
+        worker.start_draft_weight_update()
+        worker.update_weights({weight_name: torch.full_like(stale, 93)})
+        worker.update_weights({"self_attn.o_proj.weight_scale": torch.full((64, 2), 93, dtype=torch.uint8)})
+        worker.finish_weight_update()
+        self.assertTrue(torch.all(linear.weight == 93))
+        self.assertTrue(torch.all(linear.weight_scale == 93))
+
     def test_mxfp4_reload_weights_sets_current_config(self):
         from vllm.config import get_current_vllm_config_or_none
 

@@ -50,7 +50,9 @@ def worker(monkeypatch, calls):
     set_extra_cleanup(monkeypatch, enabled=False)
 
     worker = object.__new__(NPUWorker)
-    worker.vllm_config = SimpleNamespace(load_config=SimpleNamespace(release_weight_page_cache=False))
+    worker.vllm_config = SimpleNamespace(
+        speculative_config=None, load_config=SimpleNamespace(release_weight_page_cache=False)
+    )
     worker._kv_cache_reclaimable = False
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()

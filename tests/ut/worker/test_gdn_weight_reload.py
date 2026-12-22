@@ -92,6 +92,7 @@ def _make_worker(model, use_v2=True):
     worker._incomplete_weight_updates = set()
     worker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(quantization=None),
+        speculative_config=None,
         load_config=SimpleNamespace(release_weight_page_cache=False),
         lora_config=None,
     )

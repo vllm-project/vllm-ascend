@@ -21,7 +21,7 @@ import copy
 import gc
 import logging
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -1722,18 +1722,46 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
-    def reload_weights(self, *args, **kwargs) -> None:
+    def _inplace_reload_models(self, *, from_iterator: bool) -> Iterator[tuple[bool, torch.nn.Module]]:
+        """Yield (is_draft, model) for the models GPUModelRunner.reload_weights will write."""
+        yield False, self.get_model()
+        # v0.35.0 and iterator reloads only write the target. Newer runners also
+        # load an in-checkpoint draft from disk before loading the target.
+        if from_iterator or vllm_version_is("0.35.0"):
+            return
+        config = self.vllm_config
+        spec = config.speculative_config
+        if spec is None or spec.prefill_context_kv_only:
+            return
+        draft_config = spec.draft_model_config
+        if (
+            draft_config is not None
+            and draft_config is not config.model_config
+            and draft_config.model == config.model_config.model
+            and (draft := self.get_draft_model()) is not None
+        ):
+            yield True, draft
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
         if self._weight_update_active:
             raise RuntimeError("Cannot reload weights while a weight update is already active.")
-        model = self.get_model()
-        if False in self._incomplete_weight_updates:  # The target model has an unfinished transfer.
-            reset_incomplete_layerwise_reload(model)
-        validate_quantized_weight_reload(model)
+        # Save the participants before loading, as weights_path can change model names.
+        models = []
+        for is_draft, model in self._inplace_reload_models(from_iterator=weights_iterator is not None):
+            if is_draft in self._incomplete_weight_updates:
+                reset_incomplete_layerwise_reload(model)
+            validate_quantized_weight_reload(model)
+            models.append(model)
         try:
-            super().reload_weights(*args, **kwargs)
+            super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
         except BaseException:
-            # In-place reloads bypass the transfer session's incomplete-update tracking.
-            reset_incomplete_layerwise_reload(model)
+            for model in models:
+                reset_incomplete_layerwise_reload(model)
             raise
         self._refresh_after_weight_update()
 
