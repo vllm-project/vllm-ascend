@@ -1524,7 +1524,7 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
         )
     if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl", "hccl"):
         raise ValueError(
-            f"Unsupported Ascend EPLB communicator {upstream_eplb_config.communicator!r}. "
+            f"Unsupported Ascend EPLB communicator: got {upstream_eplb_config.communicator!r}. "
             "Set eplb_config.communicator to 'torch_gloo', 'hixl', or 'hccl'."
         )
     if upstream_eplb_config.communicator == "hccl":
