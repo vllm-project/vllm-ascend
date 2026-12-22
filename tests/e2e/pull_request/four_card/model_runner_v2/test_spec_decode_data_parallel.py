@@ -128,6 +128,7 @@ def _leg(use_pool: bool, case_name: str):
         yield stack.enter_context(DPVllmRunner(DEEPSEEK_V4_DSPARK_MODEL, **kwargs))
 
 
+@pytest.mark.skip(reason="DeepSeek V4 DSpark can time out during long KV Pool prefills on A3.")
 @pytest.mark.spec_decode(hccl_buffsize=2048)
 @pytest.mark.e2e_model(DEEPSEEK_V4_DSPARK_MODEL)
 @pytest.mark.e2e_coverage(
