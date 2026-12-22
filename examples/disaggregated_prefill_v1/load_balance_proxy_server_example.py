@@ -147,6 +147,7 @@ import uvicorn
 from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 from uvicorn.supervisors import Multiprocess
 
@@ -1060,6 +1061,11 @@ def with_cancellation(handler_func):
     @functools.wraps(handler_func)
     async def wrapper(*args, **kwargs):
         request = kwargs["request"]
+        # Cache the body before the disconnect listener can consume a request fragment.
+        try:
+            await request.body()
+        except ClientDisconnect:
+            return None
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
         done, pending = await asyncio.wait([handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED)
