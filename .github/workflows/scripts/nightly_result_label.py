@@ -64,6 +64,7 @@ leaves the step skipped, so neither ever exempts a cancellation.
 Environment inputs: ``GITHUB_REPOSITORY``, ``GH_TOKEN``, ``DISPLAY_TITLE``
 (the triggering run's display title, which carries the PR number and the
 ``[presmoke]`` marker).
+
 """
 
 import json

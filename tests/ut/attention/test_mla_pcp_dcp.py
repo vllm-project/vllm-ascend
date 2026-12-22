@@ -8,7 +8,6 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.worker import cp_utils
 
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -19,7 +18,13 @@ from vllm_ascend.attention.context_parallel.mla_cp import (
     DCPChunkedContextMetadata,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl, AscendMLAMetadataBuilder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 @pytest.mark.parametrize("is_draft", [False, True])

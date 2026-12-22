@@ -12,7 +12,6 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MLAAttentionSpec
-from vllm.v1.worker import cp_utils
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
@@ -20,10 +19,16 @@ from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, model_state, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 @pytest.fixture(autouse=True)

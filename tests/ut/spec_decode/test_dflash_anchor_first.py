@@ -150,6 +150,7 @@ def test_dspark_prefill_propose_stores_context_kv(monkeypatch):
     config.speculative_config.prefill_context_kv_only = True
     monkeypatch.setattr(upstream_speculator_module, "_target_feeds_hc_residual", lambda _: False)
     spec = AscendDSparkSpeculator(config, torch.device("cpu"))
+    spec.model_state = SimpleNamespace(force_draft=False)
     spec.draft_kv_cache_group_id, spec.draft_kv_cache_group_ids = 0, []
     spec.use_dcp, spec.attn_architecture = True, "MLA"
     spec._precompute_context_kv = MagicMock()

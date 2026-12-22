@@ -380,3 +380,9 @@ msgstr ""
 
 msgid "The following TTFT values are from the original benchmark run."
 msgstr "以下 TTFT 值来自原始基准测试运行。"
+
+msgid ""
+"| lookup_rpc_port   | \"0\"                  | Identifies the local IPC "
+"endpoint for KV cache lookups |"
+msgstr ""
+"| lookup_rpc_port   | \"0\"                  | 标识用于 KV cache 查找的本地 IPC 端点 |"
