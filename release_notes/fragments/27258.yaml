@@ -1,4 +1,0 @@
-pr: 27258
-entries:
-  - category: bugfix
-    text: Fixed a startup failure with AscendStoreConnector when a pipeline stage has no local layers in a KV cache group.
