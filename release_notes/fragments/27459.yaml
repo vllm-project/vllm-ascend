@@ -1,0 +1,4 @@
+pr: 27459
+entries:
+  - category: bugfix
+    text: Runtime configuration now rejects positive and negative infinity for numeric fields, matching the existing rejection of NaN.
