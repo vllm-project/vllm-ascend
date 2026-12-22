@@ -135,14 +135,14 @@ def runtime(monkeypatch):
     torch._dynamo.reset()
 
 
-def _stage(monkeypatch, partitions: tuple[tuple[int, int], ...], rank: int, shared, pcp_size=1):
+def _stage(monkeypatch, partitions: tuple[tuple[int, int], ...], rank: int, shared, pcp_size=1, dcp_size=1):
     config = _config()
     runtime = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=4),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=len(partitions),
             prefill_context_parallel_size=pcp_size,
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
         ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
@@ -351,6 +351,20 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
                         pages.append((plane[1], i + 1))
                 for page, value in pages:
                     torch.testing.assert_close(page, torch.full_like(page, value))
+
+
+@pytest.mark.parametrize("boundary", [15, 23])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_producer_dcp_rejects_cross_stage_cache_sources(monkeypatch, boundary, rank):
+    with pytest.raises(ValueError, match="keep each KV source and its consumers"):
+        _stage(monkeypatch, _partitions((boundary, 40 - boundary)), rank, _shared(), pcp_size=2, dcp_size=2)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_producer_dcp_accepts_source_aligned_boundary(runtime, monkeypatch, rank):
+    transport, _ = _stage(monkeypatch, _partitions((20, 20)), rank, _shared(), pcp_size=2, dcp_size=2)
+    assert not transport.incoming_caches
+    assert not transport.outgoing_caches
 
 
 @pytest.mark.parametrize("boundary", [15, 23])

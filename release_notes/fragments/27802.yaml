@@ -1,0 +1,9 @@
+pr: 27802
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 on Ascend 950 now supports pipeline parallelism with producer DCP
+      when TP=1 and PCP=DCP. Keep each KV source and its consumers on the same stage
+      (20/20 for the 40-layer Flash model with PP=2). To enable SWA bounded replay,
+      use `--enforce-eager --swa-bounded-replay` on a dedicated prefill producer
+      with layerwise KV pooling.

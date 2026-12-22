@@ -17,7 +17,6 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
-from vllm_ascend.utils import vllm_version_is
 
 
 def make_block_key(
@@ -105,21 +104,6 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
         identity += (kvpp_namespace,)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"mooncake_pp_v4:{digest}"
-
-
-def get_pp_group_owner_stages(kv_cache_config: Any, pp_size: int) -> dict[int, tuple[int, ...]]:
-    """Resolve the same group owners on the scheduler and every PP worker."""
-    if pp_size == 1 or kv_cache_config is None:
-        return {}
-    if vllm_version_is("0.35.0"):
-        return getattr(kv_cache_config, "pp_group_owner_stages", None) or {}
-
-    owners: dict[int, list[int]] = {}
-    for stage_id, stage in enumerate(kv_cache_config.pipeline_stages):
-        for group_id, group in enumerate(kv_cache_config.stage_groups(stage.layers)):
-            if group.layer_names:
-                owners.setdefault(group_id, []).append(stage_id)
-    return {group_id: tuple(stages) for group_id, stages in owners.items()}
 
 
 def validate_pp_groups(

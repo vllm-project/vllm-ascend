@@ -549,10 +549,17 @@ def _layerwise_pd_transfer_config(
 
 
 @pytest.mark.parametrize(
-    "pp,eager,speculation,valid",
-    [(1, True, False, True), (2, True, False, False), (1, False, False, True), (1, True, True, True)],
+    "pp,tp,pcp,eager,speculation,valid",
+    [
+        (1, 1, 2, True, False, True),
+        (2, 1, 2, True, False, True),
+        (2, 2, 2, True, False, False),
+        (2, 1, 4, True, False, False),
+        (1, 1, 2, False, False, True),
+        (1, 1, 2, True, True, True),
+    ],
 )
-def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, monkeypatch):
+def test_validate_target_dcp_config_v41_producer(pp, tp, pcp, eager, speculation, valid, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
@@ -565,8 +572,8 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         ),
         cache_config=CacheConfig(),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            prefill_context_parallel_size=2,
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=pcp,
             decode_context_parallel_size=2,
             pipeline_parallel_size=pp,
         ),
@@ -586,7 +593,7 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         _validate_draft_decode_context_parallel_config(config)
         assert config.cache_config.kv_cache_layout == "LBNHC"
     else:
-        with pytest.raises(ValueError, match="V4.1 producer DCP requires PP=1"):
+        with pytest.raises(ValueError, match="V4.1 producer DCP with PP requires TP=1 and PCP=DCP"):
             _validate_target_dcp_config(config)
 
 

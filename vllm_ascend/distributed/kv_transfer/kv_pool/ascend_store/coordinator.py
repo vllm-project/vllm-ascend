@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList, KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SingleTypeKVCacheManager
 from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
     KVCacheSpec,
     MambaSpec,
 )
@@ -22,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    _legacy_group_spec,
     get_group_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
@@ -154,7 +156,7 @@ class AscendStoreCoordinator:
         self.mamba_group_ids = {
             group_id
             for group_id, group in enumerate(kv_cache_groups)
-            if isinstance(_unwrap_spec(get_group_layout(group)), MambaSpec)
+            if isinstance(get_coordinator_spec(group), MambaSpec)
         }
         self.group_block_sizes = group_block_sizes
         self.group_cache_families = group_cache_families
@@ -182,7 +184,7 @@ class AscendStoreCoordinator:
         self.group_effective_specs: list[KVCacheSpec] = []
 
         for group_id, group in enumerate(self.kv_cache_groups):
-            spec = _unwrap_spec(get_group_layout(group))
+            spec = get_coordinator_spec(group)
             effective_spec = _copy_spec_with_block_size(spec, self.group_effective_block_sizes[group_id])
             self.group_effective_specs.append(effective_spec)
             if group_id not in self.cacheable_group_ids:
@@ -476,7 +478,13 @@ class AscendStoreCoordinator:
         )
 
 
-def _unwrap_spec(spec: KVCacheSpec) -> KVCacheSpec:
+def get_coordinator_spec(group: KVCacheGroup | KVCacheGroupSpec) -> KVCacheSpec:
+    # vLLM 0.35 keeps the original specs on projections with no local layers.
+    if isinstance(group, KVCacheGroup) and not group.kv_cache_specs:
+        distinct = getattr(group, "distinct_specs", None)
+        if distinct:
+            return _legacy_group_spec(group, distinct[0])
+    spec = get_group_layout(group)
     if isinstance(spec, UniformTypeKVCacheSpecs):
         return next(iter(spec.kv_cache_specs.values()))
     return spec

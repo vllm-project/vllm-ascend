@@ -13,6 +13,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheStage
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_group_block_sizes
 from vllm_ascend.utils import vllm_version_is
@@ -56,25 +57,26 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
                 *(replace(scheduler, kv_cache_groups=scheduler.stage_groups(s.layers)) for s in stages),
             ]
 
-        lookups = []
-        for cache in caches:
-            sizes = infer_group_block_sizes(8, cache.kv_cache_groups)
-            self.assertEqual(sizes, [16, 16])
-            builder = MooncakeBackend.bind_layerwise_keys(
-                vllm_config=config,
-                kv_cache_config=cache,
-                model_name="model",
-                use_hybrid=True,
-                grouped_block_size=sizes,
-            )
-            self.assertEqual(builder.owner_stages, owners)
-            keys = builder.make_hit_check_keys(1, "hash", 2)
-            self.assertEqual(keys, [builder.make_full_key(1, "hash", head, 2) for head in range(2)])
-            self.assertIn("@pp_rank:2@", keys[0])
-            self.assertEqual(len(builder.make_hit_check_keys(0, "hash", 2)), 8)
-            lookups.append(keys)
-        for keys in lookups[1:]:
-            self.assertEqual(keys, lookups[0])
+        for backend in (MooncakeBackend, MemcacheBackend):
+            lookups = []
+            for cache in caches:
+                sizes = infer_group_block_sizes(8, cache.kv_cache_groups)
+                self.assertEqual(sizes, [16, 16])
+                builder = backend.bind_layerwise_keys(
+                    vllm_config=config,
+                    kv_cache_config=cache,
+                    model_name="model",
+                    use_hybrid=True,
+                    grouped_block_size=sizes,
+                )
+                self.assertEqual(builder.owner_stages, owners)
+                keys = builder.make_hit_check_keys(1, "hash", 2)
+                self.assertEqual(keys, [builder.make_full_key(1, "hash", head, 2) for head in range(2)])
+                self.assertIn("@pp_rank:2@" if backend is MooncakeBackend else "@pp2@", keys[0])
+                self.assertEqual(len(builder.make_hit_check_keys(0, "hash", 2)), 8)
+                lookups.append(keys)
+            for keys in lookups[1:]:
+                self.assertEqual(keys, lookups[0])
 
     @staticmethod
     def make_config(pp_size):

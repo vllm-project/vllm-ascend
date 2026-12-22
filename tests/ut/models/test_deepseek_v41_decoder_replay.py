@@ -80,7 +80,7 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
     [
         ({}, None),
         ({"tensor_parallel_size": 2}, "TP=1"),
-        ({"pipeline_parallel_size": 2}, "PP=1"),
+        ({"pipeline_parallel_size": 2}, None),
         ({"prefill_context_parallel_size": 4}, "PCP=DCP"),
         ({"pool_only": True}, "pure P-to-D producer"),
         ({"role": "kv_consumer"}, "pure P-to-D producer"),
@@ -106,12 +106,17 @@ def test_decoder_replay_dcp_producer(overrides, reason, monkeypatch):
             kv_role="kv_producer",
             kv_connector_extra_config={"use_layerwise": True},
         )
+    if config.parallel_config.pipeline_parallel_size > 1:
+        # A downstream stage starts replay at its own first layer.
+        model.start_layer = 2
     warnings = []
     monkeypatch.setattr(replay_mod.logger, "warning_once", lambda fmt, msg: warnings.append(msg))
     replay = replay_mod.make_decoder_replay(model, config)
     if reason is None:
         assert replay is not None
-        assert model.decoder_replay_start == 1
+        assert model.decoder_replay_start == max(1, getattr(model, "start_layer", 0))
+        if config.parallel_config.pipeline_parallel_size > 1:
+            assert replay.output_row_buffers[0] is model.topk_indices_buffer
     else:
         assert replay is None
         assert model.decoder_replay_start == model.end_layer

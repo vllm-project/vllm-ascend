@@ -59,6 +59,7 @@ def _load_production():
         "__name__": __name__,
         "np": np,
         "logger": logging.getLogger(__name__),
+        "vllm_version_is": lambda version: version == "0.35.0",
         "MambaSpec": _MambaSpec,
         "UniformTypeKVCacheSpecs": _UniformSpecs,
         "KVCacheGroup": _NativeKVCacheGroup,
@@ -102,7 +103,9 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
-    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
+    load(
+        "backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest", "get_pp_group_owner_stages"}
+    )
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("pool_worker.py", {"_global_group_alloc_size"}, "BaseKVPoolWorker")
