@@ -18,8 +18,21 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.utils import PPMissingLayer
 
 from tests.deepseek_v41_utils import hc_mixes_reference, hc_post_reference
+from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.models.deepseek_v41 import mega_mhc as mhc_ops
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, DeepseekV41MoE, MHCMixes
+from vllm_ascend.third_party import deepgemm
+
+
+@pytest.fixture(autouse=True)
+def base_device(monkeypatch):
+    monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", BaseDeviceAdaptor)
+
+
+@pytest.fixture
+def a5_device(base_device, monkeypatch):
+    monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", A5DeviceAdaptor)
 
 
 def _layer(layer_cls=DeepseekV41DecoderLayer) -> DeepseekV41DecoderLayer:
@@ -125,6 +138,7 @@ def _cross_layer_fixture(layer_type, idx):
 
 @pytest.mark.parametrize("draft", [False, True])
 @pytest.mark.parametrize("layout", ["local", "sp", "pcp", "tp"])
+@pytest.mark.usefixtures("a5_device")
 def test_cross_layer_mega_mhc_preserves_residual_and_delayed_mix(monkeypatch, draft, layout):
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
 
@@ -153,7 +167,7 @@ def test_cross_layer_mega_mhc_preserves_residual_and_delayed_mix(monkeypatch, dr
         first.mlp.tp_size = second.mlp.tp_size = 2
 
     native = MagicMock(side_effect=_mega_mhc_reference)
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
     first.use_deepgemm_mega_mhc = second.use_deepgemm_mega_mhc = False
     residual_ref, pre_ref = first(positions, states, pre)
     output_ref, final_pre_ref = second(positions, residual_ref, pre_ref)
@@ -201,6 +215,7 @@ def test_cross_layer_mega_mhc_preserves_residual_and_delayed_mix(monkeypatch, dr
         assert native.call_count == 3
 
 
+@pytest.mark.usefixtures("a5_device")
 def test_cross_layer_mega_mhc_carry_is_local_to_compiled_forward(monkeypatch):
     # Dynamo initializes accelerator streams even though this test only uses CPU tensors.
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
@@ -219,7 +234,7 @@ def test_cross_layer_mega_mhc_carry_is_local_to_compiled_forward(monkeypatch):
         layer.mlp = MLP()
         layer.hc_pre = layer.hc_pre.side_effect
         layer.hc_post = hc_post_reference
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", _mega_mhc_reference)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", _mega_mhc_reference)
 
     def stack(positions, hidden, pre):
         state = deepseek_v41_module.DecoderMHCState()
@@ -234,6 +249,7 @@ def test_cross_layer_mega_mhc_carry_is_local_to_compiled_forward(monkeypatch):
 
 
 @pytest.mark.parametrize("boundary", ["engram", "disabled", "dtype", "none"])
+@pytest.mark.usefixtures("a5_device")
 def test_cross_layer_mega_mhc_falls_back_at_unsupported_boundary(monkeypatch, boundary):
     first, second = (_cross_layer_fixture(DeepseekV41DecoderLayer, idx) for idx in range(2))
     match boundary:
@@ -249,7 +265,7 @@ def test_cross_layer_mega_mhc_falls_back_at_unsupported_boundary(monkeypatch, bo
     pre = torch.rand(2, 4)
     collapsed = states[:, 0, :]
     native = MagicMock(return_value=(states, collapsed, pre, torch.eye(4).repeat(2, 1, 1), pre))
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
     state = deepseek_v41_module.DecoderMHCState()
     first(torch.arange(2), states, pre, next_layer=second, mhc_state=state)
     assert state.attention_inputs is None
@@ -259,6 +275,7 @@ def test_cross_layer_mega_mhc_falls_back_at_unsupported_boundary(monkeypatch, bo
 
 @pytest.mark.parametrize("layout", ["local", "tp", "sp", "pcp", "empty"])
 @pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.usefixtures("a5_device")
 def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(monkeypatch, enabled, layout):
     first, second = (_cross_layer_fixture(DeepseekV41DecoderLayer, idx) for idx in range(2))
     rows = 0 if layout == "empty" else 2
@@ -268,7 +285,7 @@ def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(m
     moe_output = states[:, 1, :]
     comb = torch.eye(4).repeat(rows, 1, 1)
     native = MagicMock(return_value=(states, bf16_input, pre, comb, pre))
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
 
     class FusedMLP(torch.nn.Module):
         tp_size = 1
@@ -309,6 +326,7 @@ def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(m
 
 
 @pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.usefixtures("a5_device")
 def test_mega_mhc_ffn_uses_layer_layout_after_model_tag_exits(monkeypatch, draft):
     from vllm.compilation.backends import set_model_tag
 
@@ -332,7 +350,7 @@ def test_mega_mhc_ffn_uses_layer_layout_after_model_tag_exits(monkeypatch, draft
     monkeypatch.setattr(layer_type, "attention_cls", MagicMock())
     monkeypatch.setattr(deepseek_v41_module, "DeepseekV41MoE", MagicMock(return_value=mlp))
     monkeypatch.setattr(deepseek_v41_module, "RMSNorm", torch.nn.RMSNorm)
-    monkeypatch.setattr(deepseek_v41_module, "supports_deepgemm_mega_mhc", lambda: True)
+    monkeypatch.setattr(deepgemm, "supports_deepgemm_mega_mhc", lambda: True)
     monkeypatch.setattr(deepseek_v41_module, "_uses_masked_mc2_graph", lambda *_: False)
     with set_model_tag("dspark_head") if draft else nullcontext():
         layer = layer_type(runtime, "mtp.0" if draft else "layers.0", config=config, is_draft_layer=draft)
@@ -344,7 +362,7 @@ def test_mega_mhc_ffn_uses_layer_layout_after_model_tag_exits(monkeypatch, draft
     outputs = (residual, x, mixes.post, mixes.comb, mixes.pre)
     mlp.forward_after_mega_mhc.return_value = outputs
     fallback = MagicMock(return_value=outputs)
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", fallback)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", fallback)
     layer._forward_ffn(x, residual, mixes, input_ids=None)
     assert layer.prefill_context_parallel_size == 8
     assert mlp.forward_after_mega_mhc.call_count == (1 if draft else 0)
@@ -494,7 +512,6 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
     monkeypatch.setattr(DeepseekV41DecoderLayer, "attention_cls", lambda *_args, **_kwargs: torch.nn.Identity())
     monkeypatch.setattr(deepseek_v41_module, "DeepseekV41MoE", lambda **_: torch.nn.Identity())
     monkeypatch.setattr(deepseek_v41_module, "RMSNorm", lambda *_args, **_kwargs: torch.nn.Identity())
-    monkeypatch.setattr(deepseek_v41_module, "supports_deepgemm_mega_mhc", lambda: False)
     monkeypatch.setattr(deepseek_v41_module, "_engram_enabled_for_runtime", lambda *_: False)
     op = MagicMock()
     resolve = MagicMock(return_value=op)
@@ -787,6 +804,30 @@ def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream(cross_laye
         ([1, 0] if i % 2 == 0 else [0, 1], cross_layer and i > 0, cross_layer and i + 1 < num_layers)
         for i in range(num_layers)
     ]
+
+
+@pytest.mark.parametrize("adapter", [BaseDeviceAdaptor, A5DeviceAdaptor])
+def test_v41_mhc_fallback_stays_on_selected_device(monkeypatch, adapter):
+    monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", adapter)
+    native = MagicMock()
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
+    layer = _layer()
+    # Make only the other device's kernel available. Neither boundary may use it.
+    layer.use_deepgemm_mega_mhc = adapter is BaseDeviceAdaptor
+    layer.hc_post_pre_norm_op = MagicMock() if adapter is A5DeviceAdaptor else None
+    layer.input_layernorm = layer.post_attention_layernorm = SimpleNamespace(weight=torch.ones(8, dtype=torch.bfloat16))
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    residual = torch.ones(2, 4, 8, dtype=x.dtype)
+    mixes = MHCMixes(torch.ones(2, 4), torch.ones(2, 4), torch.eye(4).repeat(2, 1, 1))
+    layer._forward_ffn_split = MagicMock(return_value=(residual, x, mixes.post, mixes.comb, mixes.pre))
+
+    result = layer._forward_ffn(x, residual, mixes, input_ids=None)
+    layer._forward_ffn_split.assert_called_once_with(x, residual, mixes, None)
+    assert result[0] is residual and result[1] is x and result[2] == mixes
+    assert layer._try_fuse_attention_input(x, residual, mixes, deepseek_v41_module.DecoderMHCState()) is None
+    native.assert_not_called()
+    if layer.hc_post_pre_norm_op is not None:
+        layer.hc_post_pre_norm_op.assert_not_called()
 
 
 def test_v41_cross_layer_fusion_uses_global_indices_on_later_pp_stage():
