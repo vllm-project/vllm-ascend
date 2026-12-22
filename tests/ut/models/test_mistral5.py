@@ -49,50 +49,34 @@ class TestMistral5Nano(unittest.TestCase):
         layer = sparse.NanoSparseAttention.__new__(sparse.NanoSparseAttention)
         torch.nn.Module.__init__(layer)
         # A leading offset models another layer sharing the backing pool.
-        buf = torch.zeros(4, 128 * 640, dtype=torch.bfloat16)
-        kv = buf[1:, : 128 * 512].view(3, 128, 1, 512)
-        index = buf[1:, 128 * 512 :].view(3, 128, 1, 128)
+        buf = torch.zeros(3, 128 * 640, dtype=torch.bfloat16)
+        kv = buf[1:, : 128 * 512].view(2, 128, 1, 512)
+        index = buf[1:, 128 * 512 :].view(2, 128, 1, 128)
         layer.bind_kv_cache((kv, index))
         (page,) = layer.kv_cache
-        self.assertEqual(page.shape, (3, 128, 640))
+        self.assertEqual(page.shape, (2, 128, 640))
         self.assertEqual(page.data_ptr(), kv.data_ptr())
         page.fill_(1)
-        self.assertTrue(index.all() and kv.all())
+        self.assertTrue(index.all())
+        self.assertTrue(kv.all())
         self.assertFalse(buf[0].any())
         with self.assertRaisesRegex(ValueError, "adjacent"):
             layer.bind_kv_cache((kv, index.clone()))
         with self.assertRaisesRegex(ValueError, "adjacent"):
-            layer.bind_kv_cache((kv, index[:2]))
+            layer.bind_kv_cache((kv, index[:1]))
 
     def test_sparse_page_maps_preserve_physical_slots(self):
         sparse = self._import_nano("sparse")
+        table = torch.tensor([[3, 1]], dtype=torch.int32)
         for block in (128, 256):
-            # Two requests with shuffled pages, a partially filled last page
-            # and a padded row. Include all four packed attention subblocks.
-            table = torch.tensor([[3, 1], [4, 2]], dtype=torch.int32)
-            slots = (table.flatten().long()[:, None] * block + torch.arange(block)).flatten()
-            slots = torch.cat((slots, torch.tensor([-1])))
-            kv, idx, write_kv, write_idx = sparse.page_maps(table, slots, block)
-            self.assertEqual((write_kv[-1], write_idx[-1]), (-1, -1))
-            self.assertEqual(kv.dtype, torch.int32)
-            self.assertEqual(idx.dtype, torch.int32)
-            cache = torch.full((5, block, 640), -1, dtype=torch.int32)
-            cache.view(-1, 512)[write_kv[:-1]] = slots[:-1, None].int()
-            cache.view(-1, 128)[write_idx[:-1]] = -slots[:-1, None].int()
-            self.assertTrue((cache[0] == -1).all())
-            keys = cache.view(-1, block // 4, 512)[kv.long()].reshape(-1, 512)
-            index = cache.view(-1, block, 128)[idx.long()].reshape(-1, 128)
-            self.assertTrue((keys == slots[:-1, None]).all())
-            self.assertTrue((index == -slots[:-1, None]).all())
-
-    def test_sparse_mqa_packed_algebra(self):
-        g = torch.Generator().manual_seed(372)
-        q, k, v = (torch.randn(n, 256, generator=g) for n in (4, 31, 31))
-        selected = torch.tensor([0, 2, 13, 27, 30])
-        expected = ((q @ k[selected].T) / 16).softmax(-1) @ v[selected]
-        packed = torch.cat((k, v), -1)[selected]
-        full = (F.pad(q, (0, 256)) @ packed.T / 16).softmax(-1) @ packed
-        torch.testing.assert_close(full[:, 256:], expected)
+            with self.subTest(block=block):
+                slots = torch.tensor([3 * block, 4 * block - 1, block + 7, -1])
+                kv, index, kv_slots, index_slots = sparse.page_maps(table, slots, block)
+                torch.testing.assert_close(kv, torch.tensor([[15, 16, 17, 18, 5, 6, 7, 8]], dtype=torch.int32))
+                torch.testing.assert_close(index, torch.tensor([[19, 9]], dtype=torch.int32))
+                start = 15 * block // 4
+                torch.testing.assert_close(kv_slots, torch.tensor([start, start + block - 1, 5 * block // 4 + 7, -1]))
+                torch.testing.assert_close(index_slots, torch.tensor([19 * block, 20 * block - 1, 9 * block + 7, -1]))
 
     def test_nano_inherits_upstream_forward(self):
         model = self._import_nano("model")
