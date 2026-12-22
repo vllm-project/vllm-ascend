@@ -36,12 +36,13 @@ import base64
 import fnmatch
 import json
 import os
-import regex as re
 import sys
 import urllib.error
 import urllib.request
 from functools import cache
 from typing import Any
+
+import regex as re
 
 API_ROOT = "https://api.github.com"
 API_VERSION = "2022-11-28"
