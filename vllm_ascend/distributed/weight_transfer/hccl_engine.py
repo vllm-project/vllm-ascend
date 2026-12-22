@@ -25,6 +25,7 @@ from vllm.distributed.weight_transfer.nccl_engine import (
     NCCLWeightTransferEngine,
     NCCLWeightTransferUpdateInfo,
 )
+from vllm.distributed.weight_transfer.packed_tensor import chunks as packed_chunks
 
 from vllm_ascend.distributed.weight_transfer import hccl_common
 from vllm_ascend.distributed.weight_transfer.hccl_common import (
@@ -288,21 +289,29 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
                     stream.synchronize()
 
     def _discard(self, meta: list[ParamMeta], src: int) -> None:
-        """Receive another broadcaster's parameters over HCCL and drop them."""
+        """Receive another broadcaster's parameters over HCCL and drop them.
+
+        In packed mode, reuse a single byte buffer on the current stream sized
+        from upstream ``chunks()`` instead of running ``packed_broadcast_consumer``:
+        discarded payloads need no unpacking, clones, or extra consumer streams,
+        avoiding duplicate caching-allocator pools across producer and discard turns.
+        """
         if self.model_update_group is None:
             raise RuntimeError("HCCL trainer communicator is not initialized")
         with torch.npu.device(self.device):
+            stream = torch.npu.current_stream()
             if self.packed:
-                packed_broadcast_consumer(
-                    iterator=((m.name, (list(m.shape), m.dtype)) for m in meta),
-                    group=self.model_update_group,
-                    src=src,
-                    post_unpack_func=lambda weights: None,
-                    buffer_size_bytes=self.packed_buffer_size_bytes,
-                    num_buffers=self.packed_num_buffers,
-                )
+                buf: torch.Tensor | None = None
+                specs = ((m.shape, m.dtype) for m in meta)
+                for chunk in packed_chunks(specs, self.packed_buffer_size_bytes):
+                    if not chunk.sent:
+                        continue
+                    if buf is None or buf.numel() < chunk.nbytes:
+                        buf = torch.empty(chunk.nbytes, dtype=torch.uint8, device=self.device)
+                    self.model_update_group.broadcast(buf[: chunk.nbytes], src=src, stream=stream)
+                    # Keep the receive buffer alive until HCCL has finished writing it.
+                    stream.synchronize()
             else:
-                stream = torch.npu.current_stream()
                 for m in meta:
                     weight = torch.empty(m.shape, dtype=m.dtype, device=self.device)
                     self.model_update_group.broadcast(weight, src=src, stream=stream)

@@ -630,11 +630,48 @@ def test_trainer_broadcast_and_discard_multi_source(packed, group_rank, src, is_
             stream.synchronize.assert_called_once_with()
     else:
         producer.assert_not_called()
+        consumer.assert_not_called()
+        assert engine.model_update_group.broadcast.call_args.kwargs["src"] == src
+        assert engine.model_update_group.broadcast.call_args.kwargs["stream"] is stream
         if packed:
-            consumer.assert_called_once()
-            assert consumer.call_args.kwargs["src"] == src
-            assert list(consumer.call_args.kwargs["iterator"]) == [("w", ([2], torch.float32))]
-            assert consumer.call_args.kwargs["post_unpack_func"]([("w", torch.ones(2))]) is None
-        else:
-            assert engine.model_update_group.broadcast.call_args.kwargs["src"] == src
-            stream.synchronize.assert_called_once_with()
+            received = engine.model_update_group.broadcast.call_args.args[0]
+            assert received.dtype == torch.uint8
+            assert received.numel() == 8
+        stream.synchronize.assert_called_once_with()
+
+
+def test_trainer_discard_packed_reuses_single_buffer_and_skips_empty_chunks():
+    engine = _trainer(sender=False)
+    engine.device = torch.device("cpu")
+    engine.model_update_group = MagicMock(rank=1)
+    engine.packed = True
+    engine.packed_buffer_size_bytes = 32
+    stream = MagicMock()
+    meta = [
+        ParamMeta("empty", torch.float32, (0,), owners=(0,)),
+        ParamMeta("a", torch.float32, (4,), owners=(0,)),  # 16 B
+        ParamMeta("b", torch.float32, (12,), owners=(0,)),  # 48 B -> splits across chunks
+    ]
+    with (
+        patch.object(
+            torch, "npu", SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda: stream), create=True
+        ),
+        patch("vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_consumer") as consumer,
+    ):
+        engine._discard(meta, src=0)
+    consumer.assert_not_called()
+    calls = engine.model_update_group.broadcast.call_args_list
+    assert len(calls) == 2
+    assert all(c.kwargs["src"] == 0 and c.kwargs["stream"] is stream for c in calls)
+    assert [c.args[0].numel() for c in calls] == [32, 32]
+    assert calls[0].args[0].untyped_storage().data_ptr() == calls[1].args[0].untyped_storage().data_ptr()
+    assert stream.synchronize.call_count == 2
+
+    engine.model_update_group.broadcast.reset_mock()
+    stream.synchronize.reset_mock()
+    with patch.object(
+        torch, "npu", SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda: stream), create=True
+    ):
+        engine._discard([ParamMeta("only_empty", torch.float32, (0,), owners=(0,))], src=0)
+    engine.model_update_group.broadcast.assert_not_called()
+    stream.synchronize.assert_not_called()
