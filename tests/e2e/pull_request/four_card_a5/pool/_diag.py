@@ -9,9 +9,12 @@ mooncake service log and kernel messages when the runner fails to start.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
+import threading
+import time
 from importlib import util as importlib_util
 from pathlib import Path
 
@@ -82,6 +85,49 @@ def _error_lines_from(paths: list[Path], max_matches: int = 60) -> list[str]:
         except OSError:
             continue
     return matches
+
+
+def _memory_stat_kb(key: str) -> str:
+    for line in _read_text(CGROUP_ROOT / "memory/memory.stat", 32768).splitlines():
+        if line.startswith(f"{key} "):
+            return str(int(line.split()[1]) >> 10)
+    return "?"
+
+
+@contextlib.contextmanager
+def startup_heartbeat(tag: str, interval: float = 15.0):
+    """Log container memory while DPVllmRunner blocks waiting for workers."""
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def _beat() -> None:
+        while not stop.wait(interval):
+            usage = _read_text(CGROUP_ROOT / "memory/memory.usage_in_bytes", 64).strip()
+            limit = _read_text(CGROUP_ROOT / "memory/memory.limit_in_bytes", 64).strip()
+            failcnt = _read_text(CGROUP_ROOT / "memory/memory.failcnt", 64).strip()
+            oom = _read_text(CGROUP_ROOT / "memory/memory.oom_control", 512).replace("\n", " ").strip()
+            mem_available = "?"
+            for line in _read_text(Path("/proc/meminfo"), 8192).splitlines():
+                if line.startswith("MemAvailable:"):
+                    mem_available = line.split()[1]
+                    break
+            print(
+                f"[diag:{tag}] heartbeat t={int(time.monotonic() - started)}s "
+                f"usage={int(usage) >> 20 if usage.isdigit() else usage}MiB "
+                f"limit={int(limit) >> 20 if limit.isdigit() else limit}MiB "
+                f"anon={_memory_stat_kb('anon')}MiB file={_memory_stat_kb('file')}MiB "
+                f"shmem={_memory_stat_kb('shmem')}MiB MemAvailable={mem_available}kB "
+                f"failcnt={failcnt} oom=({oom})",
+                flush=True,
+            )
+
+    thread = threading.Thread(target=_beat, name="startup-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=2)
 
 
 def dump_startup_state(tag: str, *, full: bool = False) -> None:
