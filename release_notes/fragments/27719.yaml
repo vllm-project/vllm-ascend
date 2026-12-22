@@ -1,0 +1,8 @@
+pr: 27719
+entries:
+  - category: feature
+    text: >-
+      MooncakePullConnector (MooncakeConnectorV2 default pull mode) now
+      supports `kv_role="kv_both"`, allowing a single pull worker/scheduler to
+      act as both producer and consumer per request for zero-restart P<->D
+      role rebinding while keeping MooncakePushConnector fail-closed.
