@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
-from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
+from vllm.model_executor.models.utils import AutoWeightsLoader, make_layers, maybe_prefix
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
@@ -113,10 +113,13 @@ class NanoModel(mistral5.Mistral5Model):
         self.embed_tokens = mistral5.VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "embed_tokens")
         )
-        self.start_layer, self.end_layer = 0, len(self.layer_specs)
-        self.layers = nn.ModuleList(
-            NanoBlock(vllm_config, spec, f"{prefix}.layers.{i}", i, self.sparse)
-            for i, spec in enumerate(self.layer_specs)
+
+        def make_nano_block(prefix: str) -> NanoBlock:
+            layer_idx = int(prefix.rsplit(".", 1)[-1])
+            return NanoBlock(vllm_config, self.layer_specs[layer_idx], prefix, layer_idx, self.sparse)
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            len(self.layer_specs), make_nano_block, prefix=maybe_prefix(prefix, "layers")
         )
         self.wide_residual_readout = mistral5.WideResidualReadout(self.num_residual_streams)
         self.norm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
