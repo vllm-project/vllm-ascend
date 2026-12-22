@@ -41,12 +41,10 @@ def calls():
 
 @pytest.fixture
 def worker(monkeypatch, calls):
-    for module in (gpu_worker, worker_module):
-        monkeypatch.setattr(module, "has_kv_transfer_group", lambda: True)
-        monkeypatch.setattr(module, "get_kv_transfer_group", lambda: calls.connector)
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: calls.connector)
     monkeypatch.setattr(torch.accelerator, "synchronize", calls.sync)
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda: (0, 1))
-    monkeypatch.setattr(worker_module, "global_te", calls.global_te)
     monkeypatch.setattr(NPUWorker, "synchronize_device", lambda self: calls.synchronize_device())
     set_extra_cleanup(monkeypatch, enabled=False)
 
@@ -58,7 +56,7 @@ def worker(monkeypatch, calls):
     model_runner = MagicMock(spec=NPUModelRunner)
     model_runner.kv_block_zeroer = None
     model_runner.extensible_kv_cache = None
-    model_runner.model = Mock(named_buffers=Mock(return_value=[]))
+    model_runner.model = Mock()
     scale = Mock(spec=MXFPVScale, is_bound=True)
     scale.restore_weights.side_effect = calls.scale.restore_weights
     scale.restore_cache.side_effect = calls.scale.restore_cache
@@ -82,8 +80,7 @@ def names(calls) -> list[str]:
 
 
 def test_discard_without_connector_skips_registration(monkeypatch, worker, calls):
-    for module in (gpu_worker, worker_module):
-        monkeypatch.setattr(module, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
     worker.discard(("kv_cache",))
     worker.wake_up(["kv_cache"])
 
@@ -100,17 +97,18 @@ def test_discarding_other_tags_leaves_kv_registered(worker, calls):
     assert names(calls) == ["backend.discard"]
 
 
-def test_kv_wake_after_discard_skips_extra_cleanup(monkeypatch, worker, calls):
+@pytest.mark.parametrize("tags", [None, ["kv_cache"]], ids=["full", "after_kv_discard"])
+def test_wake_without_sleep_skips_extra_cleanup(monkeypatch, worker, calls, tags):
     set_extra_cleanup(monkeypatch, enabled=True)
+    if tags is not None:
+        worker.discard(tuple(tags))
 
-    worker.discard(("kv_cache",))
-    worker.wake_up(["kv_cache"])
+    worker.wake_up(tags)
 
-    # A discard tears down no HCCL group and no ACL graph, so waking must not
-    # restore groups or recapture graphs.
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
-    calls.backend.resume.assert_called_once_with(["kv_cache"])
+    calls.backend.resume.assert_called_once_with(tags)
     calls.connector.restore_kv_caches.assert_called_once_with()
+    calls.scale.restore_cache.assert_called_once_with()
 
 
 def test_sleep_after_discard_runs_extra_cleanup_on_wake(monkeypatch, worker, calls):
@@ -154,26 +152,15 @@ def test_extra_cleanup_stays_pending_when_the_teardown_raises(monkeypatch, worke
 def test_non_kv_wake_leaves_restore_pending_until_kv_wakes(monkeypatch, worker, calls, first_tag):
     set_extra_cleanup(monkeypatch, enabled=True)
 
-    worker.model_runner.post_kv_cache_wake_up = Mock()
     worker.sleep(level=1)
     worker.wake_up([first_tag])
     assert worker._extra_cleanup_pending
     worker.wake_up(["kv_cache"])
 
     expected = [call([first_tag]), call(["kv_cache"])]
-    worker.model_runner.post_kv_cache_wake_up.assert_not_called()
     assert calls.backend.resume.call_args_list == expected
     assert calls.sleep_wakeup_manager.wakeup.call_args_list == expected
     assert not worker._extra_cleanup_pending
-
-
-def test_wake_without_a_sleep_skips_extra_cleanup(monkeypatch, worker, calls):
-    set_extra_cleanup(monkeypatch, enabled=True)
-
-    worker.wake_up()
-
-    calls.sleep_wakeup_manager.wakeup.assert_not_called()
-    calls.scale.restore_cache.assert_called_once_with()
 
 
 @pytest.mark.parametrize("tags", [None, ["weights"], ["kv_cache"]])
@@ -218,7 +205,6 @@ def test_kv_hooks_surround_memory_remap(worker, calls, operation):
     worker.wake_up(["weights"])
     calls.scale.restore_cache.assert_not_called()
     calls.connector.restore_kv_caches.assert_not_called()
-    calls.global_te.reregister_buffer.assert_not_called()
     calls.reset_mock()
 
     worker.wake_up(["kv_cache"])
@@ -412,12 +398,9 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
     def update_live_scale(*_args, **_kwargs):
         layer.v_cache_scale.data.copy_(updated_scale)
 
-    if operation == "reload_weights":
-        runner.reload_weights = update_live_scale
-        worker.reload_weights()
-    else:
-        monkeypatch.setattr(gpu_worker.Worker, "finish_weight_update", update_live_scale)
-        worker.finish_weight_update()
+    target = runner if operation == "reload_weights" else gpu_worker.Worker
+    monkeypatch.setattr(target, operation, update_live_scale)
+    getattr(worker, operation)()
 
     # KV cache is still asleep until wake_up(["kv_cache"]); refresh must not touch it.
     assert torch.count_nonzero(raw) == 0

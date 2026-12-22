@@ -86,10 +86,7 @@ def _attach_sleep_backend(worker) -> None:
         enable_nccl_comm_suspend=False,
         sleep_preserve_parameter_names=[],
     )
-    if not hasattr(worker, "vllm_config"):
-        worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
-    else:
-        worker.vllm_config.model_config = worker.model_config
+    worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
     worker.sleep_wakeup_manager = MagicMock()
     worker._extra_cleanup_pending = False
     worker._sleep_mode_backend = None
@@ -435,7 +432,6 @@ class TestNPUWorker(TestBase):
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
         worker.model_runner = MagicMock()
-        worker.model_runner.model.named_buffers.return_value = []
         _attach_sleep_backend(worker)
 
         with patch.object(worker, "synchronize_device") as before_cleanup:
@@ -529,12 +525,6 @@ class TestNPUWorker(TestBase):
         worker.model_runner = SimpleNamespace(
             model=target_model,
             drafter=SimpleNamespace(model=draft_model),
-            post_kv_cache_wake_up=MagicMock(),
-        )
-        worker.vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(hidden_size=4)),
-            quant_config=None,
-            speculative_config=SimpleNamespace(method="mtp"),
         )
         _attach_sleep_backend(worker)
 
