@@ -90,6 +90,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Disable the packed int32 TP argmax pair reduction in
+    # AscendLogitsProcessor.get_top_tokens. Valid values: 0 (default, pair
+    # reduction enabled) or 1 (restore upstream get_top_tokens). Not sensitive.
+    "VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR": lambda: _bool_env(
+        "VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR", False
+    ),
 }
 
 # end-env-vars-definition

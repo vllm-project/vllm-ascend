@@ -377,6 +377,31 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
+        # Register the packed TP argmax pair kernels used by greedy target
+        # top-token computation; kernel_warmup compiles them before dummy runs
+        # and graph capture.
+        registry = getattr(self, "jit_warmup_registry", None)
+        if registry is not None:
+            rejection_sampler = getattr(self, "rejection_sampler", None)
+            num_speculative_steps = int(
+                getattr(rejection_sampler, "num_speculative_steps", getattr(self, "num_speculative_steps", 0)) or 0
+            )
+            if num_speculative_steps > 0:
+                from vllm_ascend.ops.triton.qwen4_exp.mtp_sampling import register_argmax_pair_warmup
+
+                logits_dtypes = set()
+                self_dtype = getattr(self, "dtype", None)
+                if self_dtype is not None:
+                    logits_dtypes.add(self_dtype)
+                head_dtype = getattr(getattr(self, "model_config", None), "head_dtype", None)
+                if head_dtype is not None:
+                    logits_dtypes.add(head_dtype)
+                with registry.activate():
+                    register_argmax_pair_warmup(
+                        tp_size=int(getattr(getattr(self, "parallel_config", None), "tensor_parallel_size", 1)),
+                        logits_dtypes=logits_dtypes,
+                    )
+
         if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,
