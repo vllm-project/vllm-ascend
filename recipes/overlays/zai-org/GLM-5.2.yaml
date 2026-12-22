@@ -3,7 +3,7 @@
 meta:
   default_variant:
     ascend_910b: ascend_w8a8c8
-    ascend_910c: ascend_a3_w8a8c8
+    ascend_910c: ascend_w8a8c8
     ascend_950dt: ascend_w8a8c8_mxfp8
   hardware:
     ascend_950dt: verified
@@ -59,48 +59,82 @@ variants:
     label: W8A8C8 (ASCEND)
     precision: int8
     vram_minimum_gb: 855
-    description: 'ModelSlim INT8 w8a8c8 checkpoint measured on 8 nodes Ascend 910B, Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8.'
+    description: ModelSlim W8A8C8 checkpoint validated on Ascend 910B and 910C.
     supported_hardware:
       - ascend_910b
+      - ascend_910c
+    supported_frontends:
+      - python
     supported_features:
       - tool_calling
       - reasoning
     min_vllm_version: '0.30.0'
-    extra_args:
-      - '--enable-expert-parallel'
-      - '--enable-chunked-prefill'
-      - '--seed'
-      - '1024'
-      - '--served-model-name'
-      - glm
-      - '--safetensors-load-strategy'
-      - prefetch
-      - '--max-model-len'
-      - '200000'
-      - '--trust-remote-code'
-      - '--quantization'
-      - ascend
-      - '--gpu-memory-utilization'
-      - '0.92'
-      - '--kv-cache-dtype'
-      - int8
-      - '--attention-config'
-      - '{"indexer_kv_dtype": "int8"}'
-      - '--enable-prefix-caching'
-      - '--tokenizer-mode'
-      - 'auto' 
-      - '--async-scheduling'
-    extra_env:
-      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      HCCL_BUFFSIZE: '1024'
-      HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:
       ascend_910b:
+        extra_args:
+          - '--enable-expert-parallel'
+          - '--enable-chunked-prefill'
+          - '--seed'
+          - '1024'
+          - '--served-model-name'
+          - glm
+          - '--safetensors-load-strategy'
+          - prefetch
+          - '--max-model-len'
+          - '200000'
+          - '--trust-remote-code'
+          - '--quantization'
+          - ascend
+          - '--gpu-memory-utilization'
+          - '0.92'
+          - '--kv-cache-dtype'
+          - int8
+          - '--attention-config'
+          - '{"indexer_kv_dtype": "int8"}'
+          - '--enable-prefix-caching'
+          - '--tokenizer-mode'
+          - 'auto'
+          - '--async-scheduling'
+        extra_env:
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: AIV
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0
         docker_shm_size: "512g"
         docker_serve_command: "vllm serve"
         install:
           pip: false
+      ascend_910c:
+        vram_minimum_gb: 893
+        extra_args:
+          - --host
+          - 0.0.0.0
+          - --enable-expert-parallel
+          - --seed
+          - '1024'
+          - --served-model-name
+          - glm
+          - --trust-remote-code
+          - --quantization
+          - ascend
+          - --kv-cache-dtype
+          - int8
+          # v0.30.0 accepts underscores and dotted JSON keys; equivalent to
+          # --attention-config '{"indexer_kv_dtype":"int8"}'.
+          - --attention_config.indexer_kv_dtype
+          - int8
+        extra_env:
+          VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+          HCCL_OP_EXPANSION_MODE: AIV
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
+        docker_serve_command: vllm serve
+        docker_shm_size: 512g
+        install:
+          pip: false
+          docker:
+            vllm_version: 0.30.0
+            note: Validated vLLM / vLLM Ascend 0.30.0 A3 image.
   ascend_w8a8c8_mxfp8:
     hub: modelscope
     model_id: Eco-Tech/GLM-5.2-W8A8C8-mxfp8
@@ -142,55 +176,6 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
-  ascend_a3_w8a8c8:
-    model_id: Eco-Tech/GLM-5.2-w8a8c8
-    hub: modelscope
-    label: A3 W8A8C8
-    precision: int8
-    vram_minimum_gb: 893
-    description: ModelSlim checkpoint validated on Ascend A3 with vLLM Ascend 0.30.0.
-    supported_hardware:
-    - ascend_910c
-    supported_features: []
-    supported_frontends:
-    - python
-    tp: 16
-    base_args:
-    - --host
-    - 0.0.0.0
-    - --enable-expert-parallel
-    - --seed
-    - '1024'
-    - --served-model-name
-    - glm
-    - --tool-call-parser
-    - glm47
-    - --reasoning-parser
-    - glm47
-    - --enable-auto-tool-choice
-    - --trust-remote-code
-    - --quantization
-    - ascend
-    - --kv-cache-dtype
-    - int8
-    # v0.30.0 accepts underscores and dotted JSON keys; equivalent to
-    # --attention-config '{"indexer_kv_dtype":"int8"}'.
-    - --attention_config.indexer_kv_dtype
-    - int8
-    extra_env:
-      VLLM_ENGINE_READY_TIMEOUT_S: '3600'
-      HCCL_OP_EXPANSION_MODE: AIV
-      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
-        docker_serve_command: vllm serve
-        docker_shm_size: 512g
-        install:
-          pip: false
-          docker:
-            vllm_version: 0.30.0
-            note: Validated vLLM / vLLM Ascend 0.30.0 A3 image.
 presets:
   ascend_a2_w8a8c8_pd:
     label: W8A8C8 PD (1P + 1D)
@@ -416,7 +401,7 @@ presets:
     hardware: ascend_910c
     strategy: single_node_tp
     variants:
-    - ascend_a3_w8a8c8
+    - ascend_w8a8c8
     default: true
     source:
       label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
@@ -427,6 +412,9 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
     select:
       frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
       kv_offload: 'off'
     tp: 16
     args:
@@ -459,7 +447,7 @@ presets:
     hardware: ascend_910c
     strategy: multi_node_dep
     variants:
-    - ascend_a3_w8a8c8
+    - ascend_w8a8c8
     default: true
     source:
       label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
@@ -470,6 +458,9 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
     select:
       frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
       kv_offload: 'off'
       nodes: 2
     data_parallel_lb: internal
@@ -522,7 +513,7 @@ presets:
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
-    - ascend_a3_w8a8c8
+    - ascend_w8a8c8
     default: true
     source:
       label: GLM-5.2 Ascend v0.30.0 tutorial and A3 validation
@@ -533,6 +524,9 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler
     select:
       frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
       kv_offload: 'off'
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -543,6 +537,7 @@ presets:
         parallelism: tp
         tp: 16
         pp: 2
+        dp: 1
         args:
         - --port
         - '8000'
@@ -609,6 +604,7 @@ presets:
         nodes: 2
         parallelism: dep
         tp: 2
+        dp: 16
         args:
         - --port
         - '8000'
