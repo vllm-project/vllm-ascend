@@ -84,10 +84,13 @@ The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload keeps part of the MoE expert weights in CPU memory
-and loads selected experts onto the device. It requires ModelRunner V2, compatible
-quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline, expert,
+Single-device expert offload stores routed expert weights in CPU memory
+and caches selected experts on the NPU. It requires compatible quantized
+expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
 and context parallelism are not supported by this offload path.
+
+See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
+for a complete launch command, verification steps, and memory tuning.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
@@ -95,6 +98,13 @@ and context parallelism are not supported by this offload path.
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+
+To keep native routing, set only `enabled` and `num_device_experts`.
+The following example reserves 84 slots per layer.
+
+```bash
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
+```
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be
