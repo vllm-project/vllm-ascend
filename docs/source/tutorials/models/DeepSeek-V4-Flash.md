@@ -272,6 +272,7 @@ Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](..
 
 Service Verification:
 Use the API port configured for the selected deployment. For the 950DT example, use port `8000`.
+Replace `<node0_ip>` with the IP address of the server; for the single-node deployment, use `localhost` when running this command in another terminal or shell in the same container.
 
 ```shell
 curl http://<node0_ip>:8000/v1/chat/completions \
@@ -1475,7 +1476,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
     | Decode | 16 | 1 | 1 | 16 | 7100–7115 |
 
     The deployment follows the same Memcache service setup as
-    [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5321-prepare-the-memcache-services),
+    [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5331-prepare-the-memcache-services),
     while all non-pooling options and the parallel layout follow
     [the A3 PD deployment example](#a3-series-pd-separation-deployment-with-dspark) tab in Section 5.2. `MooncakeHybridConnector`
     continues to transfer KV
