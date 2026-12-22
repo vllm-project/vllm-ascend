@@ -201,7 +201,6 @@ def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str, use_pool: bool) -> None:
     """M3 keeps TP-local heads, M4 gathers distinct heads across TP."""
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
     piecewise = graph_mode == "FULL_AND_PIECEWISE"
     with ExitStack() as stack:
