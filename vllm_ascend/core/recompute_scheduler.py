@@ -94,6 +94,14 @@ class RecomputeScheduler(Scheduler):
 
     prefill_capacity_bound: bool
 
+    def _is_pending_decoder_cache_rejection(self, request: Request) -> bool:
+        """Hook for requests awaiting decoder-local cache-rejection output."""
+        return False
+
+    def _can_admit_local_prefix(self, request: Request, local_hits: int) -> bool:
+        """Hook for decoder-local admission before connector lookup/allocation."""
+        return True
+
     def _apply_load_balance_modifications(self) -> None:
         """Hook for DyntraLB to apply cross-rank scheduling decisions."""
 
@@ -323,7 +331,8 @@ class RecomputeScheduler(Scheduler):
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
+            new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 if vllm_version_is("0.35.0"):
                     (
@@ -340,6 +349,7 @@ class RecomputeScheduler(Scheduler):
                         shift_computed_tokens=self.num_prefill_lookahead,
                     )
                 else:
+                    new_cache_hits = []
                     (
                         encoder_inputs_to_schedule,
                         num_new_tokens,
@@ -354,7 +364,9 @@ class RecomputeScheduler(Scheduler):
                         encoder_compute_budget,
                         shift_computed_tokens=self.num_prefill_lookahead,
                         publication_inputs=publication_inputs,
+                        new_cache_hits=new_cache_hits,
                     )
+                    encoder_compute_cost = encoder_compute_budget - new_encoder_compute_budget
 
             if vllm_version_is("0.35.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
@@ -362,6 +374,8 @@ class RecomputeScheduler(Scheduler):
                 num_new_tokens = self._clip_prefill_chunk_end(request, request.num_computed_tokens, num_new_tokens)
 
             if num_new_tokens == 0:
+                for input_id in new_cache_hits or ():
+                    self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -439,6 +453,10 @@ class RecomputeScheduler(Scheduler):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            if not vllm_version_is("0.35.0"):
+                                self.kv_cache_manager.evict_uncomputed_blocks(
+                                    preempted_req_id, preempted_req.num_computed_tokens
+                                )
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(preempted_req_id, None)
                             if preempted_encoder_inputs:
                                 # Restore encoder compute budget if the preempted
@@ -474,6 +492,9 @@ class RecomputeScheduler(Scheduler):
                     # priority and may still fit; it was removed from
                     # `self.running`, so `req_index` already points at the next.
                     continue
+                if request.status == RequestStatus.RUNNING:
+                    for input_id in new_cache_hits or ():
+                        self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # Cannot schedule this request.
                 break
 
@@ -514,7 +535,11 @@ class RecomputeScheduler(Scheduler):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                if vllm_version_is("0.35.0"):
+                    encoder_compute_budget = new_encoder_compute_budget
+                else:
+                    # Keep refunds from requests preempted during KV allocation.
+                    encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 if vllm_version_is("0.35.0"):
                     self._allocate_encoder_inputs(
@@ -589,6 +614,11 @@ class RecomputeScheduler(Scheduler):
                     skip_request(request_queue)
                     continue
 
+                # delta for decoder_append_prefill: skip requests pending cache-miss rejection.
+                if self._is_pending_decoder_cache_rejection(request):
+                    skip_request(request_queue)
+                    continue
+
                 # Check that adding the request still respects the max_loras
                 # constraint.
                 if (
@@ -621,6 +651,11 @@ class RecomputeScheduler(Scheduler):
                         request.shared_prefix_boundary,
                         hit_diverged,
                     ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+
+                    # delta for decoder_append_prefill: check local admission before connector lookup/allocation.
+                    if not self._can_admit_local_prefix(request, num_new_local_computed_tokens):
+                        skip_request(request_queue)
+                        continue
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -767,6 +802,7 @@ class RecomputeScheduler(Scheduler):
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
+                        tokens_before_split = num_new_tokens
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -775,15 +811,23 @@ class RecomputeScheduler(Scheduler):
                         )
                         if num_new_tokens == 0:
                             break
-                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
-                            # Alignment clipped the placeholder rows. The split
-                            # aligns prefill chunks, but the padded tail rows are
-                            # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
-                            # sampler's row count stops matching its query rows,
-                            # so drop the padding instead of shortening it.
-                            num_new_tokens = 1
-                            pad_spec_decode = False
+                        if pad_spec_decode and num_new_tokens != padded_num_tokens:
+                            # Restore only draft slots clipped by Mamba, never an earlier chunk limit.
+                            only_mamba_clipped = num_new_tokens < tokens_before_split == padded_num_tokens
+                            if (
+                                only_mamba_clipped
+                                and num_computed_tokens > 0
+                                and request.num_tokens == request.num_prompt_tokens
+                                and not request.has_encoder_inputs
+                                and not (
+                                    self.mamba_shared_prefix_checkpoint
+                                    and request.shared_prefix_boundary == request.num_prompt_tokens
+                                )
+                            ):
+                                num_new_tokens = padded_num_tokens
+                            else:
+                                num_new_tokens = 1
+                                pad_spec_decode = False
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -1053,7 +1097,9 @@ class RecomputeScheduler(Scheduler):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids()
+                if vllm_version_is("0.35.0")
+                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req._all_token_ids,
                 **new_request_kwargs,
             )
@@ -1131,6 +1177,11 @@ class RecomputeScheduler(Scheduler):
         if self.connector is not None:
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
+
+        if self.aux_output_connector is not None:
+            scheduler_output.aux_output_connector_metadata = self.aux_output_connector.build_connector_meta(
+                scheduler_output, self.requests
+            )
 
         if self.ec_connector is not None:
             if not vllm_version_is("0.35.0"):

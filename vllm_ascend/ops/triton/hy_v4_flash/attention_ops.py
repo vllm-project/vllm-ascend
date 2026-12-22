@@ -140,7 +140,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
     return torch.cat((nope, rotated.to(dtype)), -1)
 
 
-def prepare_indexpool_selection(visible, query_rows, pool_rows):
+def prepare_indexpool_selection(visible, query_rows, pool_rows, *, paged=False):
     """Prepare layer-independent selection metadata once per request/forward."""
     import cann_ops_transformer  # noqa: F401 - registers the CANN 9.3 operators
 
@@ -157,22 +157,44 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
         max_seqlen_q=query_rows,
         max_seqlen_k=pool_rows,
         layout_q="BSND",
-        layout_k="BSND",
+        layout_k="PA_BBND" if paged else "BSND",
         mask_mode=3,
         cmp_ratio=ratio,
     )
     return used, residual, metadata, cutoff, offsets
 
 
-def native_indexpool_select(query, weights, pool, visible, selection_state=None, *, fuse_postprocess=False):
+def native_indexpool_select(
+    query, weights, pool, visible, selection_state=None, *, fuse_postprocess=False, block_table=None, max_groups=None
+):
     """Score layer-specific keys using the shared selection geometry."""
     ratio, budget = 4, 511
+    paged = block_table is not None
+    if paged and (
+        pool.dtype != torch.bfloat16
+        or pool.ndim != 4
+        or pool.shape[-2:] != (1, 128)
+        or not pool.is_contiguous()
+        or query.shape != (6, 16, 128)
+        or block_table.ndim not in (1, 2)
+        or (block_table.ndim == 2 and block_table.shape[0] != 1)
+        or block_table.dtype not in (torch.int32, torch.int64)
+        or max_groups is None
+        or max_groups <= 0
+    ):
+        raise ValueError("Paged BF16 IndexPool requires dense BF16 pages, six 16-head queries and one logical table")
     if selection_state is None:
-        selection_state = prepare_indexpool_selection(visible, query.shape[0], pool.shape[0])
+        selection_state = prepare_indexpool_selection(
+            visible, query.shape[0], max_groups if paged else pool.shape[0], paged=paged
+        )
     used, residual, metadata, cutoff, offsets = selection_state
+    # Keep B1 length/residual preparation, arithmetic and candidate expansion
+    # identical; paged keys remove only the full-history materialization.
+    key = pool if paged else pool.to(torch.bfloat16).view(1, -1, 1, 128)
+    page_options = {"block_table": block_table.reshape(1, -1).contiguous()} if paged else {}
     groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
         query.to(torch.bfloat16).unsqueeze(0),
-        pool.to(torch.bfloat16).view(1, -1, 1, 128),
+        key,
         weights.unsqueeze(0),
         budget,
         seqused_k=used,
@@ -180,10 +202,11 @@ def native_indexpool_select(query, weights, pool, visible, selection_state=None,
         metadata=metadata,
         max_seqlen_q=query.shape[0],
         layout_q="BSND",
-        layout_k="BSND",
+        layout_k="PA_BBND" if paged else "BSND",
         mask_mode=3,
         cmp_ratio=ratio,
         return_value=0,
+        **page_options,
     )
     groups = groups.reshape(query.shape[0], budget)
     if fuse_postprocess:
@@ -789,10 +812,12 @@ def build_mla_logits(scores, candidates, sink, scale):
     return logits
 
 
-def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, projection_weights=None):
+def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None):
     """Prefill-only MLA using the checkpoint's 256-wide per-head projections."""
     if (
-        not meta.prefill_reqs
+        block_size <= 0
+        or cache.shape[0] % block_size != 0
+        or not meta.prefill_reqs
         or not all(meta.prefill_reqs)
         or meta.query_start_loc[0] != 0
         or not 512 <= q_nope.shape[0] <= 12288
@@ -814,16 +839,19 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
     from cann_ops_transformer.ops import flash_attn, flash_attn_metadata
 
     stream = torch.npu.current_stream(q_nope.device)
+    plan_key = (stream.npu_stream, block_size)
     cached = meta.expanded_window_plan
-    if cached is None or cached[0] != stream.npu_stream:
+    if cached is None or cached[0] != plan_key:
+        win_left = 511
         q_lengths, kv_ends, spans = [], [0], []
         for start, end, seq_len in zip(meta.query_start_loc, meta.query_start_loc[1:], meta.seq_lens):
             q_len = end - start
             prefix = seq_len - q_len
-            if q_len <= 0 or prefix < 0 or seq_len > meta.block_table.shape[1] * 64:
+            if q_len <= 0 or prefix < 0 or seq_len > meta.block_table.shape[1] * block_size:
                 return None
-            page_start = max(0, (prefix - 511) // 64)
-            kv_len = seq_len - page_start * 64
+            # Gather whole pages from the first visible token's page. The window mask excludes earlier rows.
+            page_start = max(0, prefix - win_left) // block_size
+            kv_len = seq_len - page_start * block_size
             q_lengths.append(q_len)
             spans.append((page_start, kv_len))
             kv_ends.append(kv_ends[-1] + kv_len)
@@ -839,19 +867,19 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
             max_seqlen_q=max(q_lengths),
             max_seqlen_kv=max(kv_lengths),
             mask_mode=4,
-            win_left=511,
+            win_left=win_left,
             win_right=0,
             layout_q="TND",
             layout_kv="TND",
             layout_out="TND",
         )
         plan = flash_attn_metadata(64, 64, 256, head_dim_v=256, **attrs)
-        cached = (stream.npu_stream, spans, attrs, plan)
+        cached = (plan_key, spans, attrs, plan)
         meta.expanded_window_plan = cached
     _, spans, attrs, plan = cached
 
     rows = [
-        read_c8_banded(cache, meta.block_table[request, first_page:], 64, kv_len)[0]
+        read_c8_banded(cache, meta.block_table[request, first_page:], block_size, kv_len)[0]
         for request, (first_page, kv_len) in enumerate(spans)
     ]
     packed = rows[0] if len(rows) == 1 else torch.cat(rows)

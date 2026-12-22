@@ -691,6 +691,7 @@ def _make_vllm_config(
         speculative_config=speculative_config,
         num_speculative_tokens=num_speculative_tokens,
         num_spec_tokens_for_verification=num_speculative_tokens,
+        num_scheduled_spec_tokens=num_speculative_tokens,
         use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         scheduler_config=SimpleNamespace(

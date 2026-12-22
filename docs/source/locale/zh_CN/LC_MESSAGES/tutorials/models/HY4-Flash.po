@@ -18,8 +18,8 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 "Generated-By: detect_po_changes.py\n"
 
-msgid "# Hy4-Flash(Experimental)"
-msgstr "# Hy4-Flash（实验性）"
+msgid "# Hy4-Flash"
+msgstr "# Hy4-Flash"
 
 msgid "## 1 Introduction"
 msgstr "## 1 简介"

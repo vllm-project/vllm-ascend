@@ -70,7 +70,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
-from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
@@ -79,11 +78,12 @@ from vllm.v1.worker.startup_plan import (
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
@@ -91,6 +91,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     get_group_layer_layouts,
 )
+from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -121,7 +122,7 @@ from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
-from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -130,6 +131,7 @@ from vllm_ascend.utils import (
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
+    set_potential_max_tokens,
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
@@ -248,6 +250,10 @@ class NPUWorker(GPUWorker):
         **kwargs,
     ):
         """Initialize the worker for Ascend."""
+        # Ray workers keep the environment they were started with, so the
+        # driver-side reset does not reach them.
+        _force_fx_aot_cache()
+
         if not envs_ascend.COMPILE_CUSTOM_KERNELS:
             logger.warning(
                 "COMPILE_CUSTOM_KERNELS is set to False. "
@@ -257,10 +263,6 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch()
-
-        from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
-
-        patch_kda_recoverssm(vllm_config)
 
         # Register ops when worker init.
         from vllm_ascend import ops
@@ -275,6 +277,11 @@ class NPUWorker(GPUWorker):
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)
         check_ascend_device_type()
+
+        # FusedMoE may read the decode capacity during model runner construction.
+        # XLite can also build sharded token embeddings on encoder-only workers.
+        if not vllm_config.is_mm_encoder_only or ascend_config.xlite_graph_config.enabled:
+            set_potential_max_tokens(vllm_config)
 
         # Keep FT off around super(): GPUWorker builds a GPU sentinel that rejects
         # Ascend.
@@ -428,12 +435,6 @@ class NPUWorker(GPUWorker):
             self.sleep_wakeup_manager.sleep()
         self.synchronize_device()
 
-        # Unregister Mooncake before the KV connector hook, matching discard()
-        # (which unregisters Mooncake before delegating to super().discard()).
-        # sleep() and wake_up() do not call super() yet, so they repeat the KV
-        # connector hooks of upstream's GPUWorker by hand; RFC #22572 P6
-        # converges both to super(), which drops these copies.
-        global_te.unregister_buffer()
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
         backend.suspend(discardable)
@@ -465,8 +466,14 @@ class NPUWorker(GPUWorker):
             if drain is not None:
                 drain()
 
+    def _forward_context_layers(self) -> Iterator[Any]:
+        config = getattr(self.model_runner, "compilation_config", None)
+        if config is not None:
+            yield from config.static_forward_context.values()
+
     def wake_up(self, tags: list[str] | None = None) -> None:
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+        from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
@@ -474,19 +481,21 @@ class NPUWorker(GPUWorker):
         if wake_weights:
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
-        if wake_weights and isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.restore_c8_mxfp_scale_weights()
-        if tags is None or "kv_cache" in tags:
-            if isinstance(self.model_runner, NPUModelRunner):
-                self.model_runner.restore_c8_mxfp_v_scale_caches()
+        wake_kv = tags is None or "kv_cache" in tags
+        clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
+        if clear_null_block and not wake_weights:
+            zeroer = self.model_runner.kv_block_zeroer
+            if isinstance(zeroer, MXFPVScaleBlockZeroer):
+                # A KV-only wake can leave weights unmapped. Clear block 0 before
+                # restoring all scales from the CPU snapshot, without a live refill.
+                zeroer.delegate.zero_block_ids([0])
+                clear_null_block = False
+        restore_mxfp_v_scales(self._forward_context_layers(), tags)
+        if wake_kv:
             self._kv_cache_suspended = False
-            # Reverse the sleep/discard unregister order (and match future
-            # super().wake_up() in RFC #22572 P6): restore KV connector caches
-            # before re-registering Mooncake buffers.
             if has_kv_transfer_group():
                 get_kv_transfer_group().restore_kv_caches()
-            global_te.reregister_buffer()
-            if isinstance(self.model_runner, NPUModelRunner):
+            if clear_null_block:
                 self.model_runner._zero_null_block()
 
         # Restore only what a sleep tore down: a discard releases the KV pool
@@ -495,7 +504,7 @@ class NPUWorker(GPUWorker):
             self.sleep_wakeup_manager.wakeup(tags)
             # A weights-only wake restores HCCL but leaves graph recapture to
             # the KV-cache wake, so the restore is complete only then.
-            if tags is None or "kv_cache" in tags:
+            if wake_kv:
                 self._extra_cleanup_pending = False
         self.synchronize_device()
 
@@ -505,11 +514,7 @@ class NPUWorker(GPUWorker):
             # matching weights wake would reject FRACTAL_NZ.
             self._check_nz_disabled()
         if "kv_cache" in tags:
-            # Mooncake hands KV-cache device addresses to the NIC for one-sided
-            # reads. Unregister them before the memory is released, as sleep
-            # does; wake_up(["kv_cache"]) registers them again.
             self.synchronize_device()
-            global_te.unregister_buffer()
         super().discard(tags)
         if "kv_cache" in tags:
             self._kv_cache_suspended = True
@@ -525,12 +530,23 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
+        # TODO: remove this local preflight when the pinned vLLM includes
+        # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
+        # lifecycle). This vLLM does not call validate_weight_reload() from
+        # start_reload()/_start_weight_update(), so the worker runs it here before
+        # the engine starts the update.
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+        model = self.get_draft_model() if is_draft else self.get_model()
+        if model is not None:
+            for module in model.modules():
+                if isinstance(module, WeightReloadValidator):
+                    module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
-        self._refresh_recurrent_gate_biases()
-        self._refresh_c8_mxfp_v_scale_cpu_copies()
+        self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -556,13 +572,13 @@ class NPUWorker(GPUWorker):
             weight_transfer_engine.shutdown()
 
         if model_runner := getattr(self, "model_runner", None):
-            from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
-
-            if isinstance(getattr(model_runner, "kv_connector", None), C8VScaleKVConnector):
-                model_runner.kv_connector = model_runner.kv_connector.release_cache_views()
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
+        if not vllm_version_is("0.35.0"):
+            # Release graphs before draining communicator cleanup, as in GPUWorker.
+            if (sentinel := getattr(self, "worker_sentinel", None)) is not None:
+                sentinel.shutdown()
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:
@@ -746,16 +762,6 @@ class NPUWorker(GPUWorker):
         register_ascend_fla_customop()
 
         self._init_workspace_and_model_runner()
-
-    def _init_workspace_and_model_runner(self) -> None:
-        # Initialize workspace manager
-        num_ubatches = 1
-        init_workspace_manager(self.device, num_ubatches)
-        self.model_runner = self._make_model_runner()
-
-        if self.rank == 0:
-            # If usage stat is enabled, collect relevant info.
-            report_usage_stats(self.vllm_config)
 
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
@@ -943,7 +949,7 @@ class NPUWorker(GPUWorker):
         if not configs:
             return available_memory
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
-        if not kv_cache_groups:
+        if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
@@ -1096,7 +1102,6 @@ class NPUWorker(GPUWorker):
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
-            assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
             context = allocator.use_memory_pool(tag="weights")
         else:
             context = nullcontext()  # type: ignore
@@ -1271,6 +1276,14 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
+                    # Upstream warmup_kernels disables the KV connector before the
+                    # dummy forwards and only re-enables it on the normal path.
+                    # If the warmup is skipped after an OOM, workers would return
+                    # no handshake metadata and the first request would fail in
+                    # the scheduler; restore the connector here as well.
+                    kv_connector = getattr(self.model_runner, "kv_connector", None)
+                    if kv_connector is not None and hasattr(kv_connector, "set_disabled"):
+                        kv_connector.set_disabled(False)
                     # A device fault inside the warmup leaves the ACL context
                     # unusable, and the release below then raises and hides the
                     # traceback that aborted startup. Cleanup must never mask the
@@ -1696,16 +1709,13 @@ class NPUWorker(GPUWorker):
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
-    def _refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
-        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
-        if isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
+    def _refresh_after_weight_update(self) -> None:
+        self._refresh_recurrent_gate_biases()
+        refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
-        self._refresh_recurrent_gate_biases()
-        self._refresh_c8_mxfp_v_scale_cpu_copies()
+        self._refresh_after_weight_update()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)

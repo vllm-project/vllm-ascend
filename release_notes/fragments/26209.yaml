@@ -1,0 +1,5 @@
+pr: 26209
+entries:
+  - category: bugfix
+    text: Fixed EPLB HIXL expert-weight transfer failing to start on single-node Ascend 950 systems, where every cross-device engine connect timed out with status 103901; the transfer engine now initializes with a fullmesh-first link preference automatically, with no configuration change required.
+    hardware: [A5]

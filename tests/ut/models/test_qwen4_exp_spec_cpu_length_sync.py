@@ -73,6 +73,19 @@ def test_supported_model_enables_policy_by_default(runner):
     assert runner.model_state.can_skip_spec_cpu_length_sync() is True
 
 
+def test_hisparse_device_lengths_only_for_target(runner):
+    from vllm_ascend.models.qwen4_exp.hisparse import AscendQSAHiSparseBackend, AscendQSAHiSparseMetadataBuilder
+
+    group = NS(
+        backend=AscendQSAHiSparseBackend,
+        get_metadata_builder=lambda _: object.__new__(AscendQSAHiSparseMetadataBuilder),
+    )
+    runner.attn_groups = [[group]]
+    assert policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.speculator.attn_groups.append([group])
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+
+
 def test_upstream_qsa_builder_remains_supported(runner):
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
 

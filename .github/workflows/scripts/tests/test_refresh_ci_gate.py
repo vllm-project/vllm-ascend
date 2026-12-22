@@ -16,7 +16,7 @@ import regex as re
 import yaml
 
 # Any label outside pr_test.yaml's run-enabling allowlist
-# (ci-run, ready-precise, main2main, ready-a5, skip_ci) yields an
+# (ci-run, ready-precise, main2main, skip_ci) yields an
 # "E2E (ignored label): <name>" run. The name itself is irrelevant to the
 # prefix filter under test, so use a neutral one here.
 IGNORED_LABEL_RUN_TITLE = "E2E (ignored label): some-unrelated-label"
@@ -56,6 +56,9 @@ class _Response:
     def __init__(self, data):
         self._data = data
         self.headers = {}
+        # POST callers (e.g. the legacy /ignore-owner rerun heredoc) read the
+        # status off the response like the real urllib client does.
+        self.status = 201
 
     def __enter__(self):
         return self
@@ -211,12 +214,16 @@ def run(conclusion="failure", run_id=100, status="completed"):
     }
 
 
-def workflow_jq(filename, step_id, variable):
+def workflow_step_run(filename, step_id):
     # The workflow files live next to scripts/, one level above this test dir.
     workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / filename).read_text())
-    script = next(
+    return next(
         step["run"] for job in workflow["jobs"].values() for step in job.get("steps", []) if step.get("id") == step_id
     )
+
+
+def workflow_jq(filename, step_id, variable):
+    script = workflow_step_run(filename, step_id)
 
     def assignment(name):
         match = re.search(
@@ -233,20 +240,20 @@ def workflow_jq(filename, step_id, variable):
     return program
 
 
+def workflow_legacy_python(filename, step_id):
+    """Return the Python program of a step written as a ``python3 - <<'PY'`` heredoc."""
+    lines = workflow_step_run(filename, step_id).splitlines()
+    assert lines[0].startswith("python3 - <<'PY'")
+    assert lines[-1] == "PY"
+    return "\n".join(lines[1:-1])
+
+
 @pytest.mark.parametrize(
     "filename,step_id,variable,status,expected",
     [
         ("pr_run_command.yml", "inflight", "ACTIVE", "in_progress", "1"),
         ("pr_run_command.yml", "inflight", "AWAITING", "action_required", "1"),
         ("pr_run_command.yml", "inflight", "LAST_CONCLUSION", "completed", "failure"),
-        ("pr_rerun_command.yml", "rerun", "CANDIDATE_RUNS", "completed", "200|E2E|completed|failure|pull_request"),
-        (
-            "pr_ignore_owner_command.yml",
-            "rerun",
-            "RUN",
-            "completed",
-            '{"id":200,"status":"completed","conclusion":"failure"}',
-        ),
     ],
 )
 def test_command_selectors_identify_runs_by_path(filename, step_id, variable, status, expected):
@@ -272,6 +279,35 @@ def test_command_selectors_identify_runs_by_path(filename, step_id, variable, st
         assert json.loads(result.stdout) == json.loads(expected)
     else:
         assert result.stdout.strip() == expected
+
+
+def test_ignore_owner_legacy_rerun_selects_latest_matching_run(monkeypatch, capsys):
+    # The legacy /ignore-owner path (PRs against base branches that predate
+    # bot_ci_gate_status.yaml; the workflow file itself always runs from the
+    # default branch) picks its rerun target with an inline Python heredoc,
+    # not jq. Judge it on the same fixtures as the jq selectors: the
+    # ignored-label run is skipped and the newest remaining run is re-run by
+    # its ci-gate job.
+    for key, value in [("GITHUB_TOKEN", "t0ken"), ("PR_SHA", SHA), ("PR_NUMBER", "42"), ("REPO", "o/r")]:
+        monkeypatch.setenv(key, value)
+    old = run(conclusion="success")
+    old["name"] = "[CI] Previous title"
+    current = run(run_id=200)
+    current.update(name="[CI] Current title", created_at="2026-11-18T00:00:00Z", updated_at="2026-11-18T00:00:00Z")
+    ignored = run(conclusion="skipped", run_id=300)
+    ignored.update(
+        name=IGNORED_LABEL_RUN_TITLE,
+        display_title=IGNORED_LABEL_RUN_TITLE,
+        created_at="2026-11-19T00:00:00Z",
+        updated_at="2026-11-19T00:00:00Z",
+    )
+    fake = _FakeGitHub(runs=[old, current, ignored], jobs_by_run={200: [job("ci-gate", "failure")]})
+    fake.install(monkeypatch)
+    # PR_NUMBER=42 sidesteps _FakeGitHub's /pulls/1/files branch; the {}
+    # fallthrough leaves the head sha empty, which skips the stale-head exit.
+    exec(workflow_legacy_python("pr_ignore_owner_command.yml", "rerun"), {})  # noqa: S102 - fixtures only
+    assert "state=rerun_started" in capsys.readouterr().out
+    assert fake.posts == [("job-rerun", "https://api.github.com/repos/o/r/actions/jobs/9000/rerun")]
 
 
 def assert_refused(rerun_env, exit_code, substring):

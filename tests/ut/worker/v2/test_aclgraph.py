@@ -214,6 +214,7 @@ def test_init_draft_decode_graph():
     assert manager.is_draft_model_prefill is False
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     ("is_prefill", "query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
@@ -225,9 +226,13 @@ def test_init_draft_decode_graph():
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
-    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens
+    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens, enable_lora
 ):
     config = _graph_config()
+    if enable_lora:
+        config.lora_config = SimpleNamespace()
+        # All FULL descriptors can use AllGather, including mixed-quantization drafts.
+        full_tokens = {size * query_len for size in request_sizes}
     config.parallel_config.enable_expert_parallel = True
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8
@@ -273,6 +278,41 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         desc = manager.dispatch(reqs, tokens, uniform_token_count=query_len, num_active_loras=0)
         assert desc.cg_mode == (CUDAGraphMode.FULL if tokens in full_tokens else CUDAGraphMode.NONE)
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
+
+
+def test_fused_decode_capture_and_replay_delegate_to_upstream():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.speculator = SimpleNamespace(
+        supports_decode_metadata_update=True,
+        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True),
+        build_draft_attn_metadatas=MagicMock(),
+    )
+    manager.is_draft_model_prefill = False
+    args = tuple(object() for _ in range(6))
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.communicator_switch",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.model_capture_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch.object(SpeculatorCudaGraphManager, "capture", autospec=True) as capture,
+    ):
+        manager.capture(*args)
+    capture.assert_called_once_with(
+        manager,
+        *args,
+        progress_bar_desc="Capturing CUDA graphs",
+        specialize_spec_tokens=True,
+    )
+    manager.update_stream = None
+    desc = MagicMock()
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", autospec=True, return_value="result") as replay:
+        assert manager.run_fullgraph(desc) == "result"
+    replay.assert_called_once_with(manager, desc)
+    manager.speculator.build_draft_attn_metadatas.assert_not_called()
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -346,7 +386,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.speculator = SimpleNamespace(num_speculative_steps=3)
+    manager.speculator = SimpleNamespace(num_speculative_steps=3, supports_decode_metadata_update=False)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
     # vLLM #53934 turned `dp_size` into a read-only property backed by

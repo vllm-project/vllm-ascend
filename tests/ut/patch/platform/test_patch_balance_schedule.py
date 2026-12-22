@@ -581,6 +581,7 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
             max_model_len=8192,
         )
         model_config.hf_config = mock_hf_config
+        model_config.model_arch_config = MagicMock(is_deepseek_mla=False)
         model_config.hf_text_config = MagicMock()
         model_config.hf_text_config.is_encoder_decoder = False
         model_config.runner_type = "generate"

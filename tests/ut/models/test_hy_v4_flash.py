@@ -117,6 +117,26 @@ class TestHYV4Flash(unittest.TestCase):
         captured = builder.build_for_cudagraph_capture(common)
         self.assertIs(captured.decode_seq_lens, common.seq_lens)
 
+    def test_expanded_window_prefill_dispatch_uses_runtime_page_size(self):
+        # A page size outside the old allowlist must reach the expanded-window operator.
+        layer = Mock(
+            kv_cache=torch.empty(2, 1, 256, C8_ROW_BYTES, dtype=torch.uint8),
+            cache_width=C8_ROW_BYTES,
+            topk_snapshot=None,
+            flashmla_cache=None,
+            use_expanded_window_prefill=True,
+        )
+        layer._absorb_query.side_effect = AssertionError("Unexpected fallback for 256-token pages")
+        meta = SimpleNamespace(query_start_loc=(0, 512), decode_seq_lens=None)
+        query = torch.zeros(512, 1)
+        expected = torch.ones_like(query)
+        with patch.object(attention_ops, "attend_expanded_window", return_value=expected) as attend:
+            result = attention_backend.FlashAttentionImpl.forward_paged(
+                layer, meta, None, None, query, query, None, None, None, torch.zeros_like(query)
+            )
+        torch.testing.assert_close(result, expected)
+        self.assertEqual(attend.call_args.kwargs["block_size"], 256)
+
     def test_attention_rejects_unimplemented_geometry_before_allocation(self):
         for changed in ({"kv_lora_rank": 128}, {"gated_mla": False}, {"full_nope": True}):
             fields = dict(
@@ -490,9 +510,14 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     assert max(observed) <= 8
 
 
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 128])
-@pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
-def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 16, 128])
+@pytest.mark.parametrize(
+    "quantized,ratio,budget,paged_bf16",
+    [(False, 4, 511, False), (True, 4, 511, False), (True, 8, 255, False), (False, 4, 511, True)],
+)
+def test_sparse_verification_preserves_indexpool_accuracy_boundary(
+    monkeypatch, batch, quantized, ratio, budget, paged_bf16
+):
     """Keep batched selection at validated sizes and preserve every request's output order."""
     from vllm_ascend.ops.triton.hy_v4_flash import select_indexpool as select_indexpool_ops
 
@@ -504,7 +529,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
     request_tiles = []
     update_tiles = []
     updated_requests: list[int] = []
-    single_requests = []
+    single_requests: list[int] = []
     page_scales = object() if quantized else None
     paged_state = object()
 
@@ -535,10 +560,16 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         assert visible.shape == (size, queries)
         return q.view(size, queries, 1)
 
-    def select_one(q, weights, pool, visible, state, *, fuse_postprocess):
-        single_requests.append(pool.item())
+    def select_one(q, weights, pool, visible, state, *, fuse_postprocess, block_table=None, max_groups=None):
+        if block_table is not None:
+            assert paged_bf16 and pool is layer.decode_index_pages
+            assert max_groups == layer.max_model_len // ratio
+            request = block_table.item()
+        else:
+            request = pool.item()
+        single_requests.append(request)
         assert q.shape == (queries, 1)
-        assert q[0, 0] == pool[0] * queries
+        assert q[0, 0] == request * queries
         assert visible.shape == (queries,)
         return q
 
@@ -569,7 +600,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         fuse_indexpool_select=True,
         decode_data_fusions=True,
         incremental_index_pool=True,
-        decode_index_pages=object(),
+        decode_index_pages=torch.zeros(2, 16, 1, 128, dtype=torch.bfloat16) if paged_bf16 else object(),
         decode_index_scales=page_scales,
         ops=attention_backend.triton_ops,
     )
@@ -593,8 +624,13 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
     monkeypatch.setattr(select_indexpool_ops, "select_pages", select)
     monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
     monkeypatch.setattr(select_indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
-    monkeypatch.setattr(attention_backend, "_read_decode_pool", lambda layer, cache, table, *args: table)
-    monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args: None)
+
+    def read_pool(layer, cache, table, *args):
+        assert not paged_bf16, "B1 paged scoring must not materialize the full history"
+        return table
+
+    monkeypatch.setattr(attention_backend, "_read_decode_pool", read_pool)
+    monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args, **kwargs: None)
     monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
@@ -981,6 +1017,38 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
 
 
+@pytest.mark.parametrize(
+    ("pp", "expected_stage_sizes"),
+    [
+        (1, [12] * 7),
+        (2, [6] * 7),
+    ],
+)
+def test_hy4_packed_cache_groups_interleave_for_pipeline_parallelism(pp, expected_stage_sizes):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT)
+    full = MLAAttentionSpec(**geometry)
+    sliding = PackedSlidingWindowSpec(**geometry, sliding_window=8)
+    configs = {}
+    for index in range(12 * 7):
+        if index % 7 == 0:
+            configs[f"layer.{index}"] = FullAttentionManager.layer_config(full)
+        else:
+            configs[f"layer.{index}"] = SlidingWindowManager.layer_config(sliding, sliding_window=8)
+
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+    )
+    groups = AscendHYV4FlashForCausalLM.get_kv_cache_groups(vllm_config, configs)
+    stage_layers = 12 * 7 // pp
+    stage_sizes = [sum(int(name.rsplit(".", 1)[1]) < stage_layers for name in group.layer_names) for group in groups]
+    assert stage_sizes == expected_stage_sizes
+    assert [group.manager_cls for group in groups] == [FullAttentionManager] + [SlidingWindowManager] * 6
+
+
 def _decode_index_layer(cache, *, c8: bool):
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     nn.Module.__init__(layer)
@@ -1029,7 +1097,10 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
         "d": _decode_index_layer(aliases[1], c8=c8),
     }
     state = FlashModelState.__new__(FlashModelState)
-    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+    )
     state.device = torch.device("cpu")
     state.initialize_kv_cache(
         SimpleNamespace(
@@ -1054,6 +1125,8 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
     else:
         assert layers["a"].decode_index_scales is None
         assert layers["b"].decode_index_scales is None
+        assert all(layer.pool_refresh is state._pool_refresh for layer in layers.values())
+        torch.testing.assert_close(state._pool_refresh, torch.zeros(8, dtype=torch.int32))
 
 
 @pytest.mark.parametrize("c8", [False, True])
@@ -1247,7 +1320,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     runner = SimpleNamespace(
         speculator=object(),
         sync_spec_pp_cpu_counts=False,
-        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_cpu=torch.tensor([100])),
+        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_np=np.array([100], dtype=np.int32)),
         num_computed_tokens_cpu=torch.tensor([100]),
         input_buffers=SimpleNamespace(seq_lens_np=lengths.numpy()),
         _can_skip_spec_cpu_length_sync=state.can_skip_spec_cpu_length_sync,
@@ -1258,7 +1331,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     for computed in (100, 101):
         runner.num_computed_tokens_cpu.fill_(computed)
         NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
-        runner.req_states.num_computed_tokens_cpu.add_(6)
+        runner.req_states.num_computed_tokens_np += 6
 
     common = SimpleNamespace(
         num_reqs=1,
