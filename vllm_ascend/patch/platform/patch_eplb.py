@@ -48,6 +48,7 @@ from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 
 _prepare_commit_maps = prepare_commit_maps
+_receive_buffer_for_layer = receive_buffer_for_layer
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -321,12 +322,12 @@ def _patch_eplb_communicator_config() -> None:
     communicator_field = getattr(config_cls, "__dataclass_fields__", {}).get("communicator")
     if communicator_field is None:
         raise RuntimeError("Unsupported vLLM EPLB contract: communicator field is missing.")
-    communicator_type = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl", "hccl"] | None
+    communicator_type = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl"] | None
     if communicator_field.type == communicator_type and communicator_field.default is None:
         return
 
     if communicator_field.type != communicator_type:
-        _parallel_config.EPLBCommunicatorBackend = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl", "hccl"]
+        _parallel_config.EPLBCommunicatorBackend = Literal["torch_nccl", "torch_gloo", "nixl", "pynccl", "hixl"]
         config_cls.__annotations__["communicator"] = communicator_type
         communicator_field.type = communicator_type
     communicator_field.default = None
@@ -754,16 +755,6 @@ def _wrap_async_worker(original_worker):
 
     setattr(_transfer_run_periodically, _PATCH_MARKER, True)
     return _transfer_run_periodically
-
-
-def _receive_buffer_for_layer(model_state, layer_idx: int) -> Sequence[Any]:
-    """Return the receive buffer that ``layer_idx`` transfers its experts through.
-
-    Ascend communicators pick a buffer by the expert layout of the layer. The
-    communicators of other backends have no such method and keep the single
-    buffer that every layer shares.
-    """
-    return receive_buffer_for_layer(model_state, layer_idx)
 
 
 def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
