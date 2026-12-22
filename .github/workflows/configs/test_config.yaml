@@ -1,8 +1,8 @@
 # Selective test routing configuration.
 #
 # This file no longer maps source code paths to test modules. Test
-# recommendation is produced by the coverage/AST based precision testing
-# pipeline (``test_selector.py``) and consumed by ``select_tests.py`` through
+# recommendation is produced by the precision-test plugin and consumed by
+# ``select_tests.py`` through
 # ``--test-list-file``. Slash-command flows use ``--explicit-e2e-tests``,
 # full-suite runs use ``--all-tests``, and curated suites use ``--curated``.
 #
