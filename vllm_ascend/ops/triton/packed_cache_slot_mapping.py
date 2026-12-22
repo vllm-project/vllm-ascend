@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Build packed cache slot metadata in one NPU launch."""
+"""Build packed or native cache slot metadata in one NPU launch."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 
 _SLOT_BLOCK_SIZE = 256
+# Initial A2 decode tile; sweep this value on target hardware.
+_NATIVE_SLOT_BLOCK_SIZE = 32
 
 
 @triton.jit(
@@ -39,37 +41,58 @@ def _build_packed_cache_slot_mapping_kernel(
     query_start_stride,
     PAGE_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    MASK_ALL_PADDED_ROWS: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     tokens = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = tokens < num_tokens
     slots = tl.load(slots_ptr + tokens * slot_stride, mask=mask, other=-1).to(tl.int64)
-    request_end = tl.load(query_start_loc_ptr + num_actual_reqs * query_start_stride).to(tl.int64)
-    valid_end = tl.minimum(request_end, num_actual_tokens)
-    # Full graphs keep a fixed token carrier whose padded tail may still hold
-    # slot IDs from an earlier replay.  Never let those rows write any packed cache
-    # plane, including the uncompressed SWA/C1 planes.
-    valid = mask & (tokens < valid_end) & (slots >= 0)
+    valid = mask & (slots >= 0)
+    # Packed planes explicitly mask all padded rows. Native SWA/C1 consume
+    # producer PAD slots, while native C2 also checks the live request bound.
+    if MASK_ALL_PADDED_ROWS or COMPRESS_RATIO == 2:
+        request_end = tl.load(query_start_loc_ptr + num_actual_reqs * query_start_stride).to(tl.int64)
+        valid &= tokens < tl.minimum(request_end, num_actual_tokens)
 
     if COMPRESS_RATIO == 2:
-        valid &= ((slots + 1) % 2) == 0
+        if MASK_ALL_PADDED_ROWS:
+            valid &= ((slots + 1) % 2) == 0
+        else:
+            valid &= (slots & 1) == 1
         positions = tl.load(
             positions_ptr + tokens * position_stride,
             mask=mask,
             other=0,
         ).to(tl.int64)
-        valid &= ((positions % 2) == 1) & (skip_update == 0)
-        physical = slots // 2
+        if MASK_ALL_PADDED_ROWS:
+            valid &= ((positions % 2) == 1) & (skip_update == 0)
+            physical = slots // 2
+        else:
+            valid &= ((positions & 1) == 1) & (skip_update == 0)
+            physical = slots >> 1
     else:
         physical = slots
 
     safe_physical = tl.maximum(physical, 0)
     flat_slots = tl.where(valid, physical, -1)
-    pages = tl.where(valid, safe_physical // PAGE_SIZE, -1)
-    rows = tl.where(valid, safe_physical % PAGE_SIZE, -1)
+    if PAGE_SHIFT >= 0:
+        pages = tl.where(valid, safe_physical >> PAGE_SHIFT, -1)
+        rows = tl.where(valid, safe_physical & (PAGE_SIZE - 1), -1)
+    else:
+        pages = tl.where(valid, safe_physical // PAGE_SIZE, -1)
+        rows = tl.where(valid, safe_physical % PAGE_SIZE, -1)
     tl.store(flat_slots_ptr + tokens, flat_slots, mask=mask)
     tl.store(coordinates_ptr + tokens * 2, pages, mask=mask)
     tl.store(coordinates_ptr + tokens * 2 + 1, rows, mask=mask)
+
+
+def _slot_launch_config(page_size: int, mask_all_padded_rows: bool) -> tuple[int, int]:
+    # Keep the existing A5 arithmetic and tile unchanged.
+    if mask_all_padded_rows:
+        return _SLOT_BLOCK_SIZE, -1
+    page_shift = page_size.bit_length() - 1 if page_size > 0 and (page_size & (page_size - 1)) == 0 else -1
+    return _NATIVE_SLOT_BLOCK_SIZE, page_shift
 
 
 def build_packed_cache_slot_mapping(
@@ -83,19 +106,21 @@ def build_packed_cache_slot_mapping(
     compress_ratio: int,
     *,
     skip_update: bool = False,
+    mask_all_padded_rows: bool = True,
     coordinates_output: torch.Tensor,
     flat_output: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Publish coordinate and flat packed cache addresses together.
 
-    This replaces the eager GE/Add/Remainder/And/Div/Where/Copy chain used by
-    every KV cache group. Ratio-2 completion and padded-row masking follow the
-    existing metadata builder contract exactly.
+    Packed planes mask the live token range for all ratios. Native SWA/C1
+    trust producer PAD slots; native C2 also applies the live token bound.
     """
     if compress_ratio not in (1, 2):
         raise ValueError("compress_ratio must be 1 or 2")
+    if not mask_all_padded_rows and page_size <= 0:
+        raise ValueError("page_size must be positive")
     if num_tokens:
-        block_size = _SLOT_BLOCK_SIZE
+        block_size, page_shift = _slot_launch_config(page_size, mask_all_padded_rows)
         _build_packed_cache_slot_mapping_kernel[(triton.cdiv(num_tokens, block_size),)](
             slots,
             positions,
@@ -111,6 +136,8 @@ def build_packed_cache_slot_mapping(
             query_start_loc.stride(0),
             PAGE_SIZE=page_size,
             COMPRESS_RATIO=compress_ratio,
+            MASK_ALL_PADDED_ROWS=mask_all_padded_rows,
+            PAGE_SHIFT=page_shift,
             BLOCK_SIZE=block_size,
         )
     return coordinates_output, flat_output
@@ -131,6 +158,8 @@ def _build_packed_cache_slot_mapping_batch_kernel(
     PAGE_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SLOTS_ARE_INT32: tl.constexpr,
+    MASK_ALL_PADDED_ROWS: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # Each group owns its slot inputs and persistent output buffers. Request
@@ -157,6 +186,8 @@ def _build_packed_cache_slot_mapping_batch_kernel(
         query_start_stride,
         PAGE_SIZE,
         COMPRESS_RATIO,
+        MASK_ALL_PADDED_ROWS,
+        PAGE_SHIFT,
         BLOCK_SIZE,
     )
 
@@ -174,6 +205,7 @@ class PackedCacheSlotMapping:
     skip_update: bool
     coordinates: torch.Tensor
     flat_slots: torch.Tensor
+    mask_all_padded_rows: bool = True
 
     def run(self) -> None:
         build_packed_cache_slot_mapping(
@@ -186,6 +218,7 @@ class PackedCacheSlotMapping:
             self.page_size,
             self.compress_ratio,
             skip_update=self.skip_update,
+            mask_all_padded_rows=self.mask_all_padded_rows,
             coordinates_output=self.coordinates,
             flat_output=self.flat_slots,
         )
@@ -193,6 +226,7 @@ class PackedCacheSlotMapping:
     def batch_key(self) -> tuple | None:
         if not (
             self.num_tokens
+            and (self.mask_all_padded_rows or self.page_size > 0)
             and self.compress_ratio in (1, 2)
             and self.slots.dtype in (torch.int32, torch.int64)
             and self.positions.dtype == self.flat_slots.dtype == torch.int64
@@ -215,6 +249,7 @@ class PackedCacheSlotMapping:
             self.positions.stride(0),
             self.query_start_loc.stride(0),
             self.slots.dtype,
+            self.mask_all_padded_rows,
         )
 
 
@@ -272,7 +307,8 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
             owner._packed_slot_pointer_record = (addresses, pointers, buffers)
         else:
             pointers = record[1]
-        _build_packed_cache_slot_mapping_batch_kernel[(triton.cdiv(first.num_tokens, _SLOT_BLOCK_SIZE), len(batch))](
+        block_size, page_shift = _slot_launch_config(first.page_size, first.mask_all_padded_rows)
+        _build_packed_cache_slot_mapping_batch_kernel[(triton.cdiv(first.num_tokens, block_size), len(batch))](
             pointers,
             first.positions,
             first.query_start_loc,
@@ -286,6 +322,8 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
             PAGE_SIZE=first.page_size,
             COMPRESS_RATIO=first.compress_ratio,
             SLOTS_ARE_INT32=first.slots.dtype == torch.int32,
-            BLOCK_SIZE=_SLOT_BLOCK_SIZE,
+            MASK_ALL_PADDED_ROWS=first.mask_all_padded_rows,
+            PAGE_SHIFT=page_shift,
+            BLOCK_SIZE=block_size,
         )
     entries.clear()

@@ -11,7 +11,7 @@ moving cache or scheduler knowledge back into the model.
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -21,6 +21,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -54,6 +55,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
@@ -77,6 +79,9 @@ from vllm_ascend.worker.device_metadata import (
     get_device_metadata_submission,
     wait_for_device_metadata,
 )
+
+if TYPE_CHECKING:
+    from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
 
 V41_METADATA_BUFFER_SIZE = 1024
 
@@ -1113,6 +1118,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        parallel = getattr(vllm_config, "parallel_config", None)
+        self._use_native_slot_batch = (
+            self._supports_device_ops
+            and HAS_TRITON
+            and not self._uses_a5_packed_cache
+            and parallel is not None
+            and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+            and getattr(parallel, "decode_context_parallel_size", 1) == 1
+            and get_current_hardware_profile().supports(HardwareCapability.DSV41_NATIVE_SLOT_BATCH)
+        )
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -1406,6 +1421,68 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
         return req
 
+    def _queue_native_cache_slots(
+        self,
+        common,
+        req: AscendDSAV41Metadata,
+        slots: torch.Tensor,
+        coordinates: torch.Tensor,
+        flat_slots: torch.Tensor,
+        ratio: int,
+        groups: "list[PackedSlotGroup] | None",
+    ) -> bool:
+        # First implementation is replay-only, with an explicit CPU decode
+        # classification. Missing positions, unsupported layouts or dtypes
+        # retain the original eager coordinate conversion.
+        if not (
+            groups is not None
+            and self._use_native_slot_batch
+            and not self._device_metadata_in_graph
+            and req.causal
+            and req.num_prefills == 0
+            and req.num_decodes >= req.num_actual_reqs > 0
+            and req.cache_kind in {"swa", "long_kv", "index_k"}
+            and slots.device.type == "npu"
+            and req.positions is not None
+            and ratio in (1, 2)
+            and req.storage_block_size > 0
+        ):
+            return False
+
+        from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedCacheSlotMapping
+
+        positions, starts = req.positions, common.query_start_loc
+        tokens = req.num_input_tokens
+        if not (
+            slots.ndim == positions.ndim == starts.ndim == 1
+            and slots.numel() >= tokens
+            and positions.numel() >= tokens
+            and starts.numel() > req.num_actual_reqs
+            and coordinates.shape == (tokens, 2)
+            and flat_slots.shape == (tokens,)
+            and slots.device == positions.device == starts.device == coordinates.device == flat_slots.device
+        ):
+            return False
+
+        job = PackedCacheSlotMapping(
+            slots=slots,
+            positions=positions,
+            query_start_loc=starts,
+            num_tokens=tokens,
+            num_actual_reqs=req.num_actual_reqs,
+            num_actual_tokens=req.num_actual_tokens,
+            page_size=req.storage_block_size,
+            compress_ratio=ratio,
+            skip_update=False,
+            coordinates=coordinates,
+            flat_slots=flat_slots,
+            mask_all_padded_rows=False,
+        )
+        if job.batch_key() is None:
+            return False
+        groups.append((self, job))
+        return True
+
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
@@ -1469,6 +1546,18 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         coordinates_output=prepared_slots,
                         flat_output=prepared_flat_slots,
                     )
+                elif self._queue_native_cache_slots(
+                    common,
+                    req,
+                    active_slots,
+                    prepared_slots,
+                    prepared_flat_slots,
+                    req.compress_ratio if compressed else 1,
+                    kwargs.get("native_slot_groups"),
+                ):
+                    # Register the persistent views below; the runner will
+                    # populate them before the first consumer.
+                    pass
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
