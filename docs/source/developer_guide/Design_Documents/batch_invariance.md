@@ -69,6 +69,10 @@ the consumer has no injectable dependency.
   The indexer isolates live prefill requests. GBSA then packs their selected
   logical blocks and checks each CANN schedule before changing it. Replacing
   just GBSA cannot repair an earlier difference in index selection.
+- **An existing operator.** At a standalone HyperConnection boundary,
+  `ops/batch_invariant/hc.py` registers the existing FP32 reference
+  combine. It accepts the same strided injection logits and returns a
+  rounded residual before PLE. No copy of the operator is needed.
 - **Attention backend.** `vllm_ascend/attention/batch_invariant/qsa.py`
   binds the attention backend and stages both cache owners before cache
   planning. Keep the native page-size negotiation. Propagate graph and

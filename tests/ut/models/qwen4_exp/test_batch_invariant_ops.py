@@ -30,6 +30,28 @@ def config():
     )
 
 
+@pytest.mark.parametrize("with_injection", [False, True])
+def test_bi_hc_combine_preserves_streams_before_ple(monkeypatch, with_injection):
+    from vllm_ascend.ops.triton.qwen4_exp import hc
+
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    combine = bi.bind_batch_invariant("vllm_ascend.ops.batch_invariant.hc", combine=hc.hc_combine)["combine"]
+    assert combine is hc._fallback_hc_combine
+    rng = torch.Generator().manual_seed(26956)
+    residual = torch.randn(10, 4 * 32, generator=rng).bfloat16()
+    block = torch.randn(10, 32, generator=rng).bfloat16()
+    # HC injection is a strided slice of the merged projection. Keep it in logits form.
+    injection = torch.randn(10, 272, generator=rng).bfloat16()[:, 256:260] if with_injection else None
+    expected = []
+    for stream, value in enumerate(residual.float().chunk(4, dim=-1)):
+        scale = 1.0 if injection is None else 2 * torch.sigmoid(injection[:, stream : stream + 1].float() / 4)
+        expected.append((value + block.float() * scale).bfloat16())
+    solo = combine(residual, block, injection, 4)
+    assert torch.equal(solo.view(torch.int16), torch.cat(expected, dim=-1).view(torch.int16))
+    mixed = combine(residual.repeat(7, 1), block.repeat(7, 1), injection.repeat(7, 1) if with_injection else None, 4)
+    assert torch.equal(mixed.view(torch.int16), solo.repeat(7, 1).view(torch.int16))
+
+
 def test_disabled_keeps_native_without_import(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
     native = object()

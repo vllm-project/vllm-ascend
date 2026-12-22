@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 # CUDA glue functions are module globals, so replace them before importing the
 # model classes that instantiate GatedResidual.
 upstream_hc.grouped_gemma_rmsnorm = grouped_gemma_rmsnorm
-upstream_hc.hc_combine = hc_combine
+upstream_hc.hc_combine = bi.bind_batch_invariant("vllm_ascend.ops.batch_invariant.hc", combine=hc_combine)["combine"]
 upstream_hc.hc_combine_norm = hc_combine_norm
 upstream_hc.hc_gate_mix = hc_gate_mix
 upstream_hc.hc_silu = hc_silu
