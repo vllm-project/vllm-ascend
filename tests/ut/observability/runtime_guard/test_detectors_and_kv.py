@@ -1878,23 +1878,82 @@ def test_spec_acceptance_clamps_corrupt_accepted_count(tmp_path: Path, monkeypat
 
 
 def test_spec_acceptance_rejects_contradictory_thresholds(tmp_path: Path):
-    """low >= high (either axis) rejects the whole update, keeping defaults."""
+    """low >= high (either axis) rejects the whole section update atomically.
+
+    The cross-field gate runs in the base ``_apply_detector_section``
+    *before* the enabled flip, so a rejected update must not leave the
+    detector enabled with stale thresholds — a half-applied state is
+    impossible (Orla-see review on #24781).
+    """
     det = _spec_detector(tmp_path, window=4)
     assert det._low_threshold == 0.3 and det._high_threshold == 0.96
     assert det._len_low_threshold == 1.4 and det._len_high_threshold == 2.8
+    assert det.enabled is True
 
-    # Contradictory rate thresholds: update rejected, previous values kept.
-    det._apply_detector_values(lambda k, d: {"low_threshold": 0.9, "high_threshold": 0.5}.get(k, d))
+    # Start from disabled so the enable flip of a rejected update is
+    # observable.
+    det._apply_detector_section({"enabled": False})
+    assert det.enabled is False
+
+    # enabled=true + contradictory rate thresholds: rejected whole — the
+    # detector is NOT left enabled, and previous values are kept.
+    det._apply_detector_section({"enabled": True, "low_threshold": 0.9, "high_threshold": 0.5})
+    assert det.enabled is False
     assert det._low_threshold == 0.3 and det._high_threshold == 0.96
 
-    # Contradictory length thresholds: same rejection.
-    det._apply_detector_values(lambda k, d: {"len_low_threshold": 2.9, "len_high_threshold": 1.0}.get(k, d))
+    # Same for the length axis.
+    det._apply_detector_section({"enabled": True, "len_low_threshold": 2.9, "len_high_threshold": 1.0})
+    assert det.enabled is False
     assert det._len_low_threshold == 1.4 and det._len_high_threshold == 2.8
 
-    # A valid update still applies (and the rejected fields stay rejected).
-    det._apply_detector_values(lambda k, d: {"low_threshold": 0.2, "len_low_threshold": 1.0}.get(k, d))
+    # A valid update applies atomically: enable and values land together,
+    # omitted fields keep their previous values.
+    det._apply_detector_section({"enabled": True, "low_threshold": 0.2, "len_low_threshold": 1.0})
+    assert det.enabled is True
     assert det._low_threshold == 0.2 and det._len_low_threshold == 1.0
     assert det._high_threshold == 0.96 and det._len_high_threshold == 2.8
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_spec_acceptance_pp_fallback_is_not_cached(tmp_path: Path, monkeypatch):
+    """A failed PP resolution is step-local: the fallback is not cached.
+
+    Orla-see review on #24781: after one transient failure a non-last PP
+    rank must not be pinned to treat-as-last forever — only a successful
+    resolution lands (and pins) the real value.
+    """
+    import vllm_ascend.observability.runtime_guard.detector.spec_acceptance as spec_mod
+
+    class _Group:
+        def __init__(self, last: bool) -> None:
+            self.is_last_rank = last
+
+    calls: list[int] = []
+
+    def _flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("parallel state not ready")
+        return _Group(False)
+
+    monkeypatch.setattr(spec_mod, "get_pp_group", _flaky)
+    det = _spec_detector(tmp_path, window=4)
+
+    # First resolution fails: fallback True applies to this step only,
+    # and nothing is cached on the instance.
+    assert det._resolve_pp_is_last() is True
+    assert det._pp_is_last is None
+
+    # Second resolution succeeds: the real value lands and is pinned.
+    assert det._resolve_pp_is_last() is False
+    assert det._pp_is_last is False
+
+    # Once pinned, no further resolution attempts are made.
+    attempts = len(calls)
+    assert det._resolve_pp_is_last() is False
+    assert len(calls) == attempts
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()

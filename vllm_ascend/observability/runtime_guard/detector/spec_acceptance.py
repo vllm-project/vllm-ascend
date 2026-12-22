@@ -126,32 +126,52 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
         if runtime_config is not None:
             self.refresh_from_config()
 
-    def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
-        window = int(getter("window", self._window))
-        low = float(getter("low_threshold", self._low_threshold))
-        len_low = float(getter("len_low_threshold", self._len_low_threshold))
-        high = float(getter("high_threshold", self._high_threshold))
-        len_high = float(getter("len_high_threshold", self._len_high_threshold))
-        # Cross-field consistency: the two-sided alert requires low < high on
-        # both axes. Contradictory values (e.g. the thresholds written in the
-        # wrong order) make the low side fire on healthy traffic and the high
-        # side never — reject the whole update and keep the previous values
-        # rather than silently running an inverted detector.
+    def _validate_detector_update(self, section: dict[str, Any]) -> bool:
+        """Pre-apply gate: reject the whole update before the enabled flip.
+
+        The cross-field check runs in the base ``_apply_detector_section``
+        *before* ``enabled`` is committed, so a contradictory-thresholds
+        update (e.g. ``enabled: true`` with ``low >= high``) is refused
+        atomically — the detector keeps its previous enabled state and
+        previous thresholds instead of a half-applied ``enabled + stale
+        thresholds`` state (Orla-see review on #24781). Values are checked
+        against the *effective* result (new value or the current one when
+        the field is omitted), matching what ``_apply_detector_values``
+        would commit.
+        """
+        try:
+            low = float(section.get("low_threshold", self._low_threshold))
+            len_low = float(section.get("len_low_threshold", self._len_low_threshold))
+            high = float(section.get("high_threshold", self._high_threshold))
+            len_high = float(section.get("len_high_threshold", self._len_high_threshold))
+        except (TypeError, ValueError):
+            logger.error(
+                "[runtime_guard: spec_acceptance] non-numeric thresholds in update; "
+                "keeping previous enabled state and values"
+            )
+            return False
         if low >= high or len_low >= len_high:
             logger.error(
                 "[runtime_guard: spec_acceptance] contradictory thresholds "
-                "(low=(%s, %s) must be below high=(%s, %s)); keeping previous values",
+                "(low=(%s, %s) must be below high=(%s, %s)); "
+                "keeping previous enabled state and values",
                 low,
                 len_low,
                 high,
                 len_high,
             )
-            return
-        self._window = window
-        self._low_threshold = low
-        self._len_low_threshold = len_low
-        self._high_threshold = high
-        self._len_high_threshold = len_high
+            return False
+        return True
+
+    def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
+        # Cross-field consistency was enforced by _validate_detector_update
+        # before the enabled flip (atomic rejection, Orla-see review on
+        # #24781); commit the values unconditionally here.
+        self._window = int(getter("window", self._window))
+        self._low_threshold = float(getter("low_threshold", self._low_threshold))
+        self._len_low_threshold = float(getter("len_low_threshold", self._len_low_threshold))
+        self._high_threshold = float(getter("high_threshold", self._high_threshold))
+        self._len_high_threshold = float(getter("len_high_threshold", self._len_high_threshold))
 
     def clear_finished(self, req_id: str) -> None:
         self._history.pop(req_id, None)
@@ -161,18 +181,21 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
         self._history.clear()
         self._short_log_ts.clear()
 
-    def _resolve_pp_is_last(self) -> None:
+    def _resolve_pp_is_last(self) -> bool:
         """Resolve the PP gate once per step, not once per request.
 
-        Minor 1 (#24781): a failed resolution is not cached (a later
-        parallel-state init must still land the real value), but it is
-        retried at most once per step here — never once per request — and
-        warned about exactly once.
+        Minor 1 (#24781) / Orla-see review: only a *successful* resolution
+        is cached (PP rank is static for the process lifetime). A failed
+        resolution is NOT cached — the treat-as-last fallback applies to
+        this step only and is retried on the next step, so a transient
+        failure can never pin a non-last PP rank into emitting incidents
+        it should skip; it is warned about exactly once.
         """
         if self._pp_is_last is not None:
-            return
+            return self._pp_is_last
         try:
             self._pp_is_last = bool(get_pp_group().is_last_rank)
+            return self._pp_is_last
         except (AttributeError, AssertionError, RuntimeError) as exc:
             # Sparkheart review on #24781: narrow the rollback to the
             # "parallel state not ready" family (vllm parallel_state raises
@@ -181,11 +204,12 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
             # the manager soft-fail instead of being disguised as a rollback.
             logger.warning_once(
                 "[runtime_guard: spec_acceptance] parallel state unavailable "
-                "(%s: %s); treating this rank as last (retried each step until resolved)",
+                "(%s: %s); treating this rank as last for this step "
+                "(retried each step until resolved)",
                 type(exc).__name__,
                 exc,
             )
-            self._pp_is_last = True
+            return True
 
     def check_all(
         self,
@@ -215,7 +239,11 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
                     "[runtime_guard: spec short] skip: detector.spec_acceptance.enabled=false in live runtime config"
                 )
             return []
-        self._resolve_pp_is_last()
+        # PP gate once per step: a non-last rank skips the whole batch (each
+        # request would be skipped in check_one anyway). A failed resolution
+        # falls back to "treat as last" for this step, so detection proceeds.
+        if not self._resolve_pp_is_last():
+            return []
         # Spec check needs speculative decoding (MTP / Eagle / …).
         if getattr(runner, "speculative_config", None) is None:
             if runner_tp_rank(runner) == 0:
@@ -303,24 +331,12 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
             return None
         # Defensive: direct callers / UT shells may run without initialized
         # parallel state. Failure to resolve the PP group treats this rank as
-        # last (proceed), mirroring rank_gate's runner_tp_rank fallback. The
-        # PP rank is static for the process lifetime, so the resolved value
-        # is cached on the instance; a failure is NOT cached, but resolution
-        # happens once per step in check_all (Minor 1, #24781) — direct
-        # callers hitting this path pay at most one exception per call.
-        pp_is_last = self._pp_is_last
-        if pp_is_last is None:
-            try:
-                pp_is_last = bool(get_pp_group().is_last_rank)
-                self._pp_is_last = pp_is_last
-            except (AttributeError, AssertionError, RuntimeError) as exc:
-                logger.warning_once(
-                    "[runtime_guard: spec_acceptance] parallel state unavailable (%s: %s); treating this rank as last",
-                    type(exc).__name__,
-                    exc,
-                )
-                pp_is_last = True
-        if not pp_is_last:
+        # last (proceed) for this call only, mirroring rank_gate's
+        # runner_tp_rank fallback; the fallback is not cached, so a later
+        # parallel-state init still lands the real value (Orla-see review on
+        # #24781). Direct callers hitting this path pay at most one exception
+        # per call.
+        if not self._resolve_pp_is_last():
             return None
         runner = self._runner
         log_leader = runner_tp_rank(runner) == 0
