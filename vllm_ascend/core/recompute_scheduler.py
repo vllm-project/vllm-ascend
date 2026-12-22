@@ -603,6 +603,15 @@ class RecomputeScheduler(Scheduler):
                     skip_request(request_queue)
                     continue
 
+                if (
+                    not vllm_version_is("0.35.0")
+                    and request_queue is self.kv_holding_waiting
+                    and not self._holds_kv_blocks(request)
+                ):
+                    # A failed remote load freed its entire prefix. Drain real KV holders first.
+                    self.waiting.prepend_request(request_queue.pop_request())
+                    continue
+
                 if request.num_stale_output_tokens > 0 and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.

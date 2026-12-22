@@ -150,9 +150,17 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         return [*self.kv_holding_waiting, *self.waiting]
 
     def _refresh_blocked_waiting_requests(self) -> None:
+        released: list[Request] = []
         for request in self._waiting_requests_in_schedule_order():
             if self._is_blocked_waiting_status(request.status):
+                was_loading = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
                 self._handle_blocked_waiting_request(request)
+                if was_loading and not vllm_version_is("0.35.0") and not self._holds_kv_blocks(request):
+                    released.append(request)
+        # Balance and prefetch see the queues before schedule() can reclassify failed loads.
+        if released:
+            self.kv_holding_waiting.remove_requests(released)
+            self.waiting.prepend_requests(released)
 
     def _run_lb_kv_prefetch(self) -> set[str]:
         if self.connector is None or not self._lb_kv_prefetch_enabled:
@@ -806,6 +814,15 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             request_id,
                         )
                     skip_request(request_queue)
+                    continue
+
+                if (
+                    not vllm_version_is("0.35.0")
+                    and request_queue is self.kv_holding_waiting
+                    and not self._holds_kv_blocks(request)
+                ):
+                    # A failed remote load freed its entire prefix. Drain real KV holders first.
+                    self.waiting.prepend_request(request_queue.pop_request())
                     continue
 
                 if self._has_pending_deliverable_output(request):
