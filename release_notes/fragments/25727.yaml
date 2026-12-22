@@ -1,4 +1,0 @@
-pr: 25727
-entries:
-  - category: feature
-    text: DeepSeek V4.1 on Ascend 950 now uses vLLM block-outermost KV cache planning for FlashMLA and for native MLA with VLLM_KV_CACHE_LAYOUT=BLHNC. With --block-size 128, main KV and indexer pages span 128 tokens and sliding-window pages span 32 tokens.
