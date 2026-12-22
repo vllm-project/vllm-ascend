@@ -636,3 +636,28 @@ def test_apply_ascend_log_level_honours_explicit_vllm_override(monkeypatch):
     assert vllm_child.level == logging.DEBUG
     # Lowered too, otherwise the handler would drop the DEBUG records.
     assert vllm_handler.level == logging.DEBUG
+
+
+def test_console_setup_installs_own_handler_next_to_foreign_one(monkeypatch):
+    import vllm_ascend.logger as logger_module
+
+    ascend_logger = logging.getLogger("vllm_ascend")
+    foreign = logging.StreamHandler()
+    monkeypatch.setattr(ascend_logger, "handlers", [foreign])
+    monkeypatch.setattr(ascend_logger, "propagate", ascend_logger.propagate)
+    monkeypatch.setattr(ascend_logger, "level", ascend_logger.level)
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
+
+    logger_module.configure_ascend_logging()
+    ours = [h for h in ascend_logger.handlers if isinstance(h, logger_module.AscendConsoleHandler)]
+    try:
+        # A handler from another component is not "already configured".
+        assert len(ours) == 1
+        assert foreign in ascend_logger.handlers
+
+        logger_module.configure_ascend_logging()
+        assert [h for h in ascend_logger.handlers if isinstance(h, logger_module.AscendConsoleHandler)] == ours
+    finally:
+        for handler in ours:
+            ascend_logger.removeHandler(handler)
+            handler.close()

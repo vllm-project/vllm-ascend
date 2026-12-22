@@ -171,7 +171,7 @@ def _use_color() -> bool:
     """Determine if colored output should be used."""
     if envs.NO_COLOR or envs.VLLM_LOGGING_COLOR == "0":
         return False
-    if envs.VLLM_LOGGING_COLOR == "1":
+    if envs.VLLM_LOGGING_COLOR == "1" or getattr(envs, "FORCE_COLOR", False):
         return True
     if envs.VLLM_LOGGING_STREAM == "ext://sys.stdout":
         return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
@@ -306,6 +306,15 @@ _file_logging_dir = ""
 _file_handler: logging.Handler | None = None
 
 
+class AscendConsoleHandler(logging.StreamHandler):
+    """Marks the console handler ``configure_ascend_logging`` installs.
+
+    Lets the setup recognise its own handler (and skip a second install)
+    without mistaking a handler another component attached to ``vllm_ascend``
+    for "already configured".
+    """
+
+
 def _setup_file_logging(log_dir: str) -> logging.Handler:
     file_handler = RotatingAscendFileHandler(log_dir)
     log_level = logging.INFO
@@ -372,7 +381,7 @@ def configure_ascend_logging() -> None:
     This approach is safe for upstream tests and multiprocessing.
     """
     ascend_logger = logging.getLogger("vllm_ascend")
-    if any(handler is not _file_handler for handler in ascend_logger.handlers):
+    if any(isinstance(handler, AscendConsoleHandler) for handler in ascend_logger.handlers):
         return
 
     # Parse stream parameter
@@ -383,7 +392,7 @@ def configure_ascend_logging() -> None:
     else:
         stream = sys.stderr
 
-    handler = logging.StreamHandler(stream)
+    handler = AscendConsoleHandler(stream)
     handler.setLevel(envs.VLLM_LOGGING_LEVEL)
 
     if _use_color():
