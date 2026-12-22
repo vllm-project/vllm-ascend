@@ -224,7 +224,13 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         weight = getattr(self.layer, "weight", None)
         if weight is None or weight.device != x.device:
             return None
-        if not self._can_fuse(x) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
+        metadata = self._get_attention_metadata()
+        if metadata is None or getattr(metadata, "num_spec_decodes", 0) != 0:
+            return None
+        batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
+        if batch is not None and (batch.is_dummy or not batch.is_prefilling_np.all()):
+            return None
+        if not self._can_fuse(x, metadata=metadata) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
             return None
         if isinstance(token_indices, torch.Tensor):
             if token_indices.ndim != 1 or token_indices.dtype not in (torch.int32, torch.int64):
@@ -238,24 +244,21 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return None
         return self._run_fused(x if token_indices is None else x[token_indices])
 
-    def _can_fuse(self, x: torch.Tensor) -> bool:
+    def _get_attention_metadata(self):
+        if not is_forward_context_available():
+            return None
+        metadata = get_forward_context().attn_metadata
+        return metadata.get(self.attention_layer_name) if isinstance(metadata, dict) else metadata
+
+    def _can_fuse(self, x: torch.Tensor, *, metadata=None) -> bool:
         if self._static_reason is not None:
             return False
-        if not is_forward_context_available():
-            return False
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, dict):
-            metadata = metadata.get(self.attention_layer_name)
+        if metadata is None:
+            metadata = self._get_attention_metadata()
         # Missing metadata includes dummy/profile runs. Decode and mixed
         # batches stay on the existing path, including FULL_DECODE_ONLY capture.
         if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
             return False
-        if self._pcp_group is not None:
-            if getattr(metadata, "num_spec_decodes", 0) != 0:
-                return False
-            batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
-            if batch is not None and (batch.is_dummy or not batch.is_prefilling_np.all()):
-                return False
         if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[0] == 0:
             return False
         if not self.MIN_K <= x.shape[1] < self.MAX_K:
