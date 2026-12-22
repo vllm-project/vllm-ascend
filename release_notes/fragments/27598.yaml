@@ -1,0 +1,9 @@
+pr: 27598
+entries:
+  - category: feature
+    text: >-
+      MooncakeConnectorV2 can convert SFA KV caches during layerwise Push
+      or Pull. Set `kv_connector_extra_config.kv_transform` to
+      `c8_to_tq4`, `bf16_to_tq4` or `bf16_to_c8` on both peers and
+      configure their corresponding cache formats. This requires
+      device-resident caches, matching kernel block sizes and PCP=DCP=1.
