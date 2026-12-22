@@ -175,6 +175,8 @@ def make_attention_cache_case(packed):
             block_size=2,
             num_kv_heads=1,
             head_size=packed_dim if packed else sum(dims),
+            kv_lora_rank=dims[0],
+            qk_rope_head_dim=dims[1],
             dtype=torch.int8 if packed else torch.bfloat16,
             cache_sparse_sfa_c8=packed,
         )

@@ -701,19 +701,14 @@ def _get_layer_kv_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCac
     }
 
 
-def _get_attention_kv_cache_dims(
-    layer_name: str,
-    kv_cache_spec: AttentionSpec,
-) -> tuple[int, int]:
+def _get_attention_kv_cache_dims(kv_cache_spec: AttentionSpec) -> tuple[int, int]:
     if isinstance(kv_cache_spec, AscendMLAAttentionSpec):
-        attn_layers = get_layers_from_vllm_config(get_current_vllm_config(), AttentionLayerBase, [layer_name])
-        attn_layer = attn_layers[layer_name]
-        if not isinstance(attn_layer, MLAAttention):
-            raise TypeError(f"Expected an MLAAttention layer for {layer_name}, got {type(attn_layer).__name__}.")
-        return attn_layer.kv_lora_rank, attn_layer.qk_rope_head_dim
+        # Quantized MLA can reserve more storage than the two logical widths.
+        if kv_cache_spec.kv_lora_rank is None or kv_cache_spec.qk_rope_head_dim is None:
+            raise ValueError("Split MLA KV cache requires kv_lora_rank and qk_rope_head_dim on AscendMLAAttentionSpec.")
+        return kv_cache_spec.kv_lora_rank, kv_cache_spec.qk_rope_head_dim
 
-    head_size_v = getattr(kv_cache_spec, "head_size_v", kv_cache_spec.head_size)
-    return kv_cache_spec.head_size, head_size_v
+    return kv_cache_spec.head_size, kv_cache_spec.head_size_v
 
 
 def _reshape_combined_mla_kv_cache(
@@ -1230,7 +1225,7 @@ def _allocate_kv_cache(
                 layer_spec = layer_kv_cache_spec[layer_name]
                 if not getattr(layer_spec, "store_on_host", False):
                     raise ValueError("Sparse KV offload cannot share a cache allocation with device-resident layers")
-                k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
+                k_dim, v_dim = _get_attention_kv_cache_dims(layer_spec)
                 k_factor, v_factor = calc_split_factor([k_dim, v_dim])
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
                 kv_cache_raw_tensors[layer_name] = allocate_kv_cache_tensors_for_sparse_kv_offload(
@@ -1281,7 +1276,7 @@ def _allocate_kv_cache(
                         f"Sparse Attention backend for {layer_name} requires "
                         "unpadded FullAttention pages for contiguous K/V cache."
                     )
-                k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
+                k_dim, v_dim = _get_attention_kv_cache_dims(layer_spec)
                 if enable_fa_quant(vllm_config):
                     k_factor, v_factor = vllm_config.quant_config.get_kv_quant_split_factor(layer_name, [k_dim, v_dim])
                 else:
@@ -1292,7 +1287,7 @@ def _allocate_kv_cache(
                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
         else:
-            k_dim, v_dim = _get_attention_kv_cache_dims(example_layer_name, example_spec)
+            k_dim, v_dim = _get_attention_kv_cache_dims(example_spec)
             if enable_fa_quant(vllm_config):
                 k_factor, v_factor = vllm_config.quant_config.get_kv_quant_split_factor(
                     example_layer_name, [k_dim, v_dim]
@@ -2037,7 +2032,7 @@ def _reshape_kv_cache_v2(
                     kernel_block_size,
                     kv_cache_spec.num_kv_heads,
                 )
-                nope_dim, rope_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
+                nope_dim, rope_dim = _get_attention_kv_cache_dims(kv_cache_spec)
                 fused_dim = nope_dim + rope_dim
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
@@ -2114,21 +2109,21 @@ def _reshape_kv_cache_v2(
                 kv_cache_spec.head_size,
                 (getattr(kv_cache_spec, "cache_dtype_str", None) or "auto") if is_draft else cache_dtype,
             )
-            packed_sfa_main_cache = enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec)
+            if enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec):
+                # Packed SFA stores a single row per token, with no separate RoPE view.
+                if not isinstance(raw_cache, torch.Tensor):
+                    raise ValueError("Packed SFA requires one raw tensor per layer.")
+                kv_caches[layer_name] = (raw_cache.view(kv_cache_spec.dtype).view(kv_cache_shape),)
+                continue
+
             if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
                 num_blocks_, block_size_, num_kv_heads, _ = kv_cache_shape
-                k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
+                k_dim, v_dim = _get_attention_kv_cache_dims(kv_cache_spec)
                 k_shape: tuple[int, ...] = (num_blocks_, block_size_, num_kv_heads, k_dim)
-                if packed_sfa_main_cache:
-                    k_shape = (num_blocks_, block_size_, num_kv_heads, kv_cache_spec.head_size)
-                    v_dim = 0
                 v_shape: tuple[int, ...] = (num_blocks_, block_size_, num_kv_heads, v_dim)
             else:
                 k_shape = kv_cache_shape[1:]
-                v_shape = (
-                    *kv_cache_shape[1:-1],
-                    getattr(kv_cache_spec, "head_size_v", kv_cache_spec.head_size),
-                )
+                v_shape = (*kv_cache_shape[1:-1], kv_cache_spec.head_size_v)
 
             k_dtype = v_dtype = kv_cache_spec.dtype
             if (
@@ -2142,13 +2137,7 @@ def _reshape_kv_cache_v2(
                     vllm_config.model_config,
                 )
 
-            if packed_sfa_main_cache:
-                raw_k_tensor = raw_cache
-                # Allocation and the layer's reader/writer share this spec.
-                k_dtype = kv_cache_spec.dtype
-                k_cache = raw_k_tensor.view(k_dtype).view(k_shape)
-                kv_caches[layer_name] = (k_cache,)
-            elif isinstance(raw_cache, tuple):
+            if isinstance(raw_cache, tuple):
                 raw_k_tensor, raw_v_tensor = raw_cache
                 k_cache = raw_k_tensor.view(k_dtype).view(k_shape)
                 v_cache = raw_v_tensor.view(v_dtype).view(v_shape)
