@@ -359,7 +359,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63000-63099
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
     export VLLM_USE_V2_MODEL_RUNNER=1
@@ -418,7 +417,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63100-63199
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
     export VLLM_USE_V2_MODEL_RUNNER=1
