@@ -16,19 +16,29 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from fnmatch import fnmatchcase
+
 import torch
+from vllm.config import ModelConfig
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.model_loader.reload.direct import reloads_directly
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.distributed.parallel_state import get_mlp_tp_group, get_otp_group
 from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
 
-from .methods import AscendAttentionScheme, AscendLinearScheme, AscendMoEScheme, is_mx_quant_type
+from .methods import (
+    AscendAttentionScheme,
+    AscendLinearScheme,
+    AscendMoEScheme,
+    AscendW8A8MXFP8DynamicLinearMethod,
+    is_mx_quant_type,
+)
 from .methods.base import PreparedLinearInput
 
 # vLLM's typed parameter classes take these through their constructor and expose
@@ -69,6 +79,38 @@ def _make_mx_scale_weight_loader(
         return weight_loader(param, loaded_weight)
 
     return mx_scale_weight_loader
+
+
+def validate_quantized_weight_reload(model: torch.nn.Module, model_config: ModelConfig, *, is_draft: bool) -> None:
+    """Reject unsafe parameter preservation before direct reload changes tensor views.
+
+    A checkpoint view cannot undo physical packing. If the trainer omits a
+    preserved parameter, post-load processing would repack its runtime bytes.
+    """
+    if not reloads_directly(model):
+        return
+    patterns = model_config.sleep_preserve_parameter_names
+    if not patterns:
+        return
+
+    # Match registered names, including aliases, just as direct reload does.
+    for name, _ in model.named_parameters(remove_duplicate=False):
+        prefix, _, param = name.rpartition(".")
+        if param not in ("weight", "weight_scale"):
+            continue
+        full_name = f"draft.{name}" if is_draft else name
+        if not any(fnmatchcase(full_name, pattern) for pattern in patterns):
+            continue
+        layer = model.get_submodule(prefix)
+        method = getattr(layer, "quant_method", None)
+        scheme = method.quant_method if isinstance(method, AscendLinearMethod) else method
+        if not isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
+            continue
+        if not scheme.can_preserve_for_direct_reload(layer, param):
+            raise ValueError(
+                f"Direct reload cannot preserve MXFP8 parameter {full_name!r}. "
+                "Remove it from sleep_preserve_parameter_names and resend both weight and weight_scale."
+            )
 
 
 class AscendLinearMethod(LinearMethodBase):
