@@ -133,6 +133,9 @@
 /vllm_ascend/distributed/parallel_state.py @zzzzwwjj
 /vllm_ascend/distributed/utils.py @zzzzwwjj
 
+# hisparse
+/vllm_ascend/hisparse @weiguihua2 @zhenwenqi2024
+
 # lora
 /vllm_ascend/lora @paulyu12 @voidvelocity
 
