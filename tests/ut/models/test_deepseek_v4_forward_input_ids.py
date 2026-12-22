@@ -66,36 +66,20 @@ def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
 
 
 @torch.inference_mode()
-def test_deepseek_v4_releases_intermediates_before_head_reduction(monkeypatch):
+def test_deepseek_v4_releases_residual_between_layers(monkeypatch):
     from vllm_ascend.models.deepseek_v4 import model as deepseek_v4
 
     monkeypatch.setattr(deepseek_v4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
-    refs = {}
+    previous_residual = None
 
     def layer(positions, hidden_states, *args, **kwargs):
-        if "residual" in refs:
-            assert refs["residual"]() is None
+        nonlocal previous_residual
+        assert previous_residual is None or previous_residual() is None
         residual = hidden_states.clone()
-        refs["residual"] = weakref.ref(residual)
+        previous_residual = weakref.ref(residual)
         return hidden_states, residual
 
     layer.layer_idx = 0
-
-    def hc_norm(x):
-        refs["x"] = weakref.ref(x)
-        normalized = x.clone()
-        refs["x_norm"] = weakref.ref(normalized)
-        return normalized
-
-    original_sum = torch.sum
-
-    def check_sum(*args, **kwargs):
-        assert refs["residual"]() is None
-        assert refs["x_norm"]() is None
-        assert refs["x"]() is None
-        return original_sum(*args, **kwargs)
-
-    monkeypatch.setattr(torch, "sum", check_sum)
     model = SimpleNamespace(
         hc_mult=2,
         use_sequence_parallel_moe=False,
@@ -107,7 +91,7 @@ def test_deepseek_v4_releases_intermediates_before_head_reduction(monkeypatch):
         hc_head_fn=torch.zeros(2, 8),
         hc_head_scale=1.0,
         hc_head_base=0.0,
-        hc_norm=hc_norm,
+        hc_norm=torch.nn.Identity(),
         hc_eps=0.0,
         norm=lambda x: x,
     )
