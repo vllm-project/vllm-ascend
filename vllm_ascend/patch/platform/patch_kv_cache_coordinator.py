@@ -8,8 +8,7 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
-
-from vllm_ascend.core.single_type_kv_cache_manager import AscendDFlashSlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
@@ -32,14 +31,16 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
         self, block_hashes: list[BlockHash], max_cache_hit_length: int, num_request_tokens: int | None = None
     ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
         blocks, hits = super().find_longest_cache_hit_per_group(block_hashes, max_cache_hit_length, num_request_tokens)
-        if not self.enable_partial_hash_hits:
+        if not self.enable_partial_hash_hits or DFlashSlidingWindowManager.supports_fine_grained_hash_lookup:
             return blocks, hits
         # A connector may skip blocks shared by a local hit. A shorter
         # DFlash hit would then leave the end of its shared block stale.
         # Reconcile locally instead of assuming the connector fills it.
         full = self.full_attention_group_id
         if full is not None and any(
-            hit < hits[full] and isinstance(manager, AscendDFlashSlidingWindowManager)
+            hit < hits[full]
+            and isinstance(manager, DFlashSlidingWindowManager)
+            and manager.supports_fine_grained_hash_lookup
             for hit, manager in zip(hits, self.single_type_managers)
         ):
             blocks, common, _ = self.find_longest_cache_hit(block_hashes, max_cache_hit_length, num_request_tokens)

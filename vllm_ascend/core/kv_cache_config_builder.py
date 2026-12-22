@@ -16,6 +16,8 @@ from typing import cast
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block as _upstream_pool_bytes_per_block,
@@ -23,7 +25,7 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.kv_cache_utils import BlockHashList, KVCacheBlock, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -32,7 +34,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
     MLAAttentionSpec,
+    get_reusable_prefix_length,
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
@@ -51,7 +55,6 @@ from vllm_ascend.core.kv_cache_interface import (
     get_shared_backing_layers,
     may_override_num_blocks,
 )
-from vllm_ascend.core.single_type_kv_cache_manager import AscendDFlashSlidingWindowManager
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
@@ -252,8 +255,21 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
-            elif speculative is not None and speculative.method == "dflash":
-                groups = _enable_dflash_prefix_hits(vllm_config, groups)
+            elif (
+                speculative is not None
+                and speculative.method == "dflash"
+                and not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup
+                and vllm_config.cache_config.prefix_match_unit == 64
+                and vllm_config.cache_config.enable_prefix_caching
+                and vllm_config.parallel_config.decode_context_parallel_size == 1
+                and any(is_mamba_prefix_caching_group(group) for group in groups)
+            ):
+                # Keep native groups, page sizes and the draft's window parameters.
+                for group in groups:
+                    if group.manager_cls is not DFlashSlidingWindowManager or not group.prefix_cacheable:
+                        continue
+                    if group.block_size > vllm_config.cache_config.prefix_match_unit:
+                        group.manager_config = replace(group.manager_config, manager_cls=_DFlashPrefixManager)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -450,25 +466,68 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
     return groups
 
 
-def _enable_dflash_prefix_hits(config: VllmConfig, groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
-    """Opt in after page unification, without changing the planner's groups."""
-    cache = config.cache_config
-    unit = cache.prefix_match_unit
-    if (
-        DFlashSlidingWindowManager.supports_fine_grained_hash_lookup
-        or unit != 64
-        or not cache.enable_prefix_caching
-        or config.parallel_config.decode_context_parallel_size != 1
-        or not any(is_mamba_prefix_caching_group(group) for group in groups)
-    ):
-        return groups
+class _DFlashPrefixManager(DFlashSlidingWindowManager):
+    """Keep DFlash allocation and eviction. Only the readable suffix needs a dense lookup."""
 
-    return [
-        replace(group, manager_config=replace(group.manager_config, manager_cls=AscendDFlashSlidingWindowManager))
-        if group.manager_cls is DFlashSlidingWindowManager and group.prefix_cacheable and group.block_size > unit
-        else group
-        for group in groups
-    ]
+    supports_fine_grained_hash_lookup = True
+
+    def cache_blocks(self, request, num_tokens, retention_interval=None, *, replay_boundaries):
+        pool = self.block_pool
+        unit = pool.hash_block_size
+        tail = min(
+            get_reusable_prefix_length(request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit),
+            len(request.block_hashes) * unit,
+        )
+        # Sparse retention needs both the partial tail and the whole-block
+        # fallback when another group lacks the corresponding checkpoint.
+        if retention_interval is not None and self.cache_hit_alignment_tokens == unit:
+            replay_boundaries = (*replay_boundaries, tail)
+            replay_boundaries += tuple(round_down(b, self.scheduler_block_size) for b in replay_boundaries)
+        super().cache_blocks(request, num_tokens, retention_interval, replay_boundaries=replay_boundaries)
+        if self.cache_hit_alignment_tokens != unit or tail > num_tokens or tail % self.block_size == 0:
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        index = tail // self.block_size
+        if index < len(blocks):
+            pool.cache_partial_block(request, blocks[index], tail, self.kv_cache_group_id, self.block_size)
+
+    def _has_partial_local_hit(self, new_computed_blocks, num_local_computed_tokens):
+        # A skipped tail has no source for copy-on-write.
+        return (
+            super()._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens)
+            and not new_computed_blocks[-1].is_null
+        )
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        lookup = (kv_cache_group_ids, block_pool, block_size, manager_config, alignment_tokens)
+        if alignment_tokens >= block_size:
+            return super().find_longest_cache_hit(block_hashes, max_length, *lookup, dcp_world_size, num_request_tokens)
+
+        # The request end fixes the draft window even if another group
+        # shortens the candidate. A longer cached tail can cover that candidate.
+        assert dcp_world_size == 1 and alignment_tokens == block_pool.hash_block_size
+        length = max_length if num_request_tokens is None else num_request_tokens
+        limit = min(round_down(max_length, alignment_tokens), len(block_hashes) * alignment_tokens)
+        end = cdiv(limit, block_size)
+        first = min(end, max(0, length - cls.sliding_window_reach(manager_config)) // block_size)
+        stride = block_size // alignment_tokens
+        blocks, hit = FullAttentionManager.find_longest_cache_hit(
+            block_hashes[first * stride : end * stride], (end - first) * block_size, *lookup
+        )
+        tables = tuple([block_pool.null_block] * first + group for group in blocks)
+        return tables, min(limit, first * block_size + hit)
 
 
 def _annotate_dspark_groups(groups, layer_configs):

@@ -718,12 +718,26 @@ class TestDFlashPrefixCache(TestCase):
             self.request, self.pool.get_new_blocks(1)[0], 5952, self.draft.kv_cache_group_id, DFLASH_BLOCK_SIZE
         )
         self.assertEqual(self._lookup(), ([], 0))
+        # A longer request moves the window past the missing block.
+        blocks, hit = self._lookup(limit=5952, length=9000)
+        self.assertEqual(hit, 5952)
+        self.assertEqual([block.is_null for block in blocks], [True, False])
         blocks, hit = self._lookup(limit=5952, length=16000)
         self.assertEqual(hit, 5952)
         self.assertEqual(blocks, [self.pool.null_block] * 2)
         self.draft.add_local_computed_blocks("long", blocks, hit, 0)
         self.assertEqual(self.draft.allocate_new_blocks("long", 16000, 16000), self.draft.req_to_blocks["long"][2:])
         self.assertTrue(self.draft.req_to_blocks["long"][1].is_null)
+
+    def test_long_prefill_releases_old_draft_pages(self):
+        self._init_cache()
+        draft = self.draft
+        for end in range(8192, 32769, 8192):
+            draft.remove_skipped_blocks("long", end - 8192)
+            draft.allocate_new_blocks("long", end, end)
+        draft.remove_skipped_blocks("long", 32768)
+        blocks = draft.req_to_blocks["long"]
+        self.assertEqual([i for i, block in enumerate(blocks) if not block.is_null], [6, 7])
 
     def test_connector_reconciles_shorter_draft_tail(self):
         self._init_cache()
