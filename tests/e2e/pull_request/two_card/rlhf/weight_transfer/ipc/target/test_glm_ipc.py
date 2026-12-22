@@ -9,7 +9,7 @@ from transformers import AutoModelForCausalLM, Glm5NextTextConfig, Glm5NextTextM
 from vllm import envs
 
 from tests.e2e.common.rlhf.weight_transfer.case import (
-    GLM_CASES,
+    GLM51_CASE,
     WeightUpdateModelCase,
     pytest_model_cases,
 )
@@ -62,7 +62,7 @@ def _glm53_flash_checkpoint_name(name: str) -> str:
 
 
 GLM_IPC_CASES = (
-    *GLM_CASES,
+    GLM51_CASE,
     WeightUpdateModelCase(
         id="glm-5.3-flash-kda-sfa-mhc",
         # ModelScope's zai-org mirror lacks the tokenizer files.
@@ -95,6 +95,14 @@ GLM_IPC_CASES = (
 )
 
 
-@pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=GLM_IPC_CASES))
-def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool):
-    run_npu_ipc_weight_transfer_transaction(case, packed)
+@pytest.mark.parametrize(
+    ("case", "packed", "reload_mode"),
+    pytest_model_cases(
+        backend="npu_ipc",
+        model_cases=GLM_IPC_CASES,
+        packed_modes=(False,),
+        reload_modes=(None,),
+    ),
+)
+def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str | None):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)

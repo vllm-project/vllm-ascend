@@ -9,6 +9,7 @@ import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import product
 from typing import TYPE_CHECKING, Any
 
 from vllm import envs
@@ -59,8 +60,6 @@ class WeightUpdateModelCase:
     )
     extra_param_builder: Callable[[Any], list[tuple[str, tuple[int, ...], Any]]] | None = None
     image_prompt: bool = False
-    # One representative model covers both backends and packing modes.
-    full_transfer_matrix: bool = False
     skip_reason: str | None = None
     """Why neither lane can carry this case yet.
 
@@ -139,7 +138,6 @@ STEP5_CASE = WeightUpdateModelCase(
 QWEN35_CASE = WeightUpdateModelCase(
     id="qwen3.5-35b-a3b-moe-layout",
     model="Qwen/Qwen3.5-35B-A3B",
-    full_transfer_matrix=True,
     hf_overrides={
         "architectures": ["Qwen3_5MoeForCausalLM"],
         "text_config": {
@@ -160,9 +158,6 @@ QWEN35_CASE = WeightUpdateModelCase(
 )
 
 
-QWEN_CASES = (QWEN35_CASE,)
-
-
 def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Payload source for Qwen3.8-Flash-Next with initialized PLE hash buffers."""
     # Imported lazily: ``weight_source`` imports this module.
@@ -171,8 +166,6 @@ def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> 
     return Qwen38WeightSource(case, device)
 
 
-# Keep Qwen3.8-Flash-Next separate from ``QWEN_CASES``: it currently exercises
-# unpacked TP2 IPC only and is not part of the HCCL / direct-reload Qwen matrix.
 QWEN38_CASE = WeightUpdateModelCase(
     id="qwen3.8-flash-next-4layers-small-ple-mrope-head128",
     model="Qwen/Qwen3.8-Flash-Next",
@@ -250,9 +243,6 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
 )
 
 
-DEEPSEEK_CASES = (DEEPSEEK_V4_CASE,)
-
-
 def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Payload source for DeepSeek-V4.1, which has no Transformers meta model."""
     # Imported lazily: ``weight_source`` imports this module, and the header
@@ -272,8 +262,6 @@ def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.devic
 # configuration the OOM and the stale-rows bug were reported for: the lookup reads
 # the registered host range, so the layerwise reload must keep the table out of the
 # meta device (upstream #68048, through `_skip_layerwise_reload`).
-#
-# `full_transfer_matrix=False` keeps the case on the unpacked NPU IPC path only.
 DEEPSEEK_V41_CASE = WeightUpdateModelCase(
     id="deepseek-v4.1-flash-engram-6l",
     # Served from the published repo like the V4 lanes (config/tokenizer via HF cache).
@@ -330,13 +318,9 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
 )
 
 
-DEEPSEEK_V41_CASES = (DEEPSEEK_V41_CASE,)
-
-
 DEEPSEEK_V4_VISION_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-vision-bf16-4l-vit2-e8-hash3",
     model="deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
-    full_transfer_matrix=True,
     hf_overrides={
         "architectures": ["DeepseekV4ForConditionalGeneration"],
         "num_hidden_layers": 4,
@@ -364,8 +348,6 @@ GLM51_CASE = WeightUpdateModelCase(
         "n_routed_experts": 8,
     },
 )
-
-GLM_CASES = (GLM51_CASE,)
 
 
 _KIMI_LINEAR_ATTN_CONFIG = {
@@ -480,17 +462,6 @@ PACKED_LANE_SKIP_REASON = (
     "loaded on different NPU streams, so the layerwise reload can read tensors "
     "retained from an earlier chunk without ordering against their allocation "
     "(#18726; fix proposed in #18763)"
-)
-
-
-MODEL_CASES = (
-    *QWEN_CASES,
-    *DEEPSEEK_CASES,
-    *DEEPSEEK_V41_CASES,
-    *GLM_CASES,
-    KIMI_K3_CASE,
-    MINIMAX_M3_CASE,
-    MINIMAX_M31_FLASH_CASE,
 )
 
 
@@ -625,46 +596,29 @@ DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
 DRAFT_MODEL_CASES = (QWEN3_EAGLE3_CASE, QWEN3_DFLASH_CASE, DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE)
 
 
-def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase, ...] = MODEL_CASES) -> list[Any]:
-    """Select coverage and mark known limitations before entering a runner."""
-    # Case data and adapters remain usable without importing pytest.
+def pytest_model_cases(
+    *,
+    backend: str,
+    model_cases: tuple[WeightUpdateModelCase, ...],
+    packed_modes: tuple[bool, ...],
+    reload_modes: tuple[str | None, ...],
+) -> list[Any]:
+    """Expand one supported group of target cases for a single backend."""
     import pytest
 
     if backend not in ("npu_ipc", "hccl"):
         raise ValueError(f"Unsupported weight transfer backend: {backend}")
+    if backend == "hccl" and None in reload_modes:
+        raise ValueError("HCCL requires an explicit reload mode")
+
     parameters = []
-    for packed in (False, True):
-        for case in model_cases:
-            if not ((backend == "npu_ipc" and not packed) or case.full_transfer_matrix):
-                continue
-            marks = [pytest.mark.e2e_model(case.model)]
-            reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
-            if reason:
-                marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
-            parameters.append(
-                pytest.param(case, packed, id=f"{'packed' if packed else 'unpacked'}-{case.id}", marks=marks)
-            )
+    for packed, case, mode in product(packed_modes, model_cases, reload_modes):
+        marks = [pytest.mark.e2e_model(case.model)]
+        reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
+        if reason:
+            marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
+        case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
+        if mode is not None:
+            case_id += f"-{mode}"
+        parameters.append(pytest.param(case, packed, mode, id=case_id, marks=marks))
     return parameters
-
-
-def pytest_qwen_reload_cases(backend: str) -> list[Any]:
-    """Exercise both reload modes for unpacked Qwen transfer; keep the packed skip once."""
-    import pytest
-
-    cases = []
-    for parameter in pytest_model_cases(backend, model_cases=QWEN_CASES):
-        case, packed = parameter.values
-        for mode in ("layerwise",) if packed else ("layerwise", "direct"):
-            cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
-    return cases
-
-
-def pytest_qwen38_flash_reload_cases(backend: str) -> list[Any]:
-    """Exercise layerwise unpacked reload for Qwen3.8-Flash-Next."""
-    import pytest
-
-    cases = []
-    for parameter in pytest_model_cases(backend, model_cases=(QWEN38_CASE,)):
-        case, packed = parameter.values
-        cases.append(pytest.param(case, packed, "layerwise", marks=parameter.marks, id=f"{parameter.id}-layerwise"))
-    return cases

@@ -6,7 +6,7 @@
 import pytest
 
 from tests.e2e.common.rlhf.weight_transfer.case import (
-    DEEPSEEK_V41_CASES,
+    DEEPSEEK_V41_CASE,
     WeightUpdateModelCase,
     pytest_model_cases,
 )
@@ -16,7 +16,14 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
 
 
 # Auto reload can choose direct even when the Engram table is CPU-offloaded.
-@pytest.mark.parametrize("reload_mode", ["direct", "layerwise"])
-@pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=DEEPSEEK_V41_CASES))
+@pytest.mark.parametrize(
+    ("case", "packed", "reload_mode"),
+    pytest_model_cases(
+        backend="npu_ipc",
+        model_cases=(DEEPSEEK_V41_CASE,),
+        packed_modes=(False,),
+        reload_modes=("direct", "layerwise"),
+    ),
+)
 def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
     run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
