@@ -42,6 +42,7 @@ def sentinel_for(manager, hits, events):
     manager.connector = getattr(manager, "connector", None)
     sentinel.engine = NS(model_executor=NS(collective_rpc=rpc), batch_queue=None, scheduler=manager)
     sentinel.engine._set_kv_connector_handshake_metadata = Mock()
+    sentinel.parallel_config = NS(fault_tolerance_config=NS(request_failure_policy="fail"))
     sentinel._initial_dp_size = 1
     sentinel._reinit_groups = Mock()
     return sentinel
@@ -231,15 +232,16 @@ def test_returned_reset_survives_post_worker_failure(failure):
     sentinel.engine.scheduler.reset_prefix_cache.assert_not_called()
 
 
-@pytest.mark.parametrize("abort", [False, True])
-def test_worker_rpc_failure_preserves_or_guards_pending_reset(abort):
+@pytest.mark.parametrize("abort,policy", [(False, "fail"), (True, "fail"), (False, "recompute")])
+def test_worker_rpc_failure_preserves_or_guards_pending_reset(abort, policy):
     sentinel = sentinel_for(NS(reset_prefix_cache=Mock(return_value=True)), [True], [])
+    sentinel.parallel_config.fault_tolerance_config.request_failure_policy = policy
     with (
         patch.object(sentinel.engine.model_executor, "collective_rpc", side_effect=RuntimeError("peer failed")),
         pytest.raises(RuntimeError, match="peer failed"),
     ):
         sentinel._recover_and_vote(request(abort=abort), False)
-    if abort:
+    if abort or policy == "recompute":
         assert sentinel._prefix_reset_failed
         with pytest.raises(RuntimeError, match="engine restart required"):
             sentinel._recover_and_vote(request(), False)
@@ -264,8 +266,10 @@ def test_peer_vote_failure_does_not_report_recovery_success(terminal):
     assert sentinel._push_status.call_count == int(terminal)
 
 
-def test_worker_requested_reset_requires_abort():
-    sentinel = sentinel_for(NS(reset_prefix_cache=Mock()), [True], [])
+@pytest.mark.parametrize("policy,running", [("fail", []), ("recompute", ["active"])])
+def test_worker_requested_reset_rejects_unsafe_retry(policy, running):
+    sentinel = sentinel_for(NS(running=running, reset_prefix_cache=Mock()), [True], [])
+    sentinel.parallel_config.fault_tolerance_config.request_failure_policy = policy
     with pytest.raises(RuntimeError, match="abort=True"):
         sentinel._recover_and_vote(request(abort=False), False)
     assert sentinel._prefix_reset_failed
@@ -390,7 +394,8 @@ def test_pull_abort_cleanup_retires_leases_heartbeats_and_late_ack():
     assert not state._reqs_in_batch and not state._reqs_recv_info
 
 
-def test_recompute_retry_preserves_request_and_retires_interrupted_load():
+@pytest.mark.parametrize("hbm", [False, True])
+def test_recompute_retry_preserves_request_and_retires_interrupted_load(hbm):
     from vllm.v1.request import RequestStatus
 
     waiting = NS(
@@ -401,6 +406,7 @@ def test_recompute_retry_preserves_request_and_retires_interrupted_load():
     )
     preempted = NS(request_id="compute", status=RequestStatus.PREEMPTED, is_finished=lambda: False)
     scheduler = NS(
+        running=[],
         requests={"load": waiting, "compute": preempted},
         connector=NS(),
         _free_blocks=Mock(),
@@ -409,10 +415,11 @@ def test_recompute_retry_preserves_request_and_retires_interrupted_load():
         failed_recving_kv_req_ids=set(),
         reset_prefix_cache=Mock(),
     )
-    sentinel = sentinel_for(scheduler, [False], [])
+    sentinel = sentinel_for(scheduler, [hbm], [])
+    sentinel.parallel_config.fault_tolerance_config.request_failure_policy = "recompute"
     sentinel._recover_and_vote(request(abort=False), False)
     scheduler._free_blocks.assert_not_called()
-    scheduler.reset_prefix_cache.assert_not_called()
+    assert scheduler.reset_prefix_cache.call_count == int(hbm)
     assert scheduler.requests == {"load": waiting, "compute": preempted}
     assert waiting.num_computed_tokens == 0
     assert scheduler.finished_recving_kv_req_ids == scheduler.failed_recving_kv_req_ids == {"load"}
