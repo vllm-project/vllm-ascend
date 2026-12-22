@@ -35,7 +35,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
-from vllm_ascend.quantization.weight_reload import validate_mxfp4_reload
+from vllm_ascend.quantization.weight_reload import validate_mxfp4_linear_reload, validate_mxfp4_reload
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     FP8_METHOD,
@@ -147,6 +147,7 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
         """
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
+        validate_mxfp4_linear_reload(layer)
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
                 "weight": tuple(layer.weight.data.shape),
