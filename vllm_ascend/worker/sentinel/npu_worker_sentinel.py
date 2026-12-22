@@ -80,10 +80,10 @@ def _agree_fault_classification(
             statuses = [json.loads(value) for value in reports]
             if not any(hit for hit, _ in statuses):
                 result = "normal"
-            elif all(abort for _, abort in statuses):
+            elif all(abort is True for _, abort in statuses) or all(abort is False for _, abort in statuses):
                 result = "kv"
             else:
-                result = "HBM prefix recovery requires retry with abort=True on every worker"
+                result = "HBM recovery requires all workers to agree on abort=True or explicit recompute"
         return store.compare_set("decision", "", result)
     return _wait_recovery_decision(store, timeout, "HBM retry classification timed out")
 
@@ -240,7 +240,14 @@ class WorkerSentinel(GPUWorkerSentinel):
             if torch_npu.npu.stop_device(self.device.index) != 0:
                 raise RuntimeError("Failed to stop device tasks before UCE classification")
             local_kv_uce = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
-            report = json.dumps((local_kv_uce, bool(params.get("abort"))))
+            # Missing abort must not opt an older controller into KV recompute.
+            abort = params.get("abort")
+            if (
+                abort is False
+                and getattr(parallel.fault_tolerance_config, "request_failure_policy", None) != "recompute"
+            ):
+                abort = None
+            report = json.dumps((local_kv_uce, abort))
         except HbmUceNonKvFault:
             report = "non_kv"
         except Exception as exc:

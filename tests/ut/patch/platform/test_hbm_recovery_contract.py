@@ -54,6 +54,8 @@ def agree():
     [
         ("[false,false]", "[false,false]", b"normal"),
         ("[false,true]", "[true,true]", b"kv"),
+        ("[false,false]", "[true,false]", b"kv"),
+        ("[false,null]", "[true,null]", b"abort=True"),
         ("[false,false]", "[true,true]", b"abort=True"),
         ("[false,true]", "non_kv", b"non_kv"),
     ],

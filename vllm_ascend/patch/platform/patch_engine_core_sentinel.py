@@ -27,9 +27,11 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             try:
                 results = engine.model_executor.collective_rpc("handle_ft_command", args=(ft_request,))
             except Exception:
-                # An abort retry may have repaired UCE before a peer's result was lost.
+                # A retry may have repaired UCE before a peer's result was lost.
                 # Without the complete results, cache invalidation cannot be ruled out.
-                self._prefix_reset_failed = is_retry and bool(ft_request.params.get("abort", False))
+                self._prefix_reset_failed = is_retry and (
+                    bool(ft_request.params.get("abort")) or self._is_recompute_retry(ft_request)
+                )
                 raise
             if is_retry:
                 if not results or any(
@@ -71,10 +73,17 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             raise local_error
         raise RuntimeError("[FT] Recovery vote failed")
 
+    def _is_recompute_retry(self, ft_request):
+        return (
+            ft_request.params.get("abort") is False
+            and getattr(self.parallel_config.fault_tolerance_config, "request_failure_policy", None) == "recompute"
+        )
+
     def _finalize_retry_kv_state(self, ft_request, transfers_recovered):
         abort = bool(ft_request.params.get("abort", False))
         if self._prefix_reset_failed and not abort:
-            raise RuntimeError("Worker-requested prefix reset requires abort=True")
+            if not self._is_recompute_retry(ft_request) or not transfers_recovered or self.engine.scheduler.running:
+                raise RuntimeError("HBM prefix reset requires abort=True or a fully preempted recompute retry")
         # Transfer ownership is retired on every retry, independently of UCE.
         if transfers_recovered:
             self._release_cancelled_transfer_requests(abort)
