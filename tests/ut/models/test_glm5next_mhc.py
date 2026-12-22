@@ -76,41 +76,27 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
 
 
 @pytest.mark.parametrize(
-    ("rows", "keep_norm_for_quant", "fused"),
+    ("rows", "fused"),
     [
-        (1, False, True),
-        (1, True, False),
-        (5, True, False),
-        (6, True, True),
-        (6, False, True),
-        (112, True, True),
-        (113, True, True),
-        (128, True, True),
-        (129, True, True),
-        (256, True, True),
-        (257, True, True),
-        (360, True, True),
-        (384, True, True),
-        (385, True, True),
-        (385, False, True),
-        (360, False, True),
-        (512, True, True),
-        (512, False, True),
-        (513, True, False),
-        (513, False, False),
-        (4097, True, False),
-        (4097, False, False),
-        (8193, True, False),
-        (8193, False, False),
+        (0, False),
+        (1, True),
+        (5, True),
+        (6, True),
+        (360, True),
+        (512, True),
+        (513, False),
+        (4097, False),
     ],
 )
-def test_mhc_tilelang_row_selection(rows, keep_norm_for_quant, fused):
-    assert hc.prefers_tilelang_boundary(rows, keep_norm_for_quant) is fused
+def test_mhc_tilelang_row_selection(rows, fused):
+    assert hc.prefers_tilelang_boundary(rows) is fused
 
 
 @pytest.mark.parametrize(
     ("rows", "parts", "square_chunk"),
     [
+        (1, 32, 512),
+        (5, 32, 512),
         (6, 32, 512),
         (32, 32, 512),
         (33, 32, 320),
@@ -161,7 +147,7 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
             assert key[-1] == square_chunk
 
 
-@pytest.mark.parametrize("rows", [5, 513, 4097])
+@pytest.mark.parametrize("rows", [513, 4097])
 def test_mhc_quantized_boundary_preserves_native_input(monkeypatch, rows):
     x = torch.empty(rows, 4096, dtype=torch.bfloat16, device="meta")
     residual = torch.empty(rows, 4, 4096, dtype=x.dtype, device=x.device)

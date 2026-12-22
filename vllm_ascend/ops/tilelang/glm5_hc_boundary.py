@@ -40,8 +40,6 @@ _TILINGS = (
     _Tiling(384, 16, 3, 64),
     _Tiling(512, 16, 4, 64),
 )
-# The measured external RMSNorm + MXFP8 workload starts at six local rows.
-_MIN_QUANT_ROWS = 6
 
 
 def can_use_tilelang_hc(config: VllmConfig, streams: int, hidden: int, iterations: int) -> bool:
@@ -128,10 +126,9 @@ def register_boundary_warmup(
             kernel.register_warmup(finish)
 
 
-def prefers_tilelang_boundary(rows: int, keep_norm_for_quant: bool) -> bool:
+def prefers_tilelang_boundary(rows: int) -> bool:
     # Larger batches use a different native HCPre reduction order.
-    min_rows = _MIN_QUANT_ROWS if keep_norm_for_quant else 1
-    return min_rows <= rows <= _TILINGS[-1].max_rows
+    return 0 < rows <= _TILINGS[-1].max_rows
 
 
 def supports_boundary(x, residual, post, comb, weight, scale, base, gamma) -> bool:
@@ -181,7 +178,7 @@ def _hc_boundary(
 
     # Keep row-dependent dispatch inside the op so a dynamic graph can cross native tiling boundaries.
     if (
-        not prefers_tilelang_boundary(rows, not apply_norm)
+        not prefers_tilelang_boundary(rows)
         or iterations != _SINKHORN_ITERATIONS
         or not supports_boundary(x, residual, post, comb, weight, scale, base, gamma)
     ):

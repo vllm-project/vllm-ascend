@@ -18,7 +18,8 @@ pytestmark = pytest.mark.skipif(not (is_950() and HAS_TILELANG), reason="require
     ("rows", "apply_norm", "expected_backend"),
     [
         (1, True, "tilelang"),
-        (5, False, "native"),
+        (1, False, "tilelang"),
+        (5, False, "tilelang"),
         (6, False, "tilelang"),
         (8, True, "tilelang"),
         (9, False, "tilelang"),

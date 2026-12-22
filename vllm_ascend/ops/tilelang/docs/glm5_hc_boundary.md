@@ -48,11 +48,10 @@ Quantized dense FFNs that pass a projection to `maybe_fused_rms_norm_quant` keep
 | Local rows M | Fused boundary dispatch on eligible workers |
 | --- | --- |
 | 0 | Return empty outputs without launching HC kernels. |
-| 1–5 | TileLang with fused RMSNorm. |
-| 6–512 | TileLang for both paths. |
+| 1–512 | TileLang for both paths. |
 | Above 512 | Native HCPost and HCPre on both paths. |
 
-The external RMSNorm and MXFP8 measurements start at six local rows. Smaller quantized batches keep the native path. The custom op selects the implementation at runtime so one dynamic graph can cover both paths. Above 512 rows the native HCPre reduction order changes, which can affect BF16 rounding and MXFP8 scales. Unsupported layouts also use native HC operators. Views with a storage offset misaligned to 32 bytes are copied before launch. In the projection kernel, each Vector subcore reads, updates and writes only its valid rows. SIMD zeroes the unused rows of the on-chip Cube input. Both subcores participate in every handoff, even when one has no valid rows. For more than 32 rows, up to 32 persistent Cube blocks reuse the projection weights in L1.
+The custom op selects the implementation at runtime so one dynamic graph can cover both paths. Above 512 rows the native HCPre reduction order changes, which can affect BF16 rounding and MXFP8 scales. Unsupported layouts also use native HC operators. Views with a storage offset misaligned to 32 bytes are copied before launch. In the projection kernel, each Vector subcore reads, updates and writes only its valid rows. SIMD zeroes the unused rows of the on-chip Cube input. Both subcores participate in every handoff, even when one has no valid rows. For more than 32 rows, up to 32 persistent Cube blocks reuse the projection weights in L1.
 
 | Local rows M | Projection segment | Square reduction chunk | Rows per Vector block in the second kernel |
 | --- | --- | --- | --- |
