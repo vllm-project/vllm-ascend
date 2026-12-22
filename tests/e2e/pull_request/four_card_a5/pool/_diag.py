@@ -109,7 +109,9 @@ def startup_heartbeat(tag: str, interval: float = 15.0):
     started = time.monotonic()
 
     def _beat() -> None:
+        beat = 0
         while not stop.wait(interval):
+            beat += 1
             usage = _read_text(CGROUP_ROOT / "memory/memory.usage_in_bytes", 64).strip()
             limit = _read_text(CGROUP_ROOT / "memory/memory.limit_in_bytes", 64).strip()
             failcnt = _read_text(CGROUP_ROOT / "memory/memory.failcnt", 64).strip()
@@ -130,6 +132,10 @@ def startup_heartbeat(tag: str, interval: float = 15.0):
                 f"failcnt={failcnt} oom=({oom})",
                 flush=True,
             )
+            if beat % 4 == 0:
+                for path in ("/tmp", "/__w", "/root/.cache", "/var"):
+                    output = _run_command(["du", "-x", "-k", "-d1", path], timeout=10, max_lines=15)
+                    print(f"[diag:{tag}] disk usage {path}:\n{output}", flush=True)
 
     thread = threading.Thread(target=_beat, name="startup-heartbeat", daemon=True)
     thread.start()
@@ -198,6 +204,11 @@ def dump_startup_state(tag: str, *, full: bool = False) -> None:
             print(f"[diag:{tag}] statvfs {fs_path} total={total >> 30}GiB free={free >> 30}GiB", flush=True)
         except OSError as exc:
             print(f"[diag:{tag}] statvfs {fs_path} failed: {exc}", flush=True)
+
+    for line in _read_text(Path("/proc/mounts"), 65536).splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] in ("/", "/tmp", "/dev/shm"):
+            print(f"[diag:{tag}] mount {line}", flush=True)
 
     print(f"[diag:{tag}] npu-smi:\n{_run_command(['npu-smi', 'info'], timeout=15, max_lines=80)}", flush=True)
     print(
