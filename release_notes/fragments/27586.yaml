@@ -1,0 +1,6 @@
+pr: 27586
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure with ComputeFAMetadataV3 error 0x2a on Ascend
+      910B2 when serving with native FA3 and tensor parallelism greater than one.
