@@ -279,6 +279,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._pcp_context_owner = self
         self._pcp_rope_buffers: dict[str, tuple[torch.Tensor, ...]] = {}
         self._c2_metadata_buffers: dict[str, torch.Tensor] = {}
+        self._last_c2_layout: tuple[tuple, V41PCPC2Metadata] | None = None
 
     @staticmethod
     def prepare_shared_buffers(builders) -> None:
@@ -398,6 +399,55 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             is_prefilling=common.is_prefilling,
             causal=common.causal,
         )
+
+    def _get_c2_metadata(
+        self, batch, *, full_graph_mode, has_prefill, min_send_rows, num_local_reqs, num_ring_rows
+    ) -> V41PCPC2Metadata:
+        """Reuse only the last FULL sharded decode layout in the owner's persistent buffers."""
+        owner = self._pcp_context_owner
+        capacity = max(self._max_tokens, self._seq_lens.numel())
+        key = None
+        if full_graph_mode and self._is_decode_sharded and not has_prefill and not batch.is_dummy:
+            # All effective prefill flags are false. Snapshot the reusable CPU arrays:
+            # the rows depend on request boundaries, not absolute positions or KV slots.
+            n = batch.num_reqs
+            key = (
+                self._pcp_world_size,
+                self._pcp_rank,
+                self.dcp_size,
+                self._seq_lens.device,
+                capacity,
+                min_send_rows,
+                num_local_reqs,
+                num_ring_rows,
+                n,
+                batch.num_tokens,
+                batch.num_scheduled_tokens[:n].tobytes(),
+                batch.query_start_loc_np[: n + 1].tobytes(),
+            )
+            cached = owner._last_c2_layout
+            if cached is not None and cached[0] == key:
+                return cached[1]
+
+        # Every graph bucket writes the same storage. Invalidate before any
+        # rebuild (including dummy capture), even if it fails partway through.
+        owner._last_c2_layout = None
+        metadata = build_v41_pcp_c2_metadata(
+            batch,
+            self._pcp_world_size,
+            self._pcp_rank,
+            self._seq_lens.device,
+            decode_sharded=self._is_decode_sharded,
+            dcp_world_size=self.dcp_size,
+            min_send_rows=min_send_rows,
+            num_local_reqs=num_local_reqs,
+            num_ring_rows=num_ring_rows,
+            buffers=owner._c2_metadata_buffers if full_graph_mode else None,
+            buffer_capacity=capacity,
+        )
+        if key is not None:
+            owner._last_c2_layout = (key, metadata)
+        return metadata
 
     def _prepare_graph_pcp_context(
         self,
@@ -615,19 +665,13 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             local_metadata.dcp_read_layout = layout.for_query_rows(indices, local_metadata.num_reqs)
         c2_metadata = shared.get("c2_metadata")
         if c2_metadata is None:
-            batch = pcp_context.global_batch
-            c2_metadata = build_v41_pcp_c2_metadata(
-                batch,
-                self._pcp_world_size,
-                self._pcp_rank,
-                self._seq_lens.device,
-                decode_sharded=self._is_decode_sharded,
-                dcp_world_size=self.dcp_size,
+            c2_metadata = self._get_c2_metadata(
+                pcp_context.global_batch,
+                full_graph_mode=full_graph_mode,
+                has_prefill=has_prefill,
                 min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
                 num_local_reqs=local_common.num_reqs,
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
-                buffers=self._pcp_context_owner._c2_metadata_buffers if full_graph_mode else None,
-                buffer_capacity=max(self._max_tokens, self._seq_lens.numel()),
             )
             shared["c2_metadata"] = c2_metadata
         return AscendDSAV41PCPMetadata.from_local_metadata(

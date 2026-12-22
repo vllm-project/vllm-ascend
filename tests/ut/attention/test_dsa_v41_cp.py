@@ -688,6 +688,54 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_c2_reuse_only_for_consecutive_decode_layouts(self, builders, rank):
+        owners = builders(2, rank, specialized=True, decode_sharded=True)
+
+        def build(scenario):
+            batch = _batch(2, rank, scenario, decode_sharded=True)
+            batch.graph = True
+            return _build_planes(owners, batch)[PREFIXES["swa"]].c2_metadata
+
+        first = build("decode")
+        expected = [getattr(first, field.name).clone() for field in fields(first)]
+        assert build("decode") is first
+        assert build("dummy") is not first
+        restored = build("decode")
+        assert restored is not first
+        for field, value in zip(fields(restored), expected):
+            actual = getattr(restored, field.name)
+            assert actual.data_ptr() == getattr(first, field.name).data_ptr()
+            assert torch.equal(actual, value)
+        assert build("decode") is restored
+
+    def test_c2_reuse_snapshots_request_boundaries(self, builders):
+        builder = builders(2, 0, specialized=True, decode_sharded=True)["swa"]
+        batch = _batch(2, 0, "decode", decode_sharded=True).context.global_batch
+        batch.num_tokens = 12
+        options = dict(
+            full_graph_mode=True,
+            has_prefill=False,
+            min_send_rows=12,
+            num_local_reqs=2,
+            num_ring_rows=12,
+        )
+
+        def build(split):
+            batch.num_scheduled_tokens[:] = [split, 12 - split]
+            batch.query_start_loc_np[:] = [0, split, 12]
+            return builder._get_c2_metadata(batch, **options)
+
+        first = build(6)
+        assert build(6) is first
+        assert build(5) is not first
+        restored = build(6)
+        assert restored is not first
+        options["min_send_rows"] = 13
+        assert build(6).send_token_indices.numel() == 13
+        options["full_graph_mode"] = False
+        assert build(6) is not build(6)
+
     def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders):
         owners = builders(2, 1, specialized=True, decode_sharded=True)
         addresses = None
