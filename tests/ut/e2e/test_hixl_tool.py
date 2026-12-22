@@ -75,6 +75,8 @@ class TestHixlTool(unittest.TestCase):
 
     def _without_cli(self, version="9.3.0.P253"):
         self.tool.unlink()
+        for name in ("pkg-config", "unzip"):
+            (self.output.parent / name).touch(mode=0o755)
         home = self.output.parent / "toolkit"
         info = home / f"{platform.machine()}-linux/ascend_toolkit_install.info"
         info.parent.mkdir(parents=True)
@@ -88,6 +90,17 @@ class TestHixlTool(unittest.TestCase):
                 self.assertRegex(command[-1], r"^[a-f0-9]{40}$")
                 if fault == "fetch":
                     raise subprocess.CalledProcessError(128, command)
+            return
+        if command[0] == "apt-get":
+            self.assertTrue(kwargs["check"])
+            if command[1] == "install":
+                if fault == "install":
+                    raise subprocess.CalledProcessError(100, command)
+                if fault == "unavailable":
+                    return
+                for name in ("pkg-config", "unzip"):
+                    if name in command:
+                        (Path(env["PATH"]) / name).touch(mode=0o755)
             return
         if command[0] == "bash":
             self.assertEqual(command, ["bash", "build.sh", "--examples"])
@@ -112,6 +125,23 @@ class TestHixlTool(unittest.TestCase):
             )
             return subprocess.CompletedProcess(command, 1, stdout=usage)
         self.generate(command, env=env, **kwargs)
+
+    def test_installs_only_missing_tools_before_build(self):
+        self._without_cli()
+        for missing in ([], ["pkg-config"], ["unzip"], ["pkg-config", "unzip"]):
+            with self.subTest(missing=missing), patch("subprocess.run", side_effect=self._simulate_build) as run:
+                for name in missing:
+                    (self.output.parent / name).unlink(missing_ok=True)
+                output = self.output / ("-".join(missing) or "ready")
+                prepare_pd_commands(output, self.commands, self.env, 8)
+                commands = [call.args[0] for call in run.call_args_list if call.args[0][0] in ("apt-get", "bash")]
+                expected = []
+                if missing:
+                    expected = [
+                        ["apt-get", "update"],
+                        ["apt-get", "install", "-y", "--no-install-recommends", *missing],
+                    ]
+                self.assertEqual(commands, [*expected, ["bash", "build.sh", "--examples"]])
 
     def test_missing_cli_builds_matching_pair_and_keeps_serving_env(self):
         self._without_cli()
@@ -140,7 +170,11 @@ class TestHixlTool(unittest.TestCase):
             ("build", subprocess.TimeoutExpired),
             ("library", FileNotFoundError),
             ("help", RuntimeError),
+            ("install", subprocess.CalledProcessError),
+            ("unavailable", FileNotFoundError),
         ):
+            if fault in ("install", "unavailable"):
+                (self.output.parent / "pkg-config").unlink(missing_ok=True)
             simulate = partial(self._simulate_build, fault=fault)
             with self.subTest(fault=fault), patch("subprocess.run", side_effect=simulate), self.assertRaises(error):
                 prepare_pd_commands(self.output, self.commands, self.env, 8)
