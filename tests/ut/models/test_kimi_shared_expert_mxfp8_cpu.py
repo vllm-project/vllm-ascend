@@ -270,8 +270,10 @@ def test_shared_nk_restore_and_reload(runtime, k):
     adapter.quant_method.restore_weights_for_rl_loading(layer)
     torch.testing.assert_close(layer.weight.float(), weight.float())
     torch.testing.assert_close(layer.weight_scale, scale)
-    layer.weight.data.fill_(2)
-    layer.weight_scale.data.fill_(23)
+
+    # The restored weight can alias the cached NZ buffer. Load into independent checkpoint storage.
+    layer.weight.data = torch.full_like(weight, 2)
+    layer.weight_scale.data = torch.full_like(scale, 23)
     adapter.process_weights_after_loading(layer)
     assert (layer.weight.data_ptr(), layer.weight_scale.data_ptr()) == pointers
     torch.testing.assert_close(layer.weight.float(), torch.full((k, 128), 2.0))

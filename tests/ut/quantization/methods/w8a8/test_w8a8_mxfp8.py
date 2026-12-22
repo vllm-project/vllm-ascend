@@ -16,7 +16,7 @@ from tests.ut.quantization.conftest_quantization import (
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod, validate_quantized_weight_reload
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
@@ -599,6 +599,12 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         self.scheme = AscendW8A8MXFP8DSDynamicLinearMethod()
 
     def test_can_preserve_for_direct_reload(self):
+        model = nn.Module()
+        model.proj = nn.Linear(2, 2, bias=False)
+        model.proj.weight_scale = nn.Parameter(torch.ones(2, 1))
+        model.proj.quant_method = AscendLinearMethod(self.scheme)
+        model._ckpt_param_names = frozenset(dict(model.named_parameters()))
+
         for projection, quant_method, param, allowed in (
             ("wq_b", ASCEND_QUANTIZATION_METHOD, "weight", True),
             ("wq_b", ASCEND_QUANTIZATION_METHOD, "weight_scale", True),
@@ -608,10 +614,14 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
             ("wo_b", ASCEND_QUANTIZATION_METHOD, "weight_scale", False),
         ):
             with self.subTest(projection=projection, quant_method=quant_method, param=param):
-                layer = nn.Module()
-                layer.prefix = f"model.layers.0.attn.{projection}"
+                model.proj.prefix = f"model.layers.0.attn.{projection}"
                 self.scheme.quant_method = quant_method
-                self.assertEqual(self.scheme.can_preserve_for_direct_reload(layer, param), allowed)
+                config = SimpleNamespace(sleep_preserve_parameter_names=[f"proj.{param}"])
+                if allowed:
+                    validate_quantized_weight_reload(model, config, is_draft=False)
+                else:
+                    with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
+                        validate_quantized_weight_reload(model, config, is_draft=False)
 
     def test_dsa_wo_a_3d_layout(self):
         group_size = 32

@@ -145,18 +145,23 @@ class TestPyHcclCommunicator(TestBase):
     def test_broadcast_fp8_as_bytes(self):
         comm = self._make_cpu_communicator()
         stream = SimpleNamespace(npu_stream=1234)
-        for dtype in _FP8_DTYPES:
-            for shape in ((4, 8), (0,)):
-                with self.subTest(dtype=dtype, shape=shape):
-                    tensor = torch.empty(shape, dtype=dtype, device=comm.device)
-                    comm.hccl.hcclBroadcast.reset_mock()
-                    comm.broadcast(tensor, src=0, stream=stream)
+        cases = [(dtype, (4, 8)) for dtype in _FP8_DTYPES]
+        cases.append((torch.float8_e4m3fn, (0,)))
+        for dtype, shape in cases:
+            with self.subTest(dtype=dtype, shape=shape):
+                tensor = torch.empty(shape, dtype=dtype, device=comm.device)
+                original_ptr = tensor.data_ptr()
+                numel = tensor.numel()
+                comm.hccl.hcclBroadcast.reset_mock()
+                comm.broadcast(tensor, src=0, stream=stream)
 
-                    comm.hccl.hcclBroadcast.assert_called_once()
-                    args = comm.hccl.hcclBroadcast.call_args.args
-                    self.assertEqual(args[0].value, tensor.data_ptr() or None)
-                    self.assertEqual(args[1], tensor.numel())
-                    self.assertEqual(args[2], hcclDataTypeEnum.hcclUint8)
+                self.assertEqual(tensor.dtype, dtype)
+                self.assertEqual(tensor.data_ptr(), original_ptr)
+                comm.hccl.hcclBroadcast.assert_called_once()
+                args = comm.hccl.hcclBroadcast.call_args.args
+                self.assertEqual(args[0].value, original_ptr or None)
+                self.assertEqual(args[1], numel)
+                self.assertEqual(args[2], hcclDataTypeEnum.hcclUint8)
 
     def test_all_reduce_rejects_fp8_before_calling_hccl(self):
         comm = self._make_cpu_communicator()
