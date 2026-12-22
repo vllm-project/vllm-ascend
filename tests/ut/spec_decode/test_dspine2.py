@@ -38,6 +38,26 @@ def test_dspine2_uses_upstream_worker_and_ascend_reader():
     assert cls.propose is upstream.DSpine2Speculator.propose
 
 
+@pytest.mark.skipif(not hasattr(upstream, "DSpine2Speculator"), reason="Requires vLLM DSpine2 support")
+def test_upstream_qsa_mapping_reads_ascend_main_cache():
+    name = f"{upstream.__name__}.DSpine2Speculator"
+    worker = object.__new__(resolve_obj_by_qualname(_UPSTREAM_TO_ASCEND_SPECULATOR[name]))
+    worker.device = torch.device("cpu")
+    key = torch.arange(3 * 128).view(3, 128, 1, 1).expand(-1, -1, -1, 256).bfloat16().contiguous()
+    attn = SimpleNamespace(layer_name="qsa", kv_cache=(key, -key), qsa_kv_format=QSAKVCacheFormat.BF16)
+    worker._qsa_layers = {23: attn}
+    config = SimpleNamespace(group_id_by_layer={"qsa.indexer": 0, "qsa": 1})
+    tables = SimpleNamespace(input_block_tables=[None, torch.tensor([[2, 1], [0, -1]])], block_sizes=[4, 128])
+    worker.set_attn(None, config, tables, None, None, [])
+    read = worker._make_qsa_kv_reader(2)
+    k, v = read(23, torch.tensor([[127, 128, 129], [0, 128, 256]]), torch.tensor([2, 3]))
+    expected = torch.stack((key[2, 127], key[1, 0]))
+    torch.testing.assert_close(k[0, :2], expected)
+    torch.testing.assert_close(v[0, :2], -expected)
+    assert not k[0, 2].any() and not k[1].any()
+    assert not v[0, 2].any() and not v[1].any()
+
+
 def test_reject_mx():
     attn = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.MXFP4_C4)
     with pytest.raises(NotImplementedError, match="BF16 and INT8 C8"):
