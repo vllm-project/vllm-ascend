@@ -43,9 +43,12 @@ def test_pd_apc_case_reuses_original_topology(monkeypatch, name, scenario):
     assert config.launch_templates == base_config.launch_templates
     assert config.routing == base_config.routing
     assert config.benchmark_cases == []
-    assert all(case["case_type"] == "accuracy" for case in base_config.benchmark_cases)
+    assert not base_config.benchmark_cases
+    for template in config.launch_templates:
+        assert "--speculative-config" not in template.server_cmd_template
 
     prefill, decode = RankResolver(config).resolve()
+    assert (prefill.role, decode.role) == ("prefiller", "decoder")
     off = pd_apc._configure_arm(config, (prefill, decode), (False, False))
     on = pd_apc._configure_arm(config, (prefill, decode), (True, True))
     assert all("--no-enable-prefix-caching" in template.server_cmd_template for template in off.launch_templates)
