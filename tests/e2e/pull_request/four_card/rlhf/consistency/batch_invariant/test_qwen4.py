@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4 batch invariance on the four-card Ascend 950 runner."""
 
-import os
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +12,7 @@ from tests.e2e.common.rlhf.batch_invariant.common import (
 )
 
 MODEL = "Qwen/Qwen4-35B-A3B"
-CONFIG = model_kwargs(os.getenv("VLLM_TEST_QWEN4_MODEL", MODEL))
+CONFIG = model_kwargs(MODEL)
 CONFIG.update(enable_prefix_caching=True, max_num_seqs=32, compilation_config={})
 CONFIG["extra_kwargs"].update(
     enforce_eager=True,
@@ -97,3 +96,66 @@ def test_qwen4_gdn_one_token_tail(vllm_runner):
             assert budget in sizes, (length, sizes)
             start = sizes.index(budget)
             assert sizes[start : start + 3] == [budget, budget, 2], (length, sizes)
+
+
+class BatchInvariantGraphProbe:
+    """Count completed replays on the actual workers, including every EP rank."""
+
+    def start_bi_probe(self):
+        from vllm.distributed import get_ep_group
+
+        self._bi_replays = 0
+        self._bi_managers = []
+        for name, manager in vars(self.model_runner).items():
+            if name.endswith("cudagraph_manager") and manager is not None and hasattr(manager, "run_fullgraph"):
+                run = manager.run_fullgraph
+                self._bi_managers.append((manager, run))
+
+                def replay(*args, _run=run, **kwargs):
+                    result = _run(*args, **kwargs)
+                    self._bi_replays += 1
+                    return result
+
+                manager.run_fullgraph = replay
+        return get_ep_group().world_size
+
+    def finish_bi_probe(self):
+        for manager, run in self._bi_managers:
+            manager.run_fullgraph = run
+        self._bi_managers.clear()
+        return self._bi_replays
+
+
+EP_GRAPH_CONFIG = {
+    **CONFIG,
+    "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
+    "extra_kwargs": {
+        **CONFIG["extra_kwargs"],
+        "enable_expert_parallel": True,
+        "enforce_eager": False,
+        "worker_extension_cls": f"{__name__}.BatchInvariantGraphProbe",
+    },
+}
+
+
+@pytest.mark.e2e_model("Qwen/Qwen4-35B-A3B")
+@pytest.mark.e2e_coverage(
+    arch="moe",
+    feature="batch_invariant,logprobs,chunked_prefill",
+    parallel="TP,EP",
+    deploy="pd_mix",
+    hardware="A5",
+    quantization="BF16",
+    graph_mode="full_decode_only",
+)
+@pytest.mark.model(**EP_GRAPH_CONFIG)
+def test_qwen4_ep_decode_replay(vllm_runner):
+    llm = vllm_runner.model
+    sizes = llm.collective_rpc("start_bi_probe")
+    try:
+        assert len(sizes) == 4 and all(size > 1 for size in sizes), sizes
+        assert_schedule_invariance(vllm_runner, "mixed_prefill")
+        assert_schedule_invariance(vllm_runner, "prefill_decode")
+    finally:
+        replays = llm.collective_rpc("finish_bi_probe")
+    assert len(replays) == len(sizes) and all(count > 0 for count in replays), replays

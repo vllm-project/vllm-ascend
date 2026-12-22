@@ -110,8 +110,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
         outs = vllm_runner.model.generate([p], sp, use_tqdm=False)
         assert len(outs) == 1
         step_logprobs, token_ids = extract_step_logprobs(outs[0])
-        if step_logprobs is None:
-            pytest.skip("Logits are not available on RequestOutput; enable logprobs return to run this test.")
+        assert step_logprobs is not None and step_logprobs.numel() and torch.isfinite(step_logprobs).all()
         bs1_logprobs_per_prompt.append(step_logprobs)
         bs1_tokens_per_prompt.append(token_ids)
         print(f"[BS=1] Prompt {idx} generated tokens: {token_ids}")
@@ -132,8 +131,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
         tokens = o.outputs[0].token_ids if o.outputs else "N/A"
         print(f"[BS={len(prompts)}] Prompt {idx} generated tokens: {tokens}")
         step_logprobs, token_ids = extract_step_logprobs(o)
-        if step_logprobs is None:
-            pytest.skip("Logits are not available on RequestOutput; enable logprobs return to run this test.")
+        assert step_logprobs is not None and step_logprobs.numel() and torch.isfinite(step_logprobs).all()
         bsN_logprobs_per_prompt.append(step_logprobs)
         bsN_tokens_per_prompt.append(token_ids)
 
@@ -191,7 +189,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
                 )
                 break
 
-            if not torch.equal(a, b):
+            if not torch.equal(a.view(torch.int32), b.view(torch.int32)):
                 max_diff = torch.abs(a - b).max().item()
                 # Print which token failed
                 print(f"\n[DIVERGENCE] Prompt {i}, Token {t}: max_diff={max_diff:.6e}")
@@ -321,7 +319,7 @@ def assert_schedule_invariance(vllm_runner, scenario: str, *, prompt_length: int
     else:
         raise ValueError(f"Unknown BI schedule: {scenario}")
     observed, actual_tokens = extract_step_logprobs(actual)
-    assert observed is not None
+    assert observed is not None and torch.isfinite(observed).all()
     assert list(actual_tokens) == list(tokens[offset:]), f"{scenario}: token IDs diverged"
     torch.testing.assert_close(observed.view(torch.int32), expected[offset:].view(torch.int32), atol=0, rtol=0)
 

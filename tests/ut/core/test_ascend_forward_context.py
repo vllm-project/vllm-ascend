@@ -745,7 +745,9 @@ def test_mxfp_megamoe_weight_requirement_is_scoped_to_mrv2_draft(monkeypatch, de
         assert afc.draft_megamoe_requires_mxfp() is expected
 
 
-def test_select_moe_comm_method_310p_uses_allgather(monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_select_moe_comm_method_310p_uses_allgather(monkeypatch, enabled):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", enabled)
     _patch_select_moe_comm_method_deps(
         monkeypatch,
         device_type=AscendDeviceType._310P,

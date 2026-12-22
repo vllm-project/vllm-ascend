@@ -41,25 +41,16 @@ def load_cpu_adapter(enabled):
         "torch": torch,
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/gbsa.py")),
         **runpy.run_path(str(ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_layout.py")),
-        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=enabled),
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "pack_selected_kv": load_cpu_packing(),
     }
-    namespace["import_module"] = lambda name: SimpleNamespace(batch_invariant_gbsa=namespace["batch_invariant_gbsa"])
-    source = ROOT / "vllm_ascend/batch_invariant.py"
-    registry = ast.parse(source.read_text())
-    registry.body = [
-        node
-        for node in registry.body
-        if (isinstance(node, ast.FunctionDef) and node.name in ("use_batch_invariant_impl", "_load_gdn"))
-        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_BATCH_INVARIANT_LOADERS")
-    ]
-    exec(compile(registry, str(source), "exec"), namespace)
     for path in ("ops/batch_invariant/gbsa.py", "models/qwen4_exp/gbsa.py"):
         source = ROOT / "vllm_ascend" / path
         module = ast.parse(source.read_text())
         module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
         exec(compile(module, str(source), "exec"), namespace)
+    if enabled:
+        namespace["qsa_gbsa_attention"] = namespace["batch_invariant_gbsa"]
     return namespace
 
 
@@ -90,8 +81,10 @@ def test_non_split_schedule_rejects_unknown_layout_before_mutation(invalid):
     else:
         metadata[{"magic": 0, "version": 1, "header_size": 2}[invalid]] += 1
     before = metadata.clone()
+    select = load_cpu_adapter(True)["_use_batch_invariant_gbsa_schedule"]
+    select(make_metadata())  # A valid buffer must not authorize the next one.
     with pytest.raises(RuntimeError, match="metadata|scheduling"):
-        load_cpu_adapter(True)["_use_batch_invariant_gbsa_schedule"](metadata)
+        select(metadata)
     torch.testing.assert_close(metadata, before, rtol=0, atol=0)
 
 

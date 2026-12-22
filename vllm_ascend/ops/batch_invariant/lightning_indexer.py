@@ -41,11 +41,6 @@ def select_prefill(
     offsets, native, query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out=None, **kwargs
 ):
     """Override multi-request BF16 selection while retaining the native packing ABI."""
-    fmt = kwargs.get("indexer_format")
-    if native._cache_quant_mode(compressed_key_cache) or getattr(fmt, "quant_mode", 0):
-        return native.qsa_select_paged_tokens_lightning_v2(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out, **kwargs
-        )
     rows = query.shape[0]
     hotpath = native.use_qsa_hotpath()
     packed_width = token_topk // compress_ratio + compress_ratio - 1

@@ -6,7 +6,7 @@ from fla_npu.ops.ascendc import recurrent_gated_delta_rule
 
 from vllm_ascend.attention import gdn
 from vllm_ascend.attention.batch_invariant import validate_attention_config
-from vllm_ascend.device import device_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.batch_invariant.gdn import recurrent_prefill_op
 
 
@@ -106,8 +106,7 @@ def prefill_core(
     if metadata is not None and metadata.num_spec_decodes:
         raise ValueError("GDN batch invariance does not support speculative decoding")
     if metadata is None or not metadata.num_prefills:
-        # The worker may install this method on the upstream class. Looking
-        # it up on type(self) would recurse back into this override.
+        # Calling type(self)._forward_core would dispatch back to this override.
         return gdn.AscendGatedDeltaNetAttention._forward_core(
             self,
             mixed_qkv,
@@ -165,8 +164,8 @@ def prefill_core(
     gdn.maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
-class BatchInvariantGDN(gdn.AscendGatedDeltaNetAttention):
-    """Shared by the custom-op registry and the upstream worker patch."""
+class _RecurrentPrefill:
+    """Keep the kernel, backend and cache boundary contract on one layer."""
 
     _forward_core = prefill_core
 
@@ -176,7 +175,7 @@ class BatchInvariantGDN(gdn.AscendGatedDeltaNetAttention):
         return 1
 
     def get_attn_backend(self):
-        if not device_config.is_950():
+        if not get_current_hardware_profile().supports(HardwareCapability.GDN_RECURRENT_PREFILL):
             raise ValueError("GDN batch invariance requires Ascend 950")
         validate_attention_config(self.vllm_config, "GDN")
         if getattr(self, "_ascend_internal_checkpoint_enabled", False):
@@ -185,3 +184,19 @@ class BatchInvariantGDN(gdn.AscendGatedDeltaNetAttention):
         if backend is not gdn.AscendGDNFusedAttentionBackend:
             raise ValueError("GDN batch invariance requires the fused GDN backend")
         return backend
+
+
+class BatchInvariantGDN(_RecurrentPrefill, gdn.AscendGatedDeltaNetAttention):
+    """Generic GDN dispatch."""
+
+
+def register(use_batch_invariant_impl):
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+
+    use_batch_invariant_impl("GatedDeltaNetAttention")(BatchInvariantGDN)
+
+    # PluggableLayer resolves the concrete class name, even when a base class
+    # has an OOT registration. Retain the concrete constructor and forward.
+    @use_batch_invariant_impl("QwenGatedDeltaNetAttention")
+    class BatchInvariantQwenGDN(_RecurrentPrefill, QwenGatedDeltaNetAttention):
+        pass

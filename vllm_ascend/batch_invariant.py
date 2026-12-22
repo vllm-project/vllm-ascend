@@ -18,6 +18,8 @@
 #
 import os
 from importlib import import_module
+from inspect import Parameter, signature
+from types import MappingProxyType
 
 import torch
 import torch_npu
@@ -215,45 +217,60 @@ def init_batch_invariance():
     Call this function early in your application, or set VLLM_BATCH_INVARIANT=1
     environment variable to enable automatically.
     """
-    if envs.VLLM_BATCH_INVARIANT:
-        if HAS_TRITON or HAS_ASCENDC_BATCH_INVARIANT:
-            logger.info(
-                "Enabling batch-invariant mode for vLLM on Ascend NPU.",
-            )
-            override_envs_for_invariance()
-            enable_batch_invariant_mode()
-        else:
-            logger.warning(
-                "Batch-invariant mode requested but Triton or AscendC batch-invariant "
-                "ops is not available.skipping batch-invariant initialization."
-            )
+    if not envs.VLLM_BATCH_INVARIANT:
+        return
+    if not (HAS_TRITON or HAS_ASCENDC_BATCH_INVARIANT):
+        raise RuntimeError("Batch invariance requires Triton or AscendC batch-invariant operators")
+    logger.info("Enabling batch-invariant mode for vLLM on Ascend NPU.")
+    override_envs_for_invariance()
+    enable_batch_invariant_mode()
 
 
-def _load_gdn(native):
-    from vllm_ascend.device import device_config
+def bind_batch_invariant(provider: str, **native):
+    """Resolve a complete group once, before publishing any replacement.
 
-    # Other devices retain their existing GDN execution and scheduling policy.
-    if not device_config.is_950():
-        return native
-    return import_module("vllm_ascend.attention.batch_invariant.gdn").BatchInvariantGDN
+    Each provider exposes register(use_batch_invariant_impl). A provider
+    imports only the implementations for its own group. Neither the provider
+    nor this resolver writes to the caller's globals or wraps forward.
+    """
+    if not envs.VLLM_BATCH_INVARIANT:
+        return MappingProxyType(native)
+
+    selected = {}
+
+    def use_batch_invariant_impl(name: str):
+        def register(impl):
+            if name not in native:
+                raise KeyError(f"Unexpected batch-invariant implementation: {name}")
+            if name in selected:
+                raise ValueError(f"Duplicate batch-invariant implementation: {name}")
+            _check_binding(name, native[name], impl)
+            selected[name] = impl
+            return impl
+
+        return register
+
+    import_module(provider).register(use_batch_invariant_impl)
+    missing = native.keys() - selected.keys()
+    if missing:
+        raise ValueError(f"Missing batch-invariant implementations: {sorted(missing)}")
+    return MappingProxyType(selected.copy())
 
 
-# Resolve only the selected implementation. In particular, loading the
-# generic operators must not import attention kernels during plugin discovery.
-_BATCH_INVARIANT_LOADERS = {
-    "gbsa": lambda _: import_module("vllm_ascend.ops.batch_invariant.gbsa").batch_invariant_gbsa,
-    "gdn": _load_gdn,
-    "ple": lambda _: import_module("vllm_ascend.attention.batch_invariant.ple").BatchInvariantPLELayer,
-    "qsa": lambda _: import_module("vllm_ascend.attention.batch_invariant.qsa").register_qsa_backends(),
-}
-
-
-def use_batch_invariant_impl(name: str):
-    """Resolve a compatible operator or class once, at its registration site."""
-
-    def select(native):
-        if not envs.VLLM_BATCH_INVARIANT:
-            return native
-        return _BATCH_INVARIANT_LOADERS[name](native)
-
-    return select
+def _check_binding(name, native, impl):
+    """Check layer identity or the public Python call contract at binding time."""
+    if isinstance(native, type):
+        if not isinstance(impl, type) or not issubclass(impl, native):
+            raise TypeError(f"{name} requires a subclass of {native.__name__}")
+        return
+    original = signature(native).parameters
+    replacement = signature(impl).parameters
+    expected = [(p.name, p.kind, p.default) for p in original.values()]
+    # Internal tuning options may add optional keyword-only arguments.
+    actual = [
+        (p.name, p.kind, p.default)
+        for p in replacement.values()
+        if p.name in original or p.kind != Parameter.KEYWORD_ONLY or p.default is Parameter.empty
+    ]
+    if actual != expected:
+        raise TypeError(f"Incompatible batch-invariant call signature for {name}")

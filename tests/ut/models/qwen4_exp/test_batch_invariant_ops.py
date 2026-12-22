@@ -10,7 +10,11 @@ import torch
 from vllm_ascend import batch_invariant as bi
 from vllm_ascend.attention.batch_invariant import gdn
 from vllm_ascend.attention.batch_invariant import qsa as adapter
-from vllm_ascend.device import device_config
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.qwen4_exp import gbsa as native_gbsa
+from vllm_ascend.models.qwen4_exp import lightning_indexer
+from vllm_ascend.ops.batch_invariant import qsa as operators
 
 
 def config():
@@ -26,31 +30,60 @@ def config():
     )
 
 
-@pytest.mark.parametrize("name", ["gbsa", "gdn", "qsa", "ple"])
-def test_disabled_keeps_native_without_import(monkeypatch, name):
+def test_disabled_keeps_native_without_import(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", False)
     native = object()
     with patch.object(bi, "import_module") as load:
-        assert bi.use_batch_invariant_impl(name)(native) is native
+        assert bi.bind_batch_invariant("unused", layer=native)["layer"] is native
     load.assert_not_called()
 
 
 def test_qsa_registration_keeps_native_base_classes(monkeypatch):
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    indexer, attention = SimpleNamespace(), SimpleNamespace()
-    monkeypatch.setattr(adapter.qsa, "upstream_indexer", indexer)
-    monkeypatch.setattr(adapter.qsa, "upstream_qsa", attention)
-    selected = bi.use_batch_invariant_impl("qsa")(adapter.qsa.AscendQwen4ExpQSAAttention)
-    assert selected is adapter.BatchInvariantQSAAttention
-    assert issubclass(indexer.QSACompressedKeyCache, adapter.qsa.AscendQSACompressedKeyCache)
-    assert issubclass(indexer.QSARawKeyCache, adapter.qsa.QSARawKeyCache)
-    raw = object.__new__(indexer.QSARawKeyCache).get_attn_backend()
-    assert raw is not adapter.qsa.QSAIndexerBackend
+    qsa = adapter.qsa
+    raw_cls = qsa.upstream_indexer.QSARawKeyCache
+    indexer_cls = qsa.upstream_qsa.QSAIndexer
+    selected = bi.bind_batch_invariant(adapter.__name__, attention=qsa.AscendQwen4ExpQSAAttention)
+    assert selected["attention"] is adapter.BatchInvariantQSAAttention
+    assert qsa.upstream_indexer.QSARawKeyCache is raw_cls
+    assert qsa.upstream_qsa.QSAIndexer is indexer_cls
+    raw = object.__new__(adapter._RawKeyCache).get_attn_backend()
+    assert raw is not qsa.QSAIndexerBackend
     assert raw.supports_batch_invariance()
-    assert raw.get_builder_cls() is adapter.qsa.QSAIndexerBackend.get_builder_cls()
-    assert issubclass(attention.QSAIndexer, adapter.qsa.AscendQSAIndexer)
-    assert attention.Qwen4ExpQSABackend.get_builder_cls() is adapter.PackedMetadataBuilder
-    assert adapter.qsa.AscendQSABackend.get_builder_cls() is adapter.qsa.AscendQSAMetadataBuilder
+    assert raw.get_builder_cls() is qsa.QSAIndexerBackend.get_builder_cls()
+    assert adapter.BatchInvariantQSABackend.get_builder_cls() is adapter.PackedMetadataBuilder
+    assert qsa.AscendQSABackend.get_builder_cls() is qsa.AscendQSAMetadataBuilder
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_cache_owner_binding_is_atomic(monkeypatch, fail):
+    cfg = config()
+    common = dict(dtype=torch.bfloat16, cache_config=cfg.cache_config, compress_ratio=4)
+    raw = SimpleNamespace(prefix="raw", key_head_size=128, cache_rope_positions=False, **common)
+    compressed = SimpleNamespace(prefix="compressed", head_size=128, **common)
+    indexer = SimpleNamespace(raw_key_cache=raw, compressed_key_cache=compressed)
+    context = {"raw": raw, "compressed": compressed}
+    cfg.compilation_config = SimpleNamespace(static_forward_context=context)
+
+    def create(*, vllm_config, prefix, **kwargs):
+        assert vllm_config.compilation_config.static_forward_context is not context
+        if fail and prefix == "compressed":
+            raise RuntimeError("construction failed")
+        cache = SimpleNamespace(prefix=prefix, **kwargs)
+        vllm_config.compilation_config.static_forward_context[prefix] = cache
+        return cache
+
+    monkeypatch.setattr(adapter, "_RawKeyCache", create)
+    monkeypatch.setattr(adapter, "_CompressedKeyCache", create)
+    if fail:
+        with pytest.raises(RuntimeError, match="construction failed"):
+            adapter._bind_cache_backends(indexer, cfg)
+    else:
+        adapter._bind_cache_backends(indexer, cfg)
+    assert (indexer.raw_key_cache is raw) == fail
+    assert (indexer.compressed_key_cache is compressed) == fail
+    assert context["raw"] is indexer.raw_key_cache
+    assert context["compressed"] is indexer.compressed_key_cache
 
 
 def test_qsa_constructor_does_not_require_checkpoint_identity(monkeypatch):
@@ -61,7 +94,10 @@ def test_qsa_constructor_does_not_require_checkpoint_identity(monkeypatch):
 
     monkeypatch.setattr(adapter.qsa.AscendQwen4ExpQSAAttention, "__init__", init)
     layer = object.__new__(adapter.BatchInvariantQSAAttention)
-    layer.__init__(vllm_config=config(), prefix="test")
+    with patch.object(adapter, "_bind_cache_backends") as bind:
+        layer.__init__(vllm_config=config(), prefix="test")
+    assert layer.attn_backend is adapter.BatchInvariantQSABackend
+    bind.assert_called_once()
     assert layer.prefix == "test"
 
 
@@ -149,42 +185,53 @@ def test_indexer_selection_uses_live_request_offsets(monkeypatch, lengths, repla
 
 
 @pytest.mark.parametrize("quantized", [True, False])
-def test_indexer_subclass_routes_only_unquantized_prefill(quantized):
-    layer = object.__new__(adapter._Indexer)
+def test_indexer_routes_only_unquantized_prefill(monkeypatch, quantized):
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    bindings = bi.bind_batch_invariant(
+        operators.__name__,
+        gbsa=native_gbsa.qsa_gbsa_attention,
+        indexer=lightning_indexer.qsa_select_paged_tokens_lightning_v2,
+    )
+    assert bindings["gbsa"] is operators.batch_invariant_gbsa
+    select = bindings["indexer"]
     keys = torch.empty(1, 4, 1, 128, dtype=torch.int8 if quantized else torch.bfloat16)
-    layer.compressed_key_cache = SimpleNamespace(kv_cache=keys)
-    layer.token_topk, layer.compress_ratio = 2048, 4
     metadata = SimpleNamespace(qsa_bi_prefill_offsets=[0, 1, 3])
     with (
-        patch.object(adapter.qsa.AscendQSAIndexer, "_select") as native,
-        patch.object(adapter, "select_prefill") as isolated,
+        patch.object(lightning_indexer, "qsa_select_paged_tokens_lightning_v2") as native,
+        patch.object(operators, "select_prefill") as isolated,
     ):
         if quantized:
             with pytest.raises(ValueError, match="indexer keys"):
-                layer._select(None, metadata, None)
+                select(None, keys, metadata, 2048, 4)
             isolated.assert_not_called()
             native.assert_not_called()
             return
-        assert layer._select(None, metadata, None) is isolated.return_value
+        assert select(None, keys, metadata, 2048, 4) is isolated.return_value
         assert isolated.call_args.args[0] == [0, 1, 3]
         native.assert_not_called()
-        assert layer._select(None, SimpleNamespace(), None) is native.return_value
+        assert select(None, keys, SimpleNamespace(), 2048, 4) is native.return_value
 
 
-def test_gdn_other_devices_keep_native_scheduler_and_kernels(monkeypatch):
-    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    monkeypatch.setattr(device_config, "is_950", lambda: False)
-    native = gdn.gdn.AscendGatedDeltaNetAttention
-    with patch.object(bi, "import_module") as load:
-        assert bi.use_batch_invariant_impl("gdn")(native) is native
-    load.assert_not_called()
+def test_gdn_registration_preserves_concrete_layer_and_native_decode(monkeypatch):
+    from vllm.model_executor.custom_op import op_registry_oot
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 
-
-def test_gdn_registration_and_worker_patch_share_decode(monkeypatch):
-    monkeypatch.setattr(device_config, "is_950", lambda: True)
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
     native = gdn.gdn.AscendGatedDeltaNetAttention
-    selected = bi.use_batch_invariant_impl("gdn")(native)
+    bindings = bi.bind_batch_invariant(
+        gdn.__name__, GatedDeltaNetAttention=native, QwenGatedDeltaNetAttention=QwenGatedDeltaNetAttention
+    )
+    selected = bindings["GatedDeltaNetAttention"]
+    concrete = bindings["QwenGatedDeltaNetAttention"]
+    monkeypatch.setitem(op_registry_oot, QwenGatedDeltaNetAttention.__name__, concrete)
+    instance = QwenGatedDeltaNetAttention.__new__(QwenGatedDeltaNetAttention)
+    assert type(instance) is concrete
+    assert isinstance(instance, QwenGatedDeltaNetAttention)
+    assert concrete.forward is QwenGatedDeltaNetAttention.forward
+    assert concrete.__init__ is QwenGatedDeltaNetAttention.__init__
+    assert instance.get_prefill_chunk_alignment() == 1
+    assert concrete._forward_core is gdn.prefill_core
+    assert QwenGatedDeltaNetAttention._forward_core is not gdn.prefill_core
     assert issubclass(selected, native)
     assert selected._forward_core is gdn.prefill_core
     assert selected.get_prefill_chunk_alignment(object.__new__(selected)) == 1
@@ -212,7 +259,8 @@ def test_gdn_registration_and_worker_patch_share_decode(monkeypatch):
 
 @pytest.mark.parametrize("field", ["device", "checkpoint", "recover", "supported"])
 def test_gdn_backend_capabilities(monkeypatch, field):
-    monkeypatch.setattr(device_config, "is_950", lambda: field != "device")
+    device = AscendDeviceType.A3 if field == "device" else AscendDeviceType.A5
+    monkeypatch.setattr(gdn, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     layer = SimpleNamespace(vllm_config=config(), _ascend_internal_checkpoint_enabled=field == "checkpoint")
     backend = object() if field == "recover" else gdn.gdn.AscendGDNFusedAttentionBackend
     with patch.object(gdn.gdn.AscendGatedDeltaNetAttention, "get_attn_backend", return_value=backend):
@@ -225,7 +273,7 @@ def test_gdn_backend_capabilities(monkeypatch, field):
 
 @pytest.mark.parametrize("field", ["cache", "quantized", "dtype", "pcp", "dcp", "speculative", "hisparse"])
 def test_unsupported_attention_configuration_fails_explicitly(monkeypatch, field):
-    monkeypatch.setattr(device_config, "is_950", lambda: True)
+    monkeypatch.setattr(gdn, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     cfg = config()
     if field == "cache":
         cfg.cache_config.cache_dtype = "fp8"

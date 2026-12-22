@@ -29,7 +29,11 @@ def test_aux_cache_backends_scope_batch_invariance(monkeypatch):
     assert not QSAIndexerBackend.supports_batch_invariance()
     assert not PleShortConvAttentionBackend.supports_batch_invariance()
     monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
-    layer = bi.use_batch_invariant_impl("ple")(qwen4.Qwen4ExpPLELayer)
+    from vllm_ascend.attention.batch_invariant.ple import BatchInvariantPLELayer
+
+    build = bi.bind_batch_invariant("vllm_ascend.attention.batch_invariant.ple", ple=qwen4._build_ascend_ple)["ple"]
+    assert build is not qwen4._build_ascend_ple
+    layer = BatchInvariantPLELayer
     backend = object.__new__(layer).get_attn_backend()
     assert issubclass(backend, PleShortConvAttentionBackend)
     assert backend.supports_batch_invariance()

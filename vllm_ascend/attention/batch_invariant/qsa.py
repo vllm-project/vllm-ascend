@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """QSA backend and layer overrides for packed batch-invariant attention."""
 
+from copy import copy
+
 from vllm_ascend.attention.batch_invariant import validate_attention_config
-from vllm_ascend.models.qwen4_exp import lightning_indexer, qsa
-from vllm_ascend.ops.batch_invariant.lightning_indexer import select_prefill
+from vllm_ascend.models.qwen4_exp import qsa
 
 
 def _is_full_graph() -> bool:
@@ -93,28 +94,6 @@ class _CompressedKeyCache(qsa.AscendQSACompressedKeyCache):
         return backend
 
 
-class _Indexer(qsa.AscendQSAIndexer):
-    def _select(self, query, metadata, out, **kwargs):
-        offsets = getattr(metadata, "qsa_bi_prefill_offsets", None)
-        keys = self.compressed_key_cache.kv_cache
-        if lightning_indexer._cache_quant_mode(keys):
-            raise ValueError("QSA batch invariance requires unquantized indexer keys")
-        if offsets is None:
-            return super()._select(query, metadata, out, **kwargs)
-        return select_prefill(
-            offsets,
-            lightning_indexer,
-            query,
-            keys,
-            metadata,
-            self.token_topk,
-            self.compress_ratio,
-            out,
-            indexer_format=getattr(self, "qsa_indexer_format", None),
-            **kwargs,
-        )
-
-
 class _SmallPageIndexBackend(_RawKeyBackend):
     """Reuse the per-request indexer schedule without opting into large pages."""
 
@@ -137,12 +116,45 @@ class BatchInvariantQSAAttention(qsa.AscendQwen4ExpQSAAttention):
             raise ValueError("QSA batch invariance requires BF16 cache pages")
         if self.indexer.qsa_indexer_format is not qsa.QSAIndexerFormat.BF16:
             raise ValueError("QSA batch invariance requires BF16 indexer keys")
+        self.attn_backend = BatchInvariantQSABackend
+        _bind_cache_backends(self.indexer, vllm_config)
 
 
-def register_qsa_backends():
-    """Register the same constructor bindings as native QSA, before layer creation."""
-    qsa.upstream_indexer.QSARawKeyCache = _RawKeyCache
-    qsa.upstream_indexer.QSACompressedKeyCache = _CompressedKeyCache
-    qsa.upstream_qsa.QSAIndexer = _Indexer
-    qsa.upstream_qsa.Qwen4ExpQSABackend = BatchInvariantQSABackend
-    return BatchInvariantQSAAttention
+def _bind_cache_backends(indexer, vllm_config):
+    """Install cache owners before planning, without changing upstream classes."""
+    raw = indexer.raw_key_cache
+    compressed = indexer.compressed_key_cache
+    context = vllm_config.compilation_config.static_forward_context
+    if context.get(raw.prefix) is not raw or context.get(compressed.prefix) is not compressed:
+        raise ValueError("QSA batch invariance requires the original cache owners")
+
+    # Upstream creates the cache descriptors inside its indexer constructor.
+    # Stage both in an isolated context, so a failed constructor leaves the
+    # real context and the indexer pointing at the same original owners.
+    local = copy(vllm_config)
+    local.compilation_config = copy(vllm_config.compilation_config)
+    local.compilation_config.static_forward_context = {}
+    new_raw = _RawKeyCache(
+        vllm_config=local,
+        head_size=raw.key_head_size,
+        dtype=raw.dtype,
+        cache_rope_positions=raw.cache_rope_positions,
+        cache_config=raw.cache_config,
+        prefix=raw.prefix,
+        compress_ratio=raw.compress_ratio,
+    )
+    new_compressed = _CompressedKeyCache(
+        vllm_config=local,
+        head_size=compressed.head_size,
+        dtype=compressed.dtype,
+        cache_config=compressed.cache_config,
+        prefix=compressed.prefix,
+        compress_ratio=compressed.compress_ratio,
+    )
+    indexer.raw_key_cache = new_raw
+    indexer.compressed_key_cache = new_compressed
+    context.update({raw.prefix: new_raw, compressed.prefix: new_compressed})
+
+
+def register(use_batch_invariant_impl):
+    use_batch_invariant_impl("attention")(BatchInvariantQSAAttention)

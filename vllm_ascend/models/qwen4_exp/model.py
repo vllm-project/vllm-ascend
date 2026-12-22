@@ -114,11 +114,12 @@ upstream_model.sp_shard = sp_shard
 upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
-upstream_model.Qwen4ExpQSAAttention = bi.use_batch_invariant_impl("qsa")(AscendQwen4ExpQSAAttention)
+upstream_model.Qwen4ExpQSAAttention = bi.bind_batch_invariant(
+    "vllm_ascend.attention.batch_invariant.qsa", attention=AscendQwen4ExpQSAAttention
+)["attention"]
 upstream_model.GatedResidual = upstream_hc.GatedResidual
 
 
-@bi.use_batch_invariant_impl("ple")
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
@@ -130,7 +131,9 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 
 
 # The upstream decoder resolves this module global when it creates each PLE.
-upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
+upstream_model.Qwen4ExpPLELayer = bi.bind_batch_invariant(
+    "vllm_ascend.attention.batch_invariant.ple", ple=_build_ascend_ple
+)["ple"]
 
 
 def filter_skipped_qsa_scales(

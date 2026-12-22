@@ -18,3 +18,9 @@ class BatchInvariantPLELayer(AscendPLELayer):
 
     def get_attn_backend(self) -> type[BatchInvariantPLEBackend]:
         return BatchInvariantPLEBackend
+
+
+def register(use_batch_invariant_impl):
+    @use_batch_invariant_impl("ple")
+    def build_ple(config, vllm_config, **kwargs):
+        return BatchInvariantPLELayer(config, vllm_config=vllm_config, **kwargs)

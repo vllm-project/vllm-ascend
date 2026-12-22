@@ -14,7 +14,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 )
 
 _TILE_ROWS = 32
-_checked_metadata_devices: set[torch.device] = set()
+_GBSA_V8_HEADER = (0x5341534D, 8, 272)
 
 
 def _use_batch_invariant_gbsa_schedule(metadata: torch.Tensor) -> None:
@@ -23,12 +23,11 @@ def _use_batch_invariant_gbsa_schedule(metadata: torch.Tensor) -> None:
     # Reject an unfamiliar layout before writing to the scheduling fields.
     if metadata.dtype != torch.int32 or metadata.shape != (1024,):
         raise RuntimeError("Unexpected CANN GBSA metadata layout in batch-invariant mode")
-    if metadata.device not in _checked_metadata_devices:
-        # All calls on this worker use the same loaded CANN library. Check once
-        # during warm-up; a D2H read on every decode step serializes the stream.
-        if metadata[:3].tolist() != [0x5341534D, 8, 272]:
-            raise RuntimeError("Batch-invariant GBSA requires the CANN v8 scheduling metadata")
-        _checked_metadata_devices.add(metadata.device)
+    # The producer owns the layout of each buffer. A previous invocation on
+    # the same device cannot validate a new buffer. Stay on the current stream.
+    magic, version, size = _GBSA_V8_HEADER
+    valid = (metadata[0] == magic) & (metadata[1] == version) & (metadata[2] == size)
+    torch._assert_async(valid, "Batch-invariant GBSA requires the CANN v8 scheduling metadata")
     # fdActiveCoreNum, decodePerCoreTaskNum, combineTaskNum, fdScheduleFlags,
     # fdTotalFlatTaskNum, fdPartialTaskNum. Retain FD_ACTUAL_BLOCK_PREFIX.
     metadata[5:11].zero_()
