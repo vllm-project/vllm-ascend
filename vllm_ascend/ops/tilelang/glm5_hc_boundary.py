@@ -40,9 +40,8 @@ _TILINGS = (
     _Tiling(384, 16, 3, 64),
     _Tiling(512, 16, 4, 64),
 )
-# The external norm-quant path loses its speedup on very small batches and
-# the last 16-row tile before the projection switches to four-row groups.
-_SEPARATE_NORM_RANGES = ((6, 112), (129, _TILINGS[-1].max_rows))
+# The measured external RMSNorm + MXFP8 workload starts at six local rows.
+_MIN_QUANT_ROWS = 6
 
 
 def can_use_tilelang_hc(config: VllmConfig, streams: int, hidden: int, iterations: int) -> bool:
@@ -131,9 +130,8 @@ def register_boundary_warmup(
 
 def prefers_tilelang_boundary(rows: int, keep_norm_for_quant: bool) -> bool:
     # Larger batches use a different native HCPre reduction order.
-    if keep_norm_for_quant:
-        return any(start <= rows <= end for start, end in _SEPARATE_NORM_RANGES)
-    return 0 < rows <= _TILINGS[-1].max_rows
+    min_rows = _MIN_QUANT_ROWS if keep_norm_for_quant else 1
+    return min_rows <= rows <= _TILINGS[-1].max_rows
 
 
 def supports_boundary(x, residual, post, comb, weight, scale, base, gamma) -> bool:

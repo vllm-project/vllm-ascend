@@ -9,7 +9,7 @@
 ### Algorithm flow
 
 1. Each `T.MixedKernel` block processes up to 16 token rows at a time. Two Vector subcores compute HCPost in FP32, round the residual to BF16 and write it to the output. They also send the rounded values to Cube through compact NZ buffers. Cube projects them using HF32 inputs and FP32 accumulation.
-2. Each projection covers a contiguous segment of the flattened residual. At 129–512 rows a block shares one input tile across two output streams. From 257 through 512 rows, both streams also reuse the FP32 input vectors. Each stream has a separate Cube accumulator and two local buffers so the next panel can be computed while the previous one moves to L1. Cube writes the 24 projection values directly to global memory. Vector computes the square sum in HCPre reduction order and writes the remaining eight columns. The second kernel reads the sum from column 24.
+2. Each projection covers a contiguous segment of the flattened residual. For single-vector square reductions a block reuses the five input vectors across two output streams. Each stream has its own Cube accumulator and a separate buffer per 512-column panel. Wider reductions keep the streams independent. For short, evenly sized chunks the kernel unrolls both loops while keeping a separate horizontal sum per chunk. Cube writes the 24 projection values directly to global memory. Vector computes the square sum in HCPre reduction order and writes the remaining eight columns. The second kernel reads the sum from column 24.
 3. Up to 64 Vector blocks reduce the partial projections, compute the gates and run Sinkhorn. Four accumulators sum segments by index modulo four and merge as `(0 + 3) + (1 + 2)`. The kernel rounds the collapsed input to BF16 before optional RMSNorm.
 
 The updated residual also feeds the next boundary. The only inter-kernel scratch tensor holds FP32 partial projections. Each call allocates its own tensor. ACL Graph retains the captured allocation.
@@ -49,12 +49,10 @@ Quantized dense FFNs that pass a projection to `maybe_fused_rms_norm_quant` keep
 | --- | --- |
 | 0 | Return empty outputs without launching HC kernels. |
 | 1–5 | TileLang with fused RMSNorm. |
-| 6–112 | TileLang for both paths. |
-| 113–128 | TileLang with fused RMSNorm. |
-| 129–512 | TileLang for both paths. |
+| 6–512 | TileLang for both paths. |
 | Above 512 | Native HCPost and HCPre on both paths. |
 
-The custom op selects the implementation at runtime so one dynamic graph can cover both paths. Above 512 rows the native HCPre reduction order changes, which can affect BF16 rounding and MXFP8 scales. Unsupported layouts also use native HC operators. Views with a storage offset misaligned to 32 bytes are copied before launch. In the projection kernel, each Vector subcore reads, updates and writes only its valid rows. SIMD zeroes the unused rows of the on-chip Cube input. Both subcores participate in every handoff, even when one has no valid rows. For more than 32 rows, up to 32 persistent Cube blocks reuse the projection weights in L1.
+The external RMSNorm and MXFP8 measurements start at six local rows. Smaller quantized batches keep the native path. The custom op selects the implementation at runtime so one dynamic graph can cover both paths. Above 512 rows the native HCPre reduction order changes, which can affect BF16 rounding and MXFP8 scales. Unsupported layouts also use native HC operators. Views with a storage offset misaligned to 32 bytes are copied before launch. In the projection kernel, each Vector subcore reads, updates and writes only its valid rows. SIMD zeroes the unused rows of the on-chip Cube input. Both subcores participate in every handoff, even when one has no valid rows. For more than 32 rows, up to 32 persistent Cube blocks reuse the projection weights in L1.
 
 | Local rows M | Projection segment | Square reduction chunk | Rows per Vector block in the second kernel |
 | --- | --- | --- | --- |
@@ -85,9 +83,9 @@ pytest -q tests/e2e/pull_request/one_card/test_glm5_hc_boundary.py
 ## Example
 
 After attention, a quantized dense FFN keeps RMSNorm with its input quantizer.
-For 112 BF16 rows of width 4096, the two TileLang kernels update the four
-residual streams, mixing coefficients and next input. At 113 rows the native
-Post and Pre run once each. TileLang resumes at 129 rows. Both paths return
-the unnormalized input for the external RMSNorm.
+For 113 BF16 rows of width 4096, the last 16-row tile has one valid row.
+Both Vector subcores supply the Cube input, with zeros in the unused rows.
+Only the valid row updates the residual and partial projections. The second
+kernel returns the unnormalized input for the external RMSNorm.
 [The graph test](../../../../tests/e2e/pull_request/one_card/test_glm5_hc_boundary.py)
 checks the selected path and compares replay with native output after changing the input.

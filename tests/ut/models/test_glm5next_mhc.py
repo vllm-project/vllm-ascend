@@ -84,8 +84,8 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
         (6, True, True),
         (6, False, True),
         (112, True, True),
-        (113, True, False),
-        (128, True, False),
+        (113, True, True),
+        (128, True, True),
         (129, True, True),
         (256, True, True),
         (257, True, True),
@@ -116,7 +116,10 @@ def test_mhc_tilelang_row_selection(rows, keep_norm_for_quant, fused):
         (33, 32, 320),
         (49, 32, 256),
         (65, 32, 192),
+        (80, 32, 192),
         (81, 32, 128),
+        (113, 32, 128),
+        (128, 32, 128),
         (129, 32, 64),
         (256, 32, 64),
         (257, 16, 64),
@@ -145,8 +148,7 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
         scale = torch.empty(3)
         base = torch.empty(24)
         gamma = torch.empty(4096, dtype=torch.bfloat16)
-    apply_norm = not hc.prefers_tilelang_boundary(rows, keep_norm_for_quant=True)
-    hc._hc_boundary(x, residual, post, comb, weight, scale, base, gamma, 20, 1e-5, 1e-6, 1e-5, apply_norm=apply_norm)
+    hc._hc_boundary(x, residual, post, comb, weight, scale, base, gamma, 20, 1e-5, 1e-6, 1e-5, apply_norm=False)
 
     partial = project.call_args.args[-1]
     assert partial is finish.call_args.args[1]
@@ -159,7 +161,7 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
             assert key[-1] == square_chunk
 
 
-@pytest.mark.parametrize("rows", [113, 128, 513, 4097])
+@pytest.mark.parametrize("rows", [5, 513, 4097])
 def test_mhc_quantized_boundary_preserves_native_input(monkeypatch, rows):
     x = torch.empty(rows, 4096, dtype=torch.bfloat16, device="meta")
     residual = torch.empty(rows, 4, 4096, dtype=x.dtype, device=x.device)

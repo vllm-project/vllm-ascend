@@ -200,6 +200,9 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
     # A single vector needs no inner accumulation. Keep the loop rolled in that case.
     block_size = chunk if chunk > 1 else vectors
     blocks = (vectors + block_size - 1) // block_size
+    # Fully unroll short uniform chunks to expose independent vector loads.
+    # Keep longer or partial chunks rolled to limit the instruction footprint.
+    unroll_chunk = vectors % block_size == 0 and block_size < blocks
     # Two independent projections can reuse the same HCPost inputs without
     # changing the order of the contiguous K segments consumed by HCPre.
     outputs = (2 if square_chunk == _VECTOR_WIDTH else 1) if split_streams else streams
@@ -209,9 +212,9 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
     steps = panels * outputs
     span = width * panels
     tiles_per_stream = hidden // span
-    # For two 1024-column projections, load and convert each input vector once.
-    # Each output keeps its own Cube accumulator and one UB buffer per panel.
-    paired = outputs == 2 and panels == 2
+    # A single-vector square reduction lets both outputs share the input
+    # conversions regardless of how many panels each projection spans.
+    paired = outputs == 2
     panel_count = steps if paired else min(steps, 2)
 
     @T.prim_func
@@ -303,7 +306,12 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
                             for block in T.unroll(blocks, explicit=True):
                                 square = T.simd.alloc_var("float32")
                                 square = T.simd.vdup(0.0, "float32")
-                                for j in T.serial(block * block_size, T.min((block + 1) * block_size, vectors)):
+                                for lane in (
+                                    T.unroll(block_size, explicit=True)
+                                    if unroll_chunk
+                                    else T.serial(block * block_size, T.min((block + 1) * block_size, vectors))
+                                ):
+                                    j = block * block_size + lane if unroll_chunk else lane
                                     k = offset + j * 64
                                     v = T.simd.vcvt(T.simd.vld(x[r, k], "UNPK_B16"), "float32", mask)
                                     v0 = T.simd.vcvt(T.simd.vld(residual[r, 0, k], "UNPK_B16"), "float32", mask)
