@@ -203,7 +203,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         ):
             return None
 
-        lengths = []
+        lengths: list[tuple[int, int] | None] = []
         drafts = batch.num_draft_tokens_per_req
         for i in range(batch.num_reqs):
             # Prompt-only rows have no speculative tokens to roll back.

@@ -158,7 +158,7 @@ def prepare_qsa_union_batches(
             seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
         if len(request_indices) == 1:
             max_query_length = num_rows
-            fixed_q_length = max_query_length
+            fixed_q_length: int | None = max_query_length
             fixed_kv_length = host_lengths[0] if seq_lens_cpu is None else int(seq_lens_cpu[0])
         else:
             kv_lengths = host_lengths if seq_lens_cpu is None else seq_lens_cpu.tolist()

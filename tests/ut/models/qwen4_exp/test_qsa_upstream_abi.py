@@ -747,7 +747,7 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, s
         assert qsa._qsa_metadata_options.get() == (False, False)
         return use_triton
 
-    batch = SimpleNamespace(is_dummy=False, num_tokens=2, num_tokens_after_padding=2)
+    batch = SimpleNamespace(is_dummy=False, has_prefill=False, num_tokens=2, num_tokens_after_padding=2)
     padded = SimpleNamespace(is_dummy=False, num_tokens=3, num_tokens_after_padding=4)
     idle = SimpleNamespace(is_dummy=True)
     assert prepare(batch, CUDAGraphMode.NONE)
