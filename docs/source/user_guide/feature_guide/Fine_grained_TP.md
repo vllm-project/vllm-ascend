@@ -1,6 +1,54 @@
 # Fine-Grained Tensor Parallelism (Fine-grained TP)
 
-## Feature Introduction
+## Per-layer TP groups in vLLM
+
+With a vLLM build that supports the per-layer TP groups below, pass the group sizes directly to `vllm serve`. Each size counts **all ranks in that layer's group**. The Ascend plugin also accepts the original `finegrained_tp_config` fields. If you set both forms for a layer, they must resolve to the same size.
+
+| vLLM option | Ascend field | Group size when the Ascend field is set to a factor `N > 1` |
+| --- | --- | --- |
+| `-tp.embed_tokens` | `embedding_tensor_parallel_size` | TP × PCP × N |
+| `-tp.lm_head` | `lmhead_tensor_parallel_size` | TP × PCP × N |
+| `-tp.o_proj` | `oproj_tensor_parallel_size` | N |
+| `-tp.mlp` | `mlp_tensor_parallel_size` | N |
+| `-tp.shared_expert` | `shared_expert_tensor_parallel_size` | N |
+| `-tp.qkv_iproj` | `qkv_iproj_tensor_parallel_size` | N |
+| `-tp.g_proj` | `gproj_tensor_parallel_size` | N |
+
+For example, add the following arguments to shard both vocabulary weights over eight devices in a PCP-capable MoE model.
+
+```shell
+-tp 2 -pcp 2 -dp 2 -tp.embed_tokens 8 -tp.lm_head 8
+```
+
+Using `4` for both layers in this example keeps each group within one DP replica. A vocabulary group can use ordinary TP or TP × PCP times a divisor of DP. Tied embeddings and LM heads need equal sizes. When either vocabulary option is explicit, the other defaults to ordinary TP unless configured separately. With neither option set, Ascend preserves its PCP sharding default.
+
+For Qwen3-30B-A3B, the following arguments shard the output projection over four DP ranks and share the two vocabulary weights across the same four ranks.
+
+```shell
+-tp 1 -dp 4 -tp.o_proj 4 -tp.embed_tokens 4 -tp.lm_head 4
+```
+
+Groups spanning DP require an MoE model. The five projection and expert options require TP = PCP = DCP = PP = 1 and group sizes dividing DP. Choose layers present in the model. `mlp` selects dense blocks and `shared_expert` selects unfused shared experts. Per-layer sharding is incompatible with LoRA and batch-sharded sampling. Cross-DP LM heads do not support prompt logprobs.
+
+GLM-5.3-Flash supports independent KDA input and gate groups. Each size must divide the number of KDA heads. For example, the following configuration shards Q, K, V and beta across four DP ranks and the output of `g_b_proj` across two. The low-rank `f_a` and `g_a` columns remain replicated. Either option can be used alone.
+
+```shell
+-tp 1 -dp 4 -tp.qkv_iproj 4 -tp.g_proj 2
+```
+
+Ascend binds the NPU weights to vLLM's projection groups. In eager execution each GLM projection restores the local token rows before the next group computes its capacity. Standard output projections, dense MLPs and serial shared experts use vLLM's collectives. The split shared-expert path also uses vLLM's gather and reduce-scatter around NPU quantization, gating or stream synchronization.
+
+Kimi-K3.1 KDA requires mixed-precision QKV and full-rank output gates. It can share a gather between QKV and G. CANN kernels that consume packed QKV or gate shards and the grouped DeepSeek-V4 output projection keep their device-specific layouts.
+
+Eager execution uses the token counts from DP synchronization to pad the input exchanges for the current step. The LM head uses the number of rows to score after PCP restores the requests, including speculative verification rows. Draft sampling uses the synchronized request count. Idle ranks join the same collectives, and graph replay uses the current capture bucket. Small exchanges combine vocabulary shards in one collective after the lookup or projection. Large tensors can use a two-stage exchange to reduce temporary storage and traffic. The groups support eager prefill and graph decode without requiring a separate PD decode deployment.
+
+On a separate PD decode node (`kv_role=kv_consumer`), O projection, dense MLP, shared expert, G projection and Kimi KDA QKV sharding require `PreemptOffloadConnector`. If KV offload fails on preemption, the scheduler aborts the request to prevent recomputation with a different weight layout on the prefill node. This requirement also applies in eager mode.
+
+Load the original checkpoint when the layer groups span PCP or DP. The `sharded_state` and `runai_streamer_sharded` formats identify only PP and TP ranks.
+
+## Earlier vLLM releases
+
+The remaining sections describe the plugin-managed implementation used by vLLM v0.35.0 and the earlier pinned main revision `d85892a64f`. The fixed capacities, graph-only restrictions, and measurements below apply to that implementation.
 
 Fine-Grained Tensor Parallelism (Fine-grained TP) extends standard tensor parallelism with **independent tensor-parallel sizes for different model components** — embedding, LM head, attention output projection (o_proj), MLP blocks, and QKV input projection (QKV IProj) — configured via the `finegrained_tp_config` parameter. Instead of a single global `tensor_parallel_size`, each component is sharded along the data-parallel (DP) axis with its own size, reducing per-device weight memory. The feature supports MoE models only.
 

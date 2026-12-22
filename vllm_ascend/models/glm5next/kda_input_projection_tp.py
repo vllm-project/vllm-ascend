@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from vllm.distributed.parallel_state import GroupCoordinator
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.distributed.parallel_state import projection_tp
 
 if TYPE_CHECKING:
     from .kda import Glm5NextLinearAttention
@@ -25,10 +26,27 @@ class KDAInputProjectionTPLayout:
         self.head_dim = head_dim
         self.width = self.heads * head_dim
 
-    @staticmethod
-    def prepare_input(hidden: torch.Tensor) -> tuple[torch.Tensor, int]:
+    def prepare_input(
+        self, hidden: torch.Tensor, gate_group: GroupCoordinator | None = None
+    ) -> tuple[torch.Tensor, int]:
         local_tokens = hidden.shape[0]
+        if projection_tp is not None and torch.compiler.is_compiling():
+            # Dispatch already aligned the input of a compiled layer.
+            return hidden, local_tokens
         dp_tokens = _EXTRA_CTX.max_tokens_across_dp
+        # Kimi QKV and G reuse the same padded owner tensor. For nested
+        # subgroups the wider group determines both exchanges. Non-nested
+        # groups retain the common DP bound to keep overlapping peers aligned.
+        group = self.group or gate_group
+        if group is not None and gate_group is not None:
+            if gate_group.world_size % group.world_size == 0:
+                group = gate_group
+            elif group.world_size % gate_group.world_size:
+                group = None
+        if projection_tp is not None and group is not None:
+            counts = projection_tp.projection_token_counts(group)
+            if counts is not None:
+                dp_tokens = counts[1]
         capacity = max(local_tokens, dp_tokens) if dp_tokens is not None else local_tokens
         if capacity > local_tokens:
             hidden = F.pad(hidden, (0, 0, 0, capacity - local_tokens))

@@ -33,7 +33,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
+from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group, projection_tp
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
@@ -165,6 +165,8 @@ class PCPColumnParallelLinear(ColumnParallelLinear):
         )
 
     def forward(self, input_):
+        if getattr(self, "dp_projection", None) is not None:
+            return super().forward(input_)
         bias = self.bias if not self.skip_bias_add else None
         output = self.quant_method.apply(self, input_, bias)
         if self.gather_output:
@@ -303,12 +305,24 @@ class PCPGlm5NextMergedColumnParallelLinear(_Glm5NextMergedColumnParallelLinear,
         # #66784's inherited merged loaders read this even for unpadded PCP
         # projections, whose constructor bypasses the merged initializer.
         self.padding_size = 0
-        self.output_sizes = output_sizes.copy()
-        for sid in self.replicated_shard_ids:
-            self.output_sizes[sid] *= tp_size
+        group = kwargs.get("tp_group")
+        if projection_tp is not None and group is not None:
+            # Let vLLM own both the checkpoint offsets and the exchange.
+            # f_a and g_a stay local even when g_b uses a different group.
+            groups = tuple(None if sid in self.replicated_shard_ids else group for sid in range(len(output_sizes)))
+            self.dp_layout = projection_tp.PackedProjection(output_sizes, groups)
+            self.output_sizes = self.dp_layout.output_sizes
+            self.parallel_group = group
+            self.requires_unquantized_input = True
+        else:
+            self.output_sizes = output_sizes.copy()
+            for sid in self.replicated_shard_ids:
+                self.output_sizes[sid] *= tp_size
         # MergedColumnParallelLinear's constructor hardcodes the TP group.
         # Retain its shard loaders while allocating through the PCP column layer.
         PCPColumnParallelLinear.__init__(self, input_size, sum(self.output_sizes), **kwargs)
+        if projection_tp is not None and self.dp_layout is not None:
+            self.dp_projection = self.dp_layout.bind(self)
         # vLLM #63752: the PCP allocation bypasses the stacked initializer.
         self.shard_ids = tuple(range(len(self.output_sizes)))
         self.loaded_shard_ids: dict[str, set[str | int]] = {}
@@ -453,7 +467,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if qkv_iproj_tp_size > 1:
             group = get_qkv_iproj_tp_group()
             projection_tp_size = group.world_size
-            self.projection_tp = KDAInputProjectionTP(group, self.num_heads, self.head_dim)
+            # Older vLLM versions need the separate projection helper.
+            # PackedProjection restores local tokens inside the layer.
+            if projection_tp is None:
+                self.projection_tp = KDAInputProjectionTP(group, self.num_heads, self.head_dim)
             merged_linear = PCPGlm5NextMergedColumnParallelLinear
             merged_linear_kwargs["tp_group"] = group
 
@@ -621,6 +638,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def _forward_regular_tp(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Only the core needs live metadata. Capture both projections and the norm.
         qkv, g1, beta, g2 = self._input_projection(hidden_states)
+        if hidden_states.shape[0] == 0:
+            # Idle owners still participate in every enabled projection.
+            return self.o_proj(g2.flatten(1))[0]
 
         core_attn_out = torch.empty(
             (1, hidden_states.size(0), self.local_num_heads, self.head_dim),

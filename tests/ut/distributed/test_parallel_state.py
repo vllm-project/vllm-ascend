@@ -118,6 +118,57 @@ def test_qkv_iproj_groups_partition_dp_ranks(mock_distributed, monkeypatch, size
             parallel_state.get_qkv_iproj_tp_group()
 
 
+@pytest.mark.skipif(parallel_state.projection_tp is None, reason="requires upstream projection groups")
+def test_projection_groups_reuse_upstream_lifetime(mock_distributed, monkeypatch):
+    sizes = {"o_proj": 2, "mlp": 2, "shared_expert": 2, "qkv_iproj": 2, "g_proj": 2}
+    parallel = ParallelConfig(tensor_parallel_size=1, data_parallel_size=8, tensor_parallel_group_sizes=sizes)
+    config = SimpleNamespace(
+        kvpp_config=SimpleNamespace(size=1),
+        pd_tp_ratio=1,
+        pd_head_ratio=1,
+        finegrained_tp_config=FinegrainedTPConfig(
+            oproj_tensor_parallel_size=2,
+            mlp_tensor_parallel_size=2,
+            shared_expert_tensor_parallel_size=2,
+            qkv_iproj_tensor_parallel_size=2,
+            gproj_tensor_parallel_size=2,
+        ),
+    )
+    monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: 8)
+    monkeypatch.setattr(parallel_state, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(parallel_state, "model_parallel_initialized", lambda: False)
+    group = MagicMock(world_size=2)
+    parent = parallel_state.vllm_parallel_state
+    monkeypatch.setattr(parent, "peek_tp_group_for_parallel_group", lambda name: group)
+    with (
+        patch.object(parallel_state, "init_model_parallel_group") as create,
+        patch.object(parent, "get_tp_group", return_value=group) as get,
+    ):
+        try:
+            init_ascend_model_parallel(parallel)
+            assert not any(
+                call.kwargs.get("group_name") in {"otp", "mlptp", "shared_expert_tp", "qkv_iproj_tp", "gproj_tp"}
+                for call in create.call_args_list
+            )
+            assert get_otp_group() is group
+            with pytest.raises(ValueError, match="tp.mlp"):
+                parallel_state.validate_projection_tp_groups()
+            monkeypatch.setattr(parallel_state, "is_draft_config_context", lambda: True)
+            assert parallel_state.get_mlp_tp_group() is group
+            with pytest.raises(ValueError, match="tp.mlp"):
+                parallel_state.validate_projection_tp_groups()
+            monkeypatch.setattr(parallel_state, "is_draft_config_context", lambda: False)
+            assert parallel_state.get_mlp_tp_group() is group
+            assert parallel_state.get_shared_expert_tp_group() is group
+            assert parallel_state.get_qkv_iproj_tp_group() is group
+            assert parallel_state.get_gproj_tp_group() is group
+            parallel_state.validate_projection_tp_groups()
+            assert {call.args[0] for call in get.call_args_list if call.args} == set(sizes)
+        finally:
+            destroy_ascend_model_parallel()
+    group.destroy.assert_not_called()
+
+
 def _build_parallel_config(
     tensor_parallel_size=1,
     pipeline_parallel_size=1,

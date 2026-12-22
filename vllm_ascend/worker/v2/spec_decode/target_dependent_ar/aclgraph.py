@@ -30,6 +30,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     model_capture_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import draft_vocab_graph_context
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 if TYPE_CHECKING:
@@ -198,7 +199,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     *(self.speculator.num_speculative_steps,),
                 )
 
-            CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
+            with draft_vocab_graph_context():
+                CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""

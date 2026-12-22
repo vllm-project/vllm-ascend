@@ -49,7 +49,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     install_ascend_dflash_input_preparation,
 )
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
-from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin, replicated_draft_sync
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
 
@@ -346,10 +346,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        # PCP restores global requests for the replicated draft, whereas the
-        # target DP sync describes its rank-local batch. Negotiate draft
-        # capacity independently for PCP.
-        sync_state = None if self.pcp_manager is not None else dp_sync_state
+        sync_state = replicated_draft_sync(dp_sync_state, self.pcp_manager)
         if dummy_run and skip_attn_for_dummy_run:
             # Profiling runs the draft with its own query token count, which
             # can differ from the target batch. Let forward_context coordinate

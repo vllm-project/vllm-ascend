@@ -52,3 +52,28 @@ def test_dspine_constructor_defers_to_shared_runtime(monkeypatch, adaptive, draf
     assert speculator.use_fp64_gumbel is fp64
     assert type(speculator.candidate_sampler) is CandidateSampler
     assert speculator.candidate_sampler.scores.shape == (2, 3, 2)
+
+
+def test_dspine_requires_row_addressable_weights_on_upstream_group(monkeypatch):
+    from vllm_ascend.models import qwen3_dspine as dspine
+
+    monkeypatch.setattr(dspine, "get_rotation_path", lambda config: None)
+    monkeypatch.setattr(dspine, "torch_npu", SimpleNamespace(Format=SimpleNamespace(ND=0), get_npu_format=lambda _: 0))
+    layer = SimpleNamespace(weight=torch.ones(3, 2))
+    injection = SimpleNamespace(predecessor_gate=layer, message=layer, writes=[layer])
+    head = SimpleNamespace(
+        weight=layer.weight,
+        quant_method=dspine.UnquantizedLinearMethod(),
+        parallel_mode=dspine.VocabParallelMode.FINE_GRAINED,
+    )
+    draft = dspine.AscendDSpineQwen3ForCausalLM.__new__(dspine.AscendDSpineQwen3ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.lm_head = head
+    draft.model = SimpleNamespace(injection=injection)
+    with pytest.raises(NotImplementedError, match="sharding"):
+        draft.post_process(None)
+    head.use_vocab_group = True
+    draft.post_process(None)
+    head.quant_method = object()
+    with pytest.raises(ValueError, match="unquantized"):
+        draft.post_process(None)

@@ -159,6 +159,30 @@ def test_set_mc2_tokens_capacity_prefill_mc2_uses_max_num_batched_tokens(monkeyp
     assert afc.get_mc2_tokens_capacity() == 520
 
 
+@pytest.mark.parametrize("mode,expected", [(CUDAGraphMode.FULL_DECODE_ONLY, 6), (CUDAGraphMode.FULL, 512)])
+def test_mc2_capacity_uses_only_active_capture_grids(mode, expected):
+    # K=5, one decode request. The split grid retains the default prefill
+    # limit even when the shared capture list contains only decode graphs.
+    sizes = [1, 2, 3, 4, 5, 6]
+    if mode == CUDAGraphMode.FULL:
+        sizes.append(512)
+    config = _make_vllm_config(
+        cudagraph_capture_sizes=sizes,
+        max_cudagraph_capture_size=max(sizes),
+        max_num_batched_tokens=2048,
+    )
+    compilation = config.compilation_config
+    compilation.cudagraph_mode = mode
+    compilation.decode_cudagraph_capture_request_sizes = [1]
+    compilation.max_decode_cudagraph_capture_tokens = 6
+    compilation.max_prefill_cudagraph_capture_tokens = 512
+    config.get_decode_cudagraph_query_lens = lambda length: {length: 128}
+
+    afc.set_mc2_tokens_capacity(config, max_num_reqs=128, uniform_decode_query_len=6)
+
+    assert afc.get_mc2_tokens_capacity() == expected
+
+
 @pytest.mark.parametrize(
     "prefill_tokens,decode_sizes,query_lens,token_cap,tp_size,expected",
     [

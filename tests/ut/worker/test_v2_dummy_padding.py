@@ -29,7 +29,10 @@ def runner(buffers):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.kv_block_zeroer = None
     runner._target_uses_flashmla = False
-    runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    runner.vllm_config = SimpleNamespace(
+        kv_transfer_config=None, parallel_config=SimpleNamespace(has_cross_dp_tp=False)
+    )
+    runner._sync_vocab_counts = False
     runner.input_buffers = buffers
     runner.debugger = None
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE)
@@ -44,6 +47,16 @@ def runner(buffers):
     runner.eplb = Mock()
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     return runner
+
+
+@pytest.mark.parametrize("idle,active", [(True, True), (True, False), (False, True)])
+def test_dummy_joins_target_sampling_only_for_idle_dp_with_cross_dp_tp(runner, idle, active):
+    runner.vllm_config.parallel_config.has_cross_dp_tp = active
+    runner.eplb.idle_dummy_recording.return_value = nullcontext()
+    runner.model_state = SimpleNamespace(is_runtime_idle_dp_run=False)
+    with patch.object(GPUModelRunner, "_dummy_run") as parent:
+        runner._dummy_run(1, is_idle_dp=idle, is_profile=True)
+    assert parent.call_args.kwargs.get("join_dp_sampling", False) is (idle and active)
 
 
 def _make_graph_manager(buffers, mode, uniform, capture_size):
@@ -157,6 +170,7 @@ def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode
     runner.kv_connector = Mock()
     runner.model_state = SimpleNamespace()
     scheduler_output.skip_drafts = False
+    scheduler_output.num_spec_tokens_to_schedule = uniform - 1
     draft = _make_graph_manager(buffers, draft_mode, uniform, capture_size)
     make_dummy = AscendInputBatch.make_dummy
 

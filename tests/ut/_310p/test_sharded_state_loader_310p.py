@@ -52,11 +52,11 @@ class TestShardedStateLoader310(TestBase):
     """Test cases for ShardedStateLoader310."""
 
     @patch("vllm.model_executor.model_loader.ShardedStateLoader._filter_subtensors")
-    @patch("vllm.distributed.get_tensor_model_parallel_rank")
+    @patch("vllm.distributed.parallel_state._TP", world_size=1, rank_in_group=0)
+    @patch("vllm.distributed.parallel_state._PP", world_size=1, rank_in_group=0)
     @patch("safetensors.torch.save_file")
-    def test_save_model_with_nd_format_310(self, mock_save_file, mock_get_rank, mock_filter):
+    def test_save_model_with_nd_format_310(self, mock_save_file, _pp, _tp, mock_filter):
         """Test save_model with ND format tensors (no conversion needed)."""
-        mock_get_rank.return_value = 0
         mock_filter.side_effect = lambda x: x
         weight = torch.arange(4, dtype=torch.float32).reshape(2, 2)
 

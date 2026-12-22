@@ -9,7 +9,7 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size, get_tp_group
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadataBuilder
 from vllm.model_executor.utils import replace_parameter
@@ -69,6 +69,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_KV_CACHE_TUPLE_LEN,
     OFFLOAD_V_CACHE_NPU_INDEX,
 )
+from vllm_ascend.distributed.parallel_state import projection_tp
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
@@ -2166,9 +2167,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         o_capacity = None
         if isinstance(getattr(self.o_proj, "custom_op", None), OProjRowParallelOp):
             o_capacity = hidden_states.shape[0]
-            dp_tokens = _EXTRA_CTX.max_tokens_across_dp
-            if dp_tokens is not None:
-                o_capacity = max(o_capacity, dp_tokens)
+            if projection_tp is None or not torch.compiler.is_compiling():
+                dp_tokens = _EXTRA_CTX.max_tokens_across_dp
+                if projection_tp is not None and is_forward_context_available():
+                    counts = projection_tp.projection_token_counts(self.o_proj.custom_op.comm_group)
+                    if counts is not None:
+                        dp_tokens = counts[1]
+                if dp_tokens is not None:
+                    o_capacity = max(o_capacity, dp_tokens)
         begin_gate = getattr(self, "begin_gate", None)
         # Gather before NoPE trims live rows so idle and active ranks send the same shape.
         project_gate = begin_gate(hidden_states) if begin_gate is not None else None

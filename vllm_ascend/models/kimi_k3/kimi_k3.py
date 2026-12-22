@@ -95,7 +95,7 @@ from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
+from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, projection_tp
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
 from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
@@ -709,6 +709,24 @@ _DSA_GATE_COMM_STREAMS: dict[torch.device, torch.npu.Stream] = {}
 
 
 def _make_dsa_gate_projection(g_proj: nn.Module, group: GroupCoordinator, num_heads: int, head_dim: int):
+    if projection_tp is not None and not (
+        get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size == group.world_size
+        and get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS)
+        and hasattr(torch.ops._C_ascend, "mega_post_sfa_gate")
+    ):
+        projection = projection_tp.register_gate_projection(g_proj, group)
+
+        def begin_standard_gate(hidden: torch.Tensor):
+            # SFA invokes this callback on idle owners too, before trimming.
+            def project_gate():
+                gate = projection(hidden).view(hidden.shape[0], num_heads, head_dim)
+                return lambda: gate
+
+            return project_gate
+
+        return begin_standard_gate
+
+    # The CANN post-SFA kernel consumes rank-major shards directly.
     layout = KDAInputProjectionTPLayout(group, num_heads, head_dim)
 
     def begin_gate(hidden: torch.Tensor) -> Callable[[], Callable[[], torch.Tensor]]:

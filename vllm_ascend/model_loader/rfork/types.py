@@ -92,6 +92,8 @@ class RForkIdentity:
     # (fine-grained TP, or MoE with data_parallel_size > 1); replicated DP
     # ranks share one seed pool and leave this None.
     sharded_dp_rank: int | None = None
+    # (component, group size, rank) only for separately sharded vocabulary weights.
+    vocab_shards: tuple[tuple[str, int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

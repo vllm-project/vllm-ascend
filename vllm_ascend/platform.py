@@ -348,6 +348,23 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def get_native_projection_tp_groups(cls) -> frozenset[Any]:
+        # The plugin binds vLLM projections while allocating NPU weights and
+        # validates their use after loading. Automatic binding as well would
+        # run the collectives twice, including on fused Kimi/DSV4 layers.
+        from vllm.config import ParallelGroup
+
+        return frozenset(
+            {
+                ParallelGroup.O_PROJ,
+                ParallelGroup.MLP,
+                ParallelGroup.SHARED_EXPERT,
+                ParallelGroup.QKV_IPROJ,
+                ParallelGroup.G_PROJ,
+            }
+        )
+
+    @classmethod
     def get_moe_backends(cls) -> dict[str, type[Any]]:
         from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
 
@@ -1650,10 +1667,12 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     # Checked here, not in AscendConfig: MultiConnector children re-validate the config
     # with per-child copies that cannot see sibling connectors.
     kv_transfer_config = vllm_config.kv_transfer_config
-    offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
-    # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
-    ftpc = ascend_config.finegrained_tp_config
-    if offload_missing and ftpc.requires_graph(vllm_config):
+    if (
+        kv_transfer_config is not None
+        and kv_transfer_config.kv_role == "kv_consumer"
+        and ascend_config.finegrained_tp_config.requires_preempt_offload(vllm_config)
+        and not kv_transfer_config.has_connector("PreemptOffloadConnector")
+    ):
         raise AssertionError(
             "Fine-grained projection / MLP TP require PreemptOffloadConnector "
             "(via MultiConnector): a preempted request must not return to the prefill node, "

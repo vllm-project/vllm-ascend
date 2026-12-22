@@ -1724,8 +1724,11 @@ class FinegrainedTPConfig:
     gproj_tensor_parallel_size: int = 1
 
     def requires_graph(self, vllm_config: Any) -> bool:
-        # Kimi's projection pipeline uses graph-aligned owner capacities.
-        # GLM QKV TP pads explicitly and also supports eager execution.
+        # Upstream groups also synchronize projection capacities in eager mode.
+        return not _uses_upstream_projections(vllm_config) and self.requires_preempt_offload(vllm_config)
+
+    def requires_preempt_offload(self, vllm_config: Any) -> bool:
+        """Whether a PD decode node must preserve KV instead of recomputing on the prefill node."""
         from vllm_ascend.utils import model_uses_kimi_kda
 
         return (
@@ -1761,11 +1764,21 @@ class FinegrainedTPConfig:
         enabled_configs = []
         from vllm_ascend.utils import model_uses_kimi_kda
 
-        if self.gproj_tensor_parallel_size > 1 and getattr(vc.model_config.hf_config, "model_type", None) != "kimi_k31":
-            raise ValueError("gproj_tensor_parallel_size > 1 is supported only on Kimi K3.1 Pro.")
+        gate_tp = self.gproj_tensor_parallel_size > 1
+        glm_gate_tp = (
+            gate_tp
+            and _uses_upstream_projections(vc)
+            and getattr(getattr(vc.model_config, "hf_text_config", None), "model_type", None)
+            in ("glm5_next", "glm5_next_text")
+        )
+        if gate_tp and not glm_gate_tp and getattr(vc.model_config.hf_config, "model_type", None) != "kimi_k31":
+            raise ValueError(
+                "gproj_tensor_parallel_size > 1 is supported only on Kimi K3.1 Pro "
+                "or GLM-5.3-Flash with upstream projection groups."
+            )
 
         kimi_kda_qkv_iproj_tp = self.qkv_iproj_tensor_parallel_size > 1 and model_uses_kimi_kda(vc.model_config)
-        kimi_projection_tp = self.gproj_tensor_parallel_size > 1 or kimi_kda_qkv_iproj_tp
+        kimi_projection_tp = (gate_tp and not glm_gate_tp) or kimi_kda_qkv_iproj_tp
         shared_tp = self.shared_expert_tensor_parallel_size > 1
         if self.qkv_iproj_tensor_parallel_size > 1:
             parallel = vc.parallel_config
@@ -1775,7 +1788,9 @@ class FinegrainedTPConfig:
                 or parallel.pipeline_parallel_size != 1
             ):
                 raise ValueError("QKV input projection TP requires TP=1, PCP=1 and PP=1.")
-            if vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer:
+            if not _uses_upstream_projections(vc) and (
+                vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer
+            ):
                 raise ValueError("QKV input projection TP is supported only on a PD decode node.")
             text_config = vc.model_config.hf_text_config
             if getattr(text_config, "model_type", None) in ("glm5_next", "glm5_next_text"):
@@ -1784,7 +1799,7 @@ class FinegrainedTPConfig:
             elif vc.model_config.hf_config.model_type != "kimi_k31":
                 raise ValueError("QKV input projection TP currently supports GLM-5.3-Flash and Kimi-K3.1 only.")
             enabled_configs.append(f"qkv_iproj_tensor_parallel_size={self.qkv_iproj_tensor_parallel_size}")
-        if kimi_projection_tp or shared_tp:
+        if kimi_projection_tp or glm_gate_tp or shared_tp:
             parallel = vc.parallel_config
             if (
                 parallel.tensor_parallel_size != 1
@@ -1807,9 +1822,17 @@ class FinegrainedTPConfig:
             if vc.lora_config is not None:
                 raise ValueError("Shared-expert fine-grained TP does not support LoRA.")
             enabled_configs.append(f"shared_expert_tensor_parallel_size={self.shared_expert_tensor_parallel_size}")
-        if self.gproj_tensor_parallel_size > 1:
+        if gate_tp:
             enabled_configs.append(f"gproj_tensor_parallel_size={self.gproj_tensor_parallel_size}")
-        if self.oproj_tensor_parallel_size > 1 or self.mlp_tensor_parallel_size > 1 or kimi_projection_tp or shared_tp:
+        if _uses_upstream_projections(vc):
+            self._validate_projection_layers(vc.model_config.hf_text_config)
+            if self.oproj_tensor_parallel_size > 1:
+                enabled_configs.append(f"oproj_tensor_parallel_size={self.oproj_tensor_parallel_size}")
+            if self.mlp_tensor_parallel_size > 1:
+                enabled_configs.append(f"mlp_tensor_parallel_size={self.mlp_tensor_parallel_size}")
+        elif (
+            self.oproj_tensor_parallel_size > 1 or self.mlp_tensor_parallel_size > 1 or kimi_projection_tp or shared_tp
+        ):
             # o_proj's _forward_o_proj reshape misaligns under tp > 1; mlp is untested there.
             if not (kimi_projection_tp or shared_tp) and vc.parallel_config.tensor_parallel_size > 1:
                 raise AssertionError(
@@ -1896,6 +1919,40 @@ class FinegrainedTPConfig:
                 raise AssertionError("finegrained tp sizes must divide by data_parallel_size.")
         if any(size > 1 for size in module_tp_sizes) and enabled_configs:
             logger.info("finegrained_tp_config enabled: %s", ", ".join(enabled_configs))
+
+    def _validate_projection_layers(self, text: Any) -> None:
+        """Catch known absent layers before workers allocate their weights."""
+        kind = getattr(text, "model_type", None)
+        if self.mlp_tensor_parallel_size > 1:
+            if kind in ("qwen3_moe", "qwen3_next", "qwen3_5_moe_text", "qwen3_vl_moe_text"):
+                dense = kind != "qwen3_5_moe_text" and (
+                    bool(getattr(text, "mlp_only_layers", None)) or getattr(text, "decoder_sparse_step", 1) > 1
+                )
+            elif kind in ("glm5_next", "glm5_next_text"):
+                dense = "dense" in (text.mlp_layer_types or ())
+            elif kind in ("deepseek_v2", "deepseek_v3", "deepseek_v32", "deepseek_v4", "deepseek_v41"):
+                dense = getattr(text, "first_k_dense_replace", None) != 0 or getattr(text, "moe_layer_freq", 1) > 1
+            else:
+                # Unrecognized architectures are checked after loading.
+                dense = True
+            if not dense:
+                raise ValueError("-tp.mlp requires at least one dense decoder MLP.")
+        if self.qkv_iproj_tensor_parallel_size > 1:
+            if kind in ("glm5_next", "glm5_next_text"):
+                if "linear_attention" not in (text.layer_types or ()):
+                    raise ValueError("-tp.qkv_iproj requires a GLM KDA layer.")
+            elif not (getattr(text, "linear_attn_config", None) or {}).get("kda_layers"):
+                raise ValueError("-tp.qkv_iproj requires a Kimi KDA layer.")
+        if self.gproj_tensor_parallel_size > 1:
+            if kind in ("glm5_next", "glm5_next_text"):
+                if "linear_attention" not in (text.layer_types or ()):
+                    raise ValueError("-tp.g_proj requires a GLM KDA output gate.")
+                if text.linear_num_heads % self.gproj_tensor_parallel_size:
+                    raise ValueError("-tp.g_proj must divide the KDA head count.")
+            else:
+                linear = getattr(text, "linear_attn_config", None) or {}
+                if not linear.get("kda_layers") and not getattr(text, "mla_use_output_gate", False):
+                    raise ValueError("-tp.g_proj requires a Kimi output gate.")
 
 
 @config
@@ -2245,6 +2302,94 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
+_PROJECTION_TP_FIELDS = {
+    "o_proj": "oproj_tensor_parallel_size",
+    "mlp": "mlp_tensor_parallel_size",
+    "shared_expert": "shared_expert_tensor_parallel_size",
+    "qkv_iproj": "qkv_iproj_tensor_parallel_size",
+    "g_proj": "gproj_tensor_parallel_size",
+}
+
+
+def projection_tp_group_size(vllm_config: Any) -> int:
+    """Smallest contiguous DP block containing every projection subgroup."""
+    sizes = getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_group_sizes", None)
+    if not isinstance(sizes, dict):
+        return 1
+    return math.lcm(*(sizes.get(key, 1) for key in _PROJECTION_TP_FIELDS))
+
+
+def _uses_upstream_projections(vllm_config: Any) -> bool:
+    return projection_tp_group_size(vllm_config) > 1
+
+
+def _resolve_upstream_tp(config: AscendConfig, vllm_config: VllmConfig) -> None:
+    """Translate Ascend's DP factors into vLLM's absolute module TP sizes.
+
+    On old vLLM versions all fields and collectives retain their original
+    ownership. On new versions vLLM owns group creation, dispatch, vocab
+    layers and standard projections. Ascend binds the groups to NPU weights.
+    """
+    parallel = vllm_config.parallel_config
+    original = getattr(parallel, "tensor_parallel_group_sizes", None)
+    if not isinstance(original, dict) or not hasattr(type(vllm_config), "validate_fine_grained_tp"):
+        return
+    if is_draft_config_context():
+        # Draft construction may reset PCP or load a dense draft. Shared
+        # target weights already carry their process groups.
+        config.finegrained_tp_config = FinegrainedTPConfig()
+        config.enable_pcp_embedding_lmhead_weight_sharding = False
+        return
+
+    from vllm.config import parallel as parallel_module
+
+    group_type = parallel_module.ParallelGroup
+    sizes = dict(original)
+    fine = config.finegrained_tp_config
+    pcp = parallel.prefill_context_parallel_size
+    local = parallel.tensor_parallel_size * pcp
+    vocab_fields = {"embed_tokens": "embedding_tensor_parallel_size", "lm_head": "lmhead_tensor_parallel_size"}
+    explicit_vocab = any(key in sizes for key in vocab_fields)
+    for name, field in {**vocab_fields, **_PROJECTION_TP_FIELDS}.items():
+        group = group_type(name)
+        factor = getattr(fine, field)
+        if factor > 1:
+            total = factor * local if name in vocab_fields else factor
+            if sizes.setdefault(group, total) != total:
+                raise ValueError(f"finegrained_tp_config.{field}={factor} conflicts with -tp.{name}={sizes[group]}.")
+        if name in _PROJECTION_TP_FIELDS and group in sizes:
+            setattr(fine, field, sizes[group])
+
+    # An explicit -tp.<vocab> uses upstream defaults for the other component.
+    # Otherwise preserve the plugin's implicit PCP sharding of both weights.
+    implicit_pcp = pcp > 1 and config.enable_pcp_embedding_lmhead_weight_sharding and not explicit_vocab
+    if implicit_pcp:
+        for name in vocab_fields:
+            sizes.setdefault(group_type(name), local)
+    parallel.tensor_parallel_group_sizes = sizes
+    if not any(key in sizes for key in vocab_fields):
+        return
+    if implicit_pcp and not any(getattr(fine, field) > 1 for field in vocab_fields.values()):
+        # A legacy PCP default must not impose new requirements on models
+        # that use their own embedding, sampling or speculative paths.
+        try:
+            vllm_config.validate_fine_grained_tp()
+        except (ValueError, NotImplementedError) as exc:
+            # The legacy layout also stores different slices at the same TP rank.
+            if vllm_config.load_config.load_format in ("sharded_state", "runai_streamer_sharded"):
+                raise
+            for name in vocab_fields:
+                del sizes[group_type(name)]
+            logger.info("Keeping the Ascend PCP vocabulary layout: %s", exc)
+            return
+
+    # Disable only the plugin's duplicate groups and legacy runner joins.
+    # The user's additional_config is preserved for worker reconstruction.
+    fine.embedding_tensor_parallel_size = 1
+    fine.lmhead_tensor_parallel_size = 1
+    config.enable_pcp_embedding_lmhead_weight_sharding = False
+
+
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
 
@@ -2405,6 +2550,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # vllm_config run here, explicitly, before the instance is usable. This is
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
+    _resolve_upstream_tp(new_config, vllm_config)
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)

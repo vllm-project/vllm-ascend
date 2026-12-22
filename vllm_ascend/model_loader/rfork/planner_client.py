@@ -67,6 +67,7 @@ class RForkPlannerClient:
         self._pp_rank = identity.pp_rank
         self._ep_rank = identity.ep_rank
         self._sharded_dp_rank = getattr(identity, "sharded_dp_rank", None)
+        self._vocab_shards = getattr(identity, "vocab_shards", ())
         self._structural_digest: str | None = None
         self._seed_key: str | None = None
 
@@ -109,6 +110,7 @@ class RForkPlannerClient:
                 pp_rank=self._pp_rank,
                 ep_rank=self._ep_rank,
                 sharded_dp_rank=self._sharded_dp_rank,
+                vocab_shards=self._vocab_shards,
             )
         return self._seed_key
 

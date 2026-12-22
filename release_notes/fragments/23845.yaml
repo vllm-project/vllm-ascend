@@ -1,0 +1,8 @@
+pr: 23845
+entries:
+  - category: feature
+    text: >-
+      You can now set all seven fine-grained tensor parallel groups with
+      vLLM's -tp.<group> options on supported models. Existing Ascend
+      finegrained_tp_config settings remain supported. If you specify
+      both forms for a layer, they must resolve to the same group size.

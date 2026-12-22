@@ -39,16 +39,12 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
             # target-embedding and LM-head checks.
             return AscendDFlashSpeculator.load_draft_model(self, target_model, target_attn_layer_names)
         model = super().load_draft_model(target_model, target_attn_layer_names)
-        # The upstream candidate path assumes standard TP: get_top_k_tokens
-        # gathers vocabulary shards only over TP, and target_embeddings receives
-        # [requests, steps, topk] IDs rather than the flat token rows required by
-        # Ascend's embedding exchange buffers. Reject special layouts before
-        # profiling can produce partial-vocabulary candidates or fail a copy.
-        # TODO: Remove this guard once LiLiCorr gathers candidates across the
-        # fine-grained/PCP vocabulary shards and exchanges candidate IDs in the
-        # layout expected by Ascend embeddings, with coverage for both modes.
+        # Upstream groups handle both top-k exchange and candidate embeddings
+        # shaped [requests, steps, topk]. Legacy Ascend buffers expect flat IDs.
         unsupported_modes = (VocabParallelMode.FINE_GRAINED, VocabParallelMode.PCP_X_TP)
         for name, layer in (("target embedding", self.target_embeddings), ("candidate LM head", model.lm_head)):
+            if getattr(layer, "use_vocab_group", False) is True:
+                continue
             if getattr(layer, "parallel_mode", None) in unsupported_modes:
                 raise NotImplementedError(
                     f"LiLiCorr does not support {name} with {layer.parallel_mode.name} vocabulary sharding "

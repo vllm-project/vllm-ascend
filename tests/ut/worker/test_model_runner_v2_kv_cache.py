@@ -269,10 +269,44 @@ def test_dispatch_preserves_sharded_pcp_request_count():
         patch.object(patch_model_runner, "pad_num_tokens") as pad,
         patch.object(patch_model_runner, "_dispatch_cg_and_sync_dp", return_value=("desc", None)) as parent,
     ):
-        patch_model_runner.dispatch_cg_and_sync_dp(manager, 16, 6, 2, 1, 0)
+        patch_model_runner.dispatch_cg_and_sync_dp(manager, 16, 6, 2, 1, 0, vocab_num_reqs=16, vocab_num_logits=32)
 
     assert parent.call_args.args[:4] == (manager, 3, 6, 2)
+    assert parent.call_args.kwargs == {"vocab_num_reqs": 16, "vocab_num_logits": 32}
     pad.assert_not_called()
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_dispatch_compiled_projection_fallback_keeps_disjoint_groups(compiled):
+    from vllm.config.compilation import CompilationMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.VLLM_COMPILE if compiled else CompilationMode.NONE,
+            cudagraph_mode=CUDAGraphMode.FULL,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_group_sizes={"o_proj": 2, "mlp": 4, "lm_head": 8},
+            data_parallel_rank=1,
+            pcp_shard_decode_requests=False,
+            prefill_context_parallel_size=1,
+        ),
+    )
+    manager = SimpleNamespace(vllm_config=config)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=1, num_reqs=1)
+    counts = torch.tensor([3, 1, 2, 4, 9, 1, 5, 2])
+    sync = DPSyncState(
+        num_tokens_across_dp=counts, num_reqs=3, uniform_token_count=None, max_query_len=None, eager=True
+    )
+    with patch.object(patch_model_runner, "_dispatch_cg_and_sync_dp", return_value=(desc, sync)) as parent:
+        batch, aligned = patch_model_runner.dispatch_cg_and_sync_dp(manager, 1, 1, None, 8, 1)
+    parent.assert_called_once()
+    assert aligned.num_reqs == 3 and batch.num_reqs == 1
+    assert batch.num_tokens == (4 if compiled else 1)
+    expected = [4] * 4 + [9] * 4 if compiled else counts.tolist()
+    assert aligned.num_tokens_across_dp.tolist() == expected
 
 
 @pytest.mark.parametrize("is_profiling", [False, True])

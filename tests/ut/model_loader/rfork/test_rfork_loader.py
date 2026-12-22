@@ -20,10 +20,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.distributed import parallel_state
 
-from vllm_ascend.model_loader.rfork.config import RForkConfigurationError
+from vllm_ascend.model_loader.rfork.config import RForkConfig, RForkConfigurationError
+from vllm_ascend.model_loader.rfork.planner_client import RForkPlannerClient
 from vllm_ascend.model_loader.rfork.rfork_loader import (
     RForkModelLoader,
+    _build_rfork_identity,
     _get_ep_rank,
     _get_pp_rank,
     _get_rfork_session_attr,
@@ -37,6 +40,7 @@ from vllm_ascend.model_loader.rfork.rfork_loader import (
     _start_rfork_seed_service,
 )
 from vllm_ascend.model_loader.rfork.safety import mutable_weights_bypass_reason
+from vllm_ascend.model_loader.rfork.tensor_layout import build_structural_digest
 from vllm_ascend.model_loader.rfork.types import (
     RForkFallbackCleanupResult,
     RForkSeedServiceStartResult,
@@ -251,6 +255,41 @@ def test_rfork_session_receives_parallel_ranks(monkeypatch):
     assert captured["identity"].pp_rank == 3
     assert captured["identity"].ep_rank == 7
     assert captured["identity"].global_rank == 11
+
+
+@pytest.mark.parametrize("layout", ["replicated", "legacy_pcp", "embed_tokens", "lm_head"])
+def test_rfork_seed_key_tracks_vocab_shard_not_global_rank(monkeypatch, layout):
+    config = _vllm_config()
+    parallel = config.parallel_config
+    parallel.tensor_parallel_size = 1
+    parallel.prefill_context_parallel_size = 2
+    ascend = SimpleNamespace(enable_pcp_embedding_lmhead_weight_sharding=layout == "legacy_pcp")
+    monkeypatch.setattr("vllm_ascend.model_loader.rfork.rfork_loader.get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    pcp = SimpleNamespace(world_size=2, rank_in_group=0)
+    monkeypatch.setattr(parallel_state, "_PCP", pcp)
+    if layout in ("embed_tokens", "lm_head"):
+        if not hasattr(parallel_state, "peek_tp_group_for_parallel_group"):
+            pytest.skip("This vLLM revision has no per-layer TP groups.")
+        parallel.tensor_parallel_group_sizes = {layout: 2}
+        monkeypatch.setattr(parallel_state, "_TP_BY_PARALLEL_GROUP", {layout: pcp})
+
+    rfork = RForkConfig("model", "strategy", "http://planner")
+    weight = torch.arange(16, dtype=torch.float32).reshape(8, 2)
+
+    def seed_key(global_rank, shard):
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda: global_rank)
+        pcp.rank_in_group = shard
+        local = weight if layout == "replicated" else weight.chunk(2)[shard]
+        digest = build_structural_digest([("weight", local)], known_formats={"weight": 0})
+        identity = _build_rfork_identity(config, config.model_config, rfork)
+        planner = RForkPlannerClient(rfork, identity)
+        planner.bind_structural_digest(digest)
+        return planner.seed_key
+
+    first = seed_key(0, 0)
+    assert first == seed_key(2, 0)
+    assert (first == seed_key(1, 1)) == (layout == "replicated")
 
 
 def test_rfork_target_registered_blocks_not_collected_for_target_model():

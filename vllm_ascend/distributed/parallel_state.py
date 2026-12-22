@@ -1,3 +1,4 @@
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 import torch
@@ -9,7 +10,7 @@ from vllm.distributed.parallel_state import (
     init_model_parallel_group,
 )
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_draft_config_context
 
 if TYPE_CHECKING:
     from vllm.config import EngramConfig
@@ -18,6 +19,10 @@ if TYPE_CHECKING:
 _MC2: GroupCoordinator | None = None
 
 # Module specific tensor parallel groups
+projection_tp = (
+    import_module("vllm.model_executor.layers.projection_tp") if hasattr(ParallelConfig, "has_cross_dp_tp") else None
+)
+_UPSTREAM_TP_GROUPS: dict[str, GroupCoordinator | None] = {}
 _MLP_TP: GroupCoordinator | None = None
 _SHARED_EXPERT_TP: GroupCoordinator | None = None
 _OTP: GroupCoordinator | None = None
@@ -197,6 +202,16 @@ def init_ascend_model_parallel(
 
     # Components with the same local TP size reuse the same group along the DP axis.
     _group_cache = {}
+    sizes = getattr(parallel_config, "tensor_parallel_group_sizes", None)
+    if projection_tp is not None and isinstance(sizes, dict):
+        # vLLM owns the groups. Defer get_tp_group until a layer actually
+        # requests it so unused group warnings remain accurate.
+        for name, size in sizes.items():
+            if size > 1 and name not in ("embed_tokens", "lm_head"):
+                group = vllm_parallel_state.peek_tp_group_for_parallel_group(name)
+                if group is None or group.world_size != size:
+                    raise RuntimeError(f"Missing upstream -tp.{name} group of size {size}.")
+                _UPSTREAM_TP_GROUPS[str(name)] = None
 
     def _create_or_get_group(group_size: int, group_name: str) -> GroupCoordinator:
         if group_size is None:
@@ -226,19 +241,19 @@ def init_ascend_model_parallel(
 
     global _OTP, _LMTP, _EMBED_TP, _MLP_TP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP
 
-    if otp_size > 1:
+    if otp_size > 1 and "o_proj" not in _UPSTREAM_TP_GROUPS:
         _OTP = _create_or_get_group(otp_size, "otp")
     if lmhead_tp_size > 1:
         _LMTP = _create_or_get_group(lmhead_tp_size, "lmheadtp")
     if embedding_tp_size > 1:
         _EMBED_TP = _create_or_get_group(embedding_tp_size, "emtp")
-    if mlp_tp_size > 1:
+    if mlp_tp_size > 1 and "mlp" not in _UPSTREAM_TP_GROUPS:
         _MLP_TP = _create_or_get_group(mlp_tp_size, "mlptp")
-    if shared_tp_size > 1:
+    if shared_tp_size > 1 and "shared_expert" not in _UPSTREAM_TP_GROUPS:
         _SHARED_EXPERT_TP = _create_or_get_group(shared_tp_size, "shared_expert_tp")
-    if qkv_iproj_tp_size > 1:
+    if qkv_iproj_tp_size > 1 and "qkv_iproj" not in _UPSTREAM_TP_GROUPS:
         _QKV_IPROJ_TP = _create_or_get_group(qkv_iproj_tp_size, "qkv_iproj_tp")
-    if gproj_tp_size > 1:
+    if gproj_tp_size > 1 and "g_proj" not in _UPSTREAM_TP_GROUPS:
         _GPROJ_TP = _create_or_get_group(gproj_tp_size, "gproj_tp")
 
 
@@ -251,17 +266,42 @@ def get_mc2_group() -> GroupCoordinator:
     return _MC2
 
 
+def _upstream_projection_group(name: str) -> GroupCoordinator:
+    group = _UPSTREAM_TP_GROUPS[name]
+    if group is None:
+        from vllm.config import parallel
+
+        group = vllm_parallel_state.get_tp_group(parallel.ParallelGroup(name))
+        # A draft can have dense layers even when every target layer is MoE.
+        if not is_draft_config_context():
+            _UPSTREAM_TP_GROUPS[name] = group
+    return group
+
+
+def validate_projection_tp_groups() -> None:
+    """Reject groups requested on the CLI but unused by the loaded target."""
+    unused = sorted(f"-tp.{name}" for name, group in _UPSTREAM_TP_GROUPS.items() if group is None)
+    if unused:
+        raise ValueError(f"No target layer uses the requested projection groups {', '.join(unused)}.")
+
+
 def get_mlp_tp_group() -> GroupCoordinator:
+    if "mlp" in _UPSTREAM_TP_GROUPS:
+        return _upstream_projection_group("mlp")
     assert _MLP_TP is not None, "mlp group is not initialized"
     return _MLP_TP
 
 
 def get_shared_expert_tp_group() -> GroupCoordinator:
+    if "shared_expert" in _UPSTREAM_TP_GROUPS:
+        return _upstream_projection_group("shared_expert")
     assert _SHARED_EXPERT_TP is not None, "shared-expert TP group is not initialized"
     return _SHARED_EXPERT_TP
 
 
 def get_otp_group() -> GroupCoordinator:
+    if "o_proj" in _UPSTREAM_TP_GROUPS:
+        return _upstream_projection_group("o_proj")
     assert _OTP is not None, "output tensor parallel group is not initialized"
     return _OTP
 
@@ -277,11 +317,15 @@ def get_embed_tp_group() -> GroupCoordinator:
 
 
 def get_qkv_iproj_tp_group() -> GroupCoordinator:
+    if "qkv_iproj" in _UPSTREAM_TP_GROUPS:
+        return _upstream_projection_group("qkv_iproj")
     assert _QKV_IPROJ_TP is not None, "QKV input projection tensor parallel group is not initialized"
     return _QKV_IPROJ_TP
 
 
 def get_gproj_tp_group() -> GroupCoordinator:
+    if "g_proj" in _UPSTREAM_TP_GROUPS:
+        return _upstream_projection_group("g_proj")
     assert _GPROJ_TP is not None, "G projection TP group is not initialized"
     return _GPROJ_TP
 
@@ -312,6 +356,7 @@ def destroy_ascend_model_parallel():
     _MC2 = None
 
     global _MLP_TP, _LMTP, _EMBED_TP, _OTP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP
+    _UPSTREAM_TP_GROUPS.clear()
     seen = set()
     for group in (_MLP_TP, _LMTP, _EMBED_TP, _OTP, _QKV_IPROJ_TP, _GPROJ_TP, _SHARED_EXPERT_TP):
         if group is not None and id(group) not in seen:

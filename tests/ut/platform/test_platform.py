@@ -1675,19 +1675,53 @@ class TestNPUPlatform(TestBase):
             with self.subTest(field=field):
                 vllm_config = TestNPUPlatform.mock_vllm_config()
                 ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+                vllm_config.kv_transfer_config = KVTransferConfig(
+                    kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"
+                )
                 if field == "qkv_iproj_tensor_parallel_size":
                     vllm_config.model_config.hf_text_config = SimpleNamespace(
                         model_type="kimi_linear", linear_attn_config={"num_heads": 4}
                     )
                 setattr(ascend_config.finegrained_tp_config, field, 2)
 
-                # No connector: every real DP-axis split must fail closed.
+                # The decode node has no offload connector.
                 with pytest.raises(AssertionError, match="PreemptOffloadConnector"):
                     _check_ascend_config(vllm_config, ascend_config)
 
                 # Size 1 exchanges nothing across ranks and stays exempt.
                 setattr(ascend_config.finegrained_tp_config, field, 1)
                 _check_ascend_config(vllm_config, ascend_config)
+
+    def test_upstream_projection_tp_requires_offload_only_on_decode_nodes(self):
+        from vllm_ascend.platform import _check_ascend_config
+
+        vc = self.mock_vllm_config()
+        vc.parallel_config.tensor_parallel_group_sizes = {"o_proj": 2}
+        ascend = self.mock_vllm_ascend_config()
+        ascend.finegrained_tp_config.oproj_tensor_parallel_size = 2
+        self.assertFalse(ascend.finegrained_tp_config.requires_graph(vc))
+        for transfer in (
+            None,
+            KVTransferConfig(kv_connector="MooncakeConnectorV1", kv_role="kv_producer"),
+            KVTransferConfig(kv_connector="TestConnector", kv_role="kv_both"),
+        ):
+            vc.kv_transfer_config = transfer
+            _check_ascend_config(vc, ascend)
+
+        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer")
+        with self.assertRaisesRegex(AssertionError, "PreemptOffloadConnector"):
+            _check_ascend_config(vc, ascend)
+        vc.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV1", "kv_role": "kv_consumer"},
+                    {"kv_connector": "PreemptOffloadConnector", "kv_role": "kv_consumer"},
+                ]
+            },
+        )
+        _check_ascend_config(vc, ascend)
 
     def test_glm_qkv_tp_does_not_require_graph_offload(self):
         from vllm_ascend.platform import _check_ascend_config

@@ -2660,7 +2660,6 @@ def test_pcp_local_o_projection_adds_static_quant_bias_once(tp_size, reduce_resu
             with (
                 patch("vllm_ascend.attention.context_parallel.dsa_cp.get_pcp_group", return_value=pcp_group),
                 patch("vllm_ascend.attention.context_parallel.dsa_cp.get_tp_group", return_value=tp_group),
-                patch("vllm_ascend.quantization.method_adapters.get_tensor_model_parallel_rank", return_value=tp_rank),
                 patch(
                     "vllm.model_executor.layers.linear.tensor_model_parallel_all_reduce",
                     side_effect=tp_group.all_reduce,

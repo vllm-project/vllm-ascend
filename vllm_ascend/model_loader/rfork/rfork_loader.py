@@ -32,7 +32,7 @@ from torch.nn import Module
 from torch.utils.hooks import RemovableHandle
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.load import LoadConfig
-from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.distributed import get_tensor_model_parallel_rank, parallel_state
 from vllm.distributed.parallel_state import get_ep_group, get_pp_group
 from vllm.logger import logger
 from vllm.model_executor.model_loader import register_model_loader
@@ -266,7 +266,30 @@ def _build_rfork_identity(
             model_deploy_strategy_name=rfork_config.model_deploy_strategy_name,
         ),
         sharded_dp_rank=_resolve_sharded_dp_rank(vllm_config),
+        vocab_shards=_get_vocab_shards(vllm_config),
     )
+
+
+def _get_vocab_shards(vllm_config: VllmConfig) -> tuple[tuple[str, int, int], ...]:
+    """Identify equal-shaped vocabulary slices without splitting replicated PCP ranks."""
+    parallel = vllm_config.parallel_config
+    sizes = getattr(parallel, "tensor_parallel_group_sizes", None)
+    peek_group = getattr(parallel_state, "peek_tp_group_for_parallel_group", None)
+    if sizes and peek_group is not None and ("embed_tokens" in sizes or "lm_head" in sizes):
+        # Read the actual group without marking the layer as used before construction.
+        return tuple(
+            (name, group.world_size, group.rank_in_group)
+            for name in ("embed_tokens", "lm_head")
+            if name in sizes and (group := peek_group(name)) is not None
+        )
+    if (
+        getattr(parallel, "prefill_context_parallel_size", 1) > 1
+        and get_ascend_config().enable_pcp_embedding_lmhead_weight_sharding
+    ):
+        # Legacy Ascend shards both layers over TP x PCP. The key already includes TP rank.
+        pcp = parallel_state.get_pcp_group()
+        return (("pcp", pcp.world_size, pcp.rank_in_group),)
+    return ()
 
 
 def _verify_session_identity(session: RForkSession, expected: RForkIdentity, session_attr: str) -> None:

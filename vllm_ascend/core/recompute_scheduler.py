@@ -89,7 +89,7 @@ class RecomputeScheduler(Scheduler):
     This keeps a local copy of vLLM's schedule() only to pad the first decode
     request for stable Ascend speculative-decode graph shapes. Preempted KV is
     offloaded when possible; otherwise the request returns to P to redo
-    prefill, or is aborted under o_proj TP.
+    prefill, or is aborted if projection sharding requires preserving KV.
     """
 
     prefill_capacity_bound: bool
@@ -139,9 +139,8 @@ class RecomputeScheduler(Scheduler):
                 )
 
         if not offloaded:
-            # Mirror the config gate: only a real split (size > 1) forbids the return to P.
             ftpc = get_ascend_config().finegrained_tp_config
-            if ftpc.requires_graph(self.vllm_config):
+            if ftpc.requires_preempt_offload(self.vllm_config):
                 self._abort_request_for_fine_grained_tp(request)
                 return False
             if not offload_raised:

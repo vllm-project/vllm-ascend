@@ -263,6 +263,8 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 
 **finegrained_tp_config**
 
+With vLLM's [per-layer TP groups](../feature_guide/Fine_grained_TP.md#per-layer-tp-groups-in-vllm), Ascend converts the following DP factors into group sizes. For example, with TP = 2 and PCP = 2, `lmhead_tensor_parallel_size=2` corresponds to `-tp.lm_head 8`. The per-layer path uses the current step's DP counts or graph bucket. The graph-only restrictions in this table apply to earlier vLLM releases.
+
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `oproj_tensor_parallel_size`     | int  | `1` | The custom tensor parallel size of `o_proj`.     |
@@ -271,7 +273,7 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `embedding_tensor_parallel_size` | int  | `1` | The custom tensor parallel size of `embedding`. |
 | `shared_expert_tensor_parallel_size` | int | `1` | Independent shared-expert TP along DP. Requires graph-dispatched PD decode with global TP=PCP=DCP=PP=1. See [shared-expert TP](../feature_guide/Fine_grained_TP.md#shared-expert-fine-grained-tp). |
 | `qkv_iproj_tensor_parallel_size`  | int  | `1` | The custom tensor parallel size of QKV input projections. See [QKV IProj preconditions](../feature_guide/Fine_grained_TP.md#preconditions-for-qkv-iproj-tp). |
-| `gproj_tensor_parallel_size` | int | `1` | Independent Kimi full-rank output-gate projection TP. Requires the Kimi graph-decode conditions in [QKV IProj preconditions](../feature_guide/Fine_grained_TP.md#preconditions-for-qkv-iproj-tp). |
+| `gproj_tensor_parallel_size` | int | `1` | Shards Kimi-K3.1 full-rank output gates or GLM-5.3-Flash KDA `g_b_proj`. GLM requires [per-layer TP groups in vLLM](../feature_guide/Fine_grained_TP.md#per-layer-tp-groups-in-vllm). Older vLLM releases support only Kimi with the [graph-decode prerequisites](../feature_guide/Fine_grained_TP.md#preconditions-for-qkv-iproj-tp). |
 
 **ascend_compilation_config**
 

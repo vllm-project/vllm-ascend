@@ -87,15 +87,16 @@ def _install_hook(monkeypatch, owner: type, method_name: str, handler) -> None:
     monkeypatch.setattr(owner, method_name, wrapper)
 
 
-def _make_preempt_scheduler(monkeypatch, *, requires_graph: bool, connector=None):
+def _make_preempt_scheduler(monkeypatch, *, oproj_tp: int, connector=None):
     """A recompute scheduler with only the state the preempt decision reads."""
+    from vllm_ascend.ascend_config import FinegrainedTPConfig
     from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
 
+    fine = FinegrainedTPConfig()
+    fine.oproj_tensor_parallel_size = oproj_tp
     monkeypatch.setattr(
         "vllm_ascend.core.recompute_scheduler.get_ascend_config",
-        lambda: SimpleNamespace(
-            finegrained_tp_config=SimpleNamespace(requires_graph=lambda config: requires_graph),
-        ),
+        lambda: SimpleNamespace(finegrained_tp_config=fine),
     )
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
     scheduler.connector = connector
@@ -125,7 +126,7 @@ def test_the_recompute_decision_records_the_recompute_reason(monkeypatch):
     connector = MagicMock()
     # The offload hook reports that the KV could not be offloaded.
     connector.update_state_before_preempt.return_value = False
-    scheduler = _make_preempt_scheduler(monkeypatch, requires_graph=False, connector=connector)
+    scheduler = _make_preempt_scheduler(monkeypatch, oproj_tp=1, connector=connector)
     request = _request()
     scheduler.finish_requests = MagicMock(return_value=[request])
 
@@ -146,7 +147,7 @@ def test_the_fine_grained_tp_abort_records_the_aborted_reason(monkeypatch):
 
     connector = MagicMock()
     connector.update_state_before_preempt.return_value = False
-    scheduler = _make_preempt_scheduler(monkeypatch, requires_graph=True, connector=connector)
+    scheduler = _make_preempt_scheduler(monkeypatch, oproj_tp=2, connector=connector)
     request = _request()
     scheduler.finish_requests = MagicMock(return_value=[request])
 

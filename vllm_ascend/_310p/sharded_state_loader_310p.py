@@ -36,17 +36,9 @@ class ShardedStateLoader310(ShardedStateLoader):
         max_size: int | None = None,
     ) -> None:
         from safetensors.torch import save_file
-        from vllm.distributed import get_tensor_model_parallel_rank
 
-        rank = get_tensor_model_parallel_rank()
-        part_idx = 0
+        filename = ShardedStateLoader._render_default_pattern(pattern, part=0)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
-
-        # vLLM main split DEFAULT_PATTERN into separate TP-only and PP+TP spellings.
-        # The release lane still declares the combined default. Bind a fresh
-        # local: `pattern` is the `str | None` parameter and keeps that type.
-        shard_pattern = ShardedStateLoader.TP_ONLY_PATTERN
-        filename = shard_pattern.format(rank=rank, part=part_idx)
         save_file(
             state_dict,
             os.path.join(path, filename),

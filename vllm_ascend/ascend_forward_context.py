@@ -327,8 +327,14 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
                 vllm_config.get_decode_cudagraph_query_lens(uniform_decode_query_len),
                 decode_max_tokens,
             )
+            # A decode-only grid can retain the default prefill limit even
+            # though no prefill graph is captured. Profiling that limit can
+            # exceed the dispatch buffer reserved for the actual graphs.
+            prefill_tokens = compilation_config.max_prefill_cudagraph_capture_tokens or 0
+            if compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY and target_shapes:
+                prefill_tokens = 0
             max_num_tokens = max(
-                compilation_config.max_prefill_cudagraph_capture_tokens or 0,
+                prefill_tokens,
                 max((num_reqs * query_len for num_reqs, query_len in target_shapes), default=0),
             )
     else:

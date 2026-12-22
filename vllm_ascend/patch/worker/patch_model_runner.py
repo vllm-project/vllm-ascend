@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
 from contextlib import AbstractContextManager
+from dataclasses import replace
 
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, projection_tp_group_size
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
@@ -33,7 +34,23 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             vllm_config,
             get_ascend_config().enable_shared_expert_dp,
         )
-    return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+    desc, sync = _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+    if (
+        sync is not None
+        and sync.eager
+        and vllm_config is not None
+        and getattr(vllm_config.compilation_config, "mode", None) == CompilationMode.VLLM_COMPILE
+        and (width := projection_tp_group_size(vllm_config)) > 1
+    ):
+        # A compiled forward can run without graph replay on oversized
+        # batches. The traced NPU linears must not capture host DP counts.
+        # Reuse the synchronized CPU vector, keeping disjoint blocks separate.
+        counts = sync.num_tokens_across_dp.view(-1, width)
+        maxima = counts.amax(dim=1, keepdim=True).clamp_min_(1)
+        padded = maxima.expand_as(counts).reshape(-1).contiguous()
+        desc = replace(desc, num_tokens=int(padded[parallel_config.data_parallel_rank]))
+        sync = replace(sync, num_tokens_across_dp=padded)
+    return desc, sync
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
