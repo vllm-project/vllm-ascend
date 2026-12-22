@@ -275,6 +275,12 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         return False
     # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
+    if spec.method == "dspark":
+        return (
+            "Qwen3_5ForConditionalGeneration" in architectures
+            and backends.model_tag in ("backbone", "dspark_head")
+            and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
+        )
     return (
         backends.model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"

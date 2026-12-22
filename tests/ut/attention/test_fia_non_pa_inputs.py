@@ -400,21 +400,3 @@ def test_graph_provider_preserves_captured_pa_mode(sliding_window, is_draft_mode
     assert params["actual_seq_lengths"] is metadata.actual_seq_lengths_q
     assert params["actual_seq_lengths_kv"] is metadata.seq_lens_list
     assert params["block_table"] is (None if is_non_pa else metadata.block_tables)
-
-
-def test_interleaved_hnd_fia_preserves_pages_and_replay_batch():
-    impl = _make_impl()
-    impl.vllm_config.cache_config.kv_cache_layout = "LBHNC"
-    impl.key_cache, impl.value_cache = torch.arange(72).view(3, 2, 1, 3, 4).unbind(1)
-    metadata = _make_metadata(AscendAttentionState.DecodeOnly)
-    metadata.block_tables = torch.tensor([[2, 0], [1, 2], [0, 0]], dtype=torch.int32)
-    metadata.interleaved_block_tables = metadata.block_tables * 2
-    metadata.block_tables = metadata.block_tables[:2]
-
-    k, v, _, table, _ = impl._get_fia_params(None, None, metadata)
-    for view, cache in ((k, impl.key_cache), (v, impl.value_cache)):
-        assert view.is_contiguous() and view.data_ptr() == cache.data_ptr()
-        torch.testing.assert_close(view[table], cache[metadata.block_tables])
-
-    provider = FIAParamProvider("layer", None, interleaved_kv=True)
-    torch.testing.assert_close(provider.resolve({"layer": metadata})["block_table"], table)

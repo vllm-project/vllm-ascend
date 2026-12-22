@@ -1,4 +1,4 @@
 pr: 27744
 entries:
   - category: bugfix
-    text: Fixed a startup failure when running Qwen3.8-27B with DSpark and MooncakeConnectorV2 in disaggregated prefill and decode deployments.
+    text: Qwen3.5-based models such as Qwen3.8-27B now use native FA3 for both target and DSpark draft attention when supported. This avoids a startup failure with MooncakeConnectorV2 in disaggregated prefill and decode deployments.

@@ -349,21 +349,26 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
 
 @pytest.mark.parametrize(
-    "target,draft,tag,expected",
+    "method,target,draft,tag,expected",
     [
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
+        ("dflash", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
+        ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
+        ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FA3),
+        ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "dspark_head", FA3),
+        ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "dflash_head", FIA),
+        ("dspark", "Qwen4ExpForCausalLM", "Qwen3DSparkModel", "backbone", FIA),
     ],
 )
-def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, expected):
+def test_qwen_fa3_routing(monkeypatch, dflash2_config, method, target, draft, tag, expected):
     from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
     config = dflash2_config
+    config.speculative_config.method = method
     config.model_config.hf_config.architectures = [target]
     config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
     config.speculative_config.target_model_config = config.model_config
