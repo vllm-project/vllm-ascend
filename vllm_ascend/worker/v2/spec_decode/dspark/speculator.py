@@ -34,6 +34,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -262,6 +263,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.attn_groups
             )
             install_ascend_dflash_input_preparation()
+
+    @property
+    def supports_device_sequence_lengths(self) -> bool:
+        """Require draft opt-in and an initialized FlashMLA execution path."""
+        draft_backends = getattr(self, "attn_backends", {})
+        return (
+            getattr(getattr(self, "model", None), "supports_device_sequence_lengths", False) is True
+            and self.use_flashmla
+            and bool(draft_backends)
+            and all(issubclass(backend, AscendMLABackend) for backend in draft_backends.values())
+        )
 
     def _prepare_draft_dcp_metadata_inputs(self, num_reqs: int, num_reqs_padded: int) -> torch.Tensor | None:
         needs_host_lengths = not self.use_flashmla if self.attn_architecture == "MLA" else self.use_dcp

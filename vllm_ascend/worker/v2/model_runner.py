@@ -1512,7 +1512,8 @@ class NPUModelRunner(GPUModelRunner):
                 and colocated
             )
 
-        model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
+        model_state = getattr(self, "model_state", None)
+        model_can_skip = getattr(model_state, "can_skip_spec_cpu_length_sync", None)
         if callable(model_can_skip) and model_can_skip() is True:
             return True
 
@@ -1584,7 +1585,14 @@ class NPUModelRunner(GPUModelRunner):
                 )
             )
         )
-        if not kimi_k31_device_lengths and (
+        device_sequence_lengths = (
+            getattr(model_state, "supports_device_sequence_lengths", False) is True
+            and getattr(self.speculator, "supports_device_sequence_lengths", False) is True
+            and self.vllm_config.kv_transfer_config is None
+            and self.vllm_config.attention_config.hisparse_config is None
+            and spec.enforce_eager
+        )
+        if not (kimi_k31_device_lengths or device_sequence_lengths) and (
             self.model_config.architecture
             not in (
                 "MiniMaxM3SparseForCausalLM",

@@ -971,6 +971,7 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
     """Build both full and pipeline-partitioned targets with Ascend attention."""
 
     supports_pp = True
+    supports_device_sequence_lengths = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _reject_unsupported(vllm_config)
@@ -1067,6 +1068,8 @@ class AscendMistralLarge4DSparkForCausalLM(MistralLarge4DSparkForCausalLM):
     MLA wrapper, which does not pass the Ascend backend's required MLA module
     contract and fails while looking up ``rotary_emb``.
     """
+
+    supports_device_sequence_lengths = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         speculative_config = vllm_config.speculative_config
