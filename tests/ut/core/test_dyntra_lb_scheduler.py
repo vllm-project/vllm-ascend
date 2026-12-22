@@ -264,6 +264,62 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     assert request not in scheduler._inflight_prefills
 
 
+def test_dyntra_lb_prefetch_rejects_full_sequence_exceeding_parked_reservations(monkeypatch):
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.35.0"):
+        pytest.skip("Async full-sequence admission gate is vLLM main only")
+
+    block_size = 16
+    vllm_config = make_dyntra_test_config(block_size=block_size)
+    scheduler = create_dyntra_lb_scheduler(
+        vllm_config,
+        scheduler_cls=DyntraLBScheduler,
+        num_blocks=6,
+    )
+    first = create_request(request_id=1, num_tokens=3 * block_size, block_size=block_size)
+    second = create_request(request_id=2, num_tokens=3 * block_size, block_size=block_size)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    scheduler._lb_kv_prefetch_enabled = True
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        lambda request, num_local_tokens: (block_size, True),
+    )
+    monkeypatch.setattr(
+        scheduler.connector,
+        "update_state_after_alloc",
+        lambda *args, **kwargs: None,
+    )
+    allocate_kwargs = []
+    real_allocate = scheduler.kv_cache_manager.allocate_slots
+
+    def record_allocate(request, num_new_tokens, **kwargs):
+        allocate_kwargs.append(kwargs)
+        return real_allocate(request, num_new_tokens, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", record_allocate)
+
+    not_ready_req_ids = scheduler._run_lb_kv_prefetch()
+
+    assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert first in scheduler.kv_holding_waiting
+    assert scheduler._parked_reservations[first] == scheduler._request_remaining_blocks(first)
+    assert scheduler._parked_reservations[first] > 0
+    assert second.status == RequestStatus.WAITING
+    assert second in scheduler.waiting
+    assert second not in scheduler.kv_holding_waiting
+    assert second not in scheduler._parked_reservations
+    assert second.request_id in not_ready_req_ids
+    assert allocate_kwargs[0]["full_sequence_must_fit"] is True
+    assert allocate_kwargs[0]["reserved_blocks"] == 0
+    assert allocate_kwargs[0]["num_decode_step_tokens"] == 0
+    assert allocate_kwargs[1]["full_sequence_must_fit"] is True
+    assert allocate_kwargs[1]["reserved_blocks"] == scheduler._parked_reservations[first]
+    assert allocate_kwargs[1]["num_decode_step_tokens"] == 0
+
+
 def test_dyntra_lb_priority_drains_kv_holders_before_waiting():
     vllm_config = make_dyntra_test_config()
     vllm_config.scheduler_config.policy = "priority"

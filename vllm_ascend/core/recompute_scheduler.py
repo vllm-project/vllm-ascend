@@ -933,40 +933,24 @@ class RecomputeScheduler(Scheduler):
                         skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
                             request, num_computed_tokens
                         )
-                if vllm_version_is("0.35.0"):
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        request,
-                        num_new_tokens,
-                        num_new_computed_tokens=num_new_local_computed_tokens,
-                        new_computed_blocks=new_computed_blocks,
-                        num_lookahead_tokens=effective_lookahead_tokens,
-                        num_external_computed_tokens=num_external_computed_tokens,
-                        delay_cache_blocks=load_kv_async,
-                        skip_zeroing_group_ids=skip_zeroing_group_ids,
-                        num_encoder_tokens=num_encoder_tokens,
-                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                        reserved_blocks=reserved_blocks,
-                        has_scheduled_reqs=bool(self.running),
-                    )
-                else:
-                    decode_step_tokens = (
+                allocate_kwargs: dict[str, Any] = {
+                    "num_new_computed_tokens": num_new_local_computed_tokens,
+                    "new_computed_blocks": new_computed_blocks,
+                    "num_lookahead_tokens": effective_lookahead_tokens,
+                    "num_external_computed_tokens": num_external_computed_tokens,
+                    "delay_cache_blocks": load_kv_async,
+                    "skip_zeroing_group_ids": skip_zeroing_group_ids,
+                    "num_encoder_tokens": num_encoder_tokens,
+                    "full_sequence_must_fit": self.scheduler_reserve_full_isl,
+                    "reserved_blocks": reserved_blocks,
+                    "has_scheduled_reqs": bool(self.running),
+                }
+                if not vllm_version_is("0.35.0"):
+                    allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
+                    allocate_kwargs["num_decode_step_tokens"] = (
                         1 + self.num_spec_tokens + self.num_lookahead_tokens if self.num_spec_tokens else 0
                     )
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        request,
-                        num_new_tokens,
-                        num_new_computed_tokens=num_new_local_computed_tokens,
-                        new_computed_blocks=new_computed_blocks,
-                        num_lookahead_tokens=effective_lookahead_tokens,
-                        num_external_computed_tokens=num_external_computed_tokens,
-                        delay_cache_blocks=load_kv_async,
-                        skip_zeroing_group_ids=skip_zeroing_group_ids,
-                        num_encoder_tokens=num_encoder_tokens,
-                        full_sequence_must_fit=self.scheduler_reserve_full_isl or load_kv_async,
-                        reserved_blocks=reserved_blocks,
-                        has_scheduled_reqs=bool(self.running),
-                        num_decode_step_tokens=decode_step_tokens,  # type: ignore[call-arg]
-                    )
+                new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:
                     stopped_on_kv = True

@@ -140,15 +140,10 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
         from vllm.model_executor.model_loader.reload import finish_reload
 
         try:
-            if vllm_version_is("0.35.0"):
-                finish_reload(self.model, self.model_config, self.device)
-            else:
-                finish_reload(
-                    self.model,
-                    self.model_config,
-                    self.device,
-                    allow_partial=self.config.allow_partial_updates,
-                )
+            kwargs = {}
+            if not vllm_version_is("0.35.0"):
+                kwargs["allow_partial"] = self.config.allow_partial_updates
+            finish_reload(self.model, self.model_config, self.device, **kwargs)
         finally:
             self._packed_importer.close()
 

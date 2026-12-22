@@ -58,17 +58,10 @@ class AscendRMSNorm(RMSNorm):
         dtype: torch.dtype | None = None,
         enforce_enable: bool = False,
     ) -> None:
-        if vllm_version_is("0.35.0"):
-            super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype)
-        else:
-            super().__init__(
-                hidden_size,
-                eps,
-                var_hidden_size,
-                has_weight,
-                dtype,
-                enforce_enable=enforce_enable,
-            )
+        kwargs = {}
+        if not vllm_version_is("0.35.0"):
+            kwargs["enforce_enable"] = enforce_enable
+        super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype, **kwargs)
 
         # Register weight tensors that are neither parameters nor buffers as buffers
         if not has_weight:

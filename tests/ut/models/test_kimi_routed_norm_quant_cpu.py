@@ -16,8 +16,6 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_ascend.utils import vllm_version_is
-
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -68,7 +66,7 @@ def runtime(monkeypatch):
         KimiRoutedOutputTransform=TransformBase,
         AscendW8A8MXFP8DynamicLinearMethod=scheme_cls,
         _NORM_BIAS_IN_QUANT_DESCRIPTION={},
-        vllm_version_is=vllm_version_is,
+        vllm_version_is=lambda _version: False,
         get_current_vllm_config=lambda: config,
         get_current_hardware_profile=lambda: profile,
         HardwareCapability=SimpleNamespace(DYNAMIC_MX_QUANT_FUSION=object(), RMS_NORM_DYNAMIC_QUANT=object()),
