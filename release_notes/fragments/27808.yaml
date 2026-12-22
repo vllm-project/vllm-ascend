@@ -1,0 +1,8 @@
+pr: 27808
+entries:
+  - category: feature
+    text: >-
+      Users with a vLLM build that includes the dspine2 method can try
+      Qwen4-35B-A3B with Tencent DSpine2 b8 and BF16 or INT8 C8 KV caches
+      on Ascend Model Runner V2. Set method to dspine2 and
+      num_speculative_tokens to 7 in --speculative-config and use --enforce-eager.
