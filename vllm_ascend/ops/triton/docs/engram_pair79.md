@@ -29,7 +29,7 @@ All parameters are required. `T` counts tokens, `H` counts visible hash heads, a
 - Input and output offsets within `ids` and `output` must fit signed 32-bit indexing. The host mapping uses 64-bit addressing. The loader validates the alphabet and raw E8M0 exponents in `[113, 136]` before lookup.
 - All device tensors must reside on the same NPU. The owner must keep the mapping, its pointer tensor, dictionary, IDs and output at stable addresses through the last graph replay. The output must be separate from the inputs.
 - The grid uses at most one program per vector core. For `C` vector cores and `N = T * local_heads`, each program reads one row when `N <= C`. Larger launches use a strided loop, grouping four reads at `N >= 4C` and six at `N >= 18C`. A final loop covers the remaining rows.
-- ID stride, head layout, vector core count, single-row mode and unroll factor are compile-time parameters. `rows` uses `do_not_specialize`. Pointer dtypes and alignment, shard bound types and specialization classes, and compiler options can also affect JIT variants. No standalone warmup is registered. Use the same wrapper before capture and during capture.
+- The kernel selects the four- or six-row loop at runtime. `rows`, `start` and `end` use `do_not_specialize` so changing batch size or shard bounds within the same integer type can reuse one compiled variant. ID stride, head layout and vector core count remain compile-time parameters. Pointer dtypes, alignment, scalar types and compiler options can also affect JIT variants. No standalone warmup is registered. Use the same wrapper before capture and during capture.
 
 ## Origin and Differences
 
@@ -38,7 +38,7 @@ All parameters are required. `T` counts tokens, `H` counts visible hash heads, a
 
 ## Test Cases
 
-The [single-card test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_pair79.py) checks all 6,241 pairs in every position against original INT8 codes and E8M0 scales. It compares BF16 bit patterns exactly and covers strided TP8-style ID slices, large global IDs, invalid IDs, padding, dispatch boundaries and graph replay with changed IDs.
+The [single-card test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_pair79.py) checks all 6,241 pairs in every position against original INT8 codes and E8M0 scales. It compares BF16 bit patterns exactly and covers strided TP8-style ID slices, large global IDs, invalid IDs, padding, dispatch boundaries and graph replay with changed IDs. It also checks that varying the batch size and shard bounds with a fixed layout compiles one variant.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_pair79.py

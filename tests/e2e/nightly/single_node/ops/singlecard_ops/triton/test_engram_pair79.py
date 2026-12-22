@@ -4,6 +4,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,7 +14,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
 from vllm_ascend.models.deepseek_v41.engram.pair79 import ROW_BYTES, pair79_dictionary
-from vllm_ascend.ops.triton.engram_pair79 import lookup_pair79
+from vllm_ascend.ops.triton import engram_pair79
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
 
@@ -183,15 +184,44 @@ def test_pair79_host_lookup(pair79_table, dtype, first, start):
             vocab_start=start,
             vocab_end=start + len(ref),
         )
-        lookup_pair79(host, lut, ids_npu[:, 1], **args)
+        engram_pair79.lookup_pair79(host, lut, ids_npu[:, 1], **args)
         torch.testing.assert_close(output.cpu().view(torch.int16), expected.flatten(0, 1).view(torch.int16))
         if tokens in (25, 8192):
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
-                lookup_pair79(host, lut, ids_npu[:, 1], **args)
+                engram_pair79.lookup_pair79(host, lut, ids_npu[:, 1], **args)
             ids_npu.copy_(ids.flip(0))
             graph.replay()
             torch.testing.assert_close(output.cpu().view(torch.int16), expected.flip(0).flatten(0, 1).view(torch.int16))
+
+
+def test_pair79_reuses_compiled_variant(pair79_table, monkeypatch):
+    """Cross scheduling and shard alignment boundaries with a fixed layout."""
+    host, lut, ref = pair79_table
+    init_device_properties_triton()
+    cores = get_vectorcore_num()
+    original = engram_pair79._lookup_pair79_kernel
+    kernel = engram_pair79.triton.jit(original.fn, do_not_specialize=original.do_not_specialize)
+    compile_spy = Mock(wraps=kernel._do_compile)
+    monkeypatch.setattr(kernel, "_do_compile", compile_spy)
+    monkeypatch.setattr(engram_pair79, "_lookup_pair79_kernel", kernel)
+
+    for tokens, start in ((1, 0), (cores + 1, 1), (4 * cores, 15), (18 * cores, 16)):
+        ids = torch.full((tokens, 1), start, dtype=torch.int32, device=lut.device)
+        output = torch.empty((tokens, 256), dtype=torch.bfloat16, device=lut.device)
+        engram_pair79.lookup_pair79(
+            host,
+            lut,
+            ids,
+            head_start=0,
+            local_heads=1,
+            pad_heads=1,
+            output=output,
+            vocab_start=start,
+            vocab_end=start + len(ref),
+        )
+        torch.testing.assert_close(output.cpu().view(torch.int16), ref[0].expand(tokens, -1).view(torch.int16))
+        assert compile_spy.call_count == 1, (tokens, start)
 
 
 @pytest.mark.parametrize("code,exponent,error", [(17, 127, "alphabet"), (-1, 112, "E8M0"), (120, 137, "E8M0")])

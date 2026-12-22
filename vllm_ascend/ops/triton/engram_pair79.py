@@ -52,7 +52,7 @@ def _decode_row(table, output_ptr, packed, owned, offset, col, lane, mask, pick)
     tl.store(output_ptr + offset + col, tl.where(owned, result, 0.0))
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "start", "end"])
 def _lookup_pair79_kernel(
     ptrs,
     lut_ptr,
@@ -66,8 +66,6 @@ def _lookup_pair79_kernel(
     HEADS: tl.constexpr,
     PAD: tl.constexpr,
     CORES: tl.constexpr,
-    UNROLL: tl.constexpr,
-    SINGLE: tl.constexpr,
 ):
     # Reuse the on-chip dictionary and its two precomputed bit selectors.
     table = tl.load(lut_ptr + tl.arange(0, _TABLE_ELEMENTS))
@@ -76,24 +74,25 @@ def _lookup_pair79_kernel(
     mask = tl.load(lut_ptr + _MASK_OFFSET + col).to(tl.int16, bitcast=True)
     pick = tl.load(lut_ptr + _PICK_OFFSET + col).to(tl.int16, bitcast=True)
     pid = tl.program_id(0)
+    # Emit both A2 schedules in one kernel. Select six reads only when
+    # each core can process at least three full groups of six.
+    group_size = tl.where(rows >= CORES * 6 * 3, 6, 4)
     first_tail = 0
-    if UNROLL > 1:
-        first_tail = (rows // (CORES * UNROLL)) * (CORES * UNROLL)
-        for group in range(pid, first_tail, CORES * UNROLL):
-            # Issue the independent UVA loads before decoding this group.
-            fetched = ()  # type: tuple[tuple[tl.tensor, tl.tensor, tl.tensor], ...]
-            for j in tl.static_range(UNROLL):
-                fetched += (_fetch_row(ptrs, ids_ptr, group + j * CORES, start, end, STRIDE, FIRST, HEADS, PAD),)
-            for j in tl.static_range(UNROLL):
-                packed, owned, offset = fetched[j]
-                _decode_row(table, output_ptr, packed, owned, offset, col, lane, mask, pick)
-    if SINGLE:
-        packed, owned, offset = _fetch_row(ptrs, ids_ptr, pid, start, end, STRIDE, FIRST, HEADS, PAD)
+    for width in tl.static_range(4, 7, 2):
+        if group_size == width:
+            first_tail = (rows // (CORES * width)) * (CORES * width)
+            for group in range(pid, first_tail, CORES * width):
+                # Issue the independent UVA loads before decoding this group.
+                fetched = ()  # type: tuple[tuple[tl.tensor, tl.tensor, tl.tensor], ...]
+                for j in tl.static_range(width):
+                    fetched += (_fetch_row(ptrs, ids_ptr, group + j * CORES, start, end, STRIDE, FIRST, HEADS, PAD),)
+                for j in tl.static_range(width):
+                    packed, owned, offset = fetched[j]
+                    _decode_row(table, output_ptr, packed, owned, offset, col, lane, mask, pick)
+    # This also covers the entire launch for fewer than four rows per core.
+    for row in range(first_tail + pid, rows, CORES):
+        packed, owned, offset = _fetch_row(ptrs, ids_ptr, row, start, end, STRIDE, FIRST, HEADS, PAD)
         _decode_row(table, output_ptr, packed, owned, offset, col, lane, mask, pick)
-    else:
-        for row in range(first_tail + pid, rows, CORES):
-            packed, owned, offset = _fetch_row(ptrs, ids_ptr, row, start, end, STRIDE, FIRST, HEADS, PAD)
-            _decode_row(table, output_ptr, packed, owned, offset, col, lane, mask, pick)
 
 
 def lookup_pair79(
@@ -135,8 +134,6 @@ def lookup_pair79(
         return output
     init_device_properties_triton()
     cores = get_vectorcore_num()
-    # Keep the A2 tuning threshold of three full six-row groups per core.
-    unroll = 6 if rows >= cores * 6 * 3 else (4 if rows >= cores * 4 else 1)
     _lookup_pair79_kernel[(min(rows, cores),)](
         buf.ptrs,
         lut,
@@ -150,8 +147,6 @@ def lookup_pair79(
         HEADS=local_heads,
         PAD=pad_heads,
         CORES=cores,
-        UNROLL=unroll,
-        SINGLE=rows <= cores,
         num_warps=4,
     )
     return output
