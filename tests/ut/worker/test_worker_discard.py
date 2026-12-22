@@ -136,16 +136,23 @@ def test_kv_wake_recovers_a_discard_that_failed_part_way(worker, calls):
     calls.connector.restore_kv_caches.assert_called_once_with()
 
 
-def test_extra_cleanup_stays_pending_when_the_teardown_raises(monkeypatch, worker, calls):
+@pytest.mark.parametrize("failure", ["sync", "teardown"])
+def test_extra_cleanup_pending_on_sleep_failure(monkeypatch, worker, calls, failure):
     set_extra_cleanup(monkeypatch, enabled=True)
-    calls.sleep_wakeup_manager.sleep.side_effect = RuntimeError("HCCL teardown failed")
+    step = calls.synchronize_device if failure == "sync" else calls.sleep_wakeup_manager.sleep
+    step.side_effect = RuntimeError(f"{failure} failed")
 
-    with pytest.raises(RuntimeError, match="HCCL teardown failed"):
-        worker.sleep(level=1)
+    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        worker.sleep()
+
+    if failure == "sync":
+        assert calls.mock_calls == [call.synchronize_device()]
+        assert not worker._extra_cleanup_pending
+        return
+
+    assert calls.mock_calls == [call.synchronize_device(), call.sleep_wakeup_manager.sleep()]
+    assert worker._extra_cleanup_pending
     worker.wake_up()
-
-    # Keep the worker-side pending flag set when teardown raises part-way so
-    # a subsequent worker.wake_up() restores the destroyed groups.
     calls.sleep_wakeup_manager.wakeup.assert_called_once_with(None)
 
 

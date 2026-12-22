@@ -420,6 +420,7 @@ class NPUWorker(GPUWorker):
     def sleep(self, level: int = 1) -> None:
         rl_config = get_ascend_config().rl_config
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
+            self.synchronize_device()
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
 
