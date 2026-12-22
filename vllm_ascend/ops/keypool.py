@@ -8,8 +8,8 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from vllm import envs as vllm_envs
 
-from vllm_ascend import envs as ascend_envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # Ascend NPU / Triton-Ascend 16-bit launch grid (blockDim) limit.
@@ -260,7 +260,7 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         # BF16 decode can use packed projections on A2, A3, and A5.
         # Runtime eligibility checks FP8 hardware capability separately.
         return (
-            not ascend_envs.is_batch_invariant_enabled()
+            not vllm_envs.VLLM_BATCH_INVARIANT
             and pool_tile <= PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS
             and cache_dtype != torch.int8
             and (
