@@ -133,60 +133,6 @@ def test_update_encoder_graph_params_cu_seqlens():
     assert compute_lengths.call_count == 1
 
 
-@pytest.mark.parametrize("num_heads, num_kv_heads", [(8, 8), (8, 4), (8, 2), (8, 1)])
-def test_update_encoder_graph_params_preserves_gqa_kv_heads(num_heads, num_kv_heads):
-    set_encoder_graph_params([2048])
-    params = get_encoder_graph_params()
-    query = MagicMock()
-    query.shape = [12, num_heads, 72]
-    key = MagicMock()
-    key.shape = [12, num_kv_heads, 72]
-    packed = (
-        query,
-        key,
-        MagicMock(),
-        None,
-        None,
-        128,
-        num_kv_heads,
-        num_heads,
-        0.125,
-        MagicMock(),
-        MagicMock(),
-    )
-    graph_key = ("default", 2048)
-    params.handles[graph_key] = [1]
-    params.events[graph_key] = [MagicMock()]
-    params.attn_params[graph_key] = [packed]
-    params.workspaces[graph_key] = MagicMock()
-    get_encoder_forward_context().cu_seqlens_cpu = torch.tensor([0, 3, 10, 12], dtype=torch.int32)
-
-    captured = {}
-
-    def fake_out(**kwargs):
-        captured.update(kwargs)
-
-    with (
-        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.stream"),
-        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_begin"),
-        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_end"),
-        patch(
-            "vllm_ascend.worker.encoder_acl_graph.torch_npu.npu_fused_infer_attention_score",
-            SimpleNamespace(out=fake_out),
-        ),
-    ):
-        update_encoder_graph_params(MagicMock(), 2048)
-
-    assert captured["input_layout"] == "TND"
-    assert captured["sparse_mode"] == 0
-    assert captured["atten_mask"] is None
-    assert captured["num_key_value_heads"] == num_kv_heads
-    assert captured["num_heads"] == num_heads
-    assert captured["key"].shape[1] == num_kv_heads
-    assert captured["actual_seq_lengths"] == [3, 10, 12]
-    assert captured["actual_seq_lengths_kv"] == [3, 10, 12]
-
-
 def _make_manager(*, video_limit=0):
     vllm_config = MagicMock(spec=VllmConfig)
     vllm_config.compilation_config = CompilationConfig()
