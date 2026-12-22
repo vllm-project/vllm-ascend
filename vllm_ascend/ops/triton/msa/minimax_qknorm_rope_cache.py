@@ -30,12 +30,10 @@ FP8_E4M3_MAX = 448.0
 # Q spans 16 heads per row. The single-head KV tiles also hold index Q/K
 # and, for C8, the quantization intermediates.
 _BF16_Q_ROWS = 4
-_BF16_KV_ROWS = 32
-_C8_KV_ROWS = 16
-# The second launch only pays off on larger eager batches. C8 also
-# amortizes row quantization, so it breaks even earlier than BF16.
-_C8_MIN_PREFILL_TOKENS = 1536
-_BF16_MIN_PREFILL_TOKENS = 4096
+# (KV rows per tile, minimum tokens). C8 amortizes quantization too,
+# so its second launch breaks even earlier than BF16.
+_C8_PREFILL = (16, 1536)
+_BF16_PREFILL = (32, 4096)
 
 
 @triton.jit
@@ -646,6 +644,25 @@ def _prefill_kv(
         )
 
 
+def _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale) -> bool:
+    page_size, head_dim = 128, 128
+    if key_cache.shape[1] != page_size or index_cache.shape[1:] != (page_size, head_dim):
+        return False
+    if key_cache.dtype != index_cache.dtype or key_cache.shape[0] * key_cache.stride(0) >= 2**31:
+        return False
+    if torch.bfloat16 == key_cache.dtype:
+        return key_cache.is_contiguous() and value_cache.is_contiguous()
+
+    # C8 shares a page between K, V and one FP32 scale per token.
+    page_bytes = page_size * (2 * head_dim + 4)
+    return (
+        key_cache.dtype == torch.int8
+        and k_scale is not None
+        and key_cache.stride() == value_cache.stride() == (page_bytes, head_dim, head_dim, 1)
+        and k_scale.stride(0) * k_scale.element_size() == page_bytes
+    )
+
+
 def minimax_qknorm_rope_cache(
     packed: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -805,12 +822,8 @@ def minimax_qknorm_rope_cache(
     # Each program owns tokens congruent to its id modulo this grid.
     vector_cores = get_vectorcore_num()
     num_programs = min(num_tokens, vector_cores)
-    if k_scale is not None:
-        kv_rows, min_tokens = _C8_KV_ROWS, _C8_MIN_PREFILL_TOKENS
-    else:
-        kv_rows, min_tokens = _BF16_KV_ROWS, _BF16_MIN_PREFILL_TOKENS
-    # Tiled kernels assume packed TP4 projections and complete, unpadded
-    # tiles. Other layouts retain the existing stride-aware kernel below.
+    kv_rows, min_tokens = _C8_PREFILL if k_scale is not None else _BF16_PREFILL
+    # The tiled kernels require complete TP4 rows and 32-bit offsets.
     if (
         tile_prefill
         and num_tokens == num_actual_tokens
@@ -818,32 +831,14 @@ def minimax_qknorm_rope_cache(
         and num_tokens % kv_rows == 0
         and (num_q_heads, num_kv_heads, num_index_heads, head_dim, rotary_dim) == (16, 1, 1, 128, 64)
         and index_packed is packed
-        and packed.is_contiguous()
-        and packed.numel() < 2**31
         and not materialize_index_key
         and index_query_out is None
-        and query.dtype == index_query.dtype == torch.bfloat16
-        and cos_sin_cache.dtype == torch.bfloat16
-        and cos_sin_cache.is_contiguous()
-        and cos_sin_cache.numel() < 2**31
+        and query.dtype == index_query.dtype == cos_sin_cache.dtype == torch.bfloat16
+        and all(w.dtype == torch.bfloat16 for w in (q_weight, k_weight, index_q_weight, index_k_weight))
         and positions.is_contiguous()
         and all(x.dtype in (torch.int32, torch.int64) for x in (positions, slot_mapping, index_slot_mapping))
-        and all(x.dtype == torch.bfloat16 for x in (q_weight, k_weight, index_q_weight, index_k_weight))
-        and key_cache.shape[1] == 128
-        and index_cache.shape[1:] == (128, 128)
-        and index_cache.is_contiguous()
-        and index_cache.numel() < 2**31
-        and key_cache.dtype == index_cache.dtype
-        and key_cache.shape[0] * key_cache.stride(0) < 2**31
-        and (
-            (torch.bfloat16 == key_cache.dtype and key_cache.is_contiguous() and value_cache.is_contiguous())
-            or (
-                key_cache.dtype == torch.int8
-                and k_scale is not None
-                and key_cache.stride() == value_cache.stride() == (128 * (2 * head_dim + 4), head_dim, head_dim, 1)
-                and k_scale.stride(0) * k_scale.element_size() == key_cache.stride(0)
-            )
-        )
+        and all(x.is_contiguous() and x.numel() < 2**31 for x in (packed, cos_sin_cache, index_cache))
+        and _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale)
     ):
         _bf16_prefill_q[(min(vector_cores, num_tokens // _BF16_Q_ROWS),)](
             packed,
