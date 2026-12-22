@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 """Optional single-request prefill plan for aclnnSparseFlashAttentionV2."""
 
 from dataclasses import dataclass
 
 import torch
 import torch_npu
+
+
+_PAGE_SIZE = 128
 
 
 @dataclass(frozen=True)
@@ -20,12 +25,13 @@ class SparsePrefillPlan:
     token_map: torch.Tensor | None
 
     @classmethod
-    def prepare(cls, pages: torch.Tensor, device: torch.device, *, map_pages: bool = False):
+    def prepare(cls, pages: torch.Tensor, device: torch.device, *, map_pages: bool = False) -> "SparsePrefillPlan":
+        """Snapshot the CPU page table, optionally mapping permutations of a dense page range."""
         if pages.device.type != "cpu" or pages.dtype != torch.int32 or pages.ndim != 1 or not pages.numel():
             raise ValueError("Expected non-empty CPU int32 page IDs")
         table = pages.contiguous().view(1, -1).to(device, copy=True)
         first = int(pages.min())
-        if first < 0 or pages.numel() > torch.iinfo(torch.int32).max // 128:
+        if first < 0 or pages.numel() > torch.iinfo(torch.int32).max // _PAGE_SIZE:
             return cls(table, None, None)
         relative = pages - first
         expected = torch.arange(pages.numel(), dtype=torch.int32)
@@ -34,7 +40,7 @@ class SparsePrefillPlan:
         if map_pages and torch.equal(relative.sort().values, expected):
             # DeepSelect BF16 kernel_body.h uses page ID * page size + in-page offset.
             # Precompute this lookup once. Never reorder the selected tokens.
-            mapping = relative[:, None] * 128 + torch.arange(128, dtype=torch.int32)
+            mapping = relative[:, None] * _PAGE_SIZE + torch.arange(_PAGE_SIZE, dtype=torch.int32)
             return cls(table, first, mapping.flatten().to(device))
         return cls(table, None, None)
 
@@ -49,7 +55,7 @@ class SparsePrefillPlan:
         scale: float,
         *,
         full_valid_topk: bool = False,
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run causal BF16 attention with shared K/V, no LSE, and page size 128.
 
         Set full_valid_topk only when the whole page range is live and every
@@ -63,7 +69,7 @@ class SparsePrefillPlan:
             full_valid_topk
             and self.start is not None
             and kv.ndim == 4
-            and kv.shape[1:] == (128, 1, 512)
+            and kv.shape[1:] == (_PAGE_SIZE, 1, 512)
             and self.start + table.numel() <= kv.shape[0]
             and kv.is_contiguous()
             and query.ndim == 3
@@ -85,7 +91,10 @@ class SparsePrefillPlan:
                 indices = self.token_map.index_select(0, indices.view(-1)).view_as(indices)
                 mode = 0
         return torch_npu.npu_sparse_flash_attention(
-            query, kv, kv, indices,
+            query,
+            kv,
+            kv,
+            indices,
             scale_value=scale,
             block_table=table,
             actual_seq_lengths_query=query_lengths,
