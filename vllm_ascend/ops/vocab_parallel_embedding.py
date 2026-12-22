@@ -46,6 +46,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -55,6 +56,7 @@ from vllm_ascend.utils import (
     embedding_tp_enable,
     enable_pcp_embedding_lmhead_weight_sharding,
     get_potential_max_tokens,
+    is_decoder_append_prefill_scheduler,
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
@@ -105,13 +107,23 @@ class VocabParallelPlan:
 
 
 def _embedding_tp_decode_only() -> bool:
-    """True when this engine never runs serving prefill: a pure kv_consumer.
-
-    Must resolve identically on every rank of the exchange group and stay
-    static across steps (graph-safe).
+    """True when this engine never runs serving prefill: a pure kv_consumer
+    without the decoder append-prefill policy, which intentionally admits
+    local suffix prefills of unbounded length (those engines keep the full
+    span). Recompute-only consumers stay eligible: their local step
+    recomputes one prompt token, within the decode ceiling. Must resolve
+    identically on every rank of the exchange group and stay static across
+    steps (graph-safe).
     """
-    kv_cfg = get_current_vllm_config().kv_transfer_config
-    return kv_cfg is not None and kv_cfg.kv_role == "kv_consumer"
+    cfg = get_current_vllm_config()
+    kv_cfg = cfg.kv_transfer_config
+    if kv_cfg is None or kv_cfg.kv_role != "kv_consumer":
+        return False
+    if getattr(get_ascend_config().scheduler_config, "decoder_append_prefill_enable", False):
+        return False
+    return not is_decoder_append_prefill_scheduler(
+        getattr(cfg.scheduler_config, "scheduler_cls", None)
+    )
 
 
 def _resolve_vocab_parallel_plan(
