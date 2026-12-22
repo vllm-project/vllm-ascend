@@ -56,8 +56,8 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     )
 
 
-def is_qwen_27b_gdn_target(config: "VllmConfig") -> bool:
-    """Match the dense Qwen3.8-27B GDN layout independently of checkpoint names."""
+def is_qwen_dense_gdn_target(config: "VllmConfig") -> bool:
+    """Match dense MTP targets with the GDN layout validated on Qwen3.8-27B."""
     model = config.model_config
     spec = config.speculative_config
     if model is None or spec is None or model is getattr(spec, "draft_model_config", None):
@@ -72,6 +72,11 @@ def is_qwen_27b_gdn_target(config: "VllmConfig") -> bool:
         and getattr(hf, "linear_key_head_dim", None) == 128
         and getattr(hf, "linear_value_head_dim", None) == 128
     )
+
+
+def supports_tilelang_gdn_recoverssm(config: "VllmConfig") -> bool:
+    """Declare model eligibility independently of runtime backend availability."""
+    return is_qwen4_exp_gdn_model(config) or is_qwen_dense_gdn_target(config)
 
 
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:

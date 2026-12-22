@@ -12,6 +12,7 @@ import torch
 from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.qwen_gdn_recoverssm import supports_tilelang_gdn_recoverssm
 from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as provider
 
 
@@ -55,6 +56,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
     from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+    from vllm_ascend.patch.worker import patch_qwen3_5
     from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
@@ -66,13 +68,17 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
     replay = torch.empty(4, hv, 4, 257)
     layer = NS(
         vllm_config=cfg,
-        use_gdn_recoverssm=True,
         num_k_heads=16,
         tp_size=tp,
         kv_cache=(),
         A_log=torch.zeros(hv),
         dt_bias=torch.zeros(hv, dtype=torch.bfloat16),
     )
+    # Exercise the shared Qwen GDN constructor without loading weights.
+    monkeypatch.setattr(patch_qwen3_5, "_GDN_ORIGINAL_INIT", lambda layer: None)
+    monkeypatch.setattr(patch_qwen3_5, "initialize_packed_conv_weight", lambda layer: None)
+    monkeypatch.setattr(patch_qwen3_5, "initialize_gdn_checkpoints", lambda layer: None)
+    patch_qwen3_5._gdn_init_with_packed_weight(layer)
     cfg.compilation_config = NS(static_forward_context={"gdn": layer, "full_attn": NS()})
     cfg.scheduler_config = NS(max_num_seqs=16)
     tilelang, triton = Mock(), Mock()
@@ -120,7 +126,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         spec_query_len=4,
         out=out,
     )
-    assert verify(use_tilelang=provider.uses_tilelang_gdn_recovery(cfg)) is out
+    assert verify(use_tilelang=provider.uses_tilelang_gdn_recovery(layer)) is out
     assert selected.verify.call_args.args[4] is q
     assert selected.verify.call_args.kwargs["out"] is out
     context = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=16)
@@ -167,20 +173,29 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         ("model_config.hf_text_config.linear_key_head_dim", 64),
         ("model_config.hf_text_config.linear_value_head_dim", 64),
         ("speculative_config.method", "dflash"),
-        ("cache_config.use_replayssm", False),
     ],
 )
-def test_only_dense_27b_mtp_targets_use_tilelang(monkeypatch, field, value):
-    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+def test_dense_mtp_target_requires_supported_gdn_layout(field, value):
     cfg = _config(1, dense=True)
-    assert provider.uses_tilelang_gdn_recovery(cfg)
+    assert supports_tilelang_gdn_recoverssm(cfg)
     obj = cfg
     *path, name = field.split(".")
     for component in path:
         obj = getattr(obj, component)
     setattr(obj, name, value)
-    assert not provider.uses_tilelang_gdn_recovery(cfg)
+    assert not supports_tilelang_gdn_recoverssm(cfg)
+
+
+def test_tilelang_dispatch_requires_layer_opt_in_and_replayssm(monkeypatch):
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
+    cfg = NS(cache_config=NS(use_replayssm=True), speculative_config=NS(num_speculative_tokens=3))
+    layer = NS(vllm_config=cfg)
+    assert not provider.uses_tilelang_gdn_recovery(layer)
+    layer.supports_tilelang_gdn_recoverssm = True
+    assert provider.uses_tilelang_gdn_recovery(layer)
+    cfg.cache_config.use_replayssm = False
+    assert not provider.uses_tilelang_gdn_recovery(layer)
 
 
 @pytest.mark.parametrize("dense,hk,hv", [(False, 2, 8), (True, 16, 48)])
@@ -188,26 +203,27 @@ def test_short_windows_use_tilelang_for_bf16(monkeypatch, dense, hk, hv):
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(provider, "HAS_TILELANG", True)
     config = _config(16 // hk, dense=dense)
+    layer = NS(vllm_config=config, supports_tilelang_gdn_recoverssm=supports_tilelang_gdn_recoverssm(config))
     state = torch.empty(1, hv, 128, 128, dtype=torch.bfloat16)
     monkeypatch.setattr(provider, "_tilelang_ops", lambda *args: "selected")
     for drafts in (1, 2):
         config.speculative_config.num_speculative_tokens = drafts
-        assert provider.uses_tilelang_gdn_recovery(config)
+        assert provider.uses_tilelang_gdn_recovery(layer)
         assert provider._resolve_ops(state, hk, drafts + 1) == "selected"
         assert provider._resolve_ops(state.float(), hk, drafts + 1) is None
     config.speculative_config.num_speculative_tokens = 4
-    assert not provider.uses_tilelang_gdn_recovery(config)
+    assert not provider.uses_tilelang_gdn_recovery(layer)
     config.speculative_config.num_speculative_tokens = 3
     assert provider._resolve_ops(state.float(), hk, 4) == "selected"
     if dense:
         config.speculative_config.method = "qwen3_5_mtp"
-    assert provider.uses_tilelang_gdn_recovery(config)
+    assert supports_tilelang_gdn_recoverssm(config)
     config.speculative_config.draft_model_config = config.model_config
-    assert not provider.uses_tilelang_gdn_recovery(config)
+    assert not supports_tilelang_gdn_recoverssm(config)
     config.speculative_config.draft_model_config = None
     config.model_config.architecture = "Qwen3NextForCausalLM"
     config.model_config.hf_text_config.model_type = "qwen3_next"
-    assert not provider.uses_tilelang_gdn_recovery(config)
+    assert not supports_tilelang_gdn_recoverssm(config)
     monkeypatch.setattr(provider, "HAS_TILELANG", False)
     for window in (2, 3):
         assert provider._resolve_ops(state, hk, window) is None
