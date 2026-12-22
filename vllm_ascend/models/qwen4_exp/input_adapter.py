@@ -11,6 +11,7 @@ MRoPE cache gather.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import Any
 
@@ -156,7 +157,8 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
 class Qwen4ExpPreparedInputAdapter:
     """Prepare model-specific replay inputs without changing public MRV2."""
 
-    def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
+    def __init__(self, layers: Iterable[torch.nn.Module], *, max_num_tokens: int) -> None:
+        self._max_num_tokens = max_num_tokens
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
@@ -189,6 +191,8 @@ class Qwen4ExpPreparedInputAdapter:
 
     def prepare_positions(self, positions: torch.Tensor, num_tokens: int) -> None:
         """Prepare one- or three-axis MRoPE positions for capture/replay."""
+        if num_tokens > self._max_num_tokens:
+            raise ValueError(f"QSA positions exceed the token capacity: {num_tokens} > {self._max_num_tokens}")
         if positions.ndim == 1:
             positions = positions[:num_tokens]
         elif positions.ndim == 2:
@@ -200,9 +204,10 @@ class Qwen4ExpPreparedInputAdapter:
             if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
                 continue
             cache = layer.rotary_emb.cos_sin_cache
+            buffer_shape = (*positions.shape[:-1], self._max_num_tokens, cache.shape[-1])
             cache_key = (
                 cache.data_ptr(),
-                tuple(positions.shape),
+                buffer_shape,
                 layer.q_norm.weight.dtype,
                 layer.q_norm.weight.device,
             )
@@ -220,12 +225,14 @@ class Qwen4ExpPreparedInputAdapter:
                 gathered = gathered.to(layer.q_norm.weight.device)
             if gathered.dtype != target_dtype:
                 gathered = gathered.to(target_dtype)
-            key = (cache.data_ptr(), tuple(gathered.shape), gathered.dtype, gathered.device)
-            buffer = self._rope_buffers.get(key)
-            if buffer is None:
-                buffer = torch.empty_like(gathered)
-                torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
-                self._rope_buffers[key] = buffer
+            storage = self._rope_buffers.get(cache_key)
+            if storage is None:
+                storage = gathered.new_empty(math.prod(buffer_shape))
+                self._rope_buffers[cache_key] = storage
+            # Slice flat storage so shorter [3, tokens, dim] batches stay
+            # contiguous and every captured shape keeps the same address.
+            buffer = storage[: gathered.numel()].view_as(gathered)
+            torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
             buffer.copy_(gathered)
             if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
                 layer.rotary_emb.set_prepared_cos_sin(buffer)

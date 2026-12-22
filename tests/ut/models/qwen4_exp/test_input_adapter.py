@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import sys
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, TypedDict
@@ -40,7 +41,7 @@ def _load_adapter(monkeypatch):
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", gbsa_metadata)
-    return input_adapter.Qwen4ExpPreparedInputAdapter, calls
+    return partial(input_adapter.Qwen4ExpPreparedInputAdapter, max_num_tokens=16), calls
 
 
 class AscendQwen4ExpQSAAttention:
@@ -85,7 +86,7 @@ class _RotaryDelegate(torch.nn.Module):
 
 def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
     layer = AscendQwen4ExpQSAAttention()
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=4)
     cache = layer.indexer.compressed_key_cache
     cache.cache_config = SimpleNamespace(block_size=1792)
     keys = torch.empty(56, 32, 1, 64, dtype=torch.uint8)
@@ -163,6 +164,45 @@ def test_one_dimensional_positions_keep_fixed_address(monkeypatch):
 
     assert layer._qsa_prepared_cos_sin.shape == (4, 8)
     assert layer._qsa_prepared_cos_sin.data_ptr() == pointer
+
+
+@pytest.mark.parametrize("axes", [1, 3])
+def test_rope_reuses_contiguous_storage_across_token_counts(axes):
+    first = AscendQwen4ExpQSAAttention()
+    second = AscendQwen4ExpQSAAttention()
+    second.rotary_emb = first.rotary_emb
+    cache = first.rotary_emb.cos_sin_cache
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([first, second], max_num_tokens=16)
+    positions = torch.arange(axes * 16).view(axes, 16).squeeze(0)
+    pointers = set()
+    for tokens in (2, 16, 1, 0, 9, 2):
+        positions = positions + 1
+        adapter.prepare_positions(positions, tokens)
+        prepared = first._qsa_prepared_cos_sin
+        assert second._qsa_prepared_cos_sin is prepared
+        assert prepared.is_contiguous()
+        torch.testing.assert_close(prepared, cache[positions[..., :tokens]])
+        pointers.add(prepared.untyped_storage().data_ptr())
+
+    assert len(pointers) == len(adapter._rope_buffers) == 1
+    assert prepared.untyped_storage().nbytes() == axes * 16 * cache.shape[-1] * cache.element_size()
+    with pytest.raises(ValueError, match="exceed the token capacity"):
+        adapter.prepare_positions(torch.arange(17), 17)
+
+
+def test_rope_buffers_are_separate_for_distinct_caches_dtypes_and_layouts():
+    first, second, third = (AscendQwen4ExpQSAAttention() for _ in range(3))
+    second.rotary_emb.cos_sin_cache.add_(1)
+    third.rotary_emb = first.rotary_emb
+    third.q_norm.weight = third.q_norm.weight.half()
+    layers = [first, second, third]
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter(layers, max_num_tokens=8)
+    for positions in (torch.arange(8), torch.arange(24).view(3, 8)):
+        adapter.prepare_positions(positions, 8)
+        for layer in layers:
+            expected = layer.rotary_emb.cos_sin_cache[positions].to(layer.q_norm.weight.dtype)
+            torch.testing.assert_close(layer._qsa_prepared_cos_sin, expected)
+    assert len({storage.data_ptr() for storage in adapter._rope_buffers.values()}) == 6
 
 
 def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch):
