@@ -40,6 +40,7 @@ from .mooncake.helpers import (
     make_attention_spec,
     make_circular_spec,
     make_full_spec,
+    make_group,
     make_mamba_spec,
     make_metadata_groups,
     make_pp_metadata,
@@ -245,6 +246,7 @@ def test_qsa_push_maps_two_indexer_pages(indexer_layout):
     worker._layer_indices = worker.layer_name_to_spec_index = {"indexer": 0}
     worker.dcp_size = 1
     worker.kv_cache_specs = [_qsa_indexer_spec(512)]
+    worker.kv_cache_config = NS(kv_cache_groups=[make_group(worker.kv_cache_specs[0])])
     worker.transfer_metadata = make_transfer_metadata(layer_block_sizes=[512])
     pp = make_pp_metadata(
         layer_names=["indexer"],
@@ -754,8 +756,10 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
     worker._layer_indices = {layer: 0}
     worker.layer_name_to_spec_index = {layer: 0}
     worker.kv_cache_specs = [spec]
+    worker.kv_cache_config = NS(kv_cache_groups=[make_group(spec)])
     worker.vllm_config = NS(model_config=NS())
     worker.transfer_metadata = NS(
+        group_indices=[0],
         kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
         block_lens=[sizes_p],
         block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],

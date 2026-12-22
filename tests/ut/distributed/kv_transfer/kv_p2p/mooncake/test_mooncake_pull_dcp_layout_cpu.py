@@ -78,7 +78,6 @@ def load_class(filename, name, methods, dependencies=None):
         math=math,
         prod=math.prod,
         dataclass=dataclass,
-        is_circular_kv_cache_spec=lambda spec: False,
         cdiv=lambda a, b: -(-a // b),
     )
     scope.update(dependencies or {})
@@ -93,7 +92,7 @@ def load_helper(filename, name):
     path = SOURCE / filename
     tree = ast.parse(path.read_text())
     node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-    scope = dict(globals(), is_circular_kv_cache_spec=lambda spec: False)
+    scope = dict(globals())
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     return scope[node.name]
 

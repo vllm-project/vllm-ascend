@@ -24,7 +24,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -107,15 +107,12 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
     params["_p_side_truncated"] = True
 
 
-def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int, *, is_circular: bool | None = None) -> int:
+def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int, *, is_circular: bool) -> int:
     """Resolve per-layer sequence sharding without changing the scheduler spec.
 
     Ordinary DCP and Indexer CP are mutually exclusive today; the latter's
     TP width applies only to the sharded Index K layers, not the connector.
     """
-    # The Push worker still passes only the layout. Pull supplies the group policy.
-    if is_circular is None:
-        is_circular = is_circular_kv_cache_spec(spec)
     if is_circular:
         return 1
     if isinstance(spec, AscendSFAIndexerCacheSpec):
