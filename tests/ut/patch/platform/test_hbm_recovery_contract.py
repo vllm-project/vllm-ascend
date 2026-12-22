@@ -3,7 +3,6 @@
 """CPU contracts for Worker retry consensus and UCE classification."""
 
 import ast
-import json
 import runpy
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -45,19 +44,18 @@ def agree():
     agree = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_agree_fault_classification")
     wait = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_wait_recovery_decision")
     wait.__globals__.update(torch=torch)
-    agree.__globals__.update(json=json, torch=torch, _wait_recovery_decision=wait)
+    agree.__globals__.update(torch=torch, _wait_recovery_decision=wait)
     return agree
 
 
 @pytest.mark.parametrize(
     "local,peer,expected",
     [
-        ("[false,false]", "[false,false]", b"normal"),
-        ("[false,true]", "[true,true]", b"kv"),
-        ("[false,false]", "[true,false]", b"kv"),
-        ("[false,null]", "[true,null]", b"abort=True"),
-        ("[false,false]", "[true,true]", b"abort=True"),
-        ("[false,true]", "non_kv", b"non_kv"),
+        ("normal", "normal", b"normal"),
+        ("normal", "kv", b"kv"),
+        ("kv", "kv", b"kv"),
+        ("kv", "invalid", b"Invalid HBM fault report"),
+        ("kv", "non_kv", b"non_kv"),
     ],
 )
 def test_workers_agree_before_restart(agree, local, peer, expected):
@@ -81,7 +79,7 @@ def test_late_report_cannot_reverse_a_timeout(agree, kind):
         store = torch.distributed.TCPStore("127.0.0.1", server.port, is_master=False)
         timeout = timedelta(milliseconds=30)
         if kind == "classification":
-            decision = agree(store, rank, ["0", "1"], "[true,true]", timeout)
+            decision = agree(store, rank, ["0", "1"], "kv", timeout)
             assert decision == b"HBM retry classification timed out"
         else:
             decision = ready(store, rank, ["0", "1"], timeout)
@@ -134,7 +132,7 @@ def test_retry_rebuilds_all_transports_but_only_resets_affected_dp(agree, releas
     members = ["0/0", "0/1", "1/0", "1/1"]
     # Every participant rebuilds transfers; prefix reset remains DP-local.
     for key in members:
-        store.set(key, json.dumps((has_uce and key == "0/0", True)))
+        store.set(key, "kv" if has_uce and key == "0/0" else "normal")
     workers = [NS(_release_kv_transfer_resources=Mock()) for _ in members]
     if release_fails:
         workers[1]._release_kv_transfer_resources.side_effect = RuntimeError("release failed")
@@ -154,11 +152,11 @@ def test_retry_rebuilds_all_transports_but_only_resets_affected_dp(agree, releas
 
 def test_non_kv_dp_exits_only_after_all_workers_repair():
     repair = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_repair_non_kv_fault")
-    repair.__globals__.update(WorkerRecoveryResult=WorkerRecoveryResult, json=json)
+    repair.__globals__.update(WorkerRecoveryResult=WorkerRecoveryResult)
     store = torch.distributed.HashStore()
     members = ["0/0", "0/1", "1/0", "1/1"]
     for key in members:
-        store.set(key, "non_kv" if key == "0/0" else "[false,true]")
+        store.set(key, "non_kv" if key == "0/0" else "normal")
     workers = [NS(reset_device=Mock()) for _ in members]
 
     def run(worker, key):

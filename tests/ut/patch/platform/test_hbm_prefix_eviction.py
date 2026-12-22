@@ -42,7 +42,6 @@ def sentinel_for(manager, hits, events):
     manager.connector = getattr(manager, "connector", None)
     sentinel.engine = NS(model_executor=NS(collective_rpc=rpc), batch_queue=None, scheduler=manager)
     sentinel.engine._set_kv_connector_handshake_metadata = Mock()
-    sentinel.parallel_config = NS(fault_tolerance_config=NS(request_failure_policy="fail"))
     sentinel._initial_dp_size = 1
     sentinel._reinit_groups = Mock()
     return sentinel
@@ -63,9 +62,8 @@ def test_prefix_reset_failure_prevents_resume(failure):
         sentinel._recover_and_vote(request("scale_down"), False)
 
 
-@pytest.mark.parametrize("pool_recovered,hbm", [(None, True), (True, True), (False, True), (True, False)])
-def test_warmed_prompt_recomputed_after_recovery(pool_recovered, hbm):
-    """Repeat a warmed prompt after resetting all cached prefixes."""
+@pytest.fixture
+def prompt_cache():
     # Keep native dependencies isolated from the lightweight RPC contract tests.
     torch = pytest.importorskip("torch")
     from vllm.sampling_params import SamplingParams
@@ -102,6 +100,12 @@ def test_warmed_prompt_recomputed_after_recovery(pool_recovered, hbm):
         hash_block_size=block_size,
         enable_caching=True,
     )
+    return manager, prompt, tokens, block_size
+
+
+@pytest.mark.parametrize("pool_recovered,hbm", [(None, True), (True, True), (False, True), (True, False)])
+def test_warmed_prompt_recomputed_after_recovery(pool_recovered, hbm, prompt_cache):
+    manager, prompt, tokens, block_size = prompt_cache
     warm = prompt("warm")
     assert manager.allocate_slots(warm, num_new_tokens=len(tokens)) is not None
     manager.cache_blocks(warm, len(tokens))
@@ -232,24 +236,19 @@ def test_returned_reset_survives_post_worker_failure(failure):
     sentinel.engine.scheduler.reset_prefix_cache.assert_not_called()
 
 
-@pytest.mark.parametrize("abort,policy", [(False, "fail"), (True, "fail"), (False, "recompute")])
-def test_worker_rpc_failure_preserves_or_guards_pending_reset(abort, policy):
+@pytest.mark.parametrize("params", [{}, {"abort": True}, {"abort": False}])
+def test_worker_rpc_failure_guards_pending_reset(params):
     sentinel = sentinel_for(NS(reset_prefix_cache=Mock(return_value=True)), [True], [])
-    sentinel.parallel_config.fault_tolerance_config.request_failure_policy = policy
+    retry = request()
+    retry.params = params
     with (
         patch.object(sentinel.engine.model_executor, "collective_rpc", side_effect=RuntimeError("peer failed")),
         pytest.raises(RuntimeError, match="peer failed"),
     ):
-        sentinel._recover_and_vote(request(abort=abort), False)
-    if abort or policy == "recompute":
-        assert sentinel._prefix_reset_failed
-        with pytest.raises(RuntimeError, match="engine restart required"):
-            sentinel._recover_and_vote(request(), False)
-        return
-    assert not sentinel._prefix_reset_failed
-    sentinel._recover_and_vote(request(), False)
-    sentinel._recover_and_vote(request(), False)
-    sentinel.engine.scheduler.reset_prefix_cache.assert_called_once()
+        sentinel._recover_and_vote(retry, False)
+    assert sentinel._prefix_reset_failed
+    with pytest.raises(RuntimeError, match="engine restart required"):
+        sentinel._recover_and_vote(request(), False)
 
 
 @pytest.mark.parametrize("terminal", [False, True])
@@ -266,12 +265,12 @@ def test_peer_vote_failure_does_not_report_recovery_success(terminal):
     assert sentinel._push_status.call_count == int(terminal)
 
 
-@pytest.mark.parametrize("policy,running", [("fail", []), ("recompute", ["active"])])
-def test_worker_requested_reset_rejects_unsafe_retry(policy, running):
-    sentinel = sentinel_for(NS(running=running, reset_prefix_cache=Mock()), [True], [])
-    sentinel.parallel_config.fault_tolerance_config.request_failure_policy = policy
-    with pytest.raises(RuntimeError, match="abort=True"):
-        sentinel._recover_and_vote(request(abort=False), False)
+@pytest.mark.parametrize("running,reason", [([], "KV transfers"), (["active"], "running")])
+def test_worker_requested_reset_rejects_unsafe_retry(running, reason):
+    sentinel = sentinel_for(NS(running=running, connector=NS(), reset_prefix_cache=Mock()), [True], [])
+    sentinel._prefix_reset_failed = True
+    with pytest.raises(RuntimeError, match=reason):
+        sentinel._finalize_retry_kv_state(request(abort=False), transfers_recovered=False)
     assert sentinel._prefix_reset_failed
     sentinel.engine.scheduler.reset_prefix_cache.assert_not_called()
 
@@ -395,34 +394,47 @@ def test_pull_abort_cleanup_retires_leases_heartbeats_and_late_ack():
 
 
 @pytest.mark.parametrize("hbm", [False, True])
-def test_recompute_retry_preserves_request_and_retires_interrupted_load(hbm):
+@pytest.mark.parametrize("params", [{}, {"abort": False}])
+def test_recompute_retry_preserves_request_and_retires_interrupted_load(hbm, params, prompt_cache):
+    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.request import RequestStatus
 
-    waiting = NS(
-        request_id="load",
-        status=RequestStatus.WAITING_FOR_REMOTE_KVS,
-        num_computed_tokens=32,
-        is_finished=lambda: False,
-    )
+    manager, prompt, tokens, _ = prompt_cache
+    waiting = prompt("load")
+    assert manager.allocate_slots(waiting, num_new_tokens=len(tokens), delay_cache_blocks=True) is not None
+    waiting.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    waiting.num_computed_tokens = len(tokens)
     preempted = NS(request_id="compute", status=RequestStatus.PREEMPTED, is_finished=lambda: False)
     scheduler = NS(
         running=[],
         requests={"load": waiting, "compute": preempted},
+        kv_cache_manager=manager,
+        prefix_replay_tokens=0,
+        _reserve_parked=Mock(),
+        _refresh_queued_workload=Mock(),
         connector=NS(),
         _free_blocks=Mock(),
         _aborted_kv_loads=set(),
         finished_recving_kv_req_ids=set(),
         failed_recving_kv_req_ids=set(),
-        reset_prefix_cache=Mock(),
+        reset_prefix_cache=Mock(wraps=manager.reset_prefix_cache),
     )
+    scheduler._handle_blocked_waiting_request = Scheduler._handle_blocked_waiting_request.__get__(scheduler)
+    scheduler._update_waiting_for_remote_kv = Scheduler._update_waiting_for_remote_kv.__get__(scheduler)
+    scheduler._mark_prefix_replay = Scheduler._mark_prefix_replay.__get__(scheduler)
     sentinel = sentinel_for(scheduler, [hbm], [])
-    sentinel.parallel_config.fault_tolerance_config.request_failure_policy = "recompute"
-    sentinel._recover_and_vote(request(abort=False), False)
+    retry = request()
+    retry.params = params
+    sentinel._recover_and_vote(retry, False)
     scheduler._free_blocks.assert_not_called()
     assert scheduler.reset_prefix_cache.call_count == int(hbm)
     assert scheduler.requests == {"load": waiting, "compute": preempted}
     assert waiting.num_computed_tokens == 0
-    assert scheduler.finished_recving_kv_req_ids == scheduler.failed_recving_kv_req_ids == {"load"}
+    pending = set() if hbm else {"load"}
+    assert scheduler.finished_recving_kv_req_ids == scheduler.failed_recving_kv_req_ids == pending
+    assert scheduler._handle_blocked_waiting_request(waiting)
+    assert waiting.status == RequestStatus.WAITING
+    assert manager.allocate_slots(waiting, num_new_tokens=len(tokens)) is not None
 
 
 @pytest.mark.parametrize("local_kv_uce", [False, True])

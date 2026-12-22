@@ -29,9 +29,7 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             except Exception:
                 # A retry may have repaired UCE before a peer's result was lost.
                 # Without the complete results, cache invalidation cannot be ruled out.
-                self._prefix_reset_failed = is_retry and (
-                    bool(ft_request.params.get("abort")) or self._is_recompute_retry(ft_request)
-                )
+                self._prefix_reset_failed = is_retry
                 raise
             if is_retry:
                 if not results or any(
@@ -73,17 +71,14 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             raise local_error
         raise RuntimeError("[FT] Recovery vote failed")
 
-    def _is_recompute_retry(self, ft_request):
-        return (
-            ft_request.params.get("abort") is False
-            and getattr(self.parallel_config.fault_tolerance_config, "request_failure_policy", None) == "recompute"
-        )
-
     def _finalize_retry_kv_state(self, ft_request, transfers_recovered):
         abort = bool(ft_request.params.get("abort", False))
         if self._prefix_reset_failed and not abort:
-            if not self._is_recompute_retry(ft_request) or not transfers_recovered or self.engine.scheduler.running:
-                raise RuntimeError("HBM prefix reset requires abort=True or a fully preempted recompute retry")
+            scheduler = self.engine.scheduler
+            if scheduler.running:
+                raise RuntimeError("Cannot reset the prefix cache while requests are running")
+            if scheduler.connector is not None and not transfers_recovered:
+                raise RuntimeError("Cannot reset the prefix cache before KV transfers recover")
         # Transfer ownership is retired on every retry, independently of UCE.
         if transfers_recovered:
             self._release_cancelled_transfer_requests(abort)
@@ -170,6 +165,9 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
                 request.num_computed_tokens = 0
                 scheduler.failed_recving_kv_req_ids.add(request.request_id)
                 scheduler.finished_recving_kv_req_ids.add(request.request_id)
+                if self._prefix_reset_failed:
+                    # Release the cancelled load's blocks before reset, not on the next schedule.
+                    scheduler._handle_blocked_waiting_request(request)
         scheduler._aborted_kv_loads.clear()
         # Newer schedulers also track outstanding producer/consumer transfers.
         if hasattr(scheduler, "_kv_transfer_req_ids"):

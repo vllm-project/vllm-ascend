@@ -4,5 +4,5 @@ entries:
     text: >-
       In-flight requests can now resume after a recoverable KV-cache HBM UCE.
       Use a vLLM build with request recompute support, set
-      `request_failure_policy` to `"recompute"`, and pass `abort=false`
+      `request_failure_policy` to `"recompute"`, and omit `abort` or pass `abort=false`
       with the retry command.
