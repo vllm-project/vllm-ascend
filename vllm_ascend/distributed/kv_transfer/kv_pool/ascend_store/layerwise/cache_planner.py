@@ -123,16 +123,10 @@ class LayerwiseCachePlanner:
         self.layer_id_by_entry = {
             entry_name: get_physical_layer_index(entry_name, self.total_layers) for entry_name in self.spec_by_entry
         }
-        static_forward_context = (
-            getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None) or {}
-        )
         self.draft_names = {
             name
             for name, spec in self.spec_by_entry.items()
-            if getattr(config.kv_cache_groups[self.group_id_by_entry[name]], "draft_prefix_only", False)
-            or getattr(static_forward_context.get(name), "is_draft_layer", False)
-            or getattr(spec, "is_draft", False)
-            or self.layer_id_by_entry[name] >= self.total_layers
+            if getattr(spec, "is_draft", False) or self.layer_id_by_entry[name] >= self.total_layers
         }
         self.target_layer_ids = tuple(
             sorted({index for name, index in self.layer_id_by_entry.items() if name not in self.draft_names})

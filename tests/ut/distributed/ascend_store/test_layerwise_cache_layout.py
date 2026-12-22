@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -300,28 +300,6 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
-
-
-@pytest.mark.parametrize("via_group", [True, False])
-def test_draft_layers_stay_resident_via_native_metadata(via_group):
-    @dataclass
-    class _DraftGroup(KVCacheGroup):
-        draft_prefix_only: bool = True
-
-    target = [f"model.layers.{index}.attn" for index in range(4)]
-    draft = ["draft.layers.0.attn"]
-    spec = _attention_spec()
-    runtime = _runtime(4, 1)
-    if via_group:
-        draft_group = _DraftGroup.from_layers({draft[0]: FullAttentionManager.layer_config(spec)})
-    else:
-        draft_group = _group(draft, spec)
-        runtime.compilation_config = SimpleNamespace(
-            static_forward_context={draft[0]: SimpleNamespace(is_draft_layer=True)}
-        )
-    layout = _plan(_native_config([_group(target, spec), draft_group]), runtime, {AttentionSpec: True})
-    assert layout.draft_entry_names == frozenset(draft)
-    assert draft[0] not in layout.reused_cache_names
 
 
 @pytest.mark.parametrize(
