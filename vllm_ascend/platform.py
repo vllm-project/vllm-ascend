@@ -55,6 +55,7 @@ from vllm_ascend.models.config import (
     prepare_model_prerequisites,
     validate_model_constraints,
 )
+from vllm_ascend.models.mtp_layers import get_mtp_draft_layers
 
 # isort: off
 from vllm_ascend.utils import (
@@ -1878,12 +1879,6 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     return min(max_num_seqs * decode_query_len, 512)
 
 
-# The config fields that declare the number of MTP draft layers, in the order
-# upstream vLLM reads them: Qwen4Exp and Qwen3.5 name the count
-# ``mtp_num_hidden_layers``, the other MTP models ``num_nextn_predict_layers``.
-_MTP_DRAFT_LAYER_FIELDS = ("mtp_num_hidden_layers", "num_nextn_predict_layers")
-
-
 def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
     """Report MTP draft layers that no speculative config makes use of.
 
@@ -1892,6 +1887,10 @@ def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
     speculative decoding: no warning, no error and no spec decoding metrics,
     only a slower decode. Report the unused draft layers once at startup so
     that misconfiguration is visible in the server log (#24546).
+
+    The declared count itself belongs to the model adapters and is read with
+    ``vllm_ascend.models.mtp_layers.get_mtp_draft_layers``; this helper only
+    decides whether to log and what to say.
     """
     if getattr(vllm_config, "speculative_config", None) is not None:
         return
@@ -1900,31 +1899,12 @@ def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
     if model_config is None:
         return
 
-    hf_config = getattr(model_config, "hf_config", None)
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-
-    # Multimodal checkpoints carry the MTP head in the text config, text-only
-    # checkpoints in the top-level config, so both are inspected.
-    num_mtp_layers = 0
-    num_mtp_layers_field = ""
-    seen: set[int] = set()
-    for config in (hf_config, hf_text_config):
-        if config is None or id(config) in seen:
-            continue
-        seen.add(id(config))
-        for field in _MTP_DRAFT_LAYER_FIELDS:
-            num_layers = getattr(config, field, None)
-            if isinstance(num_layers, bool) or not isinstance(num_layers, int):
-                continue
-            # The first field the config declares decides, as upstream does.
-            if num_layers > num_mtp_layers:
-                num_mtp_layers = num_layers
-                num_mtp_layers_field = field
-            break
-
-    if num_mtp_layers <= 0:
+    draft_layers = get_mtp_draft_layers(model_config)
+    if draft_layers.count <= 0:
         return
 
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
     model_type = getattr(hf_config, "model_type", None) or getattr(hf_text_config, "model_type", None)
     model_type = model_type or "unknown"
     logger.warning_once(
@@ -1932,6 +1912,6 @@ def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
         "(%s). Pass --speculative-config to enable MTP; otherwise the draft layers stay "
         "unused and decoding runs at the non-speculative speed.",
         model_type,
-        num_mtp_layers,
-        num_mtp_layers_field,
+        draft_layers.count,
+        draft_layers.field,
     )

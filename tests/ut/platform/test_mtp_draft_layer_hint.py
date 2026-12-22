@@ -109,3 +109,31 @@ def test_missing_model_config_is_not_reported():
         _warn_if_mtp_draft_layers_unused(_vllm_config(None, model_config=False))
 
     logger_mock.warning_once.assert_not_called()
+
+
+def test_count_the_adapters_read_as_zero_is_not_reported():
+    """The model adapters own the count; the warning does not add one of its own."""
+    hf_config = SimpleNamespace(model_type="qwen4_exp", num_nextn_predict_layers=3)
+    hf_text_config = SimpleNamespace(model_type="qwen4_exp_text", mtp_num_hidden_layers=0)
+    logger_mock = MagicMock()
+
+    with patch("vllm_ascend.platform.logger", logger_mock):
+        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, hf_text_config=hf_text_config))
+
+    logger_mock.warning_once.assert_not_called()
+
+
+def test_qwen3_5_top_level_count_is_reported():
+    """Qwen3.5 declares the count at the top level, which wins over the text config."""
+    hf_config = SimpleNamespace(model_type="qwen3_5_moe", mtp_num_hidden_layers=1)
+    hf_text_config = SimpleNamespace(model_type="qwen3_5_moe_text", mtp_num_hidden_layers=2)
+    logger_mock = MagicMock()
+
+    with patch("vllm_ascend.platform.logger", logger_mock):
+        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, hf_text_config=hf_text_config))
+
+    assert len(logger_mock.warning_once.call_args_list) == 1
+    message = _warned_messages(logger_mock)[0]
+    assert "1 MTP draft layer(s)" in message
+    assert "mtp_num_hidden_layers" in message
+    assert "qwen3_5_moe" in message
