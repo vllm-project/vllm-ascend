@@ -100,7 +100,7 @@ def test_selected_token_rank_is_one_based():
     assert all(rank >= 1 for rank in ranks), f"ranks must be 1-based, got {ranks}"
 
 
-@pytest.mark.parametrize("vocab_size", [3, 8192, 8193])
+@pytest.mark.parametrize("vocab_size", [3, 8192, 8193, 65536, 65537, 152064])
 def test_selected_token_rank_excludes_padding(vocab_size):
     """Only real vocabulary entries can tie a selected negative infinity."""
     init_device_properties_triton()
