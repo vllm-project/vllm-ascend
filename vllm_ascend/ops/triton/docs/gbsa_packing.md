@@ -36,10 +36,11 @@ Here `R` is the row count, `H` the KV head count, `D` the head dimension,
 
 The caller passes 1 to 32 rows per launch. Counts must be in [0, G]. KV heads
 share the selection and visibility for each row. Every valid logical token
-must have a mapped source page. Quantized KV layouts stay on the native path.
-The adapter requires CANN GBSA v8 metadata for non-split scheduling. Verify
-the metadata version before graph capture. A5 device and graph replay
-coverage are pending.
+must have a mapped source page. The BI backend rejects quantized KV layouts.
+The adapter checks the CANN GBSA v8 metadata header for each non-split
+schedule. A program packs up to eight groups. With a 256-wide head it packs
+four groups (16 tokens) to keep K and V gathers within the unified buffer.
+Tiling changes the number of programs and preserves the logical token order.
 
 The two packed KV tensors occupy `2 * R * P * 128 * H * D * element_size`
 bytes together, excluding metadata and allocator overhead. The kernel

@@ -132,9 +132,11 @@ def assert_packed_values(packed, backing, table, indices, counts, visible):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("heads", [1, 2])
-@pytest.mark.parametrize("length,groups", [(4, 8), (129, 33), (130, 33), (131, 33), (20481, 512)])
-def test_packing_preserves_values_under_page_relocation_and_batch_permutation(dtype, heads, length, groups):
-    backing, table, indices, counts, visible = make_packing_inputs(length, groups, heads, 7, dtype)
+@pytest.mark.parametrize(
+    "length,groups,dim", [(4, 8, 7), (129, 33, 7), (130, 33, 7), (131, 33, 7), (20481, 512, 7), (305, 76, 256)]
+)
+def test_packing_preserves_values_under_page_relocation_and_batch_permutation(dtype, heads, length, groups, dim):
+    backing, table, indices, counts, visible = make_packing_inputs(length, groups, heads, dim, dtype)
     original = backing.clone()
     pack = load_cpu_packing()
     packed = pack(backing[:, 0], backing[:, 1], table, indices, counts, visible)
@@ -150,7 +152,7 @@ def test_packing_preserves_values_under_page_relocation_and_batch_permutation(dt
     )
     rows = len(order)
     for component in (0, 1):
-        shape = (rows, -1, heads, 7)
+        shape = (rows, -1, heads, dim)
         torch.testing.assert_close(
             mixed[component].reshape(shape), packed[component].reshape(shape)[order], rtol=0, atol=0
         )

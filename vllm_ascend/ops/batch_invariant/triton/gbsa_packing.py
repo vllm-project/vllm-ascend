@@ -107,7 +107,10 @@ def pack_selected_kv(key, value, source_table, indices, counts, visible_lens):
     packed_indices = torch.empty(indices.shape, dtype=indices.dtype, device=indices.device)
     packed_lens = torch.empty((rows,), dtype=visible_lens.dtype, device=key.device)
     table = torch.arange(rows * pages, dtype=source_table.dtype, device=key.device).reshape(rows, pages)
-    group_tile = 8
+    # Each group gathers four vectors. Bound both K and V tiles to 4096
+    # elements each so the 256-wide head fits the Ascend 950 unified buffer.
+    dim_tile = triton.next_power_of_2(dim)
+    group_tile = min(8, max(1, 1024 // dim_tile))
     _pack_selected_blocks[(triton.cdiv(capacity, group_tile * 4), rows, heads)](
         key,
         value,
@@ -129,7 +132,7 @@ def pack_selected_kv(key, value, source_table, indices, counts, visible_lens):
         CAPACITY=capacity,
         HEADS=heads,
         DIM=dim,
-        DIM_TILE=triton.next_power_of_2(dim),
+        DIM_TILE=dim_tile,
         GROUP_TILE=group_tile,
         num_warps=1,
     )
