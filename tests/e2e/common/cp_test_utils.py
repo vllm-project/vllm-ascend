@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared checks for context-parallel tests with a live runner."""
+"""Shared checks for context-parallel runners and Mooncake PD services."""
 
 from __future__ import annotations
 
@@ -20,7 +20,29 @@ if TYPE_CHECKING:
     from tests.e2e.conftest import VllmRunner
 
 
-def run_cp_accuracy(
+# Worker topology
+
+
+class CPTopologyProbe:
+    """Read the groups and KV layout selected by the live worker."""
+
+    model_runner: Any
+
+    def get_cp_topology(self) -> dict[str, list[int] | int]:
+        from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
+
+        return {
+            "tp": get_tp_group().ranks,
+            "pcp": get_pcp_group().ranks,
+            "dcp": get_dcp_group().ranks,
+            "interleave": self.model_runner.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+        }
+
+
+# Output accuracy
+
+
+def check_cp_accuracy(
     runner: VllmRunner,
     *,
     prompts: Sequence[str],
@@ -53,23 +75,10 @@ def run_cp_accuracy(
     return batch
 
 
-class CPWorker:
-    """Read the groups and KV layout selected by the live worker."""
-
-    model_runner: Any
-
-    def cp_topology(self) -> dict[str, list[int] | int]:
-        from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
-
-        return {
-            "tp": get_tp_group().ranks,
-            "pcp": get_pcp_group().ranks,
-            "dcp": get_dcp_group().ranks,
-            "interleave": self.model_runner.vllm_config.parallel_config.cp_kv_cache_interleave_size,
-        }
+# Scheduling and cache reuse
 
 
-class _WorkloadStats(AggregateStatLoggerBase):
+class _CPSchedulingStats(AggregateStatLoggerBase):
     """Observe only the functional batch, after the golden run warmed up the engine."""
 
     def __init__(self, max_short: int, long_tokens: int, decode_query_len: int = 1) -> None:
@@ -142,7 +151,7 @@ class _CPWorkload:
         return tokens
 
     def check_mixed_scheduling(self, *, piecewise: bool, decode_query_len: int) -> list[list[int]]:
-        stats = _WorkloadStats(len(self.medium), len(self.long), decode_query_len)
+        stats = _CPSchedulingStats(len(self.medium), len(self.long), decode_query_len)
         loggers = self.model.llm_engine.logger_manager.stat_loggers
         loggers.append(stats)
         try:
@@ -206,7 +215,7 @@ class _CPWorkload:
         assert_no_hit(before, snapshot_metrics(model), tag="unrelated prefix")
 
 
-def run_cp_workload(
+def check_cp_scheduling_and_cache(
     runner: VllmRunner, *, virtual_block_size: int, use_pool: bool, piecewise: bool, decode_query_len: int = 1
 ) -> None:
     """Exercise mixed scheduling, block boundaries and cache reuse on one engine.
@@ -219,7 +228,10 @@ def run_cp_workload(
     workload.check_cache_reuse(long_reference, use_pool=use_pool)
 
 
-def _prompt_sources(url: str) -> dict[str, int]:
+# Mooncake PD transfer
+
+
+def _get_prompt_token_metrics(url: str) -> dict[str, int]:
     response = requests.get(f"{url}/metrics", timeout=30)
     response.raise_for_status()
     counts = {
@@ -232,7 +244,7 @@ def _prompt_sources(url: str) -> dict[str, int]:
     return counts
 
 
-class MooncakeReads:
+class MooncakeReadTracker:
     """Correlate single-prompt completions with successful READs on the D workers."""
 
     # The engine appends the prompt index and an optional random suffix to the completion ID.
@@ -290,12 +302,12 @@ class MooncakeReads:
             )
 
 
-def run_cp_pd(
+def check_mooncake_pd_transfer(
     model: str,
     p_url: str,
     d_url: str,
     *,
-    reads: MooncakeReads,
+    reads: MooncakeReadTracker,
     golden_prompts: Sequence[str],
     expected: Sequence[str],
     transfer_prompts: Sequence[str],
@@ -318,30 +330,30 @@ def run_cp_pd(
         assert text.strip(), "Empty completion"
         return text
 
-    before = _prompt_sources(d_url)
+    before = _get_prompt_token_metrics(d_url)
     # Keep the calibrated batch, single-request references and cold transfers in separate caches.
     choices = complete(d_url, golden_prompts, cache_salt="golden")["choices"]
     batch = [(p + c["text"]).strip() for p, c in zip(golden_prompts, choices, strict=True)]
     assert batch == [s.strip() for s in expected]
 
     references = [checked_text(complete(d_url, prompt, cache_salt="reference")) for prompt in transfer_prompts]
-    direct = _prompt_sources(d_url)
+    direct = _get_prompt_token_metrics(d_url)
     assert direct["external_kv_transfer"] == before["external_kv_transfer"], "Direct D used remote KV"
 
     def transfer(prompt: str, reference: str, *, warm: bool) -> None:
-        before = _prompt_sources(d_url)
+        before = _get_prompt_token_metrics(d_url)
         prefill = complete(p_url, prompt, max_tokens=1, kv_transfer_params={"do_remote_decode": True})
         params = prefill.get("kv_transfer_params")
         assert params and params.get("do_remote_prefill") and any(params.get("remote_block_ids", [])), prefill
         decoded = complete(d_url, prompt, kv_transfer_params=params)
         assert checked_text(decoded) == reference
         reads.check_transfer(
-            decoded["id"], before, _prompt_sources(d_url), prefill["usage"]["prompt_tokens"], warm=warm
+            decoded["id"], before, _get_prompt_token_metrics(d_url), prefill["usage"]["prompt_tokens"], warm=warm
         )
 
     for prompt, reference in zip(transfer_prompts, references, strict=True):
         transfer(prompt, reference, warm=False)
     # The final prompt spans a complete DCP block and an unaligned tail.
-    p_before = _prompt_sources(p_url)
+    p_before = _get_prompt_token_metrics(p_url)
     transfer(transfer_prompts[-1], references[-1], warm=True)
-    assert _prompt_sources(p_url)["local_cache_hit"] > p_before["local_cache_hit"], "No APC hit on P"
+    assert _get_prompt_token_metrics(p_url)["local_cache_hit"] > p_before["local_cache_hit"], "No APC hit on P"

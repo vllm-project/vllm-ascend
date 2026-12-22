@@ -26,7 +26,13 @@ import pytest
 from vllm.utils.network_utils import get_open_ports_list
 from vllm.v1.metrics.reader import Counter
 
-from tests.e2e.common.cp_test_utils import CPWorker, MooncakeReads, run_cp_accuracy, run_cp_pd, run_cp_workload
+from tests.e2e.common.cp_test_utils import (
+    CPTopologyProbe,
+    MooncakeReadTracker,
+    check_cp_accuracy,
+    check_cp_scheduling_and_cache,
+    check_mooncake_pd_transfer,
+)
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.multi_node.utils import get_available_port
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
@@ -62,7 +68,7 @@ MLA_GOLDENS = [
 
 
 def _check_mtp_accuracy(runner: VllmRunner) -> tuple[str, ...]:
-    return run_cp_accuracy(
+    return check_cp_accuracy(
         runner,
         prompts=MTP_PROMPTS,
         max_tokens=32,
@@ -72,7 +78,7 @@ def _check_mtp_accuracy(runner: VllmRunner) -> tuple[str, ...]:
 
 
 def _check_mla_accuracy(runner: VllmRunner) -> tuple[str, ...]:
-    return run_cp_accuracy(runner, prompts=MLA_PROMPTS, max_tokens=16, expected=(MLA_GOLDENS,))
+    return check_cp_accuracy(runner, prompts=MLA_PROMPTS, max_tokens=16, expected=(MLA_GOLDENS,))
 
 
 def _counter_value(runner: VllmRunner, name: str) -> int:
@@ -123,7 +129,7 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
         assert _counter_value(runner, drafts) > before, "No MTP drafts proposed during generation"
 
 
-class MLADCPWorker(CPWorker):
+class MLACPProbe(CPTopologyProbe):
     """Inspect the MLA implementation selected on each worker."""
 
     def _mla_layers(self) -> list[Any]:
@@ -140,8 +146,8 @@ class MLADCPWorker(CPWorker):
     def check_dcp_q_replication(self) -> None:
         assert all(impl.dcp_q_replicate_enabled is True for impl in self._mla_layers())
 
-    def mla_cp_topology(self) -> dict[str, list[int] | int]:
-        groups = self.cp_topology()
+    def get_mla_cp_topology(self) -> dict[str, list[int] | int]:
+        groups = self.get_cp_topology()
         for impl in self._mla_layers():
             assert impl.dcp_group.ranks == groups["dcp"]
             assert not impl.dcp_q_replicate_enabled
@@ -173,7 +179,7 @@ def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
         prefill_context_parallel_size=1,
         decode_context_parallel_size=DCP_ONLY_SIZE,
         dcp_q_replicate=True,
-        worker_extension_cls=f"{__name__}.MLADCPWorker",
+        worker_extension_cls=f"{__name__}.MLACPProbe",
         max_model_len=2048,
         max_num_seqs=4,
         max_num_batched_tokens=128,
@@ -260,7 +266,7 @@ def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str,
                 prefill_context_parallel_size=2,
                 decode_context_parallel_size=dcp,
                 dcp_q_replicate=False,
-                worker_extension_cls=f"{__name__}.MLADCPWorker",
+                worker_extension_cls=f"{__name__}.MLACPProbe",
                 max_model_len=4096,
                 max_num_seqs=4,
                 max_num_batched_tokens=512,
@@ -280,19 +286,21 @@ def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str,
                 },
             )
         )
-        states = runner.model.collective_rpc("mla_cp_topology")
+        states = runner.model.collective_rpc("get_mla_cp_topology")
         pcp_groups = [[0, 2], [1, 3]] * 2
         assert [s["tp"] for s in states] == [[0, 1], [0, 1], [2, 3], [2, 3]]
         assert [s["pcp"] for s in states] == pcp_groups
         assert [s["dcp"] for s in states] == (pcp_groups if dcp == 2 else [[0, 1, 2, 3]] * 4)
         assert all(s["interleave"] == MLA_BLOCK_SIZE for s in states)
         _check_mla_accuracy(runner)
-        run_cp_workload(runner, virtual_block_size=MLA_BLOCK_SIZE * dcp, use_pool=use_pool, piecewise=piecewise)
+        check_cp_scheduling_and_cache(
+            runner, virtual_block_size=MLA_BLOCK_SIZE * dcp, use_pool=use_pool, piecewise=piecewise
+        )
 
 
 class _MLAPDServer(RemotePDServer):
     def __init__(self, *args, **kwargs):
-        self.reads = MooncakeReads(dcp_size=DCP_ONLY_SIZE, interleave=MLA_BLOCK_SIZE)
+        self.reads = MooncakeReadTracker(dcp_size=DCP_ONLY_SIZE, interleave=MLA_BLOCK_SIZE)
         try:
             super().__init__(*args, **kwargs)
         except BaseException:
@@ -386,7 +394,7 @@ def test_mla_pcp_dcp_pd(monkeypatch: pytest.MonkeyPatch) -> None:
     servers = [_mla_pd_args(p_port, p_kv, producer=True), _mla_pd_args(d_port, d_kv, producer=False)]
     env = {"LD_LIBRARY_PATH": f"/usr/local/lib:{os.environ.get('LD_LIBRARY_PATH', '')}", "VLLM_LOGGING_LEVEL": "INFO"}
     with _MLAPDServer(servers, env_dict=env) as server:
-        run_cp_pd(
+        check_mooncake_pd_transfer(
             MLA_MODEL,
             f"http://127.0.0.1:{p_port}",
             f"http://127.0.0.1:{d_port}",
