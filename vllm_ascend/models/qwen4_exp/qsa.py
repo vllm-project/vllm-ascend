@@ -1936,16 +1936,17 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         # Ascend Triton's gather rejects int64, and the kernel reads these
         # vectors contiguously. Real common metadata is already int32/contiguous;
         # normalize other index layouts before the Triton launch.
-        if (
-            getattr(query_start_loc, "dtype", torch.int32) != torch.int32
-            or getattr(seq_lens, "dtype", torch.int32) != torch.int32
-            or not getattr(query_start_loc, "is_contiguous", lambda: True)()
-            or not getattr(seq_lens, "is_contiguous", lambda: True)()
-        ):
-            common = common.replace(
-                query_start_loc=query_start_loc.to(torch.int32).contiguous(),
-                seq_lens=seq_lens.to(torch.int32).contiguous(),
-            )
+        if isinstance(query_start_loc, torch.Tensor) and isinstance(seq_lens, torch.Tensor):
+            if (
+                query_start_loc.dtype != torch.int32
+                or seq_lens.dtype != torch.int32
+                or not query_start_loc.is_contiguous()
+                or not seq_lens.is_contiguous()
+            ):
+                common = common.replace(
+                    query_start_loc=query_start_loc.to(torch.int32).contiguous(),
+                    seq_lens=seq_lens.to(torch.int32).contiguous(),
+                )
         metadata = qsa_indexer.build_qsa_metadata_triton(common, *buffers, **kwargs)
         # FIA appends device boundaries for dummy requests. Match Core's Torch
         # padding even when an MTP dummy spans several query positions.
