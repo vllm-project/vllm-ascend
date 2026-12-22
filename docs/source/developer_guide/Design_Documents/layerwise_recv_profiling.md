@@ -1,7 +1,9 @@
 # Layerwise receive queue profiling
 
 The optional receive timeline records FIFO tasks and their dependencies without
-changing dispatch order. Configure it in `kv_connector_extra_config`:
+changing dispatch order. It instruments both `LayerwiseKVPoolWorker`
+(`layerwise/kv_transfer.py`) and `SharedPoolTransfer` (`shared_transfer.py`)
+receive threads. Configure it in `kv_connector_extra_config`:
 
 ```json
 {
@@ -13,12 +15,17 @@ changing dispatch order. Configure it in `kv_connector_extra_config`:
 ```
 
 The parent directory is created when profiling starts. Each receive worker writes
-`<path>.tp<rank>.pid<pid>.<session-id>.json` every five seconds and during connector shutdown.
-A random session ID separates workers sharing a directory, including containers
-with identical PIDs. Snapshots replace the previous file atomically. Use a distinct prefix for each
-independent run. After the measured interval, allow a snapshot to complete before
-stopping the server; some engine exit paths do not call connector shutdown.
-Omitting `layerwise_trace_path` disables collection and the observer thread.
+`<path>.<channel>.dp<dp>.pp<pp>.pcp<pcp>.dcp<dcp>.tp<tp>.pid<pid>.<session-id>.json`
+(omitting unset rank dimensions) every five seconds and during connector or
+shared-pool shutdown. The snapshot header records `rank_info` (`channel`, `pid`,
+`dp_rank`, `pp_rank`/`pp_size`, `pcp_rank`/`pcp_size`, `dcp_rank`/`dcp_size`,
+`tp_rank`/`tp_size`, `local_rank`, and `kv_role`). A random session ID separates
+workers sharing a directory, including containers with identical PIDs. Snapshots
+replace the previous file atomically. Use a distinct prefix for each independent
+run. After the measured interval, allow a snapshot to complete before stopping
+the server; some engine exit paths do not call connector shutdown. Omitting
+`layerwise_trace_path` disables collection and the observer thread with no
+hot-path instrumentation overhead.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -29,9 +36,11 @@ Omitting `layerwise_trace_path` disables collection and the observer thread.
 ## Fields and stages
 
 Each task has a monotonically increasing ID within its worker trace. Enqueue
-records include request IDs, layer, groups, save owners, and data path. Timestamps
-use `monotonic_ns`; `clock_anchor` relates them to wall-clock time for correlation
-with separately collected NPU traces.
+records include `task_type` (`layer_load` or `store_layer_load`), `layer`,
+`path`, and task-specific coordinates (`groups`, `requests`, `save_owners`, and
+optional `merged_layers` for `LayerLoadTask`; `owners` and `sessions` for
+`StoreLayerLoadTask`). Timestamps use `monotonic_ns`; `clock_anchor` relates
+them to wall-clock time for correlation with separately collected NPU traces.
 
 - `enqueue` / `dequeue`: host queue residence.
 - `save_cpu_wait_begin/end`: save-finished host event wait.
@@ -43,17 +52,22 @@ with separately collected NPU traces.
 - `gate_record_wait_begin/end/timeout`: attention gate condition wait.
 - `gate_npu_wait_begin/end`: existing attention-event device synchronization.
 - `external_slot_wait_begin/end`: external buffer release callback.
-- `metadata_begin/end`: address and metadata construction.
+- `pd_ready_wait_begin/end`: `StoreLayerLoadTask.ready` event synchronization
+  before shared-store / PD handoff reads.
+- `copy_lock_wait_begin/end`: `StoreLayerLoadTask.copy_lock` host lock wait
+  shared with demand loads in `SharedPoolTransfer`.
+- `metadata_begin/end`: address and metadata construction (including merged
+  range-load layers).
 - `backend_submit/complete`: synchronous backend call boundaries. This interval
   includes native submission and completion; it is not device-only transfer time.
 - `complete/error`: receive task outcome.
 - `metrics_error`: resource collection failed; dependency sampling continues.
   The analyzer reports the error so partial resource data can be identified.
 - `resources`: 100 ms samples of process peak RSS, NPU allocator usage and peak,
-  reserved bytes, and active step lease-key count. RSS is the process lifetime
-  peak. Native Store allocations are outside the PyTorch allocator; collect
-  device-level memory statistics alongside these fields. Unavailable native
-  backend queue depth is `null`.
+  reserved bytes, active step lease-key count, and host `send_queue_depth` /
+  `recv_queue_depth`. RSS is the process lifetime peak. Native Store allocations
+  are outside the PyTorch allocator; collect device-level memory statistics
+  alongside these fields. Unavailable native backend queue depth is `null`.
 
 Collect an NPU profiler trace alongside the host trace to separate native API
 submission from device transfer, and to correlate transfer with attention.
@@ -65,11 +79,14 @@ latencies separately with the NPU profiler inactive.
 ## Readiness evidence
 
 A diagnostic thread queries already-recorded events; it does not synchronize
-NPU work or consume CPU events. Samples contain each observed task's dependency
-values, a recheck of the blocked head, and IDs of ready followers. A dispatch
-change invalidates an in-progress sample. Tasks not yet published to the FIFO
-are excluded. An external dependency without a nonblocking query contract is
-`null` (unknown), and cannot establish follower readiness.
+NPU work, acquire locks, or consume CPU events. Samples contain each observed
+task's dependency values, a recheck of the blocked head, IDs of ready followers,
+and optional host `send_queue_depth` at the sample instant. A dispatch change
+invalidates an in-progress sample. Tasks not yet published to the FIFO are
+excluded. For `StoreLayerLoadTask`, `pd_ready` uses nonblocking `event.query()`
+and `copy_lock` uses nonblocking `lock.locked()`; a lock or external callback
+without a nonblocking readiness contract is recorded as `null` (unknown), and
+unknown dependencies never establish follower readiness.
 
 These observations identify possible HOL opportunities. They do not establish
 that reordering preserves buffer ownership, lease lifetime, or request ordering.
@@ -82,19 +99,33 @@ sampling interval. Sampling overhead must be measured with profiling on/off.
 
 ## Analysis
 
-Select the worker snapshot to analyze, including its session ID in the filename:
+Analyze a single worker snapshot (including its session ID in the filename):
 
 ```bash
 python tools/kv_pool/analyze_recv_trace.py \
-  /data/traces/recv.tp0.pid123.6a47e8c5b4824c13b8c3195b9c8b35ae.json --output /data/traces/summary.json
+  /data/traces/recv.layerwise.dp0.pp0.pcp0.dcp0.tp0.pid123.6a47e8c5b4824c13b8c3195b9c8b35ae.json \
+  --output /data/traces/summary.json
 ```
 
-The report includes per-task stage p50/p95/p99, positive HOL observations, affected head
-tasks, unknown dependencies, incomplete spans, and the original HOL evidence.
-Repeated waits and batched backend calls are summed per task before calculating
-stage quantiles; individual span distributions are also retained.
-Consecutive positive samples define an observed span, not proof of continuous
-readiness between samples. Keep raw traces alongside the summary.
+Or pass multiple files or a trace directory to produce a per-rank summary across
+TP/DP/PP/PCP/DCP workers:
+
+```bash
+python tools/kv_pool/analyze_recv_trace.py \
+  /data/traces/ --output /data/traces/per_rank_summary.json
+```
+
+The single-trace report includes `rank_info`, per-task stage p50/p95/p99
+(including `pd_ready_wait` and `copy_lock_wait`), positive HOL observations,
+affected head tasks, breakdowns by blocked wait stage (`hol_by_head_stage`) and
+head task type (`hol_by_head_task_type`), `send_queue_depth_at_hol`, unknown
+dependencies, incomplete spans, and the original HOL evidence. The multi-rank
+report aggregates per-rank HOL counts, observed spans, stage distributions, and
+cross-rank peaks so rank-skewed clustering is directly visible. Repeated waits
+and batched backend calls are summed per task before calculating stage
+quantiles; individual span distributions are also retained. Consecutive positive
+samples define an observed span, not proof of continuous readiness between
+samples. Keep raw traces alongside the summary.
 
 For each backend, vary shared-buffer count and prefetch depth independently,
 include dedicated/independent layers, and use single and concurrent requests.

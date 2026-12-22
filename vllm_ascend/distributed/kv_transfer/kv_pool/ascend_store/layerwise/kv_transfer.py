@@ -1083,16 +1083,40 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()
 
+    def _handle_traced_store_layer_load(self, data: StoreLayerLoadTask) -> None:
+        if data.ready is not None:
+            self._trace_mark("pd_ready_wait_begin")
+            data.ready.synchronize()
+            self._trace_mark("pd_ready_wait_end")
+        self._trace_mark("copy_lock_wait_begin")
+        data.copy_lock.acquire()
+        try:
+            self._trace_mark("copy_lock_wait_end")
+            self._trace_mark("backend_submit")
+            try:
+                for session in data.sessions:
+                    data.io.copy(session, data.owners)
+            except BaseException:
+                self._trace_mark("backend_error")
+                raise
+            finally:
+                self._trace_mark("backend_complete")
+        finally:
+            data.copy_lock.release()
+
     def _handle_request(  # type: ignore[override]
         self, data: LayerLoadTask | StoreLayerLoadTask
     ):
         if isinstance(data, StoreLayerLoadTask):
             try:
-                if data.ready is not None:
-                    data.ready.synchronize()
-                with data.copy_lock:
-                    for session in data.sessions:
-                        data.io.copy(session, data.owners)
+                if self.recv_trace is None:
+                    if data.ready is not None:
+                        data.ready.synchronize()
+                    with data.copy_lock:
+                        for session in data.sessions:
+                            data.io.copy(session, data.owners)
+                else:
+                    self._handle_traced_store_layer_load(data)
             except Exception as exc:
                 self._fatal_error = exc
                 raise

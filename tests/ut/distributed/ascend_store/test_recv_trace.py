@@ -9,11 +9,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
-from tools.kv_pool.analyze_recv_trace import summarize
+from tools.kv_pool.analyze_recv_trace import summarize, summarize_ranks
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import StoreLayerLoadTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.recv_trace import (
     RecvTimeline,
     RecvTraceSession,
+    extract_rank_info,
     trace_session_path,
 )
 
@@ -82,6 +84,65 @@ class TestRecvAnalysis(unittest.TestCase):
         }
         result = summarize({"schema_version": 1, "dropped": 0, "events": [event]})
         self.assertEqual(result["resource_peaks"], {"host_peak_rss_bytes": 123})
+
+    def test_pd_and_copy_lock_stages_and_per_rank_clustering_summary(self):
+        rank0_trace = {
+            "schema_version": 1,
+            "rank_info": {"dp_rank": 0, "pp_rank": 0, "pcp_rank": 0, "dcp_rank": 0, "tp_rank": 0},
+            "dropped": 0,
+            "events": [
+                {"task_id": 0, "ts_ns": 0, "event": "enqueue", "task_type": "store_layer_load"},
+                {"task_id": 1, "ts_ns": 100000, "event": "enqueue", "task_type": "layer_load"},
+                {"task_id": 0, "ts_ns": 200000, "event": "dequeue"},
+                {"task_id": 0, "ts_ns": 200000, "event": "pd_ready_wait_begin"},
+                {
+                    "task_id": 0,
+                    "ts_ns": 1200000,
+                    "event": "readiness_sample",
+                    "dependencies": [[0, {"pd_ready": False}], [1, {"has_payload": True}]],
+                    "head_recheck": {"pd_ready": False},
+                    "ready_followers": [1],
+                    "send_queue_depth": 4,
+                },
+                {
+                    "task_id": 0,
+                    "ts_ns": 3200000,
+                    "event": "readiness_sample",
+                    "dependencies": [[0, {"pd_ready": False}], [1, {"has_payload": True}]],
+                    "head_recheck": {"pd_ready": False},
+                    "ready_followers": [1],
+                    "send_queue_depth": 6,
+                },
+                {"task_id": 0, "ts_ns": 4200000, "event": "pd_ready_wait_end"},
+                {"task_id": 0, "ts_ns": 4200000, "event": "copy_lock_wait_begin"},
+                {"task_id": 0, "ts_ns": 5700000, "event": "copy_lock_wait_end"},
+                {"task_id": 0, "ts_ns": 5700000, "event": "complete"},
+            ],
+        }
+        rank1_trace = {
+            "schema_version": 1,
+            "rank_info": {"dp_rank": 0, "pp_rank": 0, "pcp_rank": 1, "dcp_rank": 1, "tp_rank": 0},
+            "dropped": 0,
+            "events": [],
+        }
+        single = summarize(rank0_trace)
+        self.assertEqual(single["stage_distributions"]["pd_ready_wait"]["p50_ms"], 4.0)
+        self.assertEqual(single["stage_distributions"]["copy_lock_wait"]["p50_ms"], 1.5)
+        self.assertEqual(
+            single["hol_by_head_stage"]["pd_ready_wait"],
+            {"observations": 2, "head_tasks": 1, "ready_follower_tasks": 1, "observed_span_ms": 2.0},
+        )
+        self.assertEqual(
+            single["hol_by_head_task_type"]["store_layer_load"],
+            {"observations": 2, "head_tasks": 1, "ready_follower_tasks": 1, "observed_span_ms": 2.0},
+        )
+        self.assertEqual(single["send_queue_depth_at_hol"]["p50"], 5.0)
+        multi = summarize_ranks([("r1.json", rank1_trace), ("r0.json", rank0_trace)])
+        self.assertEqual(multi["rank_count"], 2)
+        self.assertEqual(multi["ranks_with_hol"], 1)
+        self.assertEqual(multi["max_rank_hol_positive_observations"], 2)
+        self.assertEqual(multi["max_rank_hol_observed_span_ms"], 2.0)
+        self.assertEqual([r["rank_info"]["pcp_rank"] for r in multi["per_rank"]], [0, 1])
 
 
 class TestRecvTimeline(unittest.TestCase):
@@ -227,14 +288,16 @@ class TestRecvTraceSession(unittest.TestCase):
                 session.close()
 
     def test_failed_group_without_active_keys_is_not_ready(self):
+        shared = SimpleNamespace(block_ids_arr=[1])
+        other_shared = SimpleNamespace(block_ids_arr=[2])
         worker = SimpleNamespace(
             m_store=SimpleNamespace(set_device=lambda: None),
             load_disabled=threading.Event(),
             name="range",
-            _group_load_indices={0: set()},
+            _group_load_indices={0: (shared, set())},
         )
         item = SimpleNamespace(
-            shared_block_data=SimpleNamespace(block_ids_arr=[1]),
+            shared_block_data=shared,
             group_id=0,
             block_ranges=[],
             use_key_major_ranges=True,
@@ -250,7 +313,10 @@ class TestRecvTraceSession(unittest.TestCase):
                 session.dequeue(task)
                 session.timeline.sample()
                 self.assertFalse(session.timeline.snapshot()["events"][-1]["head_recheck"]["has_payload"])
-                worker._group_load_indices[0] = {0}
+                worker._group_load_indices[0] = (shared, {0})
+                session.timeline.sample()
+                self.assertTrue(session.timeline.snapshot()["events"][-1]["head_recheck"]["has_payload"])
+                worker._group_load_indices[0] = (other_shared, set())
                 session.timeline.sample()
                 self.assertTrue(session.timeline.snapshot()["events"][-1]["head_recheck"]["has_payload"])
                 session.finish()
@@ -412,6 +478,114 @@ class TestRecvTraceSession(unittest.TestCase):
             self.assertIn('"first"', Path(first_path).read_text())
             self.assertNotIn('"second"', Path(first_path).read_text())
             self.assertIn('"second"', Path(second_path).read_text())
+
+    def test_store_layer_load_pd_ready_and_copy_lock_strict_hol(self):
+        pd_ready = False
+        copy_lock = threading.Lock()
+        worker = SimpleNamespace(
+            m_store=SimpleNamespace(set_device=lambda: None),
+            load_disabled=threading.Event(),
+            name="gva",
+        )
+        store_session = SimpleNamespace(
+            closed=False,
+            released=False,
+            layer_ranges={frozenset({"layer.0"}): [(0, 0, object())]},
+        )
+        pd_head = StoreLayerLoadTask(
+            layer_id=0,
+            ready=cast(Any, SimpleNamespace(query=lambda: pd_ready)),
+            io=cast(Any, SimpleNamespace()),
+            sessions=(cast(Any, store_session),),
+            owners=frozenset({"layer.0"}),
+            copy_lock=copy_lock,
+        )
+        pool_follower = SimpleNamespace(
+            wait_for_save_layers=(),
+            load_gate=None,
+            compute_boundary=None,
+            layer_id=1,
+            transfer_tasks=[
+                SimpleNamespace(
+                    shared_block_data=SimpleNamespace(block_ids_arr=[1]),
+                    group_id=0,
+                    block_ranges=[],
+                    use_key_major_ranges=False,
+                )
+            ],
+        )
+        peer_store_follower = StoreLayerLoadTask(
+            layer_id=2,
+            ready=None,
+            io=cast(Any, SimpleNamespace()),
+            sessions=(cast(Any, store_session),),
+            owners=frozenset({"layer.0"}),
+            copy_lock=copy_lock,
+        )
+        unknown_lock_follower = StoreLayerLoadTask(
+            layer_id=3,
+            ready=None,
+            io=cast(Any, SimpleNamespace()),
+            sessions=(cast(Any, store_session),),
+            owners=frozenset({"layer.0"}),
+            copy_lock=cast(Any, SimpleNamespace()),
+        )
+        rank_info = extract_rank_info(
+            SimpleNamespace(dp_rank=1, pp_rank=0, pcp_rank=2, dcp_rank=3, tp_rank=1), channel="shared_pool"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = trace_session_path(
+                str(Path(directory) / "trace"),
+                1,
+                dp_rank=1,
+                pp_rank=0,
+                pcp_rank=2,
+                dcp_rank=3,
+                channel="shared_pool",
+            )
+            self.assertIn(".shared_pool.dp1.pp0.pcp2.dcp3.tp1.", path)
+            session = RecvTraceSession(
+                worker,
+                path,
+                100,
+                1000,
+                rank_info=rank_info,
+                send_queue_depth_probe=lambda: 7,
+            )
+            try:
+                for task in (pd_head, pool_follower, peer_store_follower, unknown_lock_follower):
+                    session.enqueue(task)
+                    session.publish(task)
+                session.dequeue(pd_head)
+                session.mark("pd_ready_wait_begin")
+                self.assertTrue(session._waiting)
+                session.timeline.sample(extra_fields=session._sample_extra_fields())
+                sample = session.timeline.snapshot()["events"][-1]
+                self.assertFalse(sample["head_recheck"]["pd_ready"])
+                self.assertEqual(sample["ready_followers"], [1, 2])
+                self.assertEqual(sample["send_queue_depth"], 7)
+
+                # Once pd_ready completes and copy_lock is held externally, the peer
+                # StoreLayerLoadTask sharing copy_lock is blocked while the pool load stays ready.
+                pd_ready = True
+                session.mark("pd_ready_wait_end")
+                self.assertFalse(session._waiting)
+                with copy_lock:
+                    session.mark("copy_lock_wait_begin")
+                    self.assertTrue(session._waiting)
+                    session.timeline.sample()
+                    lock_sample = session.timeline.snapshot()["events"][-1]
+                    self.assertTrue(lock_sample["head_recheck"]["pd_ready"])
+                    self.assertFalse(lock_sample["head_recheck"]["copy_lock"])
+                    self.assertEqual(lock_sample["ready_followers"], [1])
+                session.mark("copy_lock_wait_end")
+                session.finish()
+            finally:
+                session.close()
+            snapshot = session.timeline.snapshot()
+            self.assertEqual(snapshot["rank_info"]["pcp_rank"], 2)
+            self.assertEqual(snapshot["rank_info"]["dcp_rank"], 3)
+            self.assertEqual(snapshot["rank_info"]["channel"], "shared_pool")
 
 
 class TestAttentionGateTrace(unittest.TestCase):

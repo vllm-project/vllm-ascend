@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import tempfile
 import threading
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -13,7 +16,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import StoreLayerLoadTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.recv_trace import RecvTraceSession
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
 
 
 @pytest.mark.parametrize("error", [ValueError("serialization"), OSError("write")])
@@ -204,3 +210,111 @@ def test_shutdown_closes_trace_after_join_and_before_store(traced):
     assert lifecycle.mock_calls == expected
     assert worker._closed
     assert not worker._step_load_keys
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("copy_fails", [False, True])
+def test_store_layer_load_records_pd_ready_and_copy_lock_and_releases_lock(traced, copy_fails):
+    trace = MagicMock() if traced else None
+    ready = MagicMock()
+    copy_lock = threading.Lock()
+    io = MagicMock()
+    if copy_fails:
+        io.copy.side_effect = RuntimeError("copy failed")
+    finished = threading.Event()
+    worker = SimpleNamespace(
+        recv_trace=trace,
+        _fatal_error=None,
+        layer_load_finished_events=[finished],
+        request_queue=MagicMock(),
+    )
+    worker._trace_mark = lambda event, source=None: KVTransferThread._trace_mark(worker, event, source)
+    worker._handle_traced_store_layer_load = (
+        lambda task: KVCacheStoreLayerRecvingThread._handle_traced_store_layer_load(worker, task)
+    )
+    task = StoreLayerLoadTask(
+        layer_id=0,
+        ready=ready,
+        io=io,
+        sessions=(MagicMock(),),
+        owners=frozenset({"layer.0"}),
+        copy_lock=copy_lock,
+    )
+    if copy_fails:
+        with pytest.raises(RuntimeError, match="copy failed"):
+            KVCacheStoreLayerRecvingThread._handle_request(worker, task)
+        assert isinstance(worker._fatal_error, RuntimeError)
+    else:
+        KVCacheStoreLayerRecvingThread._handle_request(worker, task)
+        assert worker._fatal_error is None
+    ready.synchronize.assert_called_once_with()
+    assert not copy_lock.locked()
+    assert finished.is_set()
+    worker.request_queue.task_done.assert_called_once_with()
+    if trace is not None:
+        expected = [
+            "pd_ready_wait_begin",
+            "pd_ready_wait_end",
+            "copy_lock_wait_begin",
+            "copy_lock_wait_end",
+            "backend_submit",
+        ]
+        if copy_fails:
+            expected.append("backend_error")
+        expected.append("backend_complete")
+        assert [call.args[0] for call in trace.mark.call_args_list] == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_shared_pool_transfer_attaches_and_closes_recv_trace_only_when_configured(enabled):
+    with tempfile.TemporaryDirectory() as directory:
+        extra: dict[str, Any] = {"store_tp_size": 1, "use_layerwise": True, "shared_pool_prefetch": True}
+        if enabled:
+            extra["layerwise_trace_path"] = str(Path(directory) / "shared")
+            extra["layerwise_trace_interval_ms"] = 100
+        store = MagicMock()
+        worker = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=True),
+                kv_transfer_config=SimpleNamespace(kv_role="kv_producer", kv_connector_extra_config=extra),
+            ),
+            m_store=store,
+            token_database=MagicMock(),
+            block_size=16,
+            tp_rank=0,
+            tp_size=1,
+            pcp_rank=0,
+            pcp_size=1,
+            dcp_rank=0,
+            dcp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            dp_rank=0,
+        )
+        transfer = SharedPoolTransfer(worker)
+        transfer.io = MagicMock()
+        transfer.io._references = {}
+        bundle = frozenset({"layer.0"})
+        transfer._prefetch_order = (bundle,)
+        transfer._prefetch_groups = (bundle,)
+        session = SimpleNamespace(
+            plans=(SimpleNamespace(block_id=1, owner_bounds=(("layer.0", 1000, 64),)),),
+            closed=False,
+            released=False,
+            layer_ranges={bundle: [(0, 0, object())]},
+        )
+        request = SimpleNamespace(block_ids_by_group=[[1]])
+        transfer.loads.append((request, session))
+        try:
+            transfer._start_prefetch([request])
+            assert transfer._receiver is not None
+            if enabled:
+                assert isinstance(transfer._receiver.recv_trace, RecvTraceSession)
+                trace_file = Path(transfer._receiver.recv_trace.path)
+            else:
+                assert transfer._receiver.recv_trace is None
+                trace_file = None
+        finally:
+            transfer.close()
+        if trace_file is not None:
+            assert trace_file.exists()
