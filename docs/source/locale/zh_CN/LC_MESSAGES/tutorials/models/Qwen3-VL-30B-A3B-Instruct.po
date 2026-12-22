@@ -101,9 +101,6 @@ msgstr "如果您不想使用 Docker 镜像，可以从源码构建。首先从�
 msgid "1. Clone and install vLLM:"
 msgstr "1. 克隆并安装 vLLM："
 
-msgid "2. Clone and install the vLLM-Ascend repository:"
-msgstr "2. 克隆并安装 vLLM-Ascend 仓库："
-
 msgid "**Installation Verification:**"
 msgstr "**安装验证：**"
 
@@ -622,23 +619,26 @@ msgstr ""
 "%}"
 
 msgid ""
+"{% include "
+"\"getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md\" %}"
+msgstr ""
+"{% include "
+"\"getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md\" %}"
+
+msgid "2. Clone and install the vLLM Ascend repository:"
+msgstr "2. 克隆并安装 vLLM Ascend 仓库："
+
+msgid ""
 "For common environment, installation, and general parameter issues, refer to"
 " [Public FAQs](../../faqs.md). This section covers model-specific issues for"
 " Qwen3-VL-30B-A3B-Instruct and the container startup error described under "
-"[GLIBC version error when starting the container](#docker-runtime-glibc-"
+"[Glibc version error when starting the container](#docker-runtime-glibc-"
 "faq)."
 msgstr ""
-"关于常见环境、安装以及通用参数问题，请参阅[公共 FAQ](../../faqs.md)。本节介绍 Qwen3-VL-30B-A3B-Instruct "
-"的模型相关问题，以及[启动容器时的 GLIBC 版本错误](#docker-runtime-glibc-faq)中描述的容器启动错误。"
+"对于常见的环境、安装以及通用参数问题，请参考[公共常见问题](../../faqs.md)。本节涵盖 Qwen3-VL-30B-A3B-Instruct"
+" 的模型特有问题，以及[启动容器时的 Glibc 版本错误](#docker-runtime-glibc-faq) 中描述的容器启动错误。"
 
 msgid ""
-"### Container Start Fails with a GLIBC Version Error {: #docker-runtime-"
+"### Container Start Fails with a glibc Version Error {: #docker-runtime-"
 "glibc-faq }"
-msgstr "### 容器启动失败并报 GLIBC 版本错误 {: #docker-runtime-glibc-faq }"
-
-msgid ""
-"{% include "
-"\"getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md\" %}"
-msgstr ""
-"{% include "
-"\"getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md\" %}"
+msgstr "### 容器启动失败并报 glibc 版本错误 {: #docker-runtime-glibc-faq }"

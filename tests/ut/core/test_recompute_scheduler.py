@@ -12,7 +12,7 @@ from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
 from tests.ut.core.test_score_encoder_cache_scheduler import _request as make_mm_request
-from tests.ut.kv_offload.utils import create_model_runner_output, create_request
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_model_runner_output, create_request
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBPolicyMixin
 from vllm_ascend.core.recompute_scheduler import (
@@ -132,9 +132,14 @@ def test_preempt_without_offload_hook_sends_request_back_to_p(connector):
     assert scheduler._recomputed_reqs == [RecomputeReqInfo("req-1", 2)]
 
 
-def test_preempt_offload_failure_sends_request_back_to_p():
+@pytest.mark.parametrize("failure", ["insufficient_capacity", "raises"])
+def test_preempt_offload_failure_sends_request_back_to_p(failure):
     connector = MagicMock()
-    connector.update_state_before_preempt.return_value = False
+    if failure == "insufficient_capacity":
+        # The hook returns False when capacity is insufficient.
+        connector.update_state_before_preempt.return_value = False
+    else:
+        connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
     scheduler = _make_preempt_scheduler(connector=connector)
     request = SimpleNamespace(
         request_id="req-1",
@@ -248,29 +253,6 @@ def test_preempt_without_computed_kv_still_uses_recompute_fallback():
         ([3, 4],),
         0,
     )
-    upstream_preempt.assert_not_called()
-    scheduler.finish_requests.assert_called_once()
-
-
-def test_preempt_offload_exception_uses_recompute_fallback():
-    connector = MagicMock()
-    connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
-    scheduler = _make_preempt_scheduler(connector=connector)
-    request = SimpleNamespace(
-        request_id="req-1",
-        client_index=0,
-        num_computed_tokens=17,
-    )
-    scheduler.finish_requests = MagicMock(return_value=[request])
-
-    with (
-        patch.object(Scheduler, "_preempt_request") as upstream_preempt,
-        patch("vllm_ascend.core.recompute_scheduler.logger.warning") as warning,
-    ):
-        locally_preempted = scheduler._preempt_or_recompute(request, 1.5)
-
-    assert not locally_preempted
-    warning.assert_called_once()
     upstream_preempt.assert_not_called()
     scheduler.finish_requests.assert_called_once()
 
@@ -468,7 +450,7 @@ def test_running_multimodal_duplicate_cache_tracking():
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         allocate.assert_called_once_with(request, [1], [2])
     else:
         allocate.assert_called_once_with(request, [1], [], [2], [])
@@ -492,7 +474,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     # Isolate the planner's output so the allocation path sees local, loaded and duplicate inputs in one step.
     plan = ([0], 6, 30, [1], [2])
     evictions = [("old", 2)]
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         planner = patch.object(scheduler, "_try_schedule_encoder_inputs", return_value=plan)
     else:
         planner = patch.object(scheduler, "_plan_encoder_inputs", return_value=(*plan, evictions))
@@ -511,7 +493,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     plan_inputs.assert_called_once()
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
     cache_hit.assert_called_once_with(request, 2)
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         native_allocate.assert_called_once_with(request, [0, 1], [2])
         evict.assert_not_called()
         assert allocate.call_args_list == [call(request, 0), call(request, 1)]

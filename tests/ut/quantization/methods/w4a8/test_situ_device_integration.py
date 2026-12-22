@@ -114,6 +114,14 @@ def test_a5_device_preserves_mxfp_contract(as_list):
     ],
 )
 def test_w4a8_gmm1_act_quant_dispatch(as_list, group_type, case, k, n):
+    _check_w4a8_dispatch(as_list, group_type, case, k, n)
+
+
+def test_w4a8_silu_unfused_dispatch():
+    _check_w4a8_dispatch(False, 1, "silu", 64, 128, fusion=False)
+
+
+def _check_w4a8_dispatch(as_list, group_type, case, k, n, *, fusion=True):
     device = {"a2": AscendDeviceType.A2, "a5": AscendDeviceType.A5}.get(case, AscendDeviceType.A3)
     x, x_scale = torch.empty((4, k), dtype=torch.int8), torch.ones(4)
     weight = torch.empty((2, k, (n + 7) // 8), dtype=torch.int32)
@@ -145,6 +153,10 @@ def test_w4a8_gmm1_act_quant_dispatch(as_list, group_type, case, k, n):
     projected = torch.linspace(-5, 5, 4 * n, dtype=torch.bfloat16).reshape(4, n)
     projected[-1].fill_(torch.nan)
     with (
+        patch(f"{METHOD_MODULE}.enable_fusion_gmmswigluquant", return_value=fusion) as fusion_enabled,
+        patch(
+            "vllm_ascend.ops.fused_moe.moe_mlp.torch_npu.npu_swiglu", return_value=projected[:, : n // 2], create=True
+        ) as activation,
         patch("vllm_ascend.ops.fused_moe.moe_mlp.maybe_record_event") as event,
         patch.object(method, "apply_gmm2") as gmm2,
         patch(f"{METHOD_MODULE}.get_current_hardware_profile", return_value=get_hardware_profile(device)),
@@ -161,11 +173,19 @@ def test_w4a8_gmm1_act_quant_dispatch(as_list, group_type, case, k, n):
     gmm2.assert_called_once_with(inputs, *expected)
     dispose.assert_called_once_with(x)
     if case == "silu":
+        fusion_enabled.assert_called_once_with()
+        if not fusion:
+            swiglu.assert_not_called()
+            gmm.assert_called_once()
+            activation.assert_called_once_with(projected)
+            act_quant.assert_called_once_with(activation.return_value, dst_type=torch.int8)
+            return
         swiglu.assert_called_once()
         fused.assert_not_called()
         gmm.assert_not_called()
         act_quant.assert_not_called()
         return
+    fusion_enabled.assert_not_called()
     swiglu.assert_not_called()
     if case in ("a3", "no_assist"):
         fused.assert_called_once()

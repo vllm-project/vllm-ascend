@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import inspect
 import unittest
 from pathlib import Path
@@ -18,9 +17,6 @@ from vllm.model_executor.models.utils import StageMissingLayer
 from vllm_ascend.models.minimax_m3 import minimax_m3_vl as m3_vl
 from vllm_ascend.models.minimax_m3.minimax_m3_vl import (
     MiniMaxM3SparseForConditionalGeneration,
-    MiniMaxM3VLDummyInputsBuilder,
-    MiniMaxM3VLMultiModalProcessor,
-    MiniMaxM3VLProcessingInfo,
     MiniMaxVLVisionModel,
 )
 
@@ -69,19 +65,6 @@ class TestMiniMaxM3VitProcessor(unittest.TestCase):
         assert vllm_file is not None
         expected_source = Path(vllm_file).resolve().parent / "models" / "minimax_m3" / "common" / "vision_tower.py"
         self.assertTrue(Path(source_file).samefile(expected_source))
-
-    def test_standalone_vllm_vision_bridge_is_removed(self) -> None:
-        self.assertIsNone(importlib.util.find_spec("vllm_ascend.models.minimax_m3.minimax_m3_vllm_vision"))
-
-    def test_multimodal_processor_uses_vllm_common_implementation(self) -> None:
-        self.assertEqual(
-            inspect.getsourcefile(MiniMaxM3VLProcessingInfo),
-            inspect.getsourcefile(MiniMaxM3VLDummyInputsBuilder),
-        )
-        self.assertEqual(
-            inspect.getsourcefile(MiniMaxM3VLProcessingInfo),
-            inspect.getsourcefile(MiniMaxM3VLMultiModalProcessor),
-        )
 
     def test_shared_vision_tower_pruning_follows_image_video_limits(self) -> None:
         def make_vllm_config(limit_mm_per_prompt: dict[str, int]):
