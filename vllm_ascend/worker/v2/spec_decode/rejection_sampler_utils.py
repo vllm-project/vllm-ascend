@@ -18,11 +18,18 @@
 # This file is a part of the vllm-ascend project.
 
 
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.logger import logger
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
+from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.gumbel import _TL_RAND_MIN, spec_step_seed
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_cumulative_log_p_kernel,
     _compute_global_residual_mass,
@@ -35,7 +42,9 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_local_logits_stats_kernel as _compute_block_stats_kernel,
 )
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _compute_entropy_threshold,
     _entropy_partials_kernel,
@@ -48,6 +57,347 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 _ENTROPY_EPSILON = 1e-10
+
+
+@triton.jit
+def _greedy_select_from_argmax_kernel(
+    # [num_reqs, num_speculative_steps + 1]
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_logits]
+    target_top_ptr,
+    # [num_logits]
+    draft_sampled_ptr,
+    # [num_reqs + 1]
+    cu_num_logits_ptr,
+    MAX_SPEC_STEPS: tl.constexpr,
+):
+    """All-greedy verification/selection from precomputed target argmax tokens.
+
+    Each logit row already holds its target argmax token, so no vocabulary
+    block statistics are read. The first mismatch stops the accepted prefix.
+    """
+    req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_tokens = end_idx - start_idx
+    accepted = True
+    accepted_steps = tl.full((), 0, tl.int64)
+    for i in tl.static_range(0, MAX_SPEC_STEPS + 1):
+        if i < num_tokens:
+            row = start_idx + i
+            token = tl.load(target_top_ptr + row).to(tl.int64)
+            tl.store(sampled_ptr + req_idx * sampled_stride + i, token)
+            is_verify = i < num_tokens - 1
+            draft_idx = tl.where(is_verify, row + 1, start_idx)
+            draft_token = tl.load(draft_sampled_ptr + draft_idx).to(tl.int64)
+            accepted = accepted & is_verify & (token == draft_token)
+            accepted_steps = tl.where(accepted, i + 1, accepted_steps)
+    tl.store(num_sampled_ptr + req_idx, (accepted_steps + 1).to(tl.int32))
+
+
+@triton.jit
+def _greedy_verify_from_argmax_kernel(
+    # [num_reqs, num_speculative_steps + 1]
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_reqs]
+    num_rejected_ptr,
+    # [num_logits]
+    target_top_ptr,
+    # [num_tokens]
+    input_ids_ptr,
+    # [num_tokens]
+    positions_ptr,
+    # [num_logits]
+    logits_indices_ptr,
+    # [num_logits]
+    expanded_idx_mapping_ptr,
+    # [num_logits]
+    expanded_local_pos_ptr,
+    # [num_reqs + 1]
+    cu_num_logits_ptr,
+    # [num_reqs]
+    seq_lens_ptr,
+    # [num_reqs]
+    idx_mapping_ptr,
+    # [max_num_reqs]
+    prefill_len_ptr,
+    MAX_SPEC_STEPS: tl.constexpr,
+):
+    """Fused all-greedy verification/selection and sampled/rejected counts.
+
+    Resolves each draft token from the target input row itself instead of
+    materializing a gathered draft-token scratch buffer, then applies the same
+    first-mismatch acceptance and chunked-prefill zeroing as the separate
+    select/count kernels.
+    """
+    req_idx = tl.program_id(0).to(tl.int64)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_tokens = end_idx - start_idx
+    accepted = True
+    accepted_steps = tl.full((), 0, tl.int64)
+    for i in tl.static_range(0, MAX_SPEC_STEPS + 1):
+        if i < num_tokens:
+            row = start_idx + i
+            token = tl.load(target_top_ptr + row).to(tl.int64)
+            tl.store(sampled_ptr + req_idx * sampled_stride + i, token)
+            is_verify = i < num_tokens - 1
+            draft_row = tl.where(is_verify, row + 1, start_idx)
+            token_idx = tl.load(logits_indices_ptr + draft_row).to(tl.int64)
+            token_id = tl.load(input_ids_ptr + token_idx).to(tl.int64)
+            pos = tl.load(positions_ptr + token_idx)
+            draft_req_state_idx = tl.load(expanded_idx_mapping_ptr + draft_row).to(tl.int64)
+            local_pos = tl.load(expanded_local_pos_ptr + draft_row)
+            draft_prefill_len = tl.load(prefill_len_ptr + draft_req_state_idx)
+            is_placeholder = (local_pos > 0) & (pos - local_pos < draft_prefill_len)
+            draft_token = tl.where(is_placeholder, tl.full((), -1, tl.int64), token_id)
+            accepted = accepted & is_verify & (token == draft_token)
+            accepted_steps = tl.where(accepted, i + 1, accepted_steps)
+
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    seq_len = tl.load(seq_lens_ptr + req_idx)
+    prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+    is_chunked_prefilling = seq_len < prefill_len
+    sampled_count = tl.where(is_chunked_prefilling, tl.full((), 0, tl.int64), accepted_steps + 1)
+    rejected_count = tl.where(is_chunked_prefilling, tl.full((), 0, tl.int64), num_tokens - sampled_count)
+    tl.store(num_sampled_ptr + req_idx, sampled_count.to(tl.int32))
+    tl.store(num_rejected_ptr + req_idx, rejected_count.to(tl.int32))
+
+
+class GreedySelectFromArgmaxKernel(AscendTritonJitKernel["GreedySelectFromArgmaxKernel.CompileKey"]):
+    """Compile-only warmup owner for ``_greedy_select_from_argmax_kernel``."""
+
+    kernel = _greedy_select_from_argmax_kernel
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        max_spec_steps: int
+
+    def dispatch(self, *, max_spec_steps: int) -> CompileKey:
+        return self.CompileKey(max_spec_steps=int(max_spec_steps))
+
+    def get_warmup_keys(self, num_speculative_steps: int) -> list[CompileKey]:
+        return [self.dispatch(max_spec_steps=num_speculative_steps)]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        steps = compile_key.max_spec_steps
+        # Runtime sampled is contiguous [num_reqs, steps + 1], so the sampled
+        # row stride is steps + 1; pointer dtypes follow InputBatch/RequestState.
+        return dict(
+            sampled=TritonWarmupTensor(torch.int64, shape=(1, steps + 1)),
+            num_sampled=TritonWarmupTensor(torch.int32, shape=(1,)),
+            target_top=TritonWarmupTensor(torch.int64, shape=(1,)),
+            draft_sampled=TritonWarmupTensor(torch.int64, shape=(steps + 1,)),
+            cu_num_logits=TritonWarmupTensor(torch.int32, shape=(2,)),
+            num_reqs=1,
+            MAX_SPEC_STEPS=steps,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        sampled: torch.Tensor,
+        num_sampled: torch.Tensor,
+        target_top: torch.Tensor,
+        draft_sampled: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        *,
+        num_reqs: int,
+        MAX_SPEC_STEPS: int,
+    ) -> LaunchSpec:
+        return (num_reqs,), dict(
+            sampled_ptr=sampled,
+            sampled_stride=sampled.stride(0),
+            num_sampled_ptr=num_sampled,
+            target_top_ptr=target_top,
+            draft_sampled_ptr=draft_sampled,
+            cu_num_logits_ptr=cu_num_logits,
+            MAX_SPEC_STEPS=MAX_SPEC_STEPS,
+        )
+
+
+class GreedyVerifyFromArgmaxKernel(AscendTritonJitKernel["GreedyVerifyFromArgmaxKernel.CompileKey"]):
+    """Compile-only warmup owner for ``_greedy_verify_from_argmax_kernel``."""
+
+    kernel = _greedy_verify_from_argmax_kernel
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        max_spec_steps: int
+
+    def dispatch(self, *, max_spec_steps: int) -> CompileKey:
+        return self.CompileKey(max_spec_steps=int(max_spec_steps))
+
+    def get_warmup_keys(self, num_speculative_steps: int) -> list[CompileKey]:
+        return [self.dispatch(max_spec_steps=num_speculative_steps)]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        steps = compile_key.max_spec_steps
+        return dict(
+            sampled=TritonWarmupTensor(torch.int64, shape=(1, steps + 1)),
+            num_sampled=TritonWarmupTensor(torch.int32, shape=(1,)),
+            num_rejected=TritonWarmupTensor(torch.int32, shape=(1,)),
+            target_top=TritonWarmupTensor(torch.int64, shape=(1,)),
+            input_ids=TritonWarmupTensor(torch.int32, shape=(1,)),
+            positions=TritonWarmupTensor(torch.int64, shape=(1,)),
+            logits_indices=TritonWarmupTensor(torch.int64, shape=(1,)),
+            expanded_idx_mapping=TritonWarmupTensor(torch.int64, shape=(1,)),
+            expanded_local_pos=TritonWarmupTensor(torch.int32, shape=(1,)),
+            cu_num_logits=TritonWarmupTensor(torch.int32, shape=(2,)),
+            seq_lens=TritonWarmupTensor(torch.int32, shape=(1,)),
+            idx_mapping=TritonWarmupTensor(torch.int64, shape=(1,)),
+            prefill_len=TritonWarmupTensor(torch.int32, shape=(1,)),
+            num_reqs=1,
+            MAX_SPEC_STEPS=steps,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        sampled: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        target_top: torch.Tensor,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        logits_indices: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        seq_lens: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        prefill_len: torch.Tensor,
+        *,
+        num_reqs: int,
+        MAX_SPEC_STEPS: int,
+    ) -> LaunchSpec:
+        return (num_reqs,), dict(
+            sampled_ptr=sampled,
+            sampled_stride=sampled.stride(0),
+            num_sampled_ptr=num_sampled,
+            num_rejected_ptr=num_rejected,
+            target_top_ptr=target_top,
+            input_ids_ptr=input_ids,
+            positions_ptr=positions,
+            logits_indices_ptr=logits_indices,
+            expanded_idx_mapping_ptr=expanded_idx_mapping,
+            expanded_local_pos_ptr=expanded_local_pos,
+            cu_num_logits_ptr=cu_num_logits,
+            seq_lens_ptr=seq_lens,
+            idx_mapping_ptr=idx_mapping,
+            prefill_len_ptr=prefill_len,
+            MAX_SPEC_STEPS=MAX_SPEC_STEPS,
+        )
+
+
+_GREEDY_SELECT_FROM_ARGMAX_KERNEL = GreedySelectFromArgmaxKernel()
+_GREEDY_VERIFY_FROM_ARGMAX_KERNEL = GreedyVerifyFromArgmaxKernel()
+
+
+def register_greedy_verify_warmup(num_speculative_steps: int) -> int:
+    """Register the greedy verification kernels with the active JIT registry."""
+    num_speculative_steps = int(num_speculative_steps)
+    if not HAS_TRITON or envs.VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY or num_speculative_steps <= 0:
+        return 0
+    _GREEDY_SELECT_FROM_ARGMAX_KERNEL.register_warmup(num_speculative_steps)
+    _GREEDY_VERIFY_FROM_ARGMAX_KERNEL.register_warmup(num_speculative_steps)
+    return 2
+
+
+def verify_greedy_from_target_tokens(
+    target_top: torch.Tensor,
+    input_batch: Any,
+    req_states: Any,
+    num_speculative_steps: int,
+) -> SamplerOutput:
+    """Verify greedy drafts using precomputed target argmax tokens.
+
+    ``target_top`` has one target argmax token per logit row. No full-vocab
+    logits are allocated or read; the returned sampled/count tensors stay
+    fresh for caller use.
+    """
+    num_logits = int(target_top.shape[0])
+    num_reqs = int(input_batch.cu_num_logits.shape[0]) - 1
+    if num_reqs <= 0 or num_logits <= 0:
+        # Empty/prefill-only batch: avoid launching kernels on zero-sized
+        # grids and keep the SamplerOutput contract intact.
+        empty_reqs = max(num_reqs, 0)
+        sampled = target_top.new_zeros((empty_reqs, num_speculative_steps + 1), dtype=torch.int64)
+        num_sampled = torch.zeros((empty_reqs,), dtype=torch.int32, device=target_top.device)
+        num_rejected = torch.zeros_like(num_sampled)
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=None,
+        )
+
+    prefill_len = req_states.prefill_len.gpu
+    sampled = target_top.new_empty((num_reqs, num_speculative_steps + 1), dtype=torch.int64)
+    num_sampled = torch.empty((num_reqs,), dtype=torch.int32, device=target_top.device)
+    if envs.VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION:
+        draft_sampled, _pos = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            prefill_len,
+        )
+        _GREEDY_SELECT_FROM_ARGMAX_KERNEL(
+            sampled,
+            num_sampled,
+            target_top,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            num_reqs=num_reqs,
+            MAX_SPEC_STEPS=num_speculative_steps,
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            prefill_len,
+        )
+    else:
+        num_rejected = torch.empty_like(num_sampled)
+        logger.info_once("Using fused greedy target verification kernel")
+        _GREEDY_VERIFY_FROM_ARGMAX_KERNEL(
+            sampled,
+            num_sampled,
+            num_rejected,
+            target_top,
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            input_batch.cu_num_logits,
+            input_batch.seq_lens,
+            input_batch.idx_mapping,
+            prefill_len,
+            num_reqs=num_reqs,
+            MAX_SPEC_STEPS=num_speculative_steps,
+        )
+    return SamplerOutput(
+        sampled_token_ids=sampled,
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=num_sampled,
+        num_rejected=num_rejected,
+        sampling_mask_tensors=None,
+    )
 
 
 @triton.jit
