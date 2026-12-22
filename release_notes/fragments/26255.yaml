@@ -1,0 +1,9 @@
+pr: 26255
+entries:
+  - category: feature
+    text: On Ascend 950 with the V2 dispatcher, TileLang and tile_kernels installed,
+      sampling uses a sort-free top-k/top-p filter.
+      Top-p ranks tokens by their original logits even when nearly equal scores
+      round to the same softmax weight.
+      Devices, dtypes, vocabulary sizes and layouts the kernel does not support
+      keep the existing NPU/PyTorch implementation.
