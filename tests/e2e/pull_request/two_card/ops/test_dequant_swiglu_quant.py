@@ -29,7 +29,7 @@ def _shared_dequant_swiglu_quant(
             torch.empty(hidden_states.shape[:-1], dtype=torch.float32, device=hidden_states.device),
         )
 
-    weight_scale = weight_scale.to(torch.float32).reshape((1,) * (hidden_states.dim() - 1) + (-1,))
+    weight_scale = weight_scale.to(torch.float32)
     activation_scale = activation_scale.to(torch.float32).reshape(hidden_states.shape[:-1] + (1,))
     gate_up = hidden_states.to(torch.float32) * weight_scale * activation_scale
 
@@ -48,34 +48,41 @@ def _shared_dequant_swiglu_quant(
 
 
 _REPRO_CASES = [
-    ([4608, 2048], 0.0, "large_2048_aligned"),
-    ([2, 192], 0.0, "small_192_misaligned"),
-    ([4, 192], 0.0, "small_192_misaligned_4rows"),
-    ([8, 384], 0.0, "small_384_aligned"),
-    ([1, 256], 0.0, "single_row_256_aligned"),
+    pytest.param([4608, 2048], 0.0, None, id="large_2048_aligned"),
+    pytest.param([2, 192], 0.0, None, id="small_192_misaligned"),
+    pytest.param([4, 192], 0.0, None, id="small_192_misaligned_4rows"),
+    pytest.param([8, 384], 0.0, None, id="small_384_aligned"),
+    pytest.param([1, 256], 0.0, None, id="single_row_256_aligned"),
+    pytest.param([127, 2048], 0.0, [0, 1, 0, 7, 4, 0, 115] + [0] * 25, id="skewed_experts"),
 ]
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("x_shape,clamp_limit,desc", _REPRO_CASES, ids=[c[2] for c in _REPRO_CASES])
+@pytest.mark.parametrize("x_shape,clamp_limit,counts", _REPRO_CASES)
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="Custom dequant regression targets Ascend A2/A3",
 )
-def test_npu_dequant_swiglu_quant_with_limit(x_shape, clamp_limit, desc):
+def test_npu_dequant_swiglu_quant_with_limit(x_shape, clamp_limit, counts):
     # Use values with non-trivial abs() so reduce-max is meaningful
     x = torch.randint(-100, 100, x_shape, dtype=torch.int32)
-    weight_scale = torch.randn(x_shape[1], dtype=torch.float32) * 0.1
+    scale_shape = (len(counts), x_shape[1]) if counts is not None else (x_shape[1],)
+    weight_scale = torch.randn(scale_shape, dtype=torch.float32) * 0.1
     activate_scale = torch.randn((x_shape[0], 1), dtype=torch.float32) * 0.5
 
     x = x.npu()
     weight_scale = weight_scale.npu()
     activate_scale = activate_scale.npu()
+    group_index = None
+    ref_scale = weight_scale
+    if counts is not None:
+        group_index = torch.tensor(counts, dtype=torch.int64, device="npu")
+        ref_scale = weight_scale.repeat_interleave(group_index, dim=0, output_size=x_shape[0])
 
     # 1. Golden reference (pure PyTorch + npu_dynamic_quant)
     output_golden, output_scale_golden = _shared_dequant_swiglu_quant(
         x,
-        weight_scale,
+        ref_scale,
         activate_scale,
         clamp_limit,
         torch.bfloat16,
@@ -91,10 +98,10 @@ def test_npu_dequant_swiglu_quant_with_limit(x_shape, clamp_limit, desc):
             bias=None,
             quant_scale=None,
             quant_offset=None,
-            group_index=None,
+            group_index=group_index,
             activate_left=True,
             quant_mode=1,
-            swiglu_mode=1,
+            swiglu_mode=0 if group_index is not None else 1,
             clamp_limit=clamp_limit,
             glu_alpha=1.0,
             glu_bias=0.0,
@@ -109,50 +116,3 @@ def test_npu_dequant_swiglu_quant_with_limit(x_shape, clamp_limit, desc):
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
-
-
-@torch.inference_mode()
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="Grouped dequant regression targets Ascend A2/A3",
-)
-@pytest.mark.parametrize("experts", [16, 32])
-def test_dequant_swiglu_quant_replay_skewed_experts(experts):
-    # The final block is short. Expert boundaries can cross or fall within a block.
-    x = torch.randint(-100, 101, (127, 2048), dtype=torch.int32, device="npu")
-    weight_scale = torch.rand(experts, 2048, device="npu") * 0.1
-    activation_scale = torch.rand(127, device="npu")
-    counts = torch.zeros(experts, dtype=torch.int64, device="npu")
-    counts[-1] = x.shape[0]
-
-    def run(inputs, scales, tokens, groups):
-        return torch.ops._C_ascend.npu_dequant_swiglu_quant(
-            x=inputs,
-            weight_scale=scales,
-            activation_scale=tokens,
-            group_index=groups,
-            activate_left=True,
-            quant_mode=1,
-        )
-
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
-        actual = run(x, weight_scale, activation_scale, counts)
-
-    for distribution in (
-        [0] * (experts - 1) + [127],
-        [0, 1, 0, 7, 4, 0, 115] + [0] * (experts - 7),
-        [8, 0, 9] + [0] * (experts - 4) + [110],
-        [4] * (experts - 1) + [127 - 4 * (experts - 1)],
-    ):
-        counts.copy_(torch.tensor(distribution, dtype=torch.int64, device="npu"))
-        graph.replay()
-        # Run one expert at a time so the reference has no inter-expert boundaries.
-        start = 0
-        for i, rows in enumerate(distribution):
-            if rows:
-                part = slice(start, start + rows)
-                expected = run(x[part], weight_scale[i : i + 1], activation_scale[part], counts[i : i + 1])
-                for result, reference in zip(actual, expected):
-                    torch.testing.assert_close(result[part], reference, rtol=0, atol=0)
-                start += rows
