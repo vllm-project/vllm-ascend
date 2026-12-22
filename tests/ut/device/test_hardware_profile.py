@@ -176,7 +176,8 @@ _EXPECTED_CAPABILITIES = {
 }
 
 
-_STANDARD_WEIGHT_FORMATS = frozenset({WeightFormat.BF16, WeightFormat.FP16, WeightFormat.INT8})
+_COMPATIBILITY_WEIGHT_FORMATS = frozenset({WeightFormat.FP16, WeightFormat.INT8})
+_STANDARD_WEIGHT_FORMATS = _COMPATIBILITY_WEIGHT_FORMATS | {WeightFormat.BF16}
 _INT4_WEIGHT_FORMATS = _STANDARD_WEIGHT_FORMATS | {WeightFormat.INT4}
 _FP8_WEIGHT_FORMATS = _INT4_WEIGHT_FORMATS | {
     WeightFormat.FP8,
@@ -187,7 +188,7 @@ _FP8_WEIGHT_FORMATS = _INT4_WEIGHT_FORMATS | {
 _EXPECTED_WEIGHT_FORMATS = {
     AscendDeviceType.A2: _INT4_WEIGHT_FORMATS,
     AscendDeviceType.A3: _INT4_WEIGHT_FORMATS,
-    AscendDeviceType._310P: _STANDARD_WEIGHT_FORMATS,
+    AscendDeviceType._310P: _COMPATIBILITY_WEIGHT_FORMATS,
     AscendDeviceType.A5: _FP8_WEIGHT_FORMATS,
     AscendDeviceType.A6: _FP8_WEIGHT_FORMATS,
 }
@@ -241,7 +242,7 @@ _EXPECTED_WEIGHT_FORMATS = {
             WeightLayoutPolicy.FORCE_NZ,
             MoECommPolicy.ALLGATHER,
             QuantizationBackendFamily.COMPATIBILITY,
-            _STANDARD_WEIGHT_FORMATS,
+            _COMPATIBILITY_WEIGHT_FORMATS,
         ),
         (
             AscendDeviceType.A5,
