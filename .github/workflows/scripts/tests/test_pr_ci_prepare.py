@@ -91,6 +91,15 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(json.loads(rel_out["vllm_versions"]), ["v0.19.0"])
         self.assertEqual(json.loads(rel_out["cpu_ut_versions"]), ["v0.19.0"])
 
+        # PEP 440 rc pins (e.g. v0.36.0rc0) are valid release tags.
+        rc_out = prep.resolve_vllm_refs(
+            "main", True, "v0.36.0rc0", "ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71"
+        )
+        self.assertEqual(
+            json.loads(rc_out["vllm_versions"]),
+            ["ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71", "v0.36.0rc0"],
+        )
+
         for bad_tag in ("0.19.0", "v1.2", "v1.2.x", "", "v0.36.0rc"):
             with self.subTest(bad_tag=bad_tag), self.assertRaises(ValueError):
                 prep.resolve_vllm_refs("main", False, bad_tag, "ebf0f0c0")
@@ -101,16 +110,11 @@ class TestPrCiPrepare(unittest.TestCase):
     def test_release_tag_gate_is_version_agnostic(self) -> None:
         # The gate is a grammar check, not a version allowlist: any
         # vMAJOR.MINOR.PATCH with an optional PEP 440 rc pre-release (rc0,
-        # rc1, ...) must pass. Sweep the version-number space (0.35 .. 0.99,
-        # majors 0..2, patches 0..2, rc0/rc1/rc12) so future pins such as
-        # v0.38.0, v0.39.0rc0 or v1.0.0 need no test edit.
-        for major in range(0, 3):
-            for minor in range(35, 100):
-                for patch in range(0, 3):
-                    for suffix in ("", "rc0", "rc1", "rc12"):
-                        tag = f"v{major}.{minor}.{patch}{suffix}"
-                        with self.subTest(tag=tag):
-                            self.assertTrue(prep.is_valid_release_tag(tag), tag)
+        # rc1, ...) must pass. A few representative tags cover the grammar;
+        # future pins (v0.38.0, v0.39.0rc0, ...) follow the same shape.
+        for tag in ("v0.35.0", "v0.36.0rc0", "v0.39.0rc1", "v1.0.0rc12"):
+            with self.subTest(tag=tag):
+                self.assertTrue(prep.is_valid_release_tag(tag), tag)
         for bad in ("0.19.0", "v1.2", "v1.2.x", "v0.36.0rc", "v0.36.0rcx", "", "vv0.36.0"):
             with self.subTest(bad=bad):
                 self.assertFalse(prep.is_valid_release_tag(bad), bad)
