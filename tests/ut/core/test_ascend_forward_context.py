@@ -251,6 +251,30 @@ def test_is_decode_only_node_false_without_recompute_scheduler(monkeypatch):
     assert afc._is_decode_only_node(vllm_config) is False
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_lora_ep_only_switches_to_allgather_for_full_batches(monkeypatch, device_type):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=device_type, ep_world_size=2)
+    capturing = False
+    monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: capturing)
+    config = _make_vllm_config(tensor_parallel_size=2, world_size=2)
+    config.lora_config = SimpleNamespace()
+    config.model_config.enforce_eager = False
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+
+    # The same engine can run eager prefill, captured decode and an eager
+    # batch outside the capture sizes. A previous FULL batch must not stick.
+    assert afc.select_moe_comm_method(1, config) == MoECommType.ALLTOALL
+    for mode, capturing, expected in (
+        (CUDAGraphMode.NONE, False, MoECommType.ALLTOALL),
+        (CUDAGraphMode.FULL, True, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, True, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, False, MoECommType.ALLTOALL),
+        (CUDAGraphMode.PIECEWISE, True, MoECommType.ALLTOALL),
+    ):
+        assert afc.select_moe_comm_method(1, config, cudagraph_runtime_mode=mode) == expected
+        assert afc.select_draft_moe_comm_routes(1, config, cudagraph_runtime_mode=mode) == (expected, {})
+
+
 def test_select_moe_comm_method_returns_none_for_non_moe(monkeypatch):
     _patch_select_moe_comm_method_deps(
         monkeypatch,
