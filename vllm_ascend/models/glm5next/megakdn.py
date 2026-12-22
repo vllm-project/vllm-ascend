@@ -36,6 +36,133 @@ _COMM_CTX_LOCK = Lock()
 _SHARED_COMM_CTX: dict[tuple[int, int, int], Any] = {}
 
 
+def clamp_watermark(
+    num_spec: int,
+    requested_wm: int,
+    *,
+    record_window: int | None = None,
+) -> int:
+    """Clamp requested commit_watermark to the hardware-safe ceiling for ``num_spec`` and ``record_window``.
+
+    A lazy request can hold at most ``wm - 1`` accumulated records before Verify appends up to
+    ``step_window = num_spec + 1`` candidate tokens. The kernel folds at most ``_MAX_FOLD_LEN = 20``
+    records in Pre-Fold, so ``(wm - 1) + step_window <= min(record_window, _MAX_FOLD_LEN)`` must hold
+    to prevent record overrun or silent token drop.
+    """
+    step_window = int(num_spec) + 1
+    max_wm = min(16, _MAX_FOLD_LEN - step_window + 1)
+    if record_window is not None:
+        max_wm = min(max_wm, int(record_window) - step_window + 1)
+    return max(1, min(int(requested_wm), max(1, max_wm)))
+
+
+def can_use_watermark_lazy_commit(vllm_config: Any) -> bool:
+    """Return True when multi-step watermark lazy commit (wm > 1) is statically safe for this worker config."""
+    try:
+        ascend_cfg = get_ascend_config()
+    except Exception:
+        return False
+    if not getattr(ascend_cfg, "enable_megakdn", False):
+        return False
+    if int(getattr(ascend_cfg, "megakdn_commit_watermark", 1)) <= 1:
+        return False
+
+    comp_cfg = getattr(vllm_config, "compilation_config", None)
+    cg_mode = getattr(comp_cfg, "cudagraph_mode", None)
+    if cg_mode is None or not callable(getattr(cg_mode, "has_full_cudagraphs", None)) or not cg_mode.has_full_cudagraphs():
+        return False
+
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    if cache_cfg is None or not getattr(cache_cfg, "use_replayssm", False):
+        return False
+
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if spec_cfg is None:
+        return False
+    num_spec = getattr(spec_cfg, "num_speculative_tokens", None)
+    if num_spec is None or not (1 <= int(num_spec) <= 7):
+        return False
+    if getattr(spec_cfg, "enable_adaptive_verification", False):
+        return False
+
+    parallel_cfg = getattr(vllm_config, "parallel_config", None)
+    if parallel_cfg is not None:
+        if int(getattr(parallel_cfg, "prefill_context_parallel_size", 1)) != 1:
+            return False
+        if int(getattr(parallel_cfg, "pipeline_parallel_size", 1)) != 1:
+            return False
+        if int(getattr(parallel_cfg, "decode_context_parallel_size", 1)) != 1:
+            return False
+
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return False
+
+    kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer is not None:
+        # KV producers export kv_cache externally; never leave un-folded lazy records on producer ranks.
+        kv_role = getattr(kv_transfer, "kv_role", None)
+        if getattr(kv_transfer, "is_kv_producer", False) or kv_role in ("kv_producer", "kv_both"):
+            return False
+        # KV-consumer align pre-copy (layerwise or after-kv-load) may race with prepare_attn flushes.
+        if getattr(cache_cfg, "enable_prefix_caching", False):
+            return False
+
+    return clamp_watermark(int(num_spec), int(getattr(ascend_cfg, "megakdn_commit_watermark", 1))) > 1
+
+
+def compute_may_cross_boundary(
+    seq_lens_cpu: torch.Tensor | None,
+    num_spec_decodes: int,
+    mamba_block_size: int | None,
+    spec_query_len: int,
+    request_indices_cpu: torch.Tensor | None = None,
+    max_concurrent_batches: int | None = None,
+) -> bool:
+    """Pure CPU check for whether any speculative request may cross a Mamba block boundary.
+
+    Accounts for async scheduling lag (``M = max_concurrent_batches``): any device boundary
+    crossing implies ``max(0, n - M * Q) < m * bs <= n``. Conservatively returns ``True``
+    whenever inputs are missing or invalid so align mode flushes safely before the step.
+    """
+    if mamba_block_size is None or int(mamba_block_size) <= 0:
+        return False
+    if seq_lens_cpu is None or int(num_spec_decodes) <= 0:
+        return True
+    if max_concurrent_batches is None or isinstance(max_concurrent_batches, bool) or int(max_concurrent_batches) <= 0:
+        return True
+    if seq_lens_cpu.device.type != "cpu":
+        return True
+    if request_indices_cpu is not None and request_indices_cpu.device.type != "cpu":
+        return True
+
+    bs = int(mamba_block_size)
+    q = max(1, int(spec_query_len))
+    lower_margin = int(max_concurrent_batches) * q
+    count = int(num_spec_decodes)
+    seq_list = seq_lens_cpu.tolist()
+
+    if request_indices_cpu is not None:
+        if request_indices_cpu.numel() < count:
+            return True
+        indices = [int(i) for i in request_indices_cpu[:count].tolist()]
+    else:
+        if len(seq_list) < count:
+            return True
+        indices = list(range(count))
+
+    for i in indices:
+        if i < 0 or i >= len(seq_list):
+            return True
+        n = int(seq_list[i])
+        if n <= 0:
+            return True
+        low = max(0, n - lower_margin)
+        next_b = (low // bs + 1) * bs
+        if n >= next_b:
+            return True
+    return False
+
+
 def compute_watermark_record_window(num_spec: int, commit_watermark: int = _DEFAULT_COMMIT_WATERMARK) -> int:
     """Compute required RecoverSSM record window W_buf for per-request watermark lazy commit.
 
@@ -52,6 +179,47 @@ def compute_watermark_record_window(num_spec: int, commit_watermark: int = _DEFA
     return min(_MAX_RECORD_WINDOW, max(step_window, aligned))
 
 
+def _apply_lazy_flush_plan(
+    recurrent_state: torch.Tensor,
+    correction: torch.Tensor,
+    decay_cache: torch.Tensor,
+    normalized_key_cache: torch.Tensor,
+    plan: list[tuple[int, int, int, int]],
+    *,
+    conv_state: torch.Tensor | None = None,
+    channel_first: bool = False,
+) -> int:
+    """Execute a pre-decoded CPU flush plan ``[(pg, rec, plen, acc_val), ...]`` on one layer."""
+    conv_hist_len = (
+        (int(conv_state.size(2)) if channel_first else int(conv_state.size(1)))
+        if conv_state is not None
+        else 0
+    )
+    window = int(correction.size(2))
+    flushed = 0
+    for pg, rec, raw_plen, acc_val in plan:
+        if pg <= 0 or pg >= recurrent_state.size(0) or rec < 0 or rec >= correction.size(0):
+            continue
+        plen = min(window, _MAX_FOLD_LEN, raw_plen)
+        if plen > 0:
+            state = recurrent_state[pg].float()
+            d_old = decay_cache[rec, :, :plen].float()
+            k_old = normalized_key_cache[rec, :, :plen].float()
+            u_old = correction[rec, :, :plen].float()
+            for j in range(plen):
+                state = state * d_old[:, j, None, :] + u_old[:, j, :, None] * k_old[:, j, None, :]
+            recurrent_state[pg].copy_(state)
+            flushed += 1
+        if conv_state is not None and acc_val > 1 and pg < conv_state.size(0) and conv_hist_len >= 3:
+            sel = min(acc_val - 1, conv_hist_len - 3)
+            if sel > 0:
+                if channel_first:
+                    conv_state[pg, :, :3].copy_(conv_state[pg, :, sel : sel + 3].clone())
+                else:
+                    conv_state[pg, :3, :].copy_(conv_state[pg, sel : sel + 3, :].clone())
+    return flushed
+
+
 def flush_lazy_records(
     recurrent_state: torch.Tensor,
     correction: torch.Tensor,
@@ -63,11 +231,17 @@ def flush_lazy_records(
     *,
     min_pending: int = 1,
     clear_pending: bool = True,
+    conv_state: torch.Tensor | None = None,
+    last_accepted: torch.Tensor | None = None,
+    channel_first: bool = False,
+    live_slots: set[int] | None = None,
 ) -> int:
     """Fold un-committed lazy RecoverSSM records [0:plen) into FP32 recurrent_state[page] in-place.
 
+    When ``conv_state`` and ``last_accepted`` are provided, also compacts any uncompacted
+    causal-conv history window ``[acc - 1 : acc + 2]`` back to ``[0 : 3]``.
     Used when transitioning from watermark-lazy mega-operator steps to non-mega fallback steps
-    (e.g. mixed prefill+decode batches, eager fallback, or request preemption).
+    (e.g. mixed prefill+decode batches, eager fallback, align boundaries, or request preemption).
     """
     batch = min(int(state_indices.numel()), int(record_rows.numel()))
     if batch <= 0:
@@ -78,37 +252,60 @@ def flush_lazy_records(
         int(normalized_key_cache.size(0)),
         int(pending.numel()),
     )
-    window = int(correction.size(2))
     pages_cpu = state_indices[:batch].detach().to("cpu").tolist()
     recs_cpu = record_rows[:batch].detach().to("cpu").tolist()
     pend_cpu = pending.detach().to("cpu").tolist()
-    flushed = 0
+    acc_cpu = (
+        last_accepted.detach().to("cpu").tolist()
+        if (conv_state is not None and last_accepted is not None)
+        else None
+    )
+    plan: list[tuple[int, int, int, int]] = []
     flushed_recs: list[int] = []
+    compacted_recs: list[int] = []
     for page, raw_rec in zip(pages_cpu, recs_cpu):
         rec = int(raw_rec)
         pg = int(page)
-        if pg <= 0 or pg >= recurrent_state.size(0) or not (0 <= rec < max_rec):
+        if not (0 <= rec < max_rec):
             continue
-        plen = min(window, _MAX_FOLD_LEN, int(pend_cpu[rec]))
-        if plen < min_pending or plen <= 0:
+        if live_slots is not None and rec not in live_slots:
+            if int(pend_cpu[rec]) > 0:
+                flushed_recs.append(rec)
+            if acc_cpu is not None and rec < len(acc_cpu) and int(acc_cpu[rec]) > 1:
+                compacted_recs.append(rec)
             continue
-        state = recurrent_state[pg].float()
-        d_old = decay_cache[rec, :, :plen].float()
-        k_old = normalized_key_cache[rec, :, :plen].float()
-        u_old = correction[rec, :, :plen].float()
-        for j in range(plen):
-            state = state * d_old[:, j, None, :] + u_old[:, j, :, None] * k_old[:, j, None, :]
-        recurrent_state[pg].copy_(state)
-        flushed += 1
-        flushed_recs.append(rec)
-    if clear_pending and flushed_recs:
-        idx = torch.tensor(flushed_recs, dtype=torch.long, device=pending.device)
-        pending.index_fill_(0, idx, 0)
+        if pg <= 0 or pg >= recurrent_state.size(0):
+            continue
+        raw_plen = int(pend_cpu[rec])
+        plen = raw_plen if raw_plen >= min_pending and raw_plen > 0 else 0
+        acc_val = int(acc_cpu[rec]) if (acc_cpu is not None and rec < len(acc_cpu)) else 1
+        if plen > 0 or acc_val > 1:
+            plan.append((pg, rec, plen, acc_val))
+            if plen > 0:
+                flushed_recs.append(rec)
+            if acc_val > 1:
+                compacted_recs.append(rec)
+    flushed = _apply_lazy_flush_plan(
+        recurrent_state,
+        correction,
+        decay_cache,
+        normalized_key_cache,
+        plan,
+        conv_state=conv_state,
+        channel_first=channel_first,
+    )
+    if clear_pending:
+        if flushed_recs:
+            idx = torch.tensor(flushed_recs, dtype=torch.long, device=pending.device)
+            pending.index_fill_(0, idx, 0)
+        if compacted_recs and last_accepted is not None:
+            idx_c = torch.tensor(compacted_recs, dtype=torch.long, device=last_accepted.device)
+            last_accepted.index_fill_(0, idx_c, 1)
     return flushed
 
 
 class WatermarkPendingTracker:
-    """ACLGraph-safe device-side tracker for per-request cumulative pending counts."""
+    """ACLGraph-safe device-side tracker for per-request cumulative pending counts and conv offsets."""
 
     def __init__(
         self,
@@ -122,24 +319,93 @@ class WatermarkPendingTracker:
         self.max_records = int(max_records)
         self.device = torch.device(device)
         self.watermark_value = int(commit_watermark)
-        self.pending = torch.zeros((self.max_records,), dtype=torch.int32, device=self.device)
+        # Allocate +1 sink slot at index max_records so masked/padded device scatters never alias real slots.
+        self._pending_buf = torch.zeros((self.max_records + 1,), dtype=torch.int32, device=self.device)
+        self.pending = self._pending_buf[: self.max_records]
+        self._last_accepted_buf = torch.ones((self.max_records + 1,), dtype=torch.int32, device=self.device)
+        self.last_accepted = self._last_accepted_buf[: self.max_records]
+        self._slot_page_buf = torch.zeros((self.max_records + 1,), dtype=torch.int32, device=self.device)
+        self.slot_page = self._slot_page_buf[: self.max_records]
         self.commit_watermark = torch.tensor([self.watermark_value], dtype=torch.int32, device=self.device)
+        # Fixed-address per-step staging buffers for ACLGraph capture & replay (-1 sentinel = inactive row).
+        self.step_record_rows = torch.full((self.max_records,), -1, dtype=torch.int32, device=self.device)
+        self.step_conv_accepted = torch.ones((self.max_records,), dtype=torch.int32, device=self.device)
+        self._has_unflushed = False
+
+    def set_watermark(self, commit_watermark: int) -> None:
+        """Update the effective device-side watermark scalar in-place (preserving buffer address)."""
+        wm = max(1, min(16, int(commit_watermark)))
+        self.watermark_value = wm
+        self.commit_watermark.fill_(wm)
 
     def reset_slots(self, record_rows: torch.Tensor | Sequence[int]) -> None:
-        """Zero cumulative pending counts for newly assigned, prefilled, or evicted request slots."""
+        """Zero cumulative pending counts and conv offsets for newly assigned, prefilled, or evicted slots."""
         if isinstance(record_rows, torch.Tensor):
             if record_rows.numel() == 0:
                 return
-            valid = record_rows[(record_rows >= 0) & (record_rows < self.max_records)].to(
-                device=self.device, dtype=torch.long
-            )
-            if valid.numel() > 0:
-                self.pending.index_fill_(0, valid, 0)
+            recs = record_rows.to(device=self.device, dtype=torch.long)
+            valid = (recs >= 0) & (recs < self.max_records)
+            sink = torch.full_like(recs, self.max_records)
+            safe_recs = torch.where(valid, recs, sink)
+            self._pending_buf.index_fill_(0, safe_recs, 0)
+            self._last_accepted_buf.index_fill_(0, safe_recs, 1)
+            self._slot_page_buf.index_fill_(0, safe_recs, 0)
         else:
             rows = [int(r) for r in record_rows if 0 <= int(r) < self.max_records]
             if rows:
                 idx = torch.tensor(rows, dtype=torch.long, device=self.device)
-                self.pending.index_fill_(0, idx, 0)
+                self._pending_buf.index_fill_(0, idx, 0)
+                self._last_accepted_buf.index_fill_(0, idx, 1)
+                self._slot_page_buf.index_fill_(0, idx, 0)
+
+    def prepare_capture(self, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage fixed-address inactive (-1) record_rows & unit conv_num_accepted for capture/dummy replay."""
+        bs = min(max(0, int(batch_size)), self.max_records)
+        if bs > 0:
+            self.step_record_rows[:bs].fill_(-1)
+            self.step_conv_accepted[:bs].fill_(1)
+        return self.step_record_rows[:bs], self.step_conv_accepted[:bs]
+
+    def prepare_step(
+        self,
+        record_rows: torch.Tensor,
+        state_indices: torch.Tensor,
+        *,
+        padded_batch_size: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage fixed-address record_rows & conv_num_accepted for live replay without host sync.
+
+        Padded tail rows beyond ``record_rows`` are filled with ``-1`` (inactive) and ``1`` (conv offset 0).
+        Any live slot whose bound state page changed automatically resets ``pending[rec] = 0`` and
+        ``last_accepted[rec] = 1`` on-device.
+        """
+        n_live = min(int(record_rows.numel()), int(state_indices.numel()))
+        out_bs = min(self.max_records, n_live if padded_batch_size is None else int(padded_batch_size))
+        if out_bs <= 0:
+            return self.step_record_rows[:0], self.step_conv_accepted[:0]
+        self.step_record_rows[:out_bs].fill_(-1)
+        self.step_conv_accepted[:out_bs].fill_(1)
+        n_copy = min(n_live, out_bs)
+        if n_copy > 0:
+            recs_i32 = record_rows[:n_copy].to(device=self.device, dtype=torch.int32)
+            pages_i32 = state_indices[:n_copy].to(device=self.device, dtype=torch.int32)
+            recs = recs_i32.to(dtype=torch.long)
+            valid = (recs >= 0) & (recs < self.max_records) & (pages_i32 > 0)
+            sink = torch.full_like(recs, self.max_records)
+            safe_recs = torch.where(valid, recs, sink)
+            prev_pages = self._slot_page_buf.index_select(0, safe_recs)
+            page_changed = prev_pages != pages_i32
+            cur_pend = self._pending_buf.index_select(0, safe_recs)
+            cur_acc = self._last_accepted_buf.index_select(0, safe_recs)
+            new_pend = torch.where(page_changed, torch.zeros_like(cur_pend), cur_pend)
+            new_acc = torch.where(page_changed, torch.ones_like(cur_acc), cur_acc)
+            self._pending_buf.index_copy_(0, safe_recs, new_pend)
+            self._last_accepted_buf.index_copy_(0, safe_recs, new_acc)
+            self._slot_page_buf.index_copy_(0, safe_recs, pages_i32)
+            minus_one = torch.full_like(recs_i32, -1)
+            self.step_record_rows[:n_copy].copy_(torch.where(valid, recs_i32, minus_one))
+            self.step_conv_accepted[:n_copy].copy_(torch.where(valid, new_acc, torch.ones_like(new_acc)))
+        return self.step_record_rows[:out_bs], self.step_conv_accepted[:out_bs]
 
     def advance(
         self,
@@ -147,47 +413,58 @@ class WatermarkPendingTracker:
         num_accepted_tokens: torch.Tensor,
         state_indices: torch.Tensor | None = None,
         *,
+        query_start_loc: torch.Tensor | None = None,
+        request_indices: torch.Tensor | None = None,
+        max_step_window: int | None = None,
         watermark: int | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Update cumulative pending counts after rejection sampling without Host-Device sync.
+        """Update cumulative pending counts and conv offsets after rejection sampling without host sync.
 
         Requests that met or exceeded ``watermark`` in the just-completed Verify step already folded
         their historical records into ``checkpoint`` and wrote new records at ``[0:L)``, so their
-        next pending count resets to ``num_accepted_tokens``; lazy requests accumulate
-        ``prev_pending + num_accepted_tokens``.
+        next pending count resets to ``accepted``; lazy requests accumulate ``prev_pending + accepted``.
         """
-        batch = min(int(record_rows.numel()), int(num_accepted_tokens.numel()))
+        acc_source = num_accepted_tokens
+        if request_indices is not None:
+            req_idx = request_indices.to(device=acc_source.device, dtype=torch.long)
+            acc_source = acc_source.index_select(0, req_idx)
+        batch = min(int(record_rows.numel()), int(acc_source.numel()))
         if state_indices is not None:
             batch = min(batch, int(state_indices.numel()))
+        if query_start_loc is not None:
+            batch = min(batch, max(0, int(query_start_loc.numel()) - 1))
         if batch <= 0:
             return self.pending
-        recs = record_rows[:batch].to(dtype=torch.long)
-        acc = num_accepted_tokens[:batch].to(dtype=torch.int32)
+        recs = record_rows[:batch].to(device=self.device, dtype=torch.long)
+        acc = acc_source[:batch].to(device=self.device, dtype=torch.int32)
         valid = (recs >= 0) & (recs < self.max_records)
         if state_indices is not None:
-            valid = valid & (state_indices[:batch] > 0)
-        safe_recs = torch.where(valid, recs, torch.zeros_like(recs))
-        prev = self.pending.index_select(0, safe_recs)
+            pages = state_indices[:batch].to(device=self.device, dtype=torch.int32)
+            valid = valid & (pages > 0)
+        else:
+            pages = None
+        if query_start_loc is not None:
+            q_starts = query_start_loc[: batch + 1].to(device=self.device, dtype=torch.int32)
+            q_lens = q_starts[1:] - q_starts[:-1]
+            valid = valid & (q_lens > 0)
+            acc = torch.minimum(torch.clamp(acc, min=0), q_lens)
+        else:
+            acc = torch.clamp(acc, min=0)
+        if max_step_window is not None:
+            acc = torch.clamp(acc, max=int(max_step_window))
+        valid = valid & (acc > 0)
+        sink = torch.full_like(recs, self.max_records)
+        safe_recs = torch.where(valid, recs, sink)
+        prev = self._pending_buf.index_select(0, safe_recs)
         wm = self.commit_watermark if watermark is None else watermark
         base = torch.where(prev >= wm, torch.zeros_like(prev), prev)
-        updated = torch.where(valid, base + acc, prev)
-        # Apply updates only for valid slots to preserve sentinel/inactive entries.
-        if bool(valid.is_cpu):
-            valid_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
-            if valid_idx.numel() > 0:
-                self.pending.index_copy_(0, recs.index_select(0, valid_idx), updated.index_select(0, valid_idx))
-        else:
-            # Device-side scatter without host sync (inactive rows map to untouched or identity values).
-            valid_mask = valid.to(dtype=torch.int32)
-            cur_at_safe = self.pending.index_select(0, safe_recs)
-            merged = cur_at_safe * (1 - valid_mask) + updated * valid_mask
-            # Guard slot 0 if any invalid row mapped to 0 while real row 0 is also active.
-            self.pending.index_copy_(0, safe_recs, merged)
-            if batch > 0:
-                r0_valid = valid[:1].to(dtype=torch.int32)
-                r0_idx = safe_recs[:1]
-                r0_val = cur_at_safe[:1] * (1 - r0_valid) + updated[:1] * r0_valid
-                self.pending.index_copy_(0, r0_idx, r0_val)
+        updated = base + acc
+        clamped_acc = torch.clamp(acc, min=1)
+        self._pending_buf.index_copy_(0, safe_recs, updated)
+        self._last_accepted_buf.index_copy_(0, safe_recs, clamped_acc)
+        if pages is not None:
+            self._slot_page_buf.index_copy_(0, safe_recs, pages)
+        self._has_unflushed = True
         return self.pending
 
     def flush_all(
@@ -195,25 +472,80 @@ class WatermarkPendingTracker:
         layers: Sequence[Any],
         state_indices: torch.Tensor,
         record_rows: torch.Tensor,
+        *,
+        live_slots: set[int] | None = None,
     ) -> int:
-        """Flush all un-committed lazy records across all KDA layers and clear pending."""
-        flushed = 0
-        n_layers = len(layers)
-        for idx, layer in enumerate(layers):
-            records = getattr(layer, "recoverssm_records", None)
-            kv_cache = getattr(layer, "kv_cache", None)
-            if records is None or not isinstance(kv_cache, (tuple, list)) or len(kv_cache) < 2:
+        """Flush un-committed lazy records and conv offsets across all group KDA layers with one host sync."""
+        batch = min(int(state_indices.numel()), int(record_rows.numel()))
+        if batch <= 0 or not layers:
+            return 0
+        pages_cpu = state_indices[:batch].detach().to("cpu").tolist()
+        recs_cpu = record_rows[:batch].detach().to("cpu").tolist()
+        pend_cpu = self.pending.detach().to("cpu").tolist()
+        acc_cpu = self.last_accepted.detach().to("cpu").tolist()
+        plan: list[tuple[int, int, int, int]] = []
+        clear_recs: list[int] = []
+        for page, raw_rec in zip(pages_cpu, recs_cpu):
+            rec = int(raw_rec)
+            pg = int(page)
+            if not (0 <= rec < self.max_records):
                 continue
-            flushed = flush_lazy_records(
-                kv_cache[1],
-                records.correction,
-                records.decay_cache,
-                records.normalized_key_cache,
-                state_indices,
-                record_rows,
-                self.pending,
-                clear_pending=(idx == n_layers - 1),
-            )
+            plen = int(pend_cpu[rec])
+            acc_val = int(acc_cpu[rec])
+            if live_slots is not None and rec not in live_slots:
+                if plen > 0 or acc_val > 1:
+                    clear_recs.append(rec)
+                continue
+            if pg <= 0:
+                continue
+            if plen > 0 or acc_val > 1:
+                plan.append((pg, rec, plen, acc_val))
+                clear_recs.append(rec)
+
+        flushed = 0
+        if plan:
+            for layer in layers:
+                records = getattr(layer, "recoverssm_records", None)
+                kv_cache = getattr(layer, "kv_cache", None)
+                if records is None or not isinstance(kv_cache, (tuple, list)) or len(kv_cache) < 2:
+                    continue
+                flushed = _apply_lazy_flush_plan(
+                    kv_cache[1],
+                    records.correction,
+                    records.decay_cache,
+                    records.normalized_key_cache,
+                    plan,
+                    conv_state=kv_cache[0],
+                    channel_first=bool(getattr(layer, "_conv_state_dim_first", False)),
+                )
+        if clear_recs:
+            idx = torch.tensor(clear_recs, dtype=torch.long, device=self.device)
+            self._pending_buf.index_fill_(0, idx, 0)
+            self._last_accepted_buf.index_fill_(0, idx, 1)
+            if live_slots is not None:
+                dead = [r for r in clear_recs if r not in live_slots]
+                if dead:
+                    self._slot_page_buf.index_fill_(0, torch.tensor(dead, dtype=torch.long, device=self.device), 0)
+        return flushed
+
+    def flush_active(
+        self,
+        layers: Sequence[Any],
+        *,
+        live_slots: set[int] | None = None,
+    ) -> int:
+        """Flush every live slot with un-committed lazy records/conv offsets across this group's layers."""
+        if not self._has_unflushed:
+            return 0
+        all_recs = torch.arange(self.max_records, dtype=torch.int32, device=self.device)
+        flushed = self.flush_all(layers, self.slot_page, all_recs, live_slots=live_slots)
+        self._pending_buf.zero_()
+        self._last_accepted_buf.fill_(1)
+        if live_slots is not None:
+            dead = [r for r in range(self.max_records) if r not in live_slots]
+            if dead:
+                self._slot_page_buf.index_fill_(0, torch.tensor(dead, dtype=torch.long, device=self.device), 0)
+        self._has_unflushed = False
         return flushed
 
 
@@ -491,6 +823,11 @@ class MegaKdnBinding:
         # Pre-allocated static fallback buffers for eager RecoverSSM steps (pending == 0).
         self._eager_record_rows = torch.arange(_MAX_BATCH, dtype=torch.int32, device=device)
         self._eager_pending = torch.zeros(_MAX_BATCH, dtype=torch.int32, device=device)
+        self._captured_shapes: set[tuple[int, int]] = set()
+
+    def has_captured_shape(self, batch: int, capacity: int) -> bool:
+        """Return True if ``(batch, capacity)`` was captured into an ACLGraph via ``MegaKdnBinding.run``."""
+        return (int(batch), int(capacity)) in self._captured_shapes
 
     @classmethod
     def prepare(
@@ -571,9 +908,21 @@ class MegaKdnBinding:
             return None
 
         step_window = int(getattr(layer, "num_spec", min(record_window, _MAX_STEP_WINDOW) - 1)) + 1
-        max_safe_wm = max(1, min(16, record_window - step_window + 1, _MAX_FOLD_LEN - step_window + 1))
         configured_wm = _resolve_configured_watermark(layer) if commit_watermark is None else int(commit_watermark)
-        effective_wm = min(max(1, configured_wm), max_safe_wm)
+        if not _op_accepts_commit_watermark(mega_op):
+            effective_wm = 1
+        else:
+            effective_wm = clamp_watermark(step_window - 1, configured_wm, record_window=record_window)
+        if configured_wm > effective_wm:
+            logger.warning_once(
+                "Clamping megakdn_commit_watermark from %d to safe ceiling %d "
+                "(step_window=%d, record_window=%d, max_fold_len=%d).",
+                configured_wm,
+                effective_wm,
+                step_window,
+                record_window,
+                _MAX_FOLD_LEN,
+            )
 
         w_in_nz, s_in = in_packed
         w_o_nz, s_o = o_packed
@@ -631,9 +980,16 @@ class MegaKdnBinding:
         layer: Glm5NextLinearAttention,
         attn_metadata: Any,
     ) -> int:
-        """Fold any accumulated multi-step lazy records into recurrent_state before standard KDA fallback."""
+        """Fold any accumulated multi-step lazy records and conv offsets before standard KDA fallback."""
         if attn_metadata is None or self.effective_commit_watermark <= 1:
             return 0
+        if getattr(attn_metadata, "_megakdn_deferred_commit", False):
+            attn_metadata._megakdn_deferred_commit = False
+        tracker = getattr(attn_metadata, "_megakdn_tracker", None)
+        group_layers = getattr(attn_metadata, "_megakdn_group_layers", None)
+        target_layers: Sequence[Any] = group_layers if group_layers else (layer,)
+        if tracker is not None:
+            return tracker.flush_active(target_layers)
         md, is_kda_verify = _resolve_verify_metadata(attn_metadata)
         pending = getattr(md, "pending", None)
         record_rows = getattr(md, "record_rows", None)
@@ -649,26 +1005,34 @@ class MegaKdnBinding:
             state_indices = spec_pages[:num_spec_decodes, 0] if spec_pages.ndim == 2 else spec_pages[:num_spec_decodes]
         if state_indices is None or state_indices.numel() == 0:
             return 0
-        records = getattr(layer, "recoverssm_records", None)
-        kv_cache = getattr(layer, "kv_cache", None)
-        if records is None or not isinstance(kv_cache, (tuple, list)) or len(kv_cache) < 2:
-            return 0
         step_window = int(getattr(layer, "num_spec", 5)) + 1
         # Standard deferred TileLang fallback only supports single-step pending <= step_window;
         # upstream eager fallback requires pending == 0. Flush when caller requests flush or accumulated > step_window.
         clear_on_flush = bool(getattr(md, "flush_lazy_on_fallback", not is_kda_verify))
         min_pend = 1 if clear_on_flush else (step_window + 1)
-        return flush_lazy_records(
-            kv_cache[1],
-            records.correction,
-            records.decay_cache,
-            records.normalized_key_cache,
-            state_indices,
-            record_rows,
-            pending,
-            min_pending=min_pend,
-            clear_pending=clear_on_flush,
-        )
+        last_accepted = getattr(md, "last_accepted", None)
+        flushed = 0
+        n_layers = len(target_layers)
+        for idx, target in enumerate(target_layers):
+            records = getattr(target, "recoverssm_records", None)
+            kv_cache = getattr(target, "kv_cache", None)
+            if records is None or not isinstance(kv_cache, (tuple, list)) or len(kv_cache) < 2:
+                continue
+            flushed = flush_lazy_records(
+                kv_cache[1],
+                records.correction,
+                records.decay_cache,
+                records.normalized_key_cache,
+                state_indices,
+                record_rows,
+                pending,
+                min_pending=min_pend,
+                clear_pending=(clear_on_flush and idx == n_layers - 1),
+                conv_state=kv_cache[0],
+                last_accepted=last_accepted,
+                channel_first=bool(getattr(target, "_conv_state_dim_first", False)),
+            )
+        return flushed
 
     def can_run(
         self,
@@ -829,6 +1193,9 @@ class MegaKdnBinding:
             num_spec_decodes,
             self.effective_commit_watermark,
         )
+        if bool(getattr(_EXTRA_CTX, "capturing", False)):
+            self._captured_shapes.add((num_spec_decodes, int(local_num_tokens)))
+            self._captured_shapes.add((num_spec_decodes, int(padded_hidden.shape[0])))
 
         conv_state, recurrent_state = layer.kv_cache
         if layer._conv_state_dim_first:

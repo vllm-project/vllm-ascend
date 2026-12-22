@@ -503,6 +503,23 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
+        ascend_cfg = get_ascend_config()
+        megakdn_eligible = bool(
+            ascend_cfg.enable_megakdn
+            and self.use_recoverssm
+            and self.projection_tp is not None
+            and self.projection_tp.size == 8
+            and self.pcp_size == 1
+            and self.num_heads == 96
+            and self.local_num_heads == 96
+            and self.head_dim == 128
+            and self.hidden_size == 7168
+            and self.conv_size == 4
+            and 1 <= self.num_spec <= 7
+            and vllm_config.lora_config is None
+            and get_current_hardware_profile().supports(HardwareCapability.MEGAKDN)
+        )
+        self._kda_commit_watermark: int | None = None
         self.recoverssm_records: AscendKDARecords | None = None
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
@@ -510,12 +527,40 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
             max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            record_window = self.num_spec + 1
+            if megakdn_eligible:
+                from vllm_ascend.models.glm5next.megakdn import (
+                    can_use_watermark_lazy_commit,
+                    clamp_watermark,
+                    compute_watermark_record_window,
+                )
+
+                requested_wm = int(ascend_cfg.megakdn_commit_watermark)
+                if can_use_watermark_lazy_commit(vllm_config):
+                    safe_wm = clamp_watermark(self.num_spec, requested_wm)
+                    if safe_wm < requested_wm:
+                        logger.warning_once(
+                            "Clamping megakdn_commit_watermark from %d to safe ceiling %d for num_spec=%d.",
+                            requested_wm,
+                            safe_wm,
+                            self.num_spec,
+                        )
+                    record_window = compute_watermark_record_window(self.num_spec, safe_wm)
+                    self._kda_commit_watermark = safe_wm
+                else:
+                    self._kda_commit_watermark = 1
+                    if requested_wm > 1:
+                        logger.info_once(
+                            "megakdn_commit_watermark=%d downgraded to 1 because worker config does not satisfy "
+                            "watermark lazy commit preconditions (requires FULL ACLGraph, ReplaySSM, non-producer KV).",
+                            requested_wm,
+                        )
             chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
             # Preserve decay and normalized-key precision across both verify paths.
             self.recoverssm_records = KDARecords.allocate(
                 max_num_seqs,
                 self.local_num_heads,
-                self.num_spec + 1,
+                record_window,
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
@@ -564,22 +609,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
         self._megakdn = None
         self._use_megakdn = bool(
-            get_ascend_config().enable_megakdn
-            and self.use_recoverssm
+            megakdn_eligible
             and self.recoverssm_records is not None
             and self.recoverssm_records.decay_cache.dtype == torch.float32
             and self.recoverssm_records.normalized_key_cache.dtype == torch.float32
-            and self.projection_tp is not None
-            and self.projection_tp.size == 8
-            and self.pcp_size == 1
-            and self.num_heads == 96
-            and self.local_num_heads == 96
-            and self.head_dim == 128
-            and self.hidden_size == 7168
-            and self.conv_size == 4
-            and 1 <= self.num_spec <= 7
-            and vllm_config.lora_config is None
-            and get_current_hardware_profile().supports(HardwareCapability.MEGAKDN)
         )
 
     @torch.inference_mode()
@@ -606,9 +639,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Refresh packed weights in place on weight refits while keeping the shared SHMEM context.
             from vllm_ascend.models.glm5next.megakdn import MegaKdnBinding
 
-            self._megakdn = MegaKdnBinding.prepare(
-                self, comm_ctx=self._megakdn.comm_ctx, warmup=False
+            old_megakdn = self._megakdn
+            new_megakdn = MegaKdnBinding.prepare(
+                self, comm_ctx=old_megakdn.comm_ctx, warmup=False
             )
+            if new_megakdn is not None:
+                new_megakdn._captured_shapes = old_megakdn._captured_shapes
+            self._megakdn = new_megakdn
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]

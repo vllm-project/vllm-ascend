@@ -580,6 +580,8 @@ class NPUModelRunner(GPUModelRunner):
                 if sparse_cfg.use_fused_copy_sfa
                 else set()
             )
+        if self.ascend_config.enable_megakdn:
+            self.model_state._megakdn_req_id_to_index = self.req_states.req_id_to_index
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)

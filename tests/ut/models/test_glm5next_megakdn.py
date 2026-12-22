@@ -16,6 +16,9 @@ from vllm_ascend.models.glm5next.megakdn import (
     WatermarkPendingTracker,
     _extract_bf16_linear_weight,
     _extract_mxfp8_weight_and_scale,
+    can_use_watermark_lazy_commit,
+    clamp_watermark,
+    compute_may_cross_boundary,
     compute_watermark_record_window,
     flush_lazy_records,
     initialize_prepared,
@@ -418,3 +421,603 @@ def test_prepare_and_run_detach_requires_grad_parameters(monkeypatch):
         assert not conv_w_arg.requires_grad
         assert conv_w_arg.data_ptr() == layer._merged_conv_weight.data_ptr()
         conv_w_arg.__dlpack__()
+
+
+def test_clamp_watermark_preconditions_and_boundary_check(monkeypatch):
+    # Hardware max_fold_len = 20: (wm - 1) + (num_spec + 1) <= 20
+    assert clamp_watermark(5, 1) == 1
+    assert clamp_watermark(5, 12) == 12
+    assert clamp_watermark(5, 15) == 15
+    assert clamp_watermark(5, 16) == 15  # MTP5 safe ceiling is 15 (14 + 6 = 20)
+    assert clamp_watermark(7, 15) == 13  # MTP7 safe ceiling is 13 (12 + 8 = 20)
+    assert clamp_watermark(3, 16) == 16  # MTP3 safe ceiling is 16 (15 + 4 = 19 <= 20)
+    assert clamp_watermark(5, 15, record_window=6) == 1
+    assert clamp_watermark(5, 15, record_window=17) == 12
+    assert clamp_watermark(5, 12, record_window=20) == 12
+
+    def _cfg(
+        *,
+        enable_megakdn=True,
+        wm=12,
+        full_cg=True,
+        use_replayssm=True,
+        num_spec=5,
+        adaptive=False,
+        pcp=1,
+        pp=1,
+        dcp=1,
+        lora=None,
+        kv_transfer=None,
+        prefix_caching=False,
+    ):
+        monkeypatch.setattr(
+            mega_mod,
+            "get_ascend_config",
+            lambda: SimpleNamespace(enable_megakdn=enable_megakdn, megakdn_commit_watermark=wm),
+        )
+        return SimpleNamespace(
+            compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: full_cg)),
+            cache_config=SimpleNamespace(use_replayssm=use_replayssm, enable_prefix_caching=prefix_caching),
+            speculative_config=SimpleNamespace(num_speculative_tokens=num_spec, enable_adaptive_verification=adaptive),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=pcp, pipeline_parallel_size=pp, decode_context_parallel_size=dcp
+            ),
+            lora_config=lora,
+            kv_transfer_config=kv_transfer,
+        )
+
+    assert can_use_watermark_lazy_commit(_cfg(wm=12)) is True
+    assert can_use_watermark_lazy_commit(_cfg(wm=15, prefix_caching=True)) is True  # standalone align supported!
+    assert can_use_watermark_lazy_commit(_cfg(wm=1)) is False
+    assert can_use_watermark_lazy_commit(_cfg(full_cg=False)) is False
+    assert can_use_watermark_lazy_commit(_cfg(adaptive=True)) is False
+    assert can_use_watermark_lazy_commit(_cfg(pcp=2)) is False
+    assert can_use_watermark_lazy_commit(_cfg(kv_transfer=SimpleNamespace(is_kv_producer=True, kv_role="kv_producer"))) is False
+    assert can_use_watermark_lazy_commit(_cfg(kv_transfer=SimpleNamespace(is_kv_producer=False, kv_role="kv_consumer"))) is True
+    # KV-consumer + prefix caching align pre-copy races with flush -> safely disabled.
+    assert (
+        can_use_watermark_lazy_commit(
+            _cfg(kv_transfer=SimpleNamespace(is_kv_producer=False, kv_role="kv_consumer"), prefix_caching=True)
+        )
+        is False
+    )
+
+    # Pure CPU async-safe boundary check
+    assert compute_may_cross_boundary(torch.tensor([50, 80], dtype=torch.int32), 2, 128, 6, max_concurrent_batches=1) is False
+    assert compute_may_cross_boundary(torch.tensor([50, 128], dtype=torch.int32), 2, 128, 6, max_concurrent_batches=1) is True
+    assert compute_may_cross_boundary(torch.tensor([50, 130], dtype=torch.int32), 2, 128, 6, max_concurrent_batches=1) is True
+    # Async M=2 widens margin to 2*6=12 so n=138 still spans boundary 128 (low=126 < 128 <= 138).
+    assert compute_may_cross_boundary(torch.tensor([50, 138], dtype=torch.int32), 2, 128, 6, max_concurrent_batches=1) is False
+    assert compute_may_cross_boundary(torch.tensor([50, 138], dtype=torch.int32), 2, 128, 6, max_concurrent_batches=2) is True
+    # Missing seq_lens conservatively returns True when block_size is set.
+    assert compute_may_cross_boundary(None, 2, 128, 6, max_concurrent_batches=1) is True
+
+    # Legacy flashinfer op without commit_watermark parameter must clamp effective_commit_watermark to 1.
+    def legacy_op(hidden, *args, comm_ctx, lower_bound, norm_eps, out=None):
+        return hidden
+
+    legacy_op.comm_context_cls = object
+    legacy_op.prepare_in_proj_weights = lambda w, s: (w, s)
+    legacy_op.prepare_o_proj_weights = lambda w, s: (w, s)
+    legacy_op.pack_mxfp8_weight_nz = lambda w, s: (w, s)
+    fake_fi = types.ModuleType("flashinfer")
+    fake_g = types.ModuleType("flashinfer.glm")
+    fake_g.megakdn = legacy_op
+    fake_fi.glm = fake_g
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm", fake_g)
+    b_legacy = MegaKdnBinding.prepare(_make_fake_layer(record_window=20, commit_watermark=12), comm_ctx=object(), warmup=False)
+    assert b_legacy is not None and b_legacy.effective_commit_watermark == 1
+
+
+def test_watermark_tracker_sink_query_clamp_dead_slot_and_conv_compaction():
+    tracker = WatermarkPendingTracker(max_records=4, device="cpu", commit_watermark=12)
+    # Padded capture fills -1 (inactive) and 1 (conv offset 0).
+    cap_recs, cap_acc = tracker.prepare_capture(4)
+    assert cap_recs.tolist() == [-1, -1, -1, -1]
+    assert cap_acc.tolist() == [1, 1, 1, 1]
+
+    # Live batch has 2 requests (slots [2, 0]) padded to 4; padded rows must stay -1 and never clobber slot 0.
+    staged_recs, staged_acc = tracker.prepare_step(
+        torch.tensor([2, 0], dtype=torch.int32),
+        torch.tensor([1, 2], dtype=torch.int32),
+        padded_batch_size=4,
+    )
+    assert staged_recs.data_ptr() == cap_recs.data_ptr()
+    assert staged_acc.data_ptr() == cap_acc.data_ptr()
+    assert staged_recs.tolist() == [2, 0, -1, -1]
+    assert staged_acc.tolist() == [1, 1, 1, 1]
+
+    # Advance with query_start_loc: row 1 has query_len=3 so accepted=5 is clamped to 3; padded rows ignored.
+    q_starts = torch.tensor([0, 6, 9, 9, 9], dtype=torch.int32)
+    pages_pad = torch.tensor([1, 2, 0, 0], dtype=torch.int32)
+    tracker.advance(
+        staged_recs,
+        torch.tensor([5, 5, 6, 6], dtype=torch.int32),
+        pages_pad,
+        query_start_loc=q_starts,
+        max_step_window=6,
+    )
+    assert tracker.pending.tolist() == [3, 0, 5, 0]
+    assert tracker.last_accepted.tolist() == [3, 1, 5, 1]
+
+    # Verify next step carries [5, 3] into fixed-address step_conv_accepted.
+    staged_recs2, staged_acc2 = tracker.prepare_step(
+        torch.tensor([2, 0], dtype=torch.int32),
+        torch.tensor([1, 2], dtype=torch.int32),
+        padded_batch_size=4,
+    )
+    assert staged_acc2.tolist() == [5, 3, 1, 1]
+
+    # Dead slot protection: suppose slot 0 finished (page 2 recycled!) while slot 2 is still live.
+    # flush_active(..., live_slots={2}) must fold slot 2 (SD & DS) and NEVER touch recycled page 2!
+    layer_sd = _make_fake_layer(dim_first=False, record_window=20)
+    layer_ds = _make_fake_layer(dim_first=True, record_window=20)
+    for lyr in (layer_sd, layer_ds):
+        lyr.kv_cache[1].fill_(0.5)
+        lyr.recoverssm_records.decay_cache.fill_(0.9)
+        lyr.recoverssm_records.normalized_key_cache.fill_(0.125)
+        lyr.recoverssm_records.correction.fill_(0.25)
+        for row in range(8):
+            if lyr._conv_state_dim_first:
+                lyr.kv_cache[0][1, :, row].fill_(float(row + 1))
+                lyr.kv_cache[0][2, :, row].fill_(99.0)
+            else:
+                lyr.kv_cache[0][1, row, :].fill_(float(row + 1))
+                lyr.kv_cache[0][2, row, :].fill_(99.0)
+
+    ref_p1 = torch.full((96, 128, 128), 0.5, dtype=torch.float32)
+    for _ in range(5):
+        ref_p1 = ref_p1 * 0.9 + 0.25 * 0.125
+
+    flushed = tracker.flush_active((layer_sd, layer_ds), live_slots={2})
+    assert flushed == 1
+    assert tracker.pending.tolist() == [0, 0, 0, 0]
+    assert tracker.last_accepted.tolist() == [1, 1, 1, 1]
+    assert tracker.slot_page[0].item() == 0  # dead slot page cleared
+    # Page 1 folded + conv compacted [4, 5, 6] -> [0, 1, 2] (values 5.0, 6.0, 7.0)
+    assert torch.allclose(layer_sd.kv_cache[1][1], ref_p1, atol=1e-5)
+    assert torch.allclose(layer_ds.kv_cache[1][1], ref_p1, atol=1e-5)
+    assert layer_sd.kv_cache[0][1, :3, 0].tolist() == [5.0, 6.0, 7.0]
+    assert layer_ds.kv_cache[0][1, 0, :3].tolist() == [5.0, 6.0, 7.0]
+    # Recycled page 2 was NEVER modified by dead slot 0!
+    assert torch.equal(layer_sd.kv_cache[1][2], torch.full((96, 128, 128), 0.5))
+    assert layer_sd.kv_cache[0][2, :3, 0].tolist() == [99.0, 99.0, 99.0]
+
+
+def test_multigroup_mamba_state_capture_replay_idle_reuse_align_fallback_and_recovery(monkeypatch):
+    import numpy as np
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    # Simulate 2 independent Mamba groups (mirroring GLM-5.3's 3-group split!)
+    g0_layer = _make_fake_layer(dim_first=False, record_window=20)
+    g1_layer = _make_fake_layer(dim_first=True, record_window=20)
+    for lyr in (g0_layer, g1_layer):
+        lyr.kv_cache[1].fill_(1.0)
+        lyr.recoverssm_records.decay_cache.fill_(0.8)
+        lyr.recoverssm_records.normalized_key_cache.fill_(0.25)
+        lyr.recoverssm_records.correction.fill_(0.5)
+
+    def _make_binding(layer):
+        b = MegaKdnBinding(
+            op=object(),
+            comm_ctx=object(),
+            w_in_nz=torch.empty((1,), dtype=torch.uint8),
+            s_in=torch.empty((1,), dtype=torch.uint8),
+            w_fb=torch.empty((1,), dtype=torch.bfloat16),
+            w_gb=torch.empty((1,), dtype=torch.bfloat16),
+            w_o_nz=torch.empty((1,), dtype=torch.uint8),
+            s_o=torch.empty((1,), dtype=torch.uint8),
+            a_log=torch.empty((1,), dtype=torch.float32),
+            dt_bias=torch.empty((1,), dtype=torch.float32),
+            norm_weight=torch.empty((1,), dtype=torch.float32),
+            norm_eps=1e-6,
+            channel_first=layer._conv_state_dim_first,
+            effective_commit_watermark=12,
+        )
+        # Simulate capture of padded FULL graph shape (B_pad=4, C_pad=24)
+        b._captured_shapes.add((4, 24))
+        layer._megakdn = b
+        return b
+
+    _make_binding(g0_layer)
+    _make_binding(g1_layer)
+
+    def _make_builder(name, layer):
+        b = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+        b.layer_names = [name]
+        b.use_full_cuda_graph = True
+        b.num_spec = 5
+        b._capturing = False
+        b.vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={name: layer})
+        )
+        b._megakdn_tracker = WatermarkPendingTracker(max_records=6, device="cpu", commit_watermark=12)
+        return b
+
+    b0 = _make_builder("kda_g0", g0_layer)
+    b1 = _make_builder("kda_g1", g1_layer)
+
+    # 1. Capture via build_for_cudagraph_capture sets _capturing=True even when _EXTRA_CTX.capturing is False!
+    monkeypatch.setattr(mega_mod._EXTRA_CTX, "capturing", False)
+
+    def _make_md(num_spec, padded_bs=4, *, num_prefills=0, align_bs=None, commit_log=None, ctx=None):
+        pages = torch.zeros((padded_bs, 1), dtype=torch.int32)
+        for i in range(num_spec):
+            pages[i, 0] = i + 1
+        starts = torch.tensor([min(i, num_spec) * 6 for i in range(padded_bs + 1)], dtype=torch.int32)
+        conv_meta = SimpleNamespace(num_accepted_tokens=torch.ones((padded_bs,), dtype=torch.int32))
+        align_obj = SimpleNamespace(block_size=align_bs) if align_bs is not None else None
+        md = SimpleNamespace(
+            num_spec_decodes=num_spec,
+            num_prefills=num_prefills,
+            num_decodes=0,
+            spec_state_indices_tensor=pages,
+            spec_query_start_loc=starts,
+            num_accepted_tokens=conv_meta.num_accepted_tokens,
+            spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv_meta),
+            recoverssm_commit=SimpleNamespace(align=align_obj, request_indices=None),
+            recoverssm_context=ctx,
+            commit_recoverssm_state=lambda acc: commit_log.append(acc.tolist()) if commit_log is not None else None,
+        )
+        return md
+
+    b0._capturing = True
+    cap_md0 = b0._attach_megakdn_metadata(_make_md(num_spec=4, padded_bs=4))
+    b0._capturing = False
+    b1._capturing = True
+    cap_md1 = b1._attach_megakdn_metadata(_make_md(num_spec=4, padded_bs=4))
+    b1._capturing = False
+    assert cap_md0.record_rows.tolist() == [-1, -1, -1, -1]
+    assert cap_md0.commit_watermark.tolist() == [12]
+    cap_rec0_ptr = cap_md0.record_rows.data_ptr()
+    cap_acc0_ptr = cap_md0.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens.data_ptr()
+
+    # Construct lightweight AscendMambaHybridModelState stub
+    ms = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    ms.vllm_config = SimpleNamespace(max_concurrent_batches=1)
+    ms._megakdn_trackers = []
+    ms._megakdn_reset_slots = []
+    ms._active_megakdn_deferred = []
+    ms._active_megakdn_boundary_ctxs = []
+    ms._megakdn_req_id_to_index = {"req_a": 1, "req_b": 3}
+    ms._pending_bulk_copy = None
+
+    # 2. Live FULL-graph replay with live_reqs=2 < B_pad=4 (padded graph!) across BOTH groups!
+    log0, log1 = [], []
+    md0 = b0._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4, commit_log=log0))
+    md1 = b1._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4, commit_log=log1))
+    ms.attn_metadata = {"kda_g0": md0, "kda_g1": md1}
+    batch_live = SimpleNamespace(
+        is_dummy=False,
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=12,
+        num_tokens_after_padding=24,
+        idx_mapping=torch.tensor([1, 3, 0, 0], dtype=torch.int32),
+        seq_lens_np=np.array([40, 60], dtype=np.int32),
+    )
+    ms._prepare_megakdn_watermark(batch_live, CUDAGraphMode.FULL, None, for_capture=False)
+    assert md0._megakdn_deferred_commit is True and md1._megakdn_deferred_commit is True
+    assert md0.record_rows.data_ptr() == cap_rec0_ptr
+    assert md0.record_rows.tolist() == [1, 3, -1, -1]
+    assert md0.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens.data_ptr() == cap_acc0_ptr
+    md0.commit_recoverssm_state(torch.tensor([4, 5], dtype=torch.int32))
+    md1.commit_recoverssm_state(torch.tensor([4, 5], dtype=torch.int32))
+    assert log0 == [] and log1 == []
+    assert b0._megakdn_tracker.pending.tolist() == [0, 4, 0, 5, 0, 0]
+    assert b1._megakdn_tracker.pending.tolist() == [0, 4, 0, 5, 0, 0]
+
+    # 3. Idle DP dummy step replays FULL graph -> stages [-1, -1, -1, -1] WITHOUT clearing live pending!
+    md0_d = b0._attach_megakdn_metadata(_make_md(num_spec=0, padded_bs=4))
+    md1_d = b1._attach_megakdn_metadata(_make_md(num_spec=0, padded_bs=4))
+    ms.attn_metadata = {"kda_g0": md0_d, "kda_g1": md1_d}
+    batch_dummy = SimpleNamespace(
+        is_dummy=True, num_reqs=0, num_reqs_after_padding=4, num_tokens=0, num_tokens_after_padding=24, idx_mapping=None
+    )
+    ms._prepare_megakdn_watermark(batch_dummy, CUDAGraphMode.FULL, None, for_capture=False)
+    assert b0._megakdn_tracker.step_record_rows[:4].tolist() == [-1, -1, -1, -1]
+    assert b0._megakdn_tracker.pending.tolist() == [0, 4, 0, 5, 0, 0]  # live pending untouched!
+
+    # 4. PD Decode slot reuse with SAME recycled page: add_request(1) must reset slot 1 cleanly!
+    ms._megakdn_reset_slots.append(1)
+    md0_r = b0._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4, commit_log=log0))
+    md1_r = b1._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4, commit_log=log1))
+    ms.attn_metadata = {"kda_g0": md0_r, "kda_g1": md1_r}
+    ms._prepare_megakdn_watermark(batch_live, CUDAGraphMode.FULL, None, for_capture=False)
+    assert b0._megakdn_tracker.pending.tolist() == [0, 0, 0, 5, 0, 0]  # slot 1 reset, slot 3 preserved!
+    assert md0_r.num_accepted_tokens.tolist() == [1, 5, 1, 1]  # slot 1 conv_acc=1, slot 3 conv_acc=5!
+    md0_r.commit_recoverssm_state(torch.tensor([3, 4], dtype=torch.int32))
+    md1_r.commit_recoverssm_state(torch.tensor([3, 4], dtype=torch.int32))
+    assert b0._megakdn_tracker.pending.tolist() == [0, 3, 0, 9, 0, 0]
+
+    # 5. Align mode boundary-crossing step: flushes lazy records FIRST, binds ctx.set_step_record_rows, runs orig_commit!
+    bound_rows = []
+    fake_ctx0 = SimpleNamespace(set_step_record_rows=lambda r: bound_rows.append(None if r is None else r.tolist()))
+    log_align = []
+    md0_al = b0._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4, align_bs=128, commit_log=log_align, ctx=fake_ctx0))
+    ms.attn_metadata = {"kda_g0": md0_al}
+    batch_cross = SimpleNamespace(
+        is_dummy=False,
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=12,
+        num_tokens_after_padding=24,
+        idx_mapping=torch.tensor([1, 3, 0, 0], dtype=torch.int32),
+        seq_lens_np=np.array([40, 129], dtype=np.int32),  # req 1 crosses 128!
+    )
+    ms._prepare_megakdn_watermark(batch_cross, CUDAGraphMode.FULL, None, for_capture=False)
+    assert md0_al._megakdn_deferred_commit is False
+    assert b0._megakdn_tracker.pending.tolist() == [0, 0, 0, 0, 0, 0]  # flushed BEFORE boundary step!
+    assert bound_rows == [[1, 3, -1, -1]]
+    md0_al.commit_recoverssm_state(torch.tensor([2, 3], dtype=torch.int32))
+    assert log_align == [[2, 3]]  # real Triton commit ran!
+    assert bound_rows[-1] is None  # step_record_rows cleared after commit!
+    # Verify group 1 was NOT flushed yet when only group 0 crossed/flushed, and flushing group 1 now matches group 0!
+    assert b1._megakdn_tracker.pending.tolist() == [0, 3, 0, 9, 0, 0]
+
+    # 6. Mixed prefill fallback flushes group 1 ONCE cleanly without double-folding group 0!
+    g0_state_before = g0_layer.kv_cache[1].clone()
+    md0_mix = b0._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4, num_prefills=1))
+    md1_mix = b1._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4, num_prefills=1))
+    ms.attn_metadata = {"kda_g0": md0_mix, "kda_g1": md1_mix}
+    ms._prepare_megakdn_watermark(batch_live, CUDAGraphMode.NONE, None, for_capture=False)
+    assert torch.equal(g0_layer.kv_cache[1], g0_state_before)  # group 0 NOT double-folded!
+    assert torch.allclose(g0_layer.kv_cache[1][1], g1_layer.kv_cache[1][1], atol=1e-5)
+    assert torch.allclose(g0_layer.kv_cache[1][2], g1_layer.kv_cache[1][2], atol=1e-5)
+
+    # 7. Failure recovery: failed execution resets in-flight staged slots without advancing.
+    md0_f = b0._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4))
+    ms.attn_metadata = {"kda_g0": md0_f}
+    ms._prepare_megakdn_watermark(batch_live, CUDAGraphMode.FULL, None, for_capture=False)
+    b0._megakdn_tracker.pending[1] = 7
+    assert len(ms._active_megakdn_deferred) == 1
+    # Emulate finish_execution(failed=True)
+    for md_item, trk, rr, *_ in ms._active_megakdn_deferred:
+        if getattr(md_item, "_megakdn_deferred_commit", False):
+            md_item._megakdn_deferred_commit = False
+            trk.reset_slots(rr)
+    ms._active_megakdn_deferred = []
+    assert b0._megakdn_tracker.pending[1].item() == 0
+
+    # 8. postprocess_state with int num_sampled (when upstream skips commit_recoverssm_state) still advances tracker!
+    md0_i = b0._attach_megakdn_metadata(_make_md(num_spec=2, padded_bs=4))
+    ms.attn_metadata = {"kda_g0": md0_i}
+    ms._prepare_megakdn_watermark(batch_live, CUDAGraphMode.FULL, None, for_capture=False)
+    assert md0_i._megakdn_deferred_commit is True
+    orig_super = AscendMambaHybridModelState.__mro__[1]
+    monkeypatch.setattr(orig_super, "postprocess_state", lambda self, *a, **kw: "ok", raising=False)
+    assert ms.postprocess_state(batch_live, 1) == "ok"
+    assert md0_i._megakdn_deferred_commit is False
+    assert b0._megakdn_tracker.pending[1].item() == 1
+    assert b0._megakdn_tracker.pending[3].item() == 1
+
+
+def test_multistep_watermark_numerical_equivalence_with_eager_baseline():
+    """Prove 6-step wm=12 WatermarkPendingTracker + fallback flush matches wm=1 eager baseline."""
+    torch.manual_seed(42)
+    heads, dim, window_lazy, window_eager = 4, 8, 20, 6
+    pages_n, recs_n, hist_len = 4, 4, 8
+    conv_taps = torch.randn((4, 3 * heads * dim), dtype=torch.bfloat16) * 0.1
+    a_log = torch.randn((heads,), dtype=torch.float32) * 0.2
+    dt_bias = torch.randn((heads, dim), dtype=torch.float32) * 0.1
+    norm_w = torch.ones((dim,), dtype=torch.float32)
+
+    def _unit(x: torch.Tensor) -> torch.Tensor:
+        return x * (x.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+
+    def _sim_verify(qkv, g1, beta, g2, conv_hist, ckpt, starts, pages, conv_acc, rec_rows, pend, corr, dec, nkey, wm):
+        out = torch.zeros_like(g2)
+        window = corr.size(2)
+        max_acc = min(window - 1, 7)
+        for row, pg in enumerate(pages.tolist()):
+            bos, eos = starts[row : row + 2].tolist()
+            rr = int(rec_rows[row])
+            if pg <= 0 or bos == eos or not (0 <= rr < corr.size(0)):
+                continue
+            pl = max(0, min(window, 20, int(pend[rr])))
+            st = ckpt[pg].float()
+            lazy_pl = 0
+            if pl > 0:
+                d_o, k_o, u_o = dec[rr, :, :pl].float(), nkey[rr, :, :pl].float(), corr[rr, :, :pl].float()
+                for j in range(pl):
+                    st = st * d_o[:, j, None, :] + u_o[:, j, :, None] * k_o[:, j, None, :]
+                if pl >= wm:
+                    ckpt[pg].copy_(st)
+                    st = ckpt[pg].float()
+                else:
+                    lazy_pl = pl
+            use_pl = pl > 0 and pl >= wm and wm == 1 and window <= 8
+            sel = max(0, min(max_acc, (pl - 1) if use_pl else (int(conv_acc[row]) - 1)))
+            wqkv = torch.cat((conv_hist[pg, sel : sel + 3], qkv[bos:eos]))
+            conv_hist[pg, : eos - bos + 2].copy_(wqkv[1:])
+            for step, tok in enumerate(range(bos, eos)):
+                conv_out = torch.nn.functional.silu((wqkv[step : step + 4].float() * conv_taps.float()).sum(0))
+                qr, kr, vr = conv_out.reshape(3, heads, dim).unbind()
+                q_u, k_u = _unit(qr) * (dim**-0.5), _unit(kr)
+                d_t = (-5.0 * torch.sigmoid(a_log.exp()[:, None] * (g1[0, tok].float() + dt_bias))).exp()
+                decayed = st * d_t[:, None, :]
+                upd = beta[0, tok].float().sigmoid()[:, None] * (vr - (decayed * k_u[:, None, :]).sum(-1))
+                st = decayed + upd[:, :, None] * k_u[:, None, :]
+                core = (st * q_u[:, None, :]).sum(-1)
+                normed = core * (core.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
+                out[tok].copy_(normed * norm_w * g2[tok].float().sigmoid())
+                slot = lazy_pl + step
+                corr[rr, :, slot].copy_(upd)
+                dec[rr, :, slot].copy_(d_t)
+                nkey[rr, :, slot].copy_(k_u)
+        return out
+
+    init_ckpt = torch.randn((pages_n, heads, dim, dim), dtype=torch.float32) * 0.2
+    init_conv = torch.randn((pages_n, hist_len, 3 * heads * dim), dtype=torch.bfloat16) * 0.2
+
+    # Eager baseline (wm=1, W_buf=6) vs Lazy tracker (wm=12, W_buf=20)
+    ckpt_e, conv_e = init_ckpt.clone(), init_conv.clone()
+    corr_e = torch.zeros((recs_n, heads, window_eager, dim), dtype=torch.float32)
+    dec_e = torch.zeros_like(corr_e)
+    nkey_e = torch.zeros_like(corr_e)
+    pend_e = torch.zeros((recs_n,), dtype=torch.int32)
+
+    ckpt_l, conv_l = init_ckpt.clone(), init_conv.clone()
+    corr_l = torch.zeros((recs_n, heads, window_lazy, dim), dtype=torch.float32)
+    dec_l = torch.zeros_like(corr_l)
+    nkey_l = torch.zeros_like(corr_l)
+    tracker = WatermarkPendingTracker(max_records=recs_n, device="cpu", commit_watermark=12)
+
+    rec_ids = torch.tensor([2, 0], dtype=torch.int32)
+    pages = torch.tensor([1, 3], dtype=torch.int32)
+    starts = torch.tensor([0, 6, 12], dtype=torch.int32)
+    step_accepts = [
+        [5, 4],  # pend -> [5, 4]
+        [6, 5],  # pend -> [11, 9]
+        [5, 3],  # pend -> [16 (>=12!), 12 (>=12!)]
+        [4, 6],  # both Pre-Folded in step 3, pend -> [4, 6]
+        [5, 2],  # pend -> [9, 8] -> fallback flush after step 4!
+        [3, 4],  # step after flush!
+    ]
+    fake_lazy_layer = SimpleNamespace(
+        kv_cache=(conv_l, ckpt_l),
+        _conv_state_dim_first=False,
+        recoverssm_records=SimpleNamespace(correction=corr_l, decay_cache=dec_l, normalized_key_cache=nkey_l),
+    )
+
+    for step_idx, acc_list in enumerate(step_accepts):
+        qkv = torch.randn((12, 3 * heads * dim), dtype=torch.bfloat16) * 0.2
+        g1 = torch.randn((1, 12, heads, dim), dtype=torch.bfloat16) * 0.2
+        beta = torch.randn((1, 12, heads), dtype=torch.bfloat16) * 0.2
+        g2 = torch.randn((12, heads, dim), dtype=torch.bfloat16) * 0.2
+
+        out_e = _sim_verify(
+            qkv, g1, beta, g2, conv_e, ckpt_e, starts, pages,
+            torch.ones((2,), dtype=torch.int32), rec_ids, pend_e, corr_e, dec_e, nkey_e, wm=1,
+        )
+        staged_recs, staged_acc = tracker.prepare_step(rec_ids, pages, padded_batch_size=2)
+        out_l = _sim_verify(
+            qkv, g1, beta, g2, conv_l, ckpt_l, starts, pages,
+            staged_acc, staged_recs, tracker.pending, corr_l, dec_l, nkey_l, wm=12,
+        )
+        assert torch.allclose(out_l, out_e, atol=1e-4, rtol=1e-4), f"step {step_idx} output mismatch"
+
+        acc_t = torch.tensor(acc_list, dtype=torch.int32)
+        pend_e[2], pend_e[0] = acc_list[0], acc_list[1]
+        tracker.advance(staged_recs, acc_t, pages, query_start_loc=starts, max_step_window=6)
+
+        if step_idx == 4:
+            # Simulate a mid-serving fallback flush on BOTH eager (flush remaining 1-step) and lazy!
+            flush_lazy_records(
+                ckpt_e, corr_e, dec_e, nkey_e, pages, rec_ids, pend_e,
+                conv_state=conv_e, last_accepted=pend_e.clone(), channel_first=False,
+            )
+            tracker.flush_active((fake_lazy_layer,), live_slots={0, 2})
+            assert torch.allclose(ckpt_l, ckpt_e, atol=1e-5, rtol=1e-5)
+            assert torch.equal(conv_l[1, :3], conv_e[1, :3])
+            assert torch.equal(conv_l[3, :3], conv_e[3, :3])
+
+    # Final flush and exact checkpoint + conv history parity!
+    flush_lazy_records(
+        ckpt_e, corr_e, dec_e, nkey_e, pages, rec_ids, pend_e,
+        conv_state=conv_e, last_accepted=pend_e.clone(), channel_first=False,
+    )
+    tracker.flush_active((fake_lazy_layer,), live_slots={0, 2})
+    assert torch.allclose(ckpt_l, ckpt_e, atol=1e-5, rtol=1e-5)
+    assert torch.equal(conv_l[1, :3], conv_e[1, :3])
+    assert torch.equal(conv_l[3, :3], conv_e[3, :3])
+
+
+def test_triton_recoverssm_accepts_expanded_record_window_and_record_rows(monkeypatch):
+    from vllm_ascend.ops.triton.kda import recoverssm as triton_rec
+
+    q = torch.empty((1, 0, 4, 128), dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty_like(q)
+    raw_g = torch.empty_like(q)
+    raw_beta = torch.empty((1, 0, 4), dtype=torch.bfloat16)
+    a_log = torch.zeros((4,), dtype=torch.float32)
+    dt_bias = torch.zeros((4, 128), dtype=torch.float32)
+    ckpt = torch.zeros((4, 4, 128, 128), dtype=torch.float32)
+    corr = torch.zeros((4, 4, 20, 128), dtype=torch.float32)
+    kg = torch.zeros((4, 4, 20, 256), dtype=torch.bfloat16)
+    dec = torch.zeros((4, 4, 20, 128), dtype=torch.float32)
+    nkey = torch.zeros((4, 4, 20, 128), dtype=torch.float32)
+    starts = torch.zeros((3,), dtype=torch.int32)
+    pages = torch.tensor([1, 2], dtype=torch.int32)
+
+    out = triton_rec.kda_recoverssm_verify(
+        q, k, v, raw_g, raw_beta, a_log, dt_bias, -5.0, ckpt, corr, kg, starts, pages, 6,
+        decay_cache=dec, normalized_key_cache=nkey,
+    )
+    assert out.shape == v.shape
+
+    # Verify non-zero token launch skips chunked_workspace when record_window > spec_query_len and passes RECORD_WINDOW=20!
+    monkeypatch.setattr(triton_rec, "triton", SimpleNamespace(next_power_of_2=lambda x: 1 << (x - 1).bit_length(), cdiv=lambda x, y: (x + y - 1) // y))
+    monkeypatch.setattr(triton_rec, "tl", SimpleNamespace(bfloat16=object(), float32=object()))
+    monkeypatch.setattr(triton_rec, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(triton_rec, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(triton_rec, "is_950", lambda: True)
+    monkeypatch.setattr(triton_rec, "get_ub_size_bytes", lambda: 192 * 1024)
+    monkeypatch.setattr(triton_rec, "get_vectorcore_num", lambda: 8)
+
+    verify_calls = []
+
+    class _RecKernel:
+        def __getitem__(self, grid):
+            return lambda *a, **kw: verify_calls.append((grid, a, kw))
+
+    monkeypatch.setattr(triton_rec, "_kda_recoverssm_verify_kernel", _RecKernel())
+    chunked_ws = SimpleNamespace(supports=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("chunked must be skipped")))
+    q2 = torch.zeros((1, 4, 4, 128), dtype=torch.bfloat16)
+    triton_rec.kda_recoverssm_verify(
+        q2, q2, q2, q2, torch.zeros((1, 4, 4), dtype=torch.bfloat16), a_log, dt_bias, -5.0,
+        ckpt, corr, kg, torch.tensor([0, 2, 4], dtype=torch.int32), pages, 6,
+        decay_cache=dec, normalized_key_cache=nkey, chunked_workspace=chunked_ws,
+    )
+    assert len(verify_calls) == 1 and verify_calls[0][2]["RECORD_WINDOW"] == 20
+
+    # KDARecoverSSMCommitContext accepts record_window=20 and forwards set_step_record_rows to _commit_kda_state_kernel!
+    fake_layer = SimpleNamespace(
+        kv_cache=(torch.zeros((4, 3 * 4 * 128, 8), dtype=torch.bfloat16), ckpt),
+        recoverssm_records=SimpleNamespace(correction=corr, key_gate=kg, decay_cache=dec, normalized_key_cache=nkey),
+    )
+    ctx = triton_rec.KDARecoverSSMCommitContext.create([fake_layer], spec_query_len=6, max_num_reqs=4)
+    assert ctx.record_window == 20
+    commit_calls = []
+
+    class _RecCommit:
+        def __getitem__(self, grid):
+            return lambda *a, **kw: commit_calls.append((grid, a, kw))
+
+    monkeypatch.setattr(triton_rec, "prepare_commit_plan", lambda *a, **kw: None)
+    monkeypatch.setattr(triton_rec, "compact_conv_state", lambda *a, **kw: None)
+    monkeypatch.setattr(triton_rec, "_commit_kda_state_kernel", _RecCommit())
+    rec_rows = torch.tensor([3, 1], dtype=torch.int32)
+    ctx.set_step_record_rows(rec_rows)
+    ctx.commit(torch.tensor([2, 3], dtype=torch.int32), pages, torch.tensor([0, 2, 4], dtype=torch.int32))
+    assert len(commit_calls) == 1
+    assert commit_calls[0][2]["RECORD_WINDOW"] == 20
+    assert commit_calls[0][2]["HAS_RECORD_ROWS"] is True
+    assert commit_calls[0][2]["record_rows_ptr"].tolist() == [3, 1]
+    assert commit_calls[0][2]["max_record_rows"] == 4
+
+    # Undersized record_window=5 < spec_query_len=6 must be rejected.
+    import pytest
+
+    with pytest.raises(ValueError, match="record window"):
+        triton_rec.kda_recoverssm_verify(
+            q, k, v, raw_g, raw_beta, a_log, dt_bias, -5.0, ckpt,
+            corr[:, :, :5, :].contiguous(), kg[:, :, :5, :].contiguous(),
+            starts, pages, 6,
+            decay_cache=dec[:, :, :5, :].contiguous(), normalized_key_cache=nkey[:, :, :5, :].contiguous(),
+        )
+    bad_layer = SimpleNamespace(
+        kv_cache=fake_layer.kv_cache,
+        recoverssm_records=SimpleNamespace(
+            correction=corr[:, :, :5, :].contiguous(),
+            key_gate=kg[:, :, :5, :].contiguous(),
+            decay_cache=dec[:, :, :5, :].contiguous(),
+            normalized_key_cache=nkey[:, :, :5, :].contiguous(),
+        ),
+    )
+    with pytest.raises(ValueError, match="record window"):
+        triton_rec.KDARecoverSSMCommitContext.create([bad_layer], spec_query_len=6, max_num_reqs=4)
