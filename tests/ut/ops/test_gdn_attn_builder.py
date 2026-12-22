@@ -379,6 +379,24 @@ def test_batched_spec_group_reuses_view_with_current_table(mamba_cache_mode):
         assert torch.all(actual.spec_state_indices_tensor[count:] == owner._SPEC_GRAPH_PAD_SLOT_ID)
 
 
+def test_kda_spec_conv_finalize_accepts_equivalent_views():
+    builder = _make_builder(
+        device=torch.device("cpu"), num_heads=32, builder_cls=KimiKDAHostMetadataBuilder, num_speculative_tokens=3
+    )
+    builder._ensure_conv_index_buffers()
+    view = builder._queue_spec_conv_indices([], [], 2)
+    conv = SimpleNamespace(cache_indices=view.view_as(view))
+    metadata = SimpleNamespace(
+        num_prefills=0, num_spec_decodes=2, spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv)
+    )
+    assert not builder._requires_post_update_finalize(metadata)
+
+    states = builder.spec_state_indices_tensor[:2]
+    for indices in (states, states[:, 0]):
+        conv.cache_indices = indices
+        assert builder._requires_post_update_finalize(metadata)
+
+
 @pytest.mark.parametrize("draft_count", [None, 0, 3])
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, KimiKDAHostMetadataBuilder])

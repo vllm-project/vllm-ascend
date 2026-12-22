@@ -459,8 +459,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._decode_layout_metadata: GDNAttentionMetadata | None = None
         self._spec_state_view: torch.Tensor | None = None
         self._spec_conv_indices: torch.Tensor | None = None
-        self._spec_conv_view: torch.Tensor | None = None
-        self._spec_state_column: torch.Tensor | None = None
+        self._spec_conv_indices_view: torch.Tensor | None = None
+        self._spec_state_first_column: torch.Tensor | None = None
         if self.supports_update_block_table:
             self.mamba_aligned_state_indices: torch.Tensor | None = None
             # Lazy load for MRV2 graph-state updates.
@@ -1410,12 +1410,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     def _queue_spec_conv_indices(self, graph_state_updates: list, conv_index_updates: list, rows: int) -> torch.Tensor:
         """Read column zero after the batched state writes, including padding and resets."""
         assert self._spec_conv_indices is not None
-        column = self._spec_state_column
+        column = self._spec_state_first_column
         if column is None or column.data_ptr() != self.spec_state_indices_tensor.data_ptr():
-            column = self._spec_state_column = self.spec_state_indices_tensor[:, 0]
-        view = self._spec_conv_view
+            column = self._spec_state_first_column = self.spec_state_indices_tensor[:, 0]
+        view = self._spec_conv_indices_view
         if view is None or view.size(0) != rows or view.data_ptr() != self._spec_conv_indices.data_ptr():
-            view = self._spec_conv_view = self._spec_conv_indices[:rows]
+            view = self._spec_conv_indices_view = self._spec_conv_indices[:rows]
         if not conv_index_updates:
             # The leader owns the state writer. Reuse the first follower's idle
             # writer so both pointer tables stay cached across steps.
@@ -1530,7 +1530,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             prefill_indices = conv_cache_indices = non_spec_indices
 
         clear_spec = self.use_full_cuda_graph and self.use_spec_decode and m.num_spec_decodes == 0
-        reset_queued = False
+        spec_state_reset_queued = False
         if (
             self.use_full_cuda_graph
             and m.num_prefills == 0
@@ -1585,15 +1585,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         self.spec_state_indices_tensor if clear_spec else None,
                     )
                 )
-                reset_queued = clear_spec
+                spec_state_reset_queued = clear_spec
                 non_spec_indices = self.non_spec_state_indices_tensor[:graph_rows]
             conv_cache_indices = non_spec_indices
         if clear_spec:
             # Prefill may have fewer live rows than the captured graph.
-            if not reset_queued:
+            if not spec_state_reset_queued:
                 self.spec_state_indices_tensor[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
             if self._spec_conv_indices is not None:
-                if reset_queued and graph_state_updates is not None and conv_index_updates is not None:
+                if spec_state_reset_queued and graph_state_updates is not None and conv_index_updates is not None:
                     self._queue_spec_conv_indices(graph_state_updates, conv_index_updates, m.gdn_graph_rows)
                 else:
                     self._spec_conv_indices[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
@@ -1936,16 +1936,18 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         if metadata.num_prefills:
             return True
         if metadata.num_spec_decodes:
-            # _queue_spec_conv_indices returns the exact cached view. Preserve
-            # its identity so we can skip redundant per-group finalization.
             spec = metadata.spec_decode_metadata
-            return spec is None or spec.spec_causal_conv1d.cache_indices is not self._spec_conv_view
-
-        # Ordinary decode can reuse a contiguous state vector for convolution.
-        decode = metadata.non_spec_decode_metadata
-        if decode is None:
-            return False
-        indices = decode.causal_conv1d.cache_indices
+            if spec is None:
+                return True
+            indices = spec.spec_causal_conv1d.cache_indices
+            # The queued view is already contiguous. Equivalent views can use the layout check below.
+            if indices is self._spec_conv_indices_view:
+                return False
+        else:
+            decode = metadata.non_spec_decode_metadata
+            if decode is None:
+                return False
+            indices = decode.causal_conv1d.cache_indices
         return indices.ndim != 1 or not indices.is_contiguous()
 
     def update_block_table(
