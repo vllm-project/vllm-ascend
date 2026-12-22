@@ -1352,3 +1352,26 @@
 #    Future Plan:
 #       Contribute the Mistral 4 model and Mistral 3 wrapper adaptations to vLLM
 #       and remove this patch together with `patch_mistral4_config.py`.
+#
+# ** File: worker/patch_mistral4.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm_ascend.models.mistral4.Mistral4Model.__init__` / `.load_weights`
+#   2. `vllm.model_executor.layers.attention.MLAAttention.get_kv_cache_spec`
+#      (vLLM v0.34.0) or `.get_kv_cache_config` (vLLM main)
+#   3. `vllm.model_executor.models.mistral_large_3_eagle.EagleMistralLarge3ForCausalLM.__init__` / `.load_weights`
+#    Why:
+#       Native Mistral-Small-4 FP8 checkpoints store scalar dense scales and
+#       per-expert scales that must be dequantized to BF16 on NPU, while
+#       ModelSlim W8A8 INT8 checkpoints (`--quantization ascend`) carry their own
+#       INT8 `.weight_scale` tensors and must bypass FP8 dequantization.
+#       Furthermore, CANN FIA V4 requires 512-rank physical MLA KV caches rather
+#       than Mistral-Small-4's semantic 256-rank latents (for both target and
+#       EAGLE draft layers to enable absorbed MLA and PD disaggregation).
+#    How:
+#       Guard FP8 dequantization with `quant_config is None`, align 256-rank MLA
+#       layers on both Mistral4 target and EAGLE draft models to a 512-rank
+#       physical KV cache, and expose the multimodal text-embedding helpers.
+#    Related PR (if no, explain why):
+#       No upstream PR yet registers Mistral-Small-4 in vLLM.
+#    Future Plan:
+#       Remove once native FP8 and 256-rank MLA KV kernels are supported on NPU.
