@@ -16,7 +16,7 @@ from tests.ut.quantization.conftest_quantization import (
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.quantization.method_adapters import AscendLinearMethod, validate_quantized_weight_reload
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
@@ -25,6 +25,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+from vllm_ascend.quantization.weight_reload import validate_quantized_weight_reload
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ASCEND_QUANTIZATION_METHOD
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 

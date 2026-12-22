@@ -125,7 +125,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.method_adapters import require_repacked_mxfp8_weights, validate_quantized_weight_reload
+from vllm_ascend.quantization.weight_reload import require_repacked_mxfp8_weights, validate_quantized_weight_reload
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -1668,29 +1668,44 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
+    @contextmanager
+    def _guard_weight_reload(self, *, is_checkpoint_format: bool, from_iterator: bool) -> Iterator[None]:
+        """Preflight checkpoint iterators or scope preservation rules to a disk reload."""
+        if not is_checkpoint_format:
+            yield
+            return
+
+        if from_iterator:
+            validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
+            yield
+            return
+
+        with ExitStack() as stack:
+            if self.model_config.sleep_preserve_parameter_names:
+                stack.enter_context(require_repacked_mxfp8_weights(self.get_model(), self.model_config))
+
+            # A runner may load an in-checkpoint draft before the target.
+            spec = self.speculative_config
+            draft_config = spec.draft_model_config if spec is not None else None
+            if (
+                draft_config is not None
+                and draft_config is not self.model_config
+                and draft_config.sleep_preserve_parameter_names
+            ):
+                draft = self.get_draft_model()
+                if draft is not None:
+                    stack.enter_context(require_repacked_mxfp8_weights(draft, draft_config))
+            yield
+
     def reload_weights(
         self,
         weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
-        with ExitStack() as stack:
-            if is_checkpoint_format and weights_iterator is not None:
-                validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
-            elif is_checkpoint_format:
-                if self.model_config.sleep_preserve_parameter_names:
-                    stack.enter_context(require_repacked_mxfp8_weights(self.get_model(), self.model_config))
-                # A runner may load an in-checkpoint draft before the target.
-                spec = self.speculative_config
-                draft_config = spec.draft_model_config if spec is not None else None
-                if (
-                    draft_config is not None
-                    and draft_config is not self.model_config
-                    and draft_config.sleep_preserve_parameter_names
-                ):
-                    draft = self.get_draft_model()
-                    if draft is not None:
-                        stack.enter_context(require_repacked_mxfp8_weights(draft, draft_config))
+        with self._guard_weight_reload(
+            is_checkpoint_format=is_checkpoint_format, from_iterator=weights_iterator is not None
+        ):
             self.model_runner.reload_weights(
                 weights_iterator=weights_iterator,
                 weights_path=weights_path,
