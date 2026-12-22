@@ -693,7 +693,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertTrue(get_ended.is_set())
         self.assertFalse(store.open_reads)
 
-    def test_failed_get_does_not_allow_incomplete_attention(self):
+    def test_failed_get_logs_and_reports_invalid_blocks(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()
         request = self.save_prefix(worker)
         request.load_spec = LoadSpec(0, 64, can_load=True)
@@ -704,11 +704,17 @@ class TestMooncakeHybrid(unittest.TestCase):
         meta.add_request(request)
         worker.prepare_layerwise_step(meta)
         worker.start_load_kv(meta)
-        with self.assertRaisesRegex(RuntimeError, "refusing incomplete"):
-            worker.wait_for_layer_load()
+        with self.assertLogs("vllm", level="ERROR") as logs:
+            for _ in range(worker.num_layers):
+                worker.wait_for_layer_load()
+                with attention_transfer_window():
+                    pass
+        self.assertIn("Incomplete KV/state at layer 0", " ".join(logs.output))
+        self.assertTrue(worker._layer_load_aborted.is_set())
         for job in jobs:
             job.join(timeout=2)
             self.assertFalse(job.is_alive())
+        self.assertFalse(errors)
         self.assertTrue(worker.get_block_ids_with_load_errors())
         self.assertFalse(store.open_reads)
 
