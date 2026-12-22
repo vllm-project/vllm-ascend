@@ -18,6 +18,7 @@ enable_custom_op()
 from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
     INT8_C8_SCALE_MIN,
     QSAInt8C8Spec,
+    QSAKVCacheFormat,
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
 )
@@ -30,7 +31,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio 
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import gather_qsa_rows, materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -225,3 +226,43 @@ def test_c8_fused_indexer_matches_standalone_store() -> None:
     standalone = torch.zeros_like(fused)
     store_qsa_c8_rows(standalone, torch.arange(groups, device="npu"), bf16.view(groups, 1, 128))
     torch.testing.assert_close(fused.cpu(), standalone.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("hnd", [True, False])
+@pytest.mark.parametrize("c8", [True, False])
+def test_sparse_qsa_gather(hnd, c8):
+    init_device_properties_triton()
+    rng = torch.Generator().manual_seed(42)
+    shape = (4, 2, 128, 256) if hnd else (4, 128, 2, 256)
+    dtype = torch.int8 if c8 else torch.bfloat16
+    # Slab pages have gaps. Keep them in the device views.
+    k, v = [
+        torch.randint(-127, 128, (4, 65536 + 32), generator=rng, dtype=dtype).npu()[:, :65536].view(shape)
+        for _ in range(2)
+    ]
+    ks = torch.rand(4, 272, generator=rng).npu()[:, :256].view(4, 2, 128, 1)
+    vs = torch.rand(2, 256, generator=rng).npu()
+    attn = SimpleNamespace(
+        kv_cache=(k, v, ks) if c8 else (k, v),
+        fa_v=SimpleNamespace(scale=vs),
+        qsa_kv_format=QSAKVCacheFormat.INT8_C8 if c8 else QSAKVCacheFormat.BF16,
+    )
+    slots = torch.tensor([[255, 256, 511, 512, -1], [129, 129, 128, 383, 384]])
+    valid = slots != 128
+    before = [t.cpu() for t in attn.kv_cache]
+    actual = gather_qsa_rows(attn, slots.npu(), valid.npu())
+    assert actual is not None
+    for i, result in enumerate(actual):
+        cache = before[i] if hnd else before[i].transpose(1, 2)
+        expected = torch.zeros(2, 5, 2, 256, dtype=torch.bfloat16)
+        for b, j in valid.nonzero().tolist():
+            page, token = divmod(slots[b, j].item(), 128)
+            if 0 <= page < 4:
+                row = cache[page, :, token].float()
+                if c8:
+                    row *= before[2][page, :, token] if i == 0 else vs.cpu()
+                expected[b, j] = row.bfloat16()
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    for original, current in zip(before, attn.kv_cache):
+        assert torch.equal(original, current.cpu())
+    assert gather_qsa_rows(attn, slots.npu()[:, ::2], valid.npu()[:, ::2]) is None

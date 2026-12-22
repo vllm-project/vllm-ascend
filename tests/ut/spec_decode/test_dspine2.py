@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Huawei Technologies Co., Ltd.
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -64,6 +66,36 @@ def test_upstream_qsa_mapping_reads_ascend_main_cache():
     torch.testing.assert_close(v[0, :2], -expected)
     assert not k[0, 2].any() and not k[1].any()
     assert not v[0, 2].any() and not v[1].any()
+
+
+@pytest.mark.skipif(not hasattr(upstream, "DSpine2Speculator"), reason="Requires vLLM DSpine2 support")
+@pytest.mark.parametrize("accepted", [True, False])
+def test_sparse_reader_dispatch(monkeypatch, accepted):
+    from vllm_ascend.worker.v2.spec_decode.dspine import speculator
+
+    worker = object.__new__(speculator.AscendDSpine2Speculator)
+    slots = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    valid = torch.tensor([True])
+    attn = SimpleNamespace(kv_cache=(torch.empty(2, 128, 1, 256),))
+    fused = Mock(return_value=(1, 2) if accepted else None)
+    indices = Mock(return_value=(3, 4, 5))
+    eager = Mock(return_value=(6, 7))
+    monkeypatch.setattr(speculator, "HAS_TRITON", True)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.qwen4_exp.union_cache", SimpleNamespace(gather_qsa_rows=fused)
+    )
+    monkeypatch.setattr(upstream, "qsa_page_indices", indices)
+    monkeypatch.setattr(speculator, "read_qsa_rows", eager)
+    result = worker._read_qsa_rows(attn, slots, valid)
+    fused.assert_called_once_with(attn, slots, valid)
+    if accepted:
+        assert result == (1, 2)
+        indices.assert_not_called()
+        eager.assert_not_called()
+    else:
+        assert result == (6, 7)
+        indices.assert_called_once_with(slots, valid, 2, 128)
+        eager.assert_called_once_with(attn, 3, 4, 5)
 
 
 def _row(token=0):

@@ -135,3 +135,32 @@ the compact table and an independently constructed table of distinct pages.
 The boundary tests exercise 65,536 logical tasks in sparse marking,
 history restoration and scatter. They check that the final selected group,
 history tile and current row are processed after padding.
+
+## Sparse QSA reads for DSpine2
+
+`gather_qsa_rows(attn, slots, valid)` reads verified target rows for the
+Qwen4 DSpine2 worker. The worker passes contiguous physical INT32 or INT64
+slots and a matching Boolean mask on the cache device. It excludes the
+reserved block and positions past each selection count. Negative and
+out-of-pool slots produce zeros even when marked valid.
+
+K and V have matching strides and 128-token NHD or HND pages with 256
+channels. Gaps between pages are supported. BF16 needs no scales. A2/A3
+INT8 C8 uses FP32 K scales in HND order and FP32 V scales per head and
+channel. The reader shares the Union C8 tile conversion and writes two new
+BF16 tensors of shape `[*slots.shape, heads, 256]`. It preserves order and
+duplicates and never writes the cache. It does not restore full pages or
+overlay current tokens.
+
+The wrapper returns `None` for unsupported strides or widths so the caller
+can use eager indexing. Invalid scale geometry raises before launch. The
+worker also uses eager reads without NPU Triton. Each program processes
+eight slots for one head per iteration. The grid is capped by vector core
+count. Layout, head count and quantization specialize the kernel. Slot
+count, pool size and page strides are runtime inputs. The eager worker does
+not capture graphs or register a separate warmup.
+
+Run `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py -k sparse_qsa_gather`
+on A2/A3. The test checks both layouts against a CPU FP32 reference,
+including non-dense page strides, a partial tile, invalid slots and repeated
+rows.

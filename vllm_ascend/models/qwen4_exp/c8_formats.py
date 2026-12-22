@@ -329,18 +329,15 @@ class QSAStaticInt8VParameters(torch.nn.Module):
             raise ValueError("Missing or invalid calibrated QSA INT8 V quantization parameters")
 
 
-def read_qsa_rows(
-    attn: torch.nn.Module, page: torch.Tensor, token: torch.Tensor, mask: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather selected BF16 or INT8 C8 rows as BF16 without restoring entire pages."""
+def qsa_row_scales(attn: torch.nn.Module) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Validate the QSA row reader contract for both eager and Triton paths."""
     fmt = layer_kv_format(attn)
     if fmt not in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8):
         raise NotImplementedError(f"QSA row reads only support BF16 and INT8 C8 QSA caches, got {fmt.value}.")
     key, value = attn.kv_cache[:2]
-    heads, layout = resolve_qsa_kv_layout(key)
-    if layout == "PA_BNBD":
-        key, value = key.transpose(1, 2), value.transpose(1, 2)
-    k, v = key[page, token], value[page, token]
+    heads, _ = resolve_qsa_kv_layout(key)
+    if key.shape != value.shape:
+        raise ValueError("QSA row gathering requires matching K/V shapes.")
     if fmt is QSAKVCacheFormat.INT8_C8:
         scale = getattr(getattr(attn, "fa_v", None), "scale", None)
         if not isinstance(scale, torch.Tensor) or scale.shape != (heads, key.shape[-1]):
@@ -349,10 +346,25 @@ def read_qsa_rows(
             raise ValueError("QSA row gathering requires INT8 K/V with dynamic K scales.")
         # C8 stores K scales in HND order independently of the KV layout.
         scales = _qsa_k_scale_view(attn.kv_cache[2], key.shape[0], heads)
+        return scales, scale
+    if key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 QSA K/V.")
+    return None, None
+
+
+def read_qsa_rows(
+    attn: torch.nn.Module, page: torch.Tensor, token: torch.Tensor, mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather selected BF16 or INT8 C8 rows as BF16 without restoring entire pages."""
+    scales, scale = qsa_row_scales(attn)
+    key, value = attn.kv_cache[:2]
+    _, layout = resolve_qsa_kv_layout(key)
+    if layout == "PA_BNBD":
+        key, value = key.transpose(1, 2), value.transpose(1, 2)
+    k, v = key[page, token], value[page, token]
+    if scales is not None and scale is not None:
         k = (k * scales.transpose(1, 2)[page, token]).bfloat16()
         v = (v * scale.float()).bfloat16()
-    elif key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
-        raise ValueError("Expected BF16 QSA K/V.")
     return k.masked_fill_(mask, 0), v.masked_fill_(mask, 0)
 
 
@@ -415,6 +427,7 @@ __all__ = [
     "is_qsa_kv_cache_layer_skipped",
     "layer_kv_format",
     "qsa_int8_c8_indexer_cache_views",
+    "qsa_row_scales",
     "quantize_qsa_rows",
     "quantize_qsa_values",
     "read_qsa_rows",
