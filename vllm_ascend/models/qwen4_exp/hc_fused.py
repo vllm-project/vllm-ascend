@@ -116,6 +116,14 @@ class AscendTextGatedResidual(GatedResidual):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        hidden = int(self.config.hidden_size)
+        if not (256 <= hidden <= 4096 and hidden % 256 == 0):
+            self._textgr_enabled = False
+            logger.warning_once(
+                "CANN TextGatedResidual requires hidden_size in [256, 4096] "
+                "and divisible by 256, got %d; falling back to upstream HC.",
+                hidden,
+            )
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -137,6 +145,15 @@ class AscendTextGatedResidual(GatedResidual):
     def prepare_textgr_weights(self) -> None:
         """Prepare immutable inference views after normal checkpoint loading."""
         if not getattr(self, "_textgr_enabled", True):
+            return
+        hidden = int(self.config.hidden_size)
+        if not (256 <= hidden <= 4096 and hidden % 256 == 0):
+            self._textgr_enabled = False
+            logger.warning_once(
+                "CANN TextGatedResidual requires hidden_size in [256, 4096] "
+                "and divisible by 256, got %d; falling back to upstream HC.",
+                hidden,
+            )
             return
 
         # Keep the upstream implementation available when the optional CANN

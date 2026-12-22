@@ -245,6 +245,16 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
 
 
 QUANT_MODEL_PREFIX_MAPPINGS = {
+    "qwen4_exp": {
+        # Multimodal Qwen4Exp checkpoints keep the text and vision quantization
+        # keys in the original HF namespace (``model.*`` / ``model.visual.*`` /
+        # ``lm_head.*``), while the vLLM wrapper nests text under
+        # ``language_model`` and the vision tower under ``visual``.
+        "language_model.model.": "model.",
+        "language_model.lm_head.": "lm_head.",
+        "language_model.lm_head": "lm_head",
+        "visual.": "model.visual.",
+    },
     "deepseek_v4": {
         # Multimodal checkpoints keep the text-backbone quantization keys in
         # the original causal-LM namespace (``model.*`` / ``lm_head.*``),
@@ -804,7 +814,21 @@ class AscendModelSlimConfig(QuantizationConfig):
                 orig_to_new_prefix=prefix_mapping or {},
                 orig_to_new_substr=substr_mapping or {},
             )
-            prefix = hf_to_vllm_mapper._map_name(prefix)
+            mapped_prefix = hf_to_vllm_mapper._map_name(prefix)
+            if (
+                model_type == "qwen4_exp"
+                and mapped_prefix != prefix
+                and not self._has_quant_weight(mapped_prefix)
+                and self._has_quant_weight(prefix)
+            ):
+                # vLLM's apply_vllm_mapper() rewrites the multimodal Qwen4Exp
+                # vision keys with Qwen3VL's hf_to_vllm_mapper
+                # (``model.visual.*`` -> ``visual.*``) before the quant
+                # lookup, so the HF-namespace mapping in
+                # QUANT_MODEL_PREFIX_MAPPINGS misses.  Prefer the
+                # runtime-namespace key that is actually present.
+                mapped_prefix = prefix
+            prefix = mapped_prefix
 
         if model_type in ("glm5_next", "glm5_next_text"):
             candidate = None

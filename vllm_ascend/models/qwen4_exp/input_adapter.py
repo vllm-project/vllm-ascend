@@ -460,6 +460,10 @@ class Qwen4ExpPreparedInputAdapter:
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
         head_dim = int(layer.indexer.index_head_dim)
+        if head_dim != 128:
+            # LightningIndexerV2 metadata is fixed at head_dim=128. The
+            # vectorized QSA-256 selector consumes the shared QSA metadata.
+            return
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")

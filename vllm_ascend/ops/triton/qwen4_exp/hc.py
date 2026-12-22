@@ -141,6 +141,8 @@ def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
         raise ValueError("HC stream count must be positive")
     rows, dim = x.shape
     dim = int(dim)
+    if dim > 8192:
+        return F.silu(x.float() / hc_count).to(x.dtype)
     block_size = triton.next_power_of_2(dim)
     output = x.new_empty(x.shape)
     if rows:
@@ -1057,7 +1059,15 @@ def _hc_combine_norm_impl(
         )
     elif rows and group_dim:
         launch_options = {"enable_fp_fusion": False} if final_injection else {}
-        streams = hc_count if rows >= _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS and norm_weight_numel != group_dim else 1
+        # Wide group rows exceed the unified buffer when multiple HC streams
+        # share one program (e.g. group_dim=5120). Keep one stream per program.
+        streams = (
+            hc_count
+            if rows >= _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS
+            and norm_weight_numel != group_dim
+            and group_dim <= 2048
+            else 1
+        )
         _hc_combine_norm_kernel[(rows * (hc_count // streams),)](
             residual,
             block_output,

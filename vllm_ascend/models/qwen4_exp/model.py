@@ -464,6 +464,24 @@ class AscendQwen4ExpForConditionalGeneration(
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.language_model_only:
+            return super().load_weights(weights)
+
+        legacy_text_prefixes = (
+            "model.layers.",
+            "model.embed_tokens.",
+            "model.hyper_connection_mixer.",
+        )
+
+        def remap_legacy_text_weights():
+            for name, weight in weights:
+                if name.startswith(legacy_text_prefixes):
+                    name = "model.language_model." + name.removeprefix("model.")
+                yield name, weight
+
+        return super().load_weights(remap_legacy_text_weights())
+
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:

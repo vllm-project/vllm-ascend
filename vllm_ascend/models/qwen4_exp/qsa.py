@@ -1078,6 +1078,26 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 main_slot_mapping=main_slot_mapping,
                 main_source_row_map=main_source_row_map,
             )
+        if int(self.index_head_dim) != 128:
+            from .qsa_select_256 import qsa_select_paged_tokens_256
+
+            logger.info_once(
+                "QSA indexer head_dim=%d unsupported by LightningIndexerV2; "
+                "using the vectorized QSA-256 selector (graph-safe decode).",
+                int(self.index_head_dim),
+            )
+            # qsa_select_256 consumes the metadata schedule directly and does
+            # not accept the QLI read-block-table hint.
+            kwargs.pop("read_block_table", None)
+            return qsa_select_paged_tokens_256(
+                query,
+                keys,
+                metadata,
+                self.token_topk,
+                self.compress_ratio,
+                out,
+                **kwargs,
+            )
         selected = qsa_select_paged_tokens_lightning_v2(
             query, keys, metadata, self.token_topk, self.compress_ratio, out, **kwargs
         )
