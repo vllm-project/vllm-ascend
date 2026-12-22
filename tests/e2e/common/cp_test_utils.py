@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Shared checks for context-parallel tests with a live runner."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from threading import Condition
+from typing import TYPE_CHECKING, Literal
+
+import regex as re
+import requests
+from prometheus_client.parser import text_string_to_metric_families
+from vllm import SamplingParams
+from vllm.inputs import TokensPrompt
+from vllm.v1.metrics.loggers import AggregateStatLoggerBase
+
+from tests.e2e.pull_request.kv_pool_watch import assert_hit_tokens, assert_no_hit, build_pool_prompts, snapshot_metrics
+
+if TYPE_CHECKING:
+    from tests.e2e.conftest import VllmRunner
+
+
+def run_cp_accuracy(
+    runner: VllmRunner,
+    *,
+    prompts: Sequence[str],
+    max_tokens: int,
+    expected: Sequence[Sequence[str]] | Literal["capture"],
+    output_prefix_tokens: int | None = None,
+) -> tuple[str, ...]:
+    """Check one whole batch against any one golden set, or capture it for a paired run."""
+    assert prompts
+    if output_prefix_tokens is not None:
+        assert 0 < output_prefix_tokens <= max_tokens
+        tokenizer = runner.model.get_tokenizer()
+
+    # These IDs contain only the completion. Keep the full generation window for speculation.
+    generated = runner.generate_greedy_logprobs(list(prompts), max_tokens, num_logprobs=None)
+    outputs = []
+    for prompt, (token_ids, text, _) in zip(prompts, generated, strict=True):
+        assert token_ids, f"No tokens generated for prompt {len(outputs)}"
+        if output_prefix_tokens is not None:
+            text = tokenizer.decode(
+                token_ids[:output_prefix_tokens], skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
+        assert text.strip(), f"Empty completion for prompt {len(outputs)}"
+        outputs.append((prompt + text).strip())
+
+    batch = tuple(outputs)
+    if expected != "capture":
+        goldens = [tuple(text.strip() for text in group) for group in expected]
+        assert batch in goldens, f"Expected one of {goldens!r}, got {batch!r}"
+    return batch
+
+
+class _WorkloadStats(AggregateStatLoggerBase):
+    """Observe only the functional batch, after the golden run warmed up the engine."""
+
+    def __init__(self, max_short: int, long_tokens: int) -> None:
+        self.max_short = max_short
+        self.long_tokens = long_tokens
+        self.mixed = False
+        self.padded_decode = False
+        self.piecewise = False
+
+    def log_engine_initialized(self) -> None:
+        pass
+
+    def record(self, scheduler_stats, iteration_stats, **kwargs) -> None:
+        if scheduler_stats is None:
+            return
+        for step in scheduler_stats.iteration_records:
+            workload = step.scheduled_workload
+            if step.num_ctx_requests == 1 and step.num_generation_tokens > 0 and workload is not None:
+                # With one prefill, its end position identifies the long request and excludes its final chunk.
+                end = workload.sum_prefill_kv_tokens + step.num_ctx_tokens
+                self.mixed |= step.num_ctx_tokens > 0 and self.max_short < end < self.long_tokens
+        graph = scheduler_stats.cudagraph_stats
+        if graph is not None:
+            self.piecewise |= graph.runtime_mode == "PIECEWISE"
+            self.padded_decode |= (
+                graph.runtime_mode == "FULL" and graph.num_unpadded_tokens == 3 and graph.num_paddings > 0
+            )
+
+
+class _CPWorkload:
+    def __init__(self, runner: VllmRunner, virtual_block_size: int) -> None:
+        self.model = runner.model
+        self.sampling = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+        self.virtual_block_size = virtual_block_size
+        self.long, self.unrelated = build_pool_prompts(2085)
+        # The first 64 tokens give a near-tie at decode step 5 even without CP.
+        self.short, self.medium = self.long[:23], self.unrelated[1:65]
+
+    def _generate(self, *prompts: list[int], cached: int = 0, salt: str = "workload") -> list[list[int]]:
+        inputs = [TokensPrompt(prompt_token_ids=ids, cache_salt=salt) for ids in prompts]
+        results = self.model.generate(inputs, self.sampling, use_tqdm=False)
+        tokens = []
+        for ids, result in zip(prompts, results, strict=True):
+            assert result.prompt_token_ids == ids
+            assert result.num_cached_tokens == cached, (len(ids), result.num_cached_tokens, cached)
+            generated = list(result.outputs[0].token_ids)
+            assert len(generated) == self.sampling.max_tokens
+            tokens.append(generated)
+        return tokens
+
+    def check_mixed_scheduling(self, *, piecewise: bool) -> list[list[int]]:
+        stats = _WorkloadStats(max_short=len(self.medium), long_tokens=len(self.long))
+        loggers = self.model.llm_engine.logger_manager.stat_loggers
+        loggers.append(stats)
+        try:
+            mixed = self._generate(self.short, self.medium, self.long)
+        finally:
+            loggers.remove(stats)
+        assert stats.mixed, "No iteration mixed unfinished long prefill with decode"
+        assert stats.padded_decode, "No FULL graph padded a three-request decode batch"
+        if piecewise:
+            assert stats.piecewise, "No PIECEWISE graph used during prefill"
+        return mixed
+
+    def check_batch_consistency(self, mixed: list[list[int]]) -> list[list[int]]:
+        """Compare mixed and block-boundary batches with cold single requests."""
+        block = self.virtual_block_size
+        # Keep the first blocks distinct so each boundary request starts cold.
+        sizes = (block - 1, block, block + 1)
+        edges = [[100 + i, *self.long[1:size]] for i, size in enumerate(sizes)]
+        boundary = self._generate(*edges)
+        short_out, medium_out, long_out = mixed
+        prompts = [self.short, self.medium, *edges]
+        for ids, expected in zip(prompts, [short_out, medium_out, *boundary], strict=True):
+            assert self._generate(ids, salt="single") == [expected], f"Batch mismatch at {len(ids)} tokens"
+
+        # Keep the shared prefix cold for the changed-tail reference below.
+        long_reference = self._generate(self.long, salt="long-cold")
+        assert long_reference == [long_out], f"Batch mismatch at {len(self.long)} tokens"
+        return long_reference
+
+    def check_cache_reuse(self, long_reference: list[list[int]], *, use_pool: bool) -> None:
+        model = self.model
+        block = self.virtual_block_size
+        aligned = len(self.long) // block * block
+        changed = self.long[:aligned] + self.unrelated[aligned:]
+        changed_reference = self._generate(changed, salt="single")
+
+        before = snapshot_metrics(model)
+        assert self._generate(self.long, cached=aligned) == long_reference
+        assert self._generate(changed, cached=aligned) == changed_reference
+        assert_no_hit(before, snapshot_metrics(model), tag="local APC")
+
+        if use_pool:
+            reset = model.reset_prefix_cache(reset_running_requests=True, reset_connector=False)
+            assert reset, "Local APC reset failed"
+            before = snapshot_metrics(model)
+            assert self._generate(self.long, cached=aligned) == long_reference
+            after = snapshot_metrics(model)
+            assert_hit_tokens(before, after, expected=aligned, tag="CP pool")
+            assert after.load_keys > before.load_keys, "No AscendStore backend reads after local APC reset"
+
+        before = snapshot_metrics(model)
+        self._generate(self.unrelated)
+        assert_no_hit(before, snapshot_metrics(model), tag="unrelated prefix")
+
+
+def run_cp_workload(runner: VllmRunner, *, virtual_block_size: int, use_pool: bool, piecewise: bool) -> None:
+    """Exercise mixed scheduling, virtual block boundaries and cache reuse on one engine."""
+    workload = _CPWorkload(runner, virtual_block_size)
+    mixed = workload.check_mixed_scheduling(piecewise=piecewise)
+    long_reference = workload.check_batch_consistency(mixed)
+    workload.check_cache_reuse(long_reference, use_pool=use_pool)
+
+
+def _prompt_sources(url: str) -> dict[str, int]:
+    response = requests.get(f"{url}/metrics", timeout=30)
+    response.raise_for_status()
+    counts = {
+        sample.labels["source"]: int(sample.value)
+        for family in text_string_to_metric_families(response.text)
+        for sample in family.samples
+        if sample.name == "vllm:prompt_tokens_by_source_total"
+    }
+    assert {"local_compute", "local_cache_hit", "external_kv_transfer"} <= counts.keys(), counts
+    return counts
+
+
+class MooncakeReads:
+    """Correlate single-prompt completions with successful READs on the D workers."""
+
+    # The engine appends the prompt index and an optional random suffix to the completion ID.
+    _read = re.compile(
+        r"KV cache transfer for requests \['(cmpl-[^']+)-0(?:-[0-9a-f]{8})?'\] took .*?"
+        r"\((\d+) ranges, (\d+) bytes\)\. local_ip \S+ local_device_id (\d+)\b"
+    )
+
+    def __init__(self, dcp_size: int, interleave: int) -> None:
+        self.dcp_size = dcp_size
+        self.interleave = interleave
+        self._ranks: dict[str, set[int]] = {}
+        self._ready = Condition()
+
+    def record(self, line: str) -> None:
+        match = self._read.search(line)
+        if not match:
+            return
+        request_id, ranges, size, rank = match.groups()
+        if int(ranges) > 0 and int(size) > 0:
+            with self._ready:
+                self._ranks.setdefault(request_id, set()).add(int(rank))
+                self._ready.notify_all()
+
+    def check_transfer(
+        self,
+        request_id: str,
+        before: dict[str, int],
+        after: dict[str, int],
+        prompt_tokens: int,
+        *,
+        warm: bool,
+        timeout: float = 10,
+    ) -> None:
+        local = after["local_cache_hit"] - before["local_cache_hit"]
+        remote = after["external_kv_transfer"] - before["external_kv_transfer"]
+        computed = after["local_compute"] - before["local_compute"]
+        assert local > 0 if warm else local == 0, f"Unexpected D cache hits: {warm=}, {local=}"
+        assert remote > 0 and 0 <= computed <= 1, f"D transfer or recompute mismatch: {remote=}, {computed=}"
+        assert local + remote + computed == prompt_tokens, (local, remote, computed, prompt_tokens)
+
+        # D replays the last token. Only shards owning tokens in [local, prompt_tokens - 1) need a READ.
+        first = local // self.interleave
+        last = (prompt_tokens - 2) // self.interleave
+        expected = {block % self.dcp_size for block in range(first, last + 1)}
+        with self._ready:
+            received = self._ranks.setdefault(request_id, set())
+            assert expected and self._ready.wait_for(lambda: expected <= received, timeout), (
+                f"Missing Mooncake READ for {request_id}: {expected=}, {received=}"
+            )
+
+
+def run_cp_pd(
+    model: str,
+    p_url: str,
+    d_url: str,
+    *,
+    reads: MooncakeReads,
+    golden_prompts: Sequence[str],
+    expected: Sequence[str],
+    transfer_prompts: Sequence[str],
+    max_tokens: int,
+) -> None:
+    """Check a whole golden batch on D, then compare individual direct and PD requests."""
+
+    def complete(url: str, prompt: str | Sequence[str], **kwargs):
+        response = requests.post(
+            f"{url}/v1/completions",
+            json={"model": model, "prompt": prompt, "temperature": 0, "max_tokens": max_tokens, **kwargs},
+            timeout=180,
+        )
+        assert response.ok, f"{url}: HTTP {response.status_code}: {response.text}"
+        return response.json()
+
+    def checked_text(result: dict) -> str:
+        assert result["usage"]["completion_tokens"] == max_tokens, result["usage"]
+        text = result["choices"][0]["text"]
+        assert text.strip(), "Empty completion"
+        return text
+
+    before = _prompt_sources(d_url)
+    # Keep the calibrated batch, single-request references and cold transfers in separate caches.
+    choices = complete(d_url, golden_prompts, cache_salt="golden")["choices"]
+    batch = [(p + c["text"]).strip() for p, c in zip(golden_prompts, choices, strict=True)]
+    assert batch == [s.strip() for s in expected]
+
+    references = [checked_text(complete(d_url, prompt, cache_salt="reference")) for prompt in transfer_prompts]
+    direct = _prompt_sources(d_url)
+    assert direct["external_kv_transfer"] == before["external_kv_transfer"], "Direct D used remote KV"
+
+    def transfer(prompt: str, reference: str, *, warm: bool) -> None:
+        before = _prompt_sources(d_url)
+        prefill = complete(p_url, prompt, max_tokens=1, kv_transfer_params={"do_remote_decode": True})
+        params = prefill.get("kv_transfer_params")
+        assert params and params.get("do_remote_prefill") and any(params.get("remote_block_ids", [])), prefill
+        decoded = complete(d_url, prompt, kv_transfer_params=params)
+        assert checked_text(decoded) == reference
+        reads.check_transfer(
+            decoded["id"], before, _prompt_sources(d_url), prefill["usage"]["prompt_tokens"], warm=warm
+        )
+
+    for prompt, reference in zip(transfer_prompts, references, strict=True):
+        transfer(prompt, reference, warm=False)
+    # The final prompt spans a complete DCP block and an unaligned tail.
+    p_before = _prompt_sources(p_url)
+    transfer(transfer_prompts[-1], references[-1], warm=True)
+    assert _prompt_sources(p_url)["local_cache_hit"] > p_before["local_cache_hit"], "No APC hit on P"
