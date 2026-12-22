@@ -1,0 +1,8 @@
+pr: 23430
+entries:
+  - category: feature
+    text: >-
+      BF16 Qwen MoE rollout workers can now reload full checkpoints in place
+      over HCCL or NPU IPC with fused MC2 or BF16-capable MegaMoE.
+      Set `VLLM_RELOAD_MODE=direct`, enable `rl_config.enabled`, and set
+      `enable_fused_mc2` to 1 for fused MC2 or 2 for MegaMoE.

@@ -126,7 +126,19 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
 
         # Keep expert-aware loaders attached for later online weight updates.
-        enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        config = get_ascend_config()
+        enable_fused_mc2 = config.enable_fused_mc2
+        if (
+            enable_fused_mc2
+            and hasattr(layer.w13_weight, "_ckpt")
+            and config.rl_config.enabled
+            and getattr(get_current_vllm_config().weight_transfer_config, "backend", None) in ("hccl", "npu_ipc")
+        ):
+            from vllm_ascend.model_loader.fused_expert_reload import process_fused_expert_weights
+
+            process_fused_expert_weights(layer, self._maybe_pad_weight)
+            return
+
         # TODO: Revisit how this check is structured. For example, decide whether to
         # reuse storage in the same place that chooses the expert weight format.
         for name in ("w13_weight", "w2_weight"):
