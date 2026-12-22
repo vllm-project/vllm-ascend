@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -59,22 +59,18 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     assert scheduler.call_count == 2 and sync.call_count == 4
 
 
-def test_fa3_warms_tp_once_across_scheduler_specs(fa3, monkeypatch):
-    group = NS(world_size=2, device_group=object(), device_communicator=NS())
-    ns = fa3._initialize_fa3_scheduler.__globals__
-    monkeypatch.setitem(ns, "get_tp_group", lambda: group)
-    monkeypatch.setitem(ns, "torch", Mock())
-    monkeypatch.setitem(ns, "logger", Mock())
+def test_fa3_warms_tp_once_per_communicator(fa3):
+    fa3.torch, fa3.logger = Mock(), Mock()
     device = NS(index=0)
+    group = NS(world_size=2, device_group="tp", device_communicator=NS())
+    fa3.get_tp_group = lambda: group
     for heads in (32, 16):
         specs = {(heads, 4, 128, torch.bfloat16, 0.1, 0.0, None)}
         fa3._initialize_fa3_scheduler(device, specs, 128)
-    fa3.dist.barrier.assert_called_once_with(group=group.device_group, device_ids=[0])
 
-    group.device_group, group.device_communicator = object(), NS()
+    group.device_group, group.device_communicator = "restored", NS()
     fa3._initialize_fa3_scheduler(device, specs, 128)
-    assert fa3.dist.barrier.call_count == 2
-    fa3.dist.barrier.assert_called_with(group=group.device_group, device_ids=[0])
+    assert fa3.dist.barrier.call_args_list == [call(group="tp", device_ids=[0]), call(group="restored", device_ids=[0])]
 
 
 def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
