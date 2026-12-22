@@ -1,0 +1,4 @@
+pr: 27762
+entries:
+  - category: bugfix
+    text: Fixed a HiSparse startup failure on A3 and A5 with Triton Ascend versions that report `launch expects 16 arguments, got 47` during warmup.
