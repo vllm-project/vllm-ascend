@@ -479,6 +479,102 @@ def test_multi_step_decode_forwards_explicit_speculative_steps(kwarg_form):
     parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
 
 
+@pytest.fixture
+def compact_mtp_speculator():
+    spec = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    spec.last_token_indices = torch.tensor([5, 8, 0, 0])
+    spec.model = SimpleNamespace(model=SimpleNamespace(prefill_rows=spec.last_token_indices, active_prefill_rows=None))
+    parallel = SimpleNamespace(
+        tensor_parallel_size=4,
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=False,
+        enable_eplb=False,
+        use_sequence_parallel_moe=False,
+    )
+    spec.vllm_config = SimpleNamespace(parallel_config=parallel, lora_config=None)
+    spec.pcp_manager = None
+    spec.draft_attn_layer_names = {"draft"}
+    spec._lmhead_pad_size_context = MagicMock(side_effect=lambda **kwargs: nullcontext())
+    spec.input_buffers = SimpleNamespace(positions=torch.arange(24) + 10)
+    spec.idx_mapping = torch.arange(4)
+    spec.temperature = spec.seeds = spec.current_draft_step = spec.draft_logits = None
+    spec.draft_tokens = torch.zeros((4, 5), dtype=torch.long)
+    spec.hidden_states = torch.zeros((24, 2))
+    spec.sample_src_positions = torch.zeros(4, dtype=torch.long)
+    return spec
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+@pytest.mark.parametrize("num_reqs", [1, 4])
+def test_mtp_compact_prefill(compact_mtp_speculator, mode, num_reqs):
+    spec = compact_mtp_speculator
+    num_tokens = 6 * num_reqs
+    rows = spec.last_token_indices[:num_reqs]
+    expected_positions = spec.input_buffers.positions[rows]
+    full = torch.arange(num_tokens * 2, dtype=torch.float32).reshape(num_tokens, 2)
+
+    def run_model(tokens, metadata, slots, across_dp, graph_mode, mm_inputs):
+        assert tokens == num_tokens and metadata == {"draft": 1} and graph_mode == mode
+        selected = spec.model.model.active_prefill_rows
+        assert selected.data_ptr() == rows.data_ptr()
+        return full[selected], full[selected] + 1
+
+    spec._run_model = run_model
+    spec.sample_draft = MagicMock(return_value=torch.arange(num_reqs) + 1)
+    spec._prefill(num_reqs, num_tokens, {"draft": 1, "target": 2}, None, None, mode)
+    assert spec.model.model.active_prefill_rows is None
+    torch.testing.assert_close(spec.sample_draft.call_args.args[0], full[rows])
+    torch.testing.assert_close(spec.sample_draft.call_args.args[1], expected_positions + 1)
+    torch.testing.assert_close(spec.input_buffers.positions[:num_reqs], expected_positions)
+    torch.testing.assert_close(spec.sample_src_positions[:num_reqs], expected_positions + 1)
+    torch.testing.assert_close(spec.draft_tokens[:num_reqs, 0], torch.arange(num_reqs) + 1)
+    torch.testing.assert_close(spec.hidden_states[:num_reqs], full[rows] + 1)
+
+
+def test_mtp_compact_prefill_clears_rows_on_error(compact_mtp_speculator):
+    spec = compact_mtp_speculator
+    spec._run_model = MagicMock(side_effect=RuntimeError("draft failed"))
+    with pytest.raises(RuntimeError, match="draft failed"):
+        spec._prefill(4, 24, None, None, None)
+    assert spec.model.model.active_prefill_rows is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "data_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+        "enable_expert_parallel",
+        "use_sequence_parallel_moe",
+        "enable_eplb",
+        "skip",
+        "piecewise",
+        "unbound",
+        "other_model",
+        "single_row",
+    ],
+)
+def test_mtp_compact_prefill_fallback(compact_mtp_speculator, case):
+    spec = compact_mtp_speculator
+    if case.endswith("_size"):
+        setattr(spec.vllm_config.parallel_config, case, 2)
+    elif case.startswith(("enable_", "use_")):
+        setattr(spec.vllm_config.parallel_config, case, True)
+    elif case == "unbound":
+        spec.model.model.prefill_rows = None
+    elif case == "other_model":
+        spec.model.model = SimpleNamespace()
+    mode = CUDAGraphMode.PIECEWISE if case == "piecewise" else CUDAGraphMode.FULL
+    with patch.object(TargetDependentARSpeculator, "_prefill") as parent:
+        spec._prefill(4, 4 if case == "single_row" else 24, None, None, None, mode, skip_sample=case == "skip")
+    parent.assert_called_once()
+
+
 def test_prefill_filters_target_only_metadata():
     """Test filtering target-only metadata during prefill."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)

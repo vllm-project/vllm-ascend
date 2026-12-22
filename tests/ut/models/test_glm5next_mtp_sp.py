@@ -46,13 +46,11 @@ class _MoE(nn.Module):
 
     def forward(self, x, already_sequence_parallel=False):
         self.already_sequence_parallel = already_sequence_parallel
+        self.num_rows = x.shape[0]
         return x * 0.5
 
 
-@pytest.mark.parametrize("use_sp", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 3, 4])
-@pytest.mark.parametrize("rank", range(TP_SIZE))
-def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, rank):
+def _make_predictor_layer(monkeypatch, use_sp):
     monkeypatch.setattr(model_module, "Glm5NextMLAAttention", _Attention)
     monkeypatch.setattr(model_module, "Glm5NextMoE", _MoE)
     monkeypatch.setattr(model_module, "RMSNorm", _Norm)
@@ -90,6 +88,46 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
     predictor.shared_head.norm = _Norm()
     # Isolate the unrelated fused input normalization kernel.
     monkeypatch.setattr(mtp_module, "fused_eh_norm", lambda p, e, h, *args: e + h)
+    return predictor
+
+
+def test_mtp_post_attention_rows_match_full_forward(monkeypatch):
+    layer = _make_predictor_layer(monkeypatch, use_sp=False)
+    predictor = mtp_module.Glm5NextMultiTokenPredictor.__new__(mtp_module.Glm5NextMultiTokenPredictor)
+    nn.Module.__init__(predictor)
+    predictor._mtp_layers = [layer]
+    predictor.num_mtp_layers = 1
+    predictor.active_prefill_rows = None
+    positions = torch.arange(24)
+    hidden = torch.randn(24, HIDDEN_SIZE)
+    embeds = torch.randn_like(hidden)
+    rows = torch.zeros(4, dtype=torch.long)
+    predictor.set_prefill_rows(rows)
+    full, _ = predictor(positions, positions, hidden, embeds)
+    assert layer.mtp_block.mlp.num_rows == 24
+
+    # A capture with zero indices, then different acceptance lengths and
+    # padding on the same buffer. Row zero may also be a real request.
+    predictor.active_prefill_rows = predictor.prefill_rows[:4]
+    for indices in ([0, 0, 0, 0], [5, 11, 17, 23], [0, 9, 13, 20], [3, 7, 0, 0]):
+        rows.copy_(torch.tensor(indices))
+        logits_hidden, feedback = predictor(positions, positions, hidden, embeds)
+        assert layer.mtp_block.self_attn.hidden_states.shape[0] == 24
+        assert layer.mtp_block.mlp.num_rows == 4
+        torch.testing.assert_close(logits_hidden, full[rows])
+        torch.testing.assert_close(feedback, full[rows])
+
+    predictor.active_prefill_rows = None
+    restored, _ = predictor(positions, positions, hidden, embeds)
+    torch.testing.assert_close(restored, full)
+
+
+@pytest.mark.parametrize("use_sp", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 3, 4])
+@pytest.mark.parametrize("rank", range(TP_SIZE))
+def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, rank):
+    predictor = _make_predictor_layer(monkeypatch, use_sp)
+    decoder = predictor.mtp_block
 
     collectives: list[str] = []
 

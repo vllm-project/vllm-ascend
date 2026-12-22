@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -30,6 +31,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     model_capture_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.mtp_step0 import MTPStep0Diagnostics
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 if TYPE_CHECKING:
@@ -51,6 +53,8 @@ def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CU
 
 class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraphManager):
     """ACL graph manager for autoregressive speculative decoding."""
+
+    _step0: MTPStep0Diagnostics | None = None
 
     def __init__(
         self,
@@ -139,6 +143,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         forwards ``pcp_manager`` to ``prepare_inputs_to_capture``.
         """
 
+        if self.is_draft_model_prefill:
+            self._step0 = MTPStep0Diagnostics.for_prefill(self.speculator)
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
             if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
                 super().capture(
@@ -177,9 +183,14 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     pcp_manager=pcp_manager,
                 )
                 if self.is_draft_model_prefill:
-                    return lambda cg_mode: forward_fn(
-                        num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
-                    )
+
+                    def prefill(cg_mode):
+                        args = (num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode)
+                        if self._step0 is not None and cg_mode == CUDAGraphMode.FULL:
+                            return self._step0.capture(desc, partial(forward_fn, *args))
+                        return forward_fn(*args)
+
+                    return prefill
                 seq_lens_cpu_upper_bound = input_buffers.seq_lens_cpu[:num_reqs]
                 # The parent now passes FULL while recording a full graph.
                 # Record the draft steps directly; FULL on this descriptor
@@ -202,6 +213,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
+        if self._step0 is not None and not self.speculator._eplb_dummy_run:
+            return self._step0.replay(desc, self.speculator.input_batch, self._replay_graph)
+        return self._replay_graph(desc)
+
+    def _replay_graph(self, desc: BatchExecutionDescriptor):
         logger.info_once(
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
