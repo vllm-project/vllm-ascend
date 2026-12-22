@@ -48,7 +48,6 @@ from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 
 _prepare_commit_maps = prepare_commit_maps
-_commit_ascend_maps_for_layer = commit_ascend_maps_for_layer
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
