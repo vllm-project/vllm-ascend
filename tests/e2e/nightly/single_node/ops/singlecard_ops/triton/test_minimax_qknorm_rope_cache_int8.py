@@ -327,9 +327,22 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 tiled prepare")
-@pytest.mark.parametrize("dtype,minimum,tile", [(torch.int8, 1536, 16), (torch.bfloat16, 4096, 32)])
+@pytest.mark.parametrize("dtype,minimum,tile", [(torch.int8, 1280, 16), (torch.bfloat16, 3584, 32)])
 @pytest.mark.parametrize(
-    "case", ["below", "at", "above", "partial", "cross_page", "invalid", "decode_cp", "decode_pad", "decode_tail"]
+    "case",
+    [
+        "below",
+        "at",
+        "above",
+        "partial",
+        "cross_page",
+        "invalid",
+        "decode_short",
+        "decode_at",
+        "decode_cp",
+        "decode_pad",
+        "decode_tail",
+    ],
 )
 def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
     """Check the actual dispatch and all outputs against the original kernel."""
@@ -344,6 +357,8 @@ def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
         "partial": minimum + 1,
         "cross_page": 13312,
         "invalid": 16384,
+        "decode_short": 24,
+        "decode_at": 32,
         "decode_cp": 256,
         "decode_pad": 88,
         "decode_tail": 87,
@@ -410,6 +425,7 @@ def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
             1,
             index_heads,
             EPS,
+            has_prefill=not decode,
             tile_prefill=tiled and not decode,
             tile_decode=tiled and decode,
             **scales,
@@ -418,15 +434,18 @@ def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
 
     baseline = launch(False)
     launches = []
-    kernel = op._minimax_decode_tile if decode else op._prefill_kv
+    kernel = op._minimax_qknorm_rope_cache_kernel
     run = kernel.run
 
     def record(*args, **kwargs):
-        launches.append(True)
+        launches.append((kwargs["Q_ROWS"], kwargs["ROWS"]))
         return run(*args, **kwargs)
 
     monkeypatch.setattr(kernel, "run", record)
     for actual, expected in zip(launch(True), baseline, strict=True):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert len(launches) == int(case not in ("below", "partial", "decode_tail"))
+    expected_tile = (4, 4 if decode else tile)
+    if case in ("below", "partial", "decode_short", "decode_tail"):
+        expected_tile = (1, 1)
+    assert launches == [expected_tile]
     torch.testing.assert_close(packed, original, atol=0, rtol=0)

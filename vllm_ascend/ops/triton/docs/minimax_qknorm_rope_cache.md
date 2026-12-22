@@ -39,72 +39,61 @@ both outputs and all cache bytes against native quantization and scatter.
   page offsets. It uses the same scales, ties-to-even rules and negative
   slot handling as the fused writer. Pure decode keeps the one-kernel path.
 - **Algorithm flow**:
-  1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
+  1. The grid uses `min(num_tokens // Q_ROWS, vector_core_count)` programs, with `Q_ROWS=1` on the scalar path. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
   2. Cos/sin is loaded from the RoPE cache by `positions`. The RoPE lookup requires no separate gather.
   3. INT8 index mode (`index_scale` given): the post-RoPE FP32 index K is rounded through BF16 and back — matching the separate A8C8 path, which quantizes the post-Rope BF16 tensor — then the per-token abs-max scale is computed (`max|x| * (1/127)`, zero-amplitude tokens get 1.0), values are rounded to nearest-even (hand-written because Triton's float-to-int cast truncates), clipped to `[-127, 127]`, and the int8 row plus its scale are stored in the same launch.
   4. INT8 main-cache mode (`k_scale`/`v_scale` given): main K is quantized per (token, head) and V is divided by the static per-channel `v_scale` table in-register, per the GBSA quantType=7 write contract.
   5. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
 - **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. The main K/V caches may additionally be INT8 (GBSA quantType=7 KV cache with the `k_scale` ledger and static `v_scale` table), and the index cache may independently be INT8 with its C8 cache-spec FP32 scale companion; in the original kernel, `INDEX_INT8`/`KV_INT8` are `tl.constexpr`s and the launch always passes tensors, using the caches themselves as dummy pointers when no ledger is given. Other shapes keep the existing prepare path.
 
-## A3 tiled prepare
+## A3 tiling
 
-The wrapper derives the Q widths, rotary width, strides and index offset
-from the local projections. Both paths require one local KV head, equal
-main and index page lengths, contiguous BF16 rotary data and a contiguous
-index cache. Each rotary half must span whole 32-byte BF16 vectors.
-Each FP32 query tile is limited to 32 KiB to leave space for reductions,
-the key head and RoPE. Unsupported layouts and mixed steps use the original
-kernel.
+The original `_minimax_qknorm_rope_cache_kernel` launches once. The model
+opts in on pure A3 prefill or decode steps. The wrapper derives projection
+widths, strides and the index offset from local tensors. The tiled path
+requires one local KV head, equal main and index page lengths, contiguous
+BF16 rotary data and a contiguous index cache. Each rotary half must span
+whole 32-byte BF16 vectors. The FP32 Q tile is limited to 32 KiB to leave
+UB space for reductions, K and rotary buffers.
 
-### Decode
+| Workload | Q rows | KV and index rows | Scheduling |
+| --- | ---: | ---: | --- |
+| Packed C8 prefill | 4 | 16 | At least 1,280 tokens, aligned to 16 |
+| Packed BF16 prefill | 4 | 32 | At least 3,584 tokens, aligned to 32 |
+| Decode | 4 | 4 | At least 32 rows, aligned to 4 |
+| Mixed, partial or unsupported layout | 1 | 1 | Original per-token loop |
 
-For pure decode, `tile_decode=True` selects `_minimax_decode_tile` for
-complete four-row tiles. A single launch processes both projections, reuses
-the same positions and supports replicated index queries with Indexer CP.
-Each projection uses its own stride. Separate projections have zero index
-offset. The kernel computes all padded queries but masks slot loads beyond
-the actual token count. It checks the two slot maps independently, so a
-tile with no local index keys can still write the main cache.
+For long prompts each program cycles over the wide Q projection in small
+tiles, then processes the narrower K/V and index projections in larger
+tiles. These loops write disjoint outputs and need no barrier. The C8
+tile is smaller to accommodate quantization intermediates. Short eager
+prompts keep the per-token loop because the extra tiling checks cost
+more than they save. Prefill tiling expects one index Q head, packed
+contiguous projections, matching cache types and no graph padding.
 
-The single-card `test_a3_tiled_prepare` cases cover four index Q heads,
-invalid slots, graph padding, partial-tile fallback and shared C8 pages.
+Decode processes Q and K together and reuses the same rotary data for
+the index projection, including replicated index Q heads with Indexer CP.
+Separate index projections have zero offset and their own stride. All
+padded rows produce queries. Loads of slot IDs beyond `NUM_SLOTS` are
+masked. Both workloads use the same normalization, rotary, quantization
+and cache-write helpers. Main and index slots are checked independently.
+Consecutive slots can share a store only within a contiguous region.
+A C8 page includes a scale ledger, so a crossing tile falls back to
+per-slot writes. Negative slots leave existing cache and scales unchanged.
+The input projection is read-only.
 
-### Prefill
+`Q_ROWS` and `ROWS` are compile-time tile shapes. `NUM_TOKENS` and
+`NUM_SLOTS` are unspecialized loop bounds. A change in tile count reuses
+the specialization for the same layout, dtypes, pointer alignment,
+optional buffers, head counts, rotary width, strides and epsilon. No
+additional warmup registration or launch option is required.
 
-For pure prefill, `tile_prefill=True` allows packed BF16 rows with one local
-index Q head. The four-row Q tile and the 16-row C8 or 32-row BF16 cache
-tile handle different projection widths. For example, at TP4 MiniMax M3.1
-Flash has 16 Q heads and one head each for K, V, index Q and index K.
-Each head has 128 elements and NeoX RoPE rotates the first 64. In this
-layout a 128-token C8 page occupies 33,280 bytes including its FP32 key
-scales. Index K and its scales are separate contiguous arrays.
-
-The BF16 caches are contiguous. Each tile checks the main and index slot
-maps independently. If all slots are consecutive and stay in the same
-contiguous region, one tile writes all rows. Otherwise, each valid slot
-receives a contiguous head. Negative slots leave the cache and scales
-untouched. Cache writes are in place. The packed projection stays unchanged.
-
-The extra launch costs more than it saves for short eager batches. On A3
-the wrapper requires at least 1,536 C8 rows or 4,096 BF16 rows, aligned
-to 16 or 32 rows respectively. These are host-side dispatch thresholds.
-They introduce no JIT variants or configuration options. Short batches,
-mixed batches, separate projections, padding,
-partial tiles, other head layouts and unsupported strides keep the original
-kernel. The tiled kernels extend the original implementation in this file.
-Their specialization keys include the tile dimensions, data types, pointer
-alignment, cache strides, optional scale buffers and normalization epsilon.
-Decode also specializes on local head counts, strides and rotary width.
-Its `tokens` and `actual` bounds use `do_not_specialize`. Changing only the
-number of complete tiles reuses the same specialization. No additional
-warmup registration is required.
-
-The `test_a3_tiled_prepare` cases in the INT8 nightly file below compare
-both returned tensors, all cache and scale buffers and the input projection
-exactly with the original kernel. They verify dispatch one aligned tile
-below, at and above each threshold and fallback on a partial tile.
-Coverage includes consecutive positions and index slots, page crossings,
-negative main and index slots, and shared physical C8 pages.
+The single-card `test_a3_tiled_prepare` checks the launch count and
+selected tile at both sides of the thresholds, including partial tiles,
+separate slot validity, page crossings, graph padding and replicated
+index heads. Both query outputs, cache views, FP32 scales and the input
+are compared exactly with the per-token path. Run it with
+`pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py -k test_a3_tiled_prepare`.
 
 ## Parameters
 
