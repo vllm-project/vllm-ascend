@@ -96,7 +96,9 @@ def test_inherits_upstream_orchestration():
     for name in ("start_weight_update", "finish_weight_update"):
         assert getattr(HCCLWeightTransferEngine, name) is getattr(NCCLWeightTransferEngine, name)
     assert HCCLTrainerWeightTransferEngine._checked_iter is NCCLTrainerWeightTransferEngine._checked_iter
-    assert HCCLTrainerWeightTransferEngine.trainer_init is NCCLTrainerWeightTransferEngine.trainer_init
+    assert (
+        HCCLTrainerWeightTransferEngine.trainer_init.__func__ is NCCLTrainerWeightTransferEngine.trainer_init.__func__
+    )
     assert HCCLTrainerWeightTransferEngine._broadcast_plan is NCCLTrainerWeightTransferEngine._broadcast_plan
 
 
