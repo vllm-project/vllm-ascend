@@ -94,6 +94,7 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler
         docker_shm_size: 100g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /usr/local/sbin]
         docker_serve_command: vllm serve
         install: {pip: false}
   ascend_w4a4:
@@ -116,6 +117,8 @@ variants:
       ascend_950dt_8x:
         docker_image: quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a5-openeuler
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware]
+        docker_pd_volumes: [/etc/hixlep]
         docker_serve_command: vllm serve
         install: {pip: false}
   ascend_w4a8_a2:
@@ -174,6 +177,7 @@ variants:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:minimax-m3.1-flash
         docker_shm_size: 100g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /usr/local/sbin]
         docker_serve_command: "vllm serve"
         install:
           pip: false

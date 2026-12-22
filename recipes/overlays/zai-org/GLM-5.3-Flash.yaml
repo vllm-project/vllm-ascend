@@ -121,27 +121,23 @@ variants:
       ascend_910b: &container_a2
         docker_image: &image_a2 quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_shm_size: 500g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /usr/local/sbin]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
-            note: >-
-              For non-pooled A2 containers add `-v /etc/hccn.conf:/etc/hccn.conf:ro
-              -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
-              -v /usr/local/sbin:/usr/local/sbin:ro` before the image name.
-              Check the host path to npu-smi.
+            note: Check the host path to npu-smi.
       ascend_910c: &container_a3
         docker_image: &image_a3 quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_shm_size: 100g
+        docker_volumes: [/etc/hccn.conf]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
-            note: >-
-              For non-pooled A3 containers add `-v /etc/hccn.conf:/etc/hccn.conf:ro`
-              before the image name. The driver mount includes tools/hccn_tool.
+            note: The driver mount includes tools/hccn_tool.
       ascend_950dt: &container_dt
         docker_image: &image_dt quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_shm_size: 1g
@@ -401,9 +397,7 @@ presets:
             kv_port: '30200'
             kv_connector_extra_config: *a2_transfer
     runbook: |
-      Set IFACE_NAME to the communication interface on each host. For Docker, add
-      `-v /etc/hccn.conf:/etc/hccn.conf:ro -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
-      -v /usr/local/sbin:/usr/local/sbin:ro` before the image name.
+      Set IFACE_NAME to the communication interface on each host.
 
       Start P0 and P1 with external DP ranks 0 and 1. Use P0 for Prefill DP coordination
       and D0 for Decode. D0 serves ranks 0–3 and D1 serves ranks 4–7.
@@ -466,8 +460,8 @@ presets:
         volumes:
           - ${MODEL_PATH}:${MODEL_PATH}:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware
-          - /usr/local/sbin:/usr/local/sbin
+          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
           - /etc/hccn.conf:/etc/hccn.conf:ro
         passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR]
       pool_config:
@@ -661,7 +655,6 @@ presets:
       revision: *tutorial_revision
     description: >-
       One A3 host with 16 NPUs, INT8 KV cache, BF16 SSM state and MTP5.
-      For Docker, add -v /etc/hccn.conf:/etc/hccn.conf:ro before the image name.
     select:
       frontend: python
       kv_offload: 'off'
@@ -715,8 +708,7 @@ presets:
       revision: *tutorial_revision
     description: >-
       Two A3 hosts with 16 NPUs each. Both roles use MTP5 and ReplaySSM and allow up to
-      seven images per prompt with video disabled. For Docker, add
-      -v /etc/hccn.conf:/etc/hccn.conf:ro before the image name on both hosts.
+      seven images per prompt with video disabled.
     router_port: 8081
     select: &a3_pd_select
       frontend: python
@@ -1394,9 +1386,9 @@ guide_sections:
     Use the same checkpoint on all engine hosts. For local weights mount the host directory at
     `/models` and pass `/models` to `vllm serve`. Send requests to the service or proxy with model `glm`.
 
-    For non-pooled A2 and A3 containers add `-v /etc/hccn.conf:/etc/hccn.conf:ro`.
-    On A2 also mount `/usr/local/Ascend/firmware` and `/usr/local/sbin` at their host paths.
-    Section 4 lists the required files for each host. The MemCache presets include the extra mounts.
+    The generated A2 and A3 Docker commands mount `/etc/hccn.conf` read-only.
+    On A2 they also mount `/usr/local/Ascend/firmware` and `/usr/local/sbin` read-only.
+    Check that these paths exist on each host before launch.
 
     For multi-host deployments, run `route -n` and `ifconfig -a` from `net-tools`
     in each container. Use the peer route's `Iface` for `NIC_NAME` on A3 or

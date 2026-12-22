@@ -109,16 +109,15 @@ variants:
       ascend_910b: &a2
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_shm_size: 500g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /usr/local/sbin]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For non-pooled A2 runs, add `-v /etc/hccn.conf:/etc/hccn.conf:ro
-              -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
-              -v /usr/local/sbin:/usr/local/sbin:ro` before the image name.
-              The MemCache preset includes these mounts.
+              Check that /etc/hccn.conf, /usr/local/Ascend/firmware and /usr/local/sbin
+              exist on each host.
       ascend_910c: &a3
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_shm_size: 1g

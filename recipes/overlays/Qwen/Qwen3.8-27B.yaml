@@ -87,25 +87,32 @@ variants:
         docker_serve_command: vllm serve
         docker_shm_size: 1g
         install: *install
-      ascend_950pr: &a5
+      ascend_950pr:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/etc/hixlep, /usr/lib64]
         install: &id004
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Follow section 4.1 and bind /etc/hccl_rootinfo.json, /etc/hixlep, /usr/local/sbin (including npu-smi) and /usr/lib64 to their original paths in every worker container.
-      ascend_950pr_8x: *a5
+            note: The section 4.1 mount hides the image's /usr/lib64. Verify that the host libraries are compatible with the image before launch.
+      ascend_950pr_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_serve_command: vllm serve
+        docker_shm_size: 1g
+        docker_volumes: [/etc/hccl_rootinfo.json, /etc/hixlep, /usr/lib64]
+        install: *id004
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/usr/lib64]
         install: &id009
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Check the UB devices /dev/ummu and /dev/uburma and host files /usr/bin/urma_admin and /lib/route.conf before launch. The UB profile mounts /etc/hccl_rootinfo.json, /etc/hixlep and /usr/local/sbin. Add -v /usr/lib64:/usr/lib64 per section 4.1.
+            note: Check the UB devices and topology files on the host. The section 4.1 mount hides the image's /usr/lib64. Verify that the host libraries are compatible with the image before launch.
         docker_ub: true
   fp8:
     supported_hardware:
@@ -115,6 +122,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/etc/hixlep, /usr/lib64]
         install: *id004
   ascend_w8a8:
     hub: modelscope
@@ -308,6 +316,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/etc/hixlep, /usr/lib64]
         install: *id004
         extra_args:
         - --gpu-memory-utilization
@@ -320,6 +329,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/usr/lib64]
         install: *id009
         docker_ub: true
         extra_args:
@@ -333,6 +343,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/etc/hccl_rootinfo.json, /etc/hixlep, /usr/lib64]
         install: *id004
         extra_args:
         - --gpu-memory-utilization
@@ -369,6 +380,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/etc/hixlep, /usr/lib64]
         install: *id004
         extra_args:
         - --gpu-memory-utilization
@@ -379,6 +391,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
+        docker_volumes: [/usr/lib64]
         install: *id009
         docker_ub: true
         extra_args:
@@ -422,7 +435,7 @@ presets:
 
       The FlashInfer operator vendors are registered automatically during
       vllm-ascend startup; no manual environment setup is needed. Review the
-      host-wide `sysctl` settings in section 5.1 separately. For prefill-heavy
+      optional host tuning in section 5. For prefill-heavy
       workloads with long inputs, omit `HCCL_OP_EXPANSION_MODE=AIV` from the
       launch environment. Confirm the startup log reports
       `A3 QFA INT8 KV cache attention enabled`.
@@ -548,7 +561,7 @@ presets:
       Run all workers and the Pull proxy on one A3 host. In Endpoints, set
       `PREFILL_NODE_1` through `PREFILL_NODE_3` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
-      Follow the Atlas 800I A3 tab of section 5.2 for host tuning. In each worker shell, run
+      See section 5 for optional host tuning. In each worker shell, run
       `unset ftp_proxy http_proxy https_proxy` and load Mooncake.
 
       ```bash
@@ -684,20 +697,17 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
-      `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
-      command as in section 4.1.
+      Mooncake. See section 5 for optional host tuning. The Docker commands mount
+      the host's `/usr/lib64` read-only over the image directory as in section 4.1.
+      Verify library compatibility before starting the workers.
 
       ```bash
       export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
       ```
 
-      - On 950PR 8x also add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json`,
-        `-v /etc/hixlep:/etc/hixlep` and `-v /usr/local/sbin:/usr/local/sbin`
-        (including `npu-smi`) to every worker container.
-      - On 950DT those three mounts are included. The generated UB options
-        also require `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin` and
-        `/lib/route.conf` on the host.
+      Check that the host provides `/etc/hccl_rootinfo.json`, `/etc/hixlep`,
+      `/usr/local/sbin`, `/dev/ummu`, `/dev/uburma` and `/usr/bin/urma_admin`.
+      On 950DT, also check `/lib/route.conf`.
 
       Open a separate shell per Prefill. Run the corresponding export
       **before** each generated command. Prefill Docker commands expose
@@ -735,20 +745,17 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
-      `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
-      command as in section 4.1.
+      Mooncake. See section 5 for optional host tuning. The Docker commands mount
+      the host's `/usr/lib64` read-only over the image directory as in section 4.1.
+      Verify library compatibility before starting the workers.
 
       ```bash
       export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
       ```
 
-      - On 950PR 8x also add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json`,
-        `-v /etc/hixlep:/etc/hixlep` and `-v /usr/local/sbin:/usr/local/sbin`
-        (including `npu-smi`) to every worker container.
-      - On 950DT those three mounts are included. The generated UB options
-        also require `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin` and
-        `/lib/route.conf` on the host.
+      Check that the host provides `/etc/hccl_rootinfo.json`, `/etc/hixlep`,
+      `/usr/local/sbin`, `/dev/ummu`, `/dev/uburma` and `/usr/bin/urma_admin`.
+      On 950DT, also check `/lib/route.conf`.
 
       Open a separate shell per Prefill. Run the corresponding export
       **before** each generated command. Prefill Docker commands expose

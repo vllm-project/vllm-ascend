@@ -42,6 +42,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_ipc: host
         docker_ub: true
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware]
         docker_serve_command: vllm serve
         extra_env:
           VLLM_USE_V2_MODEL_RUNNER: '1'

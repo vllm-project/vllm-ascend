@@ -162,6 +162,12 @@ guide_sections:
 # Merge into the W4A8 variant in B04. Use exact profile IDs for docker_shm_size and
 # docker_ipc. Select one per profile. Host IPC shares the host namespace and requires an
 # environment where this is appropriate.
+# Under an exact Ascend profile, declare only extra resources the model needs.
+# docker_devices accepts [/dev/loop0] when the host provides a dedicated loop device.
+# docker_volumes: [/etc/hccn.conf] binds that file read-only on every worker.
+# docker_pd_volumes: [/etc/hixlep] limits this additional mount to PD workers and pools.
+# docker_memlock: unlimited requests unlimited locked memory where the host allows it.
+# See SCHEMA.md in vllm-project/recipes for supported paths and hardware defaults.
 # BEGIN A04
 # variants:
 #   ascend_w4a8:

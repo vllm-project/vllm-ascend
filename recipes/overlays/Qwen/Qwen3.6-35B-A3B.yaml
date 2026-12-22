@@ -54,6 +54,7 @@ variants:
   default:
     hardware_overrides: &core_images
       ascend_910c: &a3_image
+        docker_volumes: [/usr/local/Ascend/firmware, /usr/local/sbin]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 1g
@@ -62,6 +63,7 @@ variants:
           docker: { vllm_version: '0.34.0' }
       ascend_950dt: &a5_image
         docker_ub: true
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /var/log/npu]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
@@ -71,9 +73,8 @@ variants:
             vllm_version: '0.34.0'
             note: >-
               Prepare the host HIXL endpoints and UB route before Docker mounts them read-only.
-              For the section 4.1 container, add `-v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
-              -v /root/host:/root/host -v /var/log/npu:/usr/slog` before the image
-              name for non-pooled runs. The MemCache preset includes these mounts.
+              The MemCache preset mounts `/root/host`. For non-pooled runs, add
+              `-v /root/host:/root/host:ro` before the image name only if you need those files.
 
   # Keep core links on the correct NPU image without applying ModelSlim
   # quantization or changing the checkpoint selected by the caller.
@@ -865,9 +866,7 @@ presets:
         volumes:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
           - /etc/hccn.conf:/etc/hccn.conf:ro
-          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
           - /root/host:/root/host
-          - /var/log/npu:/usr/slog
         passthrough_env: [MEMCACHE_CONFIG_DIR]
         host_prep: *prepare_pool
         reuse_host_prep: *reuse_pool

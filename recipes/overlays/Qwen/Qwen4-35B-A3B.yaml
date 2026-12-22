@@ -674,6 +674,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: "500g"
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
   ascend_a5_w4a8c8_mxfp:
@@ -710,6 +711,7 @@ variants:
         docker_serve_command: vllm serve
         docker_ub: true
         docker_shm_size: "500g"
+        docker_volumes: [/usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
 guide_sections:

@@ -164,6 +164,12 @@ guide_sections:
 # 将下方字段合入 B04 的 W4A8 变体。
 # docker_shm_size 和 docker_ipc 仅放在精确硬件 ID 下，每种硬件二选一。
 # host 模式共享宿主机 IPC 命名空间，使用前确认环境允许。
+# 在精确的 Ascend 硬件 ID 下只声明模型所需的额外资源。
+# 仅在宿主机提供专用回环设备时使用 docker_devices: [/dev/loop0]。
+# docker_volumes: [/etc/hccn.conf] 将该文件只读挂载到所有工作容器。
+# docker_pd_volumes: [/etc/hixlep] 只为 PD 工作容器及池化部署增加挂载。
+# 宿主机允许时，可用 docker_memlock: unlimited 解除锁页内存限制。
+# 可用路径及硬件默认挂载见 vllm-project/recipes 的 SCHEMA.md。
 # BEGIN A04
 # variants:
 #   ascend_w4a8:

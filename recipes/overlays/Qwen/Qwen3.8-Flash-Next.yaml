@@ -190,6 +190,7 @@ variants:
         docker_serve_command: vllm serve
         docker_ub: true
         docker_shm_size: 500g
+        docker_volumes: [/usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
 
@@ -264,6 +265,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
   fp8:
@@ -284,6 +286,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
   bf16:
@@ -304,6 +307,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
 
@@ -856,7 +860,7 @@ hardware_notes:
     body: >-
       Use quay.io/ascend/vllm-ascend:nightly-main with `--shm-size=128g` (Engram keeps
       ~95 GiB in `/dev/shm` on the decode node for two-node 1P1D). Supports single-node TP8
-      and two-node 1P1D W4A8 disaggregation; mount `/etc/hccn.conf` read-only for PD.
+      and two-node 1P1D W4A8 disaggregation. The PD commands mount `/etc/hccn.conf` read-only.
     link:
       label: Ascend deployment
       href: '#ascend-deployment'
@@ -906,8 +910,8 @@ guide_sections:
     #### Two-node A2 1P1D prerequisites and placeholders
 
     - **`--shm-size 128g` and `/etc/hccn.conf`**: the decode pool's Engram table (51B rows)
-      consumes ~95.4 GiB in `/dev/shm` across two TP shards; mount `-v /etc/hccn.conf:/etc/hccn.conf:ro`
-      on both nodes for Mooncake RoCE P2P transfer.
+      consumes ~95.4 GiB in `/dev/shm` across two TP shards. Check that `/etc/hccn.conf` exists
+      on both hosts for Mooncake RoCE P2P transfer. The Docker commands mount it read-only.
     - **Communication environment** (set explicitly on multi-homed hosts if auto-detection mismatches):
 
       ```bash

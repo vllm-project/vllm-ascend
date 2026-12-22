@@ -137,6 +137,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: "vllm serve"
         docker_shm_size: 60g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
 meta:
