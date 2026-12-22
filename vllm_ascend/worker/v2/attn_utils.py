@@ -499,12 +499,6 @@ def build_attn_metadata(
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
-                # Only query overrides affect SMLA; unrelated model-specific
-                # fields must not disable sharing of batch coordinates or RoPE.
-                smla_override = bool(
-                    {"replay_start", "replay_max_seq_len", "replay_seq_lens", "ori_sparse_indices", "num_query_heads"}
-                    & attn_metadata_extra_kwargs.keys()
-                )
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
                     common_v41_metadata=common_v41_metadata,
@@ -514,7 +508,6 @@ def build_attn_metadata(
                     else None,
                     packed_slot_groups=packed_slot_groups,
                     v41_prefill_override=v41_prefill_override,
-                    v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
                     # NONE and for_cudagraph_capture=True. Keep V4.1 indexer
                     # branches in the graph even for a short dummy sequence.
@@ -1600,9 +1593,13 @@ def _can_use_unified_kv_cache(
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
         return False
+    if layout.is_block_outermost and (
+        not attn_groups
+        or any(getattr(group.backend, "supports_block_outermost_views", False) is not True for group in attn_groups)
+    ):
+        return False
     return (
-        layout.is_layer_compact
-        and layout.is_block_compact
+        layout.is_block_compact
         and not any(
             getattr(spec, "store_on_host", False)
             for group in kv_cache_config.kv_cache_groups

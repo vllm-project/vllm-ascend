@@ -69,7 +69,7 @@ def test_replay_plans_follow_visibility_not_physical_cache_group(
                 common.replace(replay_start=view, pcp_context=None),
                 common_v41_metadata={},
                 common_v41_batch_metadata=batch_cache,
-                v41_smla_override=isolated_override,
+                **({"num_query_heads": 64} if isolated_override else {}),
                 smla_plan_ratios=plan_ratios,
             )
         )

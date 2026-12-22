@@ -49,7 +49,7 @@ FLASHMLA_LONG_BYTES = 288
 
 # Single-head V4.1 caches in place_deepseek_v41_cache's layer-major pool are
 # byte-identical in LBNHC and LBHNC; keep LBNHC first as the default order.
-SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
+LAYER_MAJOR_LAYOUTS: tuple[KVCacheLayout, ...] = (
     KVCacheLayout.LBNHC,
     KVCacheLayout.LBHNC,
 )
@@ -60,31 +60,35 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
+def supports_v41_blhnc() -> bool:
+    """Both the packed indexer and the native INT8/FP16 indexer support strided pages."""
+    return uses_a5_packed_cache() or get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+
+
 def requests_v41_blhnc(use_flashmla: bool = False) -> bool:
     """Select the spec geometry before engine-core negotiates the layout."""
     if use_flashmla:
         return uses_a5_packed_cache()
-    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC" and (
-        uses_a5_packed_cache() or get_current_hardware_profile().supports(HardwareCapability.DSV41_BLOCK_OUTERMOST)
-    )
+    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC" and supports_v41_blhnc()
 
 
 def compressor_ring_rows(config: VllmConfig) -> int:
     """Keep the legacy pool unchanged. Match upstream C2 rollback on BLHNC."""
-    if not uses_v41_block_outermost(config):
+    if not requests_v41_blhnc(config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
         return STATE_RING_ROWS
     # Keep the predecessor and the bonus token alongside the speculative rows.
     rows_per_step = config.num_speculative_tokens + 2
     return max(8, 1 << (rows_per_step - 1).bit_length())
 
 
-def uses_v41_block_outermost(config: VllmConfig) -> bool:
+def validate_v41_layout(config: VllmConfig, *, use_flashmla: bool) -> bool:
     """Validate the requested layout before constructing the attention layers."""
-    if not requests_v41_blhnc(config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
+    if not requests_v41_blhnc(use_flashmla):
         return False
-    if not uses_a5_packed_cache():
-        if config.kv_transfer_config is not None or config.cache_config.kv_cache_layout not in (None, "BLHNC"):
-            raise ValueError("A3 V4.1 BLHNC requires a single-node BLHNC layout without KV transfer.")
+    if config.cache_config.kv_cache_layout not in (None, "BLHNC"):
+        raise ValueError("V4.1 BLHNC pages conflict with the previously resolved cache layout.")
+    if config.kv_transfer_config is not None and not uses_a5_packed_cache():
+        raise ValueError("A3 V4.1 BLHNC requires a single-node BLHNC layout without KV transfer.")
     parallel = config.parallel_config
     if (
         config.cache_config.block_size != 128
@@ -117,11 +121,11 @@ def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
     # resolve_kv_cache_layout does not misclassify mixed dcp_sharded + mixed
     # page-size specs as a replicated draft requiring block-outermost layout.
     requested = config.cache_config.kv_cache_layout or vllm_envs.VLLM_KV_CACHE_LAYOUT
-    layout = SUPPORTED_KV_CACHE_LAYOUTS[0] if requested is None else _layout_from_name(requested)
-    if layout not in SUPPORTED_KV_CACHE_LAYOUTS:
+    layout = LAYER_MAJOR_LAYOUTS[0] if requested is None else _layout_from_name(requested)
+    if layout not in LAYER_MAJOR_LAYOUTS:
         raise ValueError(
             f"KV cache layout {requested!r} is not supported for DeepSeek V4.1 producer DCP; "
-            f"valid layouts: {[m.name for m in SUPPORTED_KV_CACHE_LAYOUTS]}."
+            f"valid layouts: {[m.name for m in LAYER_MAJOR_LAYOUTS]}."
         )
     if config.cache_config.kv_cache_layout is None:
         record_kv_cache_layout(config.cache_config, layout.name)

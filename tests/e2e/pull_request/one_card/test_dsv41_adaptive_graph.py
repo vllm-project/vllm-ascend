@@ -33,6 +33,7 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
     capture_lengths = [max_query_len, max_query_len]
     capture_starts = [0, capture_lengths[0], logical_tokens, logical_tokens, logical_tokens]
     config: Any = SimpleNamespace(
+        speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens, max_num_seqs=requests),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(head_dim=width, qk_rope_head_dim=64, sliding_window=128)
