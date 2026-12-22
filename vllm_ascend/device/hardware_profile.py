@@ -70,6 +70,8 @@ class HardwareCapability(Enum):
     SCATTER_ND_STRIDED_CACHE_STORE = auto()
     # Extend SK cache writes to FP8 E4M3FN/E5M2 (A5 ABI).
     SCATTER_ND_FP8_CACHE_STORE = auto()
+    # Eligible for the NDS backend. The SDK and filesystem still need a runtime probe.
+    NDS_DIRECT_STORAGE = auto()
     # Allow the CANN MegaMoe fused-MC2 path when its model, EP, and config checks pass.
     CANN_MEGAMOE = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
@@ -566,6 +568,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.SCATTER_ND_CACHE_STORE,
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+                    HardwareCapability.NDS_DIRECT_STORAGE,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
                     HardwareCapability.DEEPGEMM_MEGA_MOE,

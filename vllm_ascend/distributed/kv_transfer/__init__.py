@@ -60,6 +60,17 @@ def register_connector():
     # torch.npu streams and the Ascend batched memcpy op.
     from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
+    # Older vLLM releases have no direct filesystem backend registry.
+    if "FSOffloadingSpec" in OffloadingSpecFactory._registry:
+        from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
+
+        if "nds" not in FSWorkerFactory._registry:
+            FSWorkerFactory.register_backend(
+                "nds",
+                "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.nds_worker",
+                "NDSOffloadingWorker",
+            )
+
     for name, class_name in (
         ("CPUOffloadingSpec", "NPUOffloadingSpec"),
         ("TieringOffloadingSpec", "NPUTieringOffloadingSpec"),
