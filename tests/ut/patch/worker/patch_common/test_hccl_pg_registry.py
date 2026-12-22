@@ -210,6 +210,16 @@ def test_registry_release_only_destroys_real_pg_at_zero_refcount():
         destroy_fn.assert_called_once_with(pg)
 
 
+def test_release_of_already_destroyed_group():
+    registry = HcclPgRegistry()
+    key = make_hccl_pg_key([0, 1], "hccl", FakeOptions(), reuse_domain="shared")
+    registry._entries[key] = RegistryEntry(handle=object(), refcount=1)
+
+    with _patch_destroy_process_group(MagicMock(side_effect=ValueError("Invalid process group specified"))):
+        assert registry.release(key) is None
+    assert key not in registry._entries
+
+
 def test_release_of_non_group_member_only_drops_registry_entry():
     destroy_fn = MagicMock()
     sentinel = _MODULE._load_non_group_member_sentinel()

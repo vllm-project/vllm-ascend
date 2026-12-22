@@ -148,7 +148,14 @@ class HcclPgRegistry:
         if _is_non_group_member(entry.handle):
             return None
 
-        _destroy_process_group(entry.handle)
+        try:
+            _destroy_process_group(entry.handle)
+        except ValueError:
+            from torch.distributed.distributed_c10d import _world
+
+            if entry.handle in _world.pg_map:
+                raise
+            return None
         return entry.handle
 
     def clear(self):
