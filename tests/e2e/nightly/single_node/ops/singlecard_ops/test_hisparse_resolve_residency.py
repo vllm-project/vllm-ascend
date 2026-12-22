@@ -203,60 +203,19 @@ def run_resolver(
         physical_blocks = max(int(hot_table_cpu.max()), int(resident_cpu.max())) + 1
         hot_metadata = torch.empty((physical_blocks, block, 1), dtype=torch.float16, device=device)
         ops.hisparse_resolve_residency(
-            host_metadata,
-            hot_metadata,
-            hot_table,
-            logical,
-            output,
-            dgi,
-            lru,
-            states,
-            dgi.shape[1],
-            union_rows,
-            stats,
-            attention,
-            attention_block_stride,
-            requests,
-            source,
-            block,
-            counts,
-            sh,
-            sd,
-            sc,
-            resident,
-            block,
+            host_metadata, hot_metadata, hot_table, logical, output,
+            dgi, lru, states, dgi.shape[1], union_rows, stats,
+            attention, attention_block_stride, requests, source, block,
+            counts, sh, sd, sc, resident, block,
             resident_null_block=resident_null_block,
-        )
+        )  # fmt: skip
     else:
         _resolve_op()(
-            logical,
-            hot_table,
-            requests,
-            states,
-            source,
-            resident,
-            None,
-            dgi,
-            lru,
-            output,
-            resolved,
-            errors,
-            attention,
-            counts,
-            sh,
-            sd,
-            sc,
-            None,
-            stats,
-            host_rows,
-            block,
-            block,
-            block,
-            resident_null_block,
-            attention_block_stride,
-            union_rows,
-            attention_capacity,
-        )
+            logical, hot_table, requests, states, source, resident, None,
+            dgi, lru,
+            output, resolved, errors, attention, counts, sh, sd, sc, None, stats,
+            host_rows, block, block, block, resident_null_block, attention_block_stride, union_rows, attention_capacity,
+        )  # fmt: skip
     torch.npu.synchronize()
     return (output, counts, sh, sd, sc, dgi, lru, stats), attention
 
@@ -1047,59 +1006,18 @@ def test_hisparse_resolve_residency_topk_speculative_union_graph(
     def resolve_once():
         if ops is not None:
             ops.hisparse_resolve_residency(
-                host_metadata,
-                hot_metadata,
-                table,
-                indices,
-                out,
-                dgi,
-                lru,
-                states,
-                hot_size,
-                union,
-                stats,
-                attention,
-                block,
-                requests,
-                table,
-                block,
-                counts,
-                sh,
-                sd,
-                sc,
-                resident,
-                block,
-            )
+                host_metadata, hot_metadata, table, indices, out,
+                dgi, lru, states, hot_size, union, stats,
+                attention, block, requests, table, block,
+                counts, sh, sd, sc, resident, block,
+            )  # fmt: skip
             return
         _resolve_op()(
-            indices,
-            table,
-            requests,
-            states,
-            table,
-            resident,
-            None,
-            dgi,
-            lru,
-            out,
-            resolved,
-            errors,
-            attention,
-            counts,
-            sh,
-            sd,
-            sc,
-            None,
-            stats,
-            hot_size + block,
-            block,
-            block,
-            block,
-            0,
-            block,
-            union,
-            blocks * block if compact else 0,
-        )
+            indices, table, requests, states, table, resident, None,
+            dgi, lru,
+            out, resolved, errors, attention, counts, sh, sd, sc, None, stats,
+            hot_size + block, block, block, block, 0, block, union, blocks * block if compact else 0,
+        )  # fmt: skip
 
     def forward():
         if stream is None:
@@ -1201,34 +1119,11 @@ def test_hisparse_resolve_residency_int64_stats_carry(capture, request_count, in
 
     def resolve():
         torch.ops._C_ascend.hisparse_resolve_residency(
-            logical,
-            table,
-            None,
-            None,
-            None,
-            None,
-            None,
-            tags,
-            order,
-            out,
-            resolved,
-            errors,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            stats,
-            block,
-            block,
-            block,
-            block,
-            0,
-            block,
-            block,
-            0,
-        )
+            logical, table, None, None, None, None, None,
+            tags, order,
+            out, resolved, errors, None, None, None, None, None, None, stats,
+            block, block, block, block, 0, block, block, 0,
+        )  # fmt: skip
 
     side_stream = torch.Stream(device=logical.device)
 
@@ -1285,34 +1180,11 @@ def test_hisparse_resolve_residency_empty_state_tables():
     counts = torch.empty(1, dtype=torch.int32, device="npu")
     stats = torch.zeros(2, dtype=torch.int64, device="npu")
     torch.ops._C_ascend.hisparse_resolve_residency(
-        logical,
-        table,
-        None,
-        states,
-        table,
-        table,
-        None,
-        tags,
-        order,
-        out,
-        resolved,
-        errors,
-        None,
-        counts,
-        None,
-        None,
-        None,
-        None,
-        stats,
-        8,
-        4,
-        4,
-        4,
-        0,
-        4,
-        4,
-        0,
-    )
+        logical, table, None, states, table, table, None,
+        tags, order,
+        out, resolved, errors, None, counts, None, None, None, None, stats,
+        8, 4, 4, 4, 0, 4, 4, 0,
+    )  # fmt: skip
     assert torch.all(out.cpu() == -1) and torch.all(resolved.cpu() == -1)
     assert torch.all(counts.cpu() == 0) and torch.all(stats.cpu() == 0)
     assert torch.all(errors.cpu() == 0)
@@ -1359,34 +1231,11 @@ def test_hisparse_resolve_residency_resident_fast_path_dynamic_graph(
 
     def forward():
         torch.ops._C_ascend.hisparse_resolve_residency(
-            indices,
-            hot_table,
-            requests,
-            states,
-            source,
-            resident,
-            valid_rows,
-            dgi,
-            lru,
-            out,
-            resolved,
-            errors,
-            attention,
-            counts,
-            swap_host,
-            swap_device,
-            swap_counts,
-            mask,
-            stats,
-            (state_count * cols + 1) * block,
-            block,
-            block,
-            block,
-            0,
-            256,
-            hot,
-            capacity if compact else 0,
-        )
+            indices, hot_table, requests, states, source, resident, valid_rows,
+            dgi, lru,
+            out, resolved, errors, attention, counts, swap_host, swap_device, swap_counts, mask, stats,
+            (state_count * cols + 1) * block, block, block, block, 0, 256, hot, capacity if compact else 0,
+        )  # fmt: skip
 
     resident.fill_(resident_base)
     dgi.fill_(-1)
@@ -1501,34 +1350,11 @@ def test_hisparse_resolve_residency_resident_parallel_rows_preserve_output_neigh
 
     def forward():
         torch.ops._C_ascend.hisparse_resolve_residency(
-            logical,
-            hot_table,
-            requests,
-            None,
-            source,
-            resident,
-            live,
-            tags,
-            order,
-            out,
-            resolved,
-            errors,
-            attention,
-            counts,
-            sh,
-            sd,
-            swaps,
-            None,
-            None,
-            33 * block,
-            block,
-            block,
-            block,
-            0,
-            256,
-            8192,
-            131106 * 256,
-        )
+            logical, hot_table, requests, None, source, resident, live,
+            tags, order,
+            out, resolved, errors, attention, counts, sh, sd, swaps, None, None,
+            33 * block, block, block, block, 0, 256, 8192, 131106 * 256,
+        )  # fmt: skip
 
     with _replay_graph(forward) as (graph, stream):
         with torch.npu.graph(graph, stream=stream):
@@ -1576,34 +1402,11 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
 
     def forward():
         torch.ops._C_ascend.hisparse_resolve_residency(
-            logical,
-            table,
-            requests,
-            None,
-            None,
-            None,
-            None,
-            tags,
-            lru,
-            out,
-            resolved,
-            errors,
-            attention,
-            counts,
-            sh,
-            sd,
-            swaps,
-            None,
-            stats,
-            32,
-            4,
-            4,
-            4,
-            0,
-            4,
-            4,
-            32 if compact else 0,
-        )
+            logical, table, requests, None, None, None, None,
+            tags, lru,
+            out, resolved, errors, attention, counts, sh, sd, swaps, None, stats,
+            32, 4, 4, 4, 0, 4, 4, 32 if compact else 0,
+        )  # fmt: skip
 
     graph = None
     try:
@@ -1677,34 +1480,11 @@ def test_hisparse_resolve_residency_coop_max_union_rows_overflow_preserves_state
 
     def forward():
         torch.ops._C_ascend.hisparse_resolve_residency(
-            logical,
-            hot_table,
-            requests,
-            states,
-            source,
-            resident,
-            None,
-            tags,
-            lru,
-            out,
-            resolved,
-            errors,
-            attention,
-            counts,
-            sh,
-            sd,
-            swaps,
-            None,
-            stats,
-            host_rows,
-            block,
-            block,
-            block,
-            0,
-            block,
-            max_union_rows,
-            attn_cap,
-        )
+            logical, hot_table, requests, states, source, resident, None,
+            tags, lru,
+            out, resolved, errors, attention, counts, sh, sd, swaps, None, stats,
+            host_rows, block, block, block, 0, block, max_union_rows, attn_cap,
+        )  # fmt: skip
 
     with _replay_graph(forward) as (graph, stream):
         torch.testing.assert_close(tags, original_tags)
@@ -1781,34 +1561,11 @@ def test_hisparse_resolve_residency_coop_max_union_rows_overflow_preserves_state
         stats_b = torch.zeros(2, dtype=torch.int64, device="npu")
 
         torch.ops._C_ascend.hisparse_resolve_residency(
-            logical_b,
-            hot_table_b,
-            req_b,
-            states_b,
-            source_b,
-            resident_b,
-            None,
-            tags_b,
-            lru_b,
-            out_b,
-            resolved_b,
-            errors_b,
-            attn_b,
-            counts_b,
-            sh_b,
-            sd_b,
-            swaps_b,
-            None,
-            stats_b,
-            (g_count * cols + 64) * block,
-            block,
-            block,
-            block,
-            0,
-            block,
-            max_union_rows,
-            0,
-        )
+            logical_b, hot_table_b, req_b, states_b, source_b, resident_b, None,
+            tags_b, lru_b,
+            out_b, resolved_b, errors_b, attn_b, counts_b, sh_b, sd_b, swaps_b, None, stats_b,
+            (g_count * cols + 64) * block, block, block, block, 0, block, max_union_rows, 0,
+        )  # fmt: skip
         torch.npu.synchronize()
         torch.testing.assert_close(tags_b[0].cpu(), tags_b_cpu[0])
         torch.testing.assert_close(lru_b[0].cpu(), lru_b_cpu[0])
@@ -1905,34 +1662,11 @@ def test_hisparse_resolve_residency_coop_multigroup_matches_reference(group_coun
 
     def forward():
         torch.ops._C_ascend.hisparse_resolve_residency(
-            logical,
-            hot_table,
-            requests,
-            states,
-            source,
-            resident,
-            valid_rows,
-            tags,
-            lru,
-            out,
-            resolved,
-            errors,
-            attention,
-            counts,
-            sh,
-            sd,
-            swaps,
-            None,
-            stats,
-            (group_count * cols + 64) * block,
-            block,
-            block,
-            block,
-            0,
-            stride,
-            hot,
-            capacity,
-        )
+            logical, hot_table, requests, states, source, resident, valid_rows,
+            tags, lru,
+            out, resolved, errors, attention, counts, sh, sd, swaps, None, stats,
+            (group_count * cols + 64) * block, block, block, block, 0, stride, hot, capacity,
+        )  # fmt: skip
 
     with _replay_graph(forward) as (graph, stream):
         with torch.npu.graph(graph, stream=stream):
