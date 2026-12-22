@@ -27,7 +27,6 @@ from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device_allocator import CHECKPOINT_WORKER_CLS
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -145,13 +144,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
         )
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
-        self._restore_packed = (
-            self.quant_method == ASCEND_QUANTIZATION_METHOD
-            and vllm_config.parallel_config.worker_cls == CHECKPOINT_WORKER_CLS
-            and vllm_config.load_config.load_format == "dummy"
-            and not self.use_expert_weight_list
-            and not use_cann_megamoe(vllm_config)
-        )
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
 
@@ -175,21 +167,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         else:
             w13_output_size = intermediate_size_per_partition
             w2_output_size = hidden_sizes // _INT4_VALUES_PER_BYTE
-        if self._restore_packed:
-            # L1 restores the physical NZ storage before the first forward.
-            # Allocate as int8 to preserve C0 packing, then present the same
-            # int32 view as the ordinary post-load transform. The dummy
-            # loader leaves int32 tensors alone.
-            def packed(rows, cols):
-                weight = torch_npu.empty_with_format(
-                    size=(num_experts, rows, cols), dtype=torch.int8, device="npu", acl_format=ACL_FORMAT_FRACTAL_NZ
-                )
-                return self._pack_to_int32(weight)
-
-            return {
-                "w13_weight": packed(hidden_sizes, w13_output_size),
-                "w2_weight": packed(intermediate_size_per_partition, w2_output_size),
-            }
         param_dict["w13_weight"] = torch.empty(num_experts, w13_output_size, hidden_sizes, dtype=torch.int8)
         param_dict["w2_weight"] = torch.empty(
             num_experts, w2_output_size, intermediate_size_per_partition, dtype=torch.int8
@@ -337,17 +314,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
 
     def process_weights_after_loading(self, layer):
-        if self._restore_packed:
-            # The snapshot also contains the processed scales and biases.
-            # Avoid synchronizing the device to convert dummy scales on CPU.
-            w13 = layer.w13_weight_scale
-            w2 = layer.w2_weight_scale
-            w13.data = w13.new_empty(w13.shape[:-1], dtype=torch.int64)
-            w2.data = w2.new_empty((w2.shape[0], 1, w2.shape[1]), dtype=torch.int64)
-            for bias in (layer.w13_scale_bias, layer.w2_scale_bias):
-                bias.data = bias.new_empty(bias.shape[:-1])
-            self._restore_packed = False
-            return
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
