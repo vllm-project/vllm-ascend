@@ -116,6 +116,8 @@ Select the image for your target hardware.
 
 The A2/A3 `/etc/hccn.conf` mount supplies the communication configuration for the PD examples; check that the host file exists, and omit this mount if running only colocated deployment.
 
+For 950DT products PD deployments, prepare the platform-generated `/etc/hccl_rootinfo.json` and `/etc/hixlep/` configuration described in the [950DT container requirements](../features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-container-requirements), and add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json` to the `docker run` command. The example already mounts `/etc/hixlep/`. Add `-v /lib/route.conf:/lib/route.conf:ro` only when required for the selected CANN version and transport, as specified by those requirements. Verify that each host source exists before starting the container.
+
 Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM-Ascend can be imported:
 
 ```bash
@@ -2509,7 +2511,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
@@ -2588,7 +2590,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false

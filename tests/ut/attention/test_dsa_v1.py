@@ -2021,9 +2021,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         replace=MagicMock(return_value=local_common),
     )
     gather_block_tables = MagicMock(return_value=global_block_tables)
-    pcp_manager = AscendPCPManager.__new__(AscendPCPManager)
-    pcp_manager._kernel_block_table_groups = {}
-    pcp_manager.dcp_world_size = 1
+    pcp_manager = AscendPCPManager(2, 1, torch.device("cpu"))
     pcp_manager._global_batch = global_batch
     pcp_manager._local_batch = SimpleNamespace(
         num_tokens=local_common.num_actual_tokens,
@@ -2036,9 +2034,8 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     )
     pcp_manager._global_batch_slot_mappings = global_slot_mappings
     pcp_manager._hidden_restore_idx = hidden_restore_idx
-    pcp_manager._padded_gather_idx = None
-    pcp_manager._gathered_kv_write_mask = None
     pcp_context = pcp_manager.build_attention_context()
+    assert pcp_context.segments_by_rank is None
     assert torch.equal(pcp_context.local_token_indices, torch.tensor([0, 4], dtype=torch.int64))
     global_metadata = AscendDSAMetadata(
         num_actual_tokens=5,
