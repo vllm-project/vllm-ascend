@@ -333,11 +333,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         return fp4_semantic_nz() if cls._is_situ(layer) else fp4_packed_nz()
 
     @staticmethod
-    def _prepare_batched_weight_layout(weight: torch.nn.Parameter, *, use_fp4_dtype: bool = False) -> None:
+    def _prepare_batched_weight_layout(weight: torch.nn.Parameter, spec: NzCastSpec) -> None:
         """Keep contiguous NZ storage and, for direct reload, its checkpoint alias."""
         checkpoint = weight.data
-        spec = fp4_semantic_nz() if use_fp4_dtype else fp4_packed_nz()
-        nz_weight = spec.cast(checkpoint.view(torch.float4_e2m1fn_x2) if use_fp4_dtype else checkpoint)
+        cast_input = checkpoint
+        if spec.input_dtype == torch.float4_e2m1fn_x2:
+            cast_input = checkpoint.view(torch.float4_e2m1fn_x2)
+        nz_weight = spec.cast(cast_input)
 
         reload_target = getattr(weight, "_mxfp4_nz", None)
         if reload_target is not None:
@@ -462,8 +464,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             torch.npu.empty_cache()
 
         else:
-            self._prepare_batched_weight_layout(layer.w13_weight, use_fp4_dtype=self._is_situ(layer))
-            self._prepare_batched_weight_layout(layer.w2_weight)
+            self._prepare_batched_weight_layout(layer.w13_weight, self._w13_cast_spec(layer))
+            self._prepare_batched_weight_layout(layer.w2_weight, fp4_packed_nz())
             layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
         layer._already_called_process_weights_after_loading = True
