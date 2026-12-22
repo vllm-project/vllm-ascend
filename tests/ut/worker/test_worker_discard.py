@@ -406,7 +406,6 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
 
     worker.sleep(level=2)
     worker.wake_up(["weights"])
-    # The weight update must consult actual KV mappings after a partial wake.
     allocation = SimpleNamespace(tag="kv_cache", is_asleep=True)
     monkeypatch.setattr(worker_module.CaMemAllocator, "instance", SimpleNamespace(pointer_to_data={1: allocation}))
 

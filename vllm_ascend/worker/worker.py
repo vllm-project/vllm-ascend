@@ -450,7 +450,6 @@ class NPUWorker(GPUWorker):
             yield from config.static_forward_context.values()
 
     def _restore_model_state_on_wake(self, tags: list[str] | None) -> None:
-        """Clear the KV null block before restoring scales for graph recapture."""
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
         from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
@@ -473,14 +472,13 @@ class NPUWorker(GPUWorker):
         super().wake_up(tags)
         self._restore_model_state_on_wake(tags)
 
-        # Discard leaves HCCL and ACL graphs intact. A weights-only wake
-        # restores HCCL but leaves graph recapture pending until KV wakes.
+        # Keep graph recapture pending until KV wakes.
         if self._extra_cleanup_pending:
             self.sleep_wakeup_manager.wakeup(tags)
             if tags is None or "kv_cache" in tags:
                 self._extra_cleanup_pending = False
 
-        # Finish scale restoration, null-block clearing and any graph recapture.
+        # Ascend-specific work runs after the upstream device barrier.
         self.synchronize_device()
 
     def discard(self, tags: tuple[str, ...]) -> None:
