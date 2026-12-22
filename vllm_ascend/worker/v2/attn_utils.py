@@ -509,6 +509,16 @@ def build_attn_metadata(
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
+                if "prepare_c2_lengths" not in common_v41_batch_metadata:
+                    # A pipeline stage with SWA-only groups does not need C2
+                    # vectors. PCP has distinct local and global batch owners.
+                    common_v41_batch_metadata["prepare_c2_lengths"] = pcp_context is None and any(
+                        isinstance(builder := group.get_metadata_builder(0), AscendDSAV41MetadataBuilder)
+                        and isinstance(spec := getattr(builder, "kv_cache_spec", None), AscendMLAAttentionSpec)
+                        and spec.tokens_per_state == 2
+                        for groups in attn_groups
+                        for group in groups
+                    )
                 # Only query overrides affect SMLA; unrelated model-specific
                 # fields must not disable sharing of batch coordinates or RoPE.
                 smla_override = bool(
