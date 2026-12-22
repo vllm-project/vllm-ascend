@@ -38,6 +38,46 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
             self.assertEqual(params["weight_scale"].shape, (128, 1))
             self.assertEqual(params["weight_offset"].shape, (128, 1))
 
+    def test_supports_shared_expert_a8_int_fusion(self):
+        class DerivedDynamicMethod(AscendW8A8DynamicLinearMethod):
+            pass
+
+        layer = SimpleNamespace(
+            weight=torch.ones(8, 16, dtype=torch.int8),
+            weight_scale=torch.ones(16, dtype=torch.bfloat16),
+            weight_scale_fp32=torch.ones(16, dtype=torch.float32),
+            bias=None,
+        )
+        self.assertTrue(self.method.supports_shared_expert_a8_int_fusion(layer))
+
+        missing = object()
+        for field, value in (
+            ("weight", object()),
+            ("weight", layer.weight.int()),
+            ("weight", layer.weight.bfloat16()),
+            ("weight", layer.weight.unsqueeze(0)),
+            ("weight_scale", missing),
+            ("weight_scale", object()),
+            ("weight_scale", layer.weight_scale.unsqueeze(1)),
+            ("weight_scale", layer.weight_scale.long()),
+            ("weight_scale_fp32", missing),
+            ("weight_scale_fp32", object()),
+            ("weight_scale_fp32", layer.weight_scale_fp32.unsqueeze(1)),
+            ("weight_scale_fp32", layer.weight_scale_fp32.bfloat16()),
+            ("bias", torch.ones(16)),
+        ):
+            with self.subTest(field=field, value=value):
+                invalid_layer = SimpleNamespace(**vars(layer))
+                if value is missing:
+                    delattr(invalid_layer, field)
+                else:
+                    setattr(invalid_layer, field, value)
+                self.assertFalse(self.method.supports_shared_expert_a8_int_fusion(invalid_layer))
+
+        with patch.object(self.method, "act_quant_type", torch.float8_e4m3fn):
+            self.assertFalse(self.method.supports_shared_expert_a8_int_fusion(layer))
+        self.assertFalse(DerivedDynamicMethod().supports_shared_expert_a8_int_fusion(layer))
+
     @patch("torch_npu.npu_quant_matmul")
     @patch("torch_npu.npu_dynamic_quant")
     def test_apply_3d_input_with_squeeze(self, mock_dyn_quant, mock_matmul):

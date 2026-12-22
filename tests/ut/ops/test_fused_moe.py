@@ -49,8 +49,18 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
-from vllm_ascend.quantization.methods.base import PreparedLinearInput
-from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods import (
+    AscendLinearScheme,
+    AscendW4A8DynamicLinearMethod,
+    AscendW4A8MXFPDynamicLinearMethod,
+    AscendW8A8DynamicLinearMethod,
+    AscendW8A8FP8DynamicLinearMethod,
+    AscendW8A8LinearMethod,
+    AscendW8A8MXFP8DynamicLinearMethod,
+    AscendW8A8PDMixLinearMethod,
+    PreparedLinearInput,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import super_kernel_scope
 
@@ -1457,53 +1467,105 @@ def _make_shared_expert_events():
     )
 
 
+def _make_mxfp_linear_method(scheme_cls: type[AscendLinearScheme]) -> AscendLinearMethod:
+    return AscendLinearMethod(object.__new__(scheme_cls))
+
+
+def _make_w4a8_mxfp_linear(**kwargs):
+    return MagicMock(
+        quant_method=_make_mxfp_linear_method(AscendW4A8MXFPDynamicLinearMethod),
+        weight_scale=torch.ones(1),
+        **kwargs,
+    )
+
+
+def _make_shared_linear(
+    input_size: int, output_size: int, scheme_cls: type[AscendLinearScheme] | None = AscendW8A8DynamicLinearMethod
+) -> SimpleNamespace:
+    linear = SimpleNamespace(
+        output_size_per_partition=output_size,
+        weight=torch.ones(input_size, output_size, dtype=torch.int8),
+        weight_scale=torch.ones(output_size),
+        weight_scale_fp32=torch.ones(output_size),
+        bias=None,
+    )
+    if scheme_cls is not None and scheme_cls in (AscendW4A8MXFPDynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod):
+        linear.quant_method = _make_mxfp_linear_method(scheme_cls)
+    elif scheme_cls is not None:
+        linear.quant_method = AscendLinearMethod(scheme_cls())
+    return linear
+
+
 @pytest.mark.parametrize(
-    ("quant_type", "has_scales", "has_active_lora", "expected_path"),
+    ("quant_type", "scheme_cls", "condition", "expected_path"),
     [
-        (QuantType.W8A8, True, False, SharedExpertMLPPath.A8_INT_FUSED),
-        (QuantType.W4A8, True, False, SharedExpertMLPPath.A8_INT_FUSED),
-        (QuantType.W4A8MXFP, True, False, SharedExpertMLPPath.A8_MXFP_FUSED),
+        (QuantType.W8A8, AscendW8A8DynamicLinearMethod, None, SharedExpertMLPPath.A8_INT_FUSED),
+        (QuantType.W4A8, AscendW8A8DynamicLinearMethod, None, SharedExpertMLPPath.A8_INT_FUSED),
+        (QuantType.W4A8, AscendW4A8DynamicLinearMethod, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8DynamicLinearMethod, "gate_up_bias", SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8DynamicLinearMethod, "down_bias", SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8DynamicLinearMethod, "pre_load", SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8LinearMethod, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8FP8DynamicLinearMethod, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8PDMixLinearMethod, "kv_consumer", SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8PDMixLinearMethod, "prefill", SharedExpertMLPPath.A8_INT_FUSED),
+        (QuantType.W8A8, None, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W4A8MXFP, None, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8MXFP, None, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W4A8MXFP, AscendW4A8MXFPDynamicLinearMethod, None, SharedExpertMLPPath.A8_MXFP_FUSED),
         # These schemes retain their registered linear implementation.
-        (QuantType.W8A8MXFP, True, False, SharedExpertMLPPath.W8A8_MXFP_LINEAR),
-        (QuantType.W8A8FP, True, False, SharedExpertMLPPath.LINEAR_WRAPPER),
-        (QuantType.W4A4MXFP, True, False, SharedExpertMLPPath.LINEAR_WRAPPER),
-        (QuantType.NONE, False, False, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8MXFP, AscendW8A8MXFP8DynamicLinearMethod, None, SharedExpertMLPPath.W8A8_MXFP_LINEAR),
+        (QuantType.W8A8FP, None, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W4A4MXFP, None, None, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.NONE, None, "no_scales", SharedExpertMLPPath.LINEAR_WRAPPER),
         # LoRA must not bypass the linear wrappers even for A8 quantization.
-        (QuantType.W8A8, True, True, SharedExpertMLPPath.LINEAR_WRAPPER),
-        (QuantType.W8A8MXFP, True, True, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8DynamicLinearMethod, "lora", SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8MXFP, AscendW8A8MXFP8DynamicLinearMethod, "lora", SharedExpertMLPPath.LINEAR_WRAPPER),
         # W8A8MXFP also preserves both linears before scales are initialized.
-        (QuantType.W8A8MXFP, False, False, SharedExpertMLPPath.W8A8_MXFP_LINEAR),
+        (QuantType.W8A8MXFP, AscendW8A8MXFP8DynamicLinearMethod, "no_scales", SharedExpertMLPPath.W8A8_MXFP_LINEAR),
         # A partially initialized quant layer must fail closed to wrappers.
-        (QuantType.W8A8, False, False, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (QuantType.W8A8, AscendW8A8DynamicLinearMethod, "no_scales", SharedExpertMLPPath.LINEAR_WRAPPER),
     ],
 )
 def test_shared_expert_mlp_path_preserves_quant_and_lora_semantics(
     monkeypatch,
     quant_type,
-    has_scales,
-    has_active_lora,
+    scheme_cls,
+    condition,
     expected_path,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.enable_block_fp8_swiglu_mx = False
-    gate_up_proj = SimpleNamespace()
-    down_proj = SimpleNamespace()
-    if has_scales:
-        gate_up_proj.output_size_per_partition = 128
-        gate_up_proj.weight_scale = torch.ones(128)
-        down_proj.weight_scale = torch.ones(1)
+    config = SimpleNamespace(
+        quant_config=SimpleNamespace(get_name=lambda: "ascend", quant_description={}),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=condition == "kv_consumer"),
+    )
+    for module in ("w4a8.w4a8", "w8a8.w8a8_static", "w8a8.w8a8_pdmix"):
+        monkeypatch.setattr(f"vllm_ascend.quantization.methods.{module}.get_current_vllm_config", lambda: config)
+    gate_up_proj = _make_shared_linear(64, 128, scheme_cls)
+    down_proj = _make_shared_linear(64, 64, scheme_cls)
+    if condition == "gate_up_bias":
+        gate_up_proj.bias = torch.ones(128)
+    elif condition == "down_bias":
+        down_proj.bias = torch.ones(64)
+    elif condition == "pre_load":
+        del gate_up_proj.weight_scale_fp32
+    elif condition == "no_scales":
+        del gate_up_proj.weight_scale, down_proj.weight_scale
+    elif scheme_cls is AscendW8A8PDMixLinearMethod:
+        down_proj.is_kv_consumer = condition == "kv_consumer"
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=gate_up_proj,
         down_proj=down_proj,
     )
     shared_experts.quant_type = quant_type
+    has_active_lora = condition == "lora"
     shared_experts.lora_context = object() if has_active_lora else None
     monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: has_active_lora)
 
     assert shared_experts._select_mlp_path() is expected_path
 
 
-@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W4A8])
 @pytest.mark.parametrize(
     ("width", "use_situ", "expected_path"),
     [
@@ -1518,7 +1580,6 @@ def test_shared_expert_mlp_path_preserves_quant_and_lora_semantics(
 )
 def test_shared_expert_int_path_guards_dequant_swiglu_quant_width(
     monkeypatch,
-    quant_type,
     width,
     use_situ,
     expected_path,
@@ -1526,10 +1587,10 @@ def test_shared_expert_int_path_guards_dequant_swiglu_quant_width(
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(
-        gate_up_proj=SimpleNamespace(output_size_per_partition=width, weight_scale=torch.ones(width)),
-        down_proj=SimpleNamespace(weight_scale=torch.ones(1)),
+        gate_up_proj=_make_shared_linear(2, width),
+        down_proj=_make_shared_linear(width // 2, 2),
     )
-    shared_experts.quant_type = quant_type
+    shared_experts.quant_type = QuantType.W8A8
     shared_experts.lora_context = None
     shared_experts.situ_activation = SimpleNamespace(beta=4.0, linear_beta=25.0) if use_situ else None
     monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
@@ -1578,16 +1639,15 @@ def test_mxfp_shared_expert_preserves_output_gate(monkeypatch, has_expert_gate):
     shared_experts.layer.down_proj.assert_called_once_with((quantized_x, scale))
 
 
-@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W4A8])
 @pytest.mark.parametrize("gate_mode", ["absent", "none", "present"])
 @pytest.mark.parametrize("use_situ", [False, True])
 @pytest.mark.parametrize("multistream_overlap", [False, True])
-def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_mode, use_situ, multistream_overlap):
+def test_int_shared_expert_preserves_output_gate(monkeypatch, gate_mode, use_situ, multistream_overlap):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.multistream_overlap = multistream_overlap
     shared_experts.situ_activation = SimpleNamespace(beta=4.0, linear_beta=25.0) if use_situ else None
     shared_experts.swiglu_limit = 0.0
-    shared_experts.quant_type = quant_type
+    shared_experts.quant_type = QuantType.W8A8
     shared_experts.lora_context = None
     hidden_states = torch.tensor([[1.0, -1.0], [2.0, 1.0]], dtype=torch.bfloat16)
     down_output = torch.tensor([[2.0, 4.0], [6.0, 8.0]], dtype=hidden_states.dtype)
@@ -1595,16 +1655,12 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
     expert_gate = MagicMock(side_effect=lambda x: (F.linear(x, gate_weight), None))
     gate_up_width = 128
     shared_experts.layer = SimpleNamespace(
-        gate_up_proj=SimpleNamespace(
-            output_size_per_partition=gate_up_width,
-            weight_scale=torch.ones(gate_up_width),
-            weight_scale_fp32=torch.ones(gate_up_width),
-        ),
-        down_proj=SimpleNamespace(weight=torch.ones(2, 2, dtype=torch.int8), weight_scale=torch.ones(2)),
+        gate_up_proj=_make_shared_linear(2, gate_up_width),
+        down_proj=_make_shared_linear(gate_up_width // 2, 2),
     )
     if gate_mode != "absent":
         shared_experts.layer.expert_gate = expert_gate if gate_mode == "present" else None
-    quantized_x = torch.ones(2, 2, dtype=torch.int8)
+    quantized_x = torch.ones(2, gate_up_width // 2, dtype=torch.int8)
     scale = torch.ones(2)
     activation = MagicMock(return_value=(quantized_x, scale))
     down_matmul = MagicMock(return_value=down_output)
@@ -1742,15 +1798,8 @@ def test_fused_routed_backend_without_stage_events_runs_shared_mlp(monkeypatch):
 
 
 def test_w8a8_shared_situ_uses_dequant_situ_quant(monkeypatch):
-    gate_up_proj = SimpleNamespace(
-        weight=torch.ones(4, 4, dtype=torch.int8),
-        weight_scale=torch.ones(4),
-        weight_scale_fp32=torch.ones(4),
-    )
-    down_proj = SimpleNamespace(
-        weight=torch.ones(2, 4, dtype=torch.int8),
-        weight_scale=torch.ones(2),
-    )
+    gate_up_proj = _make_shared_linear(4, 4)
+    down_proj = _make_shared_linear(2, 2)
     shared_experts = _make_quantized_situ_shared_experts(QuantType.W8A8, gate_up_proj, down_proj)
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     quantized_input = torch.ones(2, 4, dtype=torch.int8)
@@ -1801,10 +1850,8 @@ def test_w4a8_mxfp_shared_situ_uses_situ_mx_quant(monkeypatch):
     quantized_situ = torch.ones(2, 2, dtype=torch.float8_e4m3fn)
     situ_scale = torch.ones(2, 1)
     expected = torch.randn(2, 2, dtype=torch.bfloat16)
-    gate_up_proj = MagicMock(return_value=(gate_up_out, None))
-    gate_up_proj.weight_scale = torch.ones(1)
-    down_proj = MagicMock(return_value=(expected, None))
-    down_proj.weight_scale = torch.ones(1)
+    gate_up_proj = _make_w4a8_mxfp_linear(return_value=(gate_up_out, None))
+    down_proj = _make_w4a8_mxfp_linear(return_value=(expected, None))
     shared_experts = _make_quantized_situ_shared_experts(QuantType.W4A8MXFP, gate_up_proj, down_proj)
     situ_mx_quant = MagicMock(return_value=(quantized_situ, situ_scale))
 
@@ -1846,10 +1893,8 @@ def test_w4a8_mxfp_gate_up_waits_for_router_output(monkeypatch):
     quantized_act = torch.ones(2, 2, dtype=torch.float8_e4m3fn)
     act_scale = torch.ones(2, 1)
     expected = torch.randn(2, 2, dtype=torch.bfloat16)
-    gate_up_proj = MagicMock(return_value=(gate_up_out, None))
-    gate_up_proj.weight_scale = torch.ones(1)
-    down_proj = MagicMock(return_value=(expected, None))
-    down_proj.weight_scale = torch.ones(1)
+    gate_up_proj = _make_w4a8_mxfp_linear(return_value=(gate_up_out, None))
+    down_proj = _make_w4a8_mxfp_linear(return_value=(expected, None))
     shared_experts = _make_quantized_situ_shared_experts(QuantType.W4A8MXFP, gate_up_proj, down_proj)
     shared_experts.multistream_overlap = True
     milestones = RoutedMoEMilestones(
@@ -1976,10 +2021,10 @@ def test_linear_wrapper_prepares_gate_input_before_router_stage(monkeypatch):
     shared_act = torch.randn(2, 4, dtype=torch.bfloat16)
     expected = torch.randn(2, 4, dtype=torch.bfloat16)
 
-    quant_scheme = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
-    quant_scheme.dynamic_mx_quant_scale_alg = 1
-    gate_up_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_scheme), mxfp8_tp_padding=(1, 1))
-    down_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_scheme))
+    quant_method = _make_mxfp_linear_method(AscendW8A8MXFP8DynamicLinearMethod)
+    quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
+    gate_up_proj = SimpleNamespace(quant_method=quant_method, mxfp8_tp_padding=(1, 1))
+    down_proj = SimpleNamespace(quant_method=quant_method)
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(gate_up_proj=gate_up_proj, down_proj=down_proj, act_fn=MagicMock())
@@ -2042,6 +2087,7 @@ def test_linear_wrapper_prepares_gate_input_before_router_stage(monkeypatch):
         prepared_execution,
         milestones.router_output_ready,
     )
+    assert submitted_gate_up.path is SharedExpertMLPPath.W8A8_MXFP_LINEAR
     result = shared_experts._finish_shared_mlp(
         submitted_gate_up,
         milestones,
@@ -2143,10 +2189,8 @@ def test_k3_w4a8_mxfp_multistream_schedule_on_a3_and_a5(monkeypatch, parallel_mo
         operation_order.append("shared_down")
         return shared_out, None
 
-    gate_up_proj = MagicMock(side_effect=gate_up)
-    gate_up_proj.weight_scale = torch.ones(1)
-    down_proj = MagicMock(side_effect=down)
-    down_proj.weight_scale = torch.ones(1)
+    gate_up_proj = _make_w4a8_mxfp_linear(side_effect=gate_up)
+    down_proj = _make_w4a8_mxfp_linear(side_effect=down)
     shared_experts = _make_quantized_situ_shared_experts(QuantType.W4A8MXFP, gate_up_proj, down_proj)
     shared_experts.multistream_overlap = True
     shared_experts.parallel_mode = MagicMock(return_value=parallel_mode)
@@ -2863,8 +2907,8 @@ def test_sequence_parallel_sedp_forward_skips_token_comms(monkeypatch):
 def test_active_shared_expert_lora_uses_dense_wrappers(monkeypatch):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(
-        gate_up_proj=SimpleNamespace(output_size_per_partition=128, weight_scale=torch.ones(128)),
-        down_proj=SimpleNamespace(weight_scale=torch.ones(1)),
+        gate_up_proj=_make_shared_linear(4, 128),
+        down_proj=_make_shared_linear(64, 4),
     )
     shared_experts.multistream_overlap = False
     shared_experts.quant_type = QuantType.W8A8

@@ -170,6 +170,15 @@ class AscendLinearScheme(WeightSwitchMixin, ABC):
         """
         return {}
 
+    def supports_shared_expert_a8_int_fusion(self, layer: torch.nn.Module) -> bool:
+        """Whether this linear layer can safely use SharedExpertMLPPath.A8_INT_FUSED.
+
+        Schemes must opt in explicitly only when their post-loaded weights,
+        scales, and bias semantics match the fused INT8 dynamic-quantization
+        shared-expert pipeline without calling ``apply()``.
+        """
+        return False
+
     def prepare_input_for_overlap(
         self,
         layer: torch.nn.Module,
