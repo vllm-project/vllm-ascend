@@ -280,7 +280,7 @@ jobs:
         retention-days: 1
 
   merge-image:
-    runs-on: linux-amd64-cpu-4
+    runs-on: linux-amd64-cpu-4-gy005
     needs: build-push-digest
     if: ${{ inputs.should_push }}
     steps:
