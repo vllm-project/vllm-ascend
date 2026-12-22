@@ -227,8 +227,11 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     torch.testing.assert_close(output, result)
 
 
-@pytest.mark.parametrize(("tp_size", "reduce_results"), [(1, True), (2, True), (2, False)])
-def test_packed_pcp4_prefill_routes_rows_without_separate_permutations(tp_size, reduce_results, monkeypatch):
+@pytest.mark.parametrize(
+    ("tp_size", "reduce_results", "combined"),
+    [(1, True, False), (2, True, False), (2, False, False), (2, False, True)],
+)
+def test_packed_pcp4_prefill_routes_rows_without_separate_permutations(tp_size, reduce_results, combined, monkeypatch):
     logical = torch.arange(1, 65, dtype=torch.float32).view(8, 8)
     scatter = torch.tensor([0, 7, 1, 6, 2, 5, 3, 4])
     gathered = logical[scatter]
@@ -257,6 +260,7 @@ def test_packed_pcp4_prefill_routes_rows_without_separate_permutations(tp_size, 
     model.in_proj_qkvz = _Linear(8)
     model.gqa_interleaved_layout = False
     model.use_packed_gdn = True
+    model.pcp_uses_dcp = False
     model.num_v_heads = model.tp_size = 4 * tp_size
     projection = HeadParallelRowLinear.__new__(HeadParallelRowLinear)
     nn.Module.__init__(projection)
@@ -264,51 +268,78 @@ def test_packed_pcp4_prefill_routes_rows_without_separate_permutations(tp_size, 
     projection.skip_bias_add = False
     projection.bias = projection.head_parallel_group = None
     projection.reduce_results = reduce_results
-    projection.quant_method = SimpleNamespace(apply=lambda _layer, value, _bias: value)
+    weights = torch.arange(1, 8 * tp_size + 1, dtype=logical.dtype).reshape(-1, 2)
+    projection.quant_method = SimpleNamespace(apply=lambda layer, value, _bias: value * weights[layer.tp_rank])
     model.out_proj = projection
     context = ForwardContext(no_compile_layers={}, attn_metadata={model.prefix: metadata}, slot_mapping={})
-    reference = logical[:, :2].cumsum(dim=0) * logical[:, -2:] * 4
-    if reduce_results:
-        reference *= tp_size
-    for rank in range(4):
-        rows = slice(2 * rank, 2 * rank + 2)
-        projection.tp_rank = rank
+
+    # Use the real projection on this rank and distinct reference contributions from its peers.
+    def reduce_with_peers(parts, rank, rows=...):
+        others = parts.sum(dim=0) - parts[rank]
+        return Mock(side_effect=lambda value, dim=0: (value + others)[rows])
+
+    reference = logical[:, :2].cumsum(dim=0) * logical[:, -2:]
+    parts = (weights[:, None, :] * reference).reshape(tp_size, 4, 8, 2)
+    physical = parts[:, :, scatter]
+    for group_rank in range(4 * tp_size):
+        # The projection shards are TP-major, but collective destinations are PCP-major.
+        pcp_rank, tp_rank = divmod(group_rank, tp_size)
+        rows = slice(2 * pcp_rank, 2 * pcp_rank + 2)
+        projection.tp_rank = tp_rank * 4 + pcp_rank
         projection.pcp_group = SimpleNamespace(
             world_size=4,
             device_communicator=None,
             all_gather=Mock(return_value=gathered),
-            reduce_scatter=Mock(side_effect=lambda x, dim, rows=rows: x[rows] * 4),
+            reduce_scatter=reduce_with_peers(physical[tp_rank], pcp_rank, rows),
         )
-        projection.tp_group = SimpleNamespace(world_size=tp_size, all_reduce=Mock(side_effect=lambda x: x * tp_size))
+        projection.tp_group = SimpleNamespace(
+            world_size=tp_size, all_reduce=reduce_with_peers(physical.sum(dim=1)[:, rows], tp_rank)
+        )
+        expected_rows = rows
+        if combined:
+            expected_rows = slice(group_rank, group_rank + 1)
+            projection.head_parallel_group = SimpleNamespace(
+                world_size=4 * tp_size,
+                reduce_scatter=reduce_with_peers(physical.flatten(0, 1), projection.tp_rank, expected_rows),
+            )
         with override_forward_context(context):
             result = model(gathered[rows])
-        torch.testing.assert_close(result, reference[scatter[rows]])
+        expected = parts.sum(dim=(0, 1)) if combined or reduce_results else parts[tp_rank].sum(dim=0)
+        torch.testing.assert_close(result, expected[scatter[expected_rows]])
         projection.pcp_group.all_gather.assert_called_once()
-        projection.pcp_group.reduce_scatter.assert_called_once()
+        if combined:
+            projection.head_parallel_group.reduce_scatter.assert_called_once()
+        assert projection.pcp_group.reduce_scatter.call_count == int(not combined)
         assert projection.tp_group.all_reduce.call_count == int(reduce_results and tp_size > 1)
 
 
 @pytest.mark.parametrize(
-    ("local_tokens", "pcp_padding"),
+    ("rank_rows", "use_dcp", "expect_combined"),
     [
-        pytest.param(3, 0, id="three-real-tokens-per-pcp-rank"),
-        pytest.param(3, 1, id="three-slots-with-pcp-padding"),
-        pytest.param(4, 1, id="four-aligned-slots"),
-        pytest.param(4, 0, id="unpadded-fused-permutation"),
+        pytest.param(([0, 2, 4], [1, 3, 5]), False, False, id="three-real-tokens-per-pcp-rank"),
+        pytest.param(([0, 2, 4], [1, 3]), False, False, id="three-slots-with-pcp-padding"),
+        pytest.param(([0, 2, 4, 6], [1, 3, 5]), False, True, id="four-aligned-slots"),
+        pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), False, True, id="unpadded-fused-permutation"),
+        pytest.param(([0, 1], [0, 1]), True, False, id="dcp-replicated-short-prefill"),
+        pytest.param(([0, 1, 2, 5], [0, 1, 3, 4]), True, False, id="dcp-replicated-and-sharded"),
+        pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), True, True, id="dcp-fully-sharded"),
     ],
 )
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3])
-def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, pcp_padding, device, monkeypatch):
+def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
+    rank_rows, use_dcp, expect_combined, device, monkeypatch
+):
     from vllm_ascend.models.common.ops import sequence_parallel
     from vllm_ascend.models.qwen4_exp import model as qwen4
 
-    # Alternate logical token ownership between the PCP ranks. The combined
-    # extent is divisible by four even for three local tokens.
-    tokens = 2 * local_tokens - pcp_padding
-    owners = (torch.arange(0, tokens, 2), torch.arange(1, tokens, 2))
+    local_tokens = max(map(len, rank_rows))
+    tokens = max(map(max, rank_rows)) + 1
+    owners = [torch.tensor(rows) for rows in rank_rows]
     restore = torch.empty(tokens, dtype=torch.long)
     gathered = torch.full((2 * local_tokens, 8), -99.0)
-    for pcp_rank, indices in enumerate(owners):
+    # Rank zero is the canonical source of any replicated rows.
+    for pcp_rank in (1, 0):
+        indices = owners[pcp_rank]
         physical = pcp_rank * local_tokens + torch.arange(indices.numel())
         restore[indices] = physical
         gathered[physical] = (indices.float() + 1)[:, None]
@@ -336,7 +367,8 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
         torch.ops.vllm, "ascend_sp_reduce_scatter_impl", sequence_parallel._ascend_sp_reduce_scatter_impl
     )
     shard_size = (local_tokens + 1) // 2
-    for pcp_rank, indices in enumerate(owners):
+    for pcp_rank in (1, 0):
+        indices = owners[pcp_rank]
         builder = SimpleNamespace(
             pcp_size=2,
             pcp_rank=pcp_rank,
@@ -359,7 +391,8 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
                 local_token_indices=indices,
             ),
         )
-        metadata.pcp_fused_permutation = local_tokens == 4 and pcp_padding == 0
+        metadata.num_actual_tokens = tokens
+        metadata.pcp_fused_permutation = not use_dcp and expect_combined and tokens == gathered.shape[0]
         expected_local = torch.zeros(2 * shard_size, 2)
         expected_local[: indices.numel()] = (4 * (indices.float() + 1))[:, None]
         for tp_rank in range(2):
@@ -413,6 +446,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             attention.in_proj_qkvz = _Linear(8)
             attention.gqa_interleaved_layout = False
             attention.use_packed_gdn = True
+            attention.pcp_uses_dcp = use_dcp
             attention.out_proj = projection
             decoder = SimpleNamespace(
                 ple=None,
@@ -438,10 +472,10 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
                 )
 
             torch.testing.assert_close(output, expected_local[tp_rank * shard_size : (tp_rank + 1) * shard_size])
-            if local_tokens == 3:
-                expected_calls = ["pcp_all_gather", "pcp_all_reduce", "pcp_select", "decoder_tp_scatter"]
-            else:
+            if expect_combined:
                 expected_calls = ["pcp_all_gather", "combined_reduce_scatter"]
+            else:
+                expected_calls = ["pcp_all_gather", "pcp_all_reduce", "pcp_select", "decoder_tp_scatter"]
             assert [entry[0] for entry in communication.mock_calls] == expected_calls
 
 

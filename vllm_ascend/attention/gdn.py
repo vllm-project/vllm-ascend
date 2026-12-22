@@ -220,6 +220,7 @@ def shard_gdn_heads_over_pcp(
 
     layer.tp_size = get_head_parallel_size(parallel_config)
     layer.tp_rank = get_head_parallel_rank()
+    layer.pcp_uses_dcp = parallel_config.decode_context_parallel_size > 1
     prefix = layer.prefix
     qkv_sizes = [layer.key_dim, layer.key_dim, layer.value_dim]
     layer.conv1d = HeadParallelColumnLinear(
@@ -590,6 +591,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             pcp_group is not None
             and metadata is not None
             and not self.out_proj.reduce_results
+            # DCP can replicate short requests on every PCP rank. The inverse
+            # restore index covers only one copy. Use the per-rank local
+            # indices unless the entire gathered extent contains unique rows.
+            and (not self.pcp_uses_dcp or metadata.num_actual_tokens == metadata.pcp_restore_idx.numel())
             and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )

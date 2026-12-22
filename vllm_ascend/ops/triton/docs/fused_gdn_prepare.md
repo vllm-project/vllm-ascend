@@ -49,7 +49,11 @@ the projection or decoder still performs the usual TP reduction.
 
 The builder excludes batches with padding, replicated rows, decode or
 speculative tokens. These batches keep the existing masked gather path.
-PCP warmup registers both packed preparation signatures.
+For DCP, the combined output scatter is safe only when the number of live
+tokens matches the gathered extent. Otherwise the projection reduces all
+rows and each rank selects its own rows, including the replicas.
+PCP warmup registers both packed preparation signatures. The norm kernel
+uses 64-bit row offsets because Z retains the full QKVZ row stride.
 
 ## Parameters
 

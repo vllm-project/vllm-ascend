@@ -39,7 +39,8 @@ def _gdn_layer_norm_scatter_kernel(
     Z_IN_SCATTER_ORDER: tl.constexpr,
 ):
     """Apply gated RMSNorm while writing PCP scatter-ordered token rows."""
-    dst_token = tl.program_id(0)
+    # The gate aliases packed QKVZ, so its row offset can exceed int32 before X or Y does.
+    dst_token = tl.program_id(0).to(tl.int64)
     head = tl.arange(0, BLOCK_H)
     cols = tl.arange(0, BLOCK_N)
     token_valid = tl.load(valid + dst_token).to(tl.int1)

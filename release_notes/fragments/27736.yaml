@@ -6,3 +6,9 @@ entries:
       eager prefill with prefill context parallelism and DCP size one.
       This also applies when tensor parallelism is disabled.
     model: Qwen4Exp
+  - category: bugfix
+    text: >-
+      Qwen4Exp preserves the output of short requests replicated across
+      prefill context parallel ranks when decode context parallelism and
+      sequence parallelism are both enabled.
+    model: Qwen4Exp
