@@ -791,6 +791,9 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         worker.reload_weights(partial, None, False)
         worker.model_runner.reload_weights.assert_called_once_with(partial, None, False)
 
+        worker.reload_weights(weights_iterator=None)
+        worker.model_runner.reload_weights.assert_called_with(weights_iterator=None)
+
         worker.model_config.sleep_preserve_parameter_names = []
         worker.reload_weights(weights_iterator=full)
         worker.model_runner.reload_weights.assert_called_with(weights_iterator=full)
