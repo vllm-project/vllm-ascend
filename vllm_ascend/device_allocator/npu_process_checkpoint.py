@@ -157,7 +157,24 @@ class _HBMMonitor:
             time.sleep(0.5)
 
 
+class _CheckpointTrace(set[Path]):
+    """Keep the generated filenames used for the first backend cache key."""
+
+    generated: tuple[Path, ...] | None = None
+
+    def clear(self) -> None:
+        # vLLM consumes traced_files when it chooses the cache directory.
+        # AOT reload reconstructs real modules but drops exec/frozen names.
+        if self.generated is None:
+            self.generated = tuple(path for path in self if str(path).startswith("<"))
+        super().clear()
+
+
 def _index_weights(worker):
+    compilation = worker.vllm_config.compilation_config
+    if envs.VLLM_USE_AOT_COMPILE and isinstance(getattr(compilation, "traced_files", None), set):
+        compilation.traced_files = _CheckpointTrace(compilation.traced_files)
+
     # Hold live references for in-place updates. Walking the model again after
     # profiling would include KV views with gaps and graph workspaces.
     tensors = collect_transferable_tensors(worker.get_model(), processed_layout=True)
@@ -226,11 +243,19 @@ def _transfer(path: Path, tensors, restore: bool):
 
 
 @torch.inference_mode()
-def _checkpoint_weights(worker, directory: str, restore: bool):
+def _checkpoint_weights(worker, directory: str, restore: bool, generated_paths=None):
     worker.synchronize_device()
     size = _transfer(Path(directory) / str(worker.rank), worker._sleep_weights, restore)
     worker.synchronize_device()
     logger.info("Rank %d %s %d bytes of model state", worker.rank, "restored" if restore else "saved", size)
+    trace = getattr(worker.vllm_config.compilation_config, "traced_files", None)
+    if not isinstance(trace, _CheckpointTrace):
+        return ()
+    if not restore:
+        return trace.generated or ()
+    # Restore only this rank's pseudo-paths. vLLM still validates the real
+    # sources and computes its own cache key from the current configuration.
+    trace.update(generated_paths[worker.rank])
 
 
 def _trim_normal_pages() -> None:
@@ -286,6 +311,7 @@ class NPUProcessCheckpoint:
     def __init__(self, vllm_config):
         self._config = vllm_config
         self._snapshot: tempfile.TemporaryDirectory | None = None
+        self._generated_paths: list[tuple[Path, ...]] = []
         self._preloaded: PreloadedPool | None = None
         self._pool: MultiprocExecutor | None = None
         self._monitor: _HBMMonitor | None
@@ -386,7 +412,7 @@ class NPUProcessCheckpoint:
         try:
             self._sizes = self._rpc(_index_weights)
             if self._snapshot is not None:
-                self._rpc(_checkpoint_weights, self._snapshot.name, True)
+                self._rpc(_checkpoint_weights, self._snapshot.name, True, self._generated_paths)
             if self._failure_callback is not None:
                 self.pool.register_failure_callback(self._failure_callback)
         except BaseException:
@@ -441,6 +467,7 @@ class NPUProcessCheckpoint:
         if self._snapshot is not None:
             self._snapshot.cleanup()
             self._snapshot = None
+            self._generated_paths = []
 
     def suspend(self, level: int = 1) -> None:
         """Save live weights if requested and release the entire worker world."""
@@ -469,7 +496,7 @@ class NPUProcessCheckpoint:
             # for host bandwidth during the weight copy.
             if preload and pc.data_parallel_size == 1:
                 self._preloaded = PreloadedPool(self._pool_config(), self._snapshot.name)
-            self._rpc(_checkpoint_weights, self._snapshot.name, False)
+            self._generated_paths = self._rpc(_checkpoint_weights, self._snapshot.name, False)
             if preload and pc.data_parallel_size > 1:
                 self._preloaded = PreloadedPool(self._pool_config(), self._snapshot.name)
         self._rpc(_release_resources)

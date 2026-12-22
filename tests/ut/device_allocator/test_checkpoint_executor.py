@@ -198,6 +198,93 @@ class TestCheckpointExecutor(TestCase):
             for (_, actual), (_, expected) in zip(target, source):
                 torch.testing.assert_close(actual, expected)
 
+    @patch.object(storage, "_transfer", return_value=4)
+    @patch.object(storage, "collect_transferable_tensors", return_value=[("weight", torch.zeros(1))])
+    @patch.object(storage.envs, "VLLM_USE_AOT_COMPILE", True)
+    def test_checkpoint_replays_only_generated_paths_per_rank(self, collect, transfer):
+        worker = MagicMock(rank=1)
+        config = worker.vllm_config.compilation_config
+        config.traced_files = {Path("source.py")}
+        storage._index_weights(worker)
+        trace = config.traced_files
+        marker = Path("<generated>")
+        trace.add(marker)
+        trace.clear()
+        self.assertFalse(trace)
+        # Later compilations use the first backend's cache directory.
+        trace.add(Path("<later>"))
+        trace.clear()
+        saved = storage._checkpoint_weights(worker, "/unused", False)
+        self.assertEqual(saved, (marker,))
+
+        config.traced_files = {Path("current.py")}
+        storage._index_weights(worker)
+        storage._checkpoint_weights(worker, "/unused", True, [(Path("<other>"),), saved])
+        self.assertEqual(config.traced_files, {Path("current.py"), marker})
+        config.traced_files.clear()
+        self.assertEqual(storage._checkpoint_weights(worker, "/unused", False), saved)
+
+    @patch.object(storage, "_transfer", return_value=4)
+    @patch.object(storage, "collect_transferable_tensors", return_value=[("weight", torch.zeros(1))])
+    @patch.object(storage.envs, "VLLM_USE_AOT_COMPILE", False)
+    def test_checkpoint_without_aot_leaves_trace_alone(self, collect, transfer):
+        worker = MagicMock(rank=0)
+        trace = worker.vllm_config.compilation_config.traced_files = {Path("model.py")}
+        storage._index_weights(worker)
+        self.assertEqual(storage._checkpoint_weights(worker, "/unused", False), ())
+        storage._checkpoint_weights(worker, "/unused", True, [(Path("<unused>"),)])
+        self.assertIs(worker.vllm_config.compilation_config.traced_files, trace)
+        self.assertEqual(trace, {Path("model.py")})
+
+    def test_checkpoint_dummy_values_are_local_to_loader(self):
+        from vllm.model_executor.model_loader import DummyModelLoader, get_model_loader_cls
+
+        from vllm_ascend.device_allocator import checkpoint_worker
+
+        config = SimpleNamespace(load_format="dummy", model_loader_extra_config={})
+        self.assertIs(get_model_loader_cls(config), DummyModelLoader)
+        config.load_format = checkpoint_worker._RESTORE_FORMAT
+        loader = get_model_loader_cls(config)(config)
+        with patch.object(DummyModelLoader, "load_model") as load:
+            loader.load_model(None, None)
+            load.assert_called_once()
+        self.assertEqual(config.load_format, "dummy")
+        self.assertIs(get_model_loader_cls(config), DummyModelLoader)
+
+        def weight(dtype=torch.int8, device="npu", ndim=2):
+            return SimpleNamespace(dtype=dtype, device=SimpleNamespace(type=device), ndim=ndim)
+
+        matrices = [weight(ndim=3), *(weight(dtype) for dtype in (torch.bfloat16, torch.float16, torch.float32))]
+        explicit = weight()
+        explicit.dummy_weight_value = 7
+        others = [
+            ("weight", weight(device="cpu")),
+            ("bias", weight()),
+            ("weight", weight(dtype=torch.uint8)),
+            ("weight_scale", weight(dtype=torch.float32)),
+            ("weight", weight(ndim=1)),
+        ]
+        model = MagicMock()
+        model.named_parameters.return_value = [
+            *((f"proj{i}.weight", param) for i, param in enumerate(matrices)),
+            ("other.weight", explicit),
+            *others,
+        ]
+
+        def check(*args):
+            self.assertTrue(all(t.dummy_weight_value == 0 for t in matrices))
+            self.assertEqual(explicit.dummy_weight_value, 7)
+            self.assertTrue(all(not hasattr(t, "dummy_weight_value") for _, t in others))
+            raise RuntimeError("load failed")
+
+        with (
+            patch.object(DummyModelLoader, "load_weights", side_effect=check),
+            self.assertRaisesRegex(RuntimeError, "load failed"),
+        ):
+            loader.load_weights(model, None)
+        self.assertTrue(all(not hasattr(t, "dummy_weight_value") for t in matrices))
+        self.assertEqual(explicit.dummy_weight_value, 7)
+
     def make_executor(self, *, missing_dcmi=False, **parallel):
         config = MagicMock()
         config.parallel_config = SimpleNamespace(

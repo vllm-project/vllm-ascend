@@ -19,10 +19,7 @@
 pre-initialized / shared Engram tables."""
 
 import torch
-from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.model_loader import dummy_loader, weight_utils
-
-from vllm_ascend.device_allocator import CHECKPOINT_WORKER_CLS
 
 _SKIP_DUMMY_INIT_ATTR = "_ascend_skip_dummy_init"
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
@@ -56,20 +53,6 @@ def ascend_initialize_single_dummy_weight(
     """Ascend-safe wrapper for ``initialize_single_dummy_weight``."""
     if param.device.type == "meta" or getattr(param, _SKIP_DUMMY_INIT_ATTR, False):
         return
-
-    # L1 restores finalized weights before the first forward. Keep the
-    # normal layout conversions, but avoid generating random packed bytes.
-    if (
-        param.device.type == "npu"
-        and param.dtype == torch.int8
-        and param.ndim >= 2
-        and name.endswith("weight")
-        and getattr(param, "dummy_weight_value", None) is None
-    ):
-        config = get_current_vllm_config_or_none()
-        if config is not None and config.parallel_config.worker_cls == CHECKPOINT_WORKER_CLS:
-            param.zero_()
-            return
 
     if param.device.type == "npu" and param.dtype in _SUB_16BIT_FLOAT_DTYPES:
         if (value := getattr(param, "dummy_weight_value", None)) is not None:

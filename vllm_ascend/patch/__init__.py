@@ -1236,16 +1236,6 @@
 #       for regular and online-quantized loading, migrate parameter producers
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
-#   3. L1 process checkpoint restoration
-#    Why:
-#       Generating random bytes for packed matrices costs seconds per wake.
-#    How:
-#       Zero signed INT8 weight matrices only in the L1 checkpoint worker.
-#       Preserve explicit dummy values and normal post-load transformations.
-#    Related PR:
-#       https://github.com/vllm-project/vllm-ascend/pull/25780
-#    Removal criteria:
-#       Use an upstream layout-only dummy loading mode when available.
 #
 # ** File: platform/patch_qwen4_config.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
