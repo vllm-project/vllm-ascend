@@ -7,6 +7,4 @@
 
 !!! note "Atlas 300I A2"
 
-    Atlas 300I A2 uses the same compute processor as Atlas 800I A2 and connects
-    through PCIe instead of HCCS. Use the Atlas 800I A2 installation image and
-    follow the Atlas A2 instructions.
+    Atlas 300I A2 uses the same compute processor as Atlas 800I A2 and connects through PCIe instead of HCCS. Use the Atlas 800I A2 installation image and follow the Atlas A2 instructions.
