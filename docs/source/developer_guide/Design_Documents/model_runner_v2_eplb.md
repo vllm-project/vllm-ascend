@@ -173,9 +173,10 @@ Initialization confirms engine creation, registration, metadata exchange, and co
 Asynchronous mode (`hixl` / `torch_gloo`) publishes one layer at a time from
 the background worker and waits for the model-runner thread to commit the
 placement and refresh the layer's device lookup before reusing the receive
-workspace. Synchronous mode (`hccl`) rearranges changed layers synchronously at
-step boundaries, refreshing each layer's placement and device lookup in place
-before resuming inference.
+workspace. Synchronous mode (`hccl`) plans changed layers on the trigger step
+and paces their weight transfer, map commit, and in-place lookup refresh across
+consecutive step boundaries (one changed layer per step by default), resetting
+the next rearrangement interval after the final changed layer commits.
 
 ## Invariants
 
