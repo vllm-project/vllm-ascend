@@ -44,6 +44,7 @@ class HiSparseConnector(CoreHiSparseConnector):
             raise ValueError("HiSparseConnector requires a HiSparse host pool")
         self.connector_scheduler = None
         self.connector_worker = AscendHiSparseConnectorWorker(vllm_config, kv_cache_config)
+        self.connector_worker.native_qsa = self._resident_max_len is not None
 
     def bind_kv_cache_manager(self, kv_cache_manager):
         super().bind_kv_cache_manager(kv_cache_manager)
@@ -102,13 +103,6 @@ class HiSparseConnector(CoreHiSparseConnector):
             all_context_pages_on_device=all_resident,
             residency_updates=coordinator.take_residency_updates(scheduled),
         )
-
-    def start_load_kv(self, forward_context, **kwargs):
-        if self._resident_max_len is not None:
-            # Core uses this count only to stage mirror slots on the CPU.
-            # Keep request indices and the real attention metadata intact.
-            kwargs["num_tokens"] = 0
-        return super().start_load_kv(forward_context, **kwargs)
 
     _restoring: set[str] | None = None
 

@@ -248,22 +248,26 @@ def test_resident_mxfp8_masks_padded_and_out_of_range_writes(mxfp8_layer):
     assert batch.table[[0, 2]].tolist() == [[0, 5], [4, 2]]
 
 
-def test_resident_mxfp8_mtp2_reads_physical_pages_after_reorder(monkeypatch, mxfp8_layer):
+@pytest.mark.parametrize("offset", [0, 1])
+def test_resident_mxfp8_mtp2_reads_physical_pages_after_reorder(monkeypatch, mxfp8_layer, offset):
     layer = mxfp8_layer
     layer._resident_qsa_limit = 150
-    states = torch.tensor([1, 0], dtype=torch.int32)
-    table = torch.tensor([[5, 2], [3, 1]], dtype=torch.int32)
+    step_states = torch.tensor([-1] * offset + [1, 0], dtype=torch.int32)
+    states = step_states[offset:]
+    table = torch.tensor([[5, 2], [3, 1]] + [[0, 0]] * offset, dtype=torch.int32)
     # Reserve the actual A5 TP2 stride. A neighbouring layer occupies the
     # region before our view and padding follows the four native planes.
     pool = torch.full((6, 887808), 99, dtype=torch.uint8)
     start = 544 * 128
     storage = pool[:, start : 2 * start].view(torch.bfloat16).unflatten(1, (128, 272))
-    slots = torch.empty(6, dtype=torch.int32)
+    step_slots = torch.full((offset * 3 + 6,), -1, dtype=torch.int32)
+    slots = step_slots[offset * 3 :]
     layer.hisparse_cache = SimpleNamespace(
-        runtime=SimpleNamespace(request_state_indices=states),
+        forward=SimpleNamespace(request_offset=offset, token_offset=offset * 3),
+        runtime=SimpleNamespace(request_state_indices=step_states),
         view=SimpleNamespace(cache=storage),
         block_table=table,
-        slot_mapping=slots,
+        slot_mapping=step_slots,
     )
     # The resident path must not require a packed write target or a resolver.
     layer.index_group = SimpleNamespace(prepare_for_batch=lambda *_: None)

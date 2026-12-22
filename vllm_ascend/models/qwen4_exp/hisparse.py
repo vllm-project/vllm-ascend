@@ -281,8 +281,14 @@ def run_qsa_hisparse(
             states = cache.runtime.request_state_indices
             if states is None:
                 raise RuntimeError("Resident QSA requires HiSparse request state indices")
+            forward = getattr(cache, "forward", None)
             metadata.resident_batch = prepare_resident_qsa_c8(
-                native, metadata, indexer_metadata, states, cache.slot_mapping
+                native,
+                metadata,
+                indexer_metadata,
+                states,
+                cache.slot_mapping[getattr(forward, "token_offset", 0) :],
+                request_offset=getattr(forward, "request_offset", 0),
             )
         batch = metadata.resident_batch
         store_resident_qsa_c8(layer, native, batch.slots, key, value)

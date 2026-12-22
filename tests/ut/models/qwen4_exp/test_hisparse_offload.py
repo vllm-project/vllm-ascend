@@ -4,9 +4,12 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 from vllm.v1.hisparse.runtime import PagedCacheView
 
+from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
 from vllm_ascend.models.qwen4_exp.hisparse_offload import bind_offload, prepare_offload
 
@@ -15,15 +18,18 @@ def _i32(values):
     return torch.tensor(values, dtype=torch.int32)
 
 
-def _plan(states, completed, sizes, decodes, padding=0):
+def _plan(states, completed, sizes, decodes, padding=0, offset=0):
     # The compressed device table is in scheduler-state order. Its six
     # physical entries cover two head, twelve cold and two tail pages.
     rows = len(states)
     cache = SimpleNamespace(
-        runtime=SimpleNamespace(request_state_indices=_i32(states)),
+        forward=SimpleNamespace(request_offset=offset),
+        runtime=SimpleNamespace(request_state_indices=_i32([-1] * offset + states)),
         block_table=_i32([[1, 2, 3, 4, 5, 6] + [99] * 10]) + 10 * torch.arange(rows, dtype=torch.int32)[:, None],
         host_block_table=torch.arange(100, 100 + rows * 16, dtype=torch.int32).view(rows, 16),
     )
+    if offset:
+        cache.host_block_table = torch.cat([torch.zeros((offset, 16), dtype=torch.int32), cache.host_block_table])
     lengths = [done + count for done, count in zip(completed, sizes)]
     ids = [i for i, count in enumerate(sizes) for _ in range(count)]
     positions = [pos for done, length in zip(completed, lengths) for pos in range(done, length)]
@@ -40,10 +46,12 @@ def _plan(states, completed, sizes, decodes, padding=0):
     return prepare_offload(cache, metadata, indexer, start=2, end=14, limit=16 * 128)
 
 
-def test_chunked_prefill_and_mtp_cross_cold_boundaries():
+@pytest.mark.parametrize("offset", [0, 2])
+def test_chunked_prefill_and_mtp_cross_cold_boundaries(offset):
     # Decode spans two scratch blocks. The prefills cross the cold-to-tail
     # and head-to-cold boundaries, respectively, in a permuted batch.
-    plan = _plan([2, 0, 1], [8 * 128 - 1, 14 * 128 - 2, 2 * 128 - 1], [3, 5, 4], decodes=1)
+    plan = _plan([2, 0, 1], [8 * 128 - 1, 14 * 128 - 2, 2 * 128 - 1], [3, 5, 4], decodes=1, offset=offset)
+    assert plan.states.tolist() == [2, 0, 1]
     assert plan.decode_ids.tolist() == [0, 0, 0]
     assert plan.partial.tolist() == [[107]]
     assert plan.write_host.tolist() == [[107, 108], [129, -1], [134, -1]]
@@ -62,6 +70,16 @@ def test_chunked_prefill_and_mtp_cross_cold_boundaries():
             *range((30 + lane) * 128, (30 + lane) * 128 + 3),
         ]
         assert batch.slots[8:].tolist() == [(72 + lane) * 128 + 127, 78 * 128, 78 * 128 + 1, 78 * 128 + 2]
+
+
+def test_native_worker_skips_only_the_mirror_snapshot(monkeypatch):
+    staged = []
+    monkeypatch.setattr(HiSparseConnectorWorker, "_stage_row_mirror_mapping", lambda self, n: staged.append(n))
+    worker = object.__new__(AscendHiSparseConnectorWorker)
+    worker._stage_row_mirror_mapping(168)
+    worker.native_qsa = True
+    worker._stage_row_mirror_mapping(144)
+    assert staged == [168]
 
 
 def test_decode_graph_padding_never_reads_or_writes_live_pages():

@@ -78,13 +78,15 @@ def prepare_resident_qsa_c8(
     indexer_metadata: QSAIndexerMetadataProtocol,
     state_indices: torch.Tensor,
     slot_mapping: torch.Tensor,
+    *,
+    request_offset: int = 0,
 ) -> ResidentQsaBatch:
     """Use HiSparse physical write slots and the current request-to-state permutation."""
     num_states = native.pages.shape[0]
-    if metadata.num_reqs > state_indices.numel() or num_states != state_indices.numel():
+    if request_offset < 0 or request_offset + metadata.num_reqs > num_states or num_states != state_indices.numel():
         raise ValueError("Resident QSA cache must cover all HiSparse request states")
     n = metadata.num_actual_tokens
-    states = state_indices[: metadata.num_reqs]
+    states = state_indices[request_offset : request_offset + metadata.num_reqs]
     requests = metadata.req_id_per_token[:n]
     positions = indexer_metadata.logical_positions[:n]
     invalid = (states < 0) | (states >= num_states)

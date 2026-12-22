@@ -68,6 +68,7 @@ def bind_offload(layer, cache) -> OffloadViews:
 
 @dataclass
 class OffloadBatch:
+    states: torch.Tensor
     batches: list[ResidentQsaBatch]
     host: torch.Tensor
     restore: torch.Tensor
@@ -81,7 +82,8 @@ def prepare_offload(cache, metadata, indexer, start, end, limit) -> OffloadBatch
     # All tables follow the current input order except the connector's
     # persistent device table, which is indexed by scheduler state.
     b, n, d = metadata.num_reqs, metadata.num_actual_tokens, metadata.num_decodes
-    states = cache.runtime.request_state_indices[:b]
+    first = getattr(getattr(cache, "forward", None), "request_offset", 0)
+    states = cache.runtime.request_state_indices[first : first + b]
     valid = (states >= 0) & (states < cache.block_table.size(0))
     lengths = indexer.seq_lens[:b].masked_fill(~valid, 0)
     positions = indexer.logical_positions[:n]
@@ -93,7 +95,7 @@ def prepare_offload(cache, metadata, indexer, start, end, limit) -> OffloadBatch
     virtual = p - distance + distance // LANES
     blocks = cache.block_table.index_select(0, states.masked_fill(~valid, 0)).index_select(1, virtual)
     live = (p * GBSA_PAGE_SIZE < lengths[:, None]) & (blocks > 0)
-    host = cache.host_block_table[:b, :cols]
+    host = cache.host_block_table[first : first + b, :cols]
     host = host.masked_fill(~live | (host <= 0), -1)
     base = blocks * LANES + distance % LANES
     # Padding rows do not own pages. Keep page zero as the GBSA sentinel.
@@ -125,7 +127,7 @@ def prepare_offload(cache, metadata, indexer, start, end, limit) -> OffloadBatch
     write_host = host.gather(1, which).masked_fill(~used, -1)
     write_device = tables[0].gather(1, which)
     partial = write_host[:d, :1].masked_fill(done[:d, None] <= changed[:d, :1] * GBSA_PAGE_SIZE, -1)
-    return OffloadBatch(batches, host, restore, write_host, write_device, partial, decode_ids)
+    return OffloadBatch(states, batches, host, restore, write_host, write_device, partial, decode_ids)
 
 
 def run_offload(layer, cache, metadata, indexer, selected, query, key, value, output):
@@ -150,9 +152,7 @@ def run_offload(layer, cache, metadata, indexer, selected, query, key, value, ou
     if dec:
         trace = None
         if trace_hook is not None:
-            trace = trace_hook.record(
-                layer, cache.runtime.request_state_indices, plan.decode_ids, batch.positions, compact[:dec], stats, d
-            )
+            trace = trace_hook.record(layer, plan.states, plan.decode_ids, batch.positions, compact[:dec], stats, d)
         qsa_refill_groups(
             host,
             device,
