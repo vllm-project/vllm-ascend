@@ -594,6 +594,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
             ]
             if aligned_builders:
+                targets = getattr(self, "_ascend_tail_checkpoints", None)
+                tail_rows = (
+                    {i: targets[r] for i, r in enumerate(input_batch.req_ids) if r in targets}
+                    if targets and not for_capture
+                    else None
+                )
+                for _, builder in aligned_builders:
+                    builder._ascend_tail_rows = tail_rows
                 ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
                 indices = ctx.compute_aligned_state_indices(input_batch.seq_lens, num_reqs)
                 index_views = self._get_aligned_state_index_views(indices)

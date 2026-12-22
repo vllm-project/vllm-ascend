@@ -188,3 +188,79 @@ def test_checkpoint_prefill_matches_dense_inputs_and_restored_tail(layout, cache
     torch.testing.assert_close(snapshots[[0, 2]], dense_snapshots[[0, 2]], rtol=1e-5, atol=1e-6)
     assert torch.isfinite(snapshots[[0, 2]]).all()
     assert torch.isnan(snapshots[1]).all()
+
+
+@pytest.mark.parametrize(
+    "heads,length,prefix",
+    [
+        (2, 128, 64),
+        (32, 856, 768),
+        (32, 832, 768),
+        (32, 1452, 1408),
+        (32, 832, 800),
+        (32, 856, 832),
+        (32, 812, 800),
+        (32, 708, 704),
+        (32, 1240, 1216),
+        (32, 2287, 2272),
+        (32, 6312, 6304),
+        (32, 7212, 7200),
+    ],
+)
+def test_native_fla_chunk_state_matches_separate_prefix(heads, length, prefix):
+    from inspect import signature
+
+    from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd
+
+    from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+    from vllm_ascend.device.device_op import DeviceOperator
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+    from vllm_ascend.ops.gdn_checkpoint import select_fla_checkpoint_states
+
+    profile = get_current_hardware_profile()
+    try:
+        exports_states = "return_intermediate_states" in signature(chunk_gated_delta_rule_fwd).parameters
+    except (TypeError, ValueError):
+        exports_states = False
+    if not profile.supports(HardwareCapability.FLA_GDN_PREFILL) or not exports_states:
+        pytest.skip("Native FLA GDN prefill does not export intermediate states")
+    use_chunk32 = profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+    chunk_size = 32 if use_chunk32 else 64
+    if prefix % chunk_size:
+        pytest.skip("Checkpoint offset is not aligned to the native FLA chunk size")
+    torch.manual_seed(31)
+    device = torch.device("npu")
+    dim = 128
+    builder = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_value_heads=heads)),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        )
+    )
+    q, k, v = (torch.randn(1, length, heads, dim, device=device, dtype=torch.bfloat16) * 0.1 for _ in range(3))
+    g = torch.full((1, length, heads), -0.01, device=device)
+    beta = torch.full((1, length, heads), 0.0 if use_chunk32 else 0.5, device=device, dtype=torch.bfloat16)
+    initial = torch.randn(1, heads, dim, dim, device=device, dtype=torch.bfloat16) * 0.001
+
+    def prefill(tokens, return_intermediate_states):
+        cu_cpu = torch.tensor([0, tokens], dtype=torch.int32)
+        meta = _build_non_spec_chunked_prefill_metadata(builder, cu_cpu, device)
+        return DeviceOperator.fla_gdn_prefill(
+            *(tensor[:, :tokens] for tensor in (q, k, v, g, beta)),
+            initial,
+            dim**-0.5,
+            meta,
+            chunk_gated_delta_rule_fwd,
+            return_intermediate_states=return_intermediate_states,
+        )
+
+    output, final, h = prefill(length, True)
+    plain_output, plain_final = prefill(length, False)
+    _, prefix_final = prefill(prefix, False)
+    selected = select_fla_checkpoint_states(
+        h, final, torch.tensor([0, length], device=device), torch.tensor([prefix], device=device), chunk_size
+    )
+    assert h.dtype == torch.bfloat16
+    torch.testing.assert_close(output, plain_output, rtol=0, atol=0)
+    torch.testing.assert_close(final, plain_final, rtol=0, atol=0)
+    torch.testing.assert_close(selected, prefix_final.to(h.dtype).to(selected.dtype), rtol=0.02, atol=1e-4)

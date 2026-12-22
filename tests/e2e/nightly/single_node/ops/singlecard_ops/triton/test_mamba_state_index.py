@@ -149,3 +149,27 @@ def test_rejects_overlapping_state_rows() -> None:
 
     with pytest.raises(ValueError, match=r"stride\(0\)"):
         gather_ssm_states(state, indices, has_initial_state)
+
+
+def test_joint_state_store_with_masked_checkpoint():
+    from types import SimpleNamespace
+
+    from vllm_ascend.ops.triton.mamba.joint_state import try_store_gdn_states
+
+    def idx(rows):
+        return torch.tensor(rows, device="npu", dtype=torch.int32)
+
+    x = torch.arange(64 * 4, device="npu").view(64, 4).bfloat16()
+    conv = x.new_zeros((4, 3, 4))
+    state = x.new_zeros((4, 1, 4, 4))
+    final = x.new_full((2, 1, 4, 4), 2)
+    snapshots = x.new_full((2, 1, 4, 4), 3)
+    checkpoint = SimpleNamespace(state_indices=idx([3, 0]), checkpoint_offsets=idx([32, 0]))
+    assert try_store_gdn_states(
+        x, conv, snapshots, state, final, idx([0, 48, 64]), checkpoint, idx([1, 0]), idx([1, 2]), 3
+    )
+    torch.testing.assert_close(state[1:3], final)
+    torch.testing.assert_close(state[3], snapshots[1])
+    torch.testing.assert_close(conv[3], x[29:32])
+    assert not state[0].count_nonzero().item()
+    assert not conv[:3].count_nonzero().item()

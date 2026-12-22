@@ -209,6 +209,25 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
             return super().run_fullgraph(desc)
         assert self.update_stream is not None
+        # For shared GQA graph tasks only block_tables are read from metadata.
+        # Reuse the current draft layer table only for the exact captured shape.
+        spec = self.speculator
+        graph = self.graphs[desc]
+        if (
+            not self.is_draft_model_prefill
+            and getattr(spec, "_need_accepted_lengths", False)
+            and isinstance(graph, UpdatableGraph)
+            and graph.tasks
+            and len(spec.draft_attn_layer_names) == 1
+        ):
+            name = next(iter(spec.draft_attn_layer_names))
+            meta = spec.model_state.attn_metadata.get(name)
+            if meta is not None and meta.block_tables.shape[0] == desc.num_reqs:
+                self.update_stream.wait_stream(torch.npu.current_stream())
+                result = super().run_fullgraph(desc)
+                source = spec.build_param_source(desc.num_reqs, {name: meta}, False, num_tokens=desc.num_tokens)
+                graph.update(self.update_stream, graph.resolve_tasks(source))
+                return result
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             desc.num_tokens,

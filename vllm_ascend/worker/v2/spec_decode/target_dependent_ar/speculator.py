@@ -300,6 +300,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         generate_draft.
         """
         self.input_batch = input_batch
+        # Rejections shorten the valid KV prefix. Take one snapshot per proposal.
+        self._accepted_lengths = None
+        self._need_accepted_lengths = (
+            not dummy_run
+            and not is_profile
+            and self.attn_architecture == "GQA"
+            and not self.use_dcp
+            and self.pcp_manager is None
+            and input_batch.num_draft_tokens > 0
+            and self.advance_draft_positions
+            and hasattr(self, "accepted_length_provider")
+        )
         self._eplb_dummy_run = dummy_run
         # PCP can change the draft prefill token layout and uniform decode
         # shape. Negotiate its DP agreement instead of reusing the target's.
@@ -832,7 +844,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
             seq_lens = [
-                min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
+                min(int(seq_len) + step, self.max_model_len)
+                for seq_len in self._draft_base_lengths(self.input_batch.seq_lens_np, num_reqs)
             ]
             seq_lens.extend([0] * (num_reqs_padded - num_reqs))
             for layer_name in self.draft_attn_layer_names:
@@ -884,13 +897,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 fia_params.append(params)
         return fia_params
 
-    def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):
-        # NOTE(drslark) to achieve fully alignment with vllm, `num_rejected` should be subtracted from `seq_lens`
-        # to avoid extra sync overhead, `v2` is currently aligned with NPU `v1` only
+    def _draft_base_lengths(self, fallback, num_reqs):
+        if getattr(self, "_need_accepted_lengths", False):
+            if self._accepted_lengths is None:
+                self._accepted_lengths = self.accepted_length_provider(self.input_batch)
+            if self._accepted_lengths is not None and len(self._accepted_lengths) >= num_reqs:
+                return self._accepted_lengths[:num_reqs]
+        return fallback[:num_reqs]
 
-        # follows the logic in `prepare_eagle_decode` and `update_eagle_inputs`
-        next_seqs_cpu = torch.clamp(seq_lens_cpu[:num_reqs_padded] + step, max=self.max_model_len)
-        next_seqs_cpu[num_reqs:].fill_(0)
+    def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):
+        base = self._draft_base_lengths(seq_lens_cpu, num_reqs)
+        next_seqs_cpu = torch.zeros_like(seq_lens_cpu[:num_reqs_padded])
+        next_seqs_cpu[:num_reqs] = torch.clamp(torch.as_tensor(base) + step, max=self.max_model_len)
         return next_seqs_cpu
 
     def _get_seq_lens_cpu(self, num_reqs_padded: int) -> torch.Tensor:
