@@ -822,7 +822,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # path keeps contiguous heads and a separate output buffer.
         tree = getattr(self, "tree_state", None) if has_spec_decode else None
         use_recoverssm = tree is None and has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
-        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
+        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(self)
         # The native recurrent op requires BF16 Q/K/V even with its fused preprocessing disabled.
         use_upstream_recurrent = has_spec_decode and (
             mixed_qkv.dtype == torch.float16 or attn_metadata.spec_decode_metadata.use_upstream_recurrent
