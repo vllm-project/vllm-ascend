@@ -92,7 +92,7 @@ def test_mla_dcp_partitions_full_and_history_together_before_padding(num_decodes
         patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode),
         patch.object(mla_cp, "get_dcp_local_seq_lens", wraps=mla_cp.get_dcp_local_seq_lens) as partition,
     ):
-        result = builder.build_decode_metadata(0, SimpleNamespace())
+        result = builder.build_decode_metadata(0, SimpleNamespace(causal=True, draft_index=0))
     partition.assert_called_once()
     assert partition.call_args.args[0].tolist() == [[20, 0][:num_decodes], [16, 0][:num_decodes]]
     assert result is decode
@@ -122,7 +122,7 @@ def test_mla_dcp_derives_host_local_lengths_without_common_cpu_lens(rank: int, l
     builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
     # Draft-speculator builds (draft DCP=1 reusing target-DCP builders) carry
     # no device dcp_local_seq_lens.
-    common = SimpleNamespace(dcp_local_seq_lens=None)
+    common = SimpleNamespace(dcp_local_seq_lens=None, causal=True, draft_index=0)
     with patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode):
         result = builder.build_decode_metadata(0, common)
     # Both ranks own eight of the 16 history tokens. The empty row has no KV.
@@ -147,6 +147,8 @@ def test_mla_dcp_v2_mixed_batch_survives_base_decode_length_slice(num_prefills, 
     builder.attn_mask_builder = Mock()
     builder.nope_zero_rope_cache = None
     common = SimpleNamespace(
+        causal=True,
+        draft_index=0,
         num_reqs=1 + num_prefills,
         query_start_loc_cpu=torch.cat([torch.zeros(1, dtype=torch.int32), builder.query_lens.cumsum(0)]),
         positions=torch.arange(builder.num_actual_tokens),

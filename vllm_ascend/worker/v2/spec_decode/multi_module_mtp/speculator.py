@@ -194,7 +194,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def build_param_source(
         self,
         num_reqs_padded: int,
-        draft_attn_metadata: dict,
+        draft_attn_metadata: list[dict],
         is_draft_model_prefill: bool,
         *,
         num_tokens: int | None = None,

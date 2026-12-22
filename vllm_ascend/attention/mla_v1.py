@@ -441,8 +441,8 @@ class AscendMLAMetadata:
 
 
 M = TypeVar("M", bound=AscendMLAMetadata)
-# (DCP size, rank, interleave, decode rows) -> unpadded full and history lengths.
-MLADCPLensCache = dict[tuple[int, int, int, int], tuple[list[int], list[int]]]
+# (DCP size, rank, interleave, decode rows, full only) -> unpadded lengths.
+MLADCPLensCache = dict[tuple[int, int, int, int, bool], tuple[list[int], list[int] | None]]
 
 
 class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):

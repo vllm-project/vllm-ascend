@@ -5,19 +5,26 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.context_parallel import mla_cp
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMetadata, AscendMlaDCPMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
+from vllm_ascend.compilation.updatable_graph import GraphUpdateTask, UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.worker import dcp_utils
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import aclgraph
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
 
@@ -48,7 +55,7 @@ def test_cpu_lengths_cover_all_ranks_and_preserve_global(size, interleave):
     assert torch.equal(torch.stack(rank_lengths).sum(0), lengths)
 
 
-def _build_groups(builders, lengths, device_local, for_capture):
+def _attention_groups(builders):
     spec = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
     cache = KVCacheConfig(
         num_blocks=8,
@@ -67,6 +74,11 @@ def _build_groups(builders, lengths, device_local, for_capture):
         ]
         for group_id, name in enumerate(("layer0", "layer1"))
     ]
+    return groups, cache
+
+
+def _build_groups(builders, lengths, device_local, for_capture, *, causal=True):
+    groups, cache = _attention_groups(builders)
     return attn_utils.build_attn_metadata(
         attn_groups=groups,
         num_reqs=4,
@@ -84,6 +96,7 @@ def _build_groups(builders, lengths, device_local, for_capture):
         dcp_local_seq_lens=device_local,
         is_prefilling=torch.zeros(4, dtype=torch.bool),
         for_cudagraph_capture=for_capture,
+        causal=causal,
     )
 
 
@@ -164,6 +177,15 @@ def test_fia_shares_local_lengths_only_within_batch_and_layout(for_capture, seco
             assert decode.cp_history_seq_len == _local_lengths([first - 1, 127, 0, 0], 8, rank, interleave)
 
 
+def test_mixed_causality_keeps_history_for_target_verification():
+    lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
+    result = _build_groups([_fia_builder(1, 4), _fia_builder(1, 4)], lengths, None, False, causal={0: False, 1: True})
+    noncausal, target = result["layer0"].decode, result["layer1"].decode
+    assert noncausal.cp_seq_len == target.cp_seq_len == [5, 16, 0, 0]
+    assert noncausal.cp_history_seq_len is None
+    assert target.cp_history_seq_len == [4, 16, 0, 0]
+
+
 @pytest.mark.parametrize("size,rank,interleave", [(2, 0, 4), (2, 1, 4), (8, 7, 1)])
 def test_full_draft_steps_refresh_local_lengths_without_aliasing(size, rank, interleave):
     speculator = object.__new__(AscendTargetDependentARSpeculator)
@@ -201,8 +223,97 @@ def test_full_draft_steps_refresh_local_lengths_without_aliasing(size, rank, int
         lengths = [7 + step, 128, 0, 0]
         assert metadata.seq_lens_cpu.tolist() == lengths
         assert metadata.decode.cp_seq_len == _local_lengths(lengths, size, rank, interleave)
-        assert metadata.decode.cp_history_seq_len == _local_lengths([6 + step, 127, 0, 0], size, rank, interleave)
+        assert metadata.decode.cp_history_seq_len is None
     torch.testing.assert_close(speculator.target_input_buffers.seq_lens_cpu[:4], target)
+
+
+@pytest.mark.parametrize("steps", [1, 3])
+def test_dcp_fullgraph_partitions_once_per_draft_step(monkeypatch, steps):
+    """Include the uniform builder, each step and graph parameter resolution."""
+    spec = object.__new__(AscendTargetDependentARSpeculator)
+    spec.attn_architecture = "MLA"
+    spec.use_dcp = True
+    spec.dcp_size = 8
+    spec.dcp_manager = _manager(8, 1, 4)
+    spec.supports_decode_metadata_update = False
+    spec.num_speculative_steps = steps + 1
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
+    spec.model_state = SimpleNamespace(attn_metadata={})
+    spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
+    spec.draft_attn_layer_names = {"layer0", "layer1"}
+    spec.attn_groups, spec.kv_cache_config = _attention_groups([_fia_builder(1, 4), _fia_builder(1, 4)])
+    spec.target_input_buffers = AscendInputBuffers(4, 4, torch.device("cpu"))
+    target = spec.target_input_buffers.seq_lens_cpu[:4]
+    target.copy_(torch.tensor([35, 127, 99, 99]))
+    # Only two of the four target rows were prepared for this draft graph.
+    spec.input_batch = SimpleNamespace(
+        num_reqs=4,
+        is_prefilling_np=np.zeros(4, dtype=bool),
+        seq_lens_cpu_upper_bound=target,
+        seq_lens_np=target.numpy(),
+    )
+    spec.arange_np = np.arange(5, dtype=np.int32)
+    spec.draft_is_prefilling = torch.zeros(4, dtype=torch.bool)
+    spec.input_buffers = SimpleNamespace(
+        positions=torch.arange(4),
+        seq_lens=target.clone(),
+        dcp_local_seq_lens=torch.zeros_like(target),
+        query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+        draft_seq_lens_cpus=[torch.zeros_like(target) for _ in range(steps)],
+    )
+    spec.block_tables = SimpleNamespace(
+        cp_size=8,
+        cp_rank=1,
+        cp_interleave=4,
+        input_block_tables=[torch.zeros(4, 4, dtype=torch.int32)] * 2,
+        slot_mappings=torch.zeros((2, 4), dtype=torch.long),
+    )
+    prepare = (
+        "maybe_prepare_dcp_local_seq_lens"
+        if hasattr(upstream_speculator, "maybe_prepare_dcp_local_seq_lens")
+        else "prepare_dcp_local_seq_lens"
+    )
+    monkeypatch.setattr(upstream_speculator, prepare, lambda out, *_: out)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4)
+    manager = object.__new__(aclgraph.AutoRegressiveAclGraphManager)
+    manager.speculator = spec
+    manager.is_draft_model_prefill = False
+    spec.decode_cudagraph_manager = manager
+    manager.update_stream = Mock()
+    graph = Mock(spec=UpdatableGraph)
+    providers = [
+        mla_cp.MLADCPParamProvider(name, mla_cp.CPKVScope.FULL, 4) for name in sorted(spec.draft_attn_layer_names)
+    ]
+    graph.provider_sizes = dict.fromkeys(providers, steps)
+    graph.tasks = [
+        GraphUpdateTask(Mock(), {"actual_seq_kvlen": []}, provider, step, None, None)
+        for step in range(steps)
+        for provider in providers
+    ]
+    graph.resolve_tasks.side_effect = lambda source: UpdatableGraph.resolve_tasks(graph, source)
+    manager.graphs = {desc: graph}
+    partition = Mock(wraps=mla_cp.get_dcp_local_seq_lens)
+    monkeypatch.setattr(mla_cp, "get_dcp_local_seq_lens", partition)
+    monkeypatch.setattr(dcp_utils, "get_dcp_local_seq_lens", partition)
+    with (
+        attn_utils.build_attn_metadata_wrapper(),
+        patch.object(aclgraph.SpeculatorCudaGraphManager, "run_fullgraph"),
+        patch.object(torch.npu, "current_stream"),
+    ):
+        for first in (35, 36):
+            target[0] = first
+            partition.reset_mock()
+            spec._multi_step_decode(2, False, desc, None)
+            assert partition.call_count == steps
+            tasks = graph.update.call_args.args[1]
+            assert len(tasks) == steps * len(providers)
+            for i, call in enumerate(partition.call_args_list):
+                full = [first + i + 1, 128, 0, 0]
+                assert call.args[0].tolist() == full
+                expected = _local_lengths(full, 8, 1, 4)
+                for task in tasks[2 * i : 2 * i + 2]:
+                    assert task.kwargs["actual_seq_kvlen"] == expected
+            assert target.tolist() == [first, 127, 99, 99]
 
 
 def test_draft_factory_forwards_global_lengths_without_config(monkeypatch):

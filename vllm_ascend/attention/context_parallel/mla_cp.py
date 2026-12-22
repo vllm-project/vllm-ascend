@@ -59,7 +59,9 @@ class MLADCPParamProvider:
             assert lengths is not None
             if isinstance(lengths, torch.Tensor):
                 lengths = lengths.tolist()
-            return {"actual_seq_kvlen": lengths + [0] * max(0, self.num_tokens - len(lengths))}
+            if len(lengths) < self.num_tokens:
+                lengths = lengths + [0] * (self.num_tokens - len(lengths))
+            return {"actual_seq_kvlen": lengths}
         query_lens = decode.actual_seq_lengths_q
         assert query_lens is not None
         if self.attention_kind == CPKVScope.HISTORY:
@@ -95,10 +97,13 @@ class AscendMLADCPDecodeMetadata(AscendMLADecodeMetadata):
     dcp_mtp_attn_mask: torch.Tensor = None
     cp_history_seq_len: list[int] | None = None
 
-    def update_dcp_seq_lens_cpu(self, full: list[int], history: list[int]) -> None:
+    def update_dcp_seq_lens_cpu(self, full: list[int], history: list[int] | None = None) -> None:
         """Pad history for this group's query layout without modifying shared lengths."""
         assert self.actual_seq_lengths_q is not None
         self.cp_seq_len = full
+        if history is None:
+            self.cp_history_seq_len = None
+            return
         num_padded = len(self.actual_seq_lengths_q) - len(history)
         self.cp_history_seq_len = history + [0] * num_padded if num_padded > 0 else history
 
@@ -291,21 +296,26 @@ class AscendMlaDCPMetadataBuilder(
     ) -> AscendMLADecodeMetadata:
         decode_metadata = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
-        # Groups in this build share global lengths and query boundaries. Only
-        # the decode prefix and the builder's DCP layout can change the result.
-        key = (self.dcp_size, self.dcp_rank, self.cp_local_block_size, self.num_decodes)
+        # Positive draft indices denote AR decode. Target verification and draft
+        # prefill can still require split attention even with a single query.
+        full_only = not common_attn_metadata.causal or (
+            common_attn_metadata.draft_index > 0 and common_attn_metadata.max_query_len <= 1
+        )
+        key = (self.dcp_size, self.dcp_rank, self.cp_local_block_size, self.num_decodes, full_only)
         local = dcp_lens_cache.get(key) if dcp_lens_cache is not None else None
         if local is None:
-            full = self.seq_lens[: self.num_decodes]
-            # Subtract queries globally before interleave-aware partitioning.
-            history = (full - self.query_lens[: self.num_decodes]).clamp_min(0)
-            full_local, history_local = get_dcp_local_seq_lens(
-                torch.stack((full, history)),
+            lengths = self.seq_lens[: self.num_decodes]
+            if not full_only:
+                # Subtract queries globally before interleave-aware partitioning.
+                history = (lengths - self.query_lens[: self.num_decodes]).clamp_min(0)
+                lengths = torch.stack((lengths, history))
+            partition = get_dcp_local_seq_lens(
+                lengths,
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
                 cp_kv_cache_interleave_size=self.cp_local_block_size,
             ).tolist()
-            local = (full_local, history_local)
+            local = (partition, None) if full_only else (partition[0], partition[1])
             if dcp_lens_cache is not None:
                 dcp_lens_cache[key] = local
         decode_metadata.update_dcp_seq_lens_cpu(*local)
