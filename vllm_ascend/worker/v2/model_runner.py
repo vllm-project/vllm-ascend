@@ -36,8 +36,6 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
-from vllm.lora.layers import LoRAMappingType
-from vllm.lora.request import LoRARequest
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
@@ -110,7 +108,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
-from vllm_ascend.lora.moe_dp import MoELoRACoordinator
+from vllm_ascend.lora.moe_dp import CoordinatedLoRAManager, MoELoRACoordinator
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -161,11 +159,15 @@ from vllm_ascend.worker.v2.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
     from vllm.v1.worker.utils import AttentionGroup
 
 
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
+
+    if TYPE_CHECKING:
+        lora_manager: LRUCacheWorkerLoRAManager | CoordinatedLoRAManager
 
     _moe_lora_coordinator: MoELoRACoordinator | None = None
 
@@ -359,21 +361,9 @@ class NPUModelRunner(GPUModelRunner):
         self._moe_lora_coordinator = MoELoRACoordinator.from_model(
             model, self.lora_manager, dp_size=vllm_config.parallel_config.data_parallel_size
         )
+        if self._moe_lora_coordinator is not None:
+            self.lora_manager = CoordinatedLoRAManager(self._moe_lora_coordinator)
         return model
-
-    def _set_active_loras(
-        self,
-        prompt_lora_mapping: tuple[int, ...],
-        token_lora_mapping: tuple[int, ...],
-        lora_requests: set[LoRARequest],
-        mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
-    ) -> None:
-        coordinator = self._moe_lora_coordinator
-        request_scope = (
-            coordinator.requests_for_local_mapping(lora_requests) if coordinator else nullcontext(lora_requests)
-        )
-        with request_scope as requests:
-            super()._set_active_loras(prompt_lora_mapping, token_lora_mapping, requests, mapping_type)
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)

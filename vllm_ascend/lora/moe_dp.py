@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
@@ -20,6 +20,7 @@ import torch.distributed as dist
 from vllm.distributed.parallel_state import get_ep_group
 
 if TYPE_CHECKING:
+    from vllm.lora.layers import LoRAMapping
     from vllm.lora.request import LoRARequest
     from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 
@@ -82,7 +83,7 @@ class MoELoRACoordinator:
         # Keep access to its model manager here until it provides that API.
         self.model_manager = worker_manager._adapter_manager
         self.cpu_group = cpu_group
-        self._union_active = False
+        self._active_union: dict[int, LoRARequest] | None = None
         self.slot_ids = torch.full((self.model_manager.lora_slots,), -1, dtype=torch.long, device=worker_manager.device)
         for wrapper in wrappers:
             wrapper.moe_lora_slot_ids = self.slot_ids
@@ -112,7 +113,7 @@ class MoELoRACoordinator:
         return by_id
 
     def synchronize(self, requests: set[LoRARequest]) -> None:
-        self._union_active = False
+        self._active_union = None
         by_id = self._required_adapters(requests)
         error = None
         try:
@@ -128,14 +129,20 @@ class MoELoRACoordinator:
         errors = self._gather(error)
         if any(errors):
             raise RuntimeError(f"Cross-DP MoE LoRA activation failed on peer ranks: {errors}")
-        self._union_active = True
+        self._active_union = by_id
 
     def finish_step(self) -> None:
-        self._union_active = False
+        self._active_union = None
 
     @contextmanager
     def requests_for_local_mapping(self, requests: set[LoRARequest]) -> Iterator[set[LoRARequest]]:
-        if self._union_active:
+        if self._active_union is not None:
+            for request in requests:
+                active = self._active_union.get(request.lora_int_id)
+                if active is None or msgspec.structs.astuple(active) != msgspec.structs.astuple(request):
+                    raise ValueError(
+                        f"LoRA request {request.lora_int_id} does not match the synchronized MoE adapters."
+                    )
             # The LRU worker manager still applies the mapping with an empty
             # request set. Reactivating requests here would reload load_inplace.
             yield set()
@@ -148,3 +155,21 @@ class MoELoRACoordinator:
     def _refresh_slot_ids(self) -> None:
         ids = [adapter_id if adapter_id is not None else -1 for adapter_id in self.model_manager.lora_index_to_id]
         self.slot_ids.copy_(torch.tensor(ids, dtype=torch.long, device="cpu"))
+
+
+class CoordinatedLoRAManager:
+    """Route language, tower and connector mappings through the same step guard.
+
+    The coordinator keeps the original manager for the collective activation.
+    Only the runner uses this view, including its direct multimodal calls.
+    """
+
+    def __init__(self, coordinator: MoELoRACoordinator) -> None:
+        self._coordinator = coordinator
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._coordinator.worker_manager, name)
+
+    def set_active_adapters(self, requests: set[LoRARequest], mapping: LoRAMapping | None) -> None:
+        with self._coordinator.requests_for_local_mapping(requests) as pending:
+            self._coordinator.worker_manager.set_active_adapters(pending, mapping)
