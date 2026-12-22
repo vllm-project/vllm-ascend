@@ -400,6 +400,14 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
         if window_rows >= context.global_batch.num_tokens:
             return super()._attach_pcp(metadata, context)
 
+        # Rank 0 owns all its replicated rows. If it sends every row without
+        # padding, the all-gather cannot shrink on any rank.
+        first_rank = segments[0]
+        if first_rank[-1].rank_local_batch_slice.stop == context.local_num_tokens and all(
+            s.num_tokens <= width for s in first_rank
+        ):
+            return super()._attach_pcp(metadata, context)
+
         # Only a segment's last W inputs can occur in a later window. Keep
         # the first copy of replicated tokens, just like hidden_restore_idx.
         send_rows: list[list[int]] = [[] for _ in segments]

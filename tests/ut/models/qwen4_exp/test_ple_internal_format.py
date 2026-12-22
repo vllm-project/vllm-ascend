@@ -286,11 +286,13 @@ def test_pcp_prefill_keeps_global_layout_for_mixed_or_short_batch(monkeypatch, l
         assert torch.equal(metadata.pcp_restore_idx[: sum(lengths)], context.hidden_restore_idx)
 
 
-def test_pcp_prefill_gathers_only_two_windows_per_rank(monkeypatch):
+# With [127, 5], rank 0 owns the replicated request but has one padding row.
+@pytest.mark.parametrize("lengths,dcp,send_rows,local_tokens", [([256], 1, 18, 32), ([127, 5], 2, 20, 21)])
+def test_pcp_prefill_gathers_only_boundary_rows(monkeypatch, lengths, dcp, send_rows, local_tokens):
     layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
-    for _, metadata in _ple_pcp_batches(monkeypatch, layer, [256], 8):
-        assert metadata.pcp_send_rows.numel() == 2 * layer.conv_state_len
-        assert metadata.pcp_local.num_prefill_tokens == 32
+    for _, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 8, dcp):
+        assert metadata.pcp_send_rows.numel() == send_rows
+        assert metadata.pcp_local.num_prefill_tokens == local_tokens
 
 
 def test_ple_wrap_dispatches_sd_state(monkeypatch: pytest.MonkeyPatch) -> None:
