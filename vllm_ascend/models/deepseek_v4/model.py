@@ -935,6 +935,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         x = x.flatten(1).float()
         x_norm = self.hc_norm(x)
         mixes = torch.nn.functional.linear(x_norm, hc_fn)
+        del x_norm
         pre = torch.sigmoid(mixes * hc_scale + hc_base) + self.hc_eps
         y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=1)
         return y.to(dtype)
@@ -1023,6 +1024,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             num_tokens = hidden_states.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
+        # The final layer has already merged its FFN residual. Drop it before the FP32 head.
+        del residual
         hidden_states = self.hc_head(hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base)
 
         hidden_states = self.norm(hidden_states)

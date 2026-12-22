@@ -1,5 +1,6 @@
-"""DeepseekV4Model.forward must keep input_ids off the forward context."""
+"""Tests for DeepseekV4Model.forward and its output head."""
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -62,3 +63,54 @@ def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
 
     assert layer.call_args.kwargs["input_ids"] is input_ids
     assert "input_ids" not in forward_context.additional_kwargs
+
+
+@torch.inference_mode()
+def test_deepseek_v4_releases_intermediates_before_head_reduction(monkeypatch):
+    from vllm_ascend.models.deepseek_v4 import model as deepseek_v4
+
+    monkeypatch.setattr(deepseek_v4, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    refs = {}
+
+    def layer(positions, hidden_states, *args, **kwargs):
+        residual = hidden_states.clone()
+        refs["residual"] = weakref.ref(residual)
+        return hidden_states, residual
+
+    layer.layer_idx = 0
+
+    def hc_norm(x):
+        normalized = x.clone()
+        refs["x_norm"] = weakref.ref(normalized)
+        return normalized
+
+    original_sum = torch.sum
+
+    def check_sum(*args, **kwargs):
+        assert refs["residual"]() is None
+        assert refs["x_norm"]() is None
+        return original_sum(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "sum", check_sum)
+    model = SimpleNamespace(
+        hc_mult=2,
+        use_sequence_parallel_moe=False,
+        layers=[layer],
+        start_layer=0,
+        end_layer=1,
+        aux_hidden_state_layers=set(),
+        _mtp_hidden_buffer=torch.empty(3, 8),
+        hc_head_fn=torch.zeros(2, 8),
+        hc_head_scale=1.0,
+        hc_head_base=0.0,
+        hc_norm=hc_norm,
+        hc_eps=0.0,
+        norm=lambda x: x,
+    )
+    model.hc_head = lambda *args: deepseek_v4.DeepseekV4Model.hc_head(model, *args)
+    inputs = torch.arange(12, dtype=torch.float32).view(3, 4)
+    output = deepseek_v4.DeepseekV4Model.forward(model, None, torch.arange(3), None, inputs_embeds=inputs)
+
+    # Two identical streams with sigmoid(0) = 0.5 reconstruct the input.
+    torch.testing.assert_close(output, inputs)
+    torch.testing.assert_close(model._mtp_hidden_buffer, inputs.repeat(1, 2))
