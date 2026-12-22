@@ -1,0 +1,7 @@
+pr: 26559
+entries:
+  - category: performance
+    text: >-
+      Inkling 2 Mini supports breakable PIECEWISE graphs on Ascend. Set
+      `VLLM_USE_BREAKABLE_CUDAGRAPH=1` and select `PIECEWISE` in the compilation
+      configuration to enable graph replay.

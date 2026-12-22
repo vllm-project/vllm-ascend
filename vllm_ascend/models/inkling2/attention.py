@@ -6,10 +6,11 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import divide, get_tp_group, tensor_model_parallel_all_reduce
 from vllm.ir.ops import rms_norm
 
-from .sconv import kv_conv
+from .sconv import GraphVisitCache, kv_conv
 
 _MAX_SCORE_ELEMENTS = 32 * 1024 * 1024
 
@@ -61,16 +62,33 @@ class AscendInkling2Attention(nn.Module):
             cfg["rel_l2_clip_threshold"],
             w["attn.rel_l2_clip.scale"].float(),
         )
+        if not local:
+            q = (q.float() * tau[:, None, None]).bfloat16()
+            r = (r.float() * tau[:, None, None]).bfloat16()
+        projection = w["attn.rel_logits_proj.proj"]
+        sink = project(xq, "attn_sink_proj")
+        if isinstance(cache, GraphVisitCache):
+            attended = torch.empty_like(q, dtype=torch.float32)
+            self._attend_batch(cache, q, k, v, r, projection, sink, attended)
+        else:
+            attended = self._attend_cached(cache, q, k, v, r, projection, sink, offset)
+        gated = attended.reshape(len(xq), -1) * project(xq, "gate_attn").float().sigmoid()
+        return tensor_model_parallel_all_reduce(project(gated.bfloat16(), "wo_ud"))
+
+    @eager_break_during_capture
+    def _attend_batch(self, batch, q, k, v, r, projection, sink, out):
+        out.zero_()
+        for rows, offset, cache in batch.caches:
+            out[rows].copy_(
+                self._attend_cached(cache, q[rows], k[rows], v[rows], r[rows], projection, sink[rows], offset)
+            )
+
+    def _attend_cached(self, cache, q, k, v, r, projection, sink, offset):
         cache.write_kv(k, v)
         if "key" in cache:
             k = torch.cat((cache["key"], k))
             v = torch.cat((cache["value"], v))
-        if not local:
-            q = (q.float() * tau[:, None, None]).bfloat16()
-            r = (r.float() * tau[:, None, None]).bfloat16()
-        attended = self._attend(q, k, v, r, w["attn.rel_logits_proj.proj"], project(xq, "attn_sink_proj"), offset)
-        gated = attended.reshape(len(xq), -1) * project(xq, "gate_attn").float().sigmoid()
-        return tensor_model_parallel_all_reduce(project(gated.bfloat16(), "wo_ud"))
+        return self._attend(q, k, v, r, projection, sink, offset)
 
     def _attend(self, q, k, v, r, projection, sink, offset):
         tokens, heads, dim = q.shape

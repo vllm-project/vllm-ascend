@@ -2,14 +2,49 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
-from vllm.forward_context import get_forward_context
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture, is_breakable_cudagraph_enabled
+from vllm.config import get_current_vllm_config
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.ir.ops import rms_norm
 
 from .model import AscendInkling2ForConditionalGeneration, AscendInkling2Model
-from .sconv import SplitVisitCache, request_read_indices, request_write_indices, static_conv
+from .sconv import GraphVisitCache, SplitVisitCache, request_read_indices, request_write_indices, static_conv
+
+GraphRequest = tuple[int, slice, int, Callable, Callable]
+
+
+@eager_break_during_capture
+def _refresh_requests(names, requests: list[GraphRequest], indices):
+    # Equal graph sizes can represent different request boundaries and pages.
+    meta = get_forward_context().attn_metadata
+    md = meta[names[0]]
+    mappings = [meta[name].slot_mapping for name in names]
+    requests.clear()
+    indices.zero_()
+    taps = indices.shape[1]
+    start = 0
+    for request, end in enumerate(md.actual_seq_lengths_q):
+        end = min(end, md.num_actual_tokens)
+        if end > start:
+            offset = md.seq_lens_list[request] - (end - start)
+            requests.append(
+                (
+                    request,
+                    slice(start, end),
+                    offset,
+                    request_read_indices(request, offset),
+                    request_write_indices(mappings, start, end),
+                )
+            )
+            # Each request owns taps - 1 prefix rows after the current batch.
+            rows = torch.arange(start, end, device=indices.device)[:, None] - torch.arange(taps, device=indices.device)
+            prefix = len(indices) + len(requests) * (taps - 1)
+            indices[start:end].copy_(torch.where(rows >= start, rows, prefix + rows - start))
+            start = end
 
 
 def block_mix(blocks, query):
@@ -37,6 +72,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         if not config.attn_res_normalize_values or not config.use_value_norm_no_gamma:
             raise ValueError("Inkling Mini requires normalized AttnRes values and unweighted value normalization")
         super().__init__(config, quant_config)
+        self.use_breakable_graph = is_breakable_cudagraph_enabled(get_current_vllm_config().compilation_config)
         self.core_layers = config.loop_core_layers
         visits = {
             visit: (i, p) for i in range(config.num_hidden_layers) for p, visit in enumerate(config.layer_visit_ids(i))
@@ -79,12 +115,15 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         x = rms_norm(mlp.float(), w["mlp_norm.weight"].float(), cfg["rms_norm_eps"]).bfloat16()
         moe = layer.mlp(x, w["mlp.gate.weight"], w["mlp.gate.bias"])
         moe = static_conv(moe, w["mlp_sconv.weight"], cache, "moe_output")
+        if isinstance(cache, GraphVisitCache):
+            cache.commit()
         return [*prev, (partial + moe.float()).bfloat16()]
 
-    def _run_visits(self, inputs_embeds, cache, offset):
+    def _run_visits(self, inputs_embeds, cache, offset, positions=None):
         cfg = self.cfg
-        pos = torch.arange(offset, offset + len(inputs_embeds), device=inputs_embeds.device)
-        tau = 1 + cfg["log_scaling_alpha"] * ((pos.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
+        if positions is None:
+            positions = torch.arange(offset, offset + len(inputs_embeds), device=inputs_embeds.device)
+        tau = 1 + cfg["log_scaling_alpha"] * ((positions.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
         blocks = [inputs_embeds]
         prelude, bank = blocks, None
         for i, p in self.layer_visits:
@@ -99,6 +138,18 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         return rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
 
     def forward(self, positions, inputs_embeds):
+        if self.use_breakable_graph and in_piecewise_cudagraph():
+            requests: list[GraphRequest] = []
+            indices = torch.empty(
+                (len(inputs_embeds), self.cfg["sconv_kernel_size"]), device=inputs_embeds.device, dtype=torch.long
+            )
+            _refresh_requests(self.cache_names, requests, indices)
+
+            def graph_cache(i, p):
+                layer = self.layers[i]
+                return GraphVisitCache(layer.attn.cache_layers[p], layer.conv_states[p], requests, indices)
+
+            return self._run_visits(inputs_embeds, graph_cache, 0, positions)
         meta = get_forward_context().attn_metadata
         first = self.layers[0].attn.cache_layers[0]
         md = meta.get(first.layer_name) if meta else None

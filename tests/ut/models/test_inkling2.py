@@ -72,3 +72,23 @@ class TestInkling2(unittest.TestCase):
                 self.assertEqual(offsets.tolist(), [slot % size for slot in slots])
         other = sconv.request_write_indices([kv], 0, 1)
         self.assertEqual(other(kv, 2)[1].tolist(), [49])
+
+    def test_piecewise_rebuilds_history_for_same_size_batches(self):
+        from vllm.forward_context import override_forward_context
+
+        from vllm_ascend.models.inkling2.loop import GraphRequest, _refresh_requests
+
+        md = SimpleNamespace(
+            slot_mapping=torch.arange(4), actual_seq_lengths_q=[2, 4], seq_lens_list=[2, 7], num_actual_tokens=4
+        )
+        requests: list[GraphRequest] = []
+        indices = torch.empty(4, 3, dtype=torch.long)
+        with override_forward_context(SimpleNamespace(attn_metadata={"kv": md})):
+            _refresh_requests(("kv",), requests, indices)
+            self.assertEqual(indices.tolist(), [[0, 5, 4], [1, 0, 5], [2, 7, 6], [3, 2, 7]])
+            md.actual_seq_lengths_q = [3, 4]
+            md.num_actual_tokens = 3
+            md.seq_lens_list = [6]
+            _refresh_requests(("kv",), requests, indices)
+            self.assertEqual(indices.tolist(), [[0, 5, 4], [1, 0, 5], [2, 1, 0], [0, 0, 0]])
+            self.assertEqual([request[2] for request in requests], [3])
