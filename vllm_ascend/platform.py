@@ -1369,6 +1369,37 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
             )
 
+    if scheduler_extension_config.prefill_packing_config.enabled:
+        kv_transfer_config = vllm_config.kv_transfer_config
+        kv_role = getattr(kv_transfer_config, "kv_role", None)
+        if vllm_config.scheduler_config.policy != "fcfs":
+            raise ValueError(
+                "Prefill packing requires scheduler_config.policy='fcfs', "
+                f"but got {vllm_config.scheduler_config.policy!r}."
+            )
+        if kv_role == "kv_consumer":
+            raise ValueError(
+                "Prefill packing is supported only on prefill or PD-mixed nodes, "
+                "not PD-disaggregated D nodes (kv_role='kv_consumer')."
+            )
+        incompatible = [
+            name
+            for enabled, name in (
+                (scheduler_extension_config.enable_balance_scheduling, "enable_balance_scheduling"),
+                (scheduler_extension_config.short_request_first_config.enabled, "short_request_first_config"),
+                (scheduler_extension_config.batch_job_sched_config.enabled, "batch_job_sched_config"),
+                (scheduler_extension_config.dyntra_lb_config.enabled, "dyntra_lb_config"),
+                (scheduler_extension_config.recompute_scheduler_enable, "recompute_scheduler_enable"),
+                (decoder_append, "decoder_append_prefill"),
+            )
+            if enabled
+        ]
+        if incompatible:
+            raise ValueError(f"Prefill packing cannot be combined with: {', '.join(incompatible)}.")
+        vllm_config.scheduler_config.scheduler_cls = _get_prefill_packing_scheduler_cls(
+            async_scheduling=vllm_config.scheduler_config.async_scheduling
+        )
+
     dyntra_lb_config = scheduler_extension_config.dyntra_lb_config
     if dyntra_lb_config.enabled:
         # DyntraLB targets decoder-only inference on the decode side of a
@@ -1462,6 +1493,11 @@ def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
             "BatchJobAware composition is deferred: this feature targets long-input, short-output agentic requests, "
             "rather than throughput-first batch jobs with job-level decode-length prioritization",
         ),
+        (
+            config.prefill_packing_config.enabled,
+            "prefill_packing",
+            "supports prefill or PD-mixed nodes, not PD-disaggregated Decoders",
+        ),
     )
     conflicts = [f"{name}: {reason}" for enabled, name, reason in unsupported if enabled]
     if conflicts:
@@ -1521,6 +1557,12 @@ def _get_dyntra_lb_scheduler_cls(*, async_scheduling: bool) -> str:
     if async_scheduling:
         return "vllm_ascend.core.dyntra_lb_scheduler.AsyncDyntraLBScheduler"
     return "vllm_ascend.core.dyntra_lb_scheduler.DyntraLBScheduler"
+
+
+def _get_prefill_packing_scheduler_cls(*, async_scheduling: bool) -> str:
+    if async_scheduling:
+        return "vllm_ascend.core.prefill_packing_scheduler.PrefillPackingAsyncScheduler"
+    return "vllm_ascend.core.prefill_packing_scheduler.PrefillPackingScheduler"
 
 
 def _force_fx_aot_cache() -> None:
