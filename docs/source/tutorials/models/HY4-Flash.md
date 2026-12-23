@@ -53,7 +53,7 @@ The [quantized Hy4 Flash recipe](https://github.com/vllm-project/vllm-ascend/blo
 
 ### 3.2 Verify Multi-node Communication
 
-Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
+Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification).
 
 For PD disaggregation, use HIXL 9.1.0 or later so that UB endpoints are discovered automatically. Set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in both role scripts; no per-NPU endpoint directory is required.
 
