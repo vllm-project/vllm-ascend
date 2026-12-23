@@ -87,6 +87,100 @@ msgid "[Experimental] Atlas 300I inference series (Atlas 300I Duo)"
 msgstr "[实验性] Atlas 300I 推理系列（Atlas 300I Duo）"
 
 #: ../../source/quick_start.md:20
+msgid "Requirements"
+msgstr "系统要求"
+
+#: ../../source/quick_start.md:22
+msgid "OS: Linux"
+msgstr "操作系统：Linux"
+
+#: ../../source/quick_start.md:23
+msgid "Python: >= 3.10, < 3.12"
+msgstr "Python：>= 3.10，< 3.12"
+
+#: ../../source/quick_start.md:24
+msgid "Hardware with Ascend NPUs. It's usually the Atlas 800 A2 series."
+msgstr "配备昇腾 NPU 的硬件，通常是 Atlas 800 A2 系列。"
+
+#: ../../source/quick_start.md:25
+msgid "Software:"
+msgstr "软件："
+
+#: ../../source/quick_start.md
+msgid "Software"
+msgstr "软件"
+
+#: ../../source/quick_start.md
+msgid "Supported version"
+msgstr "支持的版本"
+
+#: ../../source/quick_start.md
+msgid "Note"
+msgstr "备注"
+
+#: ../../source/quick_start.md
+msgid "Ascend HDK"
+msgstr "昇腾 HDK"
+
+#: ../../source/quick_start.md
+msgid ""
+"Refer to the documentation [CANN "
+"9.0.0](https://www.hiascend.com/document/detail/zh/canncommercial/900/releasenote/releasenote_0000.html)"
+msgstr ""
+"请参考文档 [CANN "
+"9.0.0](https://www.hiascend.com/document/detail/zh/canncommercial/900/releasenote/releasenote_0000.html)"
+
+#: ../../source/quick_start.md
+msgid "Required for CANN"
+msgstr "CANN 所需"
+
+#: ../../source/quick_start.md
+msgid "CANN"
+msgstr "CANN"
+
+#: ../../source/quick_start.md
+msgid "== 9.0.0"
+msgstr "== 9.0.0"
+
+#: ../../source/quick_start.md
+msgid "Required for vllm-ascend and torch-npu"
+msgstr "vllm-ascend 和 torch-npu 所需"
+
+#: ../../source/quick_start.md
+msgid "torch-npu"
+msgstr "torch-npu"
+
+#: ../../source/quick_start.md
+msgid "== 2.9.0.post2"
+msgstr "== 2.9.0.post2"
+
+#: ../../source/quick_start.md
+msgid ""
+"Required for vllm-ascend, No need to install manually, it will be auto "
+"installed in below steps"
+msgstr "vllm-ascend 所需，无需手动安装，将在后续步骤中自动安装"
+
+#: ../../source/quick_start.md
+msgid "torch"
+msgstr "torch"
+
+#: ../../source/quick_start.md
+msgid "== 2.9.0"
+msgstr "== 2.9.0"
+
+#: ../../source/quick_start.md
+msgid "Required for torch-npu and vllm"
+msgstr "torch-npu 和 vllm 所需"
+
+#: ../../source/quick_start.md
+msgid "NNAL"
+msgstr "NNAL"
+
+#: ../../source/quick_start.md
+msgid "Required for libatb.so, enables advanced tensor operations"
+msgstr "libatb.so 所需，用于启用高级张量运算"
+
+#: ../../source/quick_start.md:20
 msgid "Setup environment using container"
 msgstr "使用容器设置环境"
 
