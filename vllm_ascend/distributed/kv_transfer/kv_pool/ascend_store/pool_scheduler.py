@@ -726,7 +726,7 @@ class BaseKVPoolScheduler(ABC):
         )
 
     def add_prefetch_request(self, prefetch_req: PrefetchRequest, matched_tokens: int) -> None:
-        """由 SPM 调用，添加 prefetch 请求的元数据"""
+        """Add metadata for an SPM prefetch request."""
         block_ids = prefetch_req.dest_block_ids
         load_spec = LoadSpec(
             vllm_cached_tokens=prefetch_req.vllm_cache_tokens,
@@ -745,7 +745,7 @@ class BaseKVPoolScheduler(ABC):
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
-            skip_save=True,  # prefetch 不保存
+            skip_save=True,
             block_hashes=prefetch_req.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
@@ -861,7 +861,6 @@ class BaseKVPoolScheduler(ABC):
                     if req_meta is not None:
                         meta.add_request(req_meta)
 
-        # 追加 prefetch 请求
         for prefetch_meta in self._prefetch_req_metas:
             meta.add_request(prefetch_meta)
         self._prefetch_req_metas.clear()

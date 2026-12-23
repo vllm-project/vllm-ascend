@@ -32,11 +32,11 @@
 #   Target: stock vLLM Agent Hint lifecycle hooks (not available upstream yet).
 #   Why: Agent Hint needs request lifecycle callbacks, block-allocation/cache-hit
 #        events, a custom free-block queue, and management-request transport.
-#   How: Installs a no-op `vllm.v1.core.agent_hint_manager` extension module,
+#   How: When `agent_hint_config.enabled=true`, installs the extension module,
 #        patches Scheduler/KVCacheManager/BlockPool, extends engine
 #        request/output structs and OpenAI chat request/response models with
-#        explicit `agent_hint` / `agent_hint_response` fields. The Ascend
-#        backend activates only when `agent_hint_config.enabled=true`.
+#        explicit `agent_hint` / `agent_hint_response` fields, and registers
+#        the Ascend backend.
 #   Related PR: No upstream vLLM Agent Hint extension exists yet.
 #   Future plan: Remove this patch when companion lifecycle changes are upstreamed.
 # --------------------------------

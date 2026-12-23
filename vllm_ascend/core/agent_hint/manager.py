@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.v1.core.agent_hint_manager import (
+from vllm_ascend.patch.platform.patch_agent_hint import (
     AgentHintManager,
     AgentHintManagerContext,
 )

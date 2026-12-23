@@ -4,13 +4,13 @@
 
 The companion vLLM changes are not available in stock vLLM yet.  This patch
 installs the same lifecycle hooks as the old development branch, but adapts
-them to the current vLLM scheduler/cache interfaces.  Stock installations stay
-on the no-op manager; the Ascend backend is used only when the typed Agent
-Hint configuration enables it.
+them to the current vLLM scheduler/cache interfaces.  Installation is deferred
+until the typed Agent Hint configuration is available and enabled.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from collections.abc import Callable, Mapping
@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _AGENT_HINT_MODULE_NAME = "vllm.v1.core.agent_hint_manager"
+_AGENT_HINT_HEADER = "agent-hint"
+_AGENT_HINT_HEADER_ALIASES = (_AGENT_HINT_HEADER, "agent_hint")
 
 _PATCHED = False
 
@@ -168,6 +170,27 @@ def _normalize_agent_hint(raw_agent_hint: Any) -> dict | None:
     return dict(agent_hint)
 
 
+def _parse_agent_hint_header(raw_request: Any) -> dict | None:
+    if raw_request is None:
+        return None
+
+    raw_agent_hint = None
+    for header_name in _AGENT_HINT_HEADER_ALIASES:
+        raw_agent_hint = raw_request.headers.get(header_name)
+        if raw_agent_hint is not None:
+            break
+    if raw_agent_hint is None:
+        return None
+
+    try:
+        agent_hint = json.loads(raw_agent_hint)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError(f"{_AGENT_HINT_HEADER} header must contain a JSON object.") from exc
+    if not isinstance(agent_hint, Mapping):
+        raise ValueError(f"{_AGENT_HINT_HEADER} header must contain a JSON object.")
+    return _normalize_agent_hint(agent_hint)
+
+
 def _patch_engine_types() -> None:
     """Extend msgspec engine types with Agent Hint fields.
 
@@ -297,7 +320,7 @@ def _patch_block_pool() -> None:
         try:
             self.cached_block_hash_to_block = BlockHashToBlockMap(self.blocks)
         except TypeError:
-            logger.error("error happend when agent_hint_backend create cached_block_hash_to_block with kv cache block")
+            logger.error("Agent Hint backend failed to create the cached block hash mapping")
             self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block = {}
         self.null_block = self.free_block_queue.popleft()
@@ -596,75 +619,29 @@ def _patch_input_processor() -> None:
 
 
 def _patch_openai_protocol() -> None:
-    """Restore v0.26-style explicit OpenAI Agent Hint fields.
+    """Add the Agent Hint management response to the OpenAI response model."""
+    from pydantic import Field
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionResponse
 
-    Subclassing is required because the patch cannot edit stock vLLM source.
-    Replacing module bindings makes FastAPI, serving, and batch paths use the
-    extended request/response models when they are imported after this patch.
-    """
-    from pydantic import Field, model_validator
-    from vllm.entrypoints.openai.chat_completion.protocol import (
-        ChatCompletionRequest,
-        ChatCompletionResponse,
-    )
-
-    if getattr(ChatCompletionRequest, "_ascend_agent_hint_subclass", False):
+    if getattr(ChatCompletionResponse, "_ascend_agent_hint_subclass", False):
         return
 
-    class AgentHintChatCompletionRequest(ChatCompletionRequest):
-        """v0.26-compatible chat request with an explicit Agent Hint field."""
-
-        _ascend_agent_hint_subclass = True
-        agent_hint: dict | None = Field(
-            default=None,
-            description="Opaque Agent Hint payload interpreted by the active backend.",
-        )
-
-        @model_validator(mode="after")
-        def _validate_agent_hint(self):
-            self.agent_hint = _normalize_agent_hint(self.agent_hint)
-            if self.agent_hint is None:
-                return self
-
-            context_management = self.agent_hint.get("context_management")
-            if (
-                isinstance(context_management, Mapping)
-                and not context_management.get("manage_request")
-                and not context_management.get("edits")
-            ):
-                context_management["edits"] = []
-
-            return self
-
     class AgentHintChatCompletionResponse(ChatCompletionResponse):
-        """v0.26-compatible chat response with an explicit Agent Hint response."""
-
         _ascend_agent_hint_subclass = True
         agent_hint_response: dict | None = Field(
             default=None,
             description="Response returned by an Agent Hint management request.",
         )
 
-    replacements = {
-        "ChatCompletionRequest": AgentHintChatCompletionRequest,
-        "ChatCompletionResponse": AgentHintChatCompletionResponse,
-    }
-    originals = {
-        "ChatCompletionRequest": ChatCompletionRequest,
-        "ChatCompletionResponse": ChatCompletionResponse,
-    }
-    for name, replacement in replacements.items():
-        setattr(sys.modules["vllm.entrypoints.openai.chat_completion.protocol"], name, replacement)
+    protocol = sys.modules["vllm.entrypoints.openai.chat_completion.protocol"]
+    original = protocol.ChatCompletionResponse
+    protocol.ChatCompletionResponse = AgentHintChatCompletionResponse
 
-    # Some API-server modules may already have been imported by a caller.  Keep
-    # their bindings consistent; modules imported later naturally import the
-    # subclass from the protocol module above.
     for module in tuple(sys.modules.values()):
         if module is None or not hasattr(module, "__dict__"):
             continue
-        for name, replacement in replacements.items():
-            if getattr(module, name, None) is originals[name]:
-                setattr(module, name, replacement)
+        if getattr(module, "ChatCompletionResponse", None) is original:
+            module.ChatCompletionResponse = AgentHintChatCompletionResponse
 
 
 def _patch_online_renderer() -> None:
@@ -687,10 +664,19 @@ def _patch_online_renderer() -> None:
 
 
 def _patch_openai_chat_serving() -> None:
-    """Propagate the Agent Hint management response to the chat response."""
+    """Read Agent Hint from HTTP headers and propagate management responses."""
     from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.exceptions import VLLMValidationError
 
+    original_create_chat_completion = OpenAIServingChat.create_chat_completion
     original_full_generator = OpenAIServingChat.chat_completion_full_generator
+
+    async def create_chat_completion(self, request: Any, raw_request: Any = None) -> Any:
+        try:
+            request.agent_hint = _parse_agent_hint_header(raw_request)
+        except ValueError as exc:
+            return self.create_error_response(VLLMValidationError(str(exc)))
+        return await original_create_chat_completion(self, request, raw_request)
 
     async def chat_completion_full_generator(self, *args: Any, **kwargs: Any) -> Any:
         args = list(args)
@@ -718,6 +704,7 @@ def _patch_openai_chat_serving() -> None:
             result.agent_hint_response = response
         return result
 
+    OpenAIServingChat.create_chat_completion = create_chat_completion  # type: ignore[method-assign]
     OpenAIServingChat.chat_completion_full_generator = chat_completion_full_generator  # type: ignore[method-assign]
 
 
@@ -740,6 +727,13 @@ def _apply_patch() -> None:
     _patch_online_renderer()
     _patch_openai_protocol()
     _patch_openai_chat_serving()
+    from vllm_ascend import register_agent_hint
+
+    register_agent_hint()
 
 
-_apply_patch()
+def apply_agent_hint_patch(vllm_config: VllmConfig) -> None:
+    from vllm_ascend.ascend_config import AgentHintConfig
+
+    if AgentHintConfig.from_vllm_config(vllm_config).enabled:
+        _apply_patch()

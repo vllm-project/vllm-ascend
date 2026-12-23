@@ -13,11 +13,7 @@ from __future__ import annotations
 from vllm.v1.core.sched import scheduler as _upstream_scheduler_module
 
 globals().update(
-    {
-        name: value
-        for name, value in vars(_upstream_scheduler_module).items()
-        if name not in {"Scheduler", "schedule"}
-    }
+    {name: value for name, value in vars(_upstream_scheduler_module).items() if name not in {"Scheduler", "schedule"}}
 )
 
 
@@ -40,8 +36,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
 
     iteration_details = None
     if (
-        self.collect_stats
-        and self.observability_config.enable_logging_iteration_details
+        self.collect_stats and self.observability_config.enable_logging_iteration_details
     ) or self.vllm_config.profiler_config.profiler is not None:
         iteration_details = IterationDetails()
 
@@ -78,9 +73,9 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
 
     # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
     # all prefill compute unless saturated.
-    defer_prefills = (
-        throttle_prefills and not self.prefill_capacity_bound
-    ) and any(not r.is_prefill_chunk for r in self.running)
+    defer_prefills = (throttle_prefills and not self.prefill_capacity_bound) and any(
+        not r.is_prefill_chunk for r in self.running
+    )
 
     # `long_prefill_token_threshold` exists to stop a long prefill from
     # starving other requests of the token budget. When it is the only
@@ -95,9 +90,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
     if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
         # Floor the cap at a fair share of the input budget so it never
         # cuts a request below max_num_batched_tokens / num requests.
-        long_prefill_token_threshold = max(
-            long_prefill_token_threshold, input_budget // num_eligible_reqs
-        )
+        long_prefill_token_threshold = max(long_prefill_token_threshold, input_budget // num_eligible_reqs)
 
     # First, schedule the RUNNING requests.
     req_index = 0
@@ -128,37 +121,25 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
             req_index += 1
             continue
 
-        if self._ec_transfer_pending(
-            request, request.num_computed_tokens - request.num_output_placeholders
-        ):
+        if self._ec_transfer_pending(request, request.num_computed_tokens - request.num_output_placeholders):
             req_index += 1
             continue
 
-        num_new_tokens = (
-            request.num_tokens_with_spec
-            + request.num_output_placeholders
-            - request.num_computed_tokens
-        )
+        num_new_tokens = request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
         if 0 < long_prefill_token_threshold < num_new_tokens:
             num_new_tokens = long_prefill_token_threshold
-        num_new_tokens = min(
-            num_new_tokens, token_budget, input_budget - draft_slots
-        )
+        num_new_tokens = min(num_new_tokens, token_budget, input_budget - draft_slots)
 
         # Make sure the input position does not exceed the max model len.
         # This is necessary when using spec decoding.
         num_new_tokens = min(
             num_new_tokens,
-            self.max_model_len
-            - request.num_computed_tokens
-            - self.num_sampled_tokens_per_step,
+            self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step,
         )
 
         # Apply Mamba alignment before encoder caps.
         if self.need_mamba_block_aligned_split:
-            num_new_tokens = self._mamba_block_aligned_split(
-                request, num_new_tokens
-            )
+            num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
 
         # Schedule encoder inputs.
         encoder_inputs_to_schedule = None
@@ -182,9 +163,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
 
         # Multi-module MTP: avoid ending a prefill chunk within
         # num_prefill_lookahead of the prefill end.
-        num_new_tokens = self._reserve_prefill_lookahead(
-            request, request.num_computed_tokens, num_new_tokens
-        )
+        num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
 
         if num_new_tokens == 0:
             # The request cannot be scheduled because one of the following
@@ -219,10 +198,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                     # The request can be scheduled.
                     break
 
-                if (
-                    self.connector is not None
-                    and self.connector.has_pending_block_frees()
-                ):
+                if self.connector is not None and self.connector.has_pending_block_frees():
                     break
 
                 # The request cannot be scheduled.
@@ -240,9 +216,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                     break
 
                 if self.policy == SchedulingPolicy.PRIORITY:
-                    preempted_encoder_inputs = scheduled_encoder_inputs.get(
-                        preempted_req.request_id
-                    )
+                    preempted_encoder_inputs = scheduled_encoder_inputs.get(preempted_req.request_id)
                     if (
                         preempted_encoder_inputs
                         and not self.is_encoder_decoder
@@ -271,14 +245,11 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                             # Restore encoder compute budget if the preempted
                             # request had encoder inputs scheduled in this step.
                             num_embeds_to_restore = sum(
-                                preempted_req.get_num_encoder_embeds(i)
-                                for i in preempted_encoder_inputs
+                                preempted_req.get_num_encoder_embeds(i) for i in preempted_encoder_inputs
                             )
                             encoder_compute_budget += num_embeds_to_restore
                             if iteration_details is not None:
-                                num_scheduled_encoder_inputs -= len(
-                                    preempted_encoder_inputs
-                                )
+                                num_scheduled_encoder_inputs -= len(preempted_encoder_inputs)
                 else:
                     preempted_req = self.running.pop()
 
@@ -293,10 +264,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                     break
 
         if new_blocks is None:
-            if (
-                self.policy == SchedulingPolicy.PRIORITY
-                and request.status == RequestStatus.PREEMPTED
-            ):
+            if self.policy == SchedulingPolicy.PRIORITY and request.status == RequestStatus.PREEMPTED:
                 # The request was the lowest-priority running request and
                 # preempted itself. The requests after it have higher
                 # priority and may still fit (it just freed its blocks);
@@ -315,17 +283,12 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
         token_budget -= num_new_tokens
         input_budget -= num_new_tokens + draft_slots
         req_index += 1
-        drafts_needed = drafts_needed or not self._drafts_unused(
-            request, request.num_computed_tokens, num_new_tokens
-        )
+        drafts_needed = drafts_needed or not self._drafts_unused(request, request.num_computed_tokens, num_new_tokens)
 
         # Speculative decode related.
         if request.spec_token_ids:
             num_scheduled_spec_tokens = (
-                num_new_tokens
-                + request.num_computed_tokens
-                - request.num_tokens
-                - request.num_output_placeholders
+                num_new_tokens + request.num_computed_tokens - request.num_tokens - request.num_output_placeholders
             )
             if num_scheduled_spec_tokens > 0:
                 spec_token_ids = request.spec_token_ids
@@ -386,18 +349,14 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 step_skipped_waiting.appendleft(request_to_skip)
 
         num_async_kv_loads = 0
-        max_async_kv_loads = (
-            self.scheduler_config.max_async_kv_loads_per_step or float("inf")
-        )
+        max_async_kv_loads = self.scheduler_config.max_async_kv_loads_per_step or float("inf")
         # Cleared once self.async_kv_waiting's head can't start a load.
         take_async_kv = True
         while True:
             # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
             # in `running` but still hold a model-runner request slot.
             num_running = len(self.running) + self.num_waiting_for_streaming_input
-            loads_only = (
-                num_running >= self.max_num_active_reqs or token_budget <= 0
-            )
+            loads_only = num_running >= self.max_num_active_reqs or token_budget <= 0
             if not loads_only:
                 # Requests holding KV blocks are always drained first, and are
                 # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
@@ -414,9 +373,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 request_queue = self.async_kv_waiting
             else:
                 break
-            if not request_queue or (
-                not loads_only and input_budget <= draft_slots
-            ):
+            if not request_queue or (not loads_only and input_budget <= draft_slots):
                 break
 
             request = request_queue.peek_request()
@@ -462,9 +419,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                     request.update_block_hashes()
                 did_prefix_cache_lookup = True
                 max_cache_hit_length = (
-                    self.aux_output_connector.max_cache_hit(request)
-                    if self.aux_output_connector is not None
-                    else None
+                    self.aux_output_connector.max_cache_hit(request) if self.aux_output_connector is not None else None
                 )
                 (
                     new_computed_blocks,
@@ -479,14 +434,8 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                     # a strictly longer remote hit can supersede a local
                     # sub-block tail without racing its copy-on-write.
                     partial_tail = num_new_local_computed_tokens % self.block_size
-                    block_aligned_local = (
-                        num_new_local_computed_tokens - partial_tail
-                    )
-                    ext_tokens, load_kv_async = (
-                        self.connector.get_num_new_matched_tokens(
-                            request, block_aligned_local
-                        )
-                    )
+                    block_aligned_local = num_new_local_computed_tokens - partial_tail
+                    ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(request, block_aligned_local)
                     if request.skip_reading_external_kv:
                         ext_tokens, load_kv_async = 0, False
 
@@ -497,9 +446,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                         skip_request(request_queue)
                         continue
 
-                    if self.prefix_replay_tokens and not (
-                        ext_tokens and self._load_restores_replay_window(request)
-                    ):
+                    if self.prefix_replay_tokens and not (ext_tokens and self._load_restores_replay_window(request)):
                         # DSV41 SWA bounded replay recomputes the hit's last
                         # window, from the block holding its first
                         # token; the sliding-window groups retire
@@ -516,10 +463,8 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                         # sub-block tail so no CoW is needed, and let the load
                         # cover it. Trim the partial block out of the local
                         # computed blocks so it is not adopted from the cache.
-                        new_computed_blocks = (
-                            self.kv_cache_manager.truncate_computed_blocks(
-                                new_computed_blocks, block_aligned_local
-                            )
+                        new_computed_blocks = self.kv_cache_manager.truncate_computed_blocks(
+                            new_computed_blocks, block_aligned_local
                         )
                         num_new_local_computed_tokens = block_aligned_local
                         num_external_computed_tokens = ext_tokens
@@ -534,12 +479,10 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                         num_external_computed_tokens = ext_tokens
 
                     if self.aux_output_connector is not None:
-                        num_external_computed_tokens = (
-                            self.aux_output_connector.cap_external_hit(
-                                request,
-                                num_new_local_computed_tokens,
-                                num_external_computed_tokens,
-                            )
+                        num_external_computed_tokens = self.aux_output_connector.cap_external_hit(
+                            request,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
                         )
                         load_kv_async &= num_external_computed_tokens > 0
 
@@ -551,34 +494,21 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                             new_computed_blocks,
                             num_new_local_computed_tokens,
                             request.shared_prefix_boundary,
-                        ) = self.kv_cache_manager.get_computed_blocks(
-                            request, max_cache_hit_length
-                        )
+                        ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
 
-                    connector_prefix_cache_queries = (
-                        request.num_tokens - num_new_local_computed_tokens
-                    )
+                    connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                     connector_prefix_cache_hits = num_external_computed_tokens
 
                 # Total computed tokens (local + external).
-                num_computed_tokens = (
-                    num_new_local_computed_tokens + num_external_computed_tokens
-                )
+                num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
                 assert num_computed_tokens <= request.num_tokens
                 # DSV41 SWA bounded replay: a KV load that carries the
                 # window is taken as is; any other hit no longer than the
                 # replayed window would be recomputed in full and save
                 # nothing.
-                window_loaded = bool(
-                    num_external_computed_tokens
-                ) and self._load_restores_replay_window(request)
-                if (
-                    not window_loaded
-                    and 0 < num_computed_tokens <= self.prefix_replay_tokens
-                ):
-                    new_computed_blocks = (
-                        self.kv_cache_manager.empty_kv_cache_blocks
-                    )
+                window_loaded = bool(num_external_computed_tokens) and self._load_restores_replay_window(request)
+                if not window_loaded and 0 < num_computed_tokens <= self.prefix_replay_tokens:
+                    new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_external_computed_tokens = 0
                     connector_prefix_cache_hits = 0
@@ -590,9 +520,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 # Used for the encoder-input and prefill-deferral checks.
                 effective_computed_tokens = num_computed_tokens
                 if not window_loaded:
-                    effective_computed_tokens = max(
-                        0, num_computed_tokens - self.prefix_replay_tokens
-                    )
+                    effective_computed_tokens = max(0, num_computed_tokens - self.prefix_replay_tokens)
                 if self._ec_transfer_pending(request, effective_computed_tokens):
                     skip_request(request_queue)
                     continue
@@ -605,9 +533,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                         num_local_cached_tokens=num_new_local_computed_tokens,
                         num_external_cached_tokens=num_external_computed_tokens,
                     )
-                self._set_kv_fetch_stage(
-                    request, KV_FETCH_WAITING_TO_START if load_kv_async else None
-                )
+                self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START if load_kv_async else None)
             else:
                 # KVTransfer: WAITING reqs have num_computed_tokens > 0
                 # after async KV recvs are completed. A streaming-input
@@ -634,11 +560,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
             num_replay_tokens = 0
 
             if (
-                load_kv_async
-                and (
-                    num_async_kv_loads >= max_async_kv_loads
-                    or not self._admits_inflight_kv_load()
-                )
+                load_kv_async and (num_async_kv_loads >= max_async_kv_loads or not self._admits_inflight_kv_load())
             ) or (loads_only and not load_kv_async):
                 # Past an async KV load limit, or needs a running slot while none
                 # is free. It waits at the head of its queue; others may admit.
@@ -651,10 +573,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 # KVTransfer: loading remote KV, do not allocate for new work.
                 assert num_external_computed_tokens > 0
                 num_new_tokens = 0
-            elif (
-                defer_prefills
-                and effective_computed_tokens < request.num_tokens - 1
-            ):
+            elif defer_prefills and effective_computed_tokens < request.num_tokens - 1:
                 # DP prefill balancing: defer this step's local prefill
                 # compute to a cadence-aligned step.
                 break
@@ -662,9 +581,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 request_token_budget = min(token_budget, input_budget - draft_slots)
                 if did_prefix_cache_lookup:
                     # Fresh admission: local and/or sync external hit.
-                    num_replay_tokens = self._mark_prefix_replay(
-                        request, num_computed_tokens, window_loaded
-                    )
+                    num_replay_tokens = self._mark_prefix_replay(request, num_computed_tokens, window_loaded)
                     num_computed_tokens -= num_replay_tokens
                 # Number of tokens to be scheduled.
                 # We use `request.num_tokens` instead of
@@ -684,12 +601,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 ):
                     padded_num_tokens = 1 + self.num_spec_tokens
                     # Pad only when there is room for the sampled token(s).
-                    if (
-                        num_computed_tokens
-                        + padded_num_tokens
-                        + self.num_sampled_tokens_per_step
-                        <= self.max_model_len
-                    ):
+                    if num_computed_tokens + padded_num_tokens + self.num_sampled_tokens_per_step <= self.max_model_len:
                         if padded_num_tokens > request_token_budget:
                             # Prefer to not schedule than schedule un-padded.
                             break
@@ -723,10 +635,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                     )
                     if num_new_tokens == 0:
                         break
-                    if (
-                        pad_spec_decode
-                        and num_new_tokens != 1 + self.num_spec_tokens
-                    ):
+                    if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
                         # Alignment clipped the placeholder rows. The split
                         # aligns prefill chunks, but the padded tail rows are
                         # speculative positions, not prefill tokens. A padded
@@ -754,9 +663,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
 
                 # Multi-module MTP: avoid ending a prefill chunk within
                 # num_prefill_lookahead of the prefill end.
-                num_new_tokens = self._reserve_prefill_lookahead(
-                    request, num_computed_tokens, num_new_tokens
-                )
+                num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
 
                 if (
                     request.has_encoder_inputs
@@ -780,21 +687,12 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
             # Allocate speculative lookahead slots later to avoid
             # mismatching local and remote block counts.
             limit_lookahead_tokens = load_kv_async and self.num_lookahead_tokens > 0
-            effective_lookahead_tokens = (
-                0 if limit_lookahead_tokens else self.num_lookahead_tokens
-            )
+            effective_lookahead_tokens = 0 if limit_lookahead_tokens else self.num_lookahead_tokens
 
             # Determine if we need to allocate cross-attention blocks.
             num_encoder_tokens = 0
-            if (
-                self.is_encoder_decoder
-                and request.has_encoder_inputs
-                and encoder_inputs_to_schedule
-            ):
-                num_encoder_tokens = sum(
-                    request.get_num_encoder_embeds(i)
-                    for i in encoder_inputs_to_schedule
-                )
+            if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
+                num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
 
             reserved_blocks = 0
             if load_kv_async:
@@ -803,10 +701,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 # only if it fits in (free - other in-flight reservations)
                 # plus its own spec decode step blocks, to avoid deadlock and
                 # predictable preemptions.
-                reserved_blocks = (
-                    self._inflight_prefill_reserved_blocks()
-                    + self._spec_decode_step_blocks
-                )
+                reserved_blocks = self._inflight_prefill_reserved_blocks() + self._spec_decode_step_blocks
 
             # Replayed tokens are already counted in the adopted hit; a
             # chunk that ends inside the replayed range needs no new slots.
@@ -844,11 +739,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
             # This information is used to determine if a load is
             # needed for this request.
             if self.connector is not None:
-                defer_load = (
-                    load_kv_async
-                    and self.defer_async_loads
-                    and self.sched_step_seq > self.processed_step_seq
-                )
+                defer_load = load_kv_async and self.defer_async_loads and self.sched_step_seq > self.processed_step_seq
                 if defer_load:
                     request.last_sched_seq = self.sched_step_seq
                     self.deferred_loads[request_id] = (
@@ -876,9 +767,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                         # The connector knows the tier only after the load
                         # plan above exists.
                         hits_by_source=(
-                            self.connector.get_external_cache_hit_sources(
-                                request, connector_prefix_cache_hits
-                            )
+                            self.connector.get_external_cache_hit_sources(request, connector_prefix_cache_hits)
                             if connector_prefix_cache_hits and not preempted
                             else None
                         ),
@@ -886,9 +775,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
 
             # Record at admission so unscheduled lookups are not counted.
             if did_prefix_cache_lookup:
-                self.kv_cache_manager.record_prefix_cache_stats(
-                    request, num_new_local_computed_tokens
-                )
+                self.kv_cache_manager.record_prefix_cache_stats(request, num_new_local_computed_tokens)
 
             if load_kv_async:
                 # If loading async, allocate memory and put request
@@ -911,9 +798,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 # only the successfully loaded tokens.
                 request.num_computed_tokens = num_computed_tokens
                 if self.aux_output_connector is not None:
-                    self.aux_output_connector.request_loading(
-                        request, num_computed_tokens
-                    )
+                    self.aux_output_connector.request_loading(request, num_computed_tokens)
                 self._reserve_parked(request)
                 self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                 skip_request(request_queue)
@@ -926,9 +811,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
                 # load_kv_async is False here
                 has_sync_kv_loads = True
             if self.collect_stats:
-                request.record_event(
-                    EngineCoreEventType.SCHEDULED, scheduled_timestamp
-                )
+                request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
             # A resumed request is re-sent in full, like a new one: its
             # blocks were freed and its worker state dropped at preemption.
             if request.status not in (
@@ -940,29 +823,20 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
 
             if self.lora_config and request.lora_request:
                 scheduled_loras.add(request.lora_request.lora_int_id)
-            req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
-                request_id
-            )
+            req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(request_id)
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
             request.status = RequestStatus.RUNNING
             request.num_computed_tokens = num_computed_tokens
             self._set_kv_fetch_stage(request, None)
-            drafts_needed = drafts_needed or not self._drafts_unused(
-                request, num_computed_tokens, num_new_tokens
-            )
+            drafts_needed = drafts_needed or not self._drafts_unused(request, num_computed_tokens, num_new_tokens)
             if pad_spec_decode:
                 assert num_new_tokens == 1 + self.num_spec_tokens
-                scheduled_spec_decode_tokens[request_id] = [
-                    -1
-                ] * self.num_spec_tokens
+                scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
             # Track requests still prefilling after this chunk. A promoted load
             # also stays tracked until _update_after_schedule drops it.
-            if (
-                num_computed_tokens + num_new_tokens < request.num_tokens
-                or request in self._parked_reservations
-            ):
+            if num_computed_tokens + num_new_tokens < request.num_tokens or request in self._parked_reservations:
                 self._inflight_prefills.add(request)
             self._unreserve_parked(request)
             # Encoder-related.
@@ -974,8 +848,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
-                    (encoder_inputs_to_schedule or [])
-                    + external_load_encoder_input,
+                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
                     duplicate_encoder_inputs,
                 )
 
@@ -1005,9 +878,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
     # Since some requests in the RUNNING queue may not be scheduled in
     # this step, the total number of scheduled requests can be smaller than
     # len(self.running).
-    assert len(scheduled_new_reqs) + len(scheduled_running_reqs) <= len(
-        self.running
-    )
+    assert len(scheduled_new_reqs) + len(scheduled_running_reqs) <= len(self.running)
 
     # Construct the scheduler output.
     new_reqs_data = [
@@ -1032,16 +903,10 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
     if iteration_details is not None:
         # Decode requests are counted in _make_cached_request_data()
         # Other scheduled requests - including new requests - are prefill
-        iteration_details.num_prefill_requests = (
-            len(num_scheduled_tokens) - iteration_details.num_decode_requests
-        )
-        iteration_details.num_prefill_tokens = (
-            total_num_scheduled_tokens - iteration_details.num_decode_tokens
-        )
+        iteration_details.num_prefill_requests = len(num_scheduled_tokens) - iteration_details.num_decode_requests
+        iteration_details.num_prefill_tokens = total_num_scheduled_tokens - iteration_details.num_decode_tokens
         iteration_details.num_encoder_inputs = num_scheduled_encoder_inputs
-        iteration_details.num_encoder_output_tokens = (
-            self.max_num_encoder_input_tokens - encoder_compute_budget
-        )
+        iteration_details.num_encoder_output_tokens = self.max_num_encoder_input_tokens - encoder_compute_budget
         if self.observability_config.enable_logging_iteration_details:
             iteration_details.scheduled_workload = make_scheduled_workload(
                 scheduled_new_reqs, scheduled_running_reqs, num_scheduled_tokens
@@ -1058,18 +923,14 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
         # not only the ones that were allocated blocks: a store save lands
         # on the step that fills a block, which allocated none.
         block_state_req_ids = set(num_scheduled_tokens)
-        block_state_req_ids.update(
-            req_id for req_id in boundary_state_offloads if req_id in self.requests
-        )
+        block_state_req_ids.update(req_id for req_id in boundary_state_offloads if req_id in self.requests)
         kv_connector_block_state = KVConnectorBlockState(
             req_ids=block_state_req_ids,
             resolve_block_ids=self.kv_cache_manager.get_block_ids,
             boundary_state_offloads=boundary_state_offloads,
         )
 
-    kv_cache_block_copies, cow_retained_blocks = (
-        self.kv_cache_manager.take_kv_cache_block_copies()
-    )
+    kv_cache_block_copies, cow_retained_blocks = self.kv_cache_manager.take_kv_cache_block_copies()
     if kv_cache_block_copies:
         # The copies run with this step's execution; the first non-empty
         # step at or after it gets seq `sched_step_seq + 1` (0-token steps
@@ -1081,9 +942,7 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
     # Dynamic speculative decoding: compute optimal K
     num_spec_tokens_to_schedule = self.num_spec_tokens
     if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-        num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-            len(num_scheduled_tokens)
-        ]
+        num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(num_scheduled_tokens)]
 
     scheduler_output = SchedulerOutput(
         scheduled_new_reqs=new_reqs_data,
@@ -1123,17 +982,13 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
         scheduler_output.kv_connector_metadata = meta
 
     if self.aux_output_connector is not None:
-        scheduler_output.aux_output_connector_metadata = (
-            self.aux_output_connector.build_connector_meta(
-                scheduler_output, self.requests
-            )
+        scheduler_output.aux_output_connector_metadata = self.aux_output_connector.build_connector_meta(
+            scheduler_output, self.requests
         )
 
     # Build the connector meta for ECConnector
     if self.ec_connector is not None:
-        ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
-            scheduler_output
-        )
+        ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(scheduler_output)
         scheduler_output.ec_connector_metadata = ec_meta
 
     # Connector-only block state must not be dispatched to workers.
@@ -1146,10 +1001,6 @@ def ascend_agent_hint_schedule(self, throttle_prefills: bool = False) -> Schedul
 
     with record_function_or_nullcontext("schedule: update_after_schedule"):
         self._update_after_schedule(scheduler_output)
-    if (
-        self.skip_idle_steps
-        and not total_num_scheduled_tokens
-        and not self._has_decode_awaiting_cadence()
-    ):
+    if self.skip_idle_steps and not total_num_scheduled_tokens and not self._has_decode_awaiting_cadence():
         self._idle_step = scheduler_output
     return scheduler_output

@@ -4,7 +4,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 
 
 class SessionEventListener(Protocol):
-    """SPM 实现此协议，监听 SAM 的 session 生命周期事件"""
+    """Listener protocol for session-aware manager events."""
 
     def on_session_blocks_protected(
         self,
@@ -26,7 +26,7 @@ class SessionEventListener(Protocol):
     def on_session_blocks_allocated(
         self,
         session_id: str | None,
-        block_hashes: list[BlockHash],  # 对应的 block hash
+        block_hashes: list[BlockHash],
     ) -> None: ...
 
     def on_session_cache_hit(

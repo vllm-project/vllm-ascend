@@ -6,7 +6,6 @@
 import time
 from dataclasses import dataclass, field
 
-from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import (
     FreeKVCacheBlockQueue,
     KVCacheBlock,
@@ -107,6 +106,9 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
     Note that we maintain this order by reversing the block order when free
     blocks of a request. This operation is outside of this class.
 
+    Native queue-ordering operations apply only to zone A. Zones B and C
+    retain their AgentHint eviction policies.
+
     Args:
         blocks: A list of KVCacheBlock objects.
     """
@@ -115,7 +117,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         super().__init__(blocks)
 
         # A zone: allocatable blocks without current or retained session refs.
-        # B zone: allocatable blocks with session refs — either a current
+        # B zone: allocatable blocks with session refs -- either a current
         #         session ref or a retained ref not yet consumed by evict.
         # C zone: deadline-protected blocks.
         # Assume all the blocks are in the A zone at first.
@@ -148,9 +150,43 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         # when C zone is empty), enabling O(1) FIFO tail insertion.
         self.zone_c_end: KVCacheBlock | None = None
 
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _zone_a_eligible(block: KVCacheBlock) -> bool:
+        """Return whether native queue policy may insert block into zone A."""
+        return not block.is_ephemeral and block.num_session_refs == 0 and block.retained_session_refs == 0
+
+    def _is_zone_a_member(self, block: KVCacheBlock | None) -> bool:
+        """Check linked-list zone membership, including fake sentinels."""
+        return (
+            block is not None
+            and block is not self.fake_free_list_head
+            and block is not self.fake_free_list_tail
+            and block._zone_b_bucket < 0
+            and block._heap_index < 0
+        )
+
+    def _advance_cached_head_after_removal(self, block: KVCacheBlock, next_block: KVCacheBlock | None) -> None:
+        """Maintain the native append boundary when an A-zone block leaves."""
+        if block is self._cached_head:
+            self._cached_head = next_block if self._is_zone_a_member(next_block) else None
+
+    def _record_zone_a_append(self, block: KVCacheBlock) -> None:
+        """Record the first normal cached/evict-last block in zone A."""
+        if self._cached_head is None:
+            self._cached_head = block
+
+    def _partition_zone_a_insertions(self, blocks: list[KVCacheBlock]) -> tuple[list[KVCacheBlock], list[KVCacheBlock]]:
+        """Split native insertions into zone-A and AgentHint-protected blocks."""
+        zone_a_blocks: list[KVCacheBlock] = []
+        protected_blocks: list[KVCacheBlock] = []
+        for block in blocks:
+            if self._zone_a_eligible(block):
+                zone_a_blocks.append(block)
+            else:
+                protected_blocks.append(block)
+        return zone_a_blocks, protected_blocks
+
     # B-zone bucket helpers
-    # ------------------------------------------------------------------
     def _get_bucket_index(self, num_session_refs: int) -> int:
         """Compute the B-zone bucket index for a given session ref count.
 
@@ -199,7 +235,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         """
         bucket_idx = block._zone_b_bucket
         if bucket_idx < 0:
-            return  # Block was not in zone B — nothing to update.
+            return
 
         if self.zone_b_bucket_ends[bucket_idx] is block:
             # Block was the tail of its bucket; find the new tail by
@@ -218,9 +254,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         block._zone_b_bucket = -1
         self._update_zone2_end()
 
-    # ------------------------------------------------------------------
     # C-zone min-heap helpers
-    # ------------------------------------------------------------------
     def _heap_sift_up(self, idx: int) -> None:
         """Sift the element at *idx* up to restore min-heap order by
         ``_ttl_expire_at``."""
@@ -294,12 +328,12 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         heap = self.zone_c_heap
         idx = block._heap_index
         if idx < 0:
-            return  # Block is not in the heap — nothing to remove.
+            return
         last = heap.pop()
         if idx < len(heap):
             heap[idx] = last
             last._heap_index = idx
-            # Restore order — the displaced element may need to move
+            # Restore order -- the displaced element may need to move
             # up or down depending on its TTL vs the removed block's.
             if last._ttl_expire_at < block._ttl_expire_at:
                 self._heap_sift_up(idx)
@@ -368,24 +402,8 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
 
             if block.num_session_refs > 0 or block.retained_session_refs > 0:
                 self.promote_to_zone_b(block)
-                logger.debug(
-                    "lazy_scan_zone_c: Promoted expired C-zone block id %d "
-                    "to zone B. block.num_session_refs: %d. "
-                    "block._ttl_expire_at: %f.",
-                    block.block_id,
-                    block.num_session_refs,
-                    block._ttl_expire_at,
-                )
             else:
                 self.promote_to_zone_a(block)
-                logger.debug(
-                    "lazy_scan_zone_c: Promoted expired C-zone block id %d "
-                    "to zone A. block.num_session_refs: %d. "
-                    "block._ttl_expire_at: %f.",
-                    block.block_id,
-                    block.num_session_refs,
-                    block._ttl_expire_at,
-                )
 
     def popleft(self, check_ttl: bool = True) -> KVCacheBlock:
         """Pop from zone A first, then zone B, and reduce num_free_blocks by 1.
@@ -415,6 +433,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
 
         if first_block is self.zone1_end:
             self.zone1_end = None
+        self._advance_cached_head_after_removal(first_block, first_block.next_free_block)
         self._on_b_block_removed(first_block)
         self._on_c_block_removed(first_block)
 
@@ -454,7 +473,6 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
                 ret.append(self.popleft(check_ttl=False))
             return ret
 
-        # only zone A，no need to check_ttl。
         self.num_free_blocks -= n
 
         curr_block = self.fake_free_list_head.next_free_block
@@ -479,6 +497,10 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         if self.num_free_blocks == 0:
             self.zone1_end = None
 
+        # The all-A fast path bypasses popleft().
+        if self._cached_head is not None and self._cached_head.prev_free_block is None:
+            self._cached_head = curr_block if self._is_zone_a_member(curr_block) else None
+
         return ret
 
     def remove(self, block: KVCacheBlock) -> None:
@@ -498,6 +520,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         if block is self.zone1_end:
             self.zone1_end = prev_block if prev_block is not self.fake_free_list_head else None
 
+        self._advance_cached_head_after_removal(block, next_block)
         self._on_b_block_removed(block)
         self._on_c_block_removed(block)
 
@@ -532,22 +555,12 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
             raise RuntimeError("prev_free_block of fake_free_list_tail should always exist")
 
         if block.is_ephemeral:
-            logger.debug(
-                "append: Appending TTL-protected block id %s to zone C.",
-                block.block_id,
-            )
-
-            # C 区位于 A/B 区之后, 按 FIFO 顺序插入到 C 区尾部.
-            # TTL 排序由 min-heap 维护, 链表不再按 TTL 排序.
             prev_block = self.zone_c_end or self.zone2_end or self.zone1_end or self.fake_free_list_head
             # O(log n) heap push for TTL-ordered access.
             self._heap_push(block)
             self.zone_c_end = block
 
         elif block.num_session_refs > 0 or block.retained_session_refs > 0:
-            logger.debug("append: Appending block id %s to zone B.", block.block_id)
-
-            # B 区使用桶分组: 按 num_session_refs 值分桶, 桶内 FIFO.
             bucket_idx = self._get_bucket_index(block.num_session_refs)
             block._zone_b_bucket = bucket_idx
             prev_block = self._find_b_bucket_insertion_point(bucket_idx)
@@ -555,11 +568,9 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
             self._update_zone2_end()
 
         else:
-            logger.debug("append: Appending block id %s to zone A.", block.block_id)
-
-            # A 区保持 FIFO 顺序。
             prev_block = self.zone1_end or self.fake_free_list_head
             self.zone1_end = block
+            self._record_zone_a_append(block)
 
         next_block = prev_block.next_free_block
         if next_block is None:
@@ -574,6 +585,67 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         next_block.prev_free_block = block
 
         self.num_free_blocks += 1
+
+    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
+        """Prepend blocks to zone A and route protected blocks to B/C."""
+        if not blocks:
+            return
+
+        zone_a_blocks, protected_blocks = self._partition_zone_a_insertions(blocks)
+        if zone_a_blocks:
+            first_block = self.fake_free_list_head.next_free_block
+            assert first_block is not None, "next_free_block of fake_free_list_head should always exist"
+
+            prev_block = self.fake_free_list_head
+            for block in zone_a_blocks:
+                block.prev_free_block = prev_block
+                prev_block.next_free_block = block
+                prev_block = block
+
+            prev_block.next_free_block = first_block
+            first_block.prev_free_block = prev_block
+
+            if self.zone1_end is None:
+                self.zone1_end = zone_a_blocks[-1]
+            self.num_free_blocks += len(zone_a_blocks)
+
+        for block in protected_blocks:
+            self.append(block)
+
+    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
+        """Insert blocks before cached zone-A blocks, preserving B/C order."""
+        if not blocks:
+            return
+
+        zone_a_blocks, protected_blocks = self._partition_zone_a_insertions(blocks)
+        if zone_a_blocks:
+            if self._cached_head is not None:
+                target = self._cached_head
+            elif self.zone1_end is not None:
+                target = self.zone1_end.next_free_block
+            else:
+                target = self.fake_free_list_head.next_free_block
+            assert target is not None
+
+            prev_block = target.prev_free_block
+            assert prev_block is not None
+            for block in zone_a_blocks:
+                block.prev_free_block = prev_block
+                prev_block.next_free_block = block
+                prev_block = block
+            prev_block.next_free_block = target
+            target.prev_free_block = prev_block
+
+            if self._cached_head is None:
+                self.zone1_end = zone_a_blocks[-1]
+            self.num_free_blocks += len(zone_a_blocks)
+
+        for block in protected_blocks:
+            self.append(block)
+
+    def reset_cached_head(self) -> None:
+        """Reset the cached boundary in zone A."""
+        super().reset_cached_head()
 
     def append_n(self, blocks: list[KVCacheBlock]) -> None:
         """Put a list of blocks back into the free list
@@ -612,6 +684,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         self.num_free_blocks += len(blocks)
 
         self.zone1_end = last_block
+        self._record_zone_a_append(blocks[0])
 
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
         """Get all free blocks in the free list. Mainly used for testing.
@@ -643,6 +716,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         prev_block = block.prev_free_block
         next_block = block.next_free_block
 
+        self._advance_cached_head_after_removal(block, next_block)
         self._on_b_block_removed(block)
         self._on_c_block_removed(block)
 
@@ -659,6 +733,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         block.next_free_block = next_block
         next_block.prev_free_block = block
         self.zone1_end = block
+        self._record_zone_a_append(block)
 
     def promote_to_zone_b(self, block: KVCacheBlock) -> None:
         """Move an existing free block into zone B.
@@ -673,20 +748,17 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         old_prev = block.prev_free_block
         old_next = block.next_free_block
 
-        # block 原来是 A 区最后一个节点。
         if block is self.zone1_end:
             self.zone1_end = old_prev if old_prev is not self.fake_free_list_head else None
 
-        # block 原来是 B 区某个桶中的节点。
+        self._advance_cached_head_after_removal(block, old_next)
         self._on_b_block_removed(block)
 
-        # block 原来是 C 区中的节点 (e.g. lazy_scan 过期后 promote)。
         self._on_c_block_removed(block)
 
         old_prev.next_free_block = old_next
         old_next.prev_free_block = old_prev
 
-        # B 区使用桶分组: 按 num_session_refs 值分桶, 桶内 FIFO.
         bucket_idx = self._get_bucket_index(block.num_session_refs)
         block._zone_b_bucket = bucket_idx
         prev_block = self._find_b_bucket_insertion_point(bucket_idx)
@@ -704,13 +776,6 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         self.zone_b_bucket_ends[bucket_idx] = block
         self._update_zone2_end()
 
-        logger.debug(
-            "promote_to_zone_b: Promoting block id %d to zone B. block.num_session_refs: %d. block._ttl_expire_at: %f.",
-            block.block_id,
-            block.num_session_refs,
-            block._ttl_expire_at,
-        )
-
     def promote_to_zone_c(self, block: KVCacheBlock) -> None:
         """Move an existing free block into zone C.
 
@@ -720,18 +785,15 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         if block.prev_free_block is None or block.next_free_block is None:
             raise RuntimeError(f"promote_to_zone_c() called on invalid block: {block}")
 
-        # 先从原位置摘除，但不修改 num_free_blocks。
         old_prev = block.prev_free_block
         old_next = block.next_free_block
 
-        # block 原来是 A 区最后一个节点。
         if block is self.zone1_end:
             self.zone1_end = old_prev if old_prev is not self.fake_free_list_head else None
 
-        # block 原来是 B 区某个桶中的节点。
+        self._advance_cached_head_after_removal(block, old_next)
         self._on_b_block_removed(block)
 
-        # block 原来是 C 区中的节点 (e.g. TTL 更新后重新定位)。
         self._on_c_block_removed(block)
 
         old_prev.next_free_block = old_next
@@ -740,7 +802,6 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         block.prev_free_block = None
         block.next_free_block = None
 
-        # C 区从 A/B 区之后开始, 插入到 C 区尾部 (FIFO 顺序).
         prev_block = self.zone_c_end or self.zone2_end or self.zone1_end or self.fake_free_list_head
 
         # O(log n) heap push for TTL-ordered access.
@@ -758,25 +819,14 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
 
         self.zone_c_end = block
 
-        logger.debug(
-            "promote_to_zone_c: Promoting block id %d to zone C. block.num_session_refs: %d. block._ttl_expire_at: %f.",
-            block.block_id,
-            block.num_session_refs,
-            block._ttl_expire_at,
-        )
-
     def on_block_meta_changed(self, block: KVCacheBlock) -> None:
-        """block metadata（sessions 或 _ttl_expire_at）变化后重新评估分区"""
+        """Reevaluate the queue region after block session or TTL metadata changes."""
         if block.ref_cnt > 0 or block.is_null:
-            return  # block 被活跃请求使用，不在 free queue 中
+            return
 
         if block.is_ephemeral:
-            # C区：ephemeral 保护中，不可分配
             self.promote_to_zone_c(block)
         elif block.num_session_refs > 0 or block.retained_session_refs > 0:
-            # B区：当前 HBM 引用或 offload 后保留的引用尚未 evict。
-            # 桶序号只看当前引用数，因此纯 offload block 位于 bucket 0。
             self.promote_to_zone_b(block)
         else:
-            # A区：无保护、无引用，优先分配
             self.promote_to_zone_a(block)

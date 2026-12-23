@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# ruff: noqa: E501, G004
 from __future__ import annotations
 
 import time
@@ -35,7 +34,7 @@ def compute_ephemeral_range(
 ) -> EphemeralRange | None:
     if cache_control is None:
         return None
-    block_offset = cache_control.block_offset or 0  # 默认所有 block 都受保护
+    block_offset = cache_control.block_offset or 0
     return EphemeralRange(
         block_offset=block_offset,
         ttl=cache_control.ttl,
@@ -44,50 +43,32 @@ def compute_ephemeral_range(
 
 @dataclass
 class EphemeralRange:
-    """Ephemeral 保护范围"""
+    """Block range protected by an ephemeral TTL."""
 
-    block_offset: int  # ephemeral 保护的起始 block index
-    ttl: float  # TTL 时长（秒）
+    block_offset: int
+    ttl: float
 
 
 @dataclass
 class EditResponse:
-    """session controller针对单个edit返回结构体"""
+    """Result of one context-management edit."""
 
     session_id: str  # session id
-    type: str  # op类型
-    op_status: bool  # 执行状态
-    expected_op_block_num: int = 0  # 预期编辑block数
-    actual_op_block_num: int = 0  # 实际编辑block数
-    fail_reason: str = ""  # （可选）执行失败原因
+    type: str
+    op_status: bool
+    expected_op_block_num: int = 0
+    actual_op_block_num: int = 0
+    fail_reason: str = ""
 
 
 class SessionAwareManager:
-    """Session-Aware Manager — HBM 物理资源 + TTL 的权威维护者。
+    """Manage HBM block references and TTL state for session-aware caching.
 
-    数据结构（设计 §2.2.3）：两张权威表 + block 字段。
-
-    - ``_session_hashes: dict[sid, list[BlockHashState]]`` — session → 按
-      hash_block_size 粒度保序的 BlockHashState 列表。与 SSM 共享同一份
-      dict 引用：SAM 只读 / 切片（register 时由 SSM 写入初始 list，
-      evict 时由 SSM trim / pop）。
-    - ``_hash_state: dict[BlockHash, BlockHashState]`` — 基础 hash 全局反查。
-      与 SSM 共享同一份 dict 引用：SAM 只读（allocate/hit 时填
-      ``block_ids_per_group``），SSM 负责增删 entry 与字段维护。
-    - ``block.sessions: set[str]`` — block → session 反向索引（替代原
-      ``_block_sessions`` 3D 表），由本类在 allocate / cache-hit 路径写入，
-      在 offload / evict / hash 复用清理时 discard / clear。
-    - ``block.retained_session_refs`` — 尚未 evict 的 session 引用数；
-      offload 不减少该值，使 block 留在 B 区 bucket 0。
-
-    不再维护：``_sessions``（父子表，父子语义由上层维护）、
-    ``_session_blocks`` / ``_block_sessions``（双向索引表）、
-    ``_session_block_hash``（原始 hash 列表表）。
-    """
+    Hash state is shared with SessionStateManager, which owns reference and offload bookkeeping."""
 
     def __init__(self, kv_cache_manager: KVCacheManager, config: AgentHintConfig):
         logger.info(
-            "SAM: __init__ enter num_kv_cache_groups=%s block_size=%s hash_block_size=%s",
+            "SAM: initialized groups=%s block_size=%s hash_block_size=%s",
             kv_cache_manager.num_kv_cache_groups,
             tuple(sprc.block_size for sprc in kv_cache_manager.coordinator.single_type_managers),
             kv_cache_manager.block_pool.hash_block_size,
@@ -98,14 +79,11 @@ class SessionAwareManager:
         self.block_size = tuple(sprc.block_size for sprc in self.kv_cache_manager.coordinator.single_type_managers)
         self.hash_block_size = self.kv_cache_manager.block_pool.hash_block_size
 
-        # 两张权威表（与 SSM 共享同一份 dict 引用）
         self._session_hashes: dict[str, list[BlockHashState]] = {}
         self._hash_state: dict[BlockHash, BlockHashState] = {}
 
-        # TTL 管理器（定时轮）
         self._ttl_manager = TTLManager(on_expired=self._on_ttl_expired, notify_func=self._notify_event)
 
-        # 事件监听器列表
         self._event_listeners: list[SessionEventListener] = []
 
         self._session_state_manager = SessionStateManager(
@@ -117,7 +95,6 @@ class SessionAwareManager:
             apply_evict_kvblock_fn=self.apply_evict_kvblock,
         )
 
-        # Session 控制器（三层编排：SAM 切片 → SSM 分类+改 state → SAM apply + SPM 远端）
         self._session_controller = SessionController(
             get_hash_states_for_range=self.get_session_hash_states_for_range,
             get_block_hashes_by_session=self._get_session_block_hash,
@@ -128,28 +105,12 @@ class SessionAwareManager:
             ssm_classify_evict=self._session_state_manager.classify_evict_work,
             spm_notify=self._notify_event,
         )
-        logger.debug(
-            "SAM: __init__ done ttl_manager=%s ssm=%s controller=%s",
-            self._ttl_manager is not None,
-            self._session_state_manager is not None,
-            self._session_controller is not None,
-        )
 
     def on_blocks_allocated_for_request(
         self, request: Request, blocks: KVCacheBlocks, cached_blocks_len_before: tuple[int, ...] | None = None
     ) -> None:
-        # 解析引擎层透传的 opaque dict 为 ascend 强类型视图
-        # 结果已缓存到 request._agent_hint_params，避免每个 block 都重新解析。
         hint = get_agent_hint_params(request)
-        # 如果 request 没有 session_id，则不进行 session 相关的处理
-        # 但是清理所有 block 的 session 引用和 TTL，避免残留
         if not hint or hint.session_id is None:
-            total_blocks = sum(len(bids) for bids in blocks.get_block_ids())
-            logger.debug(
-                "SAM: on_blocks_allocated_for_request no session, request=%s total_blocks=%d (clearing refs)",
-                request.request_id,
-                total_blocks,
-            )
             for group_id, block_ids in enumerate(blocks.get_block_ids()):
                 for block_id in block_ids:
                     block = self._get_block(block_id)
@@ -158,10 +119,14 @@ class SessionAwareManager:
 
         is_prefill = request.num_output_tokens == 0
         per_group_counts = [len(bids) for bids in blocks.get_block_ids()]
-        logger.info(
-            f"SAM: on_blocks_allocated_for_request request={request.request_id} "
-            f"session={hint.session_id} is_prefill={is_prefill} "
-            f"per_group_blocks={per_group_counts} cached_before={cached_blocks_len_before}"
+        logger.debug(
+            "SAM: on_blocks_allocated_for_request request=%s session=%s is_prefill=%s "
+            "per_group_blocks=%s cached_before=%s",
+            request.request_id,
+            hint.session_id,
+            is_prefill,
+            per_group_counts,
+            cached_blocks_len_before,
         )
 
         self._register_blocks_to_session(
@@ -176,10 +141,9 @@ class SessionAwareManager:
     def on_block_cache_hit_for_request(self, request: Request, blocks: KVCacheBlocks) -> None:
         hint = get_agent_hint_params(request)
         if hint is None or hint.session_id is None:
-            logger.debug("SAM: on_block_cache_hit_for_request no hint/session, request=%s skipped", request.request_id)
             return
 
-        logger.info(f"SAM: on_block_cache_hit_for_request request={request.request_id} session={hint.session_id}")
+        logger.debug("SAM: on_block_cache_hit_for_request request=%s session=%s", request.request_id, hint.session_id)
 
         self._register_blocks_to_session(
             session_id=hint.session_id,
@@ -199,38 +163,15 @@ class SessionAwareManager:
         is_prefill: bool,
         is_cache_hit: bool,
     ) -> None:
-        """allocate / cache-hit 统一注册路径（设计 §4.1）。
+        """Register allocated or cached blocks and synchronize their physical block IDs.
 
-        两个路径都要写 block 的当前/保留引用，并填
-        ``BlockHashState.block_ids_per_group``。
-        state 层的 ref_sessions 已由 register_session_block_hash
-        （on_request_scheduled 时 SSM diff 注册）建立，本方法不重复加 ref，
-        只维护 HBM 物理引用与 block meta：
-
-        - allocate（新分配 block，block.block_hash 为本轮新写入）：防御性
-          清理残留引用（正常情况下 block 复用钩子已在 hash 重置前清理过），
-          重置 block session 状态后建立当前 session 引用；
-        - cache hit（prefix cache 命中复用 block）：block 上其他 session 的
-          引用有效，不清理；当前 session 未注册则加引用，已注册则按需
-          刷新 ephemeral TTL（取更晚的过期时间）。
-        """
+        Allocation resets stale block metadata; cache hits preserve references from other sessions."""
         now = time.monotonic()
         newly_protected_hashes: list[tuple[int, BlockHash]] = []
         newly_protected_ttl: float = 0.0
         protected_block_hashes: list[BlockHash] = []
 
-        logger.debug(
-            "SAM: _register_blocks_to_session enter session=%s is_cache_hit=%s is_prefill=%s "
-            "ephemeral=%s cached_before=%s",
-            session_id,
-            is_cache_hit,
-            is_prefill,
-            ephemeral_range is not None,
-            cached_blocks_len_before,
-        )
-
         for group_id, block_ids in enumerate(blocks.get_block_ids()):
-            logger.debug(f"SAM: _register_blocks_to_session group=%d block_ids={block_ids}", group_id)
             cached_blocks_len = cached_blocks_len_before[group_id] if cached_blocks_len_before else 0
 
             for ind, block_id in enumerate(block_ids):
@@ -239,32 +180,19 @@ class SessionAwareManager:
                 if not is_cache_hit:
                     block.reset_session_state()
 
-                # allocate_slots理论上只传 newly-cached blocks，保留检查用于防御异常情况。
                 if block.block_hash is None:
-                    logger.debug("SAM: _register_blocks_to_session block=%d has no block_hash, skip", block_id)
                     continue
 
                 physical_hash = get_block_hash(block.block_hash)
                 state = self._hash_state.get(physical_hash)
 
-                # 处理某session offload 后再次使用发起同一 请求hash：把 state 中的保留引用恢复成
-                # 当前 HBM 引用。block 的 retained 集合按 sid 幂等添加。
                 reactivating_offloaded_ref = state is not None and session_id in state.offloaded_sessions
                 if reactivating_offloaded_ref:
                     state.add_ref(session_id)
 
-                # 填 BlockHashState.block_ids_per_group（两个路径都填；
-                # register 时为全 None，此处填入实际 block_id）
                 if state is not None:
                     state.add_block_id(group_id, block_id)
-                else:
-                    logger.debug(
-                        "SAM: _register_blocks_to_session block=%d hash=%s not in _hash_state (not registered yet?)",
-                        block_id,
-                        physical_hash,
-                    )
 
-                # ephemeral TTL 判定（沿用现有逻辑）
                 if is_cache_hit:
                     is_ephemeral = (
                         ephemeral_range is not None
@@ -281,9 +209,7 @@ class SessionAwareManager:
                     )
                 ttl_expire_at = now + ephemeral_range.ttl if is_ephemeral and ephemeral_range is not None else 0.0
 
-                # 对应的物理block操作
                 if not is_cache_hit:
-                    # 新分配：block 已在前面 reset，两个 session 集合均为空。
                     block.sessions.add(session_id)
                     block.retained_sessions.add(session_id)
                     self._update_block_meta(
@@ -293,13 +219,8 @@ class SessionAwareManager:
                     if is_ephemeral:
                         newly_protected_hashes.append((block_id, block.block_hash))
                         newly_protected_ttl = ttl_expire_at
-                        logger.debug(
-                            "SAM: _register_blocks_to_session block=%d marked ephemeral ttl=%.2f",
-                            block_id,
-                            ttl_expire_at,
-                        )
+
                 else:
-                    # cache hit：是否已注册改为 sid in block.sessions
                     is_registered = session_id in block.sessions
                     if not is_registered:
                         block.sessions.add(session_id)
@@ -309,44 +230,24 @@ class SessionAwareManager:
                         if is_ephemeral:
                             newly_protected_hashes.append((block_id, block.block_hash))
                             newly_protected_ttl = ttl_expire_at
-                            logger.debug(
-                                "SAM: _register_blocks_to_session cache-hit block=%d new ephemeral ttl=%.2f",
-                                block_id,
-                                ttl_expire_at,
-                            )
+
                     elif is_ephemeral:
-                        # 已注册则刷新 TTL：block 级取更晚的过期时间。
                         new_expire_at = max(block.ttl_expire_at, ttl_expire_at)
                         block.set_session_state(ttl_expire_at=new_expire_at)
                         newly_protected_hashes.append((block_id, block.block_hash))
                         newly_protected_ttl = new_expire_at
-                        logger.debug(
-                            "SAM: _register_blocks_to_session cache-hit block=%d refreshed ephemeral ttl=%.2f (was %.2f)",
-                            block_id,
-                            new_expire_at,
-                            block.ttl_expire_at,
-                        )
 
-        logger.debug(
-            "SAM: _register_blocks_to_session exit session=%s newly_protected=%d protected_block_hashes=%d "
-            "ttl_to_register=%.2f",
-            session_id,
-            len(newly_protected_hashes),
-            len(protected_block_hashes),
-            newly_protected_ttl,
-        )
         if ephemeral_range:
             scale_factor = max(self.block_size) // self.hash_block_size
             session_states = self._session_hashes.get(session_id, [])
             block_end = (ephemeral_range.block_offset + scale_factor) // scale_factor * scale_factor
             if ephemeral_range.block_offset + 1 > len(session_states):
-                logger.warning(f"SAM: ephemeral range exceed session block hash. session id:{session_id}")
+                logger.warning("SAM: ephemeral range exceeds session block hashes session=%s", session_id)
                 block_end = len(session_states)
 
             if newly_protected_hashes and session_states:
                 protected_block_hashes = [s.block_hash for s in session_states[0:block_end]]
 
-        # 仅在有真实保护内容时才注册，避免无效调用 + 早退噪音
         if protected_block_hashes and newly_protected_ttl > 0.0:
             self._ttl_manager.register(
                 block_infos=[],
@@ -362,17 +263,8 @@ class SessionAwareManager:
             )
 
     def _on_ttl_expired(self, block_id: int, session_id: str) -> None:
-        """ephemeral block TTL 到期回调"""
-        logger.debug(
-            "SAM: _on_ttl_expired block=%d session=%s — clearing block TTL (session refs preserved)",
-            block_id,
-            session_id,
-        )
+        """Clear expired TTL metadata while retaining session references."""
 
-        # 统一接口：TTL 到期只清除 block 的 TTL，不动当前/保留引用。
-        # 这会导致 block 的 is_ephemeral() 返回 False，
-        # FreeKVCacheBlockQueue.on_block_meta_changed 自动重评估分区，
-        # 剩余引用使 block 落入 B 区。
         self._update_block_meta(
             block_id,
             ttl_expire_at=0.0,
@@ -384,19 +276,9 @@ class SessionAwareManager:
         block_start: int,
         block_end: int,
     ) -> tuple[list[BlockHashState], int, int]:
-        """expand + 切片 ``_session_hashes[sid]`` 返回 ``list[BlockHashState]``。
-
-        返回 (states, expanded_start, expanded_end)：切片后的 state 列表及
-        扩展后的区间（hash_block_size 粒度、左闭右开）。扩展后的区间供
-        SSM ``classify_evict_work`` 做对应的 trim，保证 trim 范围与物理
-        block 边界对齐（设计 §4.4 / §5）。
-        """
+        """Return hash states for a range expanded to hash-block boundaries."""
         states = self._session_hashes.get(session_id)
         if not states:
-            logger.debug(
-                "SAM: get_session_hash_states_for_range session=%s no states, returning empty",
-                session_id,
-            )
             return [], 0, 0
 
         total = len(states)
@@ -405,37 +287,16 @@ class SessionAwareManager:
         block_end = min(block_end, total)
 
         if block_start >= block_end:
-            logger.debug(
-                "SAM: get_session_hash_states_for_range session=%s invalid range [%d,%d) (total=%d), empty",
-                session_id,
-                block_start,
-                block_end,
-                total,
-            )
             return [], block_start, block_end
 
         expanded_start, expanded_end = self._expand_session_block_range(session_id, block_start, block_end)
         sliced = states[expanded_start:expanded_end]
-        logger.debug(
-            "SAM: get_session_hash_states_for_range session=%s req=[%d,%d) expanded=[%d,%d) total=%d returned=%d",
-            session_id,
-            block_start,
-            block_end,
-            expanded_start,
-            expanded_end,
-            total,
-            len(sliced),
-        )
+
         return sliced, expanded_start, expanded_end
 
     def _on_session_evicted_remote(self, session_id: str, freed_hashes: list[BlockHash]) -> None:
-        """evict 后统一通知 SPM（Controller 路径与 SSM LRU 路径共用）。
-
-        SPM 在 ``session_evicted`` 中统一清理 SessionKeyTracker 记账，
-        并按 backend 实现删除远端数据。
-        """
+        """Notify the pooling manager after an eviction."""
         if not freed_hashes:
-            logger.debug("SAM: _on_session_evicted_remote session=%s no freed_hashes, no-op", session_id)
             return
         logger.debug(
             "SAM: _on_session_evicted_remote session=%s freed_hashes=%d",
@@ -445,7 +306,7 @@ class SessionAwareManager:
         self._notify_event("session_evicted", session_id=session_id, block_hashes=freed_hashes)
 
     def _execute_prefetch(self, session_id: str, block_hashes: list[BlockHash]) -> int:
-        """通知 SPM 创建远端预取任务。"""
+        """Submit a remote prefetch request."""
         logger.debug(
             "SAM: _execute_prefetch session=%s block_hashes=%d",
             session_id,
@@ -464,29 +325,10 @@ class SessionAwareManager:
         work: list[tuple[BlockHashState, list[int | None]]],
         is_session_op: bool,
     ) -> list[BlockHash]:
-        """SAM 侧 HBM + TTL apply for evict（设计 §4.4 / §4.5）。
+        """Release session references and TTL entries for evicted HBM blocks.
 
-        只改 HBM block + TTL：解除 block 的当前/保留 session 引用，
-        并清理 ``_ttl_manager`` 表项。
-        不碰 ref_sessions / _hash_state / _session_hashes
-        （这些由 SSM 在 classify_evict_work 中维护）。
-
-        入参 work 为 SSM 分类结果（hbm_only_work + hbm_and_remote_work），
-        每个 entry 为 ``(state, block_ids_per_group 快照)``。SAM 只对
-        ``not state.has_session_refs`` 的 state 计入 freed_hashes；对共享
-        hash 的 block 仅解除当前 sid（包括已 offload 的保留引用）。
-
-        返回 freed_hashes：仅含当前和 offloaded 引用均已清空的 hash。
-        """
-        logger.debug(
-            "SAM: apply_evict_kvblock enter session=%s is_session_op=%s work=%d",
-            session_id,
-            is_session_op,
-            len(work),
-        )
+        Return hashes whose current and offloaded references have both been released."""
         freed_hashes: list[BlockHash] = []
-        # 同一物理 block 可能被同一 session 的多个基础 hash 覆盖
-        # （group block_size > hash_block_size），去重保证每个 block 只处理一次。
         seen_block_ids: set[int] = set()
         skipped_no_ref = 0
 
@@ -500,46 +342,25 @@ class SessionAwareManager:
                 seen_block_ids.add(bid)
                 block = self._get_block(bid)
                 if session_id not in block.sessions and session_id not in block.retained_sessions:
-                    # 重复 evict / 引用已在 block 复用时清理，幂等跳过。
                     skipped_no_ref += 1
                     continue
                 block.sessions.discard(session_id)
                 block.retained_sessions.discard(session_id)
-                # offload 只清当前 sessions；evict 还必须消费 retained 引用。
-                # 逐 block 清理该 session 的 ephemeral TTL 表项，
-                # 防止残留条目到期后误清新使用者的保护
                 self._update_block_meta(
                     bid,
-                    # 当前 HBM 引用为空时清 TTL；retained 引用只决定 B 区，
-                    # 不应继续保留其他已 offload session 的 ephemeral TTL。
                     ttl_expire_at=0.0 if not block.sessions else None,
                 )
 
-        # TTL 清理在 SAM 内部做（SAM 负责 TTL）。session-evict 与 range-evict
-        # 均清理该 session 的 hash 维度 TTL 记录（以 block_id=0 标识）。
         if (0, session_id) in self._ttl_manager._entries:
             self._ttl_manager.remove(block_id=0, session_id=session_id)
-        else:
-            logger.debug(
-                "SAM: apply_evict_kvblock [%s] no hash-level TTL entry, skip ttl_manager.remove",
-                session_id,
-            )
 
         if freed_hashes:
-            logger.info(
+            logger.debug(
                 "SAM: apply_evict_kvblock [%s] is_session_op=%s states=%d freed_hashes=%d blocks=%d skipped_no_ref=%d",
                 session_id,
                 is_session_op,
                 len(work),
                 len(freed_hashes),
-                len(seen_block_ids),
-                skipped_no_ref,
-            )
-        else:
-            logger.debug(
-                "SAM: apply_evict_kvblock [%s] no exclusive hash freed (states=%d blocks=%d skipped_no_ref=%d)",
-                session_id,
-                len(work),
                 len(seen_block_ids),
                 skipped_no_ref,
             )
@@ -551,19 +372,12 @@ class SessionAwareManager:
         block_start: int,
         block_end: int,
     ) -> tuple[tuple[list[int], ...], list[BlockHash]]:
-        """将基础 hash block 范围映射为各 KV cache group 的物理 block id（设计 §4.7，改写）。
-
-        从 ``_session_hashes[sid]`` 切片 BlockHashState，取
-        ``state.block_ids_per_group``；同一物理 block_id 可能被多个 state
-        共享（group 的 block_size > hash_block_size），per-group 去重保序。
-
-        返回 (per-group block id tuple, union hash list)。
-        """
+        """Map a session hash range to per-group physical block IDs."""
         result: tuple[list[int], ...] = tuple([] for _ in range(self.num_kv_cache_groups))
 
         states = self._session_hashes.get(session_id)
         if not states:
-            logger.warning(f"SAM: _get_session_global_block_ids no hash for session_id:{session_id}.")
+            logger.warning("SAM: no block hashes found session=%s", session_id)
             return result, []
 
         total = len(states)
@@ -571,104 +385,59 @@ class SessionAwareManager:
             block_end = total
         block_end = min(block_end, total)
 
-        # 防止负数下标被 Python 当成从末尾索引。
         if block_start < 0 or block_end < 0 or block_start >= block_end:
             logger.warning(
-                "SAM: _get_session_global_block_ids invalid range for session %s: [%s, %s)",
+                "SAM: invalid block range session=%s range=[%s,%s)",
                 session_id,
                 block_start,
                 block_end,
             )
             return result, []
 
-        # —— 用 _expand_session_block_range 扩展边界对齐物理 block ——
         expanded_start, expanded_end = self._expand_session_block_range(session_id, block_start, block_end)
         union_states = states[expanded_start:expanded_end]
         union_hashes = [s.block_hash for s in union_states]
 
-        # per-group block_ids（去重，同一物理 block_id 可能被多个 state 共享）
         for state in union_states:
             for gid, bid in enumerate(state.block_ids_per_group):
                 if bid is not None and bid not in result[gid]:
                     result[gid].append(bid)
 
-        logger.debug(
-            "SAM: _get_session_global_block_ids session=%s range=[%d,%d) expanded=[%d,%d) "
-            "per_group_counts=%s union_hashes=%d",
-            session_id,
-            block_start,
-            block_end,
-            expanded_start,
-            expanded_end,
-            [len(g) for g in result],
-            len(union_hashes),
-        )
         return result, union_hashes
 
     def _get_session_block_hash(self, session_id: str, block_start: int, block_end: int) -> list[BlockHash]:
-        """``_session_hashes[sid]`` 直接取，返回 ``[s.block_hash for s in states[start:end]]``。"""
+        """Return the session block hashes in the requested range."""
         states = self._session_hashes.get(session_id)
         if not states:
-            logger.debug("SAM: _get_session_block_hash session=%s no states, returning []", session_id)
             return []
         if block_end == -1:
             block_end = len(states)
         result = [s.block_hash for s in states[block_start:block_end]]
-        logger.debug(
-            "SAM: _get_session_block_hash session=%s range=[%d,%d) total=%d returned=%d",
-            session_id,
-            block_start,
-            block_end,
-            len(states),
-            len(result),
-        )
+
         return result
 
     def add_event_listener(self, listener: SessionEventListener):
-        """注册事件监听器（SPM 调用）"""
-        logger.debug("SAM: add_event_listener %r (total=%d)", listener, len(self._event_listeners) + 1)
+        """Register a session event listener."""
+
         self._event_listeners.append(listener)
 
     def process_prefetch_req(self, num_unfinished_requests: int) -> None:
-        """统一 prefetch 入口：调 SPM 处理预取，然后更新 SSM hash 位置为 HBM。"""
-        logger.debug(
-            "SAM: process_prefetch_req enter unfinished=%d listeners=%d",
-            num_unfinished_requests,
-            len(self._event_listeners),
-        )
+        """Process queued prefetch work and restore completed prefetches."""
         for listener in tuple(self._event_listeners):
             handler = getattr(listener, "process_prefetch_req", None)
             if handler is not None:
                 results = handler(num_unfinished_requests)
-                n_results = len(results) if results else 0
-                if n_results > 0:
-                    logger.debug(
-                        "SAM: process_prefetch_req listener=%r returned %d prefetch results",
-                        listener,
-                        n_results,
-                    )
-                else:
-                    logger.debug(
-                        "SAM: process_prefetch_req listener=%r returned 0 prefetch results (no-op)",
-                        listener,
-                    )
                 for session_id, block_hashes in results:
                     self._session_state_manager.process_prefetch_hashes(session_id, block_hashes)
                     self._restore_prefetched_blocks(session_id, block_hashes)
                 break
-        else:
-            logger.debug("SAM: process_prefetch_req no listener with process_prefetch_req handler")
 
     def _restore_prefetched_blocks(
         self,
         session_id: str,
         block_hashes: list[BlockHash],
     ) -> None:
-        """Restore current block refs after an offloaded hash is prefetched.
-
-        allocate/cache-hit 路径通常已在 _register_blocks_to_session 中恢复；
-        此处补齐纯本地命中等未经过分配回调的路径，所有操作均按 sid 幂等。
-        """
+        """Restore session references after a remote prefetch completes."""
         seen_block_ids: set[int] = set()
         for block_hash in block_hashes:
             state = self._hash_state.get(block_hash)
@@ -679,14 +448,12 @@ class SessionAwareManager:
                     continue
                 seen_block_ids.add(bid)
                 block = self._get_block(bid)
-                # retained_sessions 同时验证该物理 block 仍属于此 session，
-                # 避免旧绑定指向已复用 block 时误加引用。
                 if session_id in block.retained_sessions and session_id not in block.sessions:
                     block.sessions.add(session_id)
                     self._update_block_meta(bid)
 
     def _notify_event(self, event_type: str, **kwargs):
-        """通知所有监听器"""
+        """Notify listeners while isolating listener failures."""
         ret = 0
         handler_count = 0
         for listener in tuple(self._event_listeners):
@@ -699,40 +466,24 @@ class SessionAwareManager:
                 ret = handler(**kwargs)
             except Exception:
                 logger.exception(
-                    "SAM: _notify_event listener %r failed while handling %s kwargs=%s",
+                    "SAM: listener=%r failed event=%s kwargs=%s",
                     listener,
                     event_type,
                     list(kwargs.keys()),
                 )
-        logger.debug(
-            "SAM: _notify_event type=%s listeners=%d handlers_invoked=%d",
-            event_type,
-            len(self._event_listeners),
-            handler_count,
-        )
+
         return ret
 
     def on_request_completed(self, request_id: str, session_id: str | None) -> None:
-        """请求完成回调 — 处理挂起 edits 并通知 SSM 会话不再活跃"""
-        logger.debug(
-            "SAM: on_request_completed request=%s session=%s",
-            request_id,
-            session_id,
-        )
+        """Mark the session inactive and run edits deferred to request completion."""
+
         self._session_controller.on_request_completed(request_id)
         if session_id:
             self._session_state_manager.mark_session_inactive(session_id)
-        else:
-            logger.debug("SAM: on_request_completed request=%s no session_id, skip SSM inactive", request_id)
 
     def tick(self, now: float | None = None) -> None:
-        """推进 TTL timer wheel，并在 LRU 满时尝试淘汰 session。由 scheduler 统一调用。"""
-        logger.debug("SAM: tick enter now=%s", now)
-        expired_before = len(self._ttl_manager._entries)
+        """Expire due TTL entries."""
         self._ttl_manager.tick(now)
-        expired_after = len(self._ttl_manager._entries)
-        if expired_before != expired_after:
-            logger.debug("SAM: tick expired %d TTL entries (now=%s)", expired_before - expired_after, now)
         self._session_state_manager._try_evict_if_needed()
 
     def register_agent_hint(
@@ -742,57 +493,23 @@ class SessionAwareManager:
         context_management: ContextManagementParams | None,
     ) -> list[Any] | None:
         """register context management to session controller"""
-        has_edits = context_management is not None and context_management.edits is not None
-        edit_count = len(context_management.edits) if has_edits else 0
-        logger.debug(
-            "SAM: register_agent_hint request=%s session=%s has_edits=%s edit_count=%d",
-            request_id,
-            session_id,
-            has_edits,
-            edit_count,
-        )
         return self._session_controller.process_request_edits(request_id, session_id, context_management)
 
     def register_session_block_hash(self, session_id: str, block_hashes: list[BlockHash]) -> None:
-        """register session block hash to session aware manager and session state manager.
-
-        SSM 侧做 diff 注册（更新 _hash_state 的 ref_sessions 并
-        写入共享的 _session_hashes[sid]）；被移除 hash 的 state 层引用
-        （减 ref / 归零删 entry）也由 SSM diff 完成。block 侧旧引用由
-        block_ids_per_group 在 on_blocks_allocated / on_block_cache_hit
-        回调中按物理 block 填入。
-
-        快速路径：
-          - 长度相等且首尾匹配 → 完全 no-op（decode 多步常见）
-          - append-only（new > prev 且前缀尾部匹配）→ 仅注册尾部新增
-          - 其他（长度减少 / 前缀变化 / 首次注册）→ 走原全量 diff
-        """
+        """Register newly available block hashes for the request session."""
         prev_states = self._session_hashes.get(session_id, [])
         prev_count = len(prev_states)
         new_count = len(block_hashes)
 
-        # 快速路径 1: 长度相等且首尾匹配 → 完全 no-op
         if new_count == prev_count and prev_count > 0:
             if prev_states[0].block_hash == block_hashes[0] and prev_states[-1].block_hash == block_hashes[-1]:
-                logger.debug(
-                    "SAM: register_session_block_hash session=%s no-op short-circuit (len=%d)",
-                    session_id,
-                    new_count,
-                )
                 self._session_state_manager._lru.touch(session_id)
                 return
 
-        # 快速路径 2: append-only（前缀尾部匹配）→ 仅处理 tail
         if new_count > prev_count and prev_count > 0:
             if prev_states[-1].block_hash == block_hashes[prev_count - 1]:
                 tail = block_hashes[prev_count:]
-                logger.debug(
-                    "SAM: register_session_block_hash session=%s append-only prev=%d new=%d tail=%d",
-                    session_id,
-                    prev_count,
-                    new_count,
-                    len(tail),
-                )
+
                 self._session_state_manager.append_session_block_hashes(session_id, tail)
                 return
 
@@ -813,11 +530,6 @@ class SessionAwareManager:
             block.set_session_state(ttl_expire_at=ttl_expire_at)
         if block.ref_cnt == 0 and not block.is_null:
             block_pool.free_block_queue.on_block_meta_changed(block)
-            logger.debug(
-                "SAM: _update_block_meta block=%d ttl=%s ref_cnt=0 → re-evaluated free queue zone",
-                block_id,
-                ttl_expire_at,
-            )
 
     def _expand_session_block_range(
         self,
@@ -825,32 +537,16 @@ class SessionAwareManager:
         block_start: int,
         block_end: int,
     ) -> tuple[int, int]:
-        """扩展左闭右开区间，使其包含所有 group 涉及的完整 block（保留，设计 §8.1）。
-
-        处理 group 的 block_size > hash_block_size 时逻辑范围与物理 block
-        边界对齐的问题：states[start:end] 是 hash_block_size 粒度切片，
-        但物理 block_id 跨多个基础 hash 共享，扩展范围保证切片覆盖完整
-        物理 block。
-
-        输入和输出均为 hash_block_size 粒度，区间语义均为
-        [block_start, block_end)。
-        """
+        """Expand a session block range to hash-block boundaries."""
         assert block_start >= 0
         assert block_end >= block_start
 
-        # 空区间没有涉及任何物理 block。
         if block_start == block_end:
-            logger.debug(
-                "SAM: _expand_session_block_range session=%s empty range [%d,%d), no-op",
-                session_id,
-                block_start,
-                block_end,
-            )
             return block_start, block_end
 
         states = self._session_hashes.get(session_id)
         if not states:
-            logger.warning(f"SAM: _expand_session_block_range no hash for session_id:{session_id}.")
+            logger.warning("SAM: cannot expand range; no block hashes session=%s", session_id)
             return 0, 0
 
         base_block_count = len(states)
@@ -863,25 +559,15 @@ class SessionAwareManager:
 
             scale_factor = group_block_size // self.hash_block_size
 
-            # 包含 block_start 的物理 block 起点。
             group_block_start = (block_start // scale_factor) * scale_factor
 
-            # 包含 block_end 前一个位置的物理 block 的右边界。
             group_block_end = (block_end + scale_factor - 1) // scale_factor * scale_factor
 
             expanded_start = min(expanded_start, group_block_start)
             expanded_end = max(expanded_end, group_block_end)
 
         expanded_end = min(expanded_end, base_block_count)
-        logger.debug(
-            "SAM: _expand_session_block_range session=%s req=[%d,%d) → expanded=[%d,%d) (total=%d)",
-            session_id,
-            block_start,
-            block_end,
-            expanded_start,
-            expanded_end,
-            base_block_count,
-        )
+
         return expanded_start, expanded_end
 
     def apply_offload_kvblock(
@@ -889,21 +575,10 @@ class SessionAwareManager:
         session_id: str,
         hbm_work: list[tuple[BlockHashState, list[int | None]]],
     ) -> None:
-        """SAM 侧 HBM apply for offload（设计 §4.3，实现说明见 §8.7 决议）。
+        """Release current HBM references for first-time offloaded blocks.
 
-        解除当前 session 的 HBM block 引用，但保留 retained 引用以及
-        ``_session_hashes`` / ``_hash_state``。因此 block 回到 free queue 后
-        仍位于 B 区；当前引用数为 0 时进入 bucket 0，优先于其他 B 区 block
-        被淘汰。vLLM 原生 ``block.ref_cnt`` 不由本方法修改。
-        """
-        logger.info(
-            "SAM: apply_offload_kvblock enter session=%s hbm_work=%d ttl_protect=%s",
-            session_id,
-            len(hbm_work),
-            self._agent_hint_config.offload_ttl_protect,
-        )
+        Optionally protect the physical bindings with a TTL for later eviction."""
         if not hbm_work:
-            logger.info("SAM: apply_offload_kvblock session=%s empty hbm_work, no-op", session_id)
             return
         seen_block_ids: set[int] = set()
         for _, block_ids in hbm_work:
@@ -926,7 +601,7 @@ class SessionAwareManager:
                 expire_at=time.monotonic() + 3600,
                 protected_block_hashes=[state.block_hash for state, _ in hbm_work],
             )
-        logger.info(
+        logger.debug(
             "SAM: apply_offload_kvblock [%s] first-offload states=%d (ttl_protect=%s)",
             session_id,
             len(hbm_work),
@@ -968,7 +643,7 @@ class TTLTimerWheel:
         self.current_slot = 0
         self.tick_count = tick_count
 
-        logger.info(f"Initialized TTLTimerWheel with {tick_count} slots.")
+        logger.info("TTLTimerWheel: initialized slots=%s", tick_count)
 
     def insert(self, block: TTLBlockEntry, expire_at: float) -> None:
         """Insert a block into the wheel at the slot corresponding to
@@ -985,12 +660,6 @@ class TTLTimerWheel:
         """
         tick_index = int(expire_at) % self.tick_count
         self.slots[tick_index].append(block)
-
-        logger.debug(
-            f"Inserting block {block.block_id} into TTLTimerWheel, "
-            f"block.session_id={block.session_id},"
-            f"block.ttl_expire_at={block.ttl_expire_at:.2f}, "
-        )
 
     def remove(self, block: TTLBlockEntry) -> None:
         """Remove a block from the wheel.
@@ -1013,20 +682,12 @@ class TTLTimerWheel:
             slot.remove(block)
         except ValueError:
             logger.warning(
-                "Block %d not found in slot %d (expire_at=%.2f), may have already expired.",
+                "TTLTimerWheel: block=%d slot=%d expire_at=%.2f already removed",
                 block.block_id,
                 tick_index,
                 block.ttl_expire_at,
             )
             return
-
-        logger.debug(
-            "Removed block %d from TTLTimerWheel slot %d, session_id=%s, expire_at=%.2f.",
-            block.block_id,
-            tick_index,
-            block.session_id,
-            block.ttl_expire_at,
-        )
 
     def advance(self, now: float) -> list[TTLBlockEntry]:
         """Advance the wheel to the current time and return all blocks
@@ -1061,64 +722,30 @@ class TTLTimerWheel:
             self.current_slot = (self.current_slot + 1) % self.tick_count
         if len(expired) > 0:
             logger.debug(
-                f"Advancing TTLTimerWheel to time {now:.2f}, "
-                f"(current_slot={self.current_slot})."
-                f" Expired blocks: {[block.block_id for block in expired]}."
+                "Advancing TTLTimerWheel to time %.2f, (current_slot=%s). Expired blocks: %s.",
+                now,
+                self.current_slot,
+                [block.block_id for block in expired],
             )
 
         return expired
 
 
 class TTLManager:
-    """Session block 的 TTL 管理器。
-
-    为 session 中受 TTL 保护的 block 提供过期跟踪。每个 block 以
-    ``(block_id, session_id)`` 为键，绑定一个绝对过期时间
-    ``ttl_expire_at``。内部使用 TTLTimerWheel 做 best-effort 的
-    过期发现，配合 ``_entries`` 字典做精确校验。
-
-    核心流程：
-      1. **register** — 将 block 注册到 timer wheel，同时通知 SPM
-         该 block 处于 TTL 保护状态（"session_blocks_protected"）。
-         若同一 key 已存在且新过期时间更晚，则更新；否则保留旧值。
-      2. **tick** — 推进 timer wheel，收集已过期 entry。timer wheel
-         按 slot 收集，同一 slot 内可能包含尚未真正过期的 entry
-         （best-effort），因此 ``tick`` 会二次校验
-         ``now >= entry.ttl_expire_at``，仅对确认过期的 entry 执行
-         清理并回调 ``on_expired(block_id, session_id)``。
-      3. **remove** — 显式移除某个 block 的 TTL 跟踪（如 session
-         被主动释放），同时通知 SPM TTL 已失效
-         （"session_ttl_expired"）。
-
-    与 SPM 的交互：
-      - register 时通过 ``_spm_notify_func("session_blocks_protected", ...)``
-        通知 SPM block 处于 TTL 保护，避免 SPM 过早回收。
-      - 过期或 remove 时通过 ``_spm_notify_func("session_ttl_expired", ...)``
-        通知 SPM TTL 已失效，SPM 可据此决定是否回收该 session 的 block。
-    """
+    """Track session and ephemeral block TTL expirations."""
 
     def __init__(
         self,
         on_expired: Callable[[int, str], None],
         notify_func: Callable[..., None],
     ):
-        """
-        Parameters
-        ----------
-        on_expired : Callable[[int, str], None]
-            Block 过期时的回调，签名为 ``on_expired(block_id, session_id)``。
-            调用方在此回调里执行实际的 block 释放 / zone 转换。
-        notify_func : Callable[..., None]
-            SPM 通知函数，用于向 SessionAwarePoolingManager 发送事件。
-            register 时发送 "session_blocks_protected"，过期/remove 时
-            发送 "session_ttl_expired"，使 SPM 感知 block 的 TTL 状态变化。
-        """
+        """Initialize the TTL timer wheel."""
         self._on_expired = on_expired
         self._spm_notify_func = notify_func
         self._entries: dict[tuple[int, str], TTLBlockEntry] = {}
         self._timer_wheel = TTLTimerWheel(tick_count=3600)
 
-        logger.info("TTLManager initialized with on_expired=%s", getattr(on_expired, "__name__", repr(on_expired)))
+        logger.info("TTLManager: initialized on_expired=%s", getattr(on_expired, "__name__", repr(on_expired)))
 
     def register(
         self,
@@ -1127,14 +754,7 @@ class TTLManager:
         expire_at: float,
         protected_block_hashes: list[BlockHash] | None = None,
     ) -> None:
-        """注册或更新一个 block 的 TTL。
-
-        如果 ``(block_id, session_id)`` 已存在：
-          - 当新的 ``expire_at`` 比旧的更晚时，先从 timer wheel 移除旧
-            entry，更新 expire_at 后重新插入；
-          - 否则忽略（保留更晚的过期时间）。
-        如果不存在：创建新的 TTLBlockEntry 并插入 timer wheel。
-        """
+        """Register or refresh TTL entries for protected blocks."""
         protected_hash_len = 0
         if protected_block_hashes is not None and len(protected_block_hashes) > 0:
             block_infos.append((0, protected_block_hashes))
@@ -1142,7 +762,6 @@ class TTLManager:
         else:
             return
 
-        logger.debug(f"TTL Manager: working to register {len(block_infos)} blocks into timer wheel")
         for block_info in block_infos:
             key = (block_info[0], session_id)
             if key in self._entries:
@@ -1159,8 +778,11 @@ class TTLManager:
                 )
                 self._entries[key] = entry
                 self._timer_wheel.insert(entry, expire_at)
-        logger.info(
-            f"Register session id {session_id} with ttl {expire_at} and protected hash length {protected_hash_len} in TTL Manager"
+        logger.debug(
+            "TTLManager: register session=%s expire_at=%s protected_hashes=%s",
+            session_id,
+            expire_at,
+            protected_hash_len,
         )
 
         protected_key = (0, session_id)
@@ -1169,10 +791,7 @@ class TTLManager:
             self._spm_notify_func("session_blocks_protected", session_id=session_id, block_hashes=entry.block_hashes)
 
     def remove(self, block_id: int, session_id: str) -> None:
-        """显式移除一个 block 的 TTL 跟踪。
-
-        同时从 ``_entries`` 和 timer wheel 中删除。如果不存在则静默忽略。
-        """
+        """Remove TTL entries for the specified blocks."""
         key = (block_id, session_id)
         if key in self._entries:
             entry = self._entries.pop(key)
@@ -1182,20 +801,10 @@ class TTLManager:
                 remove_hashes.update(entry.block_hashes)
                 self._spm_notify_func("session_ttl_expired", session_id=session_id, block_hashes=list(remove_hashes))
         else:
-            logger.warning(f"Could not find block_id {block_id} and session id {session_id} in TTL Manager")
+            logger.warning("TTLManager: entry not found block=%s session=%s", block_id, session_id)
 
     def tick(self, now: float | None = None) -> None:
-        """推进 timer wheel，处理所有已过期的 entry。
-
-        对每个由 timer wheel 收集到的过期 entry，先校验 ``now >= expire_at``
-        （timer wheel 是 best-effort，slot 里可能含尚未真正过期的 entry），
-        然后从 ``_entries`` 移除并调用 ``on_expired`` 回调。
-
-        Parameters
-        ----------
-        now : float, optional
-            当前时间戳，默认 ``time.monotonic()``。
-        """
+        """Return entries whose TTL has expired."""
         now = now if now is not None else time.monotonic()
         expired_entries = self._timer_wheel.advance(now)
         for entry in expired_entries:
@@ -1209,41 +818,8 @@ class TTLManager:
                     self._on_expired(entry.block_id, entry.session_id)
 
 
-
 class SessionController:
-    """Executor for ``context_management.edits`` — 三层编排者（设计 §3.3 / §7.3）。
-
-    Processes the ``context_management.edits`` carried by a request,
-    executing them immediately or deferring them until the request
-    finishes based on the ``manage_request`` flag.
-
-    Controller 只做编排，不做分类、不改 state、不直接改 block：
-      1. 调 SAM 切片（expand + 切 ``_session_hashes``）拿 ``list[BlockHashState]``；
-      2. 把 states 传给 SSM 分类 + 改 state（ref_sessions /
-         offload_count / 增删 _hash_state / trim _session_hashes）；
-      3. 拿 SSM 返回的 work items 分发：HBM work 给 SAM（apply block+TTL），
-         远端 work 给 SPM（通过事件通知）。
-
-    Callbacks（构造时注册）:
-    ----------------------------------------------------------------------
-    SAM-side:
-      ``get_hash_states_for_range``  (session_id, block_start, block_end)
-          -> (list[BlockHashState], expanded_start, expanded_end)
-      ``execute_prefetch``           (session_id, block_hashes) -> int
-      ``apply_offload_kvblock``      (session_id, hbm_work) -> None
-      ``apply_evict_kvblock``        (session_id, work, is_session_op) -> list[BlockHash]
-          返回 freed_hashes（当前和 offloaded 引用均清空的 hash），Controller 据此
-          通知 SPM 删除远端数据。
-    SSM-side:
-      ``ssm_classify_offload``  (session_id, states) -> OffloadWork dict
-      ``ssm_classify_evict``    (session_id, states, is_session_op, start, end) -> EvictWork dict
-    Query:
-      ``get_block_hashes_by_session`` (session_id, block_start, block_end) -> list[BlockHash]
-          用于 block 范围合法性校验（total length）与 prefetch hash 解析。
-    Event:
-      ``spm_notify`` (event_type, **kwargs) -> None
-          SAM 的事件分发入口（监听者为 SPM），用于 offload / evict 的远端动作。
-    """
+    """Execute and defer context-management edits."""
 
     def __init__(
         self,
@@ -1266,10 +842,10 @@ class SessionController:
         self._ssm_classify_evict = ssm_classify_evict
         self._spm_notify = spm_notify
 
-        # request_id → [(edit, session_id), ...]
+        # request_id -> [(edit, session_id), ...]
         self._pending_edits: dict[str, list[tuple[ContextManagementEditsParams, str]]] = {}
 
-        logger.info("SessionController initialized.")
+        logger.info("SessionController: initialized")
 
     # ------------------------------------------------------------------
     #  Public API
@@ -1281,28 +857,17 @@ class SessionController:
         session_id: str | None,
         context_management: ContextManagementParams | None,
     ) -> list[EditResponse] | None:
-        """处理请求携带的 context_management edits。
-
-        Parameters
-        ----------
-        request_id : str
-            请求唯一标识。
-        session_id : str | None
-            请求所属的 session。为 None 时直接忽略 edits。
-        context_management : ContextManagementParams | None
-            请求中的 context_management 字段。
-        """
+        """Execute management-request edits and defer edits attached to inference requests."""
         if context_management is None or context_management.edits is None:
             return
 
         if session_id is None:
-            logger.warning("request %s has context_management.edits but no session_id, skipping.", request_id)
+            logger.warning("SessionController: edits require session_id request=%s", request_id)
             return
 
         if context_management.manage_request:
-            # 管理请求：不执行请求本身，直接执行所有 edits
-            logger.info(
-                "Processing manage_request edits for request %s, session %s, %d edits.",
+            logger.debug(
+                "SessionController: processing edits request=%s session=%s count=%d",
                 request_id,
                 session_id,
                 len(context_management.edits),
@@ -1311,24 +876,29 @@ class SessionController:
             for edit in context_management.edits:
                 edit_results.append(self._execute_single_edit(edit, session_id))
                 if edit_results[-1].op_status:
-                    logger.info(
-                        f"Context management result: session {session_id} type {edit.type} "
-                        f"status {edit_results[-1].op_status} "
-                        f"block start {edit.block_start} block end (not included) {edit.block_end} "
-                        f"actual_op_block_num {edit_results[-1].actual_op_block_num}"
+                    logger.debug(
+                        "SessionController: edit session=%s type=%s status=%s range=[%s,%s) actual_blocks=%s",
+                        session_id,
+                        edit.type,
+                        edit_results[-1].op_status,
+                        edit.block_start,
+                        edit.block_end,
+                        edit_results[-1].actual_op_block_num,
                     )
                 else:
-                    logger.info(
-                        f"Context management result: session {session_id} type {edit.type} "
-                        f"status {edit_results[-1].op_status} "
-                        f"block start {edit.block_start} block end (not included) {edit.block_end} "
-                        f"reason {edit_results[-1].fail_reason}"
+                    logger.debug(
+                        "SessionController: edit session=%s type=%s status=%s range=[%s,%s) reason=%s",
+                        session_id,
+                        edit.type,
+                        edit_results[-1].op_status,
+                        edit.block_start,
+                        edit.block_end,
+                        edit_results[-1].fail_reason,
                     )
             return edit_results
         else:
-            # 普通请求：记录 edits，在请求完成后执行
-            logger.info(
-                "Deferring %d edits for request %s, session %s. Prefetch will not be performed after request finish",
+            logger.debug(
+                "SessionController: defer edits=%d request=%s session=%s",
                 len(context_management.edits),
                 request_id,
                 session_id,
@@ -1338,27 +908,33 @@ class SessionController:
             ]
 
     def on_request_completed(self, request_id: str) -> None:
-        """请求完成后执行其挂起的 edits。"""
+        """Execute edits deferred until request completion."""
         pending = self._pending_edits.pop(request_id, None)
         if pending is None:
             return
 
-        logger.info("Executing %d deferred edits for completed request %s.", len(pending), request_id)
+        logger.debug("SessionController: execute deferred edits=%d request=%s", len(pending), request_id)
         for edit, session_id in pending:
             result = self._execute_single_edit(edit, session_id)
             if result.op_status:
-                logger.info(
-                    f"Context management result: session {session_id} type {edit.type} "
-                    f"status {result.op_status} "
-                    f"block start {edit.block_start} block end (not included) {edit.block_end} "
-                    f"actual_op_block_num {result.actual_op_block_num}"
+                logger.debug(
+                    "SessionController: edit session=%s type=%s status=%s range=[%s,%s) actual_blocks=%s",
+                    session_id,
+                    edit.type,
+                    result.op_status,
+                    edit.block_start,
+                    edit.block_end,
+                    result.actual_op_block_num,
                 )
             else:
-                logger.info(
-                    f"Context management result: session {session_id} type {edit.type} "
-                    f"status {result.op_status} "
-                    f"block start {edit.block_start} block end (not included) {edit.block_end} "
-                    f"reason {result.fail_reason}"
+                logger.debug(
+                    "SessionController: edit session=%s type=%s status=%s range=[%s,%s) reason=%s",
+                    session_id,
+                    edit.type,
+                    result.op_status,
+                    edit.block_start,
+                    edit.block_end,
+                    result.fail_reason,
                 )
 
     # ------------------------------------------------------------------
@@ -1369,11 +945,9 @@ class SessionController:
         edit: ContextManagementEditsParams,
         session_id: str,
     ) -> EditResponse:
-        """执行单个 edit — 三层编排：SAM 切片 → SSM 分类+改 state → SAM apply + SPM 远端。"""
-        # block_start / block_end 由 pymotor 从 message index 转换而来
-        # 返回格式：EditResponse,记录op操作，session id，状态及详细信息
+        """Validate, execute, and report a single edit."""
         if edit.target != "session" and (edit.block_start is None or edit.block_end is None):
-            logger.info("Edit type=%s has no block_start/block_end, skipping. edit=%s", edit.type, edit)
+            logger.debug("SessionController: edit type=%s has no block range edit=%s", edit.type, edit)
             return EditResponse(
                 session_id=session_id,
                 type=edit.type,
@@ -1381,13 +955,16 @@ class SessionController:
                 fail_reason=f"invalid block start {edit.block_start} or block end {edit.block_end}",
             )
 
-        logger.info(
-            f"Executing edit type={edit.type} for session {session_id}"
-            f"(block_start={edit.block_start}, block_end={edit.block_end})."
+        logger.debug(
+            "SessionController: execute type=%s session=%s range=[%s,%s)",
+            edit.type,
+            session_id,
+            edit.block_start,
+            edit.block_end,
         )
 
         if edit.type not in ("offload", "prefetch", "evict"):
-            logger.warning("Unsupported edit type: %s, skipping.", edit.type)
+            logger.warning("SessionController: unsupported edit type=%s", edit.type)
             return EditResponse(
                 session_id=session_id, type=edit.type, op_status=False, fail_reason=f"invalid edit type {edit.type}"
             )
@@ -1397,37 +974,26 @@ class SessionController:
         fail_reason = ""
         is_session_op = edit.target == "session"
 
-        # 获取当前 session 基础 hash 总长度
         total_block_length = len(self._get_block_hashes_by_session(session_id, 0, -1))
-        logger.info(f"Process session {session_id} with block hash length {total_block_length}")
         op_result, fail_reason = self.process_edit_index(edit, total_block_length, session_id)
 
         if op_result:
             if edit.type == "prefetch":
-                # prefetch：无分类、无 state 改动，解析 hash 后直接通知 SPM
                 block_hashes_for_spm = self._get_block_hashes_by_session(session_id, edit.block_start, edit.block_end)
                 actual_process_blocks = self._execute_prefetch(session_id, block_hashes_for_spm)
             else:
-                # 1. SAM 切片：expand + 切 _session_hashes 拿 list[BlockHashState]
-                #    （返回扩展后的区间，供 SSM trim 对齐物理 block 边界）
                 states, expanded_start, expanded_end = self._get_hash_states_for_range(
                     session_id, edit.block_start, edit.block_end
                 )
 
                 if edit.type == "offload":
-                    # 2. SSM 分类 + 改 state（减当前引用 + 推进 offload_count）
                     work = self._ssm_classify_offload(session_id, states)
-                    # 3. Controller 分发：HBM work 给 SAM，远端 work 给 SPM
                     self._apply_offload_kvblock(session_id, work["hbm_work"])
                     if work["remote_work"]:
                         self._spm_notify("context_management_offload", block_hashes=work["remote_work"])
                     actual_process_blocks = len(states) - len(work["skipped"])
-                else:  # evict（range evict / session evict 走同一三层流程）
-                    # 2. SSM 分类 + 改 state（减 ref / del entry / trim 或 pop
-                    #    _session_hashes，内部含 LRU 维护）
+                else:
                     work = self._ssm_classify_evict(session_id, states, is_session_op, expanded_start, expanded_end)
-                    # 3. Controller 分发：SAM apply block+TTL；freed_hashes
-                    #    （独占 hash）通知 SPM 清记账并删远端
                     freed_hashes = self._apply_evict_kvblock(
                         session_id,
                         work["hbm_only_work"] + work["hbm_and_remote_work"],
@@ -1439,8 +1005,7 @@ class SessionController:
                             session_id=session_id,
                             block_hashes=freed_hashes,
                         )
-                    # 所有 state 都已处理（含共享减 ref）；独占释放数另见
-                    # freed_hashes。
+                    # freed_hashes
                     actual_process_blocks = len(states)
 
         return EditResponse(
@@ -1461,14 +1026,17 @@ class SessionController:
         if edit.block_end is None:
             edit.block_end = candidate_list_length
         else:
-            # 左闭右闭
             edit.block_end += 1
 
         if candidate_list_length == 0:
             edit.block_start = edit.block_end = 0
-            fail_reason = f"session_id {session_id} has {candidate_list_length} hash/block in SAM, fail to perform edit {edit.type}"
+            fail_reason = (
+                f"session_id {session_id} has {candidate_list_length} hash/block in SAM, "
+                f"fail to perform edit {edit.type}"
+            )
             logger.warning(
-                f"Could not find session {session_id} with block ref record in SAM, failed to perform context management edit"
+                "SessionController: session=%s has no block references; cannot apply edit",
+                session_id,
             )
             return (False, fail_reason)
 
@@ -1479,8 +1047,11 @@ class SessionController:
 
         if edit.block_start > candidate_list_length:
             logger.warning(
-                f"edit index out of range: block end {edit.block_end} or block start {edit.block_start} "
-                f"is out of index, the total kv length is {candidate_list_length}, fail to perform edit {edit.type}"
+                "Edit range [%s,%s) exceeds session block count %s; cannot perform %s",
+                edit.block_end,
+                edit.block_start,
+                candidate_list_length,
+                edit.type,
             )
             fail_reason = (
                 f"block start {edit.block_start} or block end {edit.block_end} out of range {candidate_list_length}"
@@ -1493,35 +1064,10 @@ class SessionController:
 
 @dataclass
 class BlockHashState:
-    """Complete state of a single block hash — reference tracking + offload phase counter.
-
-    SSM is agnostic about the concrete cache location of a hash; it only
-    maintains an offload phase counter:
-    - 0: not offloaded (HBM)
-    - 1: offloaded one level
-    - 2: sunk to bottom, reached the cap, cannot offload further (entering
-      this phase triggers SPM notification to release remote data)
-
-    ``ref_sessions`` 是当前 HBM 引用，``offloaded_sessions`` 记录各 session
-    offload 后仍保留的逻辑引用及其独立层级；两类引用都为空时才可删除全局
-    hash 状态和远端数据。只要还有当前 HBM 引用，hash 整体层级就是 0；
-    全部 offload 后，整体层级取各 session 保留层级的最小值。
-
-    ``block_ids_per_group``: index = group_id, value = 物理 block_id；
-    None 表示该 group 还没有对应的物理 block（hash 未填满该 group 的
-    block）。同一物理 block_id 可能被多个 BlockHashState 共享（group 的
-    block_size > hash_block_size 时，一个物理 block 覆盖多个基础 hash）。
-    register 时初始化为全 None，由 SAM 在 allocate / cache-hit 回调中
-    填入；SSM 在 classify 时快照，offload 和共享 evict 保留绑定，仅在
-    当前与保留引用全部释放时清空。SSM 不消费此字段做 ref/offload 记账，
-    仅供 SAM/SPM 定位物理 block。
-    """
+    """Track session references, offload state, and physical block IDs for one block hash."""
 
     block_hash: BlockHash
     ref_sessions: set[str] = field(default_factory=set)
-    # Offload 已移除当前 HBM 引用，但这些 session 仍保留逻辑引用，
-    # 直到显式 evict 才允许删除共享 hash 表项和远端数据。
-    # value 是该 session 独立的 offload 层级，互不影响共享同一 hash 的其他 session。
     offloaded_sessions: dict[str, int] = field(default_factory=dict)
     max_offload_count: int = 2
     # index = group_id, value = physical block_id (None = not materialized)
@@ -1544,7 +1090,6 @@ class BlockHashState:
         if session_id in self.ref_sessions:
             return False
         self.ref_sessions.add(session_id)
-        # 只恢复当前 session；其他 offloaded session 的层级必须保留。
         return self.offloaded_sessions.pop(session_id, None) is not None
 
     def remove_ref(self, session_id: str) -> bool:
@@ -1552,7 +1097,6 @@ class BlockHashState:
         if session_id in self.ref_sessions:
             self.ref_sessions.discard(session_id)
         else:
-            # offload 已减过当前引用，evict 这里只消费保留引用，不能重复减。
             self.offloaded_sessions.pop(session_id, None)
         return not self.has_session_refs
 
@@ -1580,21 +1124,12 @@ class BlockHashState:
         if session_count >= self.max_offload_count:
             return False
 
-        # 首次 offload 同时移除当前 HBM 引用；后续 offload 时该引用已移除，
-        # discard 保持幂等。保留引用及其层级只写入当前 session 的字典项。
         self.ref_sessions.discard(session_id)
         self.offloaded_sessions[session_id] = min(session_count + 1, self.max_offload_count)
         return previous_count < self.max_offload_count and self.offload_count == self.max_offload_count
 
     def add_block_id(self, group_id: int, block_id: int) -> None:
-        """Register the physical block holding this hash in ``group_id``.
-
-        Grows the list with ``None`` placeholders up to ``group_id`` first
-        (register 时为空列表). Idempotent per group: the (hash, group)
-        pair maps to exactly one cached block, repeated calls just
-        overwrite with the same value. SAM calls this on alloc /
-        cache-hit once the block↔hash mapping is established.
-        """
+        """Bind a physical block ID for one KV cache group."""
         if group_id >= len(self.block_ids_per_group):
             self.block_ids_per_group.extend([None] * (group_id + 1 - len(self.block_ids_per_group)))
         self.block_ids_per_group[group_id] = block_id
@@ -1603,7 +1138,7 @@ class BlockHashState:
         """Unregister a physical block (by value, across all groups).
 
         Returns True if the block was present and cleared; False if it
-        was not found (no-op — happens on duplicate free or when the hash
+        was not found (no-op -- happens on duplicate free or when the hash
         was never materialized in any block).
         """
         found = False
@@ -1614,7 +1149,7 @@ class BlockHashState:
         return found
 
     def snapshot_block_ids(self) -> list[int | None]:
-        """Copy of ``block_ids_per_group`` (SSM classify 时快照用)."""
+        """Return a snapshot of physical block IDs."""
         return list(self.block_ids_per_group)
 
     def clear_block_ids(self) -> None:
@@ -1623,7 +1158,7 @@ class BlockHashState:
 
 
 class SessionLRU:
-    """Session LRU container — pure data structure, unaware of hash-level state.
+    """Session LRU container -- pure data structure, unaware of hash-level state.
 
     Maintains two indexes:
       - ``_lru``: OrderedDict[sid -> last_touch_ts], iteration order is the LRU
@@ -1689,25 +1224,9 @@ class SessionLRU:
 
 
 class SessionStateManager:
-    """Session state manager — hash 维度状态权威 + LRU 驱逐自编排。
+    """Own session hash state, reference counts, offload levels, and LRU eviction.
 
-    SSM 共享 SAM 的两张表（构造时传入同一份 dict 引用）：
-      - ``_session_hash_state: dict[sid, list[BlockHashState]]``：session →
-        BlockHashState 列表（保序）。SAM 写入初始 list，SSM 负责
-        trim / pop（evict / LRU 驱逐时）。
-      - ``_hash_state: dict[BlockHash, BlockHashState]``：hash → state
-        全局反查。SAM 创建 entry（register 时），SSM 负责增删 entry
-        + 改字段（ref_sessions / offload_count）。
-
-    SSM 是 state 的权威维护者：分类时读 state 字段做分类，同时改
-    state（ref_sessions / offload_count / 增删 _hash_state /
-    trim / pop _session_hash_state）。SSM 不直接改 HBM block
-    （``block.sessions`` / ``set_session_state``），HBM apply 通过
-    callback 调 SAM 完成。
-
-    SSM 不感知父子 session —— 只处理传入的单个 ``session_id``。LRU
-    驱逐也只处理单个 top-level session，children 由上层维护。
-    """
+    HBM changes are delegated to SessionAwareManager."""
 
     def __init__(
         self,
@@ -1720,7 +1239,7 @@ class SessionStateManager:
         | None = None,
     ):
         logger.info(
-            "SSM: __init__ max_sessions=%d evict_low_ratio=%s "
+            "SSM: initialized max_sessions=%d evict_low_ratio=%s "
             "shared_session_hash_state=%s shared_hash_state=%s "
             "has_evict_remote_cb=%s has_evict_kvblock_cb=%s",
             max_sessions,
@@ -1736,100 +1255,48 @@ class SessionStateManager:
         self._hash_state: dict[BlockHash, BlockHashState] = hash_state if hash_state is not None else {}
         self._lru = SessionLRU(max_sessions=max_sessions)
         self._active_session_ids: set[str] = set()
-        # 低水位 = 上限 × 比例：触发驱逐后一次降到低水位，留出名额吸收
-        # 新注册，避免每个请求 step 重复触发驱逐 pass。比例越接近 1，
-        # 单次驱逐越少、触发越频繁；= 1 退化为满才触发、一次只驱逐一个。
         self._evict_low_watermark = int(max_sessions * min(max(evict_low_ratio, 0.0), 1.0))
 
         self._apply_evict_remote_cache_fn = apply_evict_remote_cache_fn
         self._apply_evict_kvblock_fn = apply_evict_kvblock_fn
-        logger.debug(
-            "SSM: __init__ done active_session_ids=%s lru_len=%d total_hash_state=%d",
-            self._active_session_ids,
-            len(self._lru),
-            len(self._hash_state),
-        )
 
-    # ════════════════════════════════════════════════════════════════
-    # Active session tracking
-    # ════════════════════════════════════════════════════════════════
+        # Active session tracking
 
     def mark_session_active(self, session_id: str) -> None:
-        logger.debug("SSM: mark_session_active enter [%s] current_active=%s", session_id, self._active_session_ids)
         if session_id not in self._active_session_ids:
-            logger.info("SSM: mark_session_active [%s]", session_id)
             self._active_session_ids.add(session_id)
-        else:
-            logger.debug("SSM: mark_session_active [%s] already active, no-op", session_id)
 
     def mark_session_inactive(self, session_id: str) -> None:
-        logger.debug("SSM: mark_session_inactive enter [%s] current_active=%s", session_id, self._active_session_ids)
         if session_id in self._active_session_ids:
-            logger.info("SSM: mark_session_inactive [%s]", session_id)
             self._active_session_ids.discard(session_id)
-        else:
-            logger.debug("SSM: mark_session_inactive [%s] not active, no-op", session_id)
 
     def set_session_block_hashes(
         self,
         session_id: str,
         new_hashes: list[BlockHash],
     ) -> None:
-        """Diff-register hashes: update BlockHashState ref_sessions
-        and rewrite the shared ``_session_hash_state[session_id]`` list.
-
-        Diff strategy (only handle added/removed, leave common alone):
-          - removed (old - new): consume the current/offloaded claim; delete
-            _hash_state only when neither kind of reference remains.
-          - added   (new - old): create state or add_ref (reactivates only
-            this session and removes its retained offload level).
-          - common  (old & new): untouched — avoids changing this session's
-            offload level or triggering state delete-then-recreate.
-
-        调用时点：scheduler 在 on_request_scheduled 中对本轮请求的全部
-        hash 调用（先于 allocate/cache-hit 回调），因此
-        ``BlockHashState.block_ids_per_group`` 此时尚未填充（全 None），
-        由 SAM 在后续回调中填入实际 block_id。
-        """
+        """Reconcile a session's ordered hashes with global hash state."""
         old_states = self._session_hash_state.get(session_id, [])
         old_hashes = {s.block_hash for s in old_states}
         new_set = set(new_hashes)
 
         if old_states and old_hashes == new_set:
-            logger.debug(
-                "SSM: set_session_block_hashes [%s] no-op short-circuit (len=%d)",
-                session_id,
-                len(new_hashes),
-            )
             self._lru.touch(session_id)
             return
 
         removed = [s for s in old_states if s.block_hash not in new_set]
         added = [h for h in new_hashes if h not in old_hashes]
-        logger.debug(
-            "SSM: set_session_block_hashes enter [%s] old=%d new=%d added=%d removed=%d common=%d",
-            session_id,
-            len(old_states),
-            len(new_hashes),
-            len(added),
-            len(removed),
-            len(old_hashes & new_set),
-        )
         if removed or added:
             logger.debug(
-                "SSM: set_session_block_hashes [%s] %d -> %d hashes (added=%d, removed=%d)",
+                "SSM: set hashes session=%s old=%d new=%d added=%d removed=%d",
                 session_id,
                 len(old_states),
                 len(new_hashes),
                 len(added),
                 len(removed),
             )
-        else:
-            logger.debug("SSM: set_session_block_hashes [%s] no diff, common=%d", session_id, len(old_hashes))
 
         for state in removed:
-            # removed：消费当前或 offloaded 引用；两类引用都为空才删 entry。
-            # block 侧旧引用不在此处理 —— 由 block 复用清理路径
             if state.remove_ref(session_id):
                 del self._hash_state[state.block_hash]
 
@@ -1839,10 +1306,8 @@ class SessionStateManager:
         for h in new_hashes:
             state = self._hash_state.get(h)
             if h in old_hashes:
-                # common：沿用旧 state 对象（同一份引用，block_ids 保留）
                 assert state is not None
             elif state is not None:
-                # added 且全局已存在（其他 session 引用过）：add_ref
                 if state.add_ref(session_id):
                     reset_count += 1
             else:
@@ -1854,13 +1319,11 @@ class SessionStateManager:
                 new_count += 1
             new_state_list.append(state)
 
-        # SAM 侧写 _session_hashes：SSM 是共享表的权威维护者（设计 §3.1），
-        # list 保序 = hash_block_size 粒度的位置顺序。
         self._session_hash_state[session_id] = new_state_list
 
         if new_count or reset_count:
             logger.debug(
-                "SSM: set_session_block_hashes [%s] %d new global entries, %d reset to HBM, total managed hashes=%d",
+                "SSM: set hashes session=%s new_global=%d reset_hbm=%d total=%d",
                 session_id,
                 new_count,
                 reset_count,
@@ -1904,7 +1367,7 @@ class SessionStateManager:
 
         if new_count or reset_count:
             logger.debug(
-                "SSM: append_session_block_hashes [%s] tail=%d new_global=%d reset=%d total=%d",
+                "SSM: append hashes session=%s tail=%d new_global=%d reset_hbm=%d total=%d",
                 session_id,
                 len(tail_hashes),
                 new_count,
@@ -1915,36 +1378,14 @@ class SessionStateManager:
         self.mark_session_active(session_id)
         self._lru.touch(session_id)
 
-    # ════════════════════════════════════════════════════════════════
-    # Classify offload work — Controller 调用
-    # ════════════════════════════════════════════════════════════════
-
     def classify_offload_work(
         self,
         session_id: str,
         states: list[BlockHashState],
     ) -> dict[str, list]:
-        """Classify states and advance each session's offload level.
+        """Classify offload work and advance per-session offload levels.
 
-        State attributes are updated here (SSM owns them): each session's
-        offload level is advanced independently via ``offload_once()``.
-        ``block_ids_per_group`` 仅做快照不清空 —— offload 保留物理绑定，
-        供后续 evict 清理 retained 引用。
-
-        Returns OffloadWork dict:
-          - ``hbm_work``:   当前 session 首次从 HBM 进入一级 offload 的 state
-                            Controller → sam.apply_offload_kvblock，逐个清理
-                            该 session 的 block.sessions 当前引用
-          - ``remote_work``: hash 整体层级首次进入 max 的 block_hash
-                            Controller → spm.on_context_management_offload
-          - ``skipped``:    当前 session 无引用或已达到 max 的 state，不做修改
-        """
-        logger.debug(
-            "SSM: classify_offload_work enter [%s] states=%d active_sessions=%s",
-            session_id,
-            len(states),
-            self._active_session_ids,
-        )
+        Physical block bindings are retained for subsequent eviction."""
         hbm_work: list[tuple[BlockHashState, list[int | None]]] = []
         remote_work: list[BlockHash] = []
         skipped: list[BlockHashState] = []
@@ -1963,32 +1404,21 @@ class SessionStateManager:
 
             was_current = session_id in state.ref_sessions
             reached_bottom = state.offload_once(session_id)
-            # 仅快照、不清空 block_ids_per_group：offload 后当前引用移至
-            # offloaded_sessions，后续 evict 仍需通过绑定定位 block。
             block_ids_snapshot = state.snapshot_block_ids()
-            # 每个 session 第一次从当前 HBM 引用转为一级 offload 时，
-            # 都通过 SAM 清除自己的 block.sessions；共享 hash 的其他 session
-            # 互不影响，1 -> 2 不重复清理。最后一个当前引用清除后自然进入 bucket 0。
             if was_current:
                 hbm_work.append((state, block_ids_snapshot))
             if reached_bottom:
                 remote_work.append(state.block_hash)
 
-        logger.info(
-            "SSM: classify_offload_work [%s] hbm=%d remote=%d skipped=%d",
+        logger.debug(
+            "SSM: offload work session=%s hbm=%d remote=%d skipped=%d",
             session_id,
             len(hbm_work),
             len(remote_work),
             len(skipped),
         )
-        if skip_reasons:
-            logger.debug("SSM: classify_offload_work [%s] skip_breakdown=%s", session_id, skip_reasons)
         self._lru.touch(session_id)
         return {"hbm_work": hbm_work, "remote_work": remote_work, "skipped": skipped}
-
-    # ════════════════════════════════════════════════════════════════
-    # Classify evict work — Controller 调用
-    # ════════════════════════════════════════════════════════════════
 
     def classify_evict_work(
         self,
@@ -1998,36 +1428,10 @@ class SessionStateManager:
         start: int | None = None,
         end: int | None = None,
     ) -> dict[str, list]:
-        logger.debug(
-            "SSM: classify_evict_work enter [%s] states=%d is_session_op=%s range=[%s,%s) "
-            "session_hash_len=%d active_sessions=%s",
-            session_id,
-            len(states),
-            is_session_op,
-            start,
-            end,
-            len(self._session_hash_state.get(session_id, [])),
-            self._active_session_ids,
-        )
-        """Classify states for evict + mutate state at classify time.
+        """Classify eviction work and release the session's hash references.
 
-        Returns EvictWork dict:
-          - ``hbm_only_work``:      [(state, block_ids_per_group) for state in still_shared_states]
-                                    当前或 offloaded session 仍持有，保留 state
-          - ``hbm_and_remote_work``: [(state, block_ids_per_group) for state in exclusive_states]
-                                    所有引用均已解除，SSM 已删 state entry
-
-        所有 state 都解除当前 session 的引用。即使 hash 仍被其他活跃
-        session 共享，也只保留共享数据，不保留当前 session 的引用。
-          Each work entry is ``(state, block_ids_snapshot)`` — snapshot
-          taken before the block list is cleared, so callers can still
-          locate the concrete HBM blocks to release.
-
-        ``is_session_op`` / ``start`` / ``end``：由调用方（Controller）传入
-        SAM 切片时返回的扩展区间，SSM 据此 trim ``_session_hash_state[sid]``
-        （range evict 按 [start, end) 切片剔除）或 pop 整条（session evict，
-        同时清 LRU 条目）。未显式传入时退回按覆盖长度推断（LRU 驱逐传整条
-        session states，等价 session op）。
+        Physical block changes are delegated to SessionAwareManager. Session
+        hash entries are trimmed using the expanded range when provided.
         """
         hbm_only_work: list[tuple[BlockHashState, list[int | None]]] = []
         hbm_and_remote_work: list[tuple[BlockHashState, list[int | None]]] = []
@@ -2035,17 +1439,12 @@ class SessionStateManager:
             fully_released = state.remove_ref(session_id)
             block_ids_snapshot = state.snapshot_block_ids()
             if fully_released:
-                # 当前引用和 offloaded 保留引用均不存在，才能删除全局状态。
                 state.clear_block_ids()
                 self._hash_state.pop(state.block_hash, None)
                 hbm_and_remote_work.append((state, block_ids_snapshot))
             else:
-                # 共享 hash：保留 block_ids_per_group 绑定，最后一个当前或
-                # offloaded session 驱逐时 SAM 仍需定位 block 清理引用。
                 hbm_only_work.append((state, block_ids_snapshot))
 
-        # SSM bookkeeping on _session_hash_state + LRU：所有传入 state
-        # 均已解除当前 session 引用，因此同步从 session 列表中移除。
         if is_session_op is None:
             session_states = self._session_hash_state.get(session_id, [])
             is_session_op = len(states) >= len(session_states)
@@ -2053,8 +1452,6 @@ class SessionStateManager:
             self._session_hash_state.pop(session_id, None)
             self._lru.remove(session_id)
         elif start is not None and end is not None:
-            # range evict: 按 SAM 返回的扩展区间 [start, end) 切片剔除，
-            # 保证 trim 范围与物理 block 边界对齐。
             old = self._session_hash_state.get(session_id)
             if old is not None:
                 self._session_hash_state[session_id] = old[:start] + old[end:]
@@ -2063,8 +1460,6 @@ class SessionStateManager:
                 self._lru.touch(session_id)
                 self._lru.set_hash_count(session_id, len(remaining))
         else:
-            # 防御路径（未传区间）：用 block_hash 集合做差集，避免残留
-            # 已被 del _hash_state 的僵尸引用。
             evicted_hashes = {s.block_hash for s in states}
             old = self._session_hash_state.get(session_id)
             if old is not None:
@@ -2074,8 +1469,8 @@ class SessionStateManager:
                 self._lru.touch(session_id)
                 self._lru.set_hash_count(session_id, len(remaining))
 
-        logger.info(
-            "SSM: classify_evict_work [%s] hbm_only=%d hbm_and_remote=%d (is_session=%s)",
+        logger.debug(
+            "SSM: evict work session=%s hbm_only=%d hbm_and_remote=%d session_op=%s",
             session_id,
             len(hbm_only_work),
             len(hbm_and_remote_work),
@@ -2083,25 +1478,13 @@ class SessionStateManager:
         )
         return {"hbm_only_work": hbm_only_work, "hbm_and_remote_work": hbm_and_remote_work}
 
-    # ════════════════════════════════════════════════════════════════
-    # Prefetch — SPM 完成后恢复当前 HBM 引用
-    # ════════════════════════════════════════════════════════════════
-
     def process_prefetch_hashes(
         self,
         session_id: str,
         block_hashes: list[BlockHash],
     ) -> None:
         """Restore prefetched hashes and reactivate their offloaded refs."""
-        logger.debug(
-            "SSM: process_prefetch_hashes enter [%s] block_hashes=%d hash_state_size=%d lru_managed=%s",
-            session_id,
-            len(block_hashes),
-            len(self._hash_state),
-            self._lru.is_managed(session_id),
-        )
         if not block_hashes:
-            logger.debug("SSM: process_prefetch_hashes [%s] empty input, no-op", session_id)
             return
         reset_count = 0
         not_found_count = 0
@@ -2113,13 +1496,11 @@ class SessionStateManager:
             if session_id in state.offloaded_sessions:
                 state.add_ref(session_id)
                 reset_count += 1
-        logger.info(
-            "SSM: process_prefetch_hashes [%s] reset %d / %d hashes to HBM", session_id, reset_count, len(block_hashes)
+        logger.debug(
+            "SSM: prefetch restore session=%s restored=%d total=%d", session_id, reset_count, len(block_hashes)
         )
         if not_found_count:
-            logger.debug(
-                "SSM: process_prefetch_hashes [%s] %d hashes not found in _hash_state", session_id, not_found_count
-            )
+            logger.debug("SSM: prefetch hashes missing session=%s count=%d", session_id, not_found_count)
         if self._lru.is_managed(session_id):
             self._lru.touch(session_id)
 
@@ -2134,21 +1515,7 @@ class SessionStateManager:
         the other sessions.
         """
         if not self._lru.is_full():
-            logger.debug(
-                "SSM: _try_evict_if_needed LRU not full (lru=%d max=%d), no-op",
-                len(self._lru),
-                self._lru.max_sessions,
-            )
             return
-
-        logger.info(
-            "SSM: _try_evict_if_needed enter lru_len=%d max=%d low=%d is_full=%s active_count=%d",
-            len(self._lru),
-            self._lru.max_sessions,
-            self._evict_low_watermark,
-            self._lru.is_full(),
-            len(self._active_session_ids),
-        )
 
         remaining_budget = len(self._lru)
         while len(self._lru) > self._evict_low_watermark and remaining_budget > 0:
@@ -2158,16 +1525,11 @@ class SessionStateManager:
                 active_session_ids=self._active_session_ids,
             )
             if not candidates:
-                logger.debug(
-                    "SSM: _try_evict_if_needed no inactive candidate (lru=%d active=%d), stop",
-                    len(self._lru),
-                    len(self._active_session_ids),
-                )
                 return
             sid = candidates[0]
 
-            logger.info(
-                "SSM: _try_evict_if_needed above low watermark (%d > %d, max=%d), evicting [%s]",
+            logger.debug(
+                "SSM: evict lru=%d low_watermark=%d max_sessions=%d session=%s",
                 len(self._lru),
                 self._evict_low_watermark,
                 self._lru.max_sessions,
@@ -2177,14 +1539,11 @@ class SessionStateManager:
             # 1. slice states (whole session)
             states = self._session_hash_state.get(sid, [])
             if not states:
-                # 空 session（短请求未满一个 hash block）：清理残留列表和 LRU。
                 self._session_hash_state.pop(sid, None)
                 self._lru.remove(sid)
                 continue
 
             # 2. classify + mutate state (pop _session_hash_state + remove LRU inside)
-            #    LRU 驱逐是 session-evict 的特例（SSM 触发，无 Controller 介入），
-            #    显式传 is_session_op=True。
             evict_work = self.classify_evict_work(sid, states, is_session_op=True)
             hbm_only_work = evict_work["hbm_only_work"]
             hbm_and_remote_work = evict_work["hbm_and_remote_work"]
@@ -2198,14 +1557,3 @@ class SessionStateManager:
             # 4. notify SPM (freed = exclusive hashes, safe to delete remote)
             if self._apply_evict_remote_cache_fn is not None and freed_hashes:
                 self._apply_evict_remote_cache_fn(sid, freed_hashes)
-
-            logger.debug(
-                "SSM: _try_evict_if_needed [%s] done — states=%d hbm_only=%d "
-                "hbm_and_remote=%d freed_hashes=%d (spm_notified=%s)",
-                sid,
-                len(states),
-                len(hbm_only_work),
-                len(hbm_and_remote_work),
-                len(freed_hashes),
-                bool(freed_hashes) and self._apply_evict_remote_cache_fn is not None,
-            )

@@ -3,7 +3,7 @@
 """Unified Ascend Agent Hint backend."""
 
 from vllm.config import get_current_vllm_config_or_none
-from vllm.v1.core.agent_hint_manager import (
+from vllm_ascend.patch.platform.patch_agent_hint import (
     AgentHintBackend,
     AgentHintManager,
     AgentHintManagerContext,

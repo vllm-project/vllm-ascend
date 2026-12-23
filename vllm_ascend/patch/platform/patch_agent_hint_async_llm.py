@@ -43,9 +43,7 @@ def ascend_agent_hint_run_output_handler(self):
                 outputs = await engine_core.get_output_async()
                 num_outputs = len(outputs.outputs)
 
-                iteration_stats = (
-                    IterationStats() if (collect_stats and num_outputs) else None
-                )
+                iteration_stats = IterationStats() if (collect_stats and num_outputs) else None
 
                 # Split outputs into chunks of at most
                 # VLLM_V1_OUTPUT_PROC_CHUNK_SIZE, so that we don't block the
@@ -104,13 +102,9 @@ def ascend_agent_hint_run_output_handler(self):
             if not isinstance(e, EngineDeadError):
                 logger.exception("AsyncLLM output_handler failed.")
             elif get_elastic_ep_rank_retired():
-                logger.info(
-                    "[Elastic EP] Retired rank stopped receiving EngineCore outputs"
-                )
+                logger.info("[Elastic EP] Retired rank stopped receiving EngineCore outputs")
             elif engine_core.resources.stop_requested:
-                logger.info(
-                    "Engine core gone during shutdown; output handler exiting"
-                )
+                logger.info("Engine core gone during shutdown; output handler exiting")
             else:
                 logger.exception("AsyncLLM output_handler failed.")
             output_processor.propagate_error(e)
