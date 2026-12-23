@@ -418,6 +418,10 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
+        if not vllm_version_is("0.35.0"):
+            aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+            if aux_connector is not None:
+                aux_connector.flush()
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
