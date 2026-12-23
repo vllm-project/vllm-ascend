@@ -164,7 +164,7 @@ def test_parse_domain_syntax_errors(body: str) -> None:
         ("/image nightly", ["image-build"], True),
         ("/ci e2e tests/e2e/pull_request/a.py", [], False),
         ("/ci e2e tests/e2e/pull_request/a.py", ["ready-precise"], True),
-        ("/ci e2e tests/e2e/pull_request/a.py", ["ready-a5"], True),
+        ("/ci e2e tests/e2e/pull_request/a.py", ["ready-a5"], False),
         ("/ci e2e tests/e2e/pull_request/a.py", ["main2main"], True),
         ("/e2e tests/e2e/pull_request/a.py", [], False),
         ("/review", [], False),

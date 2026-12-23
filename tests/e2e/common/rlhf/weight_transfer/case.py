@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -19,6 +19,8 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     deepseek_v4_vision_params,
     expand_fused_expert_params,
     expand_minimax_m3_params,
+    kimi_k3_parameter_shapes,
+    language_model_checkpoint_name,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -67,6 +69,9 @@ class WeightUpdateModelCase:
     instead of being reported as a transfer regression; the reason is attached to
     the case so the report says which prerequisite is missing.
     """
+
+    # Enumerate checkpoint shapes without importing training kernels.
+    checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
 
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
@@ -364,6 +369,84 @@ GLM51_CASE = WeightUpdateModelCase(
 GLM_CASES = (GLM51_CASE,)
 
 
+_KIMI_LINEAR_ATTN_CONFIG = {
+    "full_attn_layers": [4],
+    "kda_layers": [1, 2, 3],
+    "head_dim": 128,
+    "num_heads": 96,
+    "short_conv_kernel_size": 4,
+    "use_full_rank_gate": True,
+    "gate_lower_bound": -5.0,
+}
+
+
+KIMI_K3_CASE = WeightUpdateModelCase(
+    id="kimi-k3-kda-mla-moe",
+    model="moonshotai/Kimi-K3",
+    hf_overrides={
+        "architectures": ["KimiLinearForCausalLM"],
+        "quantization_config": None,
+        # The text-only state shape helper reads the outer config.
+        "linear_attn_config": _KIMI_LINEAR_ATTN_CONFIG,
+        "text_config": {
+            "num_hidden_layers": 4,
+            "num_experts": 8,
+            "num_experts_per_token": 4,
+            "num_nextn_predict_layers": 0,
+            "quantization_config": None,
+            # Exercise a residual-block boundary in the four-layer text tower.
+            "attn_res_block_size": 2,
+            "linear_attn_config": _KIMI_LINEAR_ATTN_CONFIG,
+        },
+    },
+    meta_config_attribute="text_config",
+    checkpoint_shape_builder=kimi_k3_parameter_shapes,
+    extra_server_args=("--enable-prefix-caching",),
+)
+
+
+_KIMI_K31_MODEL = "moonshotai/Kimi-K3.1-Pro"
+_KIMI_K31_INDEX_TOPK = 512
+KIMI_K31_CASE = replace(
+    KIMI_K3_CASE,
+    id="kimi-k3.1-pro-kda-dsa",
+    model=_KIMI_K31_MODEL,
+    checkpoint_name_map=language_model_checkpoint_name,
+    hf_overrides={
+        "quantization_config": None,
+        # Both configs copy index_topk from dsa_config before HF overrides are applied.
+        "index_topk": _KIMI_K31_INDEX_TOPK,
+        "text_config": {
+            **KIMI_K3_CASE.hf_overrides["text_config"],
+            "index_topk": _KIMI_K31_INDEX_TOPK,
+            "dsa_config": {
+                "dsa_layers": [4],
+                "index_topk": _KIMI_K31_INDEX_TOPK,
+                "index_head_dim": 128,
+                "index_num_heads": 32,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+            },
+        },
+    },
+    # Exercise DSA selection with 64 more tokens than the indexer can keep.
+    prompts=(*KIMI_K3_CASE.prompts, tuple(range(1000, 1000 + _KIMI_K31_INDEX_TOPK + 64))),
+    extra_server_args=(
+        *KIMI_K3_CASE.extra_server_args,
+        "--language-model-only",
+        # Load the custom config from the model repo for both servers.
+        "--hf-config-path",
+        _KIMI_K31_MODEL,
+        "--max-num-seqs",
+        "1",
+        "--kv-cache-memory-bytes",
+        str(256 * 2**20),
+    ),
+)
+
+
 # Bound KV allocation to leave room for the sparse-attention graph workspace.
 MINIMAX_M3_KV_CACHE_BYTES = 128 * 2**20
 
@@ -443,7 +526,16 @@ PACKED_LANE_SKIP_REASON = (
 )
 
 
-MODEL_CASES = (*QWEN_CASES, *DEEPSEEK_CASES, *DEEPSEEK_V41_CASES, *GLM_CASES, MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE)
+MODEL_CASES = (
+    *QWEN_CASES,
+    *DEEPSEEK_CASES,
+    *DEEPSEEK_V41_CASES,
+    *GLM_CASES,
+    KIMI_K3_CASE,
+    KIMI_K31_CASE,
+    MINIMAX_M3_CASE,
+    MINIMAX_M31_FLASH_CASE,
+)
 
 
 @dataclass(frozen=True)

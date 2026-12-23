@@ -50,6 +50,16 @@ notes:
       ```bash
       curl --fail http://127.0.0.1:8062/v1/models
       ```
+  - title: Set a 1M-token context limit
+    when:
+      hardware: [ascend_910c, ascend_950dt]
+      strategies: [pd_cluster]
+      variants: [ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]
+    body: |-
+      For long requests, replace `--max-model-len 135168` (A3) or `--max-model-len 143360` (950DT)
+      with `--max-model-len 1000000` in both the Prefill and Decode commands.
+      This limit includes the prompt and generated tokens. Check that both roles
+      have enough KV cache for the target length before increasing concurrency.
   - when: {hardware: [ascend_910c, ascend_950dt], variants: [ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]}
     title: Optional static kernel for higher decode performance
     body: |-
@@ -135,20 +145,20 @@ presets:
       - '--master-port'
       - '29950'
       - '--block-size'
-      - '1024'
+      - '2048'
       - '--max-model-len'
       - '1048576'
       - '--max-num-seqs'
       - '8'
       - '--max-num-batched-tokens'
-      - '8192'
+      - '4096'
       - '--gpu-memory-utilization'
       - '0.9'
       - '--enable-chunked-prefill'
       - '--engram-config'
       - '{"cpu_offload":true,"dp_shared_memory":false}'
       - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
       - '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}'
     env:
@@ -213,12 +223,14 @@ presets:
       - 'ascend'
       - '--kv-cache-dtype'
       - 'auto'
+      - '--block-size'
+      - '2048'
       - '--max-model-len'
       - '135168'
       - '--max-num-seqs'
       - '64'
       - '--max-num-batched-tokens'
-      - '8192'
+      - '4096'
       - '--gpu-memory-utilization'
       - '0.9'
       - '--async-scheduling'
@@ -331,7 +343,6 @@ presets:
             cpu_offload: true
             dp_shared_memory: true
           --compilation-config:
-            decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 9, 12, 16, 24, 32, 48, 64]
             cudagraph_mode: FULL_DECODE_ONLY
           --additional-config:
             enable_flashcomm1: true

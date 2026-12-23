@@ -197,11 +197,12 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     export HCCL_BUFFSIZE=400
     export HCCL_INTRA_ROCE_ENABLE=0
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4"
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -238,6 +239,8 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp"
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host 0.0.0.0 \
       --port 8000 \
       --data-parallel-size 1 \
@@ -270,7 +273,6 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     unset http_proxy
 
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export R223_R6_SPLIT_W4A8=1
 
     nic_name="<NETWORK_INTERFACE>"
     local_ip="<PREFILL_NODE_IP>"
@@ -317,6 +319,8 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="<LOCAL_MODEL_PATH>"
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host 0.0.0.0 \
       --port 8000 \
       --data-parallel-size 1 \
@@ -347,6 +351,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--max-num-batched-tokens` is the maximum number of tokens processed in one scheduler step. A larger value can improve prefill efficiency but consumes more activation memory.
 - `--gpu-memory-utilization` controls how much HBM vLLM can use to calculate KV cache capacity. A higher value increases KV cache size but can trigger OOM if runtime memory is higher than the profile run.
 - `--enable-prefix-caching` enables prefix caching. For Qwen3.5, short prefixes may not be cached when the hybrid KV cache manager adjusts the block size to a large value.
+- `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses. All launch commands in this guide include both options.
 - `--quantization ascend` enables Ascend quantization for the quantized weights used above. Remove this option when deploying the BF16 model.
 - `--speculative-config` enables Qwen3.5 MTP speculative decoding. Reduce `num_speculative_tokens` or remove this option if the workload is sensitive to first-token latency or if MTP is unstable in your environment.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
@@ -378,6 +383,8 @@ export GLOO_SOCKET_IFNAME=$nic_name
 
 # Ensure the model path matches the directory recorded during download
 vllm serve Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host 0.0.0.0 \
   --port 8000 \
   --data-parallel-size 2 \
@@ -426,6 +433,8 @@ node0_ip="xxxx"
 
 # Ensure the model path matches the directory recorded during download
 vllm serve Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host 0.0.0.0 \
   --port 8000 \
   --headless \
@@ -532,6 +541,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 1 \
@@ -639,6 +650,8 @@ export ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 2 \
@@ -790,14 +803,25 @@ nic_name="<PREFILL_SERVICE_NIC>"
 local_ip="<PREFILL_SERVICE_IP>"
 MODEL_PATH="<LOCAL_W4A8C8_MODEL_PATH>"
 
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
 export VLLM_ENGINE_READY_TIMEOUT_S=3600
+export VLLM_MOONCAKE_CONNECTOR_TIMEOUT=1800
 export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["hccs:device"]}'
 export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+export ASCEND_BUFFER_POOL=0:0
+export ACL_OP_INIT_MODE=1
+export HCCL_CONNECT_TIMEOUT=120
+export HCCL_EXEC_TIMEOUT=204
+export HCCL_NPU_SOCKET_PORT_RANGE=auto
+export OMP_PROC_BIND=false
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 export VLLM_HOST_IP="${local_ip}"
 export IP_ADDRESS="${local_ip}"
 export NETWORK_CARD_NAME="${nic_name}"
+export NIC_NAME="${nic_name}"
+export TP_SOCKET_IFNAME="${nic_name}"
 export HCCL_IF_IP="${local_ip}"
 export GLOO_SOCKET_IFNAME="${nic_name}"
 export HCCL_SOCKET_IFNAME="${nic_name}"
@@ -806,10 +830,13 @@ export HCCL_BUFFSIZE=3072
 export HCCL_BUFFSIZE_EP=3072
 export HCCL_OP_EXPANSION_MODE=AIV
 export VLLM_USE_FASTOKENS=1
+export VLLM_SSM_CONV_STATE_LAYOUT=DS
+export VLLM_USE_RUST_FRONTEND=0
+export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 1 \
@@ -901,14 +928,25 @@ nic_name="<DECODE_SERVICE_NIC>"
 local_ip="<DECODE_SERVICE_IP>"
 MODEL_PATH="<LOCAL_W4A8C8_MODEL_PATH>"
 
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
 export VLLM_ENGINE_READY_TIMEOUT_S=3600
+export VLLM_MOONCAKE_CONNECTOR_TIMEOUT=1800
 export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["hccs:device"]}'
 export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+export ASCEND_BUFFER_POOL=0:0
+export ACL_OP_INIT_MODE=1
+export HCCL_CONNECT_TIMEOUT=120
+export HCCL_EXEC_TIMEOUT=204
+export HCCL_NPU_SOCKET_PORT_RANGE=auto
+export OMP_PROC_BIND=false
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 export VLLM_HOST_IP="${local_ip}"
 export IP_ADDRESS="${local_ip}"
 export NETWORK_CARD_NAME="${nic_name}"
+export NIC_NAME="${nic_name}"
+export TP_SOCKET_IFNAME="${nic_name}"
 export HCCL_IF_IP="${local_ip}"
 export GLOO_SOCKET_IFNAME="${nic_name}"
 export HCCL_SOCKET_IFNAME="${nic_name}"
@@ -917,10 +955,13 @@ export HCCL_BUFFSIZE=3072
 export HCCL_BUFFSIZE_EP=3072
 export HCCL_OP_EXPANSION_MODE=AIV
 export VLLM_USE_FASTOKENS=1
+export VLLM_SSM_CONV_STATE_LAYOUT=DS
+export VLLM_USE_RUST_FRONTEND=0
+export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 8 \
@@ -965,7 +1006,7 @@ vllm serve "${MODEL_PATH}" \
     "kv_connector": "MooncakeConnectorV2",
     "kv_buffer_device": "npu",
     "kv_role": "kv_consumer",
-    "kv_port": "56010",
+    "kv_port": "55320",
     "engine_id": "2",
     "kv_connector_extra_config": {
       "prefill": {
@@ -994,7 +1035,7 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-Common Issues Tip: If Decode fails to initialize, confirm that all 16 NPUs are available and that `--data-parallel-size 8`, `--tensor-parallel-size 2`, and the Mooncake topology describe the same TP2/DP8 layout. Ports 30050 and 56010-56033 must be available.
+Common Issues Tip: If Decode fails to initialize, confirm that all 16 NPUs are available and that `--data-parallel-size 8`, `--tensor-parallel-size 2`, and the Mooncake topology describe the same TP2/DP8 layout. Ports 30050 and 55320-55343 must be available.
 
 #### 5.4.6 W4A8C8 Proxy {: #546-w4a8c8-proxy }
 
@@ -1023,7 +1064,7 @@ Send client requests to `http://<PREFILL_SERVICE_IP>:8000`.
 
 **Key parameters for the two-host W4A8C8 example:**
 
-- `kv_connector_extra_config.prefill` must stay DP1/TP16, and `decode` must stay DP8/TP2. Prefill uses `kv_role=kv_producer` with base port 55220 (reserved range 55220-55236); Decode uses `kv_role=kv_consumer` with base port 56010 (reserved range 56010-56033).
+- `kv_connector_extra_config.prefill` must stay DP1/TP16, and `decode` must stay DP8/TP2. Prefill uses `kv_role=kv_producer` with base port 55220 (reserved range 55220-55236); Decode uses `kv_role=kv_consumer` with base port 55320 (reserved range 55320-55343).
 - Prefix caching is enabled on Prefill with match unit 64 and disabled on Decode.
 - Prefill uses `PIECEWISE` ACLGraph; Decode uses `FULL_DECODE_ONLY` and enables the recompute scheduler.
 - Use the same MTP method and `num_speculative_tokens` on both hosts.
@@ -1073,6 +1114,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 1 \
@@ -1119,6 +1162,7 @@ vllm serve "${MODEL_PATH}" \
     "kv_buffer_device": "npu",
     "kv_role": "kv_producer",
     "kv_port": "55220",
+    "engine_id": "0",
     "kv_connector_extra_config": {
       "prefill": {
         "dp_size": 1,
@@ -1181,6 +1225,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 4 \
@@ -1230,6 +1276,7 @@ vllm serve "${MODEL_PATH}" \
     "kv_buffer_device": "npu",
     "kv_role": "kv_consumer",
     "kv_port": "56010",
+    "engine_id": "2",
     "kv_connector_extra_config": {
       "prefill": {
         "dp_size": 1,
@@ -1344,7 +1391,6 @@ unset https_proxy
 unset http_proxy
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export R223_R6_SPLIT_W4A8=1
 
 nic_name="<NETWORK_INTERFACE>"
 local_ip="<PREFILL_NODE_IP>"
@@ -1390,6 +1436,8 @@ for p, vs in matched.items():
 print(':'.join(v[0] for v in matched.values()))")
 echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 1 \
@@ -1506,6 +1554,8 @@ print(':'.join(v[0] for v in matched.values()))")
 echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 4 \
@@ -1736,6 +1786,8 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host "${local_ip}" \
       --port 30060 \
       --data-parallel-size 1 \
@@ -1781,6 +1833,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
         "kv_connector": "MultiConnector",
         "kv_role": "kv_producer",
         "kv_port": "55220",
+        "engine_id": "0",
         "kv_connector_extra_config": {
           "connectors": [
             {
@@ -1842,6 +1895,8 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host "${local_ip}" \
       --port 30050 \
       --data-parallel-size 4 \
@@ -1890,6 +1945,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
         "kv_connector": "MultiConnector",
         "kv_role": "kv_consumer",
         "kv_port": "56010",
+        "engine_id": "2",
         "kv_connector_extra_config": {
           "connectors": [
             {
@@ -1924,7 +1980,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3) {: #59-pooled-prefill-decode-disaggregation-a3 }
 
-This section covers two pooled deployments. Sections 5.9.1–5.9.3 add a shared Memcache DRAM pool to the single-host A3 W4A8-MTP deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3); both service groups run on one 16-NPU host and use the same W4A8-MTP checkpoint revision and tokenizer. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) covers the validation-only two-host A3 W4A8C8 variant.
+This section covers two pooled deployments. Sections 5.9.1–5.9.3 add a shared Memcache pool to the single-host A3 W4A8-MTP deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3); both service groups run on one 16-NPU host and use the same W4A8-MTP checkpoint revision and tokenizer. [Section 5.9.4](#594-w4a8c8-pooled-deployment-validation-only) covers the validation-only two-host A3 W4A8C8 variant.
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
@@ -1933,9 +1989,9 @@ This section covers two pooled deployments. Sections 5.9.1–5.9.3 add a shared 
 
 #### 5.9.1 Prepare Memcache {: #591-prepare-memcache }
 
-Use matching `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0. The A3 HCCS example uses `device_sdma`, which requires LingQu Computing Network 1.5 or later. See the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+Use matching `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0. The A3 HCCS example uses `device_sdma`, which requires LingQu Computing Network 1.5 or later. For the complete deployment workflow and parameter explanations, see the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend), especially [Memcache and vLLM separated deployment](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment). The configurations below are examples for this tutorial only. The actual values—including `dram.size`, `max.dram.size`, `ubsio.mem.size_in_gb`, and `ubsio.standalone.device_count`—must be chosen according to each host's actual DRAM and SSD resources and the provider layout; refer to the [standalone deployment documentation](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment) for detailed descriptions and required settings such as `ubsio.standalone.force_new_disk`.
 
-Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following `mmc-local.conf` in both vLLM environments.
+Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following example `mmc-local.conf` in both vLLM environments.
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -1948,11 +2004,42 @@ ock.mmc.local_service.max.dram.size = 1024GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-Copy this file to `mmc-local-standalone.conf` on each serving host and set the copy's `dram.size` to the host DRAM budget for the pool. Start each provider using the [standalone deployment instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
+On each serving host, create an example `mmc-local-standalone.conf` for the standalone Memcache provider, and keep `mmc-local.conf` for the vLLM workers. The following examples show a DRAM-only provider configuration and the changes for an SSD pool; use the one that matches your host memory and SSD setup.
+
+**Example: DRAM-only pool (`mmc-local-standalone.conf`)**
+
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+ock.mmc.log_level = info
+ock.mmc.local_service.world_size = 256
+ock.mmc.local_service.protocol = device_sdma
+ock.mmc.local_service.dram.size = 80GB
+ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.storage.enabled = false
+```
+
+**Example: SSD pool:** update the DRAM-only provider configuration with the following values:
+
+```ini
+ock.mmc.local_service.dram.size = 30GB
+ock.mmc.local_service.storage.enabled = true
+ubsio.disk.path = <DEDICATED_SSD_DEVICE>
+ubsio.mem.size_in_gb = 600
+ubsio.standalone.device_count = 1
+ubsio.standalone.force_new_disk = true
+```
+
+Start the standalone provider on each serving host after MetaService is ready, following the [standalone deployment instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment). Save the provider startup script as `<MEMCACHE_CONFIG_DIR>/memcache_standalone.py`, point `MMC_LOCAL_CONFIG_PATH` to the chosen provider configuration, and wait for the provider to initialize before starting vLLM:
+
+```bash
+export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
+python3 "<MEMCACHE_CONFIG_DIR>/memcache_standalone.py"
+```
 
 #### 5.9.2 Configure Prefill and Decode
 
-Reuse the P and D launchers from Sections [5.4.1](#541-w4a8-mtp-prefill-service-group) and [5.4.2](#542-w4a8-mtp-decode-service-group), including their local prefix cache settings. Before running `vllm serve`, export the absolute path to the LocalService configuration and set the same cache hash seed in both environments:
+Reuse the Qwen3.5-397B-A17B W4A8-MTP Prefill and Decode launchers from Sections [5.4.1](#541-w4a8-mtp-prefill-service-group) and [5.4.2](#542-w4a8-mtp-decode-service-group) (single 16-NPU A3 host, 1P1D), including their local prefix cache settings. Before running `vllm serve`, export the absolute path to the LocalService configuration and set the same cache hash seed in both environments:
 
 ```bash
 export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
@@ -1968,6 +2055,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
       "kv_connector": "MultiConnector",
       "kv_role": "kv_producer",
       "kv_port": "55220",
+      "engine_id": "0",
       "kv_connector_extra_config": {
         "connectors": [
           {
@@ -2008,6 +2096,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
       "kv_port": "56010",
+      "engine_id": "2",
       "kv_connector_extra_config": {
         "connectors": [
           {
@@ -2042,7 +2131,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
 
 #### 5.9.3 Start and verify the pooled service {: #593-start-and-verify-the-pooled-service }
 
-After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers. Check registration and capacity in the Memcache logs or at the MetaService metrics endpoint. Start the Pull proxy using [Section 5.4.3](#543-proxy).
+After the standalone providers register their DRAM capacity (and SSD capacity when enabled), start the Prefill and Decode launchers. Check registration and capacity in the Memcache logs or at the MetaService metrics endpoint. Start the W4A8-MTP Pull proxy using [Section 5.4.3](#543-proxy).
 
 Send a long prompt through the proxy. After Prefill saves its prefix to the pool, send another request with the same token prefix and a different suffix. Correlate the repeated request with Prefill's external-cache lookup and load logs or metrics, and confirm the proxy returns a valid response. A faster repeat can also result from local prefix caching, so use the external-cache logs or metrics to establish Memcache reuse.
 
@@ -2052,14 +2141,14 @@ Send a long prompt through the proxy. After Prefill saves its prefix to the pool
 
     Memcache KV pooling is not supported for Qwen3.5-397B-A17B on A2/A3 according to the [model support matrix](../../user_guide/support_matrix/supported_models.md). Use this example only to validate the configuration.
 
-This example adds the shared Memcache DRAM pool to the two-host W4A8C8 deployment in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), and [5.4.6](#546-w4a8c8-proxy). Prepare Memcache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
+This example adds the shared Memcache pool to the two-host W4A8C8 deployment in Sections [5.4.4](#544-w4a8c8-prefill-service-group), [5.4.5](#545-w4a8c8-decode-service-group), and [5.4.6](#546-w4a8c8-proxy). Prepare Memcache as in [Section 5.9.1](#591-prepare-memcache). Prefill queries and populates the pool through AscendStore; Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | Host | DP / TP | HTTP port | Mooncake KV port range | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
 | Prefill | Prefill host | 1 / 16 | 30060 | 55220-55236 | `memcache / true` |
-| Decode | Decode host | 8 / 2 | 30050 | 56010-56033 | `memcache / false` |
+| Decode | Decode host | 8 / 2 | 30050 | 55320-55343 | `memcache / false` |
 
-Start from the Prefill and Decode launchers in [Sections 5.4.4](#544-w4a8c8-prefill-service-group) and [5.4.5](#545-w4a8c8-decode-service-group). Before running `vllm serve`, export the LocalService configuration and the same cache hash seed on both hosts:
+Start from the Qwen3.5-397B-A17B W4A8C8 two-host 1P1D launchers in [Sections 5.4.4](#544-w4a8c8-prefill-service-group) and [5.4.5](#545-w4a8c8-decode-service-group). Before running `vllm serve`, export the LocalService configuration and the same cache hash seed on both hosts:
 
 ```bash
 export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
@@ -2076,6 +2165,7 @@ Replace each launcher's `--kv-transfer-config` JSON with the corresponding block
       "kv_buffer_device": "npu",
       "kv_role": "kv_producer",
       "kv_port": "55220",
+      "engine_id": "0",
       "kv_connector_extra_config": {
         "connectors": [
           {
@@ -2116,14 +2206,15 @@ Replace each launcher's `--kv-transfer-config` JSON with the corresponding block
       "kv_connector": "MultiConnector",
       "kv_buffer_device": "npu",
       "kv_role": "kv_consumer",
-      "kv_port": "56010",
+      "kv_port": "55320",
+      "engine_id": "2",
       "kv_connector_extra_config": {
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
             "kv_buffer_device": "npu",
             "kv_role": "kv_consumer",
-            "kv_port": "56010",
+            "kv_port": "55320",
             "kv_connector_extra_config": {
               "prefill": {
                 "dp_size": 1,
@@ -2149,7 +2240,7 @@ Replace each launcher's `--kv-transfer-config` JSON with the corresponding block
     }
     ```
 
-After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers, then verify the pool as described in [Section 5.9.3](#593-start-and-verify-the-pooled-service), using the proxy from [Section 5.4.6](#546-w4a8c8-proxy).
+After the standalone providers register their DRAM capacity (and SSD capacity when enabled), start the Prefill and Decode launchers, then verify the pool as described in [Section 5.9.3](#593-start-and-verify-the-pooled-service), using the proxy from [Section 5.4.6](#546-w4a8c8-proxy).
 
 ## 6 Functional Verification
 
@@ -2179,7 +2270,7 @@ Expected result: the HTTP status is 200 and the JSON response contains nonempty,
 
 ### 6.1 Function Calling
 
-To enable tool calling, append the following options to the `vllm serve` command. For PD deployment, add them to both the Prefill and Decode commands and restart both services.
+Every launch command in this guide includes `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`, including both the Prefill and Decode commands in PD deployments. Add `--reasoning-parser qwen3` as well if you want to separate reasoning from the final answer.
 
 ```bash
 --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3

@@ -484,13 +484,22 @@ def build_qwen4_kv_cache_layout(
 
     if num_blocks <= 0:
         raise ValueError("Qwen4 hybrid layout requires a positive block count")
-    entries = [
-        (group_id, group, layer_name, spec)
-        for group_id, group in enumerate(kv_cache_groups)
-        for layer_name, spec in get_group_layer_layouts(group).items()
-    ]
+    entries = []
+    missing_member_specs: list[str] = []
+    for group_id, group in enumerate(kv_cache_groups):
+        group_spec = getattr(group, "kv_cache_spec", None)
+        missing = (
+            set(group.layer_names) - group_spec.kv_cache_specs.keys()
+            if isinstance(group_spec, UniformTypeKVCacheSpecs)
+            else set()
+        )
+        missing_member_specs.extend(sorted(missing))
+        for layer_name, spec in get_group_layer_layouts(group, excluded_layers=missing).items():
+            entries.append((group_id, group, layer_name, spec))
     if not any(_is_qsa_raw_key_owner(name, spec) for _, _, name, spec in entries):
         return None
+    if missing_member_specs:
+        raise ValueError(f"Qwen4 QSA hybrid cache layout has group members without cache specs: {missing_member_specs}")
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
     qsa_source_names = {
@@ -532,10 +541,10 @@ def build_qwen4_kv_cache_layout(
     # private allocation and owner mapping below.
     required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN)
     owner_roles = (*required, PLE)
-    missing = [role for role in required if not role_members[role]]
-    if missing or unknown:
+    missing_roles = [role for role in required if not role_members[role]]
+    if missing_roles or unknown:
         details = [(name, type(spec).__name__) for name, spec in unknown]
-        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing}, unsupported={details}")
+        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing_roles}, unsupported={details}")
 
     qsa_by_role: dict[str, dict[str, tuple[str, KVCacheSpec]]] = {}
     for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):

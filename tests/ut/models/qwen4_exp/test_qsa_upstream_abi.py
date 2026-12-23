@@ -10,8 +10,8 @@ from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
-from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
-from vllm.v1.worker import cp_utils
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
@@ -19,10 +19,16 @@ from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, model_state, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 @pytest.fixture(autouse=True)
@@ -791,6 +797,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
         )
     ]
     starts = torch.arange(0, 57, 4, dtype=torch.int32)
+    kv_group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
     with qsa.qsa_metadata_build_scope(full_graph=full_graph):
         metadata = build_attn_metadata(
             attn_groups=[groups],
@@ -806,7 +813,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
             is_prefilling=torch.zeros(14, dtype=torch.bool),
             block_tables=(torch.zeros((14, 7), dtype=torch.int32),),
             slot_mappings=(torch.arange(56),),
-            kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+            kv_cache_config=KVCacheConfig(1, [], [kv_group]),
             full_graph_mode=full_graph,
         )
     assert metadata["indexer"].num_actual_tokens == metadata["main"].num_actual_tokens == expected_rows
@@ -867,7 +874,8 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
             ("indexer", qsa.AscendPCPQSAIndexerBackend, indexer_builder),
         )
     ]
-    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=None)])
+    kv_group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(kv_cache_spec)})
+    cache_config = KVCacheConfig(1, [], [kv_group])
 
     for capture in (True, False):
         global_live_tokens = 4 if capture else max(local_live_tokens, 1)

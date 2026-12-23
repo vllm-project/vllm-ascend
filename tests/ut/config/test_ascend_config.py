@@ -57,7 +57,8 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.platform import _fix_upstream_eplb_config, _validate_parallel_config
+from vllm_ascend.feature_validation import _validate_parallel_config
+from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 
@@ -833,6 +834,33 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kv_transfer_tp_checked_before_ratio_derivation(self, _check_config):
+        config = VllmConfig()
+        config.model_config = self._make_model_config()
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"prefill": {"tp_size": 2}, "decode": {"tp_size": 0}},
+        )
+        with self.assertRaisesRegex(ValueError, "conflicting tensor parallel size"):
+            init_ascend_config(config)
+
+        extra = config.kv_transfer_config.kv_connector_extra_config
+        extra["decode"]["tp_size"] = 1
+        extra["prefill"]["tp_size"] = 0
+        with self.assertRaisesRegex(ValueError, "TP sizes must be positive"):
+            init_ascend_config(config)
+
+        extra["prefill"]["tp_size"] = 2
+        self.assertEqual(init_ascend_config(config).pd_tp_ratio, 2)
+
+        # A cache hit must still reject a mismatched local TP size.
+        extra["decode"]["tp_size"] = 2
+        with self.assertRaisesRegex(ValueError, "conflicting tensor parallel size"):
+            init_ascend_config(config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_with_nested_scheduler_config(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {
@@ -1153,6 +1181,7 @@ class TestShortRequestFirstConfig(TestBase):
     def test_default_is_disabled(self):
         cfg = ShortRequestFirstConfig()
         self.assertFalse(cfg.enabled)
+        self.assertEqual(cfg.short_queue_policy, "fcfs")
         self.assertEqual(cfg.threshold, 256)
         self.assertEqual(cfg.long_max_wait_ms, 0.0)
 
@@ -1162,9 +1191,11 @@ class TestShortRequestFirstConfig(TestBase):
                 "enabled": True,
                 "threshold": 512,
                 "long_max_wait_ms": 2000,
+                "short_queue_policy": "sjf",
             }
         )
         self.assertTrue(cfg.enabled)
+        self.assertEqual(cfg.short_queue_policy, "sjf")
         self.assertEqual(cfg.threshold, 512)
         self.assertEqual(cfg.long_max_wait_ms, 2000.0)
 
@@ -1173,6 +1204,8 @@ class TestShortRequestFirstConfig(TestBase):
             ShortRequestFirstConfig(**{"foo": 1})
 
     def test_validation_rejects_out_of_range(self):
+        with self.assertRaisesRegex(ValueError, "short_queue_policy"):
+            ShortRequestFirstConfig(**{"short_queue_policy": "priority"})
         with self.assertRaises(ValueError):
             ShortRequestFirstConfig(**{"long_token_reservation": 1.5})
         with self.assertRaises(ValueError):
@@ -2554,8 +2587,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_sparse_sfa_user_input_is_derived_on_factory_path(self, mock_fix, mock_sparse):
         vc = VllmConfig()
-        # enable_sparse_sfa_c8 is derived from cache_dtype (see
-        # init_ascend_config): cache_dtype "fp8" makes it active.
         vc.cache_config.cache_dtype = "fp8"
 
         config = init_ascend_config(vc)
@@ -2598,7 +2629,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             architectures=[],
             enforce_eager=True,
         )
-        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
         vc.additional_config = {"enable_kv_nz": "true"}
 
         config = init_ascend_config(vc)

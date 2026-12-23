@@ -68,7 +68,7 @@ env:
 
 jobs:
   resolve-source:
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     outputs:
       source_repository: ${{ steps.source.outputs.source_repository }}
       source_ref: ${{ steps.source.outputs.source_ref }}
@@ -191,7 +191,7 @@ jobs:
       group: main2main
       cancel-in-progress: false
     container:
-      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-a3-ubuntu22.04-py3.12
+      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-a3-ubuntu22.04-py3.12
       env:
         VLLM_LOGGING_LEVEL: ERROR
         VLLM_USE_MODELSCOPE: True
@@ -214,9 +214,10 @@ jobs:
       GH_TOKEN: ${{ secrets.DEV_SUBMITTER_TOKEN }}
       OBS_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.HW_OBS_AK }}
       OBS_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.HW_OBS_SK }}
-      MAIN2MAIN_IMAGE_TAG: 9.3.0_20261203200000-a3-ubuntu22.04-py3.12
+      MAIN2MAIN_IMAGE_TAG: 9.3.0_20261222201300-a3-ubuntu22.04-py3.12
       TARGET_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.target_commit || '' }}
       PUSH_TO_GITHUB: 'true'
+      PR_DRAFT: 'false'
       # Gate e2e opt-in tolerance: accept up to N still-red own-diff suites
       # and still create the PR (upstream PR CI verifies). 0 = strict.
       MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES: ${{ github.event_name == 'workflow_dispatch' && inputs.tolerate_e2e_failures || '1' }}
@@ -581,7 +582,7 @@ jobs:
           set -euo pipefail
           # Match the exact mirror pin used by selected/upstream A3 tests.
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
-          uv pip install --no-deps flashinfer-ascend-a3===0.1.0b3
+          uv pip install --no-deps flashinfer-ascend-a3===0.1.0b4
           # Fail the job here rather than letting the flow rediscover a
           # missing kernel op as an "adaptation failure" hours later.
           python3 -c "import fla_npu.ops.ascendc"

@@ -163,6 +163,7 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
                 enabled=True,
                 threshold=256,
                 long_max_wait_ms=0.0,
+                short_queue_policy="sjf",
             ),
         )
     )
@@ -190,6 +191,9 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
 
     assert isinstance(scheduler.waiting, ShortRequestFirstRequestQueue)
     assert scheduler._balance_enabled is balance_enabled
+    scheduler.waiting.add_request(_create_requests(1, num_tokens=32)[0])
+    scheduler.waiting.add_request(_create_requests(1, num_tokens=4, id_offset=1)[0])
+    assert scheduler.waiting.pop_request().num_tokens == 4
 
 
 def test_balance_scheduler_does_not_import_sfr_when_disabled(monkeypatch):
@@ -581,6 +585,7 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
             max_model_len=8192,
         )
         model_config.hf_config = mock_hf_config
+        model_config.model_arch_config = MagicMock(is_deepseek_mla=False)
         model_config.hf_text_config = MagicMock()
         model_config.hf_text_config.is_encoder_decoder = False
         model_config.runner_type = "generate"
@@ -857,6 +862,7 @@ def test_balance_schedule_pause_freeze_and_v2():
         v2_sched.add_request(req)
     out = v2_sched.schedule()
     assert out.total_num_scheduled_tokens > 0
+    assert out.num_spec_tokens_to_schedule == 2
 
     # Fresh scheduler: lowering max_num_running_reqs below len(running) trips
     # schedule()'s running-cap assert.

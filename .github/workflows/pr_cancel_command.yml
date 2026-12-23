@@ -34,7 +34,7 @@ permissions:
 jobs:
   cancel:
     name: Force-cancel CI runs
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     steps:
       - name: Check user authorization
         id: auth
@@ -152,7 +152,7 @@ jobs:
                   if rid != self_id and title.endswith(pr_suffix):
                       active_ids.add(rid)
 
-          suite_contexts = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+          suite_contexts = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
           combined = get_json(f"https://api.github.com/repos/{repo}/commits/{sha}/status?per_page=100")
           statuses = (combined or {}).get("statuses", []) if isinstance(combined, dict) else []
           seen_ctx = set()

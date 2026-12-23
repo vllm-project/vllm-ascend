@@ -15,6 +15,7 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import partial
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -31,7 +32,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
@@ -408,6 +409,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
 
+    def _supports_block_table_update(self) -> bool:
+        # Derived builders can own additional per-group state (e.g. RecoverSSM).
+        # Require them to opt in explicitly.
+        return type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
     ) -> torch.Tensor:
@@ -429,7 +435,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
     def __init__(
         self,
-        kv_cache_spec: AttentionSpec,
+        kv_cache_spec: MambaSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
@@ -443,7 +449,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
-            type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+            self._supports_block_table_update()
             # Checkpoint offsets are masked against each group's actual state pages.
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
@@ -452,6 +458,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._decode_layout_key: tuple | None = None
         self._decode_layout_metadata: GDNAttentionMetadata | None = None
         self._spec_state_view: torch.Tensor | None = None
+        self._spec_conv_indices: torch.Tensor | None = None
+        self._spec_conv_indices_view: torch.Tensor | None = None
+        self._spec_state_first_column: torch.Tensor | None = None
         if self.supports_update_block_table:
             self.mamba_aligned_state_indices: torch.Tensor | None = None
             # Lazy load for MRV2 graph-state updates.
@@ -1095,6 +1104,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # attached, but ``update_block_table`` still needs them when a
                 # later cache group reuses this metadata.
                 fused.gdn_num_reqs = m.num_reqs
+                fused.gdn_graph_rows = graph_request_count
                 fused.gdn_seq_lens = m.seq_lens
                 # Pure speculative rows already form a prefix. Only a mixed
                 # batch needs row indices to rebind the next group's table.
@@ -1357,6 +1367,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.
         attn_metadata.gdn_num_reqs = m.num_reqs
+        attn_metadata.gdn_graph_rows = graph_request_count
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
         attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
@@ -1387,14 +1398,30 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
         return metadata
 
-    def _requires_post_update_finalize(self) -> bool:
+    def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
         """Whether update_block_table() must rebuild caller-visible descriptors."""
         return False
 
     def _finalize_updated_metadata(self, metadata: GDNAttentionMetadata) -> GDNAttentionMetadata:
-        if self._requires_post_update_finalize():
+        if self._requires_post_update_finalize(metadata):
             return self._finalize_metadata(metadata)
         return metadata
+
+    def _queue_spec_conv_indices(self, graph_state_updates: list, conv_index_updates: list, rows: int) -> torch.Tensor:
+        """Read column zero after the batched state writes, including padding and resets."""
+        assert self._spec_conv_indices is not None
+        column = self._spec_state_first_column
+        if column is None or column.data_ptr() != self.spec_state_indices_tensor.data_ptr():
+            column = self._spec_state_first_column = self.spec_state_indices_tensor[:, 0]
+        view = self._spec_conv_indices_view
+        if view is None or view.size(0) != rows or view.data_ptr() != self._spec_conv_indices.data_ptr():
+            view = self._spec_conv_indices_view = self._spec_conv_indices[:rows]
+        if not conv_index_updates:
+            # The leader owns the state writer. Reuse the first follower's idle
+            # writer so both pointer tables stay cached across steps.
+            graph_state_updates.append(partial(self.graph_state_updater.apply, conv_index_updates))
+        conv_index_updates.append((column, self._spec_conv_indices, rows, rows, NULL_BLOCK_ID, None))
+        return view
 
     def update_block_table(
         self,
@@ -1402,11 +1429,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         blk_table: torch.Tensor,
         slot_mapping: torch.Tensor | None = None,
         graph_state_updates: list | None = None,
+        conv_index_updates: list | None = None,
     ) -> GDNAttentionMetadata:
         """Follow upstream's update contract: replace only group-local inputs.
 
         Request tensors, graph buffers, chunks and recurrent lengths stay shared
         with the first group. Ascend's conv descriptors must rebind cache IDs.
+        Followers of one leader can share conv_index_updates for this step
+        to batch the refresh after graph_state_updates writes the state IDs.
         GDN does not consume slot_mapping.
         """
         assert self.supports_update_block_table
@@ -1456,13 +1486,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             result.non_spec_state_indices_tensor = result.prefill_state_indices = None
             if m.spec_decode_metadata is not None:
                 spec = m.spec_decode_metadata
+                conv_indices = view
+                if self._spec_conv_indices is not None and conv_index_updates is not None:
+                    conv_indices = self._queue_spec_conv_indices(graph_state_updates, conv_index_updates, graph_rows)
                 # Preserve the adaptive/fixed-length policy flags and the
                 # actual_seq_lengths contract; only the state view changes.
                 result.spec_decode_metadata = replace(
                     spec,
-                    spec_causal_conv1d=replace(spec.spec_causal_conv1d, cache_indices=view),
+                    spec_causal_conv1d=replace(spec.spec_causal_conv1d, cache_indices=conv_indices),
                 )
-            if self._requires_post_update_finalize():
+            if self._requires_post_update_finalize(result):
                 # Indices must be refreshed only after the batched state writes
                 # below reach the captured destination buffer.
                 graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
@@ -1497,10 +1530,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             prefill_indices = conv_cache_indices = non_spec_indices
 
         clear_spec = self.use_full_cuda_graph and self.use_spec_decode and m.num_spec_decodes == 0
-        if clear_spec and (graph_state_updates is None or m.num_prefills > 0):
-            # The first build already clears shared query/accepted/length inputs.
-            # Each group's captured physical state input still needs clearing.
-            self.spec_state_indices_tensor[: m.non_spec_query_start_loc.size(0) - 1].fill_(PAD_SLOT_ID)
+        spec_state_to_clear = self.spec_state_indices_tensor if clear_spec else None
+        spec_conv_to_clear = self._spec_conv_indices if clear_spec else None
         if (
             self.use_full_cuda_graph
             and m.num_prefills == 0
@@ -1533,9 +1564,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self.use_full_cuda_graph
             and m.num_prefills == 0
             and m.num_spec_decodes == 0
-            and m.non_spec_query_start_loc.size(0) - 1 <= self.decode_cudagraph_max_bs
+            and m.gdn_graph_rows <= self.decode_cudagraph_max_bs
         ):
-            graph_rows = m.non_spec_query_start_loc.size(0) - 1
+            graph_rows = m.gdn_graph_rows
             if graph_state_updates is None:
                 non_spec_indices = _materialize_graph_request_tensor(
                     self.non_spec_state_indices_tensor,
@@ -1552,13 +1583,20 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         m.num_decode_tokens,
                         graph_rows,
                         NULL_BLOCK_ID,
-                        self.spec_state_indices_tensor if clear_spec else None,
+                        spec_state_to_clear,
                     )
                 )
+                spec_state_to_clear = None
+                if spec_conv_to_clear is not None and conv_index_updates is not None:
+                    self._queue_spec_conv_indices(graph_state_updates, conv_index_updates, graph_rows)
+                    spec_conv_to_clear = None
                 non_spec_indices = self.non_spec_state_indices_tensor[:graph_rows]
             conv_cache_indices = non_spec_indices
-        elif clear_spec and graph_state_updates is not None and m.num_prefills == 0:
-            self.spec_state_indices_tensor[: m.non_spec_query_start_loc.size(0) - 1].fill_(PAD_SLOT_ID)
+        # Clear any buffers not handled by the batched updates.
+        if spec_state_to_clear is not None:
+            spec_state_to_clear[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
+        if spec_conv_to_clear is not None:
+            spec_conv_to_clear[: m.gdn_graph_rows].fill_(PAD_SLOT_ID)
         # A shallow copy preserves declared fields and dynamically attached
         # Ascend metadata (e.g. pcp_context, gdn_num_reqs) without the vars()
         # walk that dataclasses.replace() needs. Rebind only the group-local
@@ -1599,7 +1637,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 ),
             )
         if graph_state_updates is not None:
-            if self._requires_post_update_finalize():
+            if self._requires_post_update_finalize(result):
                 graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
             return result
         return self._finalize_updated_metadata(result)
@@ -1657,14 +1695,13 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
 
     def __init__(
         self,
-        kv_cache_spec: AttentionSpec,
+        kv_cache_spec: MambaSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._conv_layer_name = layer_names[0] if layer_names else None
-        self._spec_conv_indices: torch.Tensor | None = None
         self._non_spec_conv_indices: torch.Tensor | None = None
         self._conv_output_buffer: torch.Tensor | None = None
         self._fused_layout_cpu: torch.Tensor | None = None
@@ -1891,8 +1928,25 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
 
-    def _requires_post_update_finalize(self) -> bool:
-        return self._conv_output_buffer is not None or self._spec_conv_indices is not None
+    def _requires_post_update_finalize(self, metadata: GDNAttentionMetadata) -> bool:
+        has_output_buffer = self._conv_output_buffer is not None
+        if self._spec_conv_indices is None:
+            return has_output_buffer
+        if has_output_buffer or metadata.num_prefills:
+            return True
+
+        spec = metadata.spec_decode_metadata
+        if spec is not None:
+            indices = spec.spec_causal_conv1d.cache_indices
+            # The queued view is already contiguous. Equivalent views can use the layout check below.
+            if indices is self._spec_conv_indices_view:
+                return False
+        elif (decode := metadata.non_spec_decode_metadata) is not None:
+            indices = decode.causal_conv1d.cache_indices
+        else:
+            return False
+
+        return indices.ndim != 1 or not indices.is_contiguous()
 
     def update_block_table(
         self,
@@ -1900,12 +1954,13 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         blk_table: torch.Tensor,
         slot_mapping: torch.Tensor | None = None,
         graph_state_updates: list | None = None,
+        conv_index_updates: list | None = None,
     ) -> GDNAttentionMetadata:
         # Reused groups reach update_block_table() without a local build, so
         # allocate the opt-in convolution buffers before finalizing the result.
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
-        return super().update_block_table(metadata, blk_table, slot_mapping, graph_state_updates)
+        return super().update_block_table(metadata, blk_table, slot_mapping, graph_state_updates, conv_index_updates)
 
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
         if self._conv_output_buffer is not None:

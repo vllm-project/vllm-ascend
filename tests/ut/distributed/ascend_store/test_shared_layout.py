@@ -6,9 +6,8 @@ import pytest
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
@@ -22,7 +21,7 @@ if not vllm_version_is("0.35.0"):
 
 def attention(tp, rank, *, source, block=4, chunk=2, num_blocks=3):
     heads = 8 // tp
-    spec = FullAttentionSpec(block_size=block, num_kv_heads=heads, head_size=3, head_size_v=5, dtype=torch.float32)
+    spec = AttentionSpec(block_size=block, num_kv_heads=heads, head_size=3, head_size_v=5, dtype=torch.float32)
     caches = {}
     for layer in range(2):
         tensors = []
@@ -286,9 +285,7 @@ def test_pd_eight_writers_hnd_replica_ownership(kv_heads, reader_tp, valid_token
 
     def rank_layout(tp, rank):
         heads = max(1, kv_heads // tp)
-        spec = FullAttentionSpec(
-            block_size=4, num_kv_heads=heads, max_tp_shards=kv_heads, head_size=2, dtype=torch.float32
-        )
+        spec = AttentionSpec(block_size=4, num_kv_heads=heads, max_tp_shards=kv_heads, head_size=2, dtype=torch.float32)
         layout = SharedPoolLayout(
             KeyMetadata("gqa", rank, 0, 0),
             {"attn": spec},
