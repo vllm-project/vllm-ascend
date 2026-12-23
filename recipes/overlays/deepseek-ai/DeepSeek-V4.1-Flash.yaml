@@ -552,8 +552,10 @@ presets:
       - '7100'
       - '--data-parallel-rpc-port'
       - '12321'
+    remove_env: [VLLM_DEEP_GEMM_WARMUP]
     env:
       VLLM_USE_FASTOKENS: '1'
+      HCCL_EXEC_TIMEOUT: '3600'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -563,7 +565,7 @@ presets:
         default: true
       dp16:
         label: DP16/PCP1 Prefill
-        description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.3.
+        description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.2.
         roles:
           prefill: {dp: 16, pcp: 1, args: [--prefill-context-parallel-size, '1']}
     roles:
@@ -617,6 +619,8 @@ presets:
           - '72'
           - '--gpu-memory-utilization'
           - '0.95'
+          - '--prefill-context-parallel-size'
+          - '1'
           - '--async-scheduling'
           - '--no-enable-prefix-caching'
           - '--no-swa-bounded-replay'
@@ -637,16 +641,21 @@ presets:
           '--kv-transfer-config':
             kv_port: '30100'
     source:
-      label: v0.34 RC A3 1P1D tutorial
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L944-L1306
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+      label: DeepSeek-V4.1-Flash v0.34.0rc §5.2.1 · A3 1P1D
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5211-prepare-the-dp-launcher
+      revision: &dsv41_a3_pd_revision ab46ccf9057fdc5812b03b9dd531ce6218ce2230
     runbook: >-
-      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers. The native DP supervisor starts
-      four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
-      ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16).
+      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers.
+      Before running Docker on each host, export the ordered list of all sixteen NPUs, for example
+      `export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`.
+      Docker passes this list to the DP supervisor, which assigns devices to each rank.
+      Before starting each role, run `unset https_proxy http_proxy` and
+      `export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"` inside the container.
+      The native DP supervisor starts four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
+      ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16).
       Decode uses ports 7100–7115 in both cases. The runtime must include PCP-aware DP supervisor device
       sharding. Check all worker health endpoints before starting the Ascend
-      proxy. Add `--workers 4` to the generated proxy command.
+      proxy. In the generated proxy command, bind `--host` to the Prefill IP and add `--workers 4`.
   ascend_a5_pd:
     label: 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
@@ -2000,7 +2009,7 @@ presets:
     source:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.3.2
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool
-      revision: *dsv41_pool_revision
+      revision: *dsv41_a3_pd_revision
     description: A MetaService and two standalone capacity providers serve four Prefill and sixteen Decode ranks on two 16-NPU hosts.
     select: *dsv41_memcache_selection
     router_port: 1999
@@ -2153,6 +2162,7 @@ presets:
             - {<<: *a3_decode_provider, memcache_storage: ssd}
     env:
       HCCL_IF_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
       GLOO_SOCKET_IFNAME: ${NIC_NAME}
       TP_SOCKET_IFNAME: ${NIC_NAME}
       HCCL_SOCKET_IFNAME: ${NIC_NAME}
@@ -2238,7 +2248,8 @@ presets:
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_port":"30100","engine_id":"1","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100"},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
     runbook: >-
-      Reserve capacity for vLLM and the OS when sizing the two 80GB providers. Use the same W4A8 checkpoint on both hosts.
+      Use the same W4A8 checkpoint on both hosts. Keep the vLLM clients at 0GB of DRAM.
+      Each standalone provider contributes 80GB by default. Reserve host memory for vLLM and the OS.
       Set MEMCACHE_INSTALL_PATH to the Location reported by pip show memcache_hybrid on that host.
       Wait for both standalone providers to print “Successfully initialized Memcache” before starting any vLLM process.
       Run one native multi-port DP launch on each host. The Ascend supervisor in the selected v0.34.0rc1 image
@@ -2251,9 +2262,9 @@ presets:
     label: Memcache 1P1D(DP16/PCP1 + DP16/TP1)
     description: Benchmark long prompts with sixteen TP1 ranks on each of two A3 hosts and two standalone providers.
     source:
-      label: DeepSeek-V4.1-Flash §9.2.3 · A3 Prefill DP16
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16
-      revision: *dsv41_pool_revision
+      label: DeepSeek-V4.1-Flash v0.34.0rc §9.2.2 · A3 Prefill DP16
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16
+      revision: *dsv41_a3_pd_revision
     roles:
       prefill:
         <<: *dsv41_a3_prefill
@@ -2515,7 +2526,7 @@ guide_sections:
     Container, Pool Config and Pool Service before launching the workers.
     For [950DT extensions](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L853-L941),
     select the dedicated PCP8 Prefill or two-host DP16 Decode Memcache preset.
-    A3 offers [DP16 Prefill](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16)
+    A3 offers [DP16 Prefill](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16)
     for both direct and pooled deployments. Both A3 Prefill topologies enable
     EPLB with 16 redundant experts across the EP group. The examples use
     `window_size: 100` and `step_interval: 200` for short benchmarks. For

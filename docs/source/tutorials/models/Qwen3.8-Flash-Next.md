@@ -116,6 +116,8 @@ Select the image for your target hardware.
 
 The A2/A3 `/etc/hccn.conf` mount supplies the communication configuration for the PD examples; check that the host file exists, and omit this mount if running only colocated deployment.
 
+For 950DT products PD deployments, prepare the platform-generated `/etc/hccl_rootinfo.json` and `/etc/hixlep/` configuration described in the [950DT container requirements](../features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-container-requirements), and add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json` to the `docker run` command. The example already mounts `/etc/hixlep/`. Add `-v /lib/route.conf:/lib/route.conf:ro` only when required for the selected CANN version and transport, as specified by those requirements. Verify that each host source exists before starting the container.
+
 Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM-Ascend can be imported:
 
 ```bash
