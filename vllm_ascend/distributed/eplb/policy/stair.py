@@ -185,7 +185,6 @@ class _PairSide(NamedTuple):
     rank: int
     experts: np.ndarray
     traces: np.ndarray
-    squared_norms: np.ndarray
     transferable: np.ndarray
 
 
@@ -1423,47 +1422,89 @@ class StairEplbPolicy(AbstractEplbPolicy):
         return placement, dead_end
 
     @staticmethod
+    def _risk_traces(values: np.ndarray, counts: np.ndarray, z_score: float) -> np.ndarray:
+        """Encode each expert as its mean followed by scaled, centered bin loads.
+
+        Traces add linearly. Taking the norm after summing a rank's deviations
+        includes the covariance terms without constructing an expert covariance
+        matrix. Use the same frequency weights and sample variance as LPT.
+        """
+        total = int(counts.sum())
+        means = np.sum(values * counts[:, None], axis=0, dtype=np.float64) / total
+        scale = z_score * np.sqrt(counts / max(total - 1, 1))
+        return np.column_stack((means, (values.T - means[:, None]) * scale))
+
+    @staticmethod
+    def _rank_risk(traces: np.ndarray) -> np.ndarray:
+        deviations = traces[..., 1:]
+        return traces[..., 0] + np.sqrt(np.einsum("...i,...i->...", deviations, deviations))
+
+    @staticmethod
+    def _combined_risk(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        """Score all sums left[i] + right[j] without a [slots, slots, bins] array."""
+        x, y = left[:, 1:], right[:, 1:]
+        squares = np.einsum("ij,ij->i", x, x)[:, None] + np.einsum("ij,ij->i", y, y)
+        variance = squares + 2 * (x @ y.T)
+        # Opposite deviations can leave a small residual of either sign in
+        # the dot product expansion. Recompute only those sums directly.
+        i, j = np.nonzero((squares > 0) & (variance <= 8 * x.shape[1] * np.finfo(float).eps * squares))
+        if i.size:
+            residual = x[i] + y[j]
+            variance[i, j] = np.einsum("ij,ij->i", residual, residual)
+        return left[:, 0, None] + right[:, 0] + np.sqrt(variance)
+
+    @classmethod
     def _replica_move(
+        cls,
         source: _PairSide,
         destination: _PairSide,
         target: np.ndarray,
         owners: np.ndarray,
         copies: np.ndarray,
         loads: np.ndarray,
-        cross: np.ndarray,
+        risks: np.ndarray,
     ) -> tuple[float, int, int, int] | None:
-        """Retire one cold extra at src. Compare a one-way copy and a two-way exchange.
-
-        The objective for generating candidates is sum of squared rank loads
-        plus half the sum of squared per-copy loads. The latter rewards splitting
-        persistent hotspots even when the current rank totals look similar.
-        The actual acceptance test still uses the weighted mean and p95.
-        """
-        src, a, x, norm_x, valid_src = source
-        dst, b, y, norm_y, valid_dst = destination
+        """Retire a low-risk copy and compare peak risk over all affected ranks."""
+        src, a, x, valid_src = source
+        dst, b, y, valid_dst = destination
         eligible = (target[src] == a) & (copies[a] > 1)
         if not eligible.any():
             return None
-        retire = int(np.argmin(np.where(eligible, norm_x, np.inf)))
+        retire = int(np.argmin(np.where(eligible, cls._rank_risk(x), np.inf)))
         cold = a[retire]
-        count = copies[cold]
-        delta = owners[:, cold, None] * x[retire] / (count - 1)
-        delta[src] = -x[retire]
-        adjusted = loads + delta
-        gain = -float(np.sum((loads + adjusted) * delta)) - 0.5 * norm_x[retire] * count / (count - 1)
+        # Retiring one copy spreads its share across all remaining holders.
+        adjusted = loads + owners[:, cold, None] * (x[retire] / (copies[cold] - 1))
+        adjusted[src] = loads[src] - x[retire]
+        pair_peak = max(risks[src], risks[dst])
 
-        def split(ids: np.ndarray, trace: np.ndarray, norm: np.ndarray, receiver: int) -> np.ndarray:
-            # Adding a copy reduces the load on ALL old holders by trace/(n+1).
-            n = copies[ids]
-            diff = owners[:, ids].T @ adjusted - n[:, None] * adjusted[receiver]
-            return (2 * np.einsum("ij,ij->i", diff, trace) - 0.5 * norm * n) / (n + 1)
+        def split(ids: np.ndarray, traces: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            # Every existing holder gives up this much load to the new copy.
+            drop = traces / (copies[ids, None] + 1)
+            before = np.full(len(ids), pair_peak)
+            after = np.zeros(len(ids))
+            # Exclude the pair (scored below) and holders of zero-load copies.
+            holders = owners[:, ids]
+            affected = (owners[:, cold, None] & (x[retire, 0] > 0)) | (holders & (traces[:, 0] > 0))
+            affected[[src, dst]] = False
+            ranks, slots = np.nonzero(affected)
+            if ranks.size:
+                other = adjusted[ranks] - holders[ranks, slots, None] * drop[slots]
+                np.maximum.at(before, slots, risks[ranks])
+                np.maximum.at(after, slots, cls._rank_risk(other))
+            return drop, before, after
 
-        # Either copy b[j] directly to the freed slot, or move b[j] there and
-        # fill its vacancy with an extra copy of a[i]. Both fit a unit budget.
-        direct = np.where(valid_dst, gain + split(b, y, norm_y, src), -np.inf)
+        # A direct copy of b[j] fills the vacancy at src.
+        drop, before, after = split(b, y)
+        src_risk = cls._rank_risk(adjusted[src] + y - drop)
+        dst_risk = cls._rank_risk(adjusted[dst] - drop)
+        direct = np.where(valid_dst, before - np.maximum(after, np.maximum(src_risk, dst_risk)), -np.inf)
         slot = int(np.argmax(direct))
-        back = 2 * (y @ (adjusted[dst] - adjusted[src]) - norm_y)
-        scores = cross + split(a, x, norm_x, dst)[:, None] + back + gain
+
+        # Alternatively, move b[j] to src and add a copy of a[i] at dst.
+        drop, before, after = split(a, x)
+        src_risk = cls._combined_risk(adjusted[src] - drop, y)
+        dst_risk = cls._combined_risk(adjusted[dst] + x - drop, -y)
+        scores = before[:, None] - np.maximum(after[:, None], np.maximum(src_risk, dst_risk))
         scores[~valid_src, :] = scores[:, ~valid_dst] = -np.inf
         scores[retire, :] = -np.inf
         i, j = np.unravel_index(np.argmax(scores), scores.shape)
@@ -1471,25 +1512,19 @@ class StairEplbPolicy(AbstractEplbPolicy):
             return float(direct[slot]), -1, slot, retire
         return float(scores[i, j]), int(i), int(j), retire
 
-    @staticmethod
-    def _swap_gains(
-        x: np.ndarray, y: np.ndarray, delta: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Score one or more pairs, retaining the terms needed for replica moves."""
-        cross = 2 * (x @ y.swapaxes(-1, -2))
-        norm_x = np.einsum("...i,...i->...", x, x)
-        norm_y = np.einsum("...i,...i->...", y, y)
-        delta = delta[..., None]
-        gains = cross + (x @ delta - norm_x[..., None])
-        gains -= (y @ delta + norm_y[..., None]).swapaxes(-1, -2)
-        return gains, cross, norm_x, norm_y
+    @classmethod
+    def _swap_gains(cls, x: np.ndarray, y: np.ndarray, left: np.ndarray, right: np.ndarray, peak: float) -> np.ndarray:
+        """Reduction in the larger of the two ranks' mean + z * std after each swap."""
+        left_risk = cls._combined_risk(left - x, y)
+        right_risk = cls._combined_risk(right - y, x).T
+        return peak - np.maximum(left_risk, right_risk)
 
     @classmethod
     def _exchange_pairs(
         cls,
         current: np.ndarray,
         plan: PlacementPlan,
-        weights: np.ndarray,
+        traces: np.ndarray,
         copies: np.ndarray,
         blocked: np.ndarray,
         redirect: bool,
@@ -1497,13 +1532,17 @@ class StairEplbPolicy(AbstractEplbPolicy):
     ) -> tuple[bool, bool]:
         """Score one pair at a time. Only successful exchanges reserve their ranks."""
         target = plan.rank_expert_ids
-        unit = weights / copies[:, None]
+        unit = traces / copies[:, None]
         loads = unit[target].sum(axis=1)
 
         def pair_distances() -> np.ndarray:
-            squared = np.einsum("ij,ij->i", loads, loads)
-            return squared[:, None] + squared - 2 * (loads @ loads.T)
+            # Equal means can still have complementary fluctuations.
+            means, deviations = loads[:, 0], loads[:, 1:]
+            squares = np.einsum("ij,ij->i", deviations, deviations)
+            variance = squares[:, None] + squares - 2 * (deviations @ deviations.T)
+            return np.abs(means[:, None] - means) + np.sqrt(np.maximum(variance, 0.0))
 
+        risks = cls._rank_risk(loads)
         distances = pair_distances()
         np.fill_diagonal(distances, -np.inf)
         if budget is not None and budget.limit == 0:
@@ -1539,20 +1578,21 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 valid_a &= budget.allowed[left, right]
                 valid_b &= budget.allowed[right, left]
             x, y = unit[a], unit[b]
-            gains, cross, norm_x, norm_y = cls._swap_gains(x, y, loads[left] - loads[right])
+            peak = float(max(risks[left], risks[right]))
+            gains = cls._swap_gains(x, y, loads[left], loads[right], peak)
             gains[~valid_a, :] = gains[:, ~valid_b] = -np.inf
             i, j = divmod(int(gains.argmax()), gains.shape[1])
             # (gain, src, dst, outgoing slot or -1, return slot, retired slot)
-            best = (2 * gains[i, j], left, right, i, j, i)
+            best = (gains[i, j], left, right, i, j, i)
             if redirect:
-                lhs = _PairSide(left, a, x, norm_x, valid_a)
-                rhs = _PairSide(right, b, y, norm_y, valid_b)
-                for src, dst, xy in ((lhs, rhs, cross), (rhs, lhs, cross.T)):
-                    option = cls._replica_move(src, dst, target, owners, copies, loads, xy)
+                lhs = _PairSide(left, a, x, valid_a)
+                rhs = _PairSide(right, b, y, valid_b)
+                for src, dst in ((lhs, rhs), (rhs, lhs)):
+                    option = cls._replica_move(src, dst, target, owners, copies, loads, risks)
                     if option is not None and option[0] > best[0]:
                         best = (option[0], src.rank, dst.rank, *option[1:])
             score, u, v, i, j, k = best
-            if score <= 1e-14:
+            if score <= 1e-14 * max(1.0, peak):
                 # Keep both ranks available, but never try the same pair twice in a pass.
                 distances[left, right] = distances[right, left] = -np.inf
                 continue
@@ -1574,9 +1614,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 added = incoming if i < 0 else current[u, i]
                 copies[removed] -= 1
                 copies[added] += 1
-                unit[removed] = weights[removed] / copies[removed]
-                unit[added] = weights[added] / copies[added]
+                unit[removed] = traces[removed] / copies[removed]
+                unit[added] = traces[added] / copies[added]
                 loads = unit[target].sum(axis=1)
+                risks = cls._rank_risk(loads)
                 # Other holders of the retired or split expert can belong to
                 # unpaired ranks. Refresh their priorities, keeping used pairs masked.
                 distances = np.where(np.isfinite(distances), pair_distances(), -np.inf)
@@ -1584,6 +1625,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             else:
                 loads[u] += unit[incoming] - unit[removed]
                 loads[v] += unit[removed] - unit[incoming]
+                risks[[u, v]] = cls._rank_risk(loads[[u, v]])
         return moved, redirected
 
     @classmethod
@@ -1598,9 +1640,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         """Grow feasible prefixes of disjoint exchanges, retaining a swap-only alternative."""
         ranks, width = current.shape
         copies = cls.placement_replica_counts(current, values.shape[1])
-        total = values.sum(axis=1)
-        scale = np.divide(ranks, total, out=np.zeros_like(total), where=total > 0)
-        weights = np.ascontiguousarray(values.T * (scale * np.sqrt(counts / counts.sum())))
+        traces = cls._risk_traces(values, counts, config.z_score)
         has_extras = current.size > len(copies)
         limit = min(config.rank_transfer_limit, width)
         cross_limit = config.cross_node_transfer_limit
@@ -1616,7 +1656,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             blocked = np.zeros((ranks, len(copies)), dtype=bool)
             blocked[plan.source_rank_ids, current] = True
             for depth in range(1 if has_extras and not redirect else limit):
-                moved, redirected = cls._exchange_pairs(current, plan, weights, replicas, blocked, redirect, budget)
+                moved, redirected = cls._exchange_pairs(current, plan, traces, replicas, blocked, redirect, budget)
                 if not moved:
                     break
                 yield PlacementPlan(

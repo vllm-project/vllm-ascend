@@ -383,9 +383,16 @@ per-layer `cross_node_transfer_limit` across all exchange passes, with
 separate budgets for sends and receives. A limit of `0` still allows
 local exchanges.
 
+STAIR scores each affected rank's absolute load as `mean + z * std`.
+It weights each time bin by its sample count and uses the sample standard
+deviation. The setting `load_risk_quantile` determines `z` for both
+incremental exchanges and global placement. An exchange must reduce
+the highest risk among the affected ranks, including other ranks that
+hold an expert whose replica count changes.
+
 When `rank_transfer_limit` is smaller than the number of expert slots per
-rank, STAIR uses only these incremental changes. The global search
-settings (`load_risk_quantile`, `replica_search_*`, and
+rank, STAIR uses only these incremental changes.
+The global search settings (`replica_search_*` and
 `placement_search_backtrack_limit`) do not affect this path.
 
 When a positive rank limit covers all slots, STAIR also tries at least

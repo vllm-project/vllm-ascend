@@ -12,7 +12,7 @@ from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 
 
 class TestStairBoundedPlanning(unittest.TestCase):
-    def _plan(self, current, loads, limit=1, cross_limit=0, counts=None, nodes: np.ndarray | None = None):
+    def _plan(self, current, loads, limit=1, cross_limit=0, counts=None, nodes: np.ndarray | None = None, **config):
         if nodes is None:
             nodes = np.full(len(current), 3, dtype=np.int64)
         samples = np.atleast_2d(loads)[:, None, :]
@@ -22,7 +22,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
             current[None],
             np.array([np.nan]),
             nodes,
-            StairConfig(rank_transfer_limit=limit, cross_node_transfer_limit=cross_limit),
+            StairConfig(rank_transfer_limit=limit, cross_node_transfer_limit=cross_limit, **config),
             sample_counts=counts,
         )
         np.testing.assert_array_equal(current, original)
@@ -82,6 +82,52 @@ class TestStairBoundedPlanning(unittest.TestCase):
                 plan, _ = self._plan(current, np.arange(8), limit=1, cross_limit=1, nodes=nodes)
                 self.assertLess(plan.imbalance_ratios[0, 2], plan.imbalance_ratios[0, 0])
 
+    def test_incremental_swaps_use_weighted_rank_risk(self):
+        current = np.array([[0, 1], [2, 3]])
+        # With three quiet steps and one spike, grouping 0 with 2 gives a peak
+        # risk of 22 + 4*z, but p95 rises to 1.40 and vetoes that swap.
+        # Grouping 0 with 3 cancels the fluctuations and keeps the peak at 25.
+        for quiet_steps, spike_scale, quantile, expected in (
+            (3, 1, 0.75, 1.35),
+            (3, 1, 0.95, 1.25),
+            (2, 1, 0.72, 1.25),  # Sample std gives 25.36, population std only 24.86.
+            (3, 2, 0.75, 1.25),  # Scaling one bin changes risk even though its load ratios stay the same.
+        ):
+            with self.subTest(quiet_steps=quiet_steps, spike_scale=spike_scale, quantile=quantile):
+                counts = np.array([quiet_steps, 1])
+                sums = np.array([[16, 11, 4, 9], [20, 7, 8, 5]]) * np.array([[quiet_steps], [spike_scale]])
+                plan, _ = self._plan(current, sums, counts=counts, load_risk_quantile=quantile)
+                np.testing.assert_allclose(plan.imbalance_ratios[0], [1.35, 1.35, expected, expected])
+
+    def test_incremental_swap_scores_each_rank_before_taking_the_maximum(self):
+        current = np.array([[0, 1], [2, 3]])
+        # Grouping 0 with 2 alternates rank loads between 24 and 16.
+        # Each rank's risk is 20 + z * sqrt(32), even though the peak stays
+        # at 24. At the higher quantile, grouping 0 with 3 wins at a steady 26.
+        loads = [[19, 9, 5, 7], [15, 13, 1, 11]]
+        for quantile, expected in ((0.75, 1.2), (0.95, 1.3)):
+            with self.subTest(quantile=quantile):
+                plan, _ = self._plan(current, loads, load_risk_quantile=quantile)
+                np.testing.assert_allclose(plan.imbalance_ratios[0], [1.4, 1.4, expected, expected])
+
+    def test_incremental_replica_choice_uses_rank_risk(self):
+        current = np.array([[0, 1], [0, 2]])
+        # Retiring a copy of 0 lets us split either 2 or 1. Splitting 2 gives
+        # peak risk 4.25 + z * 1.061. Splitting 1 keeps the busiest rank at 5.5.
+        for quantile, split in ((0.75, 2), (0.95, 1)):
+            with self.subTest(quantile=quantile):
+                plan, _ = self._plan(current, [[2, 1, 5], [2, 3, 4]], load_risk_quantile=quantile)
+                counts = np.bincount(plan.rank_expert_ids.ravel())
+                self.assertEqual(counts[split], 2)
+                self.assertEqual(counts[0], 1)
+
+    def test_incremental_risk_handles_empty_bins(self):
+        current = np.array([[0, 1], [2, 3]])
+        # Two idle steps count as balanced. The active step goes from 1.4 to 1.
+        with np.errstate(divide="raise", invalid="raise"):
+            plan, _ = self._plan(current, [[0, 0, 0, 0], [4, 3, 2, 1]], counts=np.array([2, 1]))
+        np.testing.assert_allclose(plan.imbalance_ratios[0], [(2 + 1.4) / 3, 1.4, 1.0, 1.0])
+
     def test_retry_unprofitable_pair_when_neither_pair_can_move(self):
         current = np.arange(8).reshape(4, 2)
         loads = np.array([5, 0, 5, 1, 9, 2, 2, 2])
@@ -138,14 +184,14 @@ class TestStairBoundedPlanning(unittest.TestCase):
     def test_full_width_stops_only_after_an_accepted_plan_meets_the_target(self):
         current = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [6, 7, 8]])
         loads = np.array([[78, 12, 5, 30, 46, 45, 40, 27, 16], [45, 15, 27, 33, 29, 47, 44, 16, 36]])
-        spiky = np.array([[14, 20, 32, 29, 21, 29, 30, 42, 38], [23, 40, 6, 6, 30, 5, 34, 17, 44]])
+        spiky = np.array([[14, 20, 32, 29, 21, 29, 30, 42, 38], [23, 40, 6, 6, 30, 5, 38, 17, 44]])
         for samples, counts, threshold, attempts, expected in (
-            # The first LPT attempt exceeds rank 0's send budget. Exchanges alone meet the first two targets.
-            (loads, [1, 1], 0.88, 1, 1.10679),
-            (loads, [1, 1], 0.90, 1, 1.10679),
+            # The first LPT attempt exceeds rank 0's send budget. Exchanges alone reach 0.892 balance.
+            (loads, [1, 1], 0.88, 1, 1.12073),
+            (loads, [1, 1], 0.90, 3, 1.09708),
             (loads, [1, 1], 0.91, 3, 1.09708),
             (loads, [1, 1], 0.94, 12, 1.09039),  # Exhaust the beam.
-            (spiky, [9, 1], 0.85, 4, 1.09268),  # Earlier candidates improve the mean but regress p95.
+            (spiky, [9, 1], 0.85, 3, 1.09014),  # Earlier candidates improve the mean but regress p95.
         ):
             config = StairConfig(
                 rank_transfer_limit=3, absolute_balance_threshold=threshold, replica_search_beam_size=12
