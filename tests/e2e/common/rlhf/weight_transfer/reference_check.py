@@ -93,7 +93,6 @@ def live_update_serve_args(
             port=port,
             gpu_memory_utilization=gpu_memory_utilization,
             tensor_parallel_size=tensor_parallel_size,
-            max_model_len=case.max_model_len,
         ),
     ]
 
@@ -121,7 +120,6 @@ def reference_serve_args(
             port=port,
             gpu_memory_utilization=gpu_memory_utilization,
             tensor_parallel_size=tensor_parallel_size,
-            max_model_len=case.max_model_len,
         ),
     ]
 

@@ -73,8 +73,6 @@ class WeightUpdateModelCase:
     # Enumerate checkpoint shapes without importing training kernels.
     checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
 
-    max_model_len: int = 1024
-
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
         # worker shares the engine core's ``VllmConfig``, and ``EngineCoreProc``
@@ -408,6 +406,7 @@ KIMI_K3_CASE = WeightUpdateModelCase(
 
 
 _KIMI_K31_MODEL = "moonshotai/Kimi-K3.1-Pro"
+_KIMI_K31_INDEX_TOPK = 512
 KIMI_K31_CASE = replace(
     KIMI_K3_CASE,
     id="kimi-k3.1-pro-kda-dsa",
@@ -415,11 +414,14 @@ KIMI_K31_CASE = replace(
     checkpoint_name_map=language_model_checkpoint_name,
     hf_overrides={
         "quantization_config": None,
+        # Both configs copy index_topk from dsa_config before HF overrides are applied.
+        "index_topk": _KIMI_K31_INDEX_TOPK,
         "text_config": {
             **KIMI_K3_CASE.hf_overrides["text_config"],
+            "index_topk": _KIMI_K31_INDEX_TOPK,
             "dsa_config": {
                 "dsa_layers": [4],
-                "index_topk": 2048,
+                "index_topk": _KIMI_K31_INDEX_TOPK,
                 "index_head_dim": 128,
                 "index_num_heads": 32,
                 "index_rope_dim": 0,
@@ -429,9 +431,8 @@ KIMI_K31_CASE = replace(
             },
         },
     },
-    # Exceed the DSA indexer's 2048-token selection budget.
-    prompts=(*KIMI_K3_CASE.prompts, tuple(range(1000, 1000 + 2112))),
-    max_model_len=2304,
+    # Exercise DSA selection with 64 more tokens than the indexer can keep.
+    prompts=(*KIMI_K3_CASE.prompts, tuple(range(1000, 1000 + _KIMI_K31_INDEX_TOPK + 64))),
     extra_server_args=(
         *KIMI_K3_CASE.extra_server_args,
         "--language-model-only",
