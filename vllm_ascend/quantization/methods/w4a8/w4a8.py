@@ -22,10 +22,11 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -44,12 +45,45 @@ from vllm_ascend.utils import (
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 
+ACL_FORMAT_ND = 2
 ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 _MODELSLIM_SCALE_BIAS_PARTITIONS = 16
 _INT4_VALUES_PER_BYTE = 2
 _INT4_VALUES_PER_INT32 = 8
 _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
+
+
+def _can_use_small_m_gmm2(x, weight, scale, bias, per_token_scale, counts) -> bool:
+    """Check the packed tensor ABI without reading device-side routing values."""
+    if x.ndim != 2 or x.dtype != torch.int8 or weight.ndim != 3 or weight.dtype != torch.int32:
+        return False
+    rows, k = x.shape
+    experts, weight_k, packed_n = weight.shape
+    n = packed_n * _INT4_VALUES_PER_INT32
+    if not (0 < rows <= 32 and k == weight_k and k in (512, 1024)):
+        return False
+    if not (0 < experts <= 256 and experts % 4 == 0 and 0 < n <= 4096 and n % 256 == 0):
+        return False
+    if not (
+        scale.dtype == torch.int64
+        and scale.shape == (experts, 1, n)
+        and bias.dtype == torch.float32
+        and bias.shape == (experts, n)
+        and per_token_scale.dtype == torch.float32
+        and per_token_scale.shape == (rows,)
+        and counts.dtype == torch.int64
+        and counts.shape == (experts,)
+    ):
+        return False
+    if any(
+        t.device != x.device or not t.is_contiguous() or t.storage_offset()
+        for t in (x, weight, scale, bias, per_token_scale, counts)
+    ):
+        return False
+    return torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ and all(
+        torch_npu.get_npu_format(t) == ACL_FORMAT_ND for t in (x, scale, bias, per_token_scale, counts)
+    )
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -608,6 +642,23 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
+        # MC2 returns expert-major rows with a device-side count per local expert.
+        # Restrict the direct kernel to target graph capture. Replay needs no host reads.
+        if (
+            not self.use_expert_weight_list
+            and group_list_type == 1
+            and bias2 is not None
+            and hidden_states.shape[0] <= 32
+            and not torch.compiler.is_compiling()
+            and get_current_hardware_profile().supports(HardwareCapability.W4A8_SMALL_M_GMM2)
+            and hasattr(torch.ops._C_ascend, "w4a8_gmm2")
+            and torch.npu.is_current_stream_capturing()
+            and _EXTRA_CTX.moe_comm_type == MoECommType.MC2
+            and not _EXTRA_CTX.is_draft_model
+            and _can_use_small_m_gmm2(hidden_states, w2[0], w2_scale[0], bias2[0], act_out_scale, group_list)
+        ):
+            logger.info_once("Using small-M W4A8 GMM2 for MC2 graph capture.")
+            return torch.ops._C_ascend.w4a8_gmm2(hidden_states, w2[0], w2_scale[0], bias2[0], act_out_scale, group_list)
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w2,

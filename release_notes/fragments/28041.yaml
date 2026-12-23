@@ -1,0 +1,9 @@
+pr: 28041
+entries:
+  - category: performance
+    text: >-
+      Accelerated small-batch W4A8 MoE decoding on Ascend A3 with MC2 expert
+      parallelism and full decode graphs. On one A3 running Qwen4-35B-A3B
+      W4A8C8 with TP2, EP2 and three speculative tokens, median time per
+      output token fell by 4.8% at concurrency 1 with 1,024 input and 128
+      output tokens. No new configuration is required.

@@ -7,7 +7,11 @@ import torch
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.quantization.methods.w4a8 import w4a8
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
     AscendW4A8DynamicLinearMethod,
@@ -33,6 +37,111 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         )
         get_current_vllm_config.return_value = mock_vllm_config
         self.quant_method = AscendW4A8DynamicFusedMoEMethod()
+
+    def test_small_m_gmm2_dispatch(self):
+        """Only eligible target captures use the indexed kernel. All paths consume counts."""
+        e, k, n = 4, 512, 256
+        weight = torch.empty(e, k, n // 8, dtype=torch.int32)
+        layer = SimpleNamespace(
+            w13_weight=None,
+            w13_weight_scale=None,
+            w2_weight=weight,
+            w2_weight_scale=torch.empty(e, 1, n, dtype=torch.int64),
+            w2_scale_bias=torch.empty(e, n),
+            w13_weight_list=[],
+            w13_weight_scale_list=[],
+            w13_scale_bias_list=[],
+            w2_weight_list=list(weight.unbind()),
+            w2_weight_scale_list=list(torch.empty(e, 1, n, dtype=torch.int64).unbind()),
+            w2_scale_bias_list=list(torch.empty(e, n).unbind()),
+        )
+        inputs = SimpleNamespace(layer=layer, group_list=torch.tensor([0, 1, 1, 3]), group_list_type=0)
+        counts = torch.tensor([0, 1, 0, 2])
+        native = Mock(return_value=[torch.tensor(1)])
+        indexed = Mock(return_value=torch.tensor(2))
+        for case in (
+            "target",
+            "draft",
+            "eager",
+            "allgather",
+            "wrong_soc",
+            "large",
+            "plain_weight",
+            "old_build",
+            "missing_bias",
+            "expert_list",
+            "compiling",
+        ):
+            rows = 33 if case == "large" else 8
+            context = SimpleNamespace(
+                moe_comm_type=MoECommType.ALLGATHER if case == "allgather" else MoECommType.MC2,
+                is_draft_model=case == "draft",
+            )
+            device = AscendDeviceType.A2 if case == "wrong_soc" else AscendDeviceType.A3
+            ops = SimpleNamespace() if case == "old_build" else SimpleNamespace(w4a8_gmm2=indexed)
+            layer.w2_scale_bias = None if case == "missing_bias" else torch.empty(e, n)
+            with (
+                self.subTest(case=case),
+                patch.object(self.quant_method, "use_expert_weight_list", case == "expert_list"),
+                patch.object(torch.compiler, "is_compiling", return_value=case == "compiling"),
+                patch.object(w4a8, "_EXTRA_CTX", context),
+                patch.object(w4a8, "get_current_hardware_profile", return_value=get_hardware_profile(device)),
+                patch.object(torch.ops, "_C_ascend", ops),
+                patch.object(
+                    torch,
+                    "npu",
+                    SimpleNamespace(is_current_stream_capturing=lambda case=case: case != "eager"),
+                    create=True,
+                ),
+                patch.object(
+                    w4a8,
+                    "torch_npu",
+                    SimpleNamespace(
+                        get_npu_format=lambda t, case=case: 29 if t is weight and case != "plain_weight" else 2,
+                        npu_grouped_matmul=native,
+                    ),
+                ),
+            ):
+                actual = self.quant_method.apply_gmm2(inputs, torch.empty(rows, k, dtype=torch.int8), torch.ones(rows))
+                self.assertEqual(actual.item(), 2 if case == "target" else 1)
+                if case == "target":
+                    self.assertIs(indexed.call_args.args[1], weight)
+                    torch.testing.assert_close(indexed.call_args.args[-1], counts)
+                else:
+                    torch.testing.assert_close(native.call_args.kwargs["group_list"], counts)
+                    self.assertEqual(native.call_args.kwargs["group_list_type"], 1)
+                    if case == "expert_list":
+                        self.assertEqual(len(native.call_args.kwargs["weight"]), e)
+
+    def test_small_m_gmm2_rejects_unsupported_layouts(self):
+        x = torch.empty(32, 512, dtype=torch.int8)
+        weight = torch.empty(8, 512, 32, dtype=torch.int32)
+        inputs = [
+            x,
+            weight,
+            torch.empty(8, 1, 256, dtype=torch.int64),
+            torch.empty(8, 256),
+            torch.empty(32),
+            torch.zeros(8, dtype=torch.long),
+        ]
+        with patch.object(
+            w4a8.torch_npu, "get_npu_format", side_effect=lambda t: 29 if t is weight else 2, create=True
+        ):
+            self.assertTrue(w4a8._can_use_small_m_gmm2(*inputs))
+            for slot, invalid in [
+                (0, x[:0]),
+                (0, x[:, :256]),
+                (1, weight[:, :, :31]),
+                (2, inputs[2].squeeze(1)),
+                (3, inputs[3].half()),
+                (4, torch.empty(64)[::2]),
+                (5, inputs[5].int()),
+                (5, torch.zeros(9, dtype=torch.long)[1:]),
+            ]:
+                with self.subTest(slot=slot, shape=invalid.shape, dtype=invalid.dtype):
+                    args = inputs.copy()
+                    args[slot] = invalid
+                    self.assertFalse(w4a8._can_use_small_m_gmm2(*args))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
