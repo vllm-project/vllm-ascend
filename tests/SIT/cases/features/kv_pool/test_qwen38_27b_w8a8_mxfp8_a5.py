@@ -4,7 +4,7 @@
 
 The e2e case covers the non-layerwise, non-speculative baseline. This nightly
 file stacks the pool with the features it does not cover: the layerwise data
-plane and qwen3_5_mtp speculative decoding.
+plane and MTP speculative decoding.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ BOUNDARY_PROMPT_HEADROOM = 16
 BOUNDARY_OUTPUT_TOKENS = 64
 BOUNDARY_OUTPUT_STEP = 8
 CASE_PREFIX = "a5_qwen38_w8a8_mxfp8_mooncake"
-MTP_CONFIG = {"method": "qwen3_5_mtp", "num_speculative_tokens": 3}
+MTP_CONFIG = {"method": "mtp", "num_speculative_tokens": 3}
 THROUGHPUT_RATIO = {"layerwise": 0.95, "mtp": 0.85}
 
 
@@ -201,7 +201,7 @@ def _run_case(variant: str) -> None:
     deploy="pd_mix",
     hardware="A5",
     quantization="W8A8",
-    graph_mode="full_decode_only",
+    graph_mode="piecewise",
 )
 @patch.dict(
     os.environ,
