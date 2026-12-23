@@ -81,6 +81,7 @@ templates:
       - ${PORT_START}
       - --served-model-name
       - "dsv41"
+      - ${MODEL}
       - --data-parallel-size
       - ${DP_SIZE}
       - --data-parallel-size-local
@@ -146,6 +147,7 @@ templates:
       - ${PORT_START}
       - --served-model-name
       - "dsv41"
+      - ${MODEL}
       - --data-parallel-size
       - ${DP_SIZE}
       - --data-parallel-size-local
