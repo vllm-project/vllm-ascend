@@ -79,16 +79,6 @@ class _BoundaryKernel(AscendTileLangJitKernel[tuple]):
     def __call__(self, key):
         return (key,), key[1:]
 
-    def executable(self, key):
-        # Lazy TileLang factories return an executor. Reuse it across layers and requests.
-        executor = self._compiled_cache.get(key)
-        if executor is None:
-            executor = self(key)
-            self._compiled_cache[key] = executor
-        else:
-            self._check_device()
-        return executor
-
 
 @cache
 def _device_kernel(device: torch.device):
@@ -206,8 +196,8 @@ def _hc_boundary(
     tiling = next(t for t in _TILINGS if rows <= t.max_rows)
     project, finish = _keys(tiling, iterations, rms_eps, hc_eps, norm_eps, apply_norm)
     partial = x.new_empty((rows, tiling.parts, _PADDED_COEFFICIENTS), dtype=torch.float32)
-    project_kernel = kernels.executable(project)
-    finish_kernel = kernels.executable(finish)
+    project_kernel = kernels(project)
+    finish_kernel = kernels(finish)
     project_kernel(x, residual, post.squeeze(-1), comb, weight, updated, partial)
     finish_kernel(updated, partial, scale, base, gamma, new_post.squeeze(-1), new_comb, y)
     return updated, new_post, new_comb, y

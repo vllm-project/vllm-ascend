@@ -124,7 +124,7 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
     monkeypatch.setattr(torch.npu, "current_device", lambda: None)
     monkeypatch.setattr(hc, "supports_boundary", lambda *args: True)
     project, finish = Mock(), Mock()
-    kernel.executable.side_effect = [project, finish]
+    kernel.side_effect = [project, finish]
     with torch.device("meta"):
         x = torch.empty(rows, 4096, dtype=torch.bfloat16)
         residual = torch.empty(rows, 4, 4096, dtype=torch.bfloat16)
@@ -139,7 +139,7 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
     partial = project.call_args.args[-1]
     assert partial is finish.call_args.args[1]
     assert partial.shape == (rows, parts, 32) and partial.dtype == torch.float32
-    for call in kernel.executable.call_args_list:
+    for call in kernel.call_args_list:
         key = call.args[0]
         assert key in warmed
         assert key[2:4] == partial.shape[1:]

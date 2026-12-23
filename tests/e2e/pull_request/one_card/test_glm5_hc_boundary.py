@@ -86,7 +86,7 @@ def test_glm5_hc_boundary_graph(rows, apply_norm, expected_backend):
     use_tilelang = expected_backend == "tilelang"
     kernel = hc._device_kernel(x.device)
     with (
-        patch.object(kernel, "executable", wraps=kernel.executable) as lookup,
+        patch.object(kernel, "kernel", wraps=kernel.kernel) as lookup,
         patch.object(torch.ops._C_ascend, "npu_hc_post", wraps=torch.ops._C_ascend.npu_hc_post) as native,
     ):
         eager = run()

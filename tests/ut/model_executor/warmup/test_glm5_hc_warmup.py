@@ -39,13 +39,20 @@ def test_hc_warmup_survives_pruning_and_covers_graph_capture(monkeypatch, dense_
     for tiling in hc._TILINGS:
         for apply_norm in (True, False) if dense_quant else (True,):
             for key in hc._keys(tiling, 20, 1e-5, 1e-6, 1e-5, apply_norm):
-                handle = kernel.executable(key)
-                assert kernel.executable(key) is handle
-    assert jit.call_count == num_keys
+                handle = kernel(key)
+                assert kernel(key) is handle
+    assert handle is jit._kernel_cache[key[1:]]
     monkeypatch.setattr(torch.npu, "current_device", lambda: 1)
     with pytest.raises(RuntimeError, match="each NPU worker device"):
-        kernel.executable(key)
+        kernel(key)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
     with pytest.raises(RuntimeError, match="not warmed"):
-        kernel.executable(("project", 4096, 256, 32, 64))
+        kernel(("project", 4096, 256, 32, 64))
     assert jit.compile.call_count == num_keys
+
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    kernel.compile(key)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    assert kernel(key) is jit._kernel_cache[key[1:]]
+    assert kernel(key) is not handle
+    assert jit.compile.call_count == num_keys + 1
