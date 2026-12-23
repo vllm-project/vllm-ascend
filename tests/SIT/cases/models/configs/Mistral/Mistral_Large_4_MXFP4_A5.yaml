@@ -12,7 +12,11 @@ test_cases:
       - "--tensor-parallel-size"
       - "8"
       - "--enable-expert-parallel"
-      - "--enable-prefix-caching"
+      - "--tokenizer-mode"
+      - "mistral"
+      - "--trust-remote-code"
+      - "--seed"
+      - "1024"
       - "--quantization"
       - "ascend"
       - "--config-format"
@@ -36,7 +40,7 @@ test_cases:
       - "--speculative-config"
       - '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":false}'
       - "--additional-config"
-      - '{"enable_flashcomm1":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true}'
+      - '{"enable_flashcomm1":false,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true}'
     benchmarks:
       acc_aime2026:
         case_type: accuracy
