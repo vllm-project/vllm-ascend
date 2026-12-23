@@ -259,6 +259,7 @@ def shard_gdn_heads_over_pcp(
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+        pcp_output_layer_name=prefix,
         head_parallel_group=head_parallel_group,
     )
 
@@ -585,12 +586,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        metadata = None
+        if pcp_group is not None and not self.out_proj.reduce_results:
+            metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
         use_combined_scatter = (
-            pcp_group is not None
-            and metadata is not None
-            and not self.out_proj.reduce_results
+            metadata is not None
+            and getattr(metadata, "pcp_scatter_idx", None) is not None
             and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
@@ -746,8 +748,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         else:
             out, _ = self.out_proj(core_attn_out)
-            if pcp_group is not None:
-                out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
         return out

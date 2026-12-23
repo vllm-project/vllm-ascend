@@ -36,7 +36,11 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
+from vllm_ascend.ops.recurrent_pcp import (
+    PCPRecurrentMetadataBuilderMixin,
+    finish_recurrent_pcp_output,
+    pcp_gather_tokens,
+)
 from vllm_ascend.ops.triton_ple import (
     ple_conv_decode,
     ple_conv_prefill,
@@ -347,7 +351,7 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 conv_weights=conv_weights.to(dtype=inputs.dtype),
             )
             if global_pcp:
-                conv_residual = pcp_scatter_tokens(conv_residual, pcp_size, self.prefix)
+                conv_residual = finish_recurrent_pcp_output(conv_residual, layer_attn_metadata, select_rows=True)
             if use_pcp:
                 residual.add_(conv_residual)
                 if outer_residual is not None:

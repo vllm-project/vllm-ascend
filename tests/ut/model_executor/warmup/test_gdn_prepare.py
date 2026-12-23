@@ -337,6 +337,7 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     parallel = model.vllm_config.parallel_config
     parallel.tensor_parallel_size = tp
     parallel.prefill_context_parallel_size = pcp
+    parallel.pcp_shard_decode_requests = True
     # Capture sizes, followed by PCP gathering, make the four-row tile reachable.
     model.vllm_config.compilation_config.cudagraph_capture_sizes = [8192]
     model.prefix = "model.layers.0.linear_attn"

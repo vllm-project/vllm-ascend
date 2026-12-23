@@ -521,9 +521,7 @@ def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_grou
     projection = head_parallel.HeadParallelRowLinear(16, 3, bias=False, params_dtype=torch.float32)
     projection.weight.weight_loader(projection.weight, torch.arange(48, dtype=torch.float32).reshape(3, 16))
     mapping = torch.tensor([0, 6, 1, 5, 2, 4, 3, 0])
-    context = SimpleNamespace(
-        padded_gather_idx=mapping, global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([True]))
-    )
+    context = SimpleNamespace(pcp_output_indices=mapping, pcp_needs_token_gather=True)
     x = torch.arange(14, dtype=torch.float32).view(1, 7, 1, 2)
     normalized = x[:, mapping] if indexed_norm else x
     norm = Mock(supports_token_indices=indexed_norm, return_value=normalized)
