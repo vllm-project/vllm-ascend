@@ -139,7 +139,8 @@ def _gdn_recoverssm_verify_kernel(
         bx = softplus_beta * x
         u = tl.exp(-tl.abs(bx))
         one_plus = 1.0 + u
-        log1p_u = tl.where(one_plus == 1.0, u, tl.log(one_plus) * (u / (one_plus - 1.0)))
+        denom = tl.where(one_plus == 1.0, 1.0, one_plus - 1.0)
+        log1p_u = tl.where(one_plus == 1.0, u, tl.log(one_plus) * (u / denom))
         softplus_x = tl.where(
             bx <= softplus_threshold,
             (tl.where(bx > 0.0, bx, 0.0) + log1p_u) / softplus_beta,

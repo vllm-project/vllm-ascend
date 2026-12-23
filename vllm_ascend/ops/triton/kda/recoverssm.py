@@ -62,10 +62,11 @@ def _kda_gate(
     exp_neg_abs = tl.exp(-tl.abs(gate_input))
     one_plus = 1.0 + exp_neg_abs
     tl.static_assert(one_plus.dtype == tl.float32)
+    denom = tl.where(one_plus == 1.0, 1.0, one_plus - 1.0)
     log1p_exp = tl.where(
         one_plus == 1.0,
         exp_neg_abs,
-        tl.log(one_plus) * (exp_neg_abs / (one_plus - 1.0)),
+        tl.log(one_plus) * (exp_neg_abs / denom),
     )
     softplus_gate = tl.where(
         gate_input > 20.0,

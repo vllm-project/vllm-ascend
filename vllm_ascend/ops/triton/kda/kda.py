@@ -1533,7 +1533,8 @@ def kda_gate_fwd_kernel(
             g_scaled = b_g if beta == 1.0 else b_g * beta
             u = tl.exp(-tl.abs(g_scaled))
             one_plus = 1.0 + u
-            log1p_u = tl.where(one_plus == 1.0, u, tl.log(one_plus) * (u / (one_plus - 1.0)))
+            denom = tl.where(one_plus == 1.0, 1.0, one_plus - 1.0)
+            log1p_u = tl.where(one_plus == 1.0, u, tl.log(one_plus) * (u / denom))
             sp_nonlin = tl.where(g_scaled > 0.0, g_scaled, 0.0) + log1p_u
             if beta != 1.0:
                 sp_nonlin = sp_nonlin * (1.0 / beta)

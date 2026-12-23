@@ -43,10 +43,11 @@ def _build_pool(
         SOFTPLUS_THRESHOLD: tl.constexpr = 20.0
         exp_neg_abs = tl.exp(-tl.abs(x))
         one_plus = 1.0 + exp_neg_abs
+        denom = tl.where(one_plus == 1.0, 1.0, one_plus - 1.0)
         log1p_exp = tl.where(
             one_plus == 1.0,
             exp_neg_abs,
-            tl.log(one_plus) * (exp_neg_abs / (one_plus - 1.0)),
+            tl.log(one_plus) * (exp_neg_abs / denom),
         )
         softplus = tl.where(
             x > SOFTPLUS_THRESHOLD,
