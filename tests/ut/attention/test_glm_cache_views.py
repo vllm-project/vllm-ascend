@@ -1422,6 +1422,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     pool_worker.use_recoverssm = False
     pool_worker.kv_cache_config = worker_config
     pool_worker.vllm_config = runtime
+    pool_worker.hf_config = runtime.model_config.hf_config
     pool_worker.use_kvpp = True
     pool_worker.kvpp_rank = kvpp_rank
     pool_worker.use_layerwise = True
