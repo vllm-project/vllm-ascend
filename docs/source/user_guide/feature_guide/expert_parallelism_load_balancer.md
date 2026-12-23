@@ -132,6 +132,83 @@ Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
 omit it or set it to `stair` to run STAIR.
 
+### Online cross-layer placement
+
+For Model Runner V2, add these options to an expert-parallel deployment with
+checkpoint weights and compatible W4A8 or W8A8 operator lists.
+
+```bash
+--enforce-eager --enable-expert-parallel --enable-eplb \
+--eplb-config '{"policy":"stair","communicator":"torch_gloo"}' \
+--additional-config '{"eplb_config":{"mode":"cross_layer"}}'
+```
+
+For full decode graph replay, replace `--enforce-eager` with
+`--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
+Before graph capture, each rank binds layer *i* to fixed shared slot
+*i* modulo the live slot count. Only one layer may activate each slot on that
+rank. The planner accounts for this restriction when choosing the budget and
+the donor. Weight transfers update the captured tensors in place. In addition
+to the receive buffer, graph mode reserves a rollback buffer per rank.
+Eager and graph deployments keep separate calibration results.
+
+Do not specify a replica count or a placement file. This mode requires a single
+pipeline stage, fixed EP membership, and no speculative decoding or mixed
+placement. It leaves the default dynamic and static modes unchanged.
+
+On a cold start, each rank reserves one live replica slot across all MoE layers
+plus a staging buffer before KV profiling. Graph mode also reserves the rollback buffer. Each layer can use at most one
+extra slot on a given rank. Unused suffixes reference existing weights and
+receive no tokens. Primary partitions stay equal.
+
+To calibrate, send representative requests after startup. The first two
+nonempty global load windows provide the samples. The planner scores placements
+from each window on the other, discards sizes that regress against one slot
+in either direction, and takes the smallest size within 1% of the best
+worst-case sum of layer peaks. This estimate assumes equal traffic across
+copies. It does not predict latency. The search considers one replica per
+distinct layer, bounded by the rounded-up layer count per EP rank.
+
+Rank zero writes a configuration fingerprint and slot count under
+`$VLLM_CACHE_ROOT/vllm_ascend/cross_layer/`. Keep the cache across restarts
+and separate cache roots for services with different traffic. The next
+matching startup broadcasts the count before KV profiling. Missing or invalid
+entries use one slot. If any rank runs out of memory allocating optional
+slots, all ranks revert to one. A running service keeps its pool size fixed
+and updates the assignment. Short runs with fewer than two nonempty windows
+do not update the cache.
+
+Each update uses STAIR's global load samples. The planner estimates the
+reduction in peak rank load assuming equal traffic across copies. It charges
+for retiring a replica and can replace a cold expert in the same layer.
+A move needs a net improvement above 1% of the target layer's peak.
+On the first useful update, ranks can fill empty slots in parallel. Each
+rank can send or receive once and each layer can gain at most one copy in
+that update. The group commits or rolls back the entire batch. Subsequent
+intervals move at most one replica. Primary experts stay in place by default.
+
+To allow online exchanges of primary experts, replace the additional
+configuration in the example with the following option.
+
+```bash
+--additional-config '{"eplb_config":{"mode":"cross_layer","allow_primary_migration":true}}'
+```
+
+After the initial replica fill, or when no replica can improve an empty
+pool, the planner can exchange two primary experts in the same layer across
+EP ranks. It preserves each rank's primary count and all existing replicas.
+An exchange transfers two experts, so its predicted peak reduction must
+exceed both 1% of the layer peak and twice the best net replica gain.
+Ties favor a replica. Each interval executes at most one exchange, on its own.
+The controller updates weights in place and uses a separate calibration
+cache for this mode. Eager execution reserves one extra expert-sized rollback
+buffer per rank. Graph execution reuses the existing rollback buffer.
+
+Weight transfer uses Gloo CPU staging between forwards. This blocks serving
+and can outweigh the balancing benefit. All ranks vote before accepting the
+new assignment. A rejected publication restores the previous mapping and
+weight contents and references. A broken process group requires a restart.
+
 ### Static Deployment Import
 
 `eplb_config.mode="static"` loads expert weights directly into the physical
