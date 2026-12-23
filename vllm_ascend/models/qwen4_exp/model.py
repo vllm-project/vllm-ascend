@@ -26,6 +26,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -411,6 +412,11 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        embed_tokens = self.model.embed_tokens
+        if not isinstance(embed_tokens, PPMissingLayer):
+            embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
+
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
@@ -475,6 +481,11 @@ class AscendQwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        embed_tokens = self.language_model.model.embed_tokens
+        if not isinstance(embed_tokens, PPMissingLayer):
+            embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
