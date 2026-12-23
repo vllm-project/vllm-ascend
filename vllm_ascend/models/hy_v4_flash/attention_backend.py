@@ -263,7 +263,12 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                     return value
                 out[:num_tokens].copy_(value)
                 return out
-        query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        if q_pe is None:
+            # SWA Prolog already packed the absorbed query and rotated suffix.
+            assert full_graph and q_nope.shape[-1] == layer.latent_dim + layer.rope_dim
+            query, wv = q_nope[:num_tokens], layer._decode_value_projection
+        else:
+            query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if full_graph:
             _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
             return out

@@ -1234,9 +1234,11 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and hidden_states.dtype == torch.bfloat16
             and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
         ):
-            from .quant_mla_prolog import project
+            from .quant_mla_prolog import project, prolog_factors
 
-            q_nope, q_pe, kv_c, k_pe = project(self, hidden_states)
+            q_nope, q_pe, kv_c, k_pe = project(
+                self, hidden_states, prolog_factors(self.rotary_emb, hidden_states, positions)
+            )
             q_c = None
             logger.info_once("HY4 quant prolog active")
             q = q_nope
@@ -1269,17 +1271,20 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
                 q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
             kv_c = self.kv_a_layernorm(kv_c)
-        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
+        if q_pe is not None:
+            from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
 
-        rotary_inputs = (
-            pack_decode_rotary_inputs(q_pe, k_pe)
-            if getattr(self, "decode_data_fusions", False) and graph_decode and torch.npu.is_current_stream_capturing()
-            else None
-        )
-        if rotary_inputs is None:
-            rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
-        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
-        q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
+            rotary_inputs = (
+                pack_decode_rotary_inputs(q_pe, k_pe)
+                if getattr(self, "decode_data_fusions", False)
+                and graph_decode
+                and torch.npu.is_current_stream_capturing()
+                else None
+            )
+            if rotary_inputs is None:
+                rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
+            q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
+            q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
         out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)

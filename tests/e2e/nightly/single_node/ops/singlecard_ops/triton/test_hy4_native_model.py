@@ -291,3 +291,39 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
             expected_rows = dequantize_c8_rows(packed).bfloat16()[0]
             dst = first_page * ring_page + history % (layer.flashmla_ring_pages * ring_page)
             assert torch.equal(layer.flashmla_cache.view(-1, 576)[dst].cpu(), expected_rows.cpu())
+
+
+@pytest.mark.parametrize("rows", [1, 17, 48])
+@torch.inference_mode()
+def test_swa_prolog_mrope_layout(rows):
+    from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import gather_mrope_factors, mrope_channel_bits
+    from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_prolog_qk
+
+    # Include a non-contiguous position view, negative indexing and a partial tile.
+    gen = torch.Generator().manual_seed(42)
+    cache = torch.randn(128, 64, generator=gen, dtype=torch.bfloat16)
+    positions = torch.randint(-128, 128, (3, rows + 3), generator=gen)
+    positions[0, 0] = -1
+    device_positions = positions.npu()[:, :rows]
+    channels = torch.arange(32)
+    axes = torch.where(channels < 30, channels % 3, 0)
+    selected = positions[axes, :rows].T
+    ref = (cache[selected, channels], cache[selected, channels + 32])
+    for prolog in (False, True):
+        factors = gather_mrope_factors(cache.npu(), device_positions, mrope_channel_bits((12, 10, 10)), prolog=prolog)
+        for actual, expected in zip(factors, ref, strict=True):
+            if prolog:
+                expected = expected.repeat(1, 2)
+            else:
+                expected = expected.repeat_interleave(2, dim=-1).view(1, rows, 1, 64)
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    q = torch.randn(rows, 64, 576, generator=gen, dtype=torch.bfloat16)
+    kv = torch.randn(rows, 576, generator=gen, dtype=torch.bfloat16)
+    query, key = pack_prolog_qk(q.npu(), kv.npu())
+
+    def interleave(x):
+        return x[..., 512:].unflatten(-1, (2, 32)).transpose(-1, -2).flatten(-2)
+
+    torch.testing.assert_close(query.cpu(), torch.cat((q[..., :512], interleave(q)), -1), rtol=0, atol=0)
+    torch.testing.assert_close(key.cpu(), interleave(kv), rtol=0, atol=0)
