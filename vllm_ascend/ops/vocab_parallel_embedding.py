@@ -16,8 +16,10 @@
 #
 
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
+from math import lcm
 
 import torch
 import torch.distributed as dist
@@ -27,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -84,11 +87,18 @@ class VocabParallelMode(Enum):
 
 @dataclass(frozen=True)
 class VocabParallelPlan:
+    """Where this module's vocabulary shards live, and the groups that complete them.
+
+    ``token_exchange_group`` routes token rows; ``output_reduce_group`` sums the other
+    TP columns' embedding contributions; ``output_gather_group`` gathers their logits.
+    """
+
     mode: VocabParallelMode
     shard_rank: int
     shard_world_size: int
     token_exchange_group: GroupCoordinator | None = None
     output_reduce_group: GroupCoordinator | None = None
+    output_gather_group: GroupCoordinator | None = None
 
 
 def _resolve_vocab_parallel_plan(
@@ -134,21 +144,43 @@ def _resolve_vocab_parallel_plan(
             output_reduce_group=None if is_lm_head else tp_group,
         )
 
-    if is_lm_head and lmhead_tp_enable():
-        group = get_lmhead_tp_group()
-        return VocabParallelPlan(
-            VocabParallelMode.FINE_GRAINED,
-            group.rank_in_group,
-            group.world_size,
-        )
-
     if is_token_embedding and embedding_tp_enable():
         group = get_embed_tp_group()
+        shard_rank = group.rank_in_group
+        shard_world_size = group.world_size
+        # TP outer, fine-grained inner (rank = tp_rank * P + fg_rank).
+        # output_reduce_group all-reduces the other TP columns' contributions.
+        tp_group = get_tp_group()
+        output_reduce_group = None
+        if tp_group.world_size > 1:
+            shard_rank = tp_group.rank_in_group * shard_world_size + shard_rank
+            shard_world_size *= tp_group.world_size
+            output_reduce_group = tp_group
         return VocabParallelPlan(
             VocabParallelMode.FINE_GRAINED,
-            group.rank_in_group,
-            group.world_size,
+            shard_rank,
+            shard_world_size,
             token_exchange_group=group,
+            output_reduce_group=output_reduce_group,
+        )
+
+    if is_lm_head and lmhead_tp_enable():
+        group = get_lmhead_tp_group()
+        shard_rank = group.rank_in_group
+        shard_world_size = group.world_size
+        # TP outer, fine-grained inner (rank = tp_rank * P + fg_rank).
+        # output_gather_group all-gathers the other TP columns' shards.
+        tp_group = get_tp_group()
+        output_gather_group = None
+        if tp_group.world_size > 1:
+            shard_rank = tp_group.rank_in_group * shard_world_size + shard_rank
+            shard_world_size *= tp_group.world_size
+            output_gather_group = tp_group
+        return VocabParallelPlan(
+            VocabParallelMode.FINE_GRAINED,
+            shard_rank,
+            shard_world_size,
+            output_gather_group=output_gather_group,
         )
 
     tp_group = get_tp_group()
@@ -178,6 +210,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
         nn.Module.__init__(self)
         self.disable_tp = disable_tp
@@ -191,8 +224,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.parallel_mode = plan.mode
         self.token_exchange_group = plan.token_exchange_group
         self.output_reduce_group = plan.output_reduce_group
-        # tp_rank/tp_size describe the logical weight layout. For PCP_X_TP that
-        # layout spans two real communication groups rather than one TP group.
+        self.output_gather_group = plan.output_gather_group
+        # tp_rank/tp_size index the vocabulary shard grid: one process group normally, or
+        # the product of TP with an inner axis (fine-grained or PCP) when both are sharded.
         self.tp_rank = plan.shard_rank
         self.tp_size = plan.shard_world_size
 
@@ -203,7 +237,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             )
 
         self.num_embeddings = num_embeddings
-        self.padding_size = padding_size
+        # Pad to a multiple of the shard count (P*T when composed).
+        self.padding_size = lcm(padding_size, self.tp_size)
         self.org_vocab_size = org_num_embeddings or num_embeddings
         num_added_embeddings = num_embeddings - self.org_vocab_size
         self.org_vocab_size_padded = pad_vocab_size(self.org_vocab_size, self.padding_size)
@@ -221,8 +256,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
-        quant_method = None
-        if quant_config is not None:
+        if quant_method is None and quant_config is not None:
             quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
             quant_method = UnquantizedEmbeddingMethod()
@@ -254,6 +288,11 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.shard_indices.added_vocab_end_index - self.shard_indices.added_vocab_start_index
         )
 
+        self.input_size = self.input_size_per_partition = self.embedding_dim
+        self.output_size = self.num_embeddings_padded
+        self.output_size_per_partition = self.num_embeddings_per_partition
+        self.output_partition_sizes = [self.num_embeddings_per_partition]
+        self.prefix = prefix
         self.quant_method.create_weights(
             self,
             self.embedding_dim,
@@ -375,7 +414,12 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.shard_indices.added_vocab_end_index,
         )
         output_parallel = self.quant_method.embedding(self, masked_input.long())
-        output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+        torch.where(
+            input_mask.unsqueeze(-1),
+            output_parallel.new_zeros(()),
+            output_parallel,
+            out=output_parallel,
+        )
         reduce_scatter_output = exchange_group.reduce_scatter(output_parallel, dim=0)
 
         # Preserve the caller's row count. In MM preparation this removes
@@ -383,8 +427,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         output = reduce_scatter_output[:num_tokens].view(num_tokens, self.embedding_dim)
         reduce_group = self.output_reduce_group
         if reduce_group is not None and reduce_group.world_size > 1:
-            # PCP reduce-scatter reconstructs the TP-local contribution. This
-            # reduction completes the vocabulary result across TP shards.
+            # The reduce-scatter covers this TP column only; add the rest.
             output = torch.ops.vllm.all_reduce(output, reduce_group.unique_name)
         return output
 
@@ -434,6 +477,7 @@ class AscendParallelLMHead(ParallelLMHead):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
         AscendVocabParallelEmbedding.__init__(
             self,
@@ -445,6 +489,7 @@ class AscendParallelLMHead(ParallelLMHead):
             quant_config,
             prefix,
             disable_tp=disable_tp,
+            quant_method=quant_method,
         )
         self.quant_config = quant_config
         if bias:
@@ -458,6 +503,24 @@ class AscendParallelLMHead(ParallelLMHead):
             )
         else:
             self.register_parameter("bias", None)
+
+
+def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
+    """Report whether the shared vocabulary modules need aligned draft rows."""
+    exchange_group = getattr(embedding, "token_exchange_group", None)
+    return (getattr(lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and lm_head.tp_size > 1) or (
+        exchange_group is not None and exchange_group.world_size > 1
+    )
+
+
+def supports_draft_vocab_dp_graph(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
+    """Check vocab communication for a TP-local draft graph across DP replicas."""
+    if lm_head.tp_size > 1 and getattr(lm_head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
+        return False
+    if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:
+        return False
+    reduce_group = getattr(embedding, "output_reduce_group", None)
+    return reduce_group is None or reduce_group.world_size <= 1
 
 
 def lmhead_all_to_all(
@@ -508,19 +571,28 @@ def gather_lm_head_hidden_states(hidden_states: torch.Tensor, capacity: int | No
     return get_lmhead_tp_group().all_gather(hidden_states, dim=0)
 
 
-def gather_lm_head_outputs(output: torch.Tensor, parallel_mode: VocabParallelMode) -> torch.Tensor:
+def gather_lm_head_outputs(
+    output: torch.Tensor,
+    parallel_mode: VocabParallelMode,
+    output_gather_group: GroupCoordinator | None = None,
+) -> torch.Tensor:
     """Exchange dense logits or candidates, keeping any trailing score/ID pairs intact.
 
     Dim 0 contains token rows and dim 1 vocabulary entries or candidates.
     Fine-grained TP routes rows to their DP owner; PCP/standard TP joins
-    vocabulary shards for identical rows. This helper does not select TopK.
+    vocabulary shards for identical rows. ``output_gather_group`` completes a
+    composed fine-grained exchange over the other TP columns. This helper does
+    not select TopK.
     """
     if parallel_mode is VocabParallelMode.FINE_GRAINED:
         group = get_lmhead_tp_group()
         exchanged = lmhead_all_to_all(output.flatten(1), group)
-        return exchanged.reshape(
+        output = exchanged.reshape(
             output.shape[0] // group.world_size, output.shape[1] * group.world_size, *output.shape[2:]
         )
+        if output_gather_group is not None and output_gather_group.world_size > 1:
+            output = output_gather_group.all_gather(output.contiguous(), dim=1 - output.ndim)
+        return output
     # Use the same vocabulary/candidate axis for [rows, vocab] logits and
     # [rows, candidates, 2] packed score/ID tensors.
     dim = 1 - output.ndim
@@ -535,11 +607,39 @@ def gather_lm_head_outputs(output: torch.Tensor, parallel_mode: VocabParallelMod
     return output
 
 
+def project_fp32_lm_head(
+    lm_head: ParallelLMHead,
+    hidden_states: torch.Tensor,
+    head_dtype: torch.dtype | None,
+) -> torch.Tensor | None:
+    """Project a BF16 vocabulary shard into FP32 without casting the weight."""
+    weight = lm_head.weight
+    if (
+        head_dtype != torch.float32
+        or hidden_states.device.type != "npu"
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim < 2
+        or hidden_states.numel() == 0
+        or not isinstance(lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
+        or weight.dtype != torch.bfloat16
+        or weight.device != hidden_states.device
+        or not weight.is_contiguous()
+    ):
+        return None
+
+    flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    logits = torch.mm(flat, weight.t(), out_dtype=torch.float32)
+    return logits.reshape(*hidden_states.shape[:-1], -1)
+
+
 class AscendLogitsProcessor(LogitsProcessor):
     """
     Register LogitsProcessor as a custom op for Ascend.
     Added the feature of lmheadTP in pure dp scenario
     """
+
+    # A draft may share the head weights while owning its projection policy.
+    projection_hook: Callable[[ParallelLMHead, torch.Tensor, torch.dtype | None], torch.Tensor | None] | None = None
 
     def _apply_head(
         self,
@@ -547,6 +647,17 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        # A draft processor may project a local shard. Existing head-owned
+        # kernels expect the full vocabulary and only run with TP=1.
+        projection_hook = self.projection_hook
+        if projection_hook is None:
+            projection_hook = getattr(lm_head, "projection_hook", None)
+            if projection_hook is not None and lm_head.tp_size != 1:
+                projection_hook = None
+        if projection_hook is not None and embedding_bias is None:
+            logits = projection_hook(lm_head, hidden_states, self.head_dtype)
+            if logits is not None:
+                return logits
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(
@@ -591,8 +702,9 @@ class AscendLogitsProcessor(LogitsProcessor):
         # Gather hidden states from all devices in tensor parallel group
         gathered_hidden_states = gather_lm_head_hidden_states(hidden_states)
         logits = self._apply_head(lm_head, gathered_hidden_states, embedding_bias)
-        # Gather logits for tensor parallel
-        logits = gather_lm_head_outputs(logits, lm_head.parallel_mode)
+        # Gather logits for tensor parallel; a composed head also joins the other
+        # TP columns after the all-to-all, so that collective moves local rows only.
+        logits = gather_lm_head_outputs(logits, lm_head.parallel_mode, getattr(lm_head, "output_gather_group", None))
 
         # Remove paddings in vocab (if any)
         if logits is not None:

@@ -1,0 +1,12 @@
+pr: 24792
+entries:
+  - category: performance
+    text: >-
+      Reduced the host-side cost of restoring static C8_MXFP V-scale constants
+      on KV blocks recycled at step boundaries: the per-block fill loop is now
+      one indexed copy per cache entry, so the cost no longer grows with the
+      number of reclaimed blocks. With layerwise memcache DRAM KV pooling,
+      Qwen3.5-397B-A17B (W4A8C8) PD-disaggregated serving measured total token
+      throughput degradation versus the HBM prefix baseline improve from -16.3%
+      to -1.7% and TTFT degradation from +19% to +1.7% at 128k input tokens
+      with 160 concurrent-16 requests. No configuration changes are required.

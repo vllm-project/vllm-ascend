@@ -8,14 +8,17 @@
     - Greedy mode (`temperature == 0`): `sample = argmax_i x_i`.
     - Random mode (`temperature != 0`): `P(sample=i) = exp(x_i) / sum_j exp(x_j)`.
     - For numerical stability, each coarse block `b` uses `m_b = max_{i in b} x_i` and `S_b = sum_{i in b} exp(x_i - m_b)`. With `M = max_b m_b`, the global block mass is `W_b = S_b * exp(m_b - M)`.
-    - A stateless uniform draw `u(seed, pos)` defines `threshold = u * sum_b W_b`. The same threshold is propagated through coarse-block, fine-block, and token-level cumulative masses; no additional random draw is used.
+    - A stateless uniform draw keyed by the request seed and position defines `threshold = u * sum_b W_b`. Draft sampling also uses the cache column as the speculative step when provided, so a position revisited at a different step receives a fresh draw. The same threshold is propagated through coarse-block, fine-block, and token-level cumulative masses.
 - **Algorithm flow** (processed row by row, independently):
   1. Split each vocabulary row into 8192-element coarse blocks. Flatten `(token, coarse_block)` tasks and distribute them across at most the available Vector Cores.
   2. `_categorical_prepare_mass_kernel` loads each coarse block, optionally stores raw pre-temperature logits into `logits_cache`, applies temperature when requested, computes the block max/argmax, and computes probability masses. Each 8192-element block is further reduced into eight 1024-element fine-block masses.
   3. `_categorical_sample_kernel` processes token rows across at most the available Vector Cores. For random rows, it uses the prepared block masses to select one 8192-element coarse block, then uses the eight prepared fine-block masses to select one 1024-element fine block.
-  4. Reload only the selected 1024 logits, apply the same temperature rule, compute the token masses and cumulative sum, and return the token whose cumulative mass crosses the propagated threshold.
+  4. Reload only the selected 1024 logits, apply the same temperature rule, compute the token masses, and locate the threshold crossing hierarchically (eight 128-element sub-block masses, then a scan inside the selected sub-block) — a flat 1024-lane cumulative sum lowers to a slow serial chain on the Vector Core.
   5. For greedy rows, use the prepared block maxima/argmax metadata to return the global argmax.
-- **Supported modes**: Atlas A2, Atlas A3, and Ascend 950
+- **Fused single-kernel path** (Atlas A2 and Atlas A3 with `vocab_size <= 524288`): `_fused_sample_kernel` performs the prepare scan and the coarse/fine/token selection inside one kernel, using up to the available Vector Core count with grid-stride token processing. Batch size does not restrict fused dispatch. The per-token hierarchical stats (block max/argmax, fine-block masses) stay in registers instead of global workspaces, so a call costs one launch and one output allocation instead of two launches and six workspace allocations. `NUM_BLOCKS` is compile-time specialized per padded coarse-block count and bounded at 64 (64 × 8192 = 524288 vocabulary elements). A2/A3 inputs above this vocabulary bound take the two-kernel path. Ascend 950 (A5) always takes the two-kernel path because A5 hardware is unavailable for fused performance validation. The random stream keeps the exact `tl.rand(tl.randint(seed, pos), 1)`-once-per-token call order of the two-kernel path, so under the same seed both paths produce token-for-token identical output. Draft seed stepping mirrors the two-kernel path: the cache column is applied as the speculative step only when a logits cache is supplied.
+- **Supported modes**:
+    - Atlas A2 and Atlas A3: fused single-kernel path for `vocab_size <= 524288`; two-kernel path for larger vocabularies.
+    - Ascend 950 (A5): two-kernel path for all supported shapes. The fused path remains disabled pending A5 performance validation.
 
 ## Parameters
 

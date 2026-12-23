@@ -26,7 +26,11 @@ import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
@@ -35,6 +39,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
 
 if TYPE_CHECKING:
+    from vllm_ascend.attention.indexer import QLIMetadataConfig
     from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
 ACL_HOST_REG_MAPPED = 0x2
@@ -50,8 +55,71 @@ else:
     triton_q_rms = None  # type: ignore
 
 
+# Per-step log positions and per-head SSMax slope and bias.
+SSMaxInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
+    """Match upstream SSMaxScaling.forward, including rounding in the query dtype."""
+    log_positions, weight, bias = ssmax
+    scale = (
+        log_positions.to(query.dtype)[:, None, None] * weight.to(query.dtype)[:, None] + bias.to(query.dtype)[:, None]
+    )
+    return query * scale
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+
+    @staticmethod
+    def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
+        return None
+
+    @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
+
+    @staticmethod
+    def get_indexer_metadata_op():
+        raise NotImplementedError("This device does not use CANN V2 indexer metadata")
 
     @staticmethod
     def build_indexer_local_metadata(
@@ -108,15 +176,16 @@ class BaseDeviceAdaptor:
         cp_interleave: int,
         qli_metadata: torch.Tensor,
         topk: int = 2048,
+        initialize_outputs: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select owner-local causal candidates with the A3 QLI DCP kernel."""
+        """Return raw A3 candidates for packing with per-row local visible lengths."""
         if (
             not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
             or q_li.dtype != torch.int8
             or kv_cache.dtype != torch.int8
         ):
             raise NotImplementedError("DCP QLI requires A3 INT8 query and key caches")
-        indices, scores = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float16).contiguous(),
@@ -139,10 +208,8 @@ class BaseDeviceAdaptor:
             cp_kv_cache_interleave_size=cp_interleave,
             causal_seqlens_kv_global=global_seq_lens,
             return_value=1,
+            initialize_outputs=initialize_outputs,
         )
-        from vllm_ascend.ops.triton.sharded_indexer import normalize_dcp_candidates
-
-        return normalize_dcp_candidates(indices, scores, query_start_loc)
 
     @staticmethod
     def indexer_select_local_candidates(
@@ -187,11 +254,9 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def host_register_flags() -> int:
-        """ACL host registration flags for the standard runtime ABI."""
-        # PINNED prevents paging while MAPPED exposes the host allocation to
-        # NPU kernels. Both flags are required by the standard runtime path.
-        # TODO: unify flags when supported CANN runtimes accept the same ABI.
-        return ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED
+        """ACL host registration flags for all Ascend device families."""
+        # PINNED is unnecessary for UVA and can fail on newer HDK versions.
+        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def rms_norm_cast(x, weight, epsilon):
@@ -575,6 +640,8 @@ class BaseDeviceAdaptor:
         enable_sparse_li_c8: bool,
         enable_sparse_li_c4: bool,
         use_torch_npu_lightning_indexer: bool,
+        *,
+        topk: int = 2048,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         if enable_sparse_li_c4:
@@ -599,7 +666,7 @@ class BaseDeviceAdaptor:
                 key_quant_mode=0,
                 layout_query="TND",
                 layout_key="PA_BSND",
-                sparse_count=2048,
+                sparse_count=topk,
                 sparse_mode=3,
                 pre_tokens=INT64_MAX,
                 next_tokens=INT64_MAX,
@@ -614,7 +681,7 @@ class BaseDeviceAdaptor:
                 block_table=attn_metadata.block_table,
                 layout_query="TND",
                 layout_key="PA_BSND",
-                sparse_count=2048,
+                sparse_count=topk,
                 sparse_mode=3,
             )
         return topk_indices
@@ -767,7 +834,8 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
-        if use_kimi_path or return_lse or rope_head_dim == 0:
+        use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
+        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
@@ -1014,30 +1082,28 @@ class BaseDeviceAdaptor:
         fused_fwd,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
-        # FLA's import-time capability queries can initialize an NPU context;
-        # defer them until execution on the selected worker device.
-        # TODO: Restore the top-level import once supported vLLM FLA or Triton
-        # Ascend versions make these queries safe before device selection.
-        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-
-        # Conv1d produces head-first storage exposed to attention as BSND views.
-        # Pack only views with gaps or a different storage order. L2Norm reduces D only.
-        q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))
-        q = l2norm_fwd(q)
-        k = l2norm_fwd(k)
-
+        # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
+        # so the external l2norm_fwd calls are removed.
+        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
+        if all(x.is_contiguous() for x in head_first_qkv):
+            q, k, v = head_first_qkv
+            layout = "BNSD"
+        else:
+            q, k, v = (x.contiguous() for x in (q, k, v))
+            layout = "BSND"
         g = g.to(torch.float32).contiguous()
+        # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
+        # as-is and the kernel must not apply the sigmoid a second time.
         beta = beta.to(v.dtype).contiguous()
         initial_state = initial_state.contiguous()
 
         cu_seqlens = prebuilt_meta.cu_seqlens_host
         chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
-        # stateVFirst=false takes [N, Hv, K, V], i.e. the transpose of ssm_state.
-        initial_state_kern = initial_state.transpose(-1, -2).contiguous()
+        initial_state_kern = initial_state
         if keep_meta is not None:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta].transpose(-1, -2).contiguous()
+            initial_state_kern = initial_state[keep_meta]
 
         output, final_state, *_ = fused_fwd(
             q,
@@ -1051,24 +1117,35 @@ class BaseDeviceAdaptor:
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             scale=scale,
-            layout="BNSD",
+            layout=layout,
             use_exp2=False,
-            use_qk_l2norm_in_kernel=False,
+            use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
-            disable_recompute=True,
-            state_v_first=False,
+            disable_recompute=False,
+            state_v_first=True,
         )
         if keep_meta is not None:
-            # Scatter in the kernel layout so empty segments keep their initial state,
-            # then flip back to the caller's [.., Dv, Dk].
-            full_final_state = initial_state.transpose(-1, -2).contiguous()
+            full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state
-        return output, final_state.transpose(-1, -2).contiguous()
+        return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(
@@ -1149,6 +1226,162 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
 
     @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, heads, _ = query.shape
+        # TODO: Benchmark tokens * local heads as a decode limit for larger batches at high TP.
+        if (
+            decode_only
+            and use_rope
+            and ssmax is not None
+            and cos is not None
+            and sin is not None
+            and qk_nope_head_dim == qk_rope_head_dim == 64
+            and 0 < tokens <= 16
+            and 0 < heads <= 64
+            and query.is_contiguous()
+            and query.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] == sin.shape[-1] == qk_rope_head_dim
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
+
+            return ssmax_split_rope(query, *ssmax, cos, sin)
+        # TODO: Generalize the fused query kernel beyond the 64 + 64 NoPE/RoPE split.
+        # Fall back for prefill, mixed or empty batches, disabled RoPE or SSMax, or other splits.
+        # Fusion requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads, plus both
+        # BF16 RoPE tables with one 64-wide row per token and unit last stride.
+        else:
+            rotated = False
+            # Rotate or pad before SSMax to preserve the upstream intermediate rounding.
+            if not use_rope:
+                query = F.pad(query, (0, qk_rope_head_dim))
+            elif cos is not None and sin is not None:
+                from vllm_ascend.ops.rotary_embedding import apply_mla_rope
+
+                rope = query[..., qk_nope_head_dim:]
+                query[..., qk_nope_head_dim:] = apply_mla_rope(rope, cos, sin)
+                rotated = True
+
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
+
+            q_nope, q_pe = query.split([qk_nope_head_dim, qk_rope_head_dim], dim=-1)
+            return q_nope, q_pe.contiguous() if rotated else q_pe
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        qk_rope_head_dim = kv.shape[-1] - kv_lora_rank
+        tokens = kv.shape[0]
+        # TODO: Benchmark FULL graph replay above 128 decode tokens before raising the limit.
+        if (
+            full_decode
+            and cache_dtype == torch.float8_e4m3fn
+            and kv_lora_rank == 512
+            and qk_rope_head_dim == 64
+            and 0 < tokens <= 128
+            and kv.is_contiguous()
+            and kv.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
+
+            return slice_k_rope(kv, cos, sin)
+        # TODO: Generalize fused key RoPE beyond the 512 + 64 KV split.
+        # Fall back for eager or PIECEWISE execution, prefill, mixed or empty batches,
+        # non-E4M3 caches or other KV splits. Fusion requires contiguous BF16 KV with
+        # 1 to 128 tokens and BF16 cos/sin with one row per token.
+        else:
+            rope_in = kv[..., kv_lora_rank:]
+            return torch_npu.npu_interleave_rope(rope_in, cos, sin)
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve absent score weights on the query-only path."""
+        tokens, heads, head_dim = query.shape
+        # TODO: Check JIT costs for more score weight row strides with unit last stride.
+        if (
+            allow_fusion
+            and weights is not None
+            and ssmax is not None
+            and tokens > 0
+            and (heads, head_dim) == (32, 128)
+            and query.is_contiguous()
+            and query.dtype == weights.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and weights.shape == (tokens, heads)
+            and (weights.is_contiguous() or weights.stride() == (head_dim + heads, 1))
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] in (32, 64)
+            and sin.shape[-1] in (32, 64)
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
+
+            return fused_indexer_query(query, weights, *ssmax, cos, sin)
+        # TODO: Adapt head tiling and score weight packing to other indexer head counts.
+        # Query-only calls fall back. Fusion requires sparse C8, an FP8 E4M3 cache,
+        # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and a nonempty batch.
+        # Fusion also requires contiguous BF16 Q [T, 32, 128], BF16 weights [T, 32] with
+        # contiguous layout or strides (160, 1), and BF16 cos/sin with T rows, width 32 or 64
+        # and unit last stride.
+        else:
+            from vllm_ascend.ops.rotary_embedding import apply_indexer_rope
+
+            # The indexer scales before RoPE and keeps its interleaved layout.
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
+            return apply_indexer_rope(query, cos, sin, rope_dim, is_neox_style=False), weights
+
+    @staticmethod
+    def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
+        # indexer imports DeviceOperator; defer the reverse import until runtime.
+        from vllm_ascend.attention.indexer import QLIMetadataConfig
+
+        if getattr(cache_spec, "cache_sparse_li_c4", False):
+            return QLIMetadataConfig(
+                hf_config.index_n_heads, hf_config.index_head_dim, 5, topk=getattr(hf_config, "index_topk", 2048)
+            )
+        if not getattr(cache_spec, "cache_sparse_li_c8", False):
+            return None
+        if cache_spec.dtype != torch.float8_e4m3fn:
+            return None
+        return QLIMetadataConfig(
+            hf_config.index_n_heads, hf_config.index_head_dim, 1, topk=getattr(hf_config, "index_topk", 2048)
+        )
+
+    @staticmethod
+    def get_indexer_metadata_op():
+        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return metadata_op
+
+    @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
         operation = getattr(torch_npu, "npu_scatter_pa_cache", None)
         if operation is None or not var.is_contiguous():
@@ -1178,12 +1411,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
-
-    @staticmethod
-    def host_register_flags() -> int:
-        # A5 runtime rejects the redundant PINNED hint with error 107000.
-        # MAPPED works for both malloc-host allocations and shared mappings.
-        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
@@ -1328,7 +1555,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=act_quant_type,
-                scale_alg=get_dynamic_mx_quant_scale_alg(),
+                scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=act_quant_type),
             )
 
         return hidden_states, A5DeviceAdaptor.maybe_normalize_mxfp_scale_layout(dynamic_scale)
@@ -1778,6 +2005,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cp_interleave: int,
         qli_metadata: torch.Tensor,
         topk: int = 2048,
+        initialize_outputs: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
@@ -1803,6 +2031,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             cp_rank=cp_rank,
             cp_kv_cache_interleave_size=cp_interleave,
             causal_seqlens_kv_global=global_seq_lens,
+            # Keep A5's existing output initialization until its write coverage
+            # is independently established.
+            initialize_outputs=True,
         )
 
     @staticmethod
@@ -1857,6 +2088,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         enable_sparse_li_c8: bool,
         enable_sparse_li_c4: bool,
         use_torch_npu_lightning_indexer: bool,
+        *,
+        topk: int = 2048,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
@@ -1876,33 +2109,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             # quant_mode=5 requires weights to be float32.
             weights_c4 = weights.to(torch.float32)
 
-            # TND layout requires cu_seqlens_q (b+1,) cumulative.
-            # actual_seq_lengths_query is cum_query_lens = query_start_loc[1:] (b,).
-            # Reconstruct full cu_seqlens_q by prepending 0.
-            cu_seqlens_q = F.pad(actual_seq_lengths_query, (1, 0), value=0)
-            seqused_k = actual_seq_lengths_key
+            from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
-            num_heads_q = q_li_shape_ori[1]
-            head_dim = q_li_shape_ori[-1]
-            batch_size = seqused_k.shape[0]
-
-            quant_li_metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-
-            metadata = quant_li_metadata_op(
-                num_heads_q=num_heads_q,
-                num_heads_k=1,
-                head_dim=head_dim,
-                topk=2048,
-                quant_mode=5,
-                cu_seqlens_q=cu_seqlens_q,
-                seqused_k=seqused_k,
-                batch_size=batch_size,
-                max_seqlen_q=-1,
-                max_seqlen_k=-1,
-                layout_q="TND",
-                layout_k="PA_BBND",
-                mask_mode=3,
-                cmp_ratio=1,
+            metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+            inputs = get_qli_metadata(
+                getattr(attn_metadata, "qli_inputs", None),
+                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 5, topk=topk),
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                metadata_op,
             )
 
             # FP4 (float4_e2m1fn_x2) packs 2 values per byte: npu_dynamic_mx_quant
@@ -1915,12 +2130,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 weights_c4,
                 q_li_scale,
                 key_dequant_scale,
-                topk=2048,
+                topk=inputs.config.topk,
                 quant_mode=5,
-                cu_seqlens_q=cu_seqlens_q,
-                seqused_k=seqused_k,
+                cu_seqlens_q=inputs.query_start_loc,
+                seqused_k=inputs.seq_lens,
                 block_table=attn_metadata.block_table,
-                metadata=metadata,
+                metadata=inputs.metadata,
                 max_seqlen_q=-1,
                 layout_q="TND",
                 layout_k="PA_BBND",
@@ -1935,25 +2150,37 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
             if q_li_scale is not None:
                 q_li_scale = q_li_scale.view(q_li_shape_ori[:-1])
-                key_dequant_scale = kv_cache[indexer_scale_cache_idx].squeeze(2)
+                key_dequant_scale = kv_cache[indexer_scale_cache_idx].squeeze(-1)
+                if q_li.dtype != torch.float8_e4m3fn or kv_cache[indexer_cache_idx].dtype != torch.float8_e4m3fn:
+                    raise ValueError("A5 C8 V2 indexer requires FP8 E4M3 query and key cache")
+                metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+                from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
-                topk_indices = torch_npu.npu_quant_lightning_indexer(
+                inputs = get_qli_metadata(
+                    getattr(attn_metadata, "qli_inputs", None),
+                    QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 1, topk=topk),
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    metadata_op,
+                )
+                topk_indices, _ = quant_li_op(
                     query=q_li.view(q_li_shape_ori),
                     key=kv_cache[indexer_cache_idx],
-                    weights=weights,
+                    weights=weights.to(torch.float32),
                     query_dequant_scale=q_li_scale,
                     key_dequant_scale=key_dequant_scale,
-                    actual_seq_lengths_query=actual_seq_lengths_query,
-                    actual_seq_lengths_key=actual_seq_lengths_key,
+                    topk=inputs.config.topk,
+                    quant_mode=inputs.config.quant_mode,
+                    cu_seqlens_q=inputs.query_start_loc,
+                    seqused_k=inputs.seq_lens,
                     block_table=attn_metadata.block_table,
-                    query_quant_mode=0,
-                    key_quant_mode=0,
-                    layout_query="TND",
-                    layout_key="PA_BSND",
-                    sparse_count=2048,
-                    sparse_mode=3,
-                    pre_tokens=INT64_MAX,
-                    next_tokens=INT64_MAX,
+                    metadata=inputs.metadata,
+                    max_seqlen_q=-1,
+                    layout_q="TND",
+                    layout_k="PA_BBND",
+                    mask_mode=3,
+                    cmp_ratio=1,
+                    return_value=0,
                 )
             else:
                 topk_indices, _ = torch_npu.npu_lightning_indexer(
@@ -1965,7 +2192,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                     block_table=attn_metadata.block_table,
                     layout_query="TND",
                     layout_key="PA_BSND",
-                    sparse_count=2048,
+                    sparse_count=topk,
                     sparse_mode=3,
                 )
         else:
@@ -1978,7 +2205,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 block_table=attn_metadata.block_table,
                 layout_query="TND",
                 layout_key="PA_BSND",
-                sparse_count=2048,
+                sparse_count=topk,
                 sparse_mode=3,
             )
         return topk_indices
@@ -2058,6 +2285,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         fused_fwd,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
+        use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
         # Conv1d head-first output is exposed as BSND views by GDN. Recover
         # its contiguous BNSD storage instead of copying all three tensors.
         # A token slice in a mixed batch may break contiguity; retain BSND
@@ -2074,13 +2302,22 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         initial_state = initial_state.contiguous()
 
         cu_seqlens = prebuilt_meta.cu_seqlens_host
-        chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
         initial_state_kern = initial_state
         if keep_meta is not None:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
+        chunk_size = 32 if use_chunk32 else 64
+        # Both descriptors use compacted sequence IDs and are shared by layers.
+        chunk_indices = (
+            prebuilt_meta.chunk_indices_chunk32_host if use_chunk32 else prebuilt_meta.chunk_indices_chunk64_host
+        )
+        if use_chunk32 and chunk_indices is None:
+            raise ValueError("A5 chunk32 prefill requires prebuilt chunk32 metadata")
+        # Preserve the existing chunk64 contract, including preprocessed beta.
+        use_exp2 = not use_chunk32
+        disable_recompute = not use_chunk32
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -2089,15 +2326,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             beta,
             initial_state=initial_state_kern,
             output_final_state=True,
-            chunk_size=64,
+            chunk_size=chunk_size,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             scale=scale,
             layout=layout,
-            use_exp2=True,
+            use_exp2=use_exp2,
             use_qk_l2norm_in_kernel=True,
+            use_beta_sigmoid_in_kernel=use_chunk32,
             allow_neg_eigval=False,
-            disable_recompute=True,
+            disable_recompute=disable_recompute,
             state_v_first=True,
         )
         if keep_meta is not None:
@@ -2107,8 +2345,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(

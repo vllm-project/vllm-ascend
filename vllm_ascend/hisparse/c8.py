@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""C8 payload packing, shared-slab views and physical index conversion."""
+"""C8 indexer grouping, packed cache views and physical index conversion."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 _LATENT = 512
 _ROPE_BYTES = 128
@@ -11,10 +19,31 @@ C8_ROW_BYTES = _LATENT + _ROPE_BYTES + _SCALE_BYTES
 _INT32_MAX = 2**31 - 1
 
 
+def restore_c8_indexer_pages(
+    groups: list[KVCacheGroup], layer_configs: dict[str, KVCacheLayerConfig], *, force: bool = False
+) -> list[KVCacheGroup]:
+    """Keep one original indexer page per block ID for the native C8 writer."""
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    groups = list(groups)
+    for index, group in enumerate(groups):
+        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+            continue
+        specs = {name: layer_configs[name].spec for name in group.layer_names}
+        block_size = next(iter(specs.values())).block_size
+        if (force or group.block_size != block_size) and any(
+            isinstance(spec, AscendSFAIndexerCacheSpec) and spec.cache_sparse_li_c8 for spec in specs.values()
+        ):
+            groups[index] = replace(group, kv_cache_specs=specs, block_size=block_size)
+    return groups
+
+
 def pack_c8_components(nope: torch.Tensor, rope: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Pack existing SFA quantizer outputs using byte copies only."""
-    if nope.dtype != torch.float8_e4m3fn:
-        raise ValueError("HiSparse C8 requires FP8 E4M3 NoPE")
+    if nope.dtype not in (torch.int8, torch.float8_e4m3fn):
+        raise ValueError("HiSparse C8 requires INT8 or FP8 E4M3 NoPE")
     components = (nope, rope, scales)
     if any(t.device != nope.device or not t.is_contiguous() for t in components):
         raise ValueError("HiSparse C8 components must be contiguous on one device")
@@ -40,8 +69,8 @@ def c8_storage_view(cache: torch.Tensor) -> tuple[torch.Tensor, int, int, int]:
     The allocator must align the physical block stride to a whole packed row.
     The returned TND view shares storage; no payload is gathered or dequantized.
     """
-    if cache.ndim != 3 or cache.dtype != torch.float8_e4m3fn or cache.shape[-1] != C8_ROW_BYTES:
-        raise ValueError("HiSparse C8 cache must be FP8 [pages, block_size, 656]")
+    if cache.ndim != 3 or cache.dtype not in (torch.int8, torch.float8_e4m3fn) or cache.shape[-1] != C8_ROW_BYTES:
+        raise ValueError("HiSparse C8 cache must be INT8 or FP8 [pages, block_size, 656]")
     pages, block, width = cache.shape
     stride = cache.stride(0)
     if min(pages, block) <= 0 or cache.stride(1) != width or cache.stride(2) != 1:

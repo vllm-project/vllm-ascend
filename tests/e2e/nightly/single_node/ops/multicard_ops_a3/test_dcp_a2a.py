@@ -2,8 +2,13 @@
 
 import random
 import traceback
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu
 from vllm.distributed.parallel_state import (
@@ -12,6 +17,8 @@ from vllm.distributed.parallel_state import (
     init_model_parallel_group,
 )
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.dcp import dcp_a2a
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import enable_custom_op
@@ -151,3 +158,49 @@ def test_registered_dcp_a2a_fused_multi_rank() -> None:
 
     assert all(process.exitcode == 0 for process in processes)
     assert results == [None] * world_size, "\n".join(result for result in results if result is not None)
+
+
+@torch.inference_mode()
+def _check_glm_pcp_agmm(rank, world_size, rendezvous):
+    torch.npu.set_device(rank)
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, UnquantizedLinearMethod
+
+    from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
+
+    dist.init_process_group(
+        "hccl", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(minutes=3)
+    )
+    try:
+        group = SimpleNamespace(world_size=world_size, rank_in_group=rank, device_group=dist.group.WORLD)
+        projection = ColumnParallelLinear.__new__(ColumnParallelLinear)
+        torch.nn.Module.__init__(projection)
+        projection.gather_output = False
+        projection.bias = None
+        projection.quant_method = UnquantizedLinearMethod()
+        layer = SimpleNamespace(in_proj_qkvbfg_a=projection, pcp_group=group, _finish_input_projection=lambda x: x)
+        torch.manual_seed(1024 + rank)
+        dtype = torch.bfloat16
+        tolerance = 2**-6
+        for width in (256, 1024):
+            local = torch.randn(8, width, device="npu", dtype=dtype) / 8
+            projection.weight = torch.randn(128, width, device="npu", dtype=dtype) / 8
+            gathered = torch.empty(8 * world_size, width, device="npu", dtype=dtype)
+            dist.all_gather_into_tensor(gathered, local)
+            order = torch.arange(gathered.shape[0] - 1, -1, -1, device="npu")
+            expected = (gathered.float() @ projection.weight.float().t())[order]
+            with patch.object(torch_npu, "npu_all_gather_base_mm", wraps=torch_npu.npu_all_gather_base_mm) as ag:
+                actual = Glm5NextLinearAttention._pcp_input_projection(layer, local, order)
+                ag.assert_called_once()
+            torch.testing.assert_close(actual.float(), expected, rtol=tolerance, atol=tolerance)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_glm_pcp_agmm(world_size, tmp_path):
+    """Check GLM PCP AGMM with distinct inputs and weights on each rank."""
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("PCP AGMM requires A3")
+    if torch.npu.device_count() < world_size:
+        pytest.skip(f"Requires {world_size} NPU devices")
+    mp.spawn(_check_glm_pcp_agmm, args=(world_size, (tmp_path / "hccl").as_uri()), nprocs=world_size, join=True)

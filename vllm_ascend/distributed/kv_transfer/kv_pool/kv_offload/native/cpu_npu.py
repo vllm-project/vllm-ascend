@@ -25,10 +25,17 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
+from vllm_ascend.cpu_binding import register_pinned_host_memory
 from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.kv_offload.cpu.gpu_worker import (
+        compute_sub_block_ptrs as compute_release_sub_block_ptrs,
+    )
+else:
+    from vllm.v1.kv_offload.cpu.worker import TensorRows, compute_sub_block_ptrs
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import DevicePointers
@@ -40,7 +47,19 @@ DIRECTION_D2H = 1
 
 def _unlink_created_region_files(mmap_region: SharedOffloadRegion | None) -> None:
     """Detach creator-owned names on abort/shutdown without unmapping pins."""
-    if mmap_region is None or not getattr(mmap_region, "_creator", False):
+    if mmap_region is None:
+        return
+    if not vllm_version_is("0.35.0"):
+        if mmap_region._created_for_peers:
+            # Use upstream's inode check without closing a still-pinned mapping.
+            try:
+                mmap_region._unlink()
+            except OSError:
+                logger.warning("Failed to unlink shared offload files", exc_info=True)
+            else:
+                mmap_region._created_for_peers = False
+        return
+    if not getattr(mmap_region, "_creator", False):
         return
     segments = getattr(mmap_region, "_segments", None)
     paths = [entry[0] for entry in segments] if segments is not None else [mmap_region.mmap_path]
@@ -94,6 +113,28 @@ class Transfer:
     batch_src: torch.Tensor
     batch_dst: torch.Tensor
     batch_sizes: torch.Tensor
+    failed: bool = False
+    use_stream_fence: bool = False
+
+    @property
+    def fence(self) -> torch.npu.Stream | torch.npu.Event:
+        return self.stream if self.use_stream_fence else self.end_event
+
+    def synchronize(self) -> None:
+        if self.use_stream_fence:
+            self.stream.synchronize()
+            return
+        try:
+            self.end_event.synchronize()
+        except RuntimeError:
+            self.drain_after_event_error()
+
+    def drain_after_event_error(self) -> None:
+        logger.exception("KV offload completion failed for job %d", self.job_id)
+        self.failed = True
+        self.use_stream_fence = True
+        # If the stream itself cannot be drained, propagate the device error.
+        self.stream.synchronize()
 
 
 def _new_descriptor_buffers(
@@ -149,7 +190,7 @@ class SingleDirectionNPUOffloadingHandler:
         self.dst_blocks_per_chunk = blocks_per_chunk if npu_to_cpu else 1
         self.direction = DIRECTION_D2H if npu_to_cpu else DIRECTION_H2D
 
-        self._transfer_events: dict[int, torch.npu.Event] = {}
+        self._transfers_by_id: dict[int, Transfer] = {}
         self._transfers: deque[Transfer] = deque()
         self._stream_pool: list[torch.npu.Stream] = []
         self._event_pool: list[torch.npu.Event] = []
@@ -161,16 +202,11 @@ class SingleDirectionNPUOffloadingHandler:
         src_spec: LoadStoreSpec,
         dst_spec: LoadStoreSpec,
     ) -> bool:
-        if vllm_version_is("0.33.0"):
-            batch_src, batch_dst, batch_sizes, num_copy_ops, num_transfer_bytes = self._legacy_descriptors(
-                src_spec, dst_spec
-            )
-        else:
-            device_ptrs = src_spec if self.npu_to_cpu else dst_spec
-            cpu_spec = dst_spec if self.npu_to_cpu else src_spec
-            batch_src, batch_dst, batch_sizes, num_copy_ops, num_transfer_bytes = self._pointer_descriptors(
-                device_ptrs, cpu_spec
-            )
+        device_ptrs = src_spec if self.npu_to_cpu else dst_spec
+        cpu_spec = dst_spec if self.npu_to_cpu else src_spec
+        batch_src, batch_dst, batch_sizes, num_copy_ops, num_transfer_bytes = self._pointer_descriptors(
+            device_ptrs, cpu_spec
+        )
         src = batch_src[:num_copy_ops]
         dst = batch_dst[:num_copy_ops]
         sizes = batch_sizes[:num_copy_ops]
@@ -184,122 +220,42 @@ class SingleDirectionNPUOffloadingHandler:
             # partially written block.
             stream.wait_stream(torch.npu.current_stream())
         if self._transfers:
-            stream.wait_event(self._transfers[-1].end_event)
+            previous = self._transfers[-1]
+            if previous.use_stream_fence:
+                stream.wait_stream(previous.stream)
+            else:
+                stream.wait_event(previous.end_event)
 
-        with torch.npu.stream(stream):
-            start_event.record(stream)
-            if num_copy_ops > 0:
-                torch.ops._C_ascend.swap_blocks_batch(
-                    src,
-                    dst,
-                    sizes,
-                    self.direction,
-                )
-            end_event.record(stream)
-
-        self._transfer_events[job_id] = end_event
-        self._transfers.append(
-            Transfer(
-                job_id=job_id,
-                stream=stream,
-                start_event=start_event,
-                end_event=end_event,
-                num_bytes=num_transfer_bytes,
-                batch_src=batch_src,
-                batch_dst=batch_dst,
-                batch_sizes=batch_sizes,
+        transfer = Transfer(
+            job_id=job_id,
+            stream=stream,
+            start_event=start_event,
+            end_event=end_event,
+            num_bytes=num_transfer_bytes,
+            batch_src=batch_src,
+            batch_dst=batch_dst,
+            batch_sizes=batch_sizes,
+        )
+        self._transfers_by_id[job_id] = transfer
+        self._transfers.append(transfer)
+        try:
+            with torch.npu.stream(stream):
+                start_event.record(stream)
+                if num_copy_ops > 0:
+                    torch.ops._C_ascend.swap_blocks_batch(src, dst, sizes, self.direction)
+                end_event.record(stream)
+        except RuntimeError:
+            logger.exception(
+                "KV offload %s submission failed for job %d", "NPU->CPU" if self.npu_to_cpu else "CPU->NPU", job_id
             )
-        )
+            transfer.failed = True
+            # Fence any copies submitted before the batch failed. A later
+            # job or a store flush must still wait for those copies.
+            try:
+                end_event.record(stream)
+            except RuntimeError:
+                transfer.drain_after_event_error()
         return True
-
-    def _legacy_descriptors(self, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec):
-        assert isinstance(src_spec, BlockIDsLoadStoreSpec)
-        assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
-
-        src_blocks = src_spec.block_ids
-        dst_blocks = dst_spec.block_ids
-        assert src_blocks.ndim == 1
-        assert dst_blocks.ndim == 1
-
-        npu_spec = src_spec if self.npu_to_cpu else dst_spec
-        assert isinstance(npu_spec, GPULoadStoreSpec)
-        group_sizes = npu_spec.group_sizes
-        block_indices = npu_spec.block_indices
-        assert len(group_sizes) == len(self.kv_cache_groups_data_refs)
-        assert len(block_indices) == len(self.kv_cache_groups_data_refs)
-
-        num_copy_ops = sum(
-            group_size * len(group_data_refs)
-            for group_size, group_data_refs in zip(group_sizes, self.kv_cache_groups_data_refs)
-        )
-        batch_src, batch_dst, batch_sizes = (
-            self._buffer_pool.pop() if self._buffer_pool else _new_descriptor_buffers(num_copy_ops)
-        )
-        if batch_src.numel() < num_copy_ops:
-            batch_src, batch_dst, batch_sizes = _new_descriptor_buffers(num_copy_ops)
-
-        src = batch_src[:num_copy_ops]
-        dst = batch_dst[:num_copy_ops]
-        sizes = batch_sizes[:num_copy_ops]
-        all_src = src.numpy()
-        all_dst = dst.numpy()
-        all_sizes = sizes.numpy()
-
-        src_offset = 0
-        dst_offset = 0
-        op_idx = 0
-        num_transfer_bytes = 0
-        for group_size, block_idx, group_data_refs in zip(
-            group_sizes,
-            block_indices,
-            self.kv_cache_groups_data_refs,
-        ):
-            if group_size == 0:
-                continue
-
-            src_blocks_to_skip = block_idx % self.src_blocks_per_chunk
-            dst_blocks_to_skip = block_idx % self.dst_blocks_per_chunk
-            src_logical_block_count = group_size + src_blocks_to_skip
-            dst_logical_block_count = group_size + dst_blocks_to_skip
-
-            src_block_count = cdiv(src_logical_block_count, self.src_blocks_per_chunk)
-            dst_block_count = cdiv(dst_logical_block_count, self.dst_blocks_per_chunk)
-            src_end_offset = src_offset + src_block_count
-            dst_end_offset = dst_offset + dst_block_count
-            assert src_end_offset <= len(src_blocks)
-            assert dst_end_offset <= len(dst_blocks)
-
-            group_src = src_blocks[src_offset:src_end_offset]
-            group_dst = dst_blocks[dst_offset:dst_end_offset]
-            for data_ref in group_data_refs:
-                tensor_idx = data_ref.tensor_idx
-                end_idx = op_idx + group_size
-                compute_sub_block_ptrs(
-                    group_src,
-                    self.src_blocks_per_chunk,
-                    all_src[op_idx:end_idx],
-                    self.src_tensors[tensor_idx],
-                    skip_count=src_blocks_to_skip,
-                )
-                compute_sub_block_ptrs(
-                    group_dst,
-                    self.dst_blocks_per_chunk,
-                    all_dst[op_idx:end_idx],
-                    self.dst_tensors[tensor_idx],
-                    skip_count=dst_blocks_to_skip,
-                )
-                all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
-                num_transfer_bytes += group_size * data_ref.page_size_bytes
-                op_idx = end_idx
-
-            src_offset = src_end_offset
-            dst_offset = dst_end_offset
-
-        assert src_offset == len(src_blocks)
-        assert dst_offset == len(dst_blocks)
-        assert op_idx == num_copy_ops
-
-        return batch_src, batch_dst, batch_sizes, num_copy_ops, num_transfer_bytes
 
     def _pointer_descriptors(self, device_ptrs: DevicePointers, cpu_spec: LoadStoreSpec):
         """Translate #56076's resolved device addresses into NPU DMA descriptors.
@@ -340,13 +296,15 @@ class SingleDirectionNPUOffloadingHandler:
             assert len(group_blocks) == num_chunks
             for ref in refs:
                 end = op_offset + group_size
-                compute_sub_block_ptrs(
-                    group_blocks,
-                    blocks_per_chunk,
-                    cpu_out[op_offset:end],
-                    (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx],
-                    skip_count=skip,
-                )
+                tensor = (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx]
+                if vllm_version_is("0.35.0"):
+                    compute_release_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], tensor, skip_count=skip
+                    )
+                else:
+                    compute_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], TensorRows.of(tensor), skip_count=skip
+                    )
                 op_offset = end
             cpu_offset += num_chunks
         assert cpu_offset == len(cpu_blocks)
@@ -355,9 +313,23 @@ class SingleDirectionNPUOffloadingHandler:
 
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []
-        while self._transfers and self._transfers[0].end_event.query():
-            transfer = self._transfers.popleft()
-            transfer_time = transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
+        while self._transfers:
+            transfer = self._transfers[0]
+            transfer_time = None
+            try:
+                if not transfer.fence.query():
+                    break
+                if not transfer.failed:
+                    transfer_time = transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
+            except RuntimeError:
+                transfer.drain_after_event_error()
+            self._transfers.popleft()
+            del self._transfers_by_id[transfer.job_id]
+            # The fence or stream drain has finished all DMA reads of these descriptors.
+            self._buffer_pool.append((transfer.batch_src, transfer.batch_dst, transfer.batch_sizes))
+            if transfer.failed:
+                results.append(TransferResult(job_id=transfer.job_id, success=False))
+                continue
             results.append(
                 TransferResult(
                     job_id=transfer.job_id,
@@ -368,26 +340,35 @@ class SingleDirectionNPUOffloadingHandler:
             )
             self._stream_pool.append(transfer.stream)
             self._event_pool.extend((transfer.end_event, transfer.start_event))
-            self._buffer_pool.append(
-                (
-                    transfer.batch_src,
-                    transfer.batch_dst,
-                    transfer.batch_sizes,
-                )
-            )
-            del self._transfer_events[transfer.job_id]
         return results
 
     def wait(self, job_ids: set[int]) -> None:
         for job_id in job_ids:
-            event = self._transfer_events.get(job_id)
-            if event is not None:
-                event.synchronize()
+            transfer = self._transfers_by_id.get(job_id)
+            if transfer is None:
+                continue
+            transfer.synchronize()
+            # Only step-synchronous loads are waited on before model execution.
+            if transfer.failed and not self.npu_to_cpu:
+                raise RuntimeError(f"KV offload sync load job {job_id} failed")
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        # Transfers in one direction are chained, including stream fences
+        # used when recording a completion event failed.
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                compute = torch.npu.current_stream()
+                if transfer.use_stream_fence:
+                    compute.wait_stream(transfer.stream)
+                else:
+                    compute.wait_event(transfer.end_event)
+                return
 
     def shutdown(self) -> None:
         while self._transfers:
-            self._transfers.popleft().end_event.synchronize()
-        self._transfer_events.clear()
+            self._transfers[0].synchronize()
+            self._transfers.popleft()
+        self._transfers_by_id.clear()
         self._stream_pool.clear()
         self._event_pool.clear()
         self._buffer_pool.clear()
@@ -457,6 +438,10 @@ class NPUOffloadingWorker(OffloadingWorker):
                 cpu_tensors.append(cpu_tensor)
 
             self._pin_shared_region(pin_shared_mmap, worker_slot_only)
+            if mmap_region is None and pin_memory and cpu_tensors:
+                # PyTorch's pinned allocator registered host memory too. A
+                # later process-wide migratepages must skip it as well.
+                register_pinned_host_memory()
 
             self._store_handler = SingleDirectionNPUOffloadingHandler(
                 npu_tensors=npu_tensors,
@@ -546,6 +531,9 @@ class NPUOffloadingWorker(OffloadingWorker):
             self._unpin_shared_region()
             return
 
+        # The shared mmap is pinned now: a later process-wide migratepages must
+        # leave it alone (see cpu_binding.bind_memory).
+        register_pinned_host_memory()
         pinned_bytes = sum(tensor.numel() * tensor.element_size() for tensor in self._pinned_tensors)
         logger.info(
             "Pinned shared offload mmap %s %.2f GB in %d range(s)",
@@ -587,6 +575,10 @@ class NPUOffloadingWorker(OffloadingWorker):
     def wait(self, job_ids: set[int]) -> None:
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
+        self._load_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # No new scheduler/worker attachment is needed during shutdown.
