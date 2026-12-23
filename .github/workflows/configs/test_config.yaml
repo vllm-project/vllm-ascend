@@ -208,7 +208,8 @@ runner_mapping:
     310p: 310p-2
   tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
     default: a5-4
-  # A5 pool cases (DP8xTP1 / DP4xTP2 + DSpark) need the 8-die A5 runner.
+  # A5 pool cases (DP8xTP1 / DP4xTP2 + DSpark, Qwen3.8 TP1 mooncake) need
+  # the 8-die A5 runner.
   tests/e2e/pull_request/four_card_a5:
     default: a5-wlcb002-8
   tests/e2e/pull_request/four_card:
