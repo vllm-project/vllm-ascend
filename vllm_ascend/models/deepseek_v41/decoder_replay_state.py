@@ -761,6 +761,9 @@ class DecoderReplayState:
                 context = get_forward_context()
                 # The replay tail continues the outer forward's MoE dispatch order.
                 context.moe_layer_index = outer.moe_layer_index
+                if self.dp_tokens is not None:
+                    # All replicas already agreed on these padded lengths on CPU.
+                    context.additional_kwargs["decoder_replay_max_tokens"] = int(self.dp_tokens.max())
                 replay_mask = context.additional_kwargs.get("mc2_mask")
                 if replay_mask is not None:
                     replay_mask[self.num_actual_tokens :].fill_(False)
