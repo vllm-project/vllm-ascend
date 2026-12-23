@@ -121,6 +121,7 @@ from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import (
     create_hccl_pg_options,
+    enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
@@ -1597,6 +1598,14 @@ class NPUModelRunner(GPUModelRunner):
 
         draft_architectures = spec.draft_model_config.architectures or ()
         use_flashmla = getattr(self.speculator, "use_flashmla", False)
+        glm_mla_draft = "Glm5DSparkForCausalLM" in draft_architectures and use_flashmla
+        # GLM SFA reads rank-local device lengths and its replicated indexer reads global device lengths.
+        glm_device_lengths = (
+            self.model_config.architecture == "GlmMoeDsaForCausalLM"
+            and glm_mla_draft
+            and enable_sfa_dcp_replicated_indexer(self.vllm_config)
+            and self.model_config.use_mla
+        )
         # Sharded SFA needs its device metadata producer. Unsharded FP8 SFA/LI
         # and KDA in local-TP decode read corrected lengths directly on device.
         kimi_k31_device_lengths = (
@@ -1622,10 +1631,7 @@ class NPUModelRunner(GPUModelRunner):
                 "MiniMaxM3SparseForConditionalGeneration",
                 "GlmMoeDsaForCausalLM",
             )
-            or (
-                "Qwen3DSparkModel" not in draft_architectures
-                and ("Glm5DSparkForCausalLM" not in draft_architectures or not use_flashmla)
-            )
+            or ("Qwen3DSparkModel" not in draft_architectures and not glm_mla_draft)
         ):
             return False
 
@@ -1636,13 +1642,10 @@ class NPUModelRunner(GPUModelRunner):
         # Keep unverified parallel, offload and adaptive paths on host counts.
         return (
             bool(draft_backends)
-            and (
-                all(backend is AscendFlashAttentionBackend for backend in draft_backends.values())
-                or getattr(self.speculator, "use_flashmla", False)
-            )
+            and (all(backend is AscendFlashAttentionBackend for backend in draft_backends.values()) or use_flashmla)
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
-            and (parallel_config.decode_context_parallel_size == 1 or kimi_k31_device_lengths)
+            and (parallel_config.decode_context_parallel_size == 1 or kimi_k31_device_lengths or glm_device_lengths)
             and not self.ascend_config.sparse_kv_offload_config.enabled
             and not spec.enable_adaptive_verification
         )
