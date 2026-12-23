@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -41,7 +43,7 @@ GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 # ``ssd_offload_path`` / ``enable_ssd_prefetch``, master
 # ``--enable_offload=true`` through ``master_extra_args`` - without the
 # master flag every worker's disk-segment mount fails with UNABLE_OFFLOAD).
-# The hit sequence decodes GLM53_PD_SSD_PRESSURE_PROMPTS distinct 130K cold
+# The hit sequence decodes PD_SSD_PRESSURE_PROMPTS_DEFAULT distinct 130K cold
 # prompts between R1 and R2. The DRAM segment is sized from the hit-phase
 # working set so that R1 plus the pressure prompts cross the master's
 # eviction_high_watermark_ratio (0.9, the harness default) during the last
@@ -69,56 +71,143 @@ GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 # the 0.9 watermark or it spills and rewarms every wave - the same churn
 # shape PR #24542 calibrated away on the Qwen3.8 tier-3 case; retune the
 # segment if the first run's per-wave hits are not flat.
-GLM53_PD_SSD_PROMPT_MB_PER_RANK = int(os.environ.get("KV_POOL_GLM53_PD_SSD_PROMPT_MB_PER_RANK", "2400"))
-GLM53_PD_SSD_PRESSURE_PROMPTS = int(os.environ.get("KV_POOL_GLM53_PD_SSD_PRESSURE_PROMPTS", "2"))
+# The knobs are read, and the segment derived from them, when the case runs
+# (``_pd_ssd_sizing``), not at import: an invalid knob value then fails this case
+# with a message naming the knob instead of aborting the collection of the
+# whole module.
+PD_SSD_PROMPT_MB_PER_RANK_DEFAULT = 2400
+PD_SSD_PRESSURE_PROMPTS_DEFAULT = 2
 # Settle window after the pressure prompts: mooncake queues its SSD offload
 # writes off the put path, so the disk replica needs the window before R2
 # reads the prefix back (the A2 GLM tier-3 cases settle 30s).
-GLM53_PD_SSD_SETTLE_SECONDS = float(os.environ.get("KV_POOL_GLM53_PD_SSD_SETTLE_S", "30"))
-# Root of the SSD offload tier: both nodes' mooncake managers create and
-# probe it before any rank starts, and every contributing rank writes into
-# its own rank_<id> subdirectory. Point it at a host-visible mount to
-# inspect what actually lands on the device.
-GLM53_PD_SSD_OFFLOAD_ROOT = os.environ.get("KV_POOL_GLM53_PD_SSD_ROOT", "/tmp/kv_pool_pd_mooncake_ssd")
-# Utilization the full hit-phase working set is meant to reach: above the
-# 0.9 eviction watermark (decisive crossing, ~5 points of headroom) but below
-# overflow, so the crossing happens exactly during the last pressure prompt.
-GLM53_PD_SSD_TARGET_CROSS_PERCENT = 95
-_PD_SSD_WORKING_SET_MB = GLM53_PD_SSD_PROMPT_MB_PER_RANK * (1 + GLM53_PD_SSD_PRESSURE_PROMPTS)
-_PD_SSD_DERIVED_SEGMENT_MB = -(-_PD_SSD_WORKING_SET_MB * 100 // GLM53_PD_SSD_TARGET_CROSS_PERCENT)
-GLM53_PD_SSD_SEGMENT = os.environ.get("KV_POOL_GLM53_PD_SSD_SEGMENT", "") or f"{_PD_SSD_DERIVED_SEGMENT_MB}MB"
+PD_SSD_SETTLE_SECONDS_DEFAULT = 30
+# Root of the SSD offload tier: every prefill rank writes into its own
+# rank_<id> subdirectory under it. The mooncake manager creates the root and
+# removes what an earlier leg left in those subdirectories before any rank
+# starts. Point it at a host-visible mount to inspect what lands on the device.
+PD_SSD_OFFLOAD_ROOT_DEFAULT = "/tmp/kv_pool_pd_mooncake_ssd"
+# Share of one prefill rank's segment that the hit-phase working set is meant
+# to fill: above the master's 0.9 eviction watermark (a decisive crossing,
+# ~5 points of headroom) but below overflow, so the crossing happens during
+# the last pressure prompt.
+PD_SSD_TARGET_CROSS_PERCENT = 95
+# Crossing band, in percent of the segment, that the sizing is expected to
+# land in: the 0.9 watermark with a point of margin on each side.
+PD_SSD_CROSS_PERCENT_RANGE = (91, 100)
+PERCENT = 100
+MB_PER_UNIT = 1024
+# Mooncake segment units, in MB.
+_PD_SSD_SEGMENT_UNIT_MB = (
+    ("TB", MB_PER_UNIT * MB_PER_UNIT),
+    ("GB", MB_PER_UNIT),
+    ("MB", 1),
+    ("KB", 1 / MB_PER_UNIT),
+    ("B", 1 / (MB_PER_UNIT * MB_PER_UNIT)),
+)
+
+KNOB_PROMPT_MB_PER_RANK = "KV_POOL_GLM53_PD_SSD_PROMPT_MB_PER_RANK"
+KNOB_PRESSURE_PROMPTS = "KV_POOL_GLM53_PD_SSD_PRESSURE_PROMPTS"
+KNOB_SETTLE_SECONDS = "KV_POOL_GLM53_PD_SSD_SETTLE_S"
+KNOB_TPUT_LIMIT = "KV_POOL_GLM53_PD_SSD_TPUT_LIMIT"
+KNOB_SEGMENT = "KV_POOL_GLM53_PD_SSD_SEGMENT"
+KNOB_OFFLOAD_ROOT = "KV_POOL_GLM53_PD_SSD_ROOT"
+
+
+@dataclass(frozen=True)
+class PdSsdSizing:
+    """Tier-3 pool sizing of the SSD case, read from the ``KV_POOL_GLM53_PD_SSD_*`` knobs."""
+
+    prompt_mb_per_rank: int
+    pressure_prompts: int
+    settle_seconds: float
+    offload_root: str
+    throughput_limit: float
+    # Mooncake segment size per prefill rank: derived from the working set,
+    # or the ``KV_POOL_GLM53_PD_SSD_SEGMENT`` override.
+    segment: str
+
+    @property
+    def working_set_mb(self) -> int:
+        """Pool payload of the shared prefix plus the pressure prompts, per prefill rank."""
+        return self.prompt_mb_per_rank * (1 + self.pressure_prompts)
+
+    @property
+    def cross_percent(self) -> float:
+        """Share of one prefill rank's segment that the hit-phase working set fills."""
+        return self.working_set_mb * PERCENT / _pd_ssd_segment_mb(self.segment)
 
 
 def _pd_ssd_segment_mb(spec: str) -> int:
-    """Parse a mooncake segment size like ``7579MB`` / ``8GB`` into MB."""
+    """Parse a mooncake segment size such as ``7579MB`` or ``8GB`` into MB."""
     text = spec.strip().upper()
-    scales = (("GB", 1024), ("MB", 1), ("KB", 1 / 1024), ("B", 1 / 1024**2))
-    for suffix, scale in scales:
+    for suffix, unit_mb in _PD_SSD_SEGMENT_UNIT_MB:
         if text.endswith(suffix):
-            return int(float(text[: -len(suffix)].strip()) * scale)
-    raise ValueError(f"cannot parse mooncake segment size {spec!r}; use e.g. 7579MB or 8GB")
+            mb = float(text[: -len(suffix)].strip()) * unit_mb
+            if mb >= 1:
+                return int(mb)
+            break
+    raise ValueError(f"mooncake segment size {spec!r} must be a positive size such as 7579MB or 8GB")
 
 
-# A payload estimate that no longer matches the deployment collapses the
-# crossing the same way a mismatched tier does: below the watermark the SSD
-# read path stays armed-but-idle and the case proves nothing about it; above
-# overflow the pool rejects further puts. Say it once instead of letting a
-# silent mismatch resurface as an intermittent zero-hit round.
-_PD_SSD_CROSS_PERCENT = _PD_SSD_WORKING_SET_MB * 100 / _pd_ssd_segment_mb(GLM53_PD_SSD_SEGMENT)
-if not 91 <= _PD_SSD_CROSS_PERCENT < 100:
+def _pd_ssd_number(name: str, default: float | int, cast: Callable[[str], Any]) -> Any:
+    """Read one sizing knob, failing with a message that names it."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return cast(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name}={raw!r} is not a valid number") from exc
+
+
+def _pd_ssd_sizing() -> PdSsdSizing:
+    """Read the ``KV_POOL_GLM53_PD_SSD_*`` knobs, derive the segment and report the sizing.
+
+    Called from the case so that nothing here can break the collection of the
+    module. A knob that is not a number, or a segment override that does not
+    parse, raises ``ValueError`` naming the knob.
+    """
+    prompt_mb = _pd_ssd_number(KNOB_PROMPT_MB_PER_RANK, PD_SSD_PROMPT_MB_PER_RANK_DEFAULT, int)
+    pressure_prompts = _pd_ssd_number(KNOB_PRESSURE_PROMPTS, PD_SSD_PRESSURE_PROMPTS_DEFAULT, int)
+    # The segment follows from the working set, rounded up to whole MB.
+    derived_segment_mb = -(-prompt_mb * (1 + pressure_prompts) * PERCENT // PD_SSD_TARGET_CROSS_PERCENT)
+    try:
+        sizing = PdSsdSizing(
+            prompt_mb_per_rank=prompt_mb,
+            pressure_prompts=pressure_prompts,
+            settle_seconds=_pd_ssd_number(KNOB_SETTLE_SECONDS, PD_SSD_SETTLE_SECONDS_DEFAULT, float),
+            offload_root=os.environ.get(KNOB_OFFLOAD_ROOT) or PD_SSD_OFFLOAD_ROOT_DEFAULT,
+            throughput_limit=_pd_ssd_number(KNOB_TPUT_LIMIT, TIER3_THROUGHPUT_LIMIT, float),
+            segment=os.environ.get(KNOB_SEGMENT) or f"{derived_segment_mb}MB",
+        )
+        cross_percent = sizing.cross_percent
+    except ValueError as exc:
+        raise ValueError(f"{KNOB_SEGMENT}: {exc}") from exc
     print(
-        f"[kv_pool_ssd] tier3 sizing WARNING: the {GLM53_PD_SSD_PRESSURE_PROMPTS + 1}-prompt working set "
-        f"({_PD_SSD_WORKING_SET_MB}MB) reaches {_PD_SSD_CROSS_PERCENT:.1f}% of the "
-        f"{GLM53_PD_SSD_SEGMENT} segment; the master's eviction_high_watermark_ratio is 0.9, so the "
-        "pressure prompts may not spill (or the segment may overflow). Recalibrate "
-        "KV_POOL_GLM53_PD_SSD_PROMPT_MB_PER_RANK from this run's 'Mem Storage' lines before trusting "
-        "a tier-3 verdict.",
+        f"[kv_pool_ssd] tier3 sizing: segment={sizing.segment}/rank "
+        f"working_set={sizing.working_set_mb}MB pressure={sizing.pressure_prompts} "
+        f"cross={cross_percent:.1f}% evict_high=0.9 ssd_offload_root={sizing.offload_root}",
         flush=True,
     )
+    # A payload estimate that no longer matches the deployment collapses the
+    # crossing the same way a mismatched segment does: below the watermark the
+    # pressure prompts spill nothing and the storage tier stays idle (the
+    # storage-tier gate of the case then fails); at or above the full segment
+    # the pool rejects further puts. Say it here rather than leaving the
+    # sizing line to be misread.
+    low, high = PD_SSD_CROSS_PERCENT_RANGE
+    if not low <= cross_percent < high:
+        print(
+            f"[kv_pool_ssd] tier3 sizing WARNING: the {pressure_prompts + 1}-prompt working set "
+            f"({sizing.working_set_mb}MB) reaches {cross_percent:.1f}% of the {sizing.segment} segment; "
+            f"the master's eviction_high_watermark_ratio is 0.9, so the pressure prompts may not spill "
+            f"(or the segment may overflow). Recalibrate {KNOB_PROMPT_MB_PER_RANK}, "
+            f"{KNOB_PRESSURE_PROMPTS} or {KNOB_SEGMENT}.",
+            flush=True,
+        )
+    return sizing
 
-# Looser A/B throughput gate for the tier-3 leg: spilled pages reload through
-# the storage tier, which costs throughput without being a pool defect.
-GLM53_PD_SSD_TPUT_LIMIT = float(os.environ.get("KV_POOL_GLM53_PD_SSD_TPUT_LIMIT", str(TIER3_THROUGHPUT_LIMIT)))
+
 # Distinct ports for the tier-3 leg: cluster-wide pool ports and the
 # driver/follower control channel both stay clear of the tier-2 case.
 GLM53_PD_SSD_CONTROL_PORT = 19559
@@ -290,7 +379,7 @@ def _transfer_config(role: str, kv_port: str, *, pool_store: bool = True) -> str
     )
 
 
-def _kv_pool_mapping(tier_ssd: bool) -> dict[str, Any]:
+def _kv_pool_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -> dict[str, Any]:
     """Mooncake pool block; the tier-3 variant adds the SSD offload storage tier."""
     if not tier_ssd:
         return {
@@ -303,6 +392,8 @@ def _kv_pool_mapping(tier_ssd: bool) -> dict[str, Any]:
                 "global_segment_size": "16GB",
             },
         }
+    if sizing is None:
+        raise ValueError("the tier-3 pool block needs the sizing that _pd_ssd_sizing() returns")
     return {
         "type": "mooncake",
         "master_port": 5008,
@@ -314,15 +405,13 @@ def _kv_pool_mapping(tier_ssd: bool) -> dict[str, Any]:
         "config": {
             "metadata_server": "P2PHANDSHAKE",
             "protocol": "ascend",
-            # Tier-3 sizing: see the derivation block above
-            # GLM53_PD_SSD_SEGMENT.
-            "global_segment_size": GLM53_PD_SSD_SEGMENT,
+            "global_segment_size": sizing.segment,
             # SSD offload "Mode A" (mooncake_backend): every contributing
             # rank writes into its own rank_<id> subdirectory under this root;
             # the external-DP mooncake manager creates and probes the root on
             # both nodes before any rank starts.
             "enable_ssd_offload": True,
-            "ssd_offload_path": GLM53_PD_SSD_OFFLOAD_ROOT,
+            "ssd_offload_path": sizing.offload_root,
             # The SSD -> DRAM prefetch on exists checks is what makes the SSD
             # read path usable (kvcache-ai/Mooncake#4272); the cooldown and
             # dedup knobs match the validated one-card tier-3 configuration.
@@ -333,7 +422,7 @@ def _kv_pool_mapping(tier_ssd: bool) -> dict[str, Any]:
     }
 
 
-def _config_mapping(tier_ssd: bool = False) -> dict[str, Any]:
+def _config_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -> dict[str, Any]:
     """Two-node PD: node 0 prefill (DP2 x CP8), node 1 decode (DP8 x TP2)."""
     hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
     cluster_hosts = [host for host in hosts.split(",") if host] or None
@@ -373,7 +462,7 @@ def _config_mapping(tier_ssd: bool = False) -> dict[str, Any]:
                 "dp_address": "${NODE_1_IP}",
             },
         ],
-        "kv_pool": _kv_pool_mapping(tier_ssd),
+        "kv_pool": _kv_pool_mapping(tier_ssd, sizing),
         "templates": [
             {
                 "node_index": 0,
@@ -455,12 +544,18 @@ def test_glm53_flash_pd_mooncake_128k_ssd() -> None:
     pressure prompts between R1 and R2 so R2/R3 only keep the full expected hit
     count when the storage tier serves the spilled pages back. The decode node
     carries the P->D transfer connector only: the pool lives on the prefill
-    node, where every watched hit, save and perf number is produced. The runner
-    must provide a Mooncake build with SSD support (>= 0.3.11 plus
+    node, where every watched hit, save and perf number is produced. The pool
+    leg only passes when the storage tier took part in this leg: an offload
+    completed before R2, and the master served or promoted SSD objects during
+    R2/R3. A hit count that a DRAM-only run could have produced is not enough.
+    The runner must provide a Mooncake build with SSD support (>= 0.3.11 plus
     kvcache-ai/Mooncake#4272 prefetch; older images skip cleanly) and space on
     the offload root.
     """
-    config = ExternalDPConfigLoader.from_mapping(_config_mapping(tier_ssd=True))
+    # Sizing, and the validation of its knobs, happens here rather than at
+    # import so that an invalid knob value fails this case alone.
+    sizing = _pd_ssd_sizing()
+    config = ExternalDPConfigLoader.from_mapping(_config_mapping(tier_ssd=True, sizing=sizing))
     case = PoolABCase(
         case_name="nightly_glm53_flash_pd_mooncake_128k_ssd",
         prompt_tokens=GLM53_PROMPT_TOKENS,
@@ -478,21 +573,17 @@ def test_glm53_flash_pd_mooncake_128k_ssd() -> None:
         perf_shared_tokens=GLM53_PERF_SHARED_TOKENS,
         perf_seed_block_tokens=GLM53_PERF_SEED_BLOCK_TOKENS,
         trim_perf_waves=True,
-        # Tier-3 supplement (PR #24542's pattern): two distinct cold prompts
-        # push the shared prefix past the 0.9 eviction watermark into the SSD
-        # tier before R2; the settle window waits for mooncake's asynchronous
+        # Tier-3 supplement (PR #24542's pattern): distinct cold prompts push
+        # the shared prefix past the 0.9 eviction watermark into the SSD tier
+        # before R2; the settle window waits for mooncake's asynchronous
         # offload write-back.
-        pressure_prompts=GLM53_PD_SSD_PRESSURE_PROMPTS,
-        pressure_settle_seconds=GLM53_PD_SSD_SETTLE_SECONDS,
+        pressure_prompts=sizing.pressure_prompts,
+        pressure_settle_seconds=sizing.settle_seconds,
+        # The storage tier must have been written before R2 and read during
+        # R2/R3 of this leg; see the case docstring.
+        require_storage_tier_io=True,
         # Looser than the DRAM-only 0.85: spilled pages reload through the
         # storage tier, which costs throughput without being a pool defect.
-        throughput_limit=GLM53_PD_SSD_TPUT_LIMIT,
-    )
-    print(
-        f"[kv_pool_ssd] nightly_glm53_flash_pd_mooncake_128k_ssd tier3 sizing: "
-        f"segment={GLM53_PD_SSD_SEGMENT}/rank working_set={_PD_SSD_WORKING_SET_MB}MB "
-        f"pressure={GLM53_PD_SSD_PRESSURE_PROMPTS} evict_high=0.9 "
-        f"ssd_offload_root={GLM53_PD_SSD_OFFLOAD_ROOT}",
-        flush=True,
+        throughput_limit=sizing.throughput_limit,
     )
     run_pool_ab_case(config, case)

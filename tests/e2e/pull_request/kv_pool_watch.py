@@ -357,6 +357,7 @@ def run_pool_hit_sequence(
     answer_secret: str | None = None,
     pressure_prompts: list[list[int]] | None = None,
     pressure_settle_seconds: float = 0.0,
+    storage_probe: Callable[[str], None] | None = None,
     tolerance: float = 0.9,
     tag: str = "",
 ) -> dict[str, Any]:
@@ -378,6 +379,9 @@ def run_pool_hit_sequence(
     grows the working set. ``pressure_settle_seconds`` lets an asynchronously
     offloading backend finish its write-back before the hit rounds read the
     prefix back (0 keeps the sequence tight for synchronous tiers).
+    ``storage_probe`` is called with ``"before_r2"`` once the pressure prompts
+    have settled and with ``"after_r3"`` right after the third round, so a
+    tier-3 case can difference its storage-tier counters across the hit rounds.
     """
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
@@ -443,6 +447,8 @@ def run_pool_hit_sequence(
         )
     if prompts and pressure_settle_seconds > 0:
         time.sleep(pressure_settle_seconds)
+    if storage_probe is not None:
+        storage_probe("before_r2")
 
     # R2: first hit
     hit_1, hit_1_texts = _generate(prompt_a)
@@ -453,6 +459,8 @@ def run_pool_hit_sequence(
 
     # R3: repeated hit must not decay
     hit_2, hit_2_texts = _generate(prompt_a)
+    if storage_probe is not None:
+        storage_probe("after_r3")
     snap3 = snapshot_metrics(runner)
     ratio_r3 = _assert_hit(snap2, snap3, "R3")
     if check_output:
@@ -779,19 +787,38 @@ def _report_token_diff(a: LegResult, b: LegResult) -> None:
         )
 
 
+class WatchSetupError(AssertionError):
+    """A watch-side precondition failed; the pool itself is not implicated.
+
+    Raise it from a case's hit phase when the case could not test what it
+    meant to, for example a tier-3 sizing that never spilled. The A/B verdict
+    then reports TEST_DEFECT instead of blaming the pool.
+    """
+
+
+class WatchObservationError(AssertionError):
+    """The watch could not observe what it must gate on (a missing metric or endpoint).
+
+    The A/B verdict reports ENV_BLOCKED, like an engine or store that failed to
+    come up.
+    """
+
+
 @dataclass
 class LegOutcome:
     """Result of one leg, including the phase that failed.
 
     ``env`` marks engine/store failures and perf noise; only those map to
-    ENV_BLOCKED. Assertion failures keep the phase so the classifier can tell a
-    broken control group from a pool defect.
+    ENV_BLOCKED. ``test_defect`` marks a failed watch precondition raised as
+    ``WatchSetupError``. Assertion failures keep the phase so the classifier can
+    tell a broken control group from a pool defect.
     """
 
     result: LegResult | None = None
     error: str | None = None
     phase: str = "ok"
     env: bool = False
+    test_defect: bool = False
 
 
 def _classify(
@@ -806,7 +833,11 @@ def _classify(
         return "ENV_BLOCKED"
     if b.phase == "skipped" and a.error is not None:
         # Pool leg ran first and failed, so the control leg was skipped.
-        return "POOL_DEFECT"
+        return "TEST_DEFECT" if a.test_defect else "POOL_DEFECT"
+    if a.test_defect or b.test_defect:
+        # The watch could not exercise the pool as intended; a pool that was
+        # never driven through the path under test has no defect to report.
+        return "TEST_DEFECT"
     if b.error is not None:
         # A is skipped when B fails. A failure in the shared accuracy function
         # is a test defect; a failure in the local-hit control is not.
@@ -911,7 +942,12 @@ def run_pool_ab(
         except AssertionError as exc:
             # An assertion while starting the leg is an environment problem;
             # later assertions belong to the accuracy/hit phase.
-            return LegOutcome(error=str(exc), phase=phase, env=phase == "build")
+            return LegOutcome(
+                error=str(exc),
+                phase=phase,
+                env=phase == "build" or isinstance(exc, WatchObservationError),
+                test_defect=isinstance(exc, WatchSetupError),
+            )
         except Exception as exc:
             # Engine/store failures are ENV_BLOCKED, not pool assertions.
             return LegOutcome(error=f"{type(exc).__name__}: {exc}", phase=phase, env=True)
