@@ -81,7 +81,11 @@ class AscendGraphManagerMixin:
             forward_fn(CUDAGraphMode.NONE)
             return
 
+        self._before_static_kernel_capture()
         prepare_static_kernels(forward_fn, config)
+
+    def _before_static_kernel_capture(self) -> None:
+        """Prepare graph-external dependencies for the temporary dump graph."""
 
     def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
         if self.breakable_cg_runner is None:
@@ -118,6 +122,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+
+    def _before_static_kernel_capture(self) -> None:
+        # PIECEWISE may have recorded metadata events before the dump graph.
+        # FULL submits its producers inside forward, so there is nothing to join yet.
+        metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+        if metadata is not None:
+            metadata.wait_for_pending_metadata()
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
