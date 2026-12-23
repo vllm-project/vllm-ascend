@@ -41,6 +41,7 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
+from ...compressed_tensors_packed import finish_expert_load, process_expert_matrix
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 
@@ -92,6 +93,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     - Each linear also has ``weight_scale``: ``torch.bfloat16``,
       ``[out_features, 1]``.
 
+    Packed CT checkpoints are repacked to signed output-axis INT4 before TP/EP slicing.
+    Both layouts preserve their original codes and scales.
+
     During loading, ``gate_proj`` and ``up_proj`` are fused into ``w13``
     and ``down_proj`` is loaded as ``w2``. Before
     :meth:`process_weights_after_loading`, their logical shapes are:
@@ -125,6 +129,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     supports_eplb = True
     # Declare the quantization type for this scheme
     quant_type: QuantType = QuantType.W4A8
+    is_ct_packed = False
     act_quant_type: torch.dtype = torch.int8
     fused_activations = frozenset({"silu", "situ"})
 
@@ -170,9 +175,14 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
     ) -> dict[str, Any]:
+        # Each INT32 stores eight codes, with gate and up fused for w13.
+        if self.is_ct_packed and (
+            hidden_sizes % _INT4_VALUES_PER_INT32 or 2 * intermediate_size_per_partition % _INT4_VALUES_PER_INT32
+        ):
+            raise ValueError("Packed CT W4A8 requires hidden size divisible by 8 and intermediate partition by 4")
         param_dict = {}
-        # Note: compressed‑tensors: one int4 per int8; modelslim: packs two int4 into one int8
-        if self.quant_method == COMPRESSED_TENSORS_METHOD:
+        # Expanded CT uses one code per byte; CT packed and Ascend storage use two.
+        if self.quant_method == COMPRESSED_TENSORS_METHOD and not self.is_ct_packed:
             w13_output_size = 2 * intermediate_size_per_partition
             w2_output_size = hidden_sizes
         else:
@@ -374,6 +384,18 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
 
     def process_weights_after_loading_compressed_tensors(self, layer):
+        if self.is_ct_packed:
+            finish_expert_load(layer)
+            for projection in ("w13", "w2"):
+                parameter = getattr(layer, f"{projection}_weight")
+                scale = getattr(layer, f"{projection}_weight_scale")
+                parameter.data, bias = process_expert_matrix(parameter.data, scale.data)
+                replace_parameter(layer, f"{projection}_scale_bias", bias)
+                del bias
+            layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
+            layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data).npu()
+            return
+
         layer.w13_weight.data = transpose_expert_weight_last_two_dims(layer.w13_weight.data)
         layer.w2_weight.data = transpose_expert_weight_last_two_dims(layer.w2_weight.data)
 

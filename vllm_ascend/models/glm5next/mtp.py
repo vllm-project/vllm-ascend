@@ -27,6 +27,7 @@ from vllm.sequence import IntermediateTensors
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
 
+from .ct_loader import glm5next_packed_mapping, guard_glm_load, prepare_glm_packed_weights
 from .model import (
     Glm5NextDecoderLayer,
     Glm5NextMLAAttention,
@@ -201,6 +202,8 @@ class Glm5NextMultiTokenPredictor(nn.Module):
 
 
 class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
+    packed_modules_mapping = glm5next_packed_mapping()
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_text_config
@@ -294,10 +297,12 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         own_head_weight = f"model.layers.{self.model.mtp_start_layer_idx}.shared_head.head.weight"
         self.has_own_lm_head = own_head_weight in loaded_weights
 
+    @guard_glm_load
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if (quant_config := getattr(self, "quant_config", None)) is not None:
             weights = quant_config.get_cache_scale_mapper().apply(weights)
 
+        weights = prepare_glm_packed_weights(self, weights)
         stacked_params_mapping = [
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
@@ -401,6 +406,8 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                         return_success=True,
                     )
                     if success:
+                        if (seen := getattr(self, "_ct_loaded", {}).get(id(param))) is not None:
+                            seen.add((expert_id, shard_id))
                         name = name_mapped
                         break
                 else:

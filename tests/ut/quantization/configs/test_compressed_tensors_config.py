@@ -61,12 +61,26 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         input_q = self._make_input_quant(num_bits=8, strategy="token", dynamic=True, symmetric=True)
         result = self.config._detect_quant_type(weight, input_q, "int-quantized")
         self.assertEqual(result, "W8A8_DYNAMIC")
+        self._assert_unpacked(weight, input_q, "int-quantized", result)
+        weight.type = input_q.type = "float"
+        self._assert_unpacked(weight, input_q, "float-quantized", "W8A8FP8_DYNAMIC")
 
     def test_detect_w4a8_dynamic(self):
         weight = self._make_weight_quant(num_bits=4, strategy="channel", dynamic=False, symmetric=True)
         input_q = self._make_input_quant(num_bits=8, strategy="token", dynamic=True, symmetric=True)
         result = self.config._detect_quant_type(weight, input_q, "int-quantized")
         self.assertEqual(result, "W4A8_DYNAMIC")
+        self._assert_unpacked(weight, input_q, "int-quantized", result)
+        weight.type = input_q.type = "int"
+        input_q.dynamic = False
+        with self.assertRaises(NotImplementedError):
+            self.config._detect_quant_type(weight, input_q, "pack-quantized")
+
+    def _assert_unpacked(self, weight, inputs, fmt, expected):
+        with patch("vllm_ascend.quantization.methods.get_scheme_class", return_value=torch.nn.Module) as get:
+            scheme = self.config._create_scheme_for_layer_type(weight, inputs, fmt, "moe")
+        get.assert_called_once_with(expected, "moe")
+        self.assertFalse(getattr(scheme, "is_ct_packed", False))
 
     def test_detect_w4a16(self):
         from compressed_tensors.quantization import QuantizationType
@@ -78,12 +92,14 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         weight.type = QuantizationType.INT
         result = self.config._detect_quant_type(weight, None, None)
         self.assertEqual(result, "W4A16")
+        self._assert_unpacked(weight, None, "pack-quantized", result)
 
     def test_detect_mxfp4_dynamic(self):
         weight = self._make_mx_quant(num_bits=4, dynamic=False)
         input_q = self._make_mx_quant(num_bits=4, dynamic=True)
         result = self.config._detect_quant_type(weight, input_q, "mxfp4-pack-quantized")
         self.assertEqual(result, "W4A4_MXFP4")
+        self._assert_unpacked(weight, input_q, "mxfp4-pack-quantized", result)
 
     def test_detect_mxfp4_mxfp8_dynamic(self):
         weight = self._make_mx_quant(num_bits=4, dynamic=False)
@@ -200,6 +216,7 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         input_q = self._make_mx_quant(num_bits=8, dynamic=True)
         result = self.config._detect_quant_type(weight, input_q, "mxfp8-quantized")
         self.assertEqual(result, "W8A8_MXFP8")
+        self._assert_unpacked(weight, input_q, "mxfp8-quantized", result)
 
     def test_mixed_precision_preserves_input_activations(self):
         from compressed_tensors.quantization.quant_scheme import MXFP4

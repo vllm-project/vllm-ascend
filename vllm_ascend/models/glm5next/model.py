@@ -83,6 +83,7 @@ from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
+from .ct_loader import glm5next_packed_mapping, guard_glm_load, prepare_glm_packed_weights
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
 from .multimodal import (
     Glm5NextMultiModalProcessor,
@@ -607,6 +608,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
         self.config = config
+        self.quant_config = vllm_config.quant_config
+        self._ct_layer_prefix = f"{prefix}.layers"
 
         self.vocab_size = config.vocab_size
         self.device = current_platform.device_type
@@ -810,7 +813,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
     # Entries are (name, weight) or (name, weight, kwargs); the optional third
     # element carries per-weight loader arguments used by the fused FP8 paths.
+    @guard_glm_load
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
+        weights = prepare_glm_packed_weights(self, weights)
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             (".conv1d", ".q_conv1d", 0),
@@ -935,6 +940,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                         return_success=True,
                     )
                     if success:
+                        if (seen := getattr(self, "_ct_loaded", {}).get(id(param))) is not None:
+                            seen.add((expert_id, expert_shard_id))
                         name = name_mapped
                         break
                 else:
@@ -960,6 +967,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
 class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2MixtureOfExperts, IsHybrid, SupportsEagle3):
     supports_replayssm: ClassVar[Literal[True]] = True
+    packed_modules_mapping = glm5next_packed_mapping()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1069,6 +1077,7 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
 )
 class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerState, IsHybrid, SupportsEagle3):
     supports_replayssm: ClassVar[Literal[True]] = True
+    packed_modules_mapping = glm5next_packed_mapping(Glm4vForConditionalGeneration.packed_modules_mapping)
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as
     # hybrid (auto-aligns mamba/attention block sizes, sizes the mamba state

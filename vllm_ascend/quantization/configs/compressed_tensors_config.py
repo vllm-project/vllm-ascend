@@ -22,6 +22,7 @@ from typing import Any, Optional, cast
 import torch
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy, QuantizationType
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -132,9 +133,10 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                     else is_activation_quantization_format(quant_format)
                 )
                 mixed_precision_format = quant_format == CompressionFormat.mixed_precision.value
+                packed_format = (format or quant_format) == CompressionFormat.pack_quantized.value
 
                 input_activations = quant_config.get("input_activations")
-                if (act_quant_format or mixed_precision_format) and input_activations is not None:
+                if (act_quant_format or mixed_precision_format or packed_format) and input_activations is not None:
                     target_scheme_map[target]["input_activations"] = QuantizationArgs.model_validate(input_activations)
         return target_scheme_map
 
@@ -207,6 +209,15 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         self._add_fused_moe_to_target_scheme_map()
 
         weight_quant, input_quant, format = self._get_quant_args(layer, layer_name)
+        # A fused MoE has one storage layout, even when expert 0 is ignored.
+        if layer_name and layer_name.endswith(".0.gate_proj") and self.has_packed_w4a8:
+            prefix = layer_name.removesuffix(".0.gate_proj")
+            packed = self._is_packed_w4a8(weight_quant, input_quant, format)
+            for expert in range(layer.moe_config.num_logical_experts):
+                for proj in ("gate", "up", "down"):
+                    name = f"{prefix}.{expert}.{proj}_proj"
+                    if self._packed_group(self.get_scheme_dict(layer, name)) != packed:
+                        raise NotImplementedError(f"Packed W4A8 requires a uniform routed MoE layout: {name}")
         if weight_quant is None:
             return None
 
@@ -311,6 +322,14 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
         # Determine the quantization type
         quant_type = self._detect_quant_type(weight_quant, input_quant, format)
+        packed = self._is_packed_w4a8(weight_quant, input_quant, format)
+        if packed:
+            # Only these loaders convert weight_packed before native TP/EP slicing.
+            runtime = get_current_vllm_config_or_none()
+            text_config = getattr(getattr(runtime, "model_config", None), "hf_text_config", None)
+            model_type = getattr(text_config, "model_type", None)
+            if layer_type != "moe" or model_type not in ("glm5_next", "glm5_next_text", "glm5_next_mtp"):
+                raise NotImplementedError("Packed CT W4A8 requires the GLM-5.3-Flash routed MoE loader.")
 
         # Get the scheme class from registry
         scheme_cls = get_scheme_class(quant_type, layer_type)
@@ -320,7 +339,28 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 f"quant_type={quant_type}, layer_type={layer_type}."
             )
 
-        return scheme_cls()
+        scheme = scheme_cls()
+        if packed:
+            scheme.is_ct_packed = True
+        return scheme
+
+    @property
+    def has_packed_w4a8(self) -> bool:
+        return any(self._packed_group(group) for group in self.target_scheme_map.values())
+
+    def _packed_group(self, group) -> bool:
+        return group is not None and self._is_packed_w4a8(
+            group.get("weights"), group.get("input_activations"), group.get("format")
+        )
+
+    def _is_packed_w4a8(self, weight, activation, fmt) -> bool:
+        return (
+            (fmt or self.quant_format) == CompressionFormat.pack_quantized.value
+            and weight is not None
+            and activation is not None
+            and weight.type == activation.type == QuantizationType.INT
+            and self._is_dynamic_token_w4a8(weight, activation)
+        )
 
     def _detect_quant_type(
         self,
@@ -360,6 +400,9 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             assert self.quant_description is not None
             self.quant_description["group_size"] = weight_quant.group_size or 32
             return "W4A8_MXFP"
+
+        if self._is_packed_w4a8(weight_quant, input_quant, format):
+            return "W4A8_DYNAMIC"
 
         # MXFP8: static FP8 group-wise weights + dynamic FP8 group-wise activations.
         if format == CompressionFormat.mxfp8_quantized.value and self._is_dynamic_group_mx(
