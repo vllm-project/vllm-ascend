@@ -697,12 +697,12 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                 host_pool=host_pool,
                 device=source.device,
                 max_num_reqs=max_num_reqs,
+                rows_per_unit=1,
                 **(
                     {"resident_source_index": group}
                     if vllm_version_is("0.35.0")
                     else {
                         "device_group_index": group,
-                        "rows_per_unit": 1,
                         "residency_hot": view,
                         "residency_host_cache": host_cache,
                     }

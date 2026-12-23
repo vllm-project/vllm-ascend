@@ -213,9 +213,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             }
             if not vllm_version_is("0.35.0"):
                 allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_async
-                allocate_kwargs["num_decode_step_tokens"] = (
-                    1 + self.num_spec_tokens + self.num_lookahead_tokens if self.num_spec_tokens else 0
-                )
+                allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
             new_blocks = self.kv_cache_manager.allocate_slots(request, 0, **allocate_kwargs)
             if new_blocks is None:
                 kv_not_ready_req_ids.add(request.request_id)
@@ -1161,9 +1159,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 }
                 if not vllm_version_is("0.35.0"):
                     allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
-                    allocate_kwargs["num_decode_step_tokens"] = (
-                        1 + self.num_spec_tokens + self.num_lookahead_tokens if self.num_spec_tokens else 0
-                    )
+                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
                 new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:
