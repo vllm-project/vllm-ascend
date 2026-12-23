@@ -876,7 +876,6 @@ presets:
           - '8192'
           - '--max-num-seqs'
           - '16'
-          - '--enable-prefix-caching'
           - '--swa-bounded-replay'
           - '--enforce-eager'
           - '--enable-eplb'
@@ -922,7 +921,6 @@ presets:
           - '86'
           - '--gpu-memory-utilization'
           - '0.92'
-          - '--no-enable-prefix-caching'
           - '--no-swa-bounded-replay'
         env:
           VLLM_HOST_IP: $DECODE_NODE_1
@@ -946,8 +944,8 @@ presets:
               kv_connector_extra_config: null
     source:
       label: DeepSeek-V4.1-Flash §5.2 · 950DT FP8 (1214) 1P1D
-      href: https://github.com/vllm-project/vllm-ascend/blob/961d882fb63198d6fc1ec6a42aeab7830848e083/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L368-L861
-      revision: 961d882fb63198d6fc1ec6a42aeab7830848e083
+      href: https://github.com/vllm-project/vllm-ascend/blob/9b26b2c7137c866eb1f40f6d27f0e4581523176b/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L368-L858
+      revision: 9b26b2c7137c866eb1f40f6d27f0e4581523176b
     runbook: |-
       **NOTE — Decode node MoE backend**
 
@@ -1254,11 +1252,11 @@ presets:
     select: *dsv41_memcache_selection
     source:
       label: DeepSeek-V4.1-Flash §5.3.1 · 950DT FP8 (1214) Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/961d882fb63198d6fc1ec6a42aeab7830848e083/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1838-L2253
-      revision: 961d882fb63198d6fc1ec6a42aeab7830848e083
+      href: https://github.com/vllm-project/vllm-ascend/blob/9b26b2c7137c866eb1f40f6d27f0e4581523176b/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1834-L2243
+      revision: 9b26b2c7137c866eb1f40f6d27f0e4581523176b
     router_port: 1999
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/961d882fb63198d6fc1ec6a42aeab7830848e083/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1862-L1945
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/9b26b2c7137c866eb1f40f6d27f0e4581523176b/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1857-L1940
       hosts: [p, d]
       proxy: {host: p, args: [--workers, '4']}
       model_path: ${MODEL_PATH}
@@ -1340,7 +1338,6 @@ presets:
           - '16'
           - --gpu-memory-utilization
           - '0.90'
-          - --enable-prefix-caching
           - --swa-bounded-replay
           - --enforce-eager
           - --enable-eplb
@@ -1383,7 +1380,6 @@ presets:
           - '86'
           - --gpu-memory-utilization
           - '0.92'
-          - --no-enable-prefix-caching
           - --no-swa-bounded-replay
           - --compilation-config
           - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}'
@@ -1406,14 +1402,14 @@ presets:
       Both worker containers require `fastokens>=0.3.6` because Prefill and Decode set `VLLM_USE_FASTOKENS=1`.
       Prefill uses `torch_gloo` with `window_size: 100` and `step_interval: 200` for frequent EPLB rebalancing during short benchmarks.
       For production, start with the defaults of `window_size: 1000` and `step_interval: 3000`.
-      For a new pool on each host, follow the [Memcache setup in §5.3.1.1](https://github.com/vllm-project/vllm-ascend/blob/961d882fb63198d6fc1ec6a42aeab7830848e083/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1862-L1945) to check the dedicated NVMe device for partitions, mounts and signatures.
+      For a new pool on each host, follow the [Memcache setup in §5.3.1.1](https://github.com/vllm-project/vllm-ascend/blob/9b26b2c7137c866eb1f40f6d27f0e4581523176b/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1857-L1940) to check the dedicated NVMe device for partitions, mounts and signatures.
       For a new SSD pool, use only empty, dedicated devices. The current Memcache release requires `force_new_disk = true`, which reinitializes the SSD cache at every startup and can erase data.
       For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService on Prefill.
       For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both hosts. Skip disk setup, configuration generation and MetaService startup. The reuse check requires `ubsio.standalone.force_new_disk = false` for SSDs. If the check fails, stop and consult the pool operator.
       Start both multi-port DP launches. Check ports 7100-7107 on both hosts before starting the proxy on port 1999.
 
-      For an external hit test, restart all Prefill workers with `--no-enable-prefix-caching` and send two long requests with the same prefix and different suffixes.
-      Check [external hits across all Prefill ranks and MetaService DRAM get hits (§5.3.1.4)](https://github.com/vllm-project/vllm-ascend/blob/961d882fb63198d6fc1ec6a42aeab7830848e083/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2228-L2253). Restore local prefix caching after validation.
+      Send a long prompt to populate the pool. Reuse its prefix with a different suffix on a Prefill rank that does not have the prefix in HBM.
+      Check [external hits across all Prefill ranks and MetaService DRAM get hits (§5.3.1.4)](https://github.com/vllm-project/vllm-ascend/blob/9b26b2c7137c866eb1f40f6d27f0e4581523176b/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2221-L2243).
 
       **Patch for Ascend 950 NPUs with 36 Cube cores**
 
@@ -2608,7 +2604,7 @@ guide_sections:
     `false` before reuse. For an existing pool, check each LocalService
     configuration and select **Use existing pool**.
 
-    - [950DT FP8 (1214) DP8 Memcache (§5.3.1)](https://github.com/vllm-project/vllm-ascend/blob/961d882fb63198d6fc1ec6a42aeab7830848e083/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1838-L2253) uses HBM, DRAM and SSD. Each worker reserves 20 GiB of DRAM and 5 GiB for SSD I/O.
+    - [950DT FP8 (1214) DP8 Memcache (§5.3.1)](https://github.com/vllm-project/vllm-ascend/blob/9b26b2c7137c866eb1f40f6d27f0e4581523176b/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1834-L2243) uses HBM, DRAM and SSD. Each worker reserves 20 GiB of DRAM and 5 GiB for SSD I/O.
     - [950DT FP8 (1017) DP8 Memcache (§5.3.1)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool) starts one MetaService. Each worker contributes memory through its embedded LocalService. Once Meta is ready, start all worker groups.
     - [A3 Memcache (§5.3.2)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool) starts one capacity provider on each model host. Wait for both providers to log `Successfully initialized Memcache` before starting Prefill, then Decode. The engine clients contribute zero DRAM. For SSD reuse, check the provider's configuration on each host.
     - [A2 Memcache (§5.3.3)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool) starts one MetaService on Prefill. W4A8 (1017 and 1214) uses Prefill (DP2/PCP4) and Decode (DP8) on two hosts.
