@@ -2102,6 +2102,10 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
             "Full-graph LoRA with expert parallelism requires MoE sequence parallelism off. "
             "Unset additional_config.enable_flashcomm1 and VLLM_ASCEND_ENABLE_FLASHCOMM1 to disable FlashComm1."
         )
+    if parallel.data_parallel_size != 1:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires data parallelism size 1. Set --data-parallel-size 1."
+        )
     if parallel.prefill_context_parallel_size != 1:
         raise ValueError(
             "Full-graph LoRA with expert parallelism requires prefill context parallelism size 1. "

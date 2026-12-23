@@ -523,9 +523,11 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
     [
         (2, 1, 1, False, "linear", False, False, None),
         (1, 1, 1, False, "round_robin", False, False, None),
-        (2, 2, 1, True, "linear", False, False, "enable_flashcomm1"),
+        (2, 1, 1, True, "linear", False, False, "enable_flashcomm1"),
+        (1, 2, 1, False, "linear", False, False, "--data-parallel-size 1"),
+        (2, 2, 1, False, "linear", False, False, "--data-parallel-size 1"),
         (1, 1, 2, False, "linear", False, False, "--prefill-context-parallel-size 1"),
-        (1, 2, 1, False, "round_robin", False, False, "--expert-placement-strategy linear"),
+        (2, 1, 1, False, "round_robin", False, False, "--expert-placement-strategy linear"),
         (2, 1, 1, False, "linear", True, False, "mix_placement"),
         (2, 1, 1, False, "linear", False, True, "--enable-moe-shared-loras"),
     ],
