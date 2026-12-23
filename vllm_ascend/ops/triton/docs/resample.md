@@ -236,15 +236,15 @@ resample(
 
 ### JIT warmup
 
-After the Model Runner V2 loader selects the rejection sampler and allocates
-the draft cache, it registers `TritonResampleKernel` inside the runner's active
-`JitWarmupRegistry` window. Startup warmup compiles both
-`SKIP_MASKED_BLOCKS=False` and `True` for full-draft verification, including
-block verification. One-hot verification registers the original unskipped
-variant, avoiding an extra block reduction. Registration covers the original
-logits dtype and the FP32 logits produced by sampling processors, the draft
-cache's actual dtype and strides, and unaligned chunk starts when the
-vocabulary byte width is not a multiple of 16.
+During startup `kernel_warmup()`, `register_resample_warmup()` inspects the
+selected Model Runner V2 rejection sampler and draft cache and registers
+`TritonResampleKernel` inside the runner's active `JitWarmupRegistry` window.
+Startup warmup compiles both `SKIP_MASKED_BLOCKS=False` and `True` for
+full-draft verification, including block verification. One-hot verification
+registers the original unskipped variant, avoiding an extra block reduction.
+Registration covers the original logits dtype and the FP32 logits produced by
+sampling processors, the draft cache's actual dtype and strides, and unaligned
+chunk starts when the vocabulary byte width is not a multiple of 16.
 
 The public `resample()` function uses the same wrapper and launch arguments
 as warmup. Compilation creates tensor metadata without allocating or running

@@ -37,7 +37,6 @@ from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
-from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -62,7 +61,6 @@ from vllm.v1.worker.gpu.model_runner import (
     GPUModelRunner,
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
@@ -121,7 +119,6 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.triton.spec_decode.resample import _RESAMPLE_KERNEL
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -395,8 +392,6 @@ class NPUModelRunner(GPUModelRunner):
 
         expert_offload.initialize(self)
 
-        self._register_resample_warmup()
-
         # In cudagraph modes the dumper must be started before graph capture so
         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts
         # the dumper at the end of load_model).
@@ -417,30 +412,6 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
-
-    def _register_resample_warmup(self) -> None:
-        """Register after the parent loader selects the sampler and draft cache."""
-        if not isinstance(self.rejection_sampler, RejectionSampler):
-            return
-        draft_cache = self.speculator.draft_logits if isinstance(self.speculator, DraftModelSpeculator) else None
-        draft_logits = (
-            TritonWarmupTensor(
-                draft_cache.values.dtype,
-                shape=tuple(draft_cache.values.shape),
-                strides=tuple(draft_cache.values.stride()),
-            )
-            if draft_cache is not None
-            else None
-        )
-        with self.jit_warmup_registry.activate():
-            _RESAMPLE_KERNEL.register_warmup(
-                vocab_size=self.vocab_size,
-                logits_dtype=self.dtype,
-                draft_logits=draft_logits,
-                token_dtype=self.input_buffers.input_ids.dtype,
-                mapping_dtype=torch.int64,
-                use_block_verification=self.rejection_sampler.use_block_verification,
-            )
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):

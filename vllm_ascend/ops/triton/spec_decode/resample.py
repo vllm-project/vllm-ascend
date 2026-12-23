@@ -543,6 +543,35 @@ class TritonResampleKernel(AscendTritonJitKernel["TritonResampleKernel.CompileKe
 _RESAMPLE_KERNEL = TritonResampleKernel()
 
 
+def register_resample_warmup(runner: Any) -> None:
+    """Register resample warmup keys for runners using the MRV2 rejection sampler."""
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    rejection_sampler = getattr(runner, "rejection_sampler", None)
+    if not isinstance(rejection_sampler, RejectionSampler):
+        return
+    speculator = getattr(runner, "speculator", None)
+    draft_cache = speculator.draft_logits if isinstance(speculator, DraftModelSpeculator) else None
+    draft_logits = (
+        TritonWarmupTensor(
+            draft_cache.values.dtype,
+            shape=tuple(draft_cache.values.shape),
+            strides=tuple(draft_cache.values.stride()),
+        )
+        if draft_cache is not None
+        else None
+    )
+    _RESAMPLE_KERNEL.register_warmup(
+        vocab_size=runner.vocab_size,
+        logits_dtype=runner.dtype,
+        draft_logits=draft_logits,
+        token_dtype=runner.input_buffers.input_ids.dtype,
+        mapping_dtype=torch.int64,
+        use_block_verification=rejection_sampler.use_block_verification,
+    )
+
+
 def resample(
     sampled: torch.Tensor,
     num_sampled: torch.Tensor,
