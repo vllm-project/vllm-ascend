@@ -209,4 +209,16 @@ These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disagg
 
 - For disaggregated SFA serving with DCP on Prefill and HiSparse on Decode, see [Prefill DCP with HiSparse on Decode](hisparse.md#prefill-dcp-with-hisparse-on-decode).
 
+#### Experimental shared MemCache pool
+
+`LayerwisePoolConnector` can exchange full prefix blocks with `AscendStoreConnector` when both use `backend="memcache"`, the same `cache_prefix` and compatible Store layouts. Use PP=1 and keep PCP=1 on Decode. Configure Decode as `kv_consumer` and leave `save_decode_cache` unset (default `false`) for read-only operation. The model itself must support the requested parallelism. In particular, the GLM-Next KPool sparse indexer requires DCP=1.
+
+- **PCP.** The producer's `store_tp_size` defaults to TP × PCP. Omit it on both PD endpoints unless Decode needs a particular ordinary lookup layout. Decode TP must divide the producer's Store width. For ordinary pooling, set `store_tp_size` explicitly to that width. For example, P with TP4/PCP2 and D with TP4/PCP1 share eight recurrent head shards. Each D worker restores two.
+- **DCP handoff for MLA.** Omit `decode_dcp_size` on Prefill and `prefill_dcp_size` on Decode to keep each endpoint's native layout. Read-only Decode maps global token positions to Prefill objects and local kernel blocks. DCP widths, interleaves and logical page lengths can differ. For example, with 128-token local pages and 128-token interleave, DCP2 Prefill stores two 256-token logical pages for the first 512 tokens. DCP4 Decode assembles one logical page from their four shards. Replicated SFA indexer objects remain separate. Independent indexer CP is unsupported.
+- **Alignment and compatibility.** Each endpoint's DCP interleave must divide the local page and align with compressed rows. Follow the model's kernel alignment rules. The two logical page lengths need not divide each other. Both endpoints must agree on group membership, component types, head partitions in Store and model epoch. Recurrent layers restore the committed state at the Prefill boundary into the corresponding local checkpoint. Circular buffers still require matching layouts.
+- **Handoff metadata.** Upgrade Decode before Prefill and forward the complete `kv_transfer_params` through a trusted router. The handoff includes the original prompt digest, producer page and hash sizes, Store stripes and one hash per distinct reusable page boundary. Decode validates the prompt and schema and reads Prefill keys even when its local hash interval differs.
+- **Ordinary prefix reuse.** Both engines still need matching Store layouts and prefix hashes to discover the same objects independently. To share a common layout across unequal MLA DCP widths, set `decode_dcp_size` on P and `prefill_dcp_size` on D in `kv_connector_extra_config`. This optional mode requires divisible widths, whole-page interleave and equal logical page lengths. A prefix hit requires all shards.
+
+MemCache handoff soft pins are still simulated. Allow enough capacity to retain objects through the first Decode read.
+
 For implementation details, see the [Context Parallel design document](../../developer_guide/Design_Documents/context_parallel.md).

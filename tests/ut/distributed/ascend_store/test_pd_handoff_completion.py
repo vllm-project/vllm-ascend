@@ -36,7 +36,7 @@ def test_each_consumer_releases_its_logical_share_including_local_hits(consumer_
             chunk_size=4,
             hash_block_size=2,
             object_keys=lambda digest: tuple(f"{shard}@{digest}" for shard in owned),
-            partial_digest=lambda digest, count: f"partial_{count}_{digest}",
+            partial_keys=lambda digest, count: tuple(f"{shard}@partial_{count}_{digest}" for shard in owned),
         )
         common = SimpleNamespace(
             io=SimpleNamespace(backend=backend),

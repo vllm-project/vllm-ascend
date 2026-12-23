@@ -9,6 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, pin
 
@@ -37,7 +38,14 @@ class PoolPDWorker:
 
         def add_keys(layout, keys):
             shards = getattr(layout, "store_tp", 1)
-            divisor = shards if writing else max(self.pool.tp_size, shards)
+            # A D rank reads just its own sequence shard. For each key
+            # count only replicas of that shard, including local hits.
+            common = getattr(layout, "common_dcp_size", 1)
+            if writing:
+                divisor = shards * common
+            else:
+                readers = self.pool.tp_size // getattr(layout, "dcp_size", 1)
+                divisor = max(readers, shards) * common
             store_tp = self.handoff_store_tp if request.store_tp is None else request.store_tp
             plans.extend(list(keys) * (store_tp // divisor))
 
@@ -58,7 +66,14 @@ class PoolPDWorker:
                 add_keys(layout, (layout.snapshot_key(None, request.prompt_digest, cache_end),))
             else:
                 plans.extend(layout.snapshot(blocks[0], request.prompt_digest, cache_end))
-        for gid, layout, draft in self.transfer.prefix_layouts(request.store_tp):
+        layouts = (
+            self.transfer.prefix_layouts(request.store_tp)
+            if request.producer_pages is None
+            else self.transfer.pd_layouts(
+                request.store_tp, request.producer_pages, request.producer_hash_size, request.producer_dcp
+            )
+        )
+        for gid, layout, draft in layouts:
             if writing and layout.replicated and layout.writer_rank != 0:
                 continue
             complete, remainder = divmod(cache_end, layout.chunk_size)
@@ -75,51 +90,70 @@ class PoolPDWorker:
                 else:
                     plans.extend(layout.objects(0, blocks[index], digest))
                 continue
-            first = 0 if keys_only else request.local_tokens // layout.chunk_size
             unhashed = None
+            first = 0 if keys_only else request.local_tokens // layout.chunk_size
             if not writing and not keys_only and request.unhashed_block_ids is not None:
-                # The scheduler reports the deepest attention hit. A different
-                # group may have missed part of that prefix, so decide which
-                # blocks to restore from each group's actual allocation.
+                # Attention groups can have different local hit lengths.
                 unhashed = set(request.unhashed_block_ids[gid])
                 first = 0
-            if not tail_only or draft:
-                for index in range(first, complete):
-                    end = (index + 1) * layout.chunk_size
-                    hash_index = end // layout.hash_block_size - 1
-                    if draft:
-                        digest = draft_block_digest(request.block_hashes, hash_index, request.draft_key_suffixes)
-                        if digest is None:
-                            digest = f"pd_mtp_{end}_{request.prompt_digest}"
-                        elif tail_only:
-                            # Ordinary prefix publication owns reusable draft blocks.
-                            continue
-                    else:
-                        digest = block_hash_to_str(request.block_hashes[hash_index])
-                    block_id = 1 if keys_only else blocks[index]
+            needs_tail = keys_only or writing or receive_end > complete * layout.chunk_size
+            scatter = not writing and request.producer_pages is not None and layout.requires_scatter
+            pages = self._attention_pages(
+                request, layout, draft, first, complete, remainder if needs_tail else 0, tail_only
+            )
+            for index, length, digest in pages:
+                full = length == layout.chunk_size
+                start = index * layout.chunk_size
+                if keys_only and scatter and (layout.store_dcp_size > 1 or layout.dcp_size > 1):
+                    plans.extend(
+                        layout.remapped_keys(digest, length, self.pool.tp_rank, self.pool.tp_size, request.store_tp)
+                    )
+                elif keys_only:
+                    add_keys(layout, layout.object_keys(digest) if full else layout.partial_keys(digest, length))
+                elif scatter:
+                    plans.extend(
+                        layout.restore_pages(start, length, digest, blocks, unhashed, request.local_tokens, receive_end)
+                    )
+                elif full:
+                    block_id = blocks[index]
                     if block_id <= 0:
                         raise ValueError("PD cannot restore a null full-attention block")
-                    if unhashed is not None and block_id not in unhashed:
-                        continue
-                    if keys_only:
-                        add_keys(layout, layout.object_keys(digest))
-                    else:
-                        plans.extend(layout.objects(index * layout.chunk_size, block_id, digest))
-            needs_tail = keys_only or writing or receive_end > complete * layout.chunk_size
-            if remainder and needs_tail and (keys_only or request.local_tokens < request.prompt_tokens):
-                if not keys_only and (complete >= len(blocks) or blocks[complete] <= 0):
-                    raise ValueError("PD tail has no allocated block")
-                if unhashed is not None and blocks[complete] not in unhashed:
-                    raise ValueError("PD tail requires a private destination block")
-                if keys_only:
-                    add_keys(layout, layout.object_keys(layout.partial_digest(request.prompt_digest, remainder)))
+                    if unhashed is None or block_id in unhashed:
+                        plans.extend(layout.objects(start, block_id, digest))
                 else:
-                    plans.extend(
-                        layout.partial_objects(
-                            complete * layout.chunk_size, blocks[complete], request.prompt_digest, remainder
-                        )
-                    )
+                    if index >= len(blocks) or blocks[index] <= 0:
+                        raise ValueError("PD tail has no allocated block")
+                    if unhashed is not None and blocks[index] not in unhashed:
+                        raise ValueError("PD tail requires a private destination block")
+                    plans.extend(layout.partial_objects(start, blocks[index], digest, length))
         return tuple(plans)
+
+    @staticmethod
+    def _attention_pages(request, layout, draft, first, complete, remainder, tail_only):
+        """Use the same P object identities for publication, restore and release."""
+        size = layout.chunk_size
+        # Ordinary publication owns every reusable target page.
+        if tail_only and not draft:
+            first = max(first, len(request.block_hashes) * layout.hash_block_size // size)
+        for index in range(first, complete):
+            end = (index + 1) * size
+            slot = end // layout.hash_block_size - 1
+            if draft:
+                digest = draft_block_digest(request.block_hashes, slot, request.draft_key_suffixes)
+                if digest is None:
+                    digest = f"pd_mtp_{end}_{request.prompt_digest}"
+                elif tail_only:
+                    continue
+            elif slot >= len(request.block_hashes):
+                # A full terminal page can still lack Core's lookahead token.
+                if end != (request.cache_tokens or request.prompt_tokens):
+                    raise ValueError("Missing pool PD prefix hash")
+                digest = f"pd_full_{end}_{request.prompt_digest}"
+            else:
+                digest = block_hash_to_str(request.block_hashes[slot])
+            yield index, size, digest
+        if remainder:
+            yield complete, remainder, request.prompt_digest
 
     def _protect_handoffs(self):
         if not self.handoff_requests:
@@ -176,9 +210,26 @@ class PoolPDWorker:
     def _restore(self, request):
         self._validate_handoff(request)
         plans = self._plans(request, tail_only=False, writing=False)
-        if plans:
+        whole, partial = [], []
+        for plan in plans:
+            if request.producer_pages is not None and sum(part.size for part in plan.segments) < plan.size:
+                partial.append(plan)
+            else:
+                whole.append(plan)
+        if partial:
+            # Keyed GET cannot omit bytes from the middle of an object. Use
+            # offset reads for DCP stripes and partial hits. Keep background
+            # receive sessions separate from ordinary layerwise I/O.
+            io = MemcacheStoreLayoutIO(self.transfer.io.backend, self.transfer.io.lease_ttl_ms)
+            session = io.begin(partial, writing=False)
+            try:
+                io.copy(session)
+                io.finish(session)
+            finally:
+                io.abort(session)
+        if whole:
             addresses, sizes = [], []
-            for plan in plans:
+            for plan in whole:
                 parts = sorted(plan.ranges, key=lambda part: part.offset)
                 offset = 0
                 for part in parts:
@@ -191,8 +242,8 @@ class PoolPDWorker:
                 sizes.append([part.size for part in parts])
             # The SDK owns read protection and completes the native copies before
             # returning. Only then can this consumer drop its handoff references.
-            results = self.transfer.io.backend.get([plan.key for plan in plans], addresses, sizes)
-            if results is None or len(results) != len(plans) or any(results):
+            results = self.transfer.io.backend.get([plan.key for plan in whole], addresses, sizes)
+            if results is None or len(results) != len(whole) or any(results):
                 raise RuntimeError(f"MemCache PD key read failed: {results}")
         self._release_handoff(request)
         logger.info(
@@ -200,14 +251,19 @@ class PoolPDWorker:
             request.request_id,
             request.cache_tokens,
             len(plans),
-            sum(plan.size for plan in plans),
+            sum(plan.size for plan in whole) + sum(part.size for plan in partial for part in plan.segments),
         )
 
     def _validate_handoff(self, request):
         if request.load_error:
             raise ValueError(request.load_error)
         if request.handoff_schema is not None:
-            expected = self.transfer.describe_groups(request.store_tp)["handoff_schema"]
+            expected = self.transfer.describe_groups(
+                request.store_tp,
+                pages=request.producer_pages,
+                hash_size=request.producer_hash_size,
+                dcp_layouts=request.producer_dcp,
+            )["handoff_schema"]
             if request.handoff_schema != expected:
                 raise ValueError("Incompatible pool PD cache schema for producer Store TP")
 
