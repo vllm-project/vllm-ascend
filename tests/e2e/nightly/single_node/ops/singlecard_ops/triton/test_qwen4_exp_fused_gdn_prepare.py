@@ -4,7 +4,6 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 
@@ -73,52 +72,6 @@ def test_fused_gdn_prepare(num_tokens, qkv_width, num_v_heads, dtype, strided):
 
     if supplied_out is not None:
         assert core_attn_out is supplied_out
-
-
-@pytest.mark.parametrize("activation", ["swish", "sigmoid"])
-@pytest.mark.parametrize(
-    "rank_rows",
-    [
-        pytest.param([0, 7, 1, 6, 2, 5, 3, 4], id="pcp4"),
-        pytest.param([0, 3, 4, 5, 10, 11, 1, 2, 6, 7, 8, 9], id="pcp2-requests-4-and-8"),
-    ],
-)
-def test_pcp_prepare_and_norm_scatter_preserve_gate_rows(rank_rows, activation):
-    torch.manual_seed(2)
-    tokens, width, heads, dim = len(rank_rows), 5120, 24, 128
-    order = torch.tensor(rank_rows, device="cpu")
-    scatter = order.to("npu")
-    restore = order.argsort().to("npu")
-    valid = torch.ones(tokens, dtype=torch.bool, device="npu")
-    qkvz = torch.randn(tokens, width + heads * dim, dtype=torch.bfloat16, device="npu")
-    ba = torch.randn(tokens, 2 * heads, device="npu")
-    packed = qkvz[scatter]
-    qkv, z, b, a, _ = fused_gdn_prepare(packed, ba[scatter], width, heads, dim, restore_idx=restore)
-    torch.testing.assert_close(qkv, qkvz[:, :width], rtol=0, atol=0)
-    torch.testing.assert_close(b, ba[:, :heads], rtol=0, atol=0)
-    torch.testing.assert_close(a, ba[:, heads:], rtol=0, atol=0)
-    assert z.data_ptr() == packed[:, width:].data_ptr()
-
-    # The TP1 baseline applies gated RMSNorm to logical rows before selecting each rank's output.
-    x = torch.randn(tokens, heads, dim, dtype=qkvz.dtype, device="npu")
-    weight = torch.randn(dim, dtype=qkvz.dtype, device="npu")
-    logical_z = qkvz[:, width:].reshape_as(z)
-    logical_out, _, _ = layer_norm_fwd_npu(
-        x.reshape(-1, dim),
-        weight,
-        None,
-        1e-6,
-        z=logical_z,
-        norm_before_gate=True,
-        is_rms_norm=True,
-        activation=activation,
-    )
-    logical = gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, None, None, activation=activation, restore_idx=restore)
-    combined = gdn_layer_norm_scatter_npu(
-        x, z, weight, 1e-6, scatter, valid, activation=activation, restore_idx=restore
-    )
-    torch.testing.assert_close(logical, logical_out.reshape_as(x))
-    torch.testing.assert_close(combined, logical_out.reshape_as(x)[scatter])
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float16, 2**-9), (torch.bfloat16, 2**-6)])

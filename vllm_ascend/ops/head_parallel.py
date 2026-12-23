@@ -7,8 +7,55 @@ from copy import copy
 import torch
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, init_model_parallel_group
+from vllm.logger import logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
+
+from vllm_ascend.distributed.utils import all_gather_async
+
+
+def create_reverse_pcp_group() -> GroupCoordinator | None:
+    """Reverse each existing PCP group without assuming contiguous world ranks."""
+    pcp = get_pcp_group()
+    # Ascend's GroupCoordinator patch retains the complete topology for HCCL restore.
+    groups = getattr(pcp, "group_ranks", None)
+    if groups is None:
+        return None
+    world = get_world_group()
+    reverse = init_model_parallel_group(
+        [ranks[::-1] for ranks in groups],
+        world.local_rank,
+        world.backend,
+        group_name="gdn_input",
+        use_device_communicator=False,
+    )
+    try:
+        expected = pcp.ranks[::-1]
+        if reverse.ranks != expected or torch.distributed.get_process_group_ranks(reverse.device_group) != expected:
+            raise RuntimeError("GDN tail gather requires reverse PCP rank order")
+    except Exception:
+        try:
+            reverse.destroy()
+        except Exception:
+            logger.exception("Failed to clean up the invalid reverse PCP group")
+        raise
+    return reverse
+
+
+def gather_pcp_head_tail(hidden_states: torch.Tensor, pcp: GroupCoordinator, reverse: GroupCoordinator) -> torch.Tensor:
+    """Gather balanced DualChunkSwap rows directly into logical token order."""
+    # Rank r owns chunk r followed by chunk 2P-1-r. The two collectives
+    # write disjoint halves, in ascending and descending PCP rank order.
+    head, tail = hidden_states.contiguous().chunk(2, dim=0)
+    output = hidden_states.new_empty((pcp.world_size * hidden_states.shape[0], *hidden_states.shape[1:]))
+    first, second = output.chunk(2, dim=0)
+    _, head_work = all_gather_async(head, pcp, output=first)
+    try:
+        _, tail_work = all_gather_async(tail, reverse, output=second)
+        tail_work.wait()
+    finally:
+        head_work.wait()
+    return output
 
 
 def create_head_parallel_group() -> GroupCoordinator:

@@ -547,7 +547,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 if getattr(layer, "use_packed_gdn", False):
                     from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import register_packed_gdn_prepare_warmup
 
-                    register_packed_gdn_prepare_warmup(descriptor, pcp=pcp is not None and pcp.world_size > 1)
+                    register_packed_gdn_prepare_warmup(descriptor)
                 else:
                     register_gdn_prepare_warmup(descriptor)
 
@@ -1639,22 +1639,16 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
     def _attach_pcp(self, metadata, context):
         metadata = super()._attach_pcp(metadata, context)
-        # Every PCP rank must choose the same collective. Use the global
-        # prefill counts and common padded extent, never a rank's live length.
-        # For a partition without replicas or padding, restore and scatter
-        # are inverse permutations even when several requests share the step.
-        metadata.pcp_fused_permutation = (
+        # Decide from shared batch dimensions. An even local extent with
+        # no padding gives exactly two equal chunks per rank for one request.
+        metadata.pcp_dual_gather = (
             context is not None
-            and self.pcp_size > 1
             and context.local_token_indices is not None
             and 0 < context.global_batch.num_tokens == self.pcp_size * context.local_num_tokens
-            and context.global_batch.num_tokens == metadata.pcp_scatter_idx.numel()
-            and context.hidden_restore_idx.numel() >= context.global_batch.num_tokens
-            and self.vllm_config.model_config.enforce_eager
-            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
-            and metadata.num_decodes == metadata.num_spec_decodes == 0
-            and metadata.num_prefills == context.global_batch.num_reqs > 0
+            and context.local_num_tokens % 2 == 0
             and metadata.num_actual_tokens == context.global_batch.num_tokens
+            and metadata.num_prefills == context.global_batch.num_reqs == 1
+            and metadata.num_decodes == metadata.num_spec_decodes == 0
         )
         return metadata
 

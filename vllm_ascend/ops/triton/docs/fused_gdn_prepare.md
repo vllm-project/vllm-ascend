@@ -32,36 +32,6 @@ outputs for every supported token count, including one token.
 Separate projections, interleaved layouts and unsupported metadata retain their
 existing preparation. Qwen4Exp explicitly opts into the packed launcher.
 
-## Packed Qwen4Exp with prefill context parallelism
-
-For an eager, unpadded PCP prefill with DCP size one, the input projections
-can operate on rows in PCP rank order. For each logical token `t`, the packed
-kernel reads QKV, B and A from row `restore_idx[t]`. The recurrent core still
-processes tokens in sequence order. Z stays a view of the rank-ordered input.
-Gated RMSNorm reads Z according to the existing output collective.
-
-| Output collective | RMSNorm input for row `i` | Gate for row `i` | Output order |
-| --- | --- | --- | --- |
-| PCP all-reduce | `X[i]` | `Z[restore_idx[i]]` | Logical |
-| Combined PCP and TP reduce-scatter | `X[scatter_idx[i]]` | `Z[i]` | PCP rank order |
-
-For example, PCP4 can gather eight tokens in order `[0,7,1,6,2,5,3,4]`.
-The restore indices are `[0,2,4,6,7,5,3,1]`. With TP1, gated RMSNorm
-reads gate row 1 for logical token 7. The output projection and PCP
-all-reduce keep logical row order, then rank zero selects rows `[0,7]`.
-This preserves the baseline BF16 reduction order. Rearranging rows before
-all-reduce can change the summation order for individual tokens on PCP4.
-When the decoder already uses combined reduce-scatter, the inverse mapping
-satisfies `restore_idx[scatter_idx[i]] == i`, so Z is already in output order.
-
-The builder excludes batches with padding, replicated rows, decode or
-speculative tokens. These batches keep the existing masked gather path.
-For DCP, the combined output scatter is safe only when the number of live
-tokens matches the gathered extent. Otherwise the projection reduces all
-rows and each rank selects its own rows, including the replicas.
-PCP warmup registers both packed preparation signatures. The norm kernel
-uses 64-bit row offsets because Z retains the full QKVZ row stride.
-
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -72,7 +42,6 @@ uses 64-bit row offsets because Z retains the full QKVZ row stride.
 | num_v_heads | Attribute | Local V heads H (shared FLA accepts at most 1024) | Positive integer | Scalar |
 | head_v_dim | Attribute | V head dimension D | Positive integer | Scalar |
 | core_attn_out | Input/output (optional, Qwen4Exp only) | Caller-owned core buffer, shape `[T,H,D]` | QKVZ dtype | Contiguous; on the input device |
-| restore_idx | Input (optional, Qwen4Exp only) | Logical token to PCP source row, shape `[T]` | Int64 | Contiguous on the projection device |
 | mixed_qkv | Output | Dense QKV `[T,Q]` | QKVZ dtype | Contiguous |
 | z | Output | Z suffix `[T,H,D]`, aliases QKVZ | QKVZ dtype | View |
 | b, a | Output | Dense B and A, each `[T,H]` | BA dtype | Contiguous |

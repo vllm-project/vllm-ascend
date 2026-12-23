@@ -191,12 +191,14 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
     assert result is scatter.return_value
 
 
-def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
+@pytest.mark.parametrize(("has_reverse", "balanced"), [(False, True), (True, False), (True, True)])
+def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(has_reverse, balanced):
     model = _GDNForwardWrapper()
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
     model.out_proj.reduce_results = True  # The decoder has HC sequence parallelism disabled.
     model.out_proj.can_reduce_scatter_rows = Mock(return_value=True)
-    metadata = SimpleNamespace(pcp_scatter_idx=torch.arange(4), pcp_scatter_mask=torch.ones(4, dtype=torch.bool))
+    metadata = SimpleNamespace(pcp_dual_gather=balanced)
+    model.reverse_pcp_group = SimpleNamespace(world_size=2) if has_reverse else None
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
     gather = Mock(return_value=global_hidden)
@@ -212,6 +214,7 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
             return_value=SimpleNamespace(attn_metadata={model.prefix: metadata}),
         ),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
+        patch("vllm_ascend.attention.gdn.gather_pcp_head_tail", return_value=global_hidden) as dual,
         patch.object(
             torch.ops.vllm,
             "qwen_gdn_attention_core_norm_with_output",
@@ -221,115 +224,15 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     ):
         result = model(local_hidden, output)
 
-    gather.assert_called_once_with(local_hidden, 2, model.prefix)
+    if has_reverse and balanced:
+        dual.assert_called_once_with(local_hidden, model.out_proj.pcp_group, model.reverse_pcp_group)
+        gather.assert_not_called()
+    else:
+        gather.assert_called_once_with(local_hidden, 2, model.prefix)
+        dual.assert_not_called()
     model.out_proj.can_reduce_scatter_rows.assert_not_called()
     torch.testing.assert_close(result, local_hidden + 1)
     torch.testing.assert_close(output, result)
-
-
-@pytest.mark.parametrize(
-    ("tp_size", "reduce_results", "combined"),
-    [(1, True, False), (2, True, False), (2, False, False), (2, False, True)],
-)
-def test_packed_pcp4_prefill_preserves_reduction_order(tp_size, reduce_results, combined, monkeypatch):
-    logical = torch.arange(1, 65, dtype=torch.float32).view(8, 8)
-    scatter = torch.tensor([0, 7, 1, 6, 2, 5, 3, 4])
-    gathered = logical[scatter]
-    metadata = SimpleNamespace(
-        pcp_fused_permutation=True,
-        pcp_restore_idx=scatter.argsort(),
-        pcp_scatter_idx=scatter,
-        pcp_scatter_mask=torch.ones(8, dtype=torch.bool),
-    )
-
-    def recurrence(qkvz, ba, restore):
-        # The input projections remain in rank order. Recurrence must see logical rows.
-        torch.testing.assert_close(qkvz, gathered)
-        torch.testing.assert_close(ba[restore], logical[:, :2])
-        return qkvz[restore, :2].cumsum(dim=0)
-
-    def packed_norm(qkvz, ba, out, _prefix, _prefill, restore):
-        x = recurrence(qkvz, ba, restore)
-        out.copy_((x * qkvz[restore, -2:]).reshape_as(out))
-
-    def packed_norm_scatter(qkvz, ba, _core, out, indices, mask, _prefix, _prefill, restore):
-        assert mask.all()
-        x = recurrence(qkvz, ba, restore)
-        out.copy_((x[indices] * qkvz[:, -2:]).reshape_as(out))
-
-    def select_local(value, size, _prefix):
-        assert size == 4
-        calls.append("select")
-        return value[metadata.pcp_local_idx]
-
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_norm)
-    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
-    monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", Mock(side_effect=AssertionError))
-    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", select_local)
-    model = _GDNForwardWrapper()
-    del model.in_proj_qkv
-    model.in_proj_qkvz = _Linear(8)
-    model.gqa_interleaved_layout = False
-    model.use_packed_gdn = True
-    model.pcp_uses_dcp = False
-    model.num_v_heads = model.tp_size = 4 * tp_size
-    projection = HeadParallelRowLinear.__new__(HeadParallelRowLinear)
-    nn.Module.__init__(projection)
-    projection.input_is_parallel = projection.return_bias = True
-    projection.skip_bias_add = False
-    projection.bias = projection.head_parallel_group = None
-    projection.reduce_results = reduce_results
-    weights = torch.arange(1, 8 * tp_size + 1, dtype=logical.dtype).reshape(-1, 2)
-    projection.quant_method = SimpleNamespace(apply=lambda layer, value, _bias: value * weights[layer.tp_rank])
-    model.out_proj = projection
-    context = ForwardContext(no_compile_layers={}, attn_metadata={model.prefix: metadata}, slot_mapping={})
-
-    # Use the real projection on this rank and distinct reference contributions from its peers.
-    def reduce_with_peers(name, parts, rank, rows=...):
-        others = parts.sum(dim=0) - parts[rank]
-
-        def reduce(value, dim=0):
-            calls.append(name)
-            assert dim == 0
-            torch.testing.assert_close(value, parts[rank])
-            return (value + others)[rows]
-
-        return reduce
-
-    reference = logical[:, :2].cumsum(dim=0) * logical[:, -2:]
-    parts = (weights[:, None, :] * reference).reshape(tp_size, 4, 8, 2)
-    physical = parts[:, :, scatter]
-    for group_rank in range(4 * tp_size):
-        calls = []
-        # The projection shards are TP-major, but collective destinations are PCP-major.
-        pcp_rank, tp_rank = divmod(group_rank, tp_size)
-        rows = slice(2 * pcp_rank, 2 * pcp_rank + 2)
-        metadata.pcp_local_idx = scatter[rows]
-        projection.tp_rank = tp_rank * 4 + pcp_rank
-        projection.pcp_group = SimpleNamespace(
-            world_size=4,
-            device_communicator=None,
-            all_gather=Mock(return_value=gathered),
-            all_reduce=reduce_with_peers("pcp", parts[tp_rank], pcp_rank),
-        )
-        projection.tp_group = SimpleNamespace(
-            world_size=tp_size, all_reduce=reduce_with_peers("tp", parts.sum(dim=1), tp_rank)
-        )
-        expected_rows = rows
-        if combined:
-            expected_rows = slice(group_rank, group_rank + 1)
-            projection.head_parallel_group = SimpleNamespace(
-                world_size=4 * tp_size,
-                reduce_scatter=reduce_with_peers("combined", physical.flatten(0, 1), projection.tp_rank, expected_rows),
-            )
-        with override_forward_context(context):
-            result = model(gathered[rows])
-        expected = parts.sum(dim=(0, 1)) if combined or reduce_results else parts[tp_rank].sum(dim=0)
-        torch.testing.assert_close(result, expected[scatter[expected_rows]])
-        projection.pcp_group.all_gather.assert_called_once()
-        expected_tp = ["tp"] if reduce_results and tp_size > 1 else []
-        assert calls == (["combined"] if combined else ["pcp", *expected_tp, "select"])
 
 
 @pytest.mark.parametrize(
@@ -338,7 +241,7 @@ def test_packed_pcp4_prefill_preserves_reduction_order(tp_size, reduce_results, 
         pytest.param(([0, 2, 4], [1, 3, 5]), False, False, id="three-real-tokens-per-pcp-rank"),
         pytest.param(([0, 2, 4], [1, 3]), False, False, id="three-slots-with-pcp-padding"),
         pytest.param(([0, 2, 4, 6], [1, 3, 5]), False, True, id="four-aligned-slots"),
-        pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), False, True, id="unpadded-fused-permutation"),
+        pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), False, True, id="unpadded"),
         pytest.param(([0, 1], [0, 1]), True, False, id="dcp-replicated-short-prefill"),
         pytest.param(([0, 1, 2, 5], [0, 1, 3, 4]), True, False, id="dcp-replicated-and-sharded"),
         pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), True, True, id="dcp-fully-sharded"),
@@ -369,9 +272,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
     def packed_core(qkvz, _ba, out, *_):
         out.copy_(qkvz[:, :2].reshape_as(out))
 
-    def packed_norm_scatter(qkvz, _ba, _out, scatter_out, indices, mask, _prefix, _prefill, restore_idx=None):
-        if restore_idx is not None:
-            qkvz = qkvz[restore_idx]
+    def packed_norm_scatter(qkvz, _ba, _out, scatter_out, indices, mask, *_):
         scatter_out.copy_(masked_select(qkvz[:, :2], indices, mask).reshape_as(scatter_out))
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
@@ -411,14 +312,12 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
             ),
         )
         metadata.num_actual_tokens = tokens
-        metadata.pcp_fused_permutation = not use_dcp and expect_combined and tokens == gathered.shape[0]
         expected_local = torch.zeros(2 * shard_size, 2)
         expected_local[: indices.numel()] = (4 * (indices.float() + 1))[:, None]
         for tp_rank in range(2):
             group_rank = pcp_rank * 2 + tp_rank
             pcp = SimpleNamespace(
                 world_size=2,
-                device_communicator=None,
                 all_gather=Mock(return_value=gathered),
                 all_reduce=Mock(side_effect=lambda value: value * 2),
             )
@@ -526,8 +425,7 @@ def _make_prefill_metadata(device: torch.device | str = "cpu") -> GDNAttentionMe
     return metadata
 
 
-@pytest.mark.parametrize("restore_idx", [None, torch.tensor([0, 2, 1])])
-def test_packed_custom_op_keeps_prepare_outputs_inside_boundary(restore_idx):
+def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
     layer = SimpleNamespace(
         key_dim=4,
         value_dim=4,
@@ -558,7 +456,6 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary(restore_idx):
             core_attn_out,
             "layers.0.linear_attn",
             False,
-            restore_idx,
         )
 
     prepare.assert_called_once_with(
@@ -568,7 +465,6 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary(restore_idx):
         2,
         2,
         core_attn_out=core_attn_out,
-        restore_idx=restore_idx,
     )
     layer._forward_core.assert_called_once_with(
         prepared_qkv,
@@ -576,7 +472,6 @@ def test_packed_custom_op_keeps_prepare_outputs_inside_boundary(restore_idx):
         prepared_a,
         core_attn_out,
         z=prepared_z,
-        restore_idx=restore_idx,
     )
 
 

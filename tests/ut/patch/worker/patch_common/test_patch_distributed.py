@@ -102,7 +102,9 @@ def _load_patch_distributed_module():
     torch_distributed: Any = ModuleType("torch.distributed")
     torch_distributed_c10d: Any = ModuleType("torch.distributed.distributed_c10d")
 
-    def new_group(ranks, backend, pg_options=None, timeout=None):
+    def new_group(ranks, backend, pg_options=None, timeout=None, sort_ranks=True):
+        if sort_ranks:
+            ranks = sorted(ranks)
         backend_name = str(backend)
         new_group_calls.append(
             {
@@ -307,6 +309,19 @@ def test_cpu_group_receives_configured_timeout(module_env):
 
     [cpu_group_call] = _calls_with_backend(module_env, "gloo")
     assert cpu_group_call["timeout"] == timeout
+
+
+def test_gdn_input_preserves_rank_order_on_device_cpu_and_restore(module_env):
+    module_env.get_rank.return_value = 1
+    ranks = [3, 2, 1, 0]
+    group = _make_group(module_env, group_ranks=[ranks], group_name="gdn_input")
+    assert group.rank_in_group == 2
+    assert group.device_group.ranks == group.cpu_group.ranks == tuple(ranks)
+    assert group.destroy_hccl()
+    assert group.restore_hccl()
+    assert group.device_group.ranks == tuple(ranks)
+    regular = _make_group(module_env, group_ranks=[[0, 1, 2, 3]], group_name="head_parallel")
+    assert regular.device_group.ranks == (0, 1, 2, 3)
 
 
 def test_same_hccl_group_reuses_device_pg_once(module_env):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
@@ -20,7 +20,6 @@ def fused_gdn_projection_prepare_kernel(
     core_attn_out,
     mixed_qkvz,
     mixed_ba,
-    restore_idx,
     tokens,
     total_tasks,
     QKVZ_ROW_STRIDE: tl.constexpr,
@@ -45,14 +44,11 @@ def fused_gdn_projection_prepare_kernel(
 
     for task in tl.range(first_task, last_task):
         token = (task // FEATURE_BLOCKS).to(tl.int64) * BLOCK_TOKENS + token_offsets
-        src_token = token
-        if restore_idx is not None:
-            src_token = tl.load(restore_idx + token, mask=token < tokens, other=0)
         block = task % FEATURE_BLOCKS
         offsets = block * BLOCK_FEATURES + columns
         valid = token[:, None] < tokens
         qkv_mask = valid & (offsets[None, :] < QKV_WIDTH)
-        values = tl.load(mixed_qkvz + src_token[:, None] * QKVZ_ROW_STRIDE + offsets[None, :], mask=qkv_mask, other=0)
+        values = tl.load(mixed_qkvz + token[:, None] * QKVZ_ROW_STRIDE + offsets[None, :], mask=qkv_mask, other=0)
         tl.store(mixed_qkv + token[:, None] * QKV_WIDTH + offsets[None, :], values, mask=qkv_mask)
         tl.store(
             core_attn_out + token[:, None] * CORE_WIDTH + offsets[None, :],
@@ -62,7 +58,7 @@ def fused_gdn_projection_prepare_kernel(
 
         if block == 0:
             ba_mask = valid & (heads[None, :] < BA_WIDTH)
-            ba_offsets = src_token[:, None] * BA_ROW_STRIDE + heads[None, :]
+            ba_offsets = token[:, None] * BA_ROW_STRIDE + heads[None, :]
             b_values = tl.load(mixed_ba + ba_offsets, mask=ba_mask, other=0)
             a_values = tl.load(mixed_ba + ba_offsets + BA_WIDTH, mask=ba_mask, other=0)
             dense_ba_offsets = token[:, None] * BA_WIDTH + heads[None, :]
@@ -80,21 +76,18 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
         dim: int
         dtype: torch.dtype
         ba_dtype: torch.dtype
-        restore: bool = False
 
-    def get_warmup_keys(
-        self, descriptor: GdnPrepareWarmupDescriptor, *, pcp: bool = False
-    ) -> list["PackedGdnPrepareKernel.CompileKey"]:
+    def get_warmup_keys(self, descriptor: GdnPrepareWarmupDescriptor) -> list["PackedGdnPrepareKernel.CompileKey"]:
         if min(descriptor.width, descriptor.heads, descriptor.dim, descriptor.max_tokens) <= 0:
             return []
-        key = self.CompileKey(descriptor.width, descriptor.heads, descriptor.dim, descriptor.dtype, descriptor.ba_dtype)
-        # PCP also uses the ordinary signature for ineligible batches.
-        return [key, replace(key, restore=True)] if pcp else [key]
+        return [
+            self.CompileKey(descriptor.width, descriptor.heads, descriptor.dim, descriptor.dtype, descriptor.ba_dtype)
+        ]
 
     def warmup_inputs(self, key: "PackedGdnPrepareKernel.CompileKey") -> dict[str, TritonWarmupTensor]:
         # Token and task counts are runtime values. One token is enough to compile the layout.
         tokens = 1
-        inputs = dict(
+        return dict(
             qkv=TritonWarmupTensor(key.dtype, shape=(tokens, key.width)),
             b=TritonWarmupTensor(key.ba_dtype, shape=(tokens, key.heads)),
             a=TritonWarmupTensor(key.ba_dtype, shape=(tokens, key.heads)),
@@ -102,11 +95,8 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
             packed=TritonWarmupTensor(key.dtype, shape=(tokens, key.width + key.heads * key.dim)),
             ba=TritonWarmupTensor(key.ba_dtype, shape=(tokens, 2 * key.heads)),
         )
-        if key.restore:
-            inputs["restore_idx"] = TritonWarmupTensor(torch.int64, shape=(tokens,))
-        return inputs
 
-    def __call__(self, qkv, b, a, core, packed, ba, restore_idx=None) -> None:
+    def __call__(self, qkv, b, a, core, packed, ba) -> None:
         tokens, width = qkv.shape
         _, heads, dim = core.shape
         core_width = heads * dim
@@ -116,7 +106,6 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
         init_device_properties_triton()
         grid = (min(get_vectorcore_num(), total_tasks),)
         args = (
-            restore_idx,
             tokens,
             total_tasks,
             packed.stride(0),
@@ -137,8 +126,8 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
 _PACKED_GDN_PREPARE_KERNEL = PackedGdnPrepareKernel()
 
 
-def register_packed_gdn_prepare_warmup(descriptor: GdnPrepareWarmupDescriptor, *, pcp: bool = False) -> None:
-    _PACKED_GDN_PREPARE_KERNEL.register_warmup(descriptor, pcp=pcp)
+def register_packed_gdn_prepare_warmup(descriptor: GdnPrepareWarmupDescriptor) -> None:
+    _PACKED_GDN_PREPARE_KERNEL.register_warmup(descriptor)
 
 
 def fused_gdn_prepare(
@@ -148,14 +137,11 @@ def fused_gdn_prepare(
     num_v_heads: int,
     head_v_dim: int,
     core_attn_out: torch.Tensor | None = None,
-    restore_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split packed QKVZ/BA projections and zero the padded GDN output.
 
     QKV, B, and A are materialized because their consumers require dense rows.
-    For unpadded PCP prefills, restore_idx maps each logical row to its
-    rank-ordered source for QKV, B and A. Z remains a view in source order.
-    Gated norm indexes Z when writing logical rows. The output buffer is fully
+    Z remains a view over the packed projection. The output buffer is fully
     initialized so graph-padding rows remain deterministic when the GDN core
     only writes ``num_actual_tokens`` rows.
     """
@@ -173,13 +159,6 @@ def fused_gdn_prepare(
         raise ValueError("QKVZ projection width is inconsistent with the GDN dimensions")
 
     num_tokens = mixed_qkvz.shape[0]
-    if restore_idx is not None and (
-        restore_idx.shape != (num_tokens,)
-        or restore_idx.dtype != torch.int64
-        or restore_idx.device != mixed_qkvz.device
-        or not restore_idx.is_contiguous()
-    ):
-        raise ValueError("PCP restore indices must be a contiguous int64 vector on the projection device, one per row")
     mixed_qkv = torch.empty(
         (num_tokens, qkv_width),
         dtype=mixed_qkvz.dtype,
@@ -207,7 +186,7 @@ def fused_gdn_prepare(
         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
 
     if num_tokens > 0:
-        _PACKED_GDN_PREPARE_KERNEL(mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba, restore_idx)
+        _PACKED_GDN_PREPARE_KERNEL(mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba)
 
     z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
     return mixed_qkv, z, b, a, core_attn_out
