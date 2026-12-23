@@ -20,24 +20,119 @@ def test_nz_round_trip(columns):
     assert not unpacked[:, columns:].any()
 
 
-@pytest.mark.parametrize("tp,expected", [(1, False), (2, True), (4, False)])
-def test_layer_gate(monkeypatch, tp, expected):
-    monkeypatch.setattr(mg, "get_ascend_config", lambda: NS(enable_mega_gdn_prefill=True, enable_mega_gdn_decode=True))
+@pytest.mark.parametrize("prefill", [False, True])
+def test_decode_shares_native_weight(monkeypatch, prefill):
+    storage = torch.arange(2 * 16 * 16 * 32, dtype=torch.int8)
+    native = storage[: 256 * 48].view(256, 48)
+    alias = storage.view(2, 16, 16, 32)
+    dense = alias.permute(1, 2, 0, 3).reshape(256, 64)[:, :48].contiguous()
+    proj = NS(weight=native, weight_scale=torch.ones(48))
+    monkeypatch.setattr(mg.torch_npu, "get_npu_format", lambda x: 29 if x is native else 2)
+    monkeypatch.setattr(mg, "_nz_alias_op", lambda: lambda x: alias)
+
+    def to_nd(x):
+        if x is native:
+            assert prefill, "Decode-only initialization must not unpack the native weight"
+            return dense
+        return x
+
+    monkeypatch.setattr(mg, "_nd", to_nd)
+    prefill_weight, packed, scale = mg._projection(proj, 256, 48, True, prefill)
+    assert packed.data_ptr() == native.data_ptr()
+    assert prefill_weight is (dense if prefill else None)
+    assert scale.dtype == torch.bfloat16 and scale.shape == (48,)
+
+
+@pytest.mark.parametrize("layout,decode", [(2, True), (29, True), (29, False)])
+def test_int8_weights_without_alias(monkeypatch, layout, decode):
+    weight = torch.arange(32 * 48, dtype=torch.int8).view(32, 48)
+    proj = NS(weight=weight, weight_scale=torch.ones(48))
+    monkeypatch.setattr(mg.torch_npu, "get_npu_format", lambda x: layout if x is weight else 2)
+    monkeypatch.setattr(mg, "_nz_alias_op", lambda: None)
+    monkeypatch.setattr(mg, "_nd", lambda x: x)
+    dense, packed, scale = mg._projection(proj, 32, 48, decode, not decode)
+    if decode:
+        assert dense is None
+        assert torch.equal(packed, mg.pack_decode_weight(weight))
+    else:
+        assert packed is None and torch.equal(dense, weight)
+    assert scale.numel() == 48
+
+
+@pytest.fixture
+def layer(monkeypatch):
     monkeypatch.setattr(mg, "get_ascend_device_type", lambda: mg.AscendDeviceType.A3)
-    layer = NS(
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    parallel = NS(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1)
+    cache = NS(use_replayssm=False, mamba_ssm_cache_dtype="float32")
+    return NS(
+        _mega_prefill=True,
+        _mega_decode=False,
         hidden_size=5120,
         num_k_heads=16,
         num_v_heads=48,
-        tp_size=tp,
+        tp_size=2,
         head_k_dim=128,
         head_v_dim=128,
         conv_kernel_size=4,
         gqa_interleaved_layout=False,
-        out_proj=NS(),
-        vllm_config=NS(lora_config=None),
+        use_gdn_recoverssm=False,
+        out_proj=NS(reduce_results=True),
+        layer_norm_epsilon=1e-6,
+        vllm_config=NS(lora_config=None, parallel_config=parallel, cache_config=cache),
+        kv_cache=(torch.zeros((4, 6, 8), dtype=torch.bfloat16), torch.zeros((4, 2, 4, 4))),
+        forward=Mock(return_value=torch.zeros((4, 2))),
     )
+
+
+@pytest.fixture
+def meta():
+    return NS(
+        num_prefills=2,
+        num_decodes=0,
+        num_spec_decodes=0,
+        non_spec_token_indx=None,
+        num_prefill_tokens=3,
+        prefill_state_indices=torch.tensor([1, 2]),
+        prefill_has_initial_state=torch.tensor([False, True]),
+        prefill_query_start_loc=torch.tensor([0, 1, 3]),
+    )
+
+
+def test_native_layer_needs_no_plugin_config(monkeypatch, layer):
+    layer.vllm_config.additional_config = {"enable_cpu_binding": True}
+    monkeypatch.setattr(mg, "get_ascend_config", lambda: pytest.fail("native GDN must not depend on plugin state"))
     mg.configure_mega_gdn(layer)
-    assert getattr(layer, "_use_mega_gdn", False) is expected
+    assert not getattr(layer, "_use_mega_gdn", False)
+
+
+@pytest.mark.parametrize(
+    "tp,recover,prefill,decode,expected",
+    [
+        (1, True, True, True, None),
+        (4, True, True, True, None),
+        (2, False, False, False, None),
+        (2, False, False, True, None),
+        (2, False, True, True, (True, False)),
+        (2, True, False, True, (False, True)),
+        (2, True, True, True, (True, True)),
+    ],
+)
+def test_layer_gate(monkeypatch, layer, tp, recover, prefill, decode, expected):
+    monkeypatch.setattr(
+        mg, "get_ascend_config", lambda: NS(enable_mega_gdn_prefill=prefill, enable_mega_gdn_decode=decode)
+    )
+    layer.vllm_config.additional_config = {
+        "enable_mega_gdn_prefill": prefill,
+        "enable_mega_gdn_decode": decode,
+    }
+    layer.tp_size = tp
+    layer.use_gdn_recoverssm = recover
+    layer.vllm_config.cache_config.use_replayssm = recover
+    mg.configure_mega_gdn(layer)
+    assert getattr(layer, "_use_mega_gdn", False) is (expected is not None)
+    if expected:
+        assert (layer._mega_prefill, layer._mega_decode) == expected
 
 
 @pytest.mark.parametrize(
@@ -64,11 +159,15 @@ def test_prefill_pages(pages, offsets, ok):
         assert result[0].dtype == result[2].dtype == torch.int32
         assert result[1].dtype == torch.bool
         assert mg._prefill_args(meta, 5, 3) is result
+        meta.prefill_state_indices = torch.tensor([0, 1])
+        assert mg._prefill_args(meta, 5, 3) is None
 
 
 def test_batch_dispatch(monkeypatch):
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
-    layer = NS(_mega_prefill=True, _mega_decode=True, kv_cache=[None, torch.empty(1, dtype=torch.float32)])
+    layer = NS(
+        _mega_prefill=True, _mega_decode=True, kv_cache=[torch.empty(1, dtype=torch.bfloat16), torch.empty(1), None]
+    )
     x = torch.empty((8, 1), dtype=torch.bfloat16)
     meta = NS(
         num_decodes=0,
@@ -116,3 +215,52 @@ def test_decode_reduction(monkeypatch, reduce):
     monkeypatch.setattr(mg, "tensor_model_parallel_all_reduce", collective)
     assert torch.equal(mg._mega_gdn(x, "a"), 2 * x if reduce else x)
     assert collective.call_count == int(reduce)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(num_prefills=0, num_spec_decodes=1),
+        dict(num_decodes=1),
+        dict(num_spec_decodes=1),
+        dict(checkpoint=object()),
+        dict(num_prefill_tokens=5),
+        dict(prefill_state_indices=torch.tensor([0, 1])),
+    ],
+)
+def test_native_fallback(monkeypatch, layer, meta, changes):
+    vars(meta).update(changes)
+    x = torch.ones((4, 2), dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        mg, "get_forward_context", lambda: NS(attn_metadata={"a": meta}, no_compile_layers={"a": layer})
+    )
+    assert not mg._mega_gdn(x, "a").any()
+    layer.forward.assert_called_once_with(x, _native_only=True)
+
+
+@pytest.mark.parametrize("reduce", [True, False])
+def test_prefill_updates_native_caches_and_reduces_once(monkeypatch, layer, meta, reduce):
+    x = torch.ones((4, 2), dtype=torch.bfloat16)
+    layer.out_proj.reduce_results = reduce
+
+    def kernel(*args, **kw):
+        assert len(args) == 16 and args[0].shape == (3, 2)
+        assert args[11] is layer.kv_cache[0] and args[12] is layer.kv_cache[1]
+        assert args[13].tolist() == [1, 2] and args[14].tolist() == [False, True]
+        assert args[15].tolist() == [0, 1, 3]
+        assert (kw["num_k_heads"], kw["num_v_heads"]) == (8, 24)
+        args[12][1].fill_(7)
+        return args[0]
+
+    monkeypatch.setattr(
+        mg, "get_forward_context", lambda: NS(attn_metadata={"a": meta}, no_compile_layers={"a": layer})
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer", NS(qwen=NS(mega_gdn_prefill=kernel)))
+    monkeypatch.setattr(mg, "_nd", lambda t: t)
+    monkeypatch.setattr(mg, "_weights", lambda layer: ((None,) * 3,) * 3 + ((None,) * 4,))
+    monkeypatch.setattr(mg, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(mg, "maybe_save_kv_layer_to_connector", Mock())
+    monkeypatch.setattr(mg, "tensor_model_parallel_all_reduce", lambda t: 2 * t)
+    result = mg._mega_gdn(x, "a")
+    assert (result[:3] == (2 if reduce else 1)).all() and not result[3].any()
+    assert (layer.kv_cache[1][1] == 7).all() and not layer.kv_cache[1][0].any()

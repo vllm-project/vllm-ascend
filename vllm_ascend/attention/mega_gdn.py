@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A3 Qwen3.8-27B TP2 fused GDN. Preserve the native mixed-batch path."""
 
+from functools import lru_cache
+from pathlib import Path
+
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -16,16 +19,30 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
 _ND = 2
+_FRACTAL_NZ = 29
 _NZ_K = 16
 _NZ_N = 32
 
 
 def configure_mega_gdn(layer):
-    cfg = get_ascend_config()
-    if not (cfg.enable_mega_gdn_prefill or cfg.enable_mega_gdn_decode):
+    # A standalone native GDN layer can be constructed before the plugin
+    # configuration exists. Only consult the typed flags for opted-in layers.
+    options = getattr(layer.vllm_config, "additional_config", None) or {}
+    if "enable_mega_gdn_prefill" not in options and "enable_mega_gdn_decode" not in options:
         return
+    cfg = get_ascend_config()
+    decode = cfg.enable_mega_gdn_decode and layer.use_gdn_recoverssm
+    if not (cfg.enable_mega_gdn_prefill or decode):
+        return
+    parallel = layer.vllm_config.parallel_config
+    cache = layer.vllm_config.cache_config
     if not (
-        get_ascend_device_type() is AscendDeviceType.A3
+        parallel.pipeline_parallel_size
+        == parallel.prefill_context_parallel_size
+        == parallel.decode_context_parallel_size
+        == 1
+        and (layer.use_gdn_recoverssm or not cache.use_replayssm)
+        and get_ascend_device_type() is AscendDeviceType.A3
         and (layer.hidden_size, layer.num_k_heads, layer.num_v_heads, layer.tp_size) == (5120, 16, 48, 2)
         and (layer.head_k_dim, layer.head_v_dim, layer.conv_kernel_size) == (128, 128, 4)
         and not layer.gqa_interleaved_layout
@@ -37,7 +54,7 @@ def configure_mega_gdn(layer):
         return
     layer._use_mega_gdn = True
     layer._mega_prefill = cfg.enable_mega_gdn_prefill
-    layer._mega_decode = cfg.enable_mega_gdn_decode
+    layer._mega_decode = decode
     logger.info_once("MegaGDN A3 TP2 enabled: prefill=%s decode=%s", layer._mega_prefill, layer._mega_decode)
 
 
@@ -53,15 +70,39 @@ def pack_decode_weight(weight):
     return weight.view(weight.shape[0] // _NZ_K, _NZ_K, -1, _NZ_N).permute(2, 0, 1, 3).contiguous()
 
 
-def _projection(proj, i, o, decode):
-    weight = _nd(proj.weight)
+@lru_cache(maxsize=1)
+def _nz_alias_op():
+    # Load the optional torch_npu extension only during weight preparation.
+    library = Path(__file__).with_name("_mega_gdn_nz.so")
+    if not library.is_file():
+        return None
+    torch.ops.load_library(str(library))
+    return torch.ops.mega_gdn_a3.nz_int8_as_nd
+
+
+def _decode_alias(weight):
+    if torch_npu.get_npu_format(weight) != _FRACTAL_NZ or weight.storage_offset() != 0 or not weight.is_contiguous():
+        return None
+    op = _nz_alias_op()
+    if op is None:
+        return None
+    # Native and FlashInfer descriptors share read-only bytes. The operator
+    # keeps the source Storage alive and checks the physical size and formats.
+    return op(weight)
+
+
+def _projection(proj, i, o, decode, prefill):
+    weight = proj.weight
     if weight.dtype == torch.int8:
         if tuple(weight.shape) != (i, o):
             raise ValueError(f"MegaGDN expected dynamic INT8 [{i},{o}], got {weight.shape}")
         scale = _nd(proj.weight_scale.to(torch.bfloat16).reshape(o).contiguous())
-        weight = weight.contiguous()
-        packed = _nd(pack_decode_weight(weight)) if decode else None
-        return weight, packed, scale
+        packed = _decode_alias(weight) if decode else None
+        dense = _nd(weight).contiguous() if prefill or packed is None else None
+        if decode and packed is None:
+            packed = _nd(pack_decode_weight(dense))
+        return dense if prefill else None, packed, scale
+    weight = _nd(weight)
     if weight.dtype != torch.bfloat16:
         raise TypeError(f"MegaGDN requires BF16 or dynamic INT8, got {weight.dtype}")
     if tuple(weight.shape) == (i, o):
@@ -80,9 +121,9 @@ def _weights(layer):
     k, v = layer.num_k_heads // layer.tp_size, layer.num_v_heads // layer.tp_size
     h, z = layer.hidden_size, v * layer.head_v_dim
     c = 2 * k * layer.head_k_dim + z
-    q = _projection(layer.in_proj_qkvz, h, c + z, layer._mega_decode)
-    ba = _projection(layer.in_proj_ba, h, 2 * v, layer._mega_decode)
-    o = _projection(layer.out_proj, z, h, layer._mega_decode)
+    q = _projection(layer.in_proj_qkvz, h, c + z, layer._mega_decode, layer._mega_prefill)
+    ba = _projection(layer.in_proj_ba, h, 2 * v, layer._mega_decode, layer._mega_prefill)
+    o = _projection(layer.out_proj, z, h, layer._mega_decode, layer._mega_prefill)
     params = (
         _nd(layer.conv1d.weight.reshape(c, layer.conv_kernel_size).t().contiguous()),
         _nd(layer.A_log.float().contiguous()),
@@ -90,19 +131,31 @@ def _weights(layer):
         _nd(layer.norm.weight.to(torch.bfloat16).contiguous()),
     )
     layer._mega_weights = q, ba, o, params
-    logger.info_once("MegaGDN weights ready: qkvz=%s ba=%s out=%s", q[0].shape, ba[0].shape, o[0].shape)
+    if layer._mega_decode:
+        shared = sum(
+            packed is not None and packed.data_ptr() == proj.weight.data_ptr()
+            for (_, packed, _), proj in zip((q, ba, o), (layer.in_proj_qkvz, layer.in_proj_ba, layer.out_proj))
+        )
+        logger.info_once("MegaGDN Decode shared projections: %d/3", shared)
     return layer._mega_weights
 
 
 def _prefill_args(meta, tokens, capacity):
     # The metadata object is shared across layers of an attention group.
     # Validate page IDs once. Never write vLLM's null page on dummy batches.
-    if getattr(meta, "_mega_page_key", None) != (tokens, capacity):
+    key = (
+        tokens,
+        capacity,
+        id(meta.prefill_state_indices),
+        id(meta.prefill_query_start_loc),
+        id(meta.prefill_has_initial_state),
+    )
+    if getattr(meta, "_mega_page_key", None) != key:
         slots = meta.prefill_state_indices.reshape(-1).to(torch.int32).contiguous()
         starts = meta.prefill_query_start_loc.to(torch.int32).contiguous()
         pages, offsets = slots.tolist(), starts.tolist()
         if (
-            len(pages) == meta.num_prefills
+            len(pages) == meta.num_prefills == meta.prefill_has_initial_state.numel()
             and len(set(pages)) == len(pages)
             and all(0 < p < capacity for p in pages)
             and len(offsets) == len(pages) + 1
@@ -113,7 +166,7 @@ def _prefill_args(meta, tokens, capacity):
             meta._mega_pages = slots, meta.prefill_has_initial_state.bool().contiguous(), starts
         else:
             meta._mega_pages = None
-        meta._mega_page_key = tokens, capacity
+        meta._mega_page_key = key
     return meta._mega_pages
 
 
@@ -126,12 +179,19 @@ def _phase(layer, meta, x):
             and not meta.num_spec_decodes
             and meta.non_spec_token_indx is None
             and getattr(meta, "checkpoint", None) is None
+            and len(layer.kv_cache) in (2, 3)
+            and layer.kv_cache[0].dtype == torch.bfloat16
             and layer.kv_cache[1].dtype == torch.float32
             and 0 < meta.num_prefill_tokens <= x.shape[0]
             and not torch.npu.is_current_stream_capturing()
         ):
             return "prefill"
-    elif layer._mega_decode and meta.num_spec_decodes and meta.num_spec_decode_tokens == x.shape[0]:
+    elif (
+        layer._mega_decode
+        and meta.num_spec_decodes
+        and len(layer.kv_cache) == 3
+        and meta.num_spec_decode_tokens == x.shape[0]
+    ):
         return "decode"
     return None
 

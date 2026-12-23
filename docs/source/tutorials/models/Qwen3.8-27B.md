@@ -484,8 +484,13 @@ With INT8 KV cache, the wheel must also include the two QFA operators.
 The A3 build from [FlashInfer Ascend PR 124](https://gitcode.com/Ascend/flashinfer-ascend/pull/124)
 includes both Qwen source implementations. Build for the installed TorchNPU ABI.
 
-Use these arguments in the A3 single-node command, merging the switches into
-the existing additional configuration. Keep PP, PCP and DCP at one.
+Both switches default to false. Keep PP, PCP and DCP at one. For Prefill
+alone, set `enable_mega_gdn_prefill` to `true` in `--additional-config` and use
+FP32 SSM state. This works with native GDN state and keeps native Decode.
+
+For fused MTP verification, enable RecoverSSM. To run Decode alone, omit
+`enable_mega_gdn_prefill`. To enable both paths, merge the following options
+into the A3 single-node command.
 
 ```bash
 --tensor-parallel-size 2 \
@@ -496,15 +501,31 @@ the existing additional configuration. Keep PP, PCP and DCP at one.
 
 The kernels consume eight local K heads and 24 local V heads per rank.
 Native GDN and MegaGDN Prefill use 48 logical BA columns (24 B and 24 A).
-The INT8 Decode interface expects 32-column NZ blocks. During initialization,
-the adapter packs a separate copy into two blocks, zero-filling the last 16
-columns and keeping all 48 scales. The checkpoint stays unchanged.
-Pure prefill updates the convolution and checkpoint caches. Pure MTP verification
+The INT8 Decode interface expects 32-column NZ blocks in a contiguous 4D
+ND tensor. BA uses two blocks and keeps all 48 scales. The checkpoint stays
+unchanged.
+
+For static A3 TP2 INT8 weights, build the optional storage-sharing extension
+inside the serving image from the vLLM-Ascend source root before starting
+the service. Rebuild it when the Torch or TorchNPU ABI changes.
+
+```bash
+bash tools/mega_gdn_nz/build.sh
+```
+
+With native FRACTAL_NZ projections, the extension creates read-only ND
+descriptors over the same storage. Check for `MegaGDN Decode shared projections: 3/3`
+in the worker log. Without the extension or with ND source weights, Decode
+packs a separate copy. Only fused Prefill retains dense INT8 projections.
+Keep the native projections available for fallback and avoid replacing or
+updating the weights after graph capture.
+
+Pure prefill updates the convolution and SSM caches. Pure MTP verification
 writes the replay cache and leaves accepted-token commit to RecoverSSM.
 Mixed batches and internal prefill checkpoints follow native GDN.
 For `FULL_DECODE_ONLY`, check the worker logs for `MegaGDN Decode captured`
 and confirm `MegaGdnPrefill` and `MegaGdnDecode` in a serving trace.
-Packed INT8 projections use additional device memory. Check KV capacity at startup.
+Check KV capacity at startup.
 Disable the two switches independently to isolate the execution paths.
 
 ### 5.2 Prefill-Decode Disaggregation (Atlas 800I A3) {: #52-prefill-decode-disaggregation-atlas-800i-a3 }
