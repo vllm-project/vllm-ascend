@@ -1,0 +1,8 @@
+pr: 27867
+entries:
+  - category: performance
+    text: >-
+      For MoE models using async EPLB with the STAIR policy on Ascend, each
+      rearrangement now transfers only the load statistics for the layers a
+      rank plans instead of the complete layer window. This reduces
+      load-statistics communication without any configuration change.
