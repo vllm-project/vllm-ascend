@@ -267,6 +267,16 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 ### 5.2 Single-Node Colocated Deployment {: #52-single-node-colocated-deployment }
 
+!!! note
+
+    A single-node configuration is intentionally not provided for the A2 series
+    because DeepSeek-V4.1-Flash does not fit on one 8 × 64GB A2 server. A2
+    deployments require at least two servers: use
+    [Section 5.3](#53-1p1d-pd-disaggregated-deployment) for the two-node A2
+    1P1D PD deployment, or
+    [Section 5.5](#55-multi-node-colocated-deployment) for the two-node A2
+    colocated deployment.
+
 === "950DT&950PR products"
 
     950PR and 950DT use the same configuration.
