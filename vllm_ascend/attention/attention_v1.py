@@ -43,6 +43,13 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.draft_int8_kv import (
+    DRAFT_INT8_CACHE_DTYPE,
+    SCALE_DTYPE,
+    draft_kv_cache_shape,
+    read_draft_kv_window,
+    write_draft_kv,
+)
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
@@ -96,7 +103,7 @@ class AscendAttentionBackend(AttentionBackend):
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe dense K/V views or the QFA INT8 PA_NZ packet."""
+        """Describe dense K/V, draft INT8, or QFA INT8 PA_NZ views."""
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
@@ -116,6 +123,9 @@ class AscendAttentionBackend(AttentionBackend):
             # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
             shapes = qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
             return shapes, (torch.int8, torch.float32, torch.int8)
+
+        if spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD:
+            return draft_kv_cache_shape(spec, runtime_blocks, block_size)
 
         if (
             spec.tokens_per_state != 1
@@ -141,6 +151,18 @@ class AscendAttentionBackend(AttentionBackend):
         # vLLM #60271 added the batch-invariance support check in
         # `init_attn_backend` in both supported vLLM revisions.
         return True
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        spec = super().customize_spec(spec)
+        if cls is not AscendAttentionBackend or spec.kv_quant_mode != KVQuantMode.INT8_PER_TOKEN_HEAD:
+            return spec
+        scale_bytes = get_dtype_size(SCALE_DTYPE)
+        content_bytes = spec.head_size + spec.head_size_v + 2 * scale_bytes
+        configured = replace(spec, state_content_bytes=content_bytes)
+        if configured.page_size_padded is not None and configured.page_size_padded < configured.real_page_size_bytes:
+            configured = replace(configured, page_size_padded=None)
+        return configured
 
     @staticmethod
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
@@ -616,6 +638,27 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
         self.hidden_size = self.num_heads * self.head_size
         self.sliding_window = sliding_window
+        self.draft_int8_kv = kv_cache_dtype == DRAFT_INT8_CACHE_DTYPE
+        if self.draft_int8_kv:
+            spec_config = self.vllm_config.speculative_config
+            if (
+                spec_config is None
+                or spec_config.method not in ("dflash", "dspark")
+                or spec_config.kv_cache_dtype != DRAFT_INT8_CACHE_DTYPE
+                or not spec_config.enforce_eager
+                or type(self) is not AscendAttentionBackendImpl
+                or sliding_window is None
+                or attn_type != AttentionType.DECODER
+                or kv_sharing_target_layer_name is not None
+                or sinks is not None
+                or alibi_slopes is not None
+                or self.vllm_config.parallel_config.prefill_context_parallel_size != 1
+                or self.vllm_config.parallel_config.decode_context_parallel_size != 1
+            ):
+                raise ValueError(
+                    "int8_per_token_head on Ascend requires an eager DFlash or DSpark "
+                    "draft with unshared sliding-window GQA and PCP=DCP=1."
+                )
         self._non_causal_swa_attn_mask: torch.Tensor | None = None
         if alibi_slopes is not None:
             alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
@@ -635,7 +678,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             self.vllm_config.quant_config, "enable_c8_quant", False
         )
         # Note: Some embedding model weights are in float32 format.
-        if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
+        if self.draft_int8_kv or self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
             from vllm_ascend.utils import is_c8_mxfp_kv_quant
@@ -946,6 +989,16 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # A KV-sharing consumer layer has no K/V of its own (key is None) and can
         # only read the producer layer's cache, so it always needs it.
         needs_cache = attn_metadata.attn_state != AscendAttentionState.PrefillNoCache or key is None
+        if self.draft_int8_kv and needs_cache:
+            _, _, lookback, _ = self._get_fia_mask_params(attn_metadata, kv_cache[0].device)
+            return read_draft_kv_window(
+                kv_cache,
+                attn_metadata.block_tables,
+                attn_metadata.actual_seq_lengths_q,
+                attn_metadata.seq_lens_list,
+                lookback,
+                self.vllm_config.model_config.dtype,
+            )
         if needs_cache:
             # Initialize cache from kv_cache if not already set (for DecodeOnly mode)
             if self.key_cache is None and kv_cache is not None:
@@ -998,6 +1051,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # we inherit ForwardContext in model runner v2, when enable model
         # runner v2, there is not capturing attribute in forward_context,
         # just use getattr to avoid attribute error.
+        if self.draft_int8_kv and _EXTRA_CTX.capturing:
+            raise RuntimeError("int8_per_token_head draft KV requires eager attention.")
         if _EXTRA_CTX.capturing:
             if self.sinks is not None:
                 attn_output, num_tokens = self.full_graph_fia_v2(query, key, value, attn_metadata, output)
@@ -1306,6 +1361,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.attn_type in (AttentionType.ENCODER_ONLY):
             return
 
+        if self.draft_int8_kv:
+            write_draft_kv(key, value, kv_cache, slot_mapping)
+            return
+
         if self.key_cache is None:
             self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
 
@@ -1343,6 +1402,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
+            if self.draft_int8_kv:
+                write_draft_kv(key_to_cache, value_to_cache, kv_cache, slots_to_cache)
+                notify_kv_cache_written()
+                return query, key, value, output
             DeviceOperator.reshape_and_cache(
                 key=key_to_cache,
                 value=value_to_cache,

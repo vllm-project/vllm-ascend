@@ -60,6 +60,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.attention.draft_int8_kv import draft_kv_cache_shape
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -180,6 +181,10 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
         if isinstance(spec, AttentionSpec):
+            if spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD and not (
+                configs[layer_name].is_draft and sliding
+            ):
+                raise ValueError("int8_per_token_head on Ascend requires a sliding-window draft cache owner.")
             # Match upstream customization, including kernel-block stride alignment.
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
             configs[layer_name] = config
@@ -1145,6 +1150,11 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
+        elif example_spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD:
+            for layer_name in shared_names:
+                layer_spec = layer_kv_cache_spec[layer_name]
+                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
         elif (
             type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
         ) and not enable_sfa(vllm_config):
@@ -1786,6 +1796,22 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
+            if (
+                isinstance(kv_cache_spec, AttentionSpec)
+                and kv_cache_spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
+            ):
+                raw_cache = kv_cache_raw_tensors[layer_name]
+                if not isinstance(raw_cache, torch.Tensor):
+                    raise ValueError("INT8 draft KV requires one backing allocation.")
+                ratio = kv_cache_spec.block_size // kernel_block_size
+                num_blocks = kv_cache_config.num_blocks * ratio
+                stride, remainder = divmod(raw_cache.numel(), num_blocks)
+                if remainder:
+                    raise ValueError("INT8 draft KV allocation is not a whole number of kernel pages.")
+                shapes, dtypes = draft_kv_cache_shape(kv_cache_spec, num_blocks, kernel_block_size)
+                kv_caches[layer_name] = create_cache_component_views(raw_cache, shapes, dtypes, stride)
+                continue
 
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(
