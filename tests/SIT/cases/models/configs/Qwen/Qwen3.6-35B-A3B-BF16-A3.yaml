@@ -1,0 +1,84 @@
+# A3-560T single-node accuracy and performance coverage for the Qwen3.6-35B-A3B
+# BF16 checkpoint, based on the local 4-NPU TP4/DP1 validation setup.
+test_cases:
+  - name: Qwen3.6-35B-A3B-BF16-A3
+    model: Qwen/Qwen3.6-35B-A3B
+    envs:
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3"
+      SERVER_PORT: DEFAULT_PORT
+      VLLM_USE_MODELSCOPE: "true"
+      VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: "1024"
+      HCCL_OP_EXPANSION_MODE: AIV
+      OMP_PROC_BIND: "false"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      TASK_QUEUE_ENABLE: "1"
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --trust-remote-code
+      - --allowed-local-media-path
+      - /
+      - --dtype
+      - bfloat16
+      - --safetensors-load-strategy
+      - lazy
+      - --distributed-executor-backend
+      - mp
+      - --tensor-parallel-size
+      - "4"
+      - --data-parallel-size
+      - "1"
+      - --enable-expert-parallel
+      - --max-model-len
+      - "135168"
+      - --max-num-seqs
+      - "128"
+      - --max-num-batched-tokens
+      - "16384"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --async-scheduling
+      - --no-enable-prefix-caching
+      - --seed
+      - "1024"
+      - --speculative-config
+      - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128]}'
+      - --additional-config
+      - '{"enable_cpu_binding":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
+    benchmarks:
+      acc_aime2025:
+        case_type: accuracy
+        dataset_path: vllm-ascend/aime2025
+        request_conf: vllm_api_general_chat
+        dataset_conf: aime2025/aime2025_gen_0_shot_chat_prompt
+        max_out_len: 81920
+        batch_size: 6
+        baseline: 93
+        threshold: 10
+        temperature: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 1.5
+        repetition_penalty: 1.0
+      perf_gsm8k_2k:
+        case_type: performance
+        dataset_path: vllm-ascend/gsm8k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 2048
+        batch_size: 8
+        request_rate: 0
+        temperature: 0
+        seed: 42
+        ignore_eos: true
+        baseline: 2719.106658
+        threshold: 0.95
