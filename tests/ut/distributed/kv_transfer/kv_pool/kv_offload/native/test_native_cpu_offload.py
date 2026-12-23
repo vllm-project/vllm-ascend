@@ -33,6 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_co
     AscendOffloadingConnector,
     AscendOffloadingConnectorWorker,
     _canonicalize_split_cache,
+    _coalesce_interleaved_split_cache,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -243,6 +244,78 @@ def test_split_kv_cache_coalesces_interleaved_kernel_blocks() -> None:
     assert view.data_ptr() == key.data_ptr()
     assert view.dtype == torch.int8
     assert torch.equal(view, raw.view(num_blocks, page_bytes).view(torch.int8))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "per_slot_padding",
+        "gap_between_parts",
+        "separate_storages",
+        "insufficient_blocks",
+        "non_positive_num_blocks",
+        "non_contiguous_inner_dims",
+        "storage_bounds_exceeded",
+    ],
+)
+def test_coalesce_interleaved_split_cache_rejects_unsafe_layouts(case: str) -> None:
+    num_blocks = 2
+    kernel_blocks_per_page = 2
+    total_kernel_blocks = num_blocks * kernel_blocks_per_page
+    part_bytes = 4
+    slot_bytes = 2 * part_bytes
+    page_bytes = kernel_blocks_per_page * slot_bytes
+
+    raw = torch.empty(num_blocks * page_bytes, dtype=torch.int8)
+    key = raw.as_strided((total_kernel_blocks, 2, 2), (slot_bytes, 2, 1), 0)
+    value = raw.as_strided((total_kernel_blocks, 2, 2), (slot_bytes, 2, 1), part_bytes)
+    part_block_bytes = (part_bytes, part_bytes)
+
+    if case == "per_slot_padding":
+        padded_stride = slot_bytes + 4
+        padded = torch.empty(total_kernel_blocks * padded_stride, dtype=torch.int8)
+        key = padded.as_strided((total_kernel_blocks, 2, 2), (padded_stride, 2, 1), 0)
+        value = padded.as_strided((total_kernel_blocks, 2, 2), (padded_stride, 2, 1), part_bytes)
+    elif case == "gap_between_parts":
+        gapped = torch.empty(num_blocks * page_bytes + 2, dtype=torch.int8)
+        key = gapped.as_strided((total_kernel_blocks, 2, 2), (slot_bytes, 2, 1), 0)
+        value = gapped.as_strided((total_kernel_blocks, 2, 2), (slot_bytes, 2, 1), part_bytes + 2)
+    elif case == "separate_storages":
+        other = torch.empty(num_blocks * page_bytes, dtype=torch.int8)
+        value = other.as_strided((total_kernel_blocks, 2, 2), (slot_bytes, 2, 1), part_bytes)
+    elif case == "insufficient_blocks":
+        key = raw.as_strided((total_kernel_blocks - 1, 2, 2), (slot_bytes, 2, 1), 0)
+        value = raw.as_strided((total_kernel_blocks - 1, 2, 2), (slot_bytes, 2, 1), part_bytes)
+    elif case == "non_positive_num_blocks":
+        num_blocks = 0
+    elif case == "non_contiguous_inner_dims":
+        key = raw.as_strided((total_kernel_blocks, 2, 2), (slot_bytes, 1, 2), 0)
+    elif case == "storage_bounds_exceeded":
+        short = torch.empty(num_blocks * page_bytes - 2, dtype=torch.int8)
+        key = short.as_strided((total_kernel_blocks, 2), (slot_bytes, 1), 0)
+        value = short.as_strided((total_kernel_blocks, 2), (slot_bytes, 1), part_bytes)
+
+    assert _coalesce_interleaved_split_cache((key, value), part_block_bytes, num_blocks, page_bytes) is None
+
+
+def test_split_kv_cache_rejects_padded_interleaved_kernel_blocks() -> None:
+    num_blocks = 2
+    kernel_blocks_per_page = 2
+    total_kernel_blocks = num_blocks * kernel_blocks_per_page
+    part_bytes = 4
+    padded_stride = 2 * part_bytes + 4
+    page_bytes = kernel_blocks_per_page * 2 * part_bytes
+
+    raw = torch.empty(total_kernel_blocks * padded_stride, dtype=torch.int8)
+    key = raw.as_strided((total_kernel_blocks, 2, 2), (padded_stride, 2, 1), 0)
+    value = raw.as_strided((total_kernel_blocks, 2, 2), (padded_stride, 2, 1), part_bytes)
+
+    with pytest.raises(ValueError, match="Cannot coalesce a non-contiguous Ascend KV cache layout"):
+        _canonicalize_split_cache(
+            (key, value),
+            num_blocks=num_blocks,
+            unpadded_page_size_bytes=page_bytes,
+        )
 
 
 def test_extra_physical_blocks_do_not_hide_separate_value_cache() -> None:
