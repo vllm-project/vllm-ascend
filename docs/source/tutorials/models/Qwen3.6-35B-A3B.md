@@ -452,6 +452,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
 
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -470,7 +472,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -549,6 +551,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
 
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -567,7 +571,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -744,7 +748,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -862,7 +866,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -1031,6 +1035,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1108,6 +1114,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1339,16 +1347,16 @@ export PYTHONHASHSEED=0
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 1GB
+    ock.mmc.local_service.dram.size = 128GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
+    This example allocates `128GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
 
     ##### Update the P and D launchers
 
-    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Remove `--use-replayssm` from both scripts before replacing `--kv-transfer-config` with `MultiConnector`. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Keep `VLLM_SERVER_DEV_MODE=1` and `VLLM_USE_FASTOKENS=1` in both scripts. Remove `--use-replayssm` from both scripts before replacing `--kv-transfer-config` with `MultiConnector`. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
 
     ```bash
     source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
@@ -1615,7 +1623,8 @@ export PYTHONHASHSEED=0
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
-    export VLLM_USE_FASTOKENS=0
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1732,7 +1741,8 @@ export PYTHONHASHSEED=0
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
-    export VLLM_USE_FASTOKENS=0
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True

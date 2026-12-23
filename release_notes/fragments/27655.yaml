@@ -1,0 +1,6 @@
+pr: 27655
+entries:
+  - category: bugfix
+    text: >-
+      Sparse FlashDecode (MLA) no longer returns NaN rows for queries with no
+      valid KV tokens; such rows now produce zeros.

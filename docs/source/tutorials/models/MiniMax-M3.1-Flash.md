@@ -28,8 +28,8 @@ The official release of MiniMax-M3.1-Flash is available on [Hugging Face](https:
 
 | Weight Version | Deployment | Model Path |
 | --- | --- | --- |
-| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
-| MiniMax-M3.1-Flash-W4A4 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A4) |
+| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8) |
+| MiniMax-M3.1-Flash-W4A4 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4) |
 
 Download the weight variant used by the serving commands to the same model directory on all participating nodes. It is recommended to place the model weight in a shared cache directory.
 

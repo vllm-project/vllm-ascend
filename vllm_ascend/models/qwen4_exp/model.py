@@ -48,6 +48,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.utils import vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
@@ -239,7 +240,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Reuse the upstream forward except for DFlash2 auxiliary capture."""
+        """Use the local DFlash2 capture loop only on vLLM 0.35.0."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -248,9 +249,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers:
-            # Upstream does not expose completed decoder-layer HC states. Only
-            # DFlash2 uses the local loop that captures and returns them.
+        if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
+            # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,
