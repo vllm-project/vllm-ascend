@@ -152,7 +152,7 @@ def _patched_load_weights(
     return _ORIGINAL_LOAD_WEIGHTS(self, weights)
 
 
-Mistral4Model.load_weights = _patched_load_weights
+Mistral4Model.load_weights = _patched_load_weights  # type: ignore[method-assign]
 
 
 def _padded_mla_spec(self: MLAAttention, spec: MLAAttentionSpec, cache_rank: int) -> MLAAttentionSpec:
@@ -246,7 +246,7 @@ def _patched_mistral4_init(
     _pad_mistral4_mla_layers(self, "Mistral 4 target")
 
 
-Mistral4Model.__init__ = _patched_mistral4_init
+Mistral4Model.__init__ = _patched_mistral4_init  # type: ignore[method-assign]
 
 
 def _patched_eagle_init(
