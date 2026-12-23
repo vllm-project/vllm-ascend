@@ -393,7 +393,7 @@ ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous
 | `short_queue_policy`     | str   | `"fcfs"` | Set `enabled` to `true` and this field to `"sjf"` to admit short prefills by increasing token count at enqueue time. Keep `--scheduling-policy fcfs`. The default `"fcfs"` uses arrival order. Recovery and long requests keep their existing order. |
 | `long_max_wait_ms`       | float | `0.0`   | Maximum time a long prefill may wait behind short prefills before it can be promoted ahead of them. `0` disables long-request promotion and keeps strict short-request priority. |
 
-With `short_queue_policy="sjf"`, ShortRequestFirst disables an active `cache_aware_admission_window` and logs a warning. This prevents cache-aware reordering from resetting the `long_max_wait_ms` timer. The default `"fcfs"` leaves the window unchanged. Both policies preserve the prefix caching setting.
+With `short_queue_policy="sjf"`, ShortRequestFirst disables an active `cache_aware_admission_window` and logs a warning. The default `"fcfs"` keeps the window and preserves the `long_max_wait_ms` timer across cache-aware reordering. Both policies preserve the prefix caching setting.
 
 **scheduler_config.batch_job_sched_config**
 

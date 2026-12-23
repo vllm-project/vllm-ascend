@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from itertools import count
 from typing import TYPE_CHECKING, Literal, cast
+from weakref import WeakKeyDictionary
 
 from vllm.logger import logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -110,7 +111,10 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         self._immediate_queue = create_request_queue(policy)
         self._short_queue = _SJFRequestQueue() if short_queue_policy == "sjf" else create_request_queue(policy)
         self._long_queue = create_request_queue(policy)
-        self._long_enqueue_at: dict[str, float] = {}
+        # Cache-aware admission bulk-removes and prepends the same requests.
+        # Keep their ages across that operation without retaining cancellations
+        # or transferring a previous request's age to a reused ID.
+        self._long_enqueue_at: WeakKeyDictionary[Request, float] = WeakKeyDictionary()
         self._prepend_counters = {"immediate": 0, "short": 0, "long": 0}
         self._dispatch_counters = {"immediate": 0, "short": 0, "long": 0}
         self._queue_index: dict[str, RequestQueue] = {}
@@ -206,7 +210,7 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         if self.long_max_wait_ms <= 0 or not self._long_queue:
             return None
         head = self._long_queue.peek_request()
-        enqueued_at = self._long_enqueue_at.get(head.request_id)
+        enqueued_at = self._long_enqueue_at.get(head)
         if enqueued_at is None:
             return None
         return (time.monotonic() - enqueued_at) * 1000.0
@@ -240,8 +244,8 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         queue = self._classify_queue(request)
         queue.add_request(request)
         self._queue_index[request.request_id] = queue
-        if queue is self._long_queue:
-            self._long_enqueue_at.setdefault(request.request_id, time.monotonic())
+        if queue is self._long_queue and self.long_max_wait_ms > 0:
+            self._long_enqueue_at[request] = time.monotonic()
         self._debug_state("enqueue", request=request, queue=queue)
         self._maybe_log_stats()
 
@@ -264,14 +268,14 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         request = queue.pop_request()
         self._clear_pin()
         self._queue_index.pop(request.request_id, None)
-        enqueued_at = self._long_enqueue_at.pop(request.request_id, None)
         self._dispatch_counters[self._queue_name(queue)] += 1
         event_name = "dispatch"
         if queue is self._short_queue:
             self._reset_degradation_streak()
-        elif queue is self._long_queue:
+        elif queue is self._long_queue and self.long_max_wait_ms > 0:
+            enqueued_at = self._long_enqueue_at.pop(request, None)
             wait_ms = (time.monotonic() - enqueued_at) * 1000.0 if enqueued_at is not None else None
-            aged = self.long_max_wait_ms > 0 and wait_ms is not None and wait_ms >= self.long_max_wait_ms
+            aged = wait_ms is not None and wait_ms >= self.long_max_wait_ms
             jumped_shorts = len(self._short_queue) > 0
             if aged and jumped_shorts:
                 self._aged_long_promotions += 1
@@ -298,8 +302,8 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         queue = self._classify_queue(request)
         queue.prepend_request(request)
         self._queue_index[request.request_id] = queue
-        if queue is self._long_queue:
-            self._long_enqueue_at.setdefault(request.request_id, time.monotonic())
+        if queue is self._long_queue and self.long_max_wait_ms > 0:
+            self._long_enqueue_at.setdefault(request, time.monotonic())
         self._prepend_counters[self._queue_name(queue)] += 1
         self._debug_state("prepend", request=request, queue=queue)
         self._maybe_log_stats()
@@ -316,7 +320,8 @@ class ShortRequestFirstRequestQueue(RequestQueue):
             raise ValueError("request not found in ShortRequestFirst queue")
         queue.remove_request(request)
         self._queue_index.pop(request.request_id, None)
-        self._long_enqueue_at.pop(request.request_id, None)
+        if queue is self._long_queue and self.long_max_wait_ms > 0:
+            self._long_enqueue_at.pop(request, None)
         self._reset_degradation_streak_if_short_queue_empty()
         self._debug_state("remove", request=request, queue=queue)
         self._maybe_log_stats()
@@ -337,7 +342,6 @@ class ShortRequestFirstRequestQueue(RequestQueue):
             queue.remove_requests(matched_requests)
             for matched in matched_requests:
                 self._queue_index.pop(matched.request_id, None)
-                self._long_enqueue_at.pop(matched.request_id, None)
         if removed_count:
             self._reset_degradation_streak_if_short_queue_empty()
             self._debug_state("remove_batch", extra=f"count={removed_count}")
@@ -413,8 +417,8 @@ def install_short_request_first_waiting_queue(
     if short_queue_policy == "sjf" and getattr(scheduler, "cache_aware_window", 0) > 0:
         scheduler.cache_aware_window = 0
         logger.warning(
-            "Disabling cache-aware admission for ShortRequestFirst SJF because repeated reordering "
-            "can reset long request wait times. Prefix caching is unchanged."
+            "Disabling cache-aware admission for ShortRequestFirst SJF, which orders short requests "
+            "by length. Prefix caching is unchanged."
         )
     scheduler.waiting = queue
     logger.info(

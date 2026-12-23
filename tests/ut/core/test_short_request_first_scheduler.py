@@ -15,8 +15,7 @@
 # limitations under the License.
 """Unit tests for the ShortRequestFirst waiting queue."""
 
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
@@ -26,8 +25,8 @@ from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequ
 THRESHOLD = 256
 
 
-def make_request(request_id: str, prompt_len: int, **extra) -> SimpleNamespace:
-    return SimpleNamespace(request_id=request_id, num_prompt_tokens=prompt_len, **extra)
+def make_request(request_id: str, prompt_len: int, **extra) -> Mock:
+    return Mock(request_id=request_id, num_prompt_tokens=prompt_len, **extra)
 
 
 def make_queue(
@@ -152,6 +151,25 @@ def test_aged_long_promotes_over_short_after_wait():
 
         clock.advance(0.15)
         assert q._select_schedulable_queue() is q._long_queue
+
+
+def test_long_wait_does_not_transfer_to_reused_id_or_survive_dispatch():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = make_queue(long_max_wait_ms=100)
+        cancelled = long_req()
+        q.add_request(cancelled)
+        clock.advance(0.2)
+        q.remove_requests([cancelled])
+        fresh = long_req()
+        q.prepend_request(fresh)
+        q.add_request(short_req())
+        assert q.pop_request().request_id == "short"
+        clock.advance(0.2)
+        assert q.pop_request() is fresh
+        q.prepend_request(fresh)
+        q.add_request(short_req())
+        assert q.pop_request().request_id == "short"
 
 
 def test_no_aging_when_long_max_wait_is_zero():

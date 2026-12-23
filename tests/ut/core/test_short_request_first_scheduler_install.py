@@ -16,11 +16,12 @@
 """Tests for installing ShortRequestFirst on a standard scheduler."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.short_request_first_scheduler import (
@@ -44,8 +45,8 @@ def make_request(
     *,
     status: RequestStatus = RequestStatus.WAITING,
     num_output_tokens: int = 0,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> Mock:
+    return Mock(
         request_id=request_id,
         num_prompt_tokens=prompt_len,
         num_tokens=prompt_len + num_output_tokens,
@@ -83,6 +84,28 @@ def test_cache_aware_admission_window(policy, window, expected):
     assert scheduler.cache_aware_window == expected
     assert scheduler.cache_config.enable_prefix_caching
     assert warning.called == (window != expected)
+
+
+def test_cached_long_request_ages_across_fcfs_reorders():
+    scheduler = make_scheduler()
+    scheduler.cache_aware_window = 2
+    scheduler.cache_aware_threshold = 0.5
+    long = make_request("long", 1281)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        usage=0.75, get_num_cached_tokens=lambda req: 1280 if req is long else 0
+    )
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue = install_short_request_first_waiting_queue(scheduler, threshold=640, long_max_wait_ms=100)
+        queue.add_request(long)
+        for step in range(1, 5):
+            clock.monotonic.return_value = step * 0.03
+            short = make_request(f"short-{step}", 639)
+            queue.add_request(short)
+            # The cached long prompt sorts before the cold short prompt in
+            # every window, but SRF still visits the short lane first.
+            Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+            assert queue.pop_request() is (short if step < 4 else long)
 
 
 def test_install_is_idempotent():
