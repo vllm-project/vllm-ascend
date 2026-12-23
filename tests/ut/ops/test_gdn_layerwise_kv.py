@@ -39,7 +39,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops import recurrent_pcp
+from vllm_ascend.ops import head_parallel, recurrent_pcp
 from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
 
 
@@ -75,6 +75,7 @@ class _OutputProjection(nn.Module):
 
 class _GDNForwardWrapper(nn.Module):
     forward = AscendGatedDeltaNetAttention.forward
+    _forward_projections = AscendGatedDeltaNetAttention._forward_projections
     _forward_core = AscendGatedDeltaNetAttention._forward_core
     _split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
 
@@ -218,6 +219,7 @@ def test_head_sharded_gdn_projection_layout(mode, replicated, shard_decode):
     projection.pcp_group = group
     projection.tp_group = SimpleNamespace(world_size=1)
     projection.pcp_output_layer_name = model.prefix
+    projection.pcp_shard_decode_requests = shard_decode
     projection.input_is_parallel = True
     projection.tp_rank = 0
     projection.bias = None
@@ -230,7 +232,7 @@ def test_head_sharded_gdn_projection_layout(mode, replicated, shard_decode):
     if replicated:
         local_hidden[1].fill_(-1)
         gathered.copy_(local_hidden.repeat(2, 1))
-    expected_input = torch.zeros_like(gathered)
+    expected_input = torch.zeros_like(local_hidden if replicated else gathered)
     if replicated:
         expected_input[0] = local_hidden[0]
     else:
@@ -238,8 +240,7 @@ def test_head_sharded_gdn_projection_layout(mode, replicated, shard_decode):
     output = torch.empty_like(local_hidden)
     indices = torch.tensor([0, 2, 1, 0])
     metadata = SimpleNamespace(
-        pcp_needs_token_gather=True,
-        pcp_local_output_indices=indices[:2],
+        pcp_needs_token_gather=not replicated,
         pcp_fixed_hidden_restore_idx=torch.tensor([0, -1, -1, -1] if replicated else [0, 2, 1, -1]),
         pcp_live_local_rows=torch.tensor(1 if replicated else 2),
         pcp_output_indices=None if replicated else indices,
@@ -256,12 +257,14 @@ def test_head_sharded_gdn_projection_layout(mode, replicated, shard_decode):
         patch.object(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", side_effect=core),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward_context),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
+        patch.object(head_parallel, "get_forward_context", return_value=forward_context),
+        patch.object(torch.ops.vllm, "recurrent_pcp_projection", recurrent_pcp.recurrent_pcp_projection),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
         patch.object(torch.ops.vllm, "recurrent_pcp_reduce_output", recurrent_pcp.recurrent_pcp_reduce_output),
     ):
         result = model(local_hidden, output)
 
-    assert group.all_gather.call_count == 1
+    assert group.all_gather.call_count == int(not replicated)
     assert group.reduce_scatter.call_count == int(not replicated)
     assert group.all_reduce.call_count == int(replicated)
     expected = local_hidden + 1
@@ -310,7 +313,8 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
     def packed_norm_scatter(qkvz, _ba, _out, scatter_out, indices, mask, *_):
         scatter_out.copy_(masked_select(qkvz[:, :2], indices, mask).reshape_as(scatter_out))
 
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: not replicated)
+    monkeypatch.setattr(torch.ops.vllm, "recurrent_pcp_projection", recurrent_pcp.recurrent_pcp_projection)
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
@@ -328,8 +332,6 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
         builder._init_pcp_buffers(4, torch.device("cpu"))
         packed = torch.zeros_like(gathered[:, 0], dtype=torch.long)
         packed[restore] = torch.arange(tokens)
-        if replicated:
-            packed[:tokens] = torch.arange(tokens)
         fixed = torch.full_like(packed, -1)
         fixed[:tokens] = restore
         monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda rank=pcp_rank: SimpleNamespace(rank_in_group=rank))
@@ -337,9 +339,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
             SimpleNamespace(),
             SimpleNamespace(
                 local_num_tokens=local_tokens,
-                global_batch=SimpleNamespace(
-                    num_tokens=tokens, has_prefill=False, is_prefilling_np=torch.tensor([False])
-                ),
+                global_batch=SimpleNamespace(num_tokens=tokens, has_prefill=False),
                 hidden_restore_idx=restore,
                 local_token_indices=indices,
                 padded_gather_idx=packed,
@@ -405,6 +405,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
             attention.gqa_interleaved_layout = False
             attention.use_packed_gdn = True
             projection.pcp_output_layer_name = attention.prefix
+            projection.pcp_shard_decode_requests = not replicated
             attention.out_proj = projection
             decoder = SimpleNamespace(
                 ple=None,
@@ -435,7 +436,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
 
             torch.testing.assert_close(output, expected_local[tp_rank * shard_size : (tp_rank + 1) * shard_size])
             if replicated:
-                expected_calls = ["pcp_all_gather", "pcp_all_reduce", "decoder_tp_scatter"]
+                expected_calls = ["pcp_all_reduce", "decoder_tp_scatter"]
             elif local_tokens == 3:
                 expected_calls = ["pcp_all_gather", "pcp_reduce_scatter", "decoder_tp_scatter"]
             else:

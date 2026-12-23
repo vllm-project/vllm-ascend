@@ -166,7 +166,11 @@ def test_pcp_projection_allocates_padding_once(head_dim, quant_algo, padding, lo
         layer.quant_config._resolve_quant_algo.return_value = quant_algo
         # Exercise the real allocation and loaders on CPU with the model's FP8 alignment.
         layer.quant_config.get_quant_method.side_effect = lambda *_args, **_kwargs: UnquantizedLinearMethod()
-    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=2))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2, prefill_context_parallel_size=2, pcp_shard_decode_requests=False
+        )
+    )
     tp = SimpleNamespace(world_size=2, rank_in_group=1)
     pcp = SimpleNamespace(world_size=2, rank_in_group=1)
     with parallel_groups(tp, pcp):
@@ -297,10 +301,11 @@ def test_pcp_causal_order_decode_sharding_and_padding(
     with patch.object(recurrent_pcp, "get_pcp_group", return_value=group):
         metadata = builder._attach_pcp(SimpleNamespace(), context)
     positions = torch.arange(local_tokens)
+    expect_gather = shard_decode or any(prefills)
 
     def project(hidden, passed_positions):
         assert passed_positions is positions
-        expected = torch.zeros_like(gathered)
+        expected = torch.zeros_like(gathered if expect_gather else local_input)
         expected[: len(restore)] = gathered[restore]
         torch.testing.assert_close(hidden, expected)
         return projection(hidden)[0]
@@ -309,6 +314,7 @@ def test_pcp_causal_order_decode_sharding_and_padding(
     torch.nn.Module.__init__(projection)
     projection.pcp_group, projection.tp_group = group, SimpleNamespace(world_size=1)
     projection.pcp_output_layer_name = "kda"
+    projection.pcp_shard_decode_requests = shard_decode
     projection.input_is_parallel = projection.return_bias = projection.reduce_results = True
     projection.tp_rank, projection.bias, projection.skip_bias_add = rank, None, False
     projection.quant_method = SimpleNamespace(apply=lambda layer, rows, bias: rows * 10 + 1)
@@ -320,17 +326,43 @@ def test_pcp_causal_order_decode_sharding_and_padding(
         patch.object(layer, "_forward_projections", project),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
+        patch.object(head_parallel, "get_forward_context", return_value=forward),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
+        patch.object(torch.ops.vllm, "recurrent_pcp_projection", recurrent_pcp.recurrent_pcp_projection),
         patch.object(torch.ops.vllm, "recurrent_pcp_reduce_output", recurrent_pcp.recurrent_pcp_reduce_output),
     ):
         result = layer(local_input, positions)
-    assert group.all_gather.call_count == 1
+    assert group.all_gather.call_count == int(expect_gather)
     assert group.reduce_scatter.call_count == int(use_reduce_scatter)
     assert group.all_reduce.call_count == int(not use_reduce_scatter)
-    assert group.all_gather.call_args.args[0].shape == local_input.shape
+    if not expect_gather:
+        assert not hasattr(metadata, "pcp_fixed_hidden_restore_idx")
+        assert group.all_reduce.call_args.args[0].shape == local_input.shape
     assert (metadata.pcp_output_indices is not None) == use_reduce_scatter
     expected = gathered[restore][mapping].chunk(2)[rank]
     torch.testing.assert_close(result, (expected * 10 + 1).masked_fill(local_input < 0, 0))
+
+
+def test_pcp_projection_replay_changes_layout(monkeypatch):
+    # PIECEWISE may execute one captured local shape for decode, mixed, then decode.
+    group = SimpleNamespace(rank_in_group=1, all_gather=Mock(return_value=torch.tensor([[3.0], [4.0], [3.0], [5.0]])))
+    builder = make_builder(shard_decode=False)
+    layer = SimpleNamespace(_forward_projections=Mock(side_effect=lambda rows, positions: rows + 1))
+    forward = SimpleNamespace(attn_metadata={}, no_compile_layers={"kda": layer})
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(recurrent_pcp, "get_forward_context", lambda: forward)
+    hidden = torch.tensor([[3.0], [5.0]])
+    output = torch.empty_like(hidden)
+    decode = make_packed_context([0, 1], [0, 1, 0, 1], 2, [False])
+    mixed = make_packed_context([0, 1, 3], [0, 1, 0, 2], 2, [False, True])
+    mixed = replace(mixed, local_token_indices=torch.tensor([0, 2]))
+    padded = make_packed_context([0], [0, 0, 0, 0], 2, [False])
+    for context, rows, expected in [(decode, 2, [4.0, 6.0]), (mixed, 4, [4.0, 6.0]), (padded, 2, [4.0, 0.0])]:
+        forward.attn_metadata["kda"] = builder._attach_pcp(SimpleNamespace(), context)
+        recurrent_pcp.recurrent_pcp_projection(hidden, output, "kda", torch.arange(2))
+        assert layer._forward_projections.call_args.args[0].shape[0] == rows
+        torch.testing.assert_close(output[:, 0], torch.tensor(expected))
+    group.all_gather.assert_called_once()
 
 
 def test_pcp_metadata_refresh_preserves_captured_addresses(monkeypatch):
@@ -397,6 +429,9 @@ def test_pcp_fake_ops_keep_shapes_traceable():
 
     with FakeTensorMode():
         local = torch.empty(7, 32)
+        for positions in (None, torch.arange(7)):
+            output = recurrent_pcp.run_recurrent_pcp_projection(local, "kda", positions)
+            assert output.shape == local.shape
         global_tokens = torch.ops.vllm.pcp_gather_tokens(local, 2, "kda")
         assert global_tokens.shape == (14, 32)
         output = torch.empty_like(local)
@@ -432,7 +467,11 @@ def test_kimi_head_parameters_and_conv_load_the_same_combined_rank(rank):
     attention.num_heads, attention.head_dim = 8, 4
     attention.hidden_size, attention.projection_size = 8, 32
     attention.conv_size, attention.quant_config = 4, None
-    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=2))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2, prefill_context_parallel_size=2, pcp_shard_decode_requests=False
+        )
+    )
     tp = SimpleNamespace(world_size=2, rank_in_group=rank // 2)
     pcp = SimpleNamespace(world_size=2, rank_in_group=rank % 2)
     with parallel_groups(tp, pcp):

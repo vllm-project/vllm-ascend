@@ -104,6 +104,10 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         local_mask.zero_()
         local_mask[: indices.numel()].fill_(True)
         metadata.pcp_local_mask = local_mask
+        metadata.pcp_needs_token_gather = needs_pcp_token_gather(context, self._is_pcp_decode_sharded)
+        if not metadata.pcp_needs_token_gather:
+            return metadata
+
         gather_rows = local_tokens * self.pcp_size
         restore = context.hidden_restore_idx[:global_actual_tokens]
         metadata.pcp_restore_idx = _stage_pcp_indices(self._pcp_restore_idx, gather_rows, restore)
@@ -125,7 +129,6 @@ class PCPProjectionMetadataBuilderMixin(PCPRecurrentMetadataBuilderMixin):
 
     _packed_output = True
     _uses_fixed_restore = True
-    _skip_replicated_decode_gather = False
 
     def _init_pcp_buffers(self, capacity: int, device: torch.device) -> None:
         self._pcp_gather_indices = torch.empty(capacity * self.pcp_size, dtype=torch.long, device=device)
@@ -152,9 +155,7 @@ class PCPProjectionMetadataBuilderMixin(PCPRecurrentMetadataBuilderMixin):
         metadata.pcp_context = context
         metadata.pcp_output_indices = None
         metadata.pcp_local_output_indices = None
-        gather_tokens = not self._skip_replicated_decode_gather or needs_pcp_token_gather(
-            context, self._is_pcp_decode_sharded
-        )
+        gather_tokens = needs_pcp_token_gather(context, self._is_pcp_decode_sharded)
         metadata.pcp_needs_token_gather = gather_tokens
         count = local_tokens * self.pcp_size
         if gather_tokens:
@@ -200,8 +201,6 @@ class PCPProjectionMetadataBuilderMixin(PCPRecurrentMetadataBuilderMixin):
 
 class PCPGLMMetadataBuilderMixin(PCPProjectionMetadataBuilderMixin):
     """GLM uses only the scheduled token rows in eager mode."""
-
-    _skip_replicated_decode_gather = True
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -351,6 +350,61 @@ def recurrent_pcp_reduce_output_fake(
     partial: torch.Tensor, output: torch.Tensor, reduce_tp: bool, layer_name: str
 ) -> None:
     return
+
+
+def run_recurrent_pcp_projection(
+    hidden_states: torch.Tensor, layer_name: str, positions: torch.Tensor | None = None
+) -> torch.Tensor:
+    # Downstream PIECEWISE segments retain this address across replays.
+    output = torch.empty_like(hidden_states)
+    torch.ops.vllm.recurrent_pcp_projection(hidden_states, output, layer_name, positions)
+    return output
+
+
+@eager_break_during_capture
+def recurrent_pcp_projection(
+    hidden_states: torch.Tensor, output: torch.Tensor, layer_name: str, positions: torch.Tensor | None
+) -> None:
+    """Select the projection extent inside the graph boundary for replicated decode.
+
+    PIECEWISE can replay the same local shape for decode and mixed batches.
+    FULL decode captures the local path and refreshes the device live count.
+    """
+    context = get_forward_context()
+    layer = context.no_compile_layers[layer_name]
+    metadata = (context.attn_metadata or {}).get(layer_name)
+    if metadata is None or metadata.pcp_needs_token_gather:
+        # Profiling without metadata keeps the maximum gathered extent.
+        hidden_states = _gather_pcp_input(hidden_states, metadata)
+    else:
+        # Never overwrite the residual or read the live count on the host.
+        padding = torch.arange(hidden_states.shape[0], device=hidden_states.device) >= metadata.pcp_live_local_rows
+        hidden_states = hidden_states.masked_fill(padding[:, None], 0)
+    if positions is None:
+        reduced = layer._forward_projections(hidden_states)
+    else:
+        reduced = layer._forward_projections(hidden_states, positions)
+    finish_recurrent_pcp_projection(
+        reduced,
+        metadata,
+        output.shape[0],
+        select_rows=getattr(metadata, "pcp_output_indices", None) is None,
+        out=output,
+    )
+
+
+def recurrent_pcp_projection_fake(
+    hidden_states: torch.Tensor, output: torch.Tensor, layer_name: str, positions: torch.Tensor | None
+) -> None:
+    return
+
+
+direct_register_custom_op(
+    op_name="recurrent_pcp_projection",
+    op_func=recurrent_pcp_projection,
+    mutates_args=["output"],
+    fake_impl=recurrent_pcp_projection_fake,
+)
 
 
 # Fake shapes depend only on input shapes and configured parallel size. Python

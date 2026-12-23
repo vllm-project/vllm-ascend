@@ -7,6 +7,7 @@ from copy import copy
 import torch
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, init_model_parallel_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import BlockQuantScaleParameter
@@ -188,6 +189,7 @@ class HeadParallelReplicatedMergedColumnLinear(ReplicatedMergedColumnLinear, Hea
 
 class HeadParallelRowLinear(RowParallelLinear):
     pcp_output_layer_name: str | None = None
+    pcp_shard_decode_requests: bool = True
 
     def __init__(
         self,
@@ -197,9 +199,11 @@ class HeadParallelRowLinear(RowParallelLinear):
         tp_group=None,
         head_parallel_group: GroupCoordinator | None = None,
         pcp_output_layer_name: str | None = None,
+        pcp_shard_decode_requests: bool = True,
         **kwargs,
     ) -> None:
         self.pcp_output_layer_name = pcp_output_layer_name
+        self.pcp_shard_decode_requests = pcp_shard_decode_requests
         self.pcp_group = get_pcp_group() if tp_group is None else None
         self.tp_group = get_tp_group() if tp_group is None else tp_group
         pcp_size = self.pcp_group.world_size if self.pcp_group is not None else 1
@@ -250,13 +254,17 @@ class HeadParallelRowLinear(RowParallelLinear):
 
         # Sequence parallelism defers only TP reduction to the decoder.
         reduce_tp = self.reduce_results and self.tp_group.world_size > 1
-        if self.pcp_output_layer_name is not None:
-            # Kimi and Qwen project the gathered rows before returning local tokens.
+        if self.pcp_output_layer_name is not None and self.pcp_shard_decode_requests:
+            # Sharded batches always gather, so projections stay in the compiled graph.
             local_rows = output.shape[0] // self.pcp_group.world_size
             local_output = output.new_empty((local_rows, output.shape[1]))
             torch.ops.vllm.recurrent_pcp_reduce_output(output, local_output, reduce_tp, self.pcp_output_layer_name)
             output = local_output
         else:
+            if self.pcp_output_layer_name is not None:
+                # The enclosing projection op owns the local output and padding.
+                metadata = (get_forward_context().attn_metadata or {}).get(self.pcp_output_layer_name)
+                pcp_output_indices = getattr(metadata, "pcp_output_indices", None)
             output = reduce_recurrent_pcp_projection(
                 output, self.pcp_group, pcp_output_indices, tp_group=self.tp_group if reduce_tp else None
             )
