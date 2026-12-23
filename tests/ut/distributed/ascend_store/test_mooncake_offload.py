@@ -35,6 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     LoadSpec,
     ReqMeta,
     RequestTracker,
+    StoreLookupResult,
 )
 
 
@@ -438,19 +439,19 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.use_eagle = False
         scheduler.cacheable_group_ids = [0]
         scheduler.original_block_size = [16]
-        scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=32)
+        scheduler._lookup_block_key_layerwise = MagicMock(return_value=StoreLookupResult(32))
         request = SimpleNamespace(request_id="same-prefix", prompt_token_ids=list(range(49)), num_tokens=49)
 
         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 32), (0, False))
         load_spec = scheduler.load_specs[request.request_id]
         self.assertTrue(load_spec.can_load)
         self.assertEqual(load_spec.kvpool_cached_tokens, 32)
-        scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 48, 32)
+        scheduler._lookup_block_key_layerwise.assert_called_once_with(request, 48, 32)
 
         request.skip_reading_external_kv = True
         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
         self.assertNotIn(request.request_id, scheduler.load_specs)
-        scheduler._get_block_key_layerwise_hit_tokens.assert_called_once()
+        scheduler._lookup_block_key_layerwise.assert_called_once()
 
     def test_full_prompt_queries_the_aligned_restart_boundary(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
@@ -460,11 +461,11 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.cache_transfer_granularity = 16
         scheduler._floor_to_cache_transfer_granularity = lambda value: value // 16 * 16
         scheduler.use_block_key_layerwise = True
-        scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=16)
+        scheduler._lookup_block_key_layerwise = MagicMock(return_value=StoreLookupResult(16))
         request = SimpleNamespace(request_id="aligned-prefix", prompt_token_ids=list(range(32)), num_tokens=32)
         self.assertEqual(scheduler._lookup_external_hit_tokens(request, 0).hit_length, 16)
-        scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
-        scheduler._get_block_key_layerwise_hit_tokens.return_value = 0
+        scheduler._lookup_block_key_layerwise.assert_called_once_with(request, 16, 0)
+        scheduler._lookup_block_key_layerwise.return_value = StoreLookupResult(0)
         self.assertEqual(scheduler._lookup_external_hit_tokens(request, 0).hit_length, 0)
 
     def test_explicit_reuse_limit_bounds_offload_lookup(self):
@@ -474,13 +475,13 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
         scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=2)
-        scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=16)
+        scheduler._lookup_block_key_layerwise = MagicMock(return_value=StoreLookupResult(16))
         request = SimpleNamespace(prompt_token_ids=list(range(34)))
 
         # The lookahead leaves 32 tokens, but the caller can only reuse 16.
         result = scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=16)
         self.assertEqual(result.hit_length, 16)
-        scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
+        scheduler._lookup_block_key_layerwise.assert_called_once_with(request, 16, 0)
 
     def test_shared_kda_rejects_post_acceptance_decode_commits(self):
         worker, _, _ = self.make_ring(hybrid=True)

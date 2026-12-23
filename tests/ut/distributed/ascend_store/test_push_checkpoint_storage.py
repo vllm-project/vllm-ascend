@@ -16,7 +16,7 @@ from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta, RequestTracker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta, RequestTracker, StoreLookupResult
 
 
 @pytest.fixture
@@ -84,8 +84,8 @@ def test_push_checkpoint_reaches_pool_worker_metadata(producer_pool, monkeypatch
         "prefix_cache_checkpoint_tokens": 1536,
     }
     # The lookup stops at the retained window, but the worker must save the later checkpoint.
-    lookup = Mock(return_value=1280)
-    monkeypatch.setattr(scheduler, "_get_layerwise_hit_tokens", lookup)
+    lookup = Mock(return_value=StoreLookupResult(1280))
+    monkeypatch.setattr(scheduler, "_lookup_layerwise", lookup)
     assert scheduler._lookup_external_hit_tokens(request, 0).hit_length == 1280
     assert scheduler._lookup_external_hit_tokens(request, 1280) is None
     lookup.assert_called_once_with(request, 1280, 0)
