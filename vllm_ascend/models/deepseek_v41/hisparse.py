@@ -11,12 +11,18 @@ import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, get_hisparse_kv_cache_groups
 from vllm.v1.hisparse.runtime import ResolvedHiSparseConfig, create_hisparse_cache_handle
-from vllm.v1.kv_cache_interface import SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    HiSparsePageSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    SparseCacheRole,
+)
 
 from vllm_ascend.attention.sfa_hisparse import build_hisparse_prefill_staging_plan
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, legacy_manager_config
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
@@ -24,13 +30,10 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+if vllm_version_is("0.35.0"):
+    from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as HISPARSE_DEVICE_SUFFIX
 else:
-    from vllm.v1.kv_cache_interface import HiSparsePageSpec
-
-    HiSparseHotSpec = HiSparsePageSpec  # type: ignore[misc,assignment]
-    HiSparseResidentSpec = HiSparsePageSpec  # type: ignore[misc,assignment]
+    from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX
 
 _DSV41_KV_OWNERS = frozenset({2, 8, 14, 20})
 _DEFAULT_OFFLOADED_SOURCES = (20,)
@@ -62,7 +65,12 @@ def _select_source_specs(vllm_config, specs):
     owners = offloaded_sources(vllm_config)
     topk = _index_topk(vllm_config)
     main = {
-        name: replace(spec, is_index_group_leader=True, topk_buffer_width=topk)
+        name: replace(
+            spec,
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=True,
+            topk_buffer_width=topk,
+        )
         for name, spec in specs.items()
         if name.endswith(".long_kv_cache") and owner_number(name) in owners
     }
@@ -76,20 +84,42 @@ def _select_source_specs(vllm_config, specs):
     }
 
 
-def cache_groups(vllm_config, specs):
-    """Separate long-lived GPU KV from reclaimable source copies and SWA."""
+def _to_layer_configs(layers):
+    if not layers:
+        return {}
+    first = next(iter(layers.values()))
+    if isinstance(first, KVCacheLayerConfig):
+        return layers
+    return {
+        name: KVCacheLayerConfig(
+            legacy_manager_config(spec),
+            spec,
+            is_draft=getattr(spec, "is_draft", False),
+        )
+        for name, spec in layers.items()
+    }
 
-    def _group(subset):
-        return KVCacheGroupSpec(list(subset), UniformTypeKVCacheSpecs.from_specs(subset), enable_kv_transfer=False)
+
+def cache_groups(vllm_config, layers):
+    """Separate long-lived GPU KV from reclaimable source copies and SWA."""
+    layer_configs = _to_layer_configs(layers)
+    specs = {name: config.spec for name, config in layer_configs.items()}
 
     main, selected = _select_source_specs(vllm_config, specs)
-    groups = get_hisparse_kv_cache_groups(vllm_config, selected)
+    selected_configs = {name: replace(layer_configs[name], spec=spec) for name, spec in selected.items()}
+    for name in main:
+        for suffix in (HISPARSE_DEVICE_SUFFIX, HISPARSE_HOT_SUFFIX):
+            derived_name = name + suffix
+            if derived_name in layer_configs:
+                selected_configs[derived_name] = layer_configs[derived_name]
+
+    groups = get_hisparse_kv_cache_groups(vllm_config, selected_configs)
     if groups is None:
         raise RuntimeError("Expected HiSparse KV cache groups for DeepSeek-V4.1")
-    # On Core without vllm-project/vllm#65905, HiSparseHotSpec.blocks_per_request
+    # On Core without vllm-project/vllm#65905, HiSparseHotManager.Params.blocks_per_request
     # is sized by logical block_size instead of compressed storage rows (spec.num_states).
     for i, group in enumerate(groups):
-        if not isinstance(group.kv_cache_spec, HiSparseHotSpec):
+        if not issubclass(group.manager_cls, HiSparseHotManager):
             continue
         source_specs = [
             main[base]
@@ -105,18 +135,37 @@ def cache_groups(vllm_config, specs):
         resolved = ResolvedHiSparseConfig.from_vllm_config(
             vllm_config, max(s.topk_buffer_width or _index_topk(vllm_config) for s in source_specs), logical_rows
         )
-        if resolved is not None and group.kv_cache_spec.blocks_per_request < (
-            min_blocks := cdiv(resolved.device_buffer_size, storage_rows)
+        params = getattr(group.manager_config, "params", None)
+        if (
+            resolved is not None
+            and params is not None
+            and hasattr(params, "blocks_per_request")
+            and params.blocks_per_request < (min_blocks := cdiv(resolved.device_buffer_size, storage_rows))
         ):
-            groups[i] = replace(group, kv_cache_spec=replace(group.kv_cache_spec, blocks_per_request=min_blocks))
+            groups[i] = replace(
+                group,
+                manager_config=replace(group.manager_config, params=replace(params, blocks_per_request=min_blocks)),
+            )
 
     # Keep non-offloaded main KV and all indexer K in the same full-length
     # scheduler group. The GPU block IDs are independent of host IDs.
+    indexer_specs = groups[1].kv_cache_specs
     resident = {
-        name: spec for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec) and name not in main
+        name: replace(
+            layer_configs[name],
+            spec=indexer_specs[name]
+            if name in indexer_specs
+            else (replace(spec, cache_role=None) if spec.cache_role is SparseCacheRole.SPARSE else spec),
+            manager_config=groups[1].manager_config,
+        )
+        for name, spec in specs.items()
+        if isinstance(spec, AscendMLAAttentionSpec) and name not in main
     }
-    groups[1] = replace(
-        groups[1], layer_names=list(resident), kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(resident)
+    groups[1] = KVCacheGroup.from_layers(
+        resident,
+        host_resident=groups[1].host_resident,
+        enable_kv_transfer=groups[1].enable_kv_transfer,
+        role=groups[1].role,
     )
 
     # Place each circular compressor ring in its own group (1 fixed block/req)
@@ -124,42 +173,32 @@ def cache_groups(vllm_config, specs):
     # SWA layers per group within that aligned block size without inflating pool_bytes_per_block.
     for name, spec in specs.items():
         if isinstance(spec, AscendCircularBufferSpec):
-            groups.append(_group({name: spec}))
+            groups.append(KVCacheGroup.from_layers({name: layer_configs[name]}, enable_kv_transfer=False))
     align = max(
         (
-            g.kv_cache_spec.page_size_bytes
+            g.page_size_bytes
             for g in groups
-            if isinstance(g.kv_cache_spec, (HiSparseResidentSpec, HiSparseHotSpec))
+            if any(isinstance(spec, HiSparsePageSpec) for spec in g.kv_cache_specs.values())
         ),
         default=1,
     )
     raw_target = max(
-        (g.kv_cache_spec.page_size_bytes for g in groups if not getattr(g, "host_resident", False)),
+        (g.page_size_bytes for g in groups if not g.host_resident),
         default=0,
     )
     target_block_bytes = cdiv(raw_target, align) * align
     swa_matching = {name: spec for name, spec in specs.items() if isinstance(spec, AscendSlidingWindowMLASpec)}
     for draft in (False, True):
-        partition = {name: spec for name, spec in swa_matching.items() if spec.is_draft == draft}
+        partition = {name: spec for name, spec in swa_matching.items() if layer_configs[name].is_draft == draft}
         if not partition:
             continue
         width = max(1, target_block_bytes // max(spec.page_size_bytes for spec in partition.values()))
         names = list(partition)
         for start in range(0, len(names), width):
-            groups.append(_group({name: partition[name] for name in names[start : start + width]}))
+            subset = {name: layer_configs[name] for name in names[start : start + width]}
+            groups.append(KVCacheGroup.from_layers(subset, enable_kv_transfer=False))
 
     return groups
-
-
-def resolve_specs(vllm_config, specs):
-    """Preserve model logical blocks and derive compressed resident/hot pages."""
-    groups = cache_groups(vllm_config, specs)
-    return specs | {
-        name: group.kv_cache_spec
-        for group in groups
-        if isinstance(group.kv_cache_spec, (HiSparseResidentSpec, HiSparseHotSpec))
-        for name in group.layer_names
-    }
 
 
 def resolve_native_specs(vllm_config, specs, configs):
@@ -174,7 +213,7 @@ def resolve_native_specs(vllm_config, specs, configs):
         for name, spec in specs.items()
     }
     layouts.update(selected)
-    layouts.update({name: replace(spec, cache_role=SparseCacheRole.SPARSE) for name, spec in sources.items()})
+    layouts.update(sources)
     configs = {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
     derived = get_hisparse_page_layer_configs(vllm_config, {name: configs[name] for name in selected})
     configs.update(derived)
@@ -318,6 +357,14 @@ def finish_source_write(handle, metadata):
     handle.finish_kv_update()
 
 
+def _host_block_table(handle):
+    return handle.source_block_table if vllm_version_is("0.35.0") else handle.host_block_table
+
+
+def _all_context_pages_on_device(handle) -> bool:
+    return handle.all_context_pages_resident if vllm_version_is("0.35.0") else handle.all_context_pages_on_device
+
+
 def resolve_attention(handle, metadata, logical_indices, *, new_index_group, logical_lengths=None):
     """Resolve each independent index group once, then reuse it in followers."""
     runtime = handle.runtime
@@ -340,7 +387,7 @@ def resolve_attention(handle, metadata, logical_indices, *, new_index_group, log
             begin_forward()
         indices, lengths = handle.swap_in(
             metadata.req_id_per_token,
-            handle.source_block_table,
+            _host_block_table(handle),
             logical_indices,
             block_size=metadata.storage_block_size,
             num_valid_rows=metadata.query_start_loc[-1:],
@@ -360,7 +407,7 @@ def resolve_attention(handle, metadata, logical_indices, *, new_index_group, log
             cache_seq_lens=seq_lens[: metadata.num_reqs],
             cmp_residual=None,
         )
-    elif handle.all_context_pages_resident:
+    elif _all_context_pages_on_device(handle):
         cache = handle.view.cache.unsqueeze(2)
         rows = runtime.request_state_indices[: metadata.num_reqs].long().clamp_min(0)
         attention_metadata = replace(metadata, block_table=handle.block_table.index_select(0, rows))
@@ -375,7 +422,7 @@ def resolve_attention(handle, metadata, logical_indices, *, new_index_group, log
             for length in metadata.seq_lens_cpu[: metadata.num_actual_reqs].tolist()
         )
         plan = build_hisparse_prefill_staging_plan(
-            handle.source_block_table[: metadata.num_reqs],
+            _host_block_table(handle)[: metadata.num_reqs],
             metadata.cache_seq_lens[: metadata.num_reqs],
             metadata.storage_block_size,
             capacity,

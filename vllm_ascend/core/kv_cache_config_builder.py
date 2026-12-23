@@ -256,7 +256,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
+        specs = {name: config.spec for name, config in configs.items()}
         if _is_hisparse_enabled(vllm_config):
+            if is_deepseek_v41_cache(specs):
+                from vllm_ascend.models.deepseek_v41.hisparse import cache_groups as dsv41_hisparse_cache_groups
+
+                return _apply_hisparse_ascendstore_admission(
+                    vllm_config, dsv41_hisparse_cache_groups(vllm_config, configs)
+                )
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
                 hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
@@ -266,7 +273,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                         vllm_config, configs, hisparse_groups, builder=self
                     )
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
-        specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
 

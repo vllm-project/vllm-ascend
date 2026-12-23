@@ -9,9 +9,16 @@ import numpy as np
 import pytest
 import torch
 from vllm.config.attention import HiSparseConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayout, SparseCacheRole, compute_layout_strides
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayout,
+    SparseCacheRole,
+    compute_layout_strides,
+)
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
@@ -25,6 +32,7 @@ from vllm_ascend.hisparse.worker import (
     compressed_row_mirror_spans,
 )
 from vllm_ascend.models.deepseek_v41.hisparse import (
+    _to_layer_configs,
     build_request_ids,
     cache_groups,
     create_source_handle,
@@ -38,6 +46,7 @@ from vllm_ascend.models.deepseek_v41.hisparse import (
     resolve_attention,
     resolve_native_specs,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass
@@ -189,9 +198,14 @@ def test_prepare_cache_views_pa_bbnd_and_mxfp4():
 
 def test_resolve_attention_masks_trailing_decode_indices_and_reuses_group():
     hot_cache = torch.zeros((2, 64, 320), dtype=torch.uint8)
+    host_block_table = torch.zeros((2, 4), dtype=torch.int32)
     handle = SimpleNamespace(
         runtime=SimpleNamespace(hot=SimpleNamespace(attention_cache=hot_cache)),
-        source_block_table=torch.zeros((2, 4), dtype=torch.int32),
+        **(
+            {"source_block_table": host_block_table}
+            if vllm_version_is("0.35.0")
+            else {"host_block_table": host_block_table}
+        ),
         _v41_physical_table=torch.arange(2, dtype=torch.int32).expand(2, -1).contiguous(),
         _v41_physical_lengths=torch.full((2,), 128, dtype=torch.int32),
         _v41_topk_cols=torch.arange(6, dtype=torch.int32),
@@ -372,17 +386,31 @@ def test_cache_groups_splits_rings_and_caps_swa_width(ring_dtype, expected_swa_w
     }
     vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig(eager_host_mirror=False)),
-        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"dsv41_sources": [20]}),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512)),
-        cache_config=SimpleNamespace(block_size=128, kv_cache_layout=None),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={"dsv41_sources": [20]}, has_connector=lambda _n: False
+        ),
+        model_config=SimpleNamespace(
+            max_model_len=4096,
+            hf_config=SimpleNamespace(index_topk=512),
+            hf_text_config=SimpleNamespace(index_topk=512),
+        ),
+        cache_config=SimpleNamespace(block_size=128, kv_cache_layout=None, get_resolved_kv_cache_layout=lambda: None),
         scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=4096),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
     )
     groups = cache_groups(vllm_config, specs)
+    assert all(isinstance(g, KVCacheGroup) for g in groups)
     assert [len(g.layer_names) for g in groups if g.layer_names[0].endswith(".compressor.state_cache")] == [1, 1, 1]
     assert [len(g.layer_names) for g in groups if g.layer_names[0].endswith(".swa_cache")] == [expected_swa_width] * (
         8 // expected_swa_width
     )
+    native_groups = AscendKVCacheConfigBuilder()._get_native_groups(vllm_config, _to_layer_configs(specs))
+    assert [g.layer_names for g in native_groups] == [g.layer_names for g in groups]
 
 
 def test_resolve_attention_resets_swap_step_for_shared_source_index_groups():
@@ -401,9 +429,14 @@ def test_resolve_attention_resets_swap_step_for_shared_source_index_groups():
         hot=SimpleNamespace(attention_cache=hot_cache),
         begin_forward=lambda: state.__setitem__("step", 0),
     )
+    host_block_table = torch.zeros((2, 4), dtype=torch.int32)
     handle = SimpleNamespace(
         runtime=runtime,
-        source_block_table=torch.zeros((2, 4), dtype=torch.int32),
+        **(
+            {"source_block_table": host_block_table}
+            if vllm_version_is("0.35.0")
+            else {"host_block_table": host_block_table}
+        ),
         _v41_hot_attention_cache=hot_cache.unsqueeze(2),
         _v41_physical_table=torch.zeros((2, 2), dtype=torch.int32),
         _v41_physical_lengths=torch.full((2,), 8, dtype=torch.int32),
@@ -552,15 +585,23 @@ def test_mixed_source_page_dma_descriptors(restore):
         kernel_block_size=128,
         cache_handles=tuple(
             SimpleNamespace(
-                runtime=SimpleNamespace(resident_source_index=i, _ascend_storage_block_size=rows),
+                runtime=SimpleNamespace(
+                    **({"resident_source_index": i} if vllm_version_is("0.35.0") else {"device_group_index": i}),
+                    _ascend_storage_block_size=rows,
+                ),
             )
             for i, rows in enumerate((128, 64))
         ),
-        resident_caches=(c1, c2),
+        **({"resident_caches": (c1, c2)} if vllm_version_is("0.35.0") else {"device_caches": (c1, c2)}),
         host_caches=(host1, host2),
         _acquire_dma_descriptors=MagicMock(return_value=descriptors),
     )
-    transfers = [SimpleNamespace(host_block_id=2, resident_block_ids=(3, 4))]
+    transfers = [
+        SimpleNamespace(
+            host_block_id=2,
+            **({"resident_block_ids": (3, 4)} if vllm_version_is("0.35.0") else {"device_block_ids": (3, 4)}),
+        )
+    ]
     actual, count = AscendHiSparseConnectorWorker._build_page_dma_descriptors(worker, transfers, restore=restore)
     host_ptrs = [host1[256].data_ptr(), host2[128].data_ptr()]
     resident_ptrs = [c1[3].data_ptr(), c2[4].data_ptr()]

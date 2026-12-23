@@ -15,6 +15,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _cor
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.utils import vllm_version_is
+
+
+def _device_caches(worker):
+    return worker.resident_caches if vllm_version_is("0.35.0") else worker.device_caches
+
+
+def _runtime_source_index(runtime) -> int:
+    return runtime.resident_source_index if vllm_version_is("0.35.0") else runtime.device_group_index
+
+
+def _transfer_device_block_ids(transfer):
+    return transfer.resident_block_ids if hasattr(transfer, "resident_block_ids") else transfer.device_block_ids
 
 
 def compressed_row_mirror_spans(
@@ -125,8 +138,12 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         if any(c.view is None or c.slot_mapping is None for c in self.cache_handles):
             raise RuntimeError("HiSparse compressed DMA requires bound cache views and slot mappings.")
         self.host_caches = tuple(c.runtime.host_cache for c in self.cache_handles)
-        self.resident_caches = tuple(c.view.cache for c in self.cache_handles)
-        for cache, resident, host in zip(self.cache_handles, self.resident_caches, self.host_caches, strict=True):
+        device_caches = tuple(c.view.cache for c in self.cache_handles)
+        if vllm_version_is("0.35.0"):
+            self.resident_caches = device_caches
+        else:
+            self.device_caches = device_caches
+        for cache, resident, host in zip(self.cache_handles, device_caches, self.host_caches, strict=True):
             page_rows = _ascend_storage_block_size(cache, self.kernel_block_size)
             row_bytes = resident.shape[-1] * resident.element_size()
             if (
@@ -147,13 +164,14 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         destination_starts = self._row_mirror_destination_starts
         row_counts = self._row_mirror_counts
         spans: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        device_caches = _device_caches(self)
         for layer_index in layer_indices:
             cache = self.cache_handles[layer_index]
-            source_index = cache.runtime.resident_source_index
+            source_index = _runtime_source_index(cache.runtime)
             if source_index >= self._row_mirror_source_starts.shape[1]:
                 raise RuntimeError("HiSparse row DMA source index is out of range.")
             source_rows = self._row_mirror_source_starts[:, source_index]
-            source = self.resident_caches[layer_index]
+            source = device_caches[layer_index]
             destination = self.host_caches[layer_index]
             storage_rows = _ascend_storage_block_size(cache, self.kernel_block_size)
             logical_rows = getattr(cache.runtime, "_ascend_logical_block_size", None) or storage_rows
@@ -204,17 +222,18 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         descriptor_count = len(transfers) * num_layers
         descriptors = self._acquire_dma_descriptors(descriptor_count)
         host_blocks = np.fromiter((t.host_block_id for t in transfers), dtype=np.int64, count=len(transfers))
-        resident_blocks_by_transfer = np.asarray([t.resident_block_ids for t in transfers], dtype=np.int64)
+        resident_blocks_by_transfer = np.asarray([_transfer_device_block_ids(t) for t in transfers], dtype=np.int64)
         if resident_blocks_by_transfer.ndim != 2:
             raise RuntimeError("HiSparse page DMA source mappings must be rectangular.")
+        device_caches = _device_caches(self)
         for layer_index, cache in enumerate(self.cache_handles):
             page_rows = _ascend_storage_block_size(cache, self.kernel_block_size)
             host_rows = host_blocks * page_rows
-            source_index = cache.runtime.resident_source_index
+            source_index = _runtime_source_index(cache.runtime)
             if source_index >= resident_blocks_by_transfer.shape[1]:
                 raise RuntimeError("HiSparse page DMA source index is out of range.")
             resident_blocks = resident_blocks_by_transfer[:, source_index]
-            resident, host = self.resident_caches[layer_index], self.host_caches[layer_index]
+            resident, host = device_caches[layer_index], self.host_caches[layer_index]
             if np.any(resident_blocks < 0) or np.any(resident_blocks >= resident.shape[0]):
                 raise RuntimeError("HiSparse page DMA resident block is out of range.")
             if np.any(host_rows < 0) or np.any(host_rows + page_rows > host.shape[0]):
