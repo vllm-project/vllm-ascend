@@ -12,7 +12,7 @@ env_common: &env_common
   VLLM_KV_CACHE_LAYOUT: HND
   PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
   OMP_NUM_THREADS: "1"
-  HCCL_BUFFSIZE: "512"
+  HCCL_BUFFSIZE: "1024"
   HCCL_CONNECT_TIMEOUT: "1800"
   HCCL_EXEC_TIMEOUT: "1800"
   TORCH_EXTENSIONS_DIR: /tmp/torch_extensions/glm53
