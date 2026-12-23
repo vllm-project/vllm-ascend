@@ -18,7 +18,22 @@ This document covers environment and model preparation, single-node PD aggregati
 
 Refer to the [Supported Models](../../user_guide/support_matrix/supported_models.md) page for the support matrix and the [Feature Guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
-The deployment scripts use native FP8 weights, BF16 computation, FP8 KV cache, expert parallelism, and Model Runner V2. The Decode service enables five-token DFly speculative decoding. All serving examples enable prefix caching. The single-node example runs PD aggregation and enables asynchronous scheduling; the PD example runs Prefill and Decode as separate DP groups.
+Hy4-Flash is supported on 950DT products. Prefill-decode (PD) disaggregation remains experimental (🔵). The examples in Section 5 use native FP8 weights, BF16 computation, FP8 KV cache, Model Runner V2, and expert parallelism (EP).
+
+DFly 5 uses the checkpoint's embedded draft model to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the single-node service or the separate Decode service. The Prefill service does not run DFly.
+
+The following table compares the feature combinations in the deployment examples. In the P4D4 setup, MindIE Motor routes requests to four Prefill ranks and four Decode ranks on the same host.
+
+| Feature | Single-node PD aggregation | P4D4 Prefill | P4D4 Decode |
+| --- | --- | --- | --- |
+| Parallelism | TP8, DP1, EP | TP1, DP4, EP | TP1, DP4, EP |
+| Execution | `FULL_DECODE_ONLY` | Eager | `FULL_DECODE_ONLY` |
+| Speculative decoding | DFly 5 | Disabled | DFly 5 |
+| Prefix caching | Enabled | Enabled | Enabled |
+| Hybrid KV cache management | Enabled | Enabled | Enabled |
+| Async scheduling | Explicitly enabled | Runtime default | Runtime default |
+| Engram tables | CPU offload | CPU offload, shared across Prefill ranks | CPU offload, shared across Decode ranks |
+| KV transfer | No transfer | `MooncakeConnectorV2` producer | `MooncakeConnectorV2` consumer |
 
 ## 3 Prerequisites
 
