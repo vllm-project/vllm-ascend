@@ -3347,6 +3347,7 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
         "no_draft_config",
         "no_backends",
         "draft_fia",
+        "minimax_dcp",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "sparse_offload",
@@ -3373,6 +3374,9 @@ def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
         runner.speculator.attn_backends = {}
     elif unsupported == "draft_fia":
         runner.speculator.use_flashmla = False
+    elif unsupported == "minimax_dcp":
+        runner.model_config.architecture = "MiniMaxM3SparseForCausalLM"
+        runner.parallel_config.decode_context_parallel_size = 2
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
     elif unsupported == "sparse_offload":
