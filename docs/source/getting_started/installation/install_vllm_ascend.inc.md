@@ -31,6 +31,14 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     | **uv** | Prebuilt wheel | Uses WheelNext wheel variants to select a compatible build for the detected hardware | Users who want a prebuilt wheel selected for their hardware |
     | **Source** | Source code | Builds and installs vLLM Ascend for the current environment | Development, customization, or environments without a suitable prebuilt wheel |
 
+???+ note "Dependency warnings between vLLM and PyTorch/TorchNPU"
+
+    vLLM's package metadata pins `torch`, `torchaudio`, and `torchvision` to the versions used by the upstream vLLM release. On Ascend, TorchNPU is bound to a specific PyTorch version and may lag behind the PyTorch version required by upstream vLLM.
+
+    Installing `vllm-ascend` installs the PyTorch and TorchNPU versions validated for this release (`{{ release_pytorch_version }}` and `{{ release_torch_npu_version }}`). When that PyTorch version differs from the one pinned by vLLM, pip reports a dependency conflict such as `vllm ... requires torch==..., but you have torch ...`; the same can happen for `torchaudio` or `torchvision`. This warning is expected.
+
+    Do not upgrade or downgrade PyTorch on its own to satisfy vLLM's metadata, because TorchNPU only works with its matching PyTorch version. Keep the validated version set listed under "Validated hardware and software stack" and the "Release compatibility matrix", and see the FAQ entry on installing a custom TorchNPU version if you need a different TorchNPU release.
+
 === "pip installation"
 
     This installation method currently supports only **A2** builds and does not automatically support A3, Atlas 300I Duo, Atlas 200I Pro, or 950DT Products. For other hardware, use a prebuilt image, the uv installation, or a source installation.
