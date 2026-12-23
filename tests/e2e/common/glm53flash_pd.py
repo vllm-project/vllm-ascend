@@ -7,12 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm_ascend.utils import vllm_version_is
-
 
 def all_dp_results(result):
-    # The v0.35.0 API broadcasts collective_rpc to DP engines but returns only
-    # the first engine's result. Gather on Gloo so assertions see every DP rank.
+    # The HTTP utility API broadcasts collective_rpc to all DP engines but
+    # returns only the first engine's result. Gather on Gloo so assertions see
+    # every DP rank.
     from vllm.distributed import get_dp_group
 
     group = get_dp_group()
@@ -58,9 +57,7 @@ class FlashPDWorker:
             "prefix_caching": self.vllm_config.cache_config.enable_prefix_caching,
             "graph_mode": self.vllm_config.compilation_config.cudagraph_mode.name,
         }
-        if vllm_version_is("0.35.0"):
-            return all_dp_results(result)
-        return result
+        return all_dp_results(result)
 
     def flash_pd_probe(self):
         from tests.e2e.common.glm53flash_pd_checks import observe_state_copy

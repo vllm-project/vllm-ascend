@@ -52,7 +52,6 @@ from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
     NPUIPCWeightTransferEngine,
 )
 from vllm_ascend.distributed.weight_transfer.packed_tensor import NPUPackedIpcChunk
-from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.npu_ipc_engine"
 
@@ -203,17 +202,14 @@ def test_finish_weight_update():
     engine.model = MagicMock()
     engine.model_config = MagicMock()
     engine.device = torch.device("cpu")
-    engine.config = types.SimpleNamespace(allow_partial_updates=False)
+    engine.config = types.SimpleNamespace()
     engine._packed_importer = MagicMock()
     mock_finalize = MagicMock()
 
     with _patch_reload_module(finalize=mock_finalize):
         engine.finish_weight_update()
 
-    if vllm_version_is("0.35.0"):
-        mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device)
-    else:
-        mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device, allow_partial=False)
+    mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device)
     engine._packed_importer.close.assert_called_once_with()
 
 
@@ -377,7 +373,7 @@ def test_packed_export_imported_once_with_fresh_payload_and_release(cleanup):
     """Multiple chunks share an import, but load fresh independent weights."""
 
     def fake_base_init(self, config, vllm_config, device, model):
-        self.config = types.SimpleNamespace(allow_partial_updates=False)
+        self.config = types.SimpleNamespace()
         self.device, self.model = device, model
         self.model_config = None
 
