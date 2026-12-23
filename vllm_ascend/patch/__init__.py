@@ -1311,3 +1311,24 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: platform/patch_torchcodec_probe.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.utils.import_utils._has_module("torchcodec.decoders")` warning path
+#    Why:
+#       `torchcodec` is optional and is intentionally not installed in Ascend
+#       environments, so every probe of `torchcodec.decoders` makes
+#       `importlib.util.find_spec` raise and vLLM logs the exception with
+#       `exc_info=True`. The resulting startup traceback looks like a hard
+#       failure while vLLM keeps using its soundfile/PyAV/OpenCV fallbacks.
+#    How:
+#       Attach a filter to the `vllm.utils.import_utils` logger that drops only
+#       the "Module %s was found but failed to import" record for `torchcodec`
+#       and `torchcodec.*`. Probe results, backends, and every other log record
+#       are left unchanged. The filter is skipped when torchcodec is installed
+#       but unusable (e.g. missing FFmpeg), where the warning is useful.
+#    Related PR:
+#       None; no vLLM fallback change is required.
+#    Future Plan:
+#       Remove once vLLM stops logging the missing optional package as an
+#       error during import-time probes.
