@@ -15,9 +15,9 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
-    KVCacheSpecRegistry,
     UniformTypeKVCacheSpecs,
     is_kv_cache_spec_uniform,
+    legacy_manager_config,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
@@ -28,7 +28,6 @@ from vllm_ascend.core.kv_cache_interface import (
     declared_kwarg,
     get_kv_cache_compression_ratio,
     may_override_num_blocks,
-    register_ascend_kv_cache_specs,
     resolve_bounded_replay,
     supports_bounded_replay,
     supports_component_major_mla_pd,
@@ -171,13 +170,11 @@ def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zer
     from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     spec_type = AscendCircularBufferSpec if ascend else CircularBufferSpec
     spec = spec_type(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
     merged = spec_type.merge([spec, spec])
     assert type(merged) is spec_type
-    assert KVCacheSpecRegistry.get_uniform_type_base_spec(merged) is spec_type
-    manager_type = KVCacheSpecRegistry.get_manager_class(merged)
+    manager_type = legacy_manager_config(merged).manager_cls
     assert manager_type is (AscendCircularBufferManager if ascend else CircularBufferManager)
     pool = BlockPool(4, False, 32)
     # Reuse physical IDs released by another cache group.
