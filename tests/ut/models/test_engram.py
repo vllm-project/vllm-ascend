@@ -454,6 +454,22 @@ def test_host_pread_rejects_truncated_checkpoint(tmp_path):
         read_mapped_range(mapped, torch.zeros_like(mapped), key)
 
 
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason="preadv is only available on Linux")
+def test_host_pread_closes_fd_on_probe_error(tmp_path, monkeypatch):
+    from vllm_ascend.models.deepseek_v41.engram import host_pread
+
+    key = "layers.1.engram.embed.weight"
+    source = torch.arange(23 * 64, dtype=torch.uint8).reshape(23, 64)
+    save_file({key: source}, tmp_path / "model.safetensors")
+    with safe_open(tmp_path / "model.safetensors", framework="pt", device="cpu") as handle:
+        mapped = handle.get_slice(key)[:]
+    monkeypatch.setattr(host_pread, "_pages_unwritten", Mock(side_effect=ValueError("bad pagemap")))
+    descriptors_before = len(os.listdir("/proc/self/fd"))
+
+    assert host_pread._open_file_backing(mapped) is None
+    assert len(os.listdir("/proc/self/fd")) == descriptors_before
+
+
 @pytest.mark.parametrize(
     "enabled,shared,tp,mode,expected",
     [

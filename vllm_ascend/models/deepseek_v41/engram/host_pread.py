@@ -79,6 +79,7 @@ def _open_file_backing(tensor: torch.Tensor) -> tuple[int, int] | None:
         fd = os.open(str(first[6]), os.O_RDONLY)
     except OSError:
         return None
+    success = False
     try:
         stat = os.fstat(fd)
         same_file = (stat.st_ino, os.major(stat.st_dev), os.minor(stat.st_dev)) == (
@@ -87,10 +88,13 @@ def _open_file_backing(tensor: torch.Tensor) -> tuple[int, int] | None:
             first[4],
         )
         if same_file and _pages_unwritten(lo, hi):
+            success = True
             return fd, int(first[2]) + (lo - int(first[0]))
-    except OSError:
+    except Exception:
         pass
-    os.close(fd)
+    finally:
+        if not success:
+            os.close(fd)
     return None
 
 
