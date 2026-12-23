@@ -17,6 +17,8 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_ascend.cpu_binding import register_pinned_host_memory
+
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import ACL_MEMCPY_DEVICE_TO_HOST, TorchExpertTransfer, copy_physical, verify_physical
@@ -37,9 +39,22 @@ class MXFPExpertAdapter:
         self.quant_scheme = quant_scheme
         self.metadata = {
             key: getattr(layer, key)
-            for key in ("activation", "activation_situ_beta", "activation_situ_linear_beta", "_stacked_moe_weights")
+            for key in ("activation", "activation_situ_beta", "activation_situ_linear_beta")
             if hasattr(layer, key)
         }
+
+    @staticmethod
+    def prepare_mega_weights(layer):
+        """Keep the expert axis intact for VMM. CANN consumes one packed NZ tensor per role."""
+        from vllm_ascend.quantization.nz import fp4_packed_nz
+
+        down = layer.w2_weight_scale
+        if down.shape[-1] % 2:
+            down.data = torch.nn.functional.pad(down.data, (0, 1))
+        for scale in (layer.w13_weight_scale, down):
+            scale.data = scale.data.reshape(*scale.shape[:-1], -1, 2)
+        for weight in (layer.w13_weight, layer.w2_weight):
+            weight.data = fp4_packed_nz().cast(weight.data)
 
     def _process(self, weights, names):
         layer = torch.nn.Module()
@@ -543,20 +558,26 @@ class FullExpertPool:
     def finish_layer(self, binding, *, completed=True) -> None:
         """Fence partial readers on failure. Only successful forwards can wrap."""
         if self.static_policy is not None:
-            self.static_policy.slot_states[self.owners.index(binding)].slot_free.record()
+            slot = self.owners.index(binding)
+            self.static_policy.slot_states[slot].slot_free.record()
+            # The other slot holds i+1. Refill this one before the next layer's routing.
+            count = len(self.bindings)
+            target = binding.moe_instance_id + 2
+            if completed and count > 2 and (target < count or self.wrap_prefetch):
+                self._prefetch(self.bindings[target % count], slot)
+            return
         if (
             not completed
             or not self.wrap_prefetch
-            or (self.static_policy is None and not self.has_prefill)
+            or not self.has_prefill
             or self.load_stream is None
             or len(self.bindings) <= 2
             or binding is not self.bindings[-1]
             or torch.npu.is_current_stream_capturing()
         ):
             return
-        # Static already fences each slot. Dynamic needs L0 readiness before
-        # the loader waits for the final reader to release L1's destination.
-        first_ready = self.load_stream.record_event() if self.static_policy is None else None
+        # Signal L0 readiness before waiting for the final reader of L1's destination.
+        first_ready = self.load_stream.record_event()
         self._prefetch(self.bindings[1], self.owners.index(binding))
         self._first_ready = first_ready
 
@@ -626,6 +647,14 @@ class ExpertOffloadManager:
     def prepare_batch(self, batch_state) -> None:
         # Dummy batches have no request state and use the full expert pool.
         self.has_prefill = batch_state is None or batch_state.has_prefill
+        full = self.full_pool
+        if (
+            full.static_policy is not None
+            and full.load_stream is not None
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            # Seed L0 and L1, reusing their actual slots after an odd-length forward.
+            full.load_layer(full.bindings[0])
         pool = self.dspark_expert_pool
         if pool is not None:
             # Both real and dummy forwards pass this hook before input staging.
@@ -684,7 +713,7 @@ class ExpertOffloadManager:
         if pool.static_policy is not None:
             if pool.compute_stream is not None:
                 pool.compute_stream.synchronize()
-            pool.static_policy.close()
+            pool.static_policy.close_host_offload()
             for binding in self.bindings.values():
                 binding.manager = None
             pool.owners.clear()
@@ -790,6 +819,7 @@ class ExpertOffloadManager:
             binding.manager = self
         self.full_pool.allocate(self.bindings.values())
         if self.full_pool.static_policy is not None:
+            register_pinned_host_memory()
             return
         device = next(iter(self.bindings.values())).device
         self.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)

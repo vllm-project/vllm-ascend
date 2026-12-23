@@ -395,13 +395,14 @@ def make_static_pool(monkeypatch, layers, *, wrap=True, prefetch=True, sparse=Fa
         memfabric_pool_size_gb=1 if sparse else None,
     )
     policy = StaticExpertPolicy(SimpleNamespace(expert_offload_config=cfg, enable_fused_mc2=0))
-    pool = mod.FullExpertPool()
+    manager = mod.ExpertOffloadManager()
+    pool = manager.full_pool
     originals = torch.arange(layers * 6, dtype=torch.uint8).view(layers, 6, 1)
     destinations = {}
     for mid, original in enumerate(originals):
         b = policy.bind_layer()
         b.num_experts, b.num_static, b.num_rotating = 6, 2, 4
-        b.manager = SimpleNamespace(full_pool=pool)
+        b.manager = manager
         b.device = SimpleNamespace(type="npu")
         prepared = mod.PreparedExpertTensor(original[2:].clone(), 1, first_local_expert=2)
         b.host_store = SimpleNamespace(prepared={"w1": prepared})
@@ -434,7 +435,6 @@ def make_static_pool(monkeypatch, layers, *, wrap=True, prefetch=True, sparse=Fa
 
     def forward(mid, *, completed=True):
         binding = policy.bindings[mid]
-        binding.prefetch()
         view, *_ = binding.prepare(None, None, None)
 
         def read():
@@ -444,7 +444,7 @@ def make_static_pool(monkeypatch, layers, *, wrap=True, prefetch=True, sparse=Fa
         pool.finish_layer(binding, completed=completed)
         return reader
 
-    return pool, state, calls, forward
+    return manager, state, calls, forward
 
 
 @pytest.mark.parametrize(
@@ -453,12 +453,19 @@ def make_static_pool(monkeypatch, layers, *, wrap=True, prefetch=True, sparse=Fa
 )
 @pytest.mark.parametrize("sparse", [False, True])
 def test_static_shared_suffix_readers(monkeypatch, layers, wrap, prefetch, sparse):
-    pool, state, calls, forward = make_static_pool(monkeypatch, layers, wrap=wrap, prefetch=prefetch, sparse=sparse)
+    manager, state, calls, forward = make_static_pool(monkeypatch, layers, wrap=wrap, prefetch=prefetch, sparse=sparse)
+    pool = manager.full_pool
     assert not pool.buffers
     for epoch in range(3):
-        pool.set_batch_phase(epoch != 1)
+        manager.prepare_batch(None if epoch == 0 else SimpleNamespace(has_prefill=epoch != 1))
+        if prefetch:
+            assert all(b in pool.owners for b in pool.bindings[:2])
+        elif not epoch:
+            assert not state.copies
         for mid in range(layers):
             reader = forward(mid)
+            if prefetch and mid + 2 < layers:
+                assert pool.bindings[mid + 2] in pool.owners and state.copies[mid + 2].depends_on(reader)
             if mid == 0 and epoch and wrap and layers > 2:
                 assert reader.depends_on(state.copies[0]) and not reader.depends_on(state.copies[1])
         if wrap and layers > 2:
@@ -475,11 +482,12 @@ def test_static_shared_suffix_readers(monkeypatch, layers, wrap, prefetch, spars
 
 
 def test_failed_static_prefetch_drains_before_retry(monkeypatch):
-    pool, state, calls, forward = make_static_pool(monkeypatch, 5)
-    forward(0)
+    manager, state, calls, forward = make_static_pool(monkeypatch, 5)
+    pool = manager.full_pool
+    manager.prepare_batch(None)
     state.fail = 2
     with pytest.raises(RuntimeError, match="copy failed"):
-        forward(1)
+        forward(0)
     assert pool.owners[0] is None and ("load", "sync") in calls
     state.fail = None
     for mid in range(1, 5):
