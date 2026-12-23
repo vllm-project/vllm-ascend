@@ -8,6 +8,7 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
+from vllm_ascend.lora import use_batch_invariant_lora
 from vllm_ascend.lora.lora_ops import _lora_is_capturing
 
 if HAS_TRITON:
@@ -38,14 +39,16 @@ def lora_linear(
         warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, max_seqs)
 
     # The fused small-batch kernel needs neither scratch space nor prefill metadata.
-    fast_path = HAS_TRITON and add_inputs and rank == 8
+    # Fused decode and segmented prefill reduce K in different orders.
+    invariant = HAS_TRITON and use_batch_invariant_lora(rank)
+    fast_path = HAS_TRITON and add_inputs and rank == 8 and not invariant
     if fast_path and rows <= 4 and not _lora_is_capturing():
         ids = wrapper._get_token_lora_indices(x)
         if lora_expand.try_bgmv_linear(x, weights_a, weights_b, y, ids, scale, widths):
             return
 
     buffer = wrapper._get_shrink_buffer(len(widths), rows, rank, x.device)
-    if wrapper._use_sgmv():
+    if not invariant and wrapper._use_sgmv():
         starts, lengths, ids, _, max_len, _ = wrapper.prefill_metadata
         if fast_path and lora_expand.try_sgmv_linear(
             x, weights_a, weights_b, y, ids, lengths, scale, widths, buffer[0]
@@ -96,15 +99,24 @@ def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, m
     # Reuse the profiled tensors. No adapter is selected, so the launches
     # preserve both the dummy forward's output and the live routing buffers.
     ids = torch.full((limit,), -1, dtype=torch.long, device=x.device)
-    fused = add_inputs and lora_expand.try_bgmv_linear(x[:1], weights_a, weights_b, y[:1], ids[:1], scale, widths)
+    invariant = use_batch_invariant_lora(weights_b[0].size(-1))
+    fused = (
+        not invariant
+        and add_inputs
+        and lora_expand.try_bgmv_linear(x[:1], weights_a, weights_b, y[:1], ids[:1], scale, widths)
+    )
     offset = 0
     for a, b, width in zip(weights_a, weights_b, widths):
         z = torch.empty((limit, a.size(-2)), dtype=torch.float32, device=x.device)
+        # In BI mode the per-token kernels also handle prefill beyond max_seqs.
         for rows in (5, 16, 256) if fused else _BGMV_WARMUP_ROWS:
-            if rows > min(limit, max_seqs):
+            if rows > (limit if invariant else min(limit, max_seqs)):
                 break
             lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)
             lora_expand.try_lora_expand(z[:rows], b, y[:rows], ids[:rows], offset, width, add_inputs)
+        if invariant:
+            offset += width
+            continue
         # Clamp the last tile to the actual profile capacity.
         for capacity in (4, 16, 32, 64, 257):
             rows = min(capacity, limit)

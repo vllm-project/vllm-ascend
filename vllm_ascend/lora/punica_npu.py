@@ -8,6 +8,7 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.lora import use_batch_invariant_lora
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, _lora_is_capturing, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
@@ -226,10 +227,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         except Exception:
             return False
 
-    def _use_sgmv(self) -> bool:
+    def _use_sgmv(self, rank: int | None = None) -> bool:
         if not self.is_prefill:
             return False
         if self._use_triton_lora:
+            if rank is not None and use_batch_invariant_lora(rank):
+                return False
             # Standalone TP projections and embeddings may be traced before
             # capture. A fixed segment count can miss new segments on replay.
             return not (torch.compiler.is_compiling() or _lora_is_capturing())
@@ -253,7 +256,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         GEMM of lora'b.
         """
 
-        expand_slice_fun: Callable = self._expand_slice_prefill if self._use_sgmv() else self._expand_slice_decode
+        expand_slice_fun: Callable = (
+            self._expand_slice_prefill if self._use_sgmv(w_t_all.size(-1)) else self._expand_slice_decode
+        )
         expand_slice_fun(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
 
     def _apply_shrink(self, y: torch.Tensor, x: torch.Tensor, w_t_all: torch.Tensor, scale: float):
@@ -267,7 +272,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
         y_org = y
         y = y.view(-1, y.shape[-1])
-        shrink_fun: Callable = self._shrink_prefill if self._use_sgmv() else self._shrink_decode
+        shrink_fun: Callable = self._shrink_prefill if self._use_sgmv(w_t_all.size(-2)) else self._shrink_decode
         shrink_fun(y, x, w_t_all, scale)
         y = y.view_as(y_org)
 

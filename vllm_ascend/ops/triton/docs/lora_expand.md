@@ -34,7 +34,7 @@
 ## Warmup and dispatch
 
 The A3/A5 Punica wrapper selects Triton for general dense LoRA projections.
-Eligible A3 single-slot packed layers retain their existing fast path.
+Eligible A3 single-slot packed layers normally retain their existing fast path.
 Unsupported projections use the bounded Torch fallback. Fully sharded layers
 keep the collective between Shrink and Expand. Prompt scoring and sampler
 row selection belong to the caller.
@@ -47,6 +47,10 @@ the fused Eager kernel specializes both projection widths. Tensor types,
 alignment and compiler options can affect binary reuse.
 
 ## Small Eager batches
+
+With `VLLM_BATCH_INVARIANT=1`, rank-8 Punica linear projections skip the
+shortcuts below. Expand uses the same per-token slot IDs as [Shrink](lora_shrink.md#eager-dispatch)
+and runs the vector kernel for every batch size.
 
 With one to four tokens and rank 8, Punica can combine both projections in one
 Triton launch per slice. Each program computes eight FP32 values and reuses

@@ -7,6 +7,8 @@ from collections.abc import Callable
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.lora import use_batch_invariant_lora
+
 # The default Triton-Ascend launch limits the flattened grid (coreDim)
 # to UINT16_MAX. Do not require TRITON_ALL_BLOCKS_PARALLEL for larger grids.
 _MAX_GRID = 65535
@@ -275,14 +277,19 @@ def _launch_bgmv(x, a, ids, out, scale):
     block_m = 16 if rows <= 32 else 32 if rows <= 128 or rank == 64 else 64
     blocks = triton.cdiv(rows, block_m)
     # Computing both slots pays off only when many rows can share their weights.
-    use_dot = (rows >= 256 and rank == 8) or (rows >= 32 and rank >= 16)
+    invariant = use_batch_invariant_lora(rank)
+    use_dot = (rows >= 256 and rank == 8 and not invariant) or (rows >= 32 and rank >= 16)
     if use_dot and slots <= 2 and blocks <= _MAX_GRID:
         _bgmv_dot_kernel[(blocks,)](
             x, a, ids, out, scale, rows, x.stride(0), slots, hidden, rank, block_m, max(16, rank), 256
         )
-    elif rows >= 4 and rank >= 8:
-        block_r = 8 if rows >= 16 else 4
-        block_k = min(8192 // block_r, triton.next_power_of_2(hidden))
+    elif invariant or (rows >= 4 and rank >= 8):
+        # Match rank-8 fused decode's FP32 reduction even across the dot threshold.
+        if invariant:
+            block_r, block_k = 8, 1024
+        else:
+            block_r = 8 if rows >= 16 else 4
+            block_k = min(8192 // block_r, triton.next_power_of_2(hidden))
         jobs = rows * (rank // block_r)
         _launch(
             _bgmv_rows_kernel,
