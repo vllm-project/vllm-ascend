@@ -454,10 +454,18 @@ class TestMemcachePCPDCP(unittest.TestCase):
         namespace = self.production["build_pool_key_namespace"]
         config = self.config(pcp=1, tp=8)
         groups = SimpleNamespace(kv_cache_groups=self.groups())
-        self.assertEqual(namespace(config, groups, 8, 128), "model@cp-span-v2")
+        self.assertTrue(namespace(config, groups, 8, 128).endswith("@cp-span-v2"))
         self.assertEqual(namespace(config, groups, 1, 32), "model")
+
+    def test_bulk_dcp_objects_do_not_share_the_rank_zero_namespace_across_layouts(self):
+        namespace = self.production["build_pool_key_namespace"]
         attention = SimpleNamespace(kv_cache_groups=self.groups(mamba=False))
-        self.assertEqual(namespace(config, attention, 8, 128), "model")
+        layouts = [
+            namespace(self.config(pcp=1, dcp=dcp, tp=8, interleave=interleave), attention, dcp, 16 * dcp)
+            for dcp, interleave in ((1, 16), (2, 16), (4, 16), (2, 8))
+        ]
+        self.assertEqual(layouts[0], "model")
+        self.assertEqual(len(set(layouts)), len(layouts))
 
     def test_masks_fail_before_invalid_state_can_be_transferred(self):
         worker = SimpleNamespace(

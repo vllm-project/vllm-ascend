@@ -829,7 +829,9 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 remaining = self.finish_store_job(failed_request)
                 if remaining == 0:
                     self.set_finished_request(failed_request.req_id)
-                if remaining is not None and failed_request.event_id is not None:
+                # Preemption retires a worker generation, but the scheduler
+                # still owns a page reference for the queued operation.
+                if failed_request.event_id is not None:
                     with self.completed_events_lock:
                         self.completed_events[failed_request.event_id] = (
                             self.completed_events.get(failed_request.event_id, 0) + 1
@@ -844,10 +846,9 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # Equal counts mean the current item was already acknowledged; do not repeat it.
         queued_request_count = self.request_queue.qsize()
         current_needs_ack = self.request_queue.unfinished_tasks > queued_request_count
-        if request_data is not None:
+        if request_data is not None and current_needs_ack:
             finish_failed_request(request_data)
-            if current_needs_ack:
-                self.request_queue.task_done()
+            self.request_queue.task_done()
         # Acknowledge each dequeued item exactly once, including batch fences.
         for _ in range(queued_request_count):
             try:

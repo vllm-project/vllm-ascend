@@ -479,6 +479,46 @@ def test_sync_load_only_reads_pool_suffix_and_tracks_failed_block(hbm_hit_tokens
 
 
 class TestPCPPoolWorker(unittest.TestCase):
+    def test_bulk_mooncake_dcp_lookup_requires_only_real_align_state_shards(self):
+        attention = FullAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, dcp_sharded=True
+        )
+        state = LegacyMambaSpec(block_size=32, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        cache = SimpleNamespace(
+            kv_cache_groups=[
+                KVCacheGroupSpec(["model.layers.0.attn"], attention),
+                KVCacheGroupSpec(["model.layers.1.attn"], state),
+            ],
+            hash_block_size=16,
+            cache_hit_alignment_tokens=32,
+            prefix_cache_retention_interval=None,
+        )
+        hashes = [b"prefix0", b"prefix1"]
+        available_keys = set()
+        for tp_rank in range(4):
+            writer = make_worker(
+                self,
+                use_mla=True,
+                tp_rank=tp_rank,
+                tp_size=4,
+                dcp_size=2,
+                dcp_rank=tp_rank % 2,
+                kv_cache_config=cache,
+            )
+            self.assertEqual(writer.group_uses_align_state, [False, True])
+            for group_id in (0, 1):
+                keys, _, _ = writer._build_lookup_keys(32, hashes, group_id)
+                available_keys.update(keys)
+
+        reader = make_worker(self, kv_role="kv_consumer", use_mla=True, tp_size=4, dcp_size=2, kv_cache_config=cache)
+        reader.m_store.exists.side_effect = lambda keys: [int(key in available_keys) for key in keys]
+        self.assertEqual(reader.lookup_scheduler(32, hashes, [0, 1]), StoreLookupResult(32))
+
+        # Every TP rank owns distinct recurrent state, even when its attention is a replica.
+        state_key = next(key for key in available_keys if "@head_or_tp_rank:3@" in key and "@group:1@" in key)
+        available_keys.remove(state_key)
+        self.assertEqual(reader.lookup_scheduler(32, hashes, [0, 1]), StoreLookupResult(0))
+
     def test_discard_partial_chunks_false_is_accepted_by_scheduler_and_worker(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 
@@ -789,9 +829,10 @@ class TestPCPPoolWorker(unittest.TestCase):
                     self.assertEqual(worker.grouped_block_size, [16 * dcp_size])
                     self.assertEqual(worker.hash_block_size, 16 * dcp_size)
                     key = worker.token_database._make_key_by_hash("h0").to_string()
+                    namespace = "llama-7b" if dcp_size == 1 else "llama-7b@dcp_size:2@cp_interleave:16"
                     self.assertEqual(
                         key,
-                        "llama-7b@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@h0",
+                        f"{namespace}@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@h0",
                     )
                     worker._start_kv_transfer_threads()
                     self.assertEqual(send_thread.call_args.args[5], pcp_rank)
@@ -2486,6 +2527,47 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         )
         kwargs["invalid_block_ids"].add(7)
         self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
+
+    def test_dcp_prefill_save_overlaps_only_if_entire_batch_is_pinned(self):
+        worker = make_worker(self)
+        thread = MagicMock(spec=KVCacheStoreSendingThread)
+        worker.kv_send_thread = thread
+        thread.host_memory_group_ids = frozenset()
+        thread.add_save_batch.return_value.done.wait.return_value = True
+        pinned = ReqMeta(req_id="r", token_len_chunk=16, can_save=True, event_id=42)
+        pinned.can_overlap_save = True
+        meta = AscendConnectorMetadata(set())
+        meta.add_request(pinned)
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with patch(f"{module}.torch.npu", create=True):
+            worker.wait_for_save(meta)
+            worker.wait_for_previous_save()
+            thread.add_save_batch.return_value.done.wait.assert_not_called()
+            meta.add_request(ReqMeta(req_id="s", token_len_chunk=16, can_save=True, event_id=43))
+            worker.wait_for_save(meta)
+            worker.wait_for_previous_save()
+            thread.add_save_batch.return_value.done.wait.assert_called_once()
+
+    def test_dcp_prefill_save_retires_preempted_generation_before_readmission(self):
+        worker = make_worker(self)
+        thread = MagicMock(spec=KVCacheStoreSendingThread)
+        worker.kv_send_thread = thread
+        thread.host_memory_group_ids = frozenset()
+        req = ReqMeta(req_id="r", token_len_chunk=16, can_save=True, event_id=42)
+        meta = AscendConnectorMetadata({"r"})
+        meta.add_request(req)
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with patch(f"{module}.torch.npu", create=True):
+            worker.wait_for_save(meta)
+            worker.get_finished(set(), meta)
+        thread.assert_has_calls(
+            [
+                call.delete_finished_stored_request("r"),
+                call.reset_saved_request("r"),
+                call.add_save_batch([req]),
+            ]
+        )
+        thread.delete_finished_stored_request.assert_called_once_with("r")
 
     def test_wait_for_save_submits_batch_without_draining_queue(self):
         worker = make_worker(self)

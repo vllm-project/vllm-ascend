@@ -490,6 +490,103 @@ class TestKVPoolScheduler(unittest.TestCase):
         request.block_hashes = [b"h"] * num_hashes
         return request
 
+    def _make_dcp_prefill_scheduler(self):
+        config = self._make_config(extra_config={"backend": "mooncake"})
+        config.parallel_config.world_size = 2
+        config.parallel_config.tensor_parallel_size = 2
+        config.parallel_config.decode_context_parallel_size = 2
+        config.num_hash_lookahead_tokens = 1
+        spec = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        groups = [KVCacheGroupSpec(["layer.0"], spec)]
+        cache = MagicMock(kv_cache_groups=groups, hash_block_size=32, cache_hit_alignment_tokens=32)
+        scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=cache)
+        pool = MagicMock()
+        pool.blocks = list(range(6))
+        scheduler.bind_gpu_block_pool(pool)
+        return scheduler, pool
+
+    def test_dcp_prefill_save_pins_full_pages_including_retry_prefix(self):
+        scheduler, pool = self._make_dcp_prefill_scheduler()
+
+        # The worker can retry the first page but must not read the third,
+        # which is allocated for an unfinished prompt suffix.
+        req = ReqMeta(
+            "r",
+            token_len_chunk=64,
+            save_start_token=32,
+            num_prompt_tokens=81,
+            block_ids_by_group=[[1, 2, 3]],
+            block_hashes=[b"a", b"b"],
+            can_save=True,
+        )
+        scheduler.retain_blocks_for_save(req)
+        scheduler.retain_blocks_for_save(req)
+        pool.touch.assert_called_once_with([1, 2])
+        self.assertTrue(req.can_overlap_save)
+        self.assertIsNotNone(req.event_id)
+        output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({req.event_id: 1}))
+        scheduler.update_connector_output(output)
+        self.assertTrue(scheduler.has_pending_push_work())
+        pool.free_blocks.assert_not_called()
+        scheduler.update_connector_output(output)
+        pool.free_blocks.assert_called_once_with([2, 1])
+        self.assertFalse(scheduler.has_pending_push_work())
+
+        for end in (48, 96):
+            unsafe = ReqMeta(
+                "r",
+                token_len_chunk=end,
+                num_prompt_tokens=81,
+                can_save=True,
+                block_ids_by_group=[[1, 2, 3]],
+                block_hashes=[b"a", b"b", b"c"],
+            )
+            scheduler.retain_blocks_for_save(unsafe)
+            self.assertFalse(unsafe.can_overlap_save)
+        self.assertEqual(pool.touch.call_count, 1)
+
+    def test_dcp_prefill_save_pins_last_page_only_after_final_lookahead_hash(self):
+        scheduler, pool = self._make_dcp_prefill_scheduler()
+        request = SimpleNamespace(
+            request_id="r",
+            num_computed_tokens=64,
+            num_in_flight_tokens=1,
+            num_stale_output_tokens=0,
+            block_hashes=[b"a"],
+            all_token_ids=list(range(65)),
+        )
+        scheduler._request_trackers["r"] = RequestTracker(
+            "r",
+            64,
+            allocated_block_ids=[4, 5],
+            num_saved_tokens=32,
+            prefill_end_tokens=64,
+            token_ids=list(range(64)),
+        )
+        tables = ([1, 2],)
+        scheduler.request_finished_all_groups(request, tables)
+        request.block_hashes.append(b"b")
+        scheduler.request_finished_all_groups(request, tables)
+        pool.touch.assert_not_called()
+        self.assertFalse(scheduler.has_pending_push_work())
+
+        request.num_stale_output_tokens = 1
+        self.assertEqual(scheduler.request_finished_all_groups(request, tables), (False, None))
+        tables[0].clear()
+        request.block_hashes.clear()
+        self.assertTrue(scheduler.has_pending_push_work())
+        meta = scheduler._finished_partial_tail_metas["r"]
+        self.assertEqual(meta.token_len_chunk, 64)
+        self.assertEqual(meta.block_hashes, [b"a", b"b"])
+        self.assertEqual(meta.block_ids_by_group, [[1, 2]])
+        self.assertEqual(meta.token_ids, list(range(32, 65)))
+        scheduler.retain_blocks_for_save(meta)
+        pool.touch.assert_called_once_with([1, 2])
+        output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({meta.event_id: 2}))
+        scheduler.update_connector_output(output)
+        pool.free_blocks.assert_called_once_with([2, 1])
+        self.assertFalse(scheduler.has_pending_push_work())
+
     def test_enable_lookup_role_defaults_and_overrides(self):
         cases: tuple[tuple[str, dict[str, bool], bool], ...] = (
             ("kv_producer", {}, True),

@@ -20,6 +20,7 @@ class InFlightSaveBlockTracker:
         self,
         req_meta: ReqMeta,
         block_pool: BlockPool | None,
+        full_page_sizes: tuple[int, ...] = (),
     ) -> None:
         if not req_meta.can_save:
             return
@@ -31,6 +32,9 @@ class InFlightSaveBlockTracker:
 
         block_ids = [put.block_id for put in req_meta.boundary_puts or []]
         assert all(block_id > 0 for block_id in block_ids), "Null block cannot back a boundary save"
+        if full_page_sizes and not req_meta.boundary_puts and not self.swa_group_ids:
+            block_ids = self._full_prompt_sources(req_meta, full_page_sizes)
+        can_overlap = bool(block_ids and not req_meta.boundary_puts)
         # A boundary-only job reads its explicit sources, not the ordinary table.
         if req_meta.token_len_chunk > 0:
             for group_id in self.swa_group_ids:
@@ -49,6 +53,27 @@ class InFlightSaveBlockTracker:
         block_pool.touch([block_pool.blocks[block_id] for block_id in block_ids])
         self.sending_blocks[event_id] = block_ids
         self.sending_events[event_id] = 0
+        req_meta.can_overlap_save = can_overlap
+
+    @staticmethod
+    def _full_prompt_sources(req: ReqMeta, page_sizes: tuple[int, ...]) -> list[int]:
+        end = req.token_len_chunk
+        if (
+            not 0 < end <= (req.num_prompt_tokens or 0)
+            or req.publish_partial_tail
+            or req.partial_block_index is not None
+            or len(req.block_ids_by_group) != len(page_sizes)
+        ):
+            return []
+        sources: list[int] = []
+        for table, size in zip(req.block_ids_by_group, page_sizes, strict=True):
+            pages, tail = divmod(end, size)
+            if tail or pages > len(table):
+                return []
+            # Failed PUTs can leave a worker behind save_start_token. Include
+            # the retry prefix, but never pin a future, still writable page.
+            sources.extend(block for block in table[:pages] if block > 0)
+        return sources
 
     def complete(self, completed_events: dict[int, int], block_pool: BlockPool) -> None:
         for event_id, count in completed_events.items():

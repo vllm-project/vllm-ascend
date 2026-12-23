@@ -214,6 +214,9 @@ class ReqMeta:
     original_block_size: list[int] | int | None = None
 
     event_id: int | None = None
+    # Only the scheduler can certify that all DMA sources are immutable
+    # prompt pages retained through the last worker acknowledgement.
+    can_overlap_save: bool = False
     # Monotonic identity of one queued store operation. Unlike req_id, this
     # value is never reused while the engine is alive, so an old asynchronous
     # operation cannot update the save progress of a new request generation

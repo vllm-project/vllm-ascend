@@ -1015,6 +1015,8 @@ class BaseKVPoolWorker(ABC):
     def wait_for_previous_save(self) -> None:
         save_batch = self._previous_save_batch
         if save_batch is None:
+            if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
+                self.kv_send_thread.raise_if_failed()
             return
 
         assert self.kv_send_thread is not None
@@ -1035,12 +1037,9 @@ class BaseKVPoolWorker(ABC):
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
         if self.kv_send_thread is not None:
             send_thread = self.kv_send_thread
-            for req_id in meta.preempted_req_ids:
-                if isinstance(send_thread, (KVCacheStoreSendingThread, KVCacheStoreLayerSendingThread)):
+            if isinstance(send_thread, KVCacheStoreLayerSendingThread):
+                for req_id in meta.preempted_req_ids:
                     send_thread.delete_finished_stored_request(req_id)
-                if isinstance(send_thread, KVCacheStoreSendingThread):
-                    send_thread.reset_saved_request(req_id)
-                    self._retired_store_req_ids.discard(req_id)
             if isinstance(send_thread, KVCacheStoreSendingThread):
                 for req_id in finished_req_ids:
                     if send_thread.is_stored_request(req_id):
@@ -1862,13 +1861,23 @@ class KVPoolWorker(BaseKVPoolWorker):
             raise TypeError(
                 f"Non-layerwise KV save requires KVCacheStoreSendingThread, but got {type(send_thread).__name__}"
             )
+        # A preempted request may be re-admitted in this same step. Retire
+        # the old generation before publishing any of the new jobs.
+        for req_id in connector_metadata.preempted_req_ids:
+            send_thread.delete_finished_stored_request(req_id)
+            send_thread.reset_saved_request(req_id)
+            self._retired_store_req_ids.discard(req_id)
         requests = [request for request in connector_metadata.requests if request.can_save]
         if requests:
             current_event = torch.npu.Event()
             current_event.record()
             for request in requests:
                 request.current_event = current_event
-            self._previous_save_batch = send_thread.add_save_batch(requests)
+            batch = send_thread.add_save_batch(requests)
+            if all(request.can_overlap_save and request.event_id is not None for request in requests):
+                logger.info_once("AscendStore overlapping pinned DCP prompt saves with the next model step.")
+            else:
+                self._previous_save_batch = batch
             if send_thread.host_memory_group_ids:
                 # Device block references do not reserve HiSparse's host mirror pages.
                 send_thread.request_queue.join()
