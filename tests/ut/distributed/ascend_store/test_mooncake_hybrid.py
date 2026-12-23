@@ -239,6 +239,28 @@ class TestMooncakeHybrid(unittest.TestCase):
     def test_private_tail_is_never_hashed_or_transferred(self):
         self._roundtrip(private_tail=True)
 
+    def test_mamba_null_slot_does_not_open_a_put_session(self):
+        worker, store, _, _, _ = self.make_hybrid(private_tail=True)
+        # Both boundaries are reachable, but only the first has a recurrent state.
+        worker.token_database.store_mask.return_value[2][2] = True
+        request = ReqMeta(
+            "save",
+            token_len_chunk=64,
+            save_start_token=32,
+            block_ids_by_group=[[1, 2, 0, 4], [1, 2], [0, 0, 3, 0], [7]],
+            block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+            can_save=True,
+            is_last_chunk=True,
+        )
+        meta = AscendConnectorMetadata(set())
+        meta.add_request(request)
+        worker.prepare_layerwise_step(meta)
+
+        self.assertIn(worker._make_layerwise_full_key(2, b"h2".hex()), store.objects)
+        self.assertNotIn(worker._make_layerwise_full_key(2, b"h3".hex()), store.objects)
+        self.assertNotIn(worker._make_layerwise_full_key(0, b"h2".hex()), store.objects)
+        self.assertIn(worker._make_layerwise_full_key(0, b"h3".hex()), store.objects)
+
     def test_mla_dedup_preserves_every_tp_rank_kda_snapshot(self):
         store = MemoryRangeStore()
         workers = []
@@ -378,11 +400,13 @@ class TestMooncakeHybrid(unittest.TestCase):
             array.fill(0)
         worker.kv_role = "kv_consumer"
         meta = AscendConnectorMetadata(set())
+        # The producer stored h1, but this consumer has no destination for it.
+        load_ids = [[1, 0, 3, 4], *request.block_ids_by_group[1:]]
         meta.add_request(
             ReqMeta(
                 "load",
                 token_len_chunk=64,
-                block_ids_by_group=request.block_ids_by_group,
+                block_ids_by_group=load_ids,
                 block_hashes=request.block_hashes,
                 load_spec=LoadSpec(0, 64, can_load=True),
                 is_last_chunk=True,
@@ -398,7 +422,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             if "tail_cache" in name:
                 self.assertFalse(actual.any(), "Request-owned tail must never be loaded from another request")
                 continue
-            slots = [4] if "state" in name else [1, 2] if "c4" in name else [1, 2, 3, 4]
+            slots = [4] if "state" in name else [1, 2] if "c4" in name else [1, 3, 4]
             np.testing.assert_array_equal(actual[slots], saved[name][slots])
             self.assertFalse(actual[0].any(), "Null block must stay untouched")
             if "state" in name:
@@ -669,7 +693,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertTrue(get_ended.is_set())
         self.assertFalse(store.open_reads)
 
-    def test_failed_get_does_not_allow_incomplete_attention(self):
+    def test_failed_get_logs_and_reports_invalid_blocks(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()
         request = self.save_prefix(worker)
         request.load_spec = LoadSpec(0, 64, can_load=True)
@@ -680,11 +704,17 @@ class TestMooncakeHybrid(unittest.TestCase):
         meta.add_request(request)
         worker.prepare_layerwise_step(meta)
         worker.start_load_kv(meta)
-        with self.assertRaisesRegex(RuntimeError, "refusing incomplete"):
-            worker.wait_for_layer_load()
+        with self.assertLogs("vllm", level="ERROR") as logs:
+            for _ in range(worker.num_layers):
+                worker.wait_for_layer_load()
+                with attention_transfer_window():
+                    pass
+        self.assertIn("Incomplete KV/state at layer 0", " ".join(logs.output))
+        self.assertTrue(worker._layer_load_aborted.is_set())
         for job in jobs:
             job.join(timeout=2)
             self.assertFalse(job.is_alive())
+        self.assertFalse(errors)
         self.assertTrue(worker.get_block_ids_with_load_errors())
         self.assertFalse(store.open_reads)
 
@@ -745,14 +775,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient"),
             patch.object(mooncake_backend.MooncakeBackend, "create_scheduler_client"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-                side_effect=lambda spec: (
-                    scheduler_tests._SparseSWAHitManager
-                    if getattr(spec, "sliding_window", None) is not None
-                    else scheduler_tests._PrefixHitManager
-                ),
-            ),
         ):
             scheduler = create_kv_pool_scheduler(
                 config, kv_cache_config=make_resolved_cache_config(config, group_config), use_layerwise=True
@@ -802,3 +824,32 @@ class TestMooncakeHybrid(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "unreachable state"):
             self.save_prefix(worker)
         self.assertFalse(store.objects)
+
+    def test_can_retain_running_prefix_reads_native_manager_cls(self):
+        import torch
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager, SlidingWindowManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import (
+            BlockKeyDataPlane,
+        )
+
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]))
+        cases = (
+            (FullAttentionManager.layer_config(spec), True),
+            (RSWAManager.layer_config(spec, rswa_window=32), False),
+            (SlidingWindowManager.layer_config(spec, sliding_window=32), False),
+        )
+        for lc, expected in cases:
+            with self.subTest(manager=lc.manager_cls.__name__):
+                groups = [KVCacheGroup.from_layers({"l0": lc})]
+                worker = SimpleNamespace(
+                    block_key_hybrid=True,
+                    kv_role="kv_producer",
+                    backend_name="mooncake",
+                    cacheable_group_ids=(0,),
+                    vllm_config=vllm_cfg,
+                    kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+                )
+                self.assertIs(BlockKeyDataPlane._can_retain_running_prefix(worker), expected)

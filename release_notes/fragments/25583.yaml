@@ -1,0 +1,4 @@
+pr: 25583
+entries:
+  - category: bugfix
+    text: Fixed a crash (507018, aclnnMatmulReduceScatterV2) on prefill batches of 256 to 16383 tokens when additional_config.enable_fused_mc2 selects CANN MegaMoe on A2/A3. The sequence-parallel GEMM+ReduceScatter fused kernel is now disabled next to the MegaMoe operator and those projections use plain matrix multiplication plus ReduceScatter; aligned decode batches keep the sharded direct write, and plain dispatch-FFN-combine and EP > 64 deployments keep the fusion.

@@ -11,7 +11,6 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 
-from vllm_ascend.attention.utils import uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
@@ -443,9 +442,10 @@ def test_replay_metadata_preserves_pcp_layout_contract(
         # Exercise the same layout guard as the real PCP attention builder.
         # Gathered slots are invalid unless the common metadata owns a context,
         # including on ranks with no retained suffix queries.
-        assert uses_pcp_sharded_layout(common, True) == (world > 1)
+        assert common.pcp_partitioned == (world > 1)
         assert common.pcp_context is state.replay_pcp_context
         assert common.pcp_cache_group_idx == (1 if world > 1 else None)
+        assert kwargs.get("build_compressor_metadata", True) == (world == 1)
         assert common.slot_mapping.tolist() == [32, 33] * world
         if world == 1:
             assert common.slot_mapping.data_ptr() == state.slots[1].data_ptr()

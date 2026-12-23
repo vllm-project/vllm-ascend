@@ -427,11 +427,16 @@ class _FakeSlidingWindowManager(_FakeSingleTypeKVCacheManager):
         return [(idx + 1) % per_segment == 0 for idx in range(start_block, end_block)]
 
 
+class _FakeRSWAManager(_FakeSingleTypeKVCacheManager):
+    pass
+
+
 _single_type_mod: Any = (
     sys.modules["vllm.v1.core.single_type_kv_cache_manager"] if _MOCK_VLLM_DEPS else types.SimpleNamespace()
 )
 _single_type_mod.SingleTypeKVCacheManager = _FakeSingleTypeKVCacheManager  # type: ignore[attr-defined]
 _single_type_mod.FullAttentionManager = _FakeSingleTypeKVCacheManager  # type: ignore[attr-defined]
+_single_type_mod.RSWAManager = _FakeRSWAManager  # type: ignore[attr-defined]
 _single_type_mod.SlidingWindowManager = _FakeSlidingWindowManager  # type: ignore[attr-defined]
 _single_type_mod.MambaManager = _FakeSingleTypeKVCacheManager  # type: ignore[attr-defined]
 _single_type_mod.spec_manager_map = {  # type: ignore[attr-defined]

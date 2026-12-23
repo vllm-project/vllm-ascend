@@ -233,6 +233,7 @@ def test_shutdown_weight_transfer_engine_releases_trainer_connection(configured)
     # Keep the engine in a local so the optional type narrows for mypy.
     engine = Mock() if configured else None
     worker = object.__new__(NPUWorker)
+    worker._staging_future = None
     worker._weight_update_active = False
     worker.weight_transfer_engine = engine
 
@@ -274,9 +275,6 @@ def worker_constructor(monkeypatch):
 
     monkeypatch.setattr(utils, "_potential_max_tokens", None)
     monkeypatch.setattr(utils, "adapt_patch", record("patches"))
-    kda = ModuleType("vllm_ascend.patch.worker.patch_kda_recoverssm")
-    kda.patch_kda_recoverssm = record("kda")  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, kda.__name__, kda)
     monkeypatch.setattr(vllm_ascend, "ops", SimpleNamespace(register_dummy_fusion_op=record("ops")))
     monkeypatch.setattr(worker_module.envs_ascend, "COMPILE_CUSTOM_KERNELS", True)
     monkeypatch.setattr(
@@ -407,7 +405,6 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
     assert worker._kvpp_cache_allocation_plan is None
     assert setup.events == [
         "patches",
-        "kda",
         "ops",
         "register_ascend_customop",
         "init_ascend_config",

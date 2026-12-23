@@ -192,8 +192,8 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         profile = SimpleNamespace(
             supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
         )
-        for weight in (original, expected):
-            with self.subTest(shape=tuple(weight.shape)):
+        for weight, mode in ((original, 2), (expected, 2), (original, 1)):
+            with self.subTest(shape=tuple(weight.shape), mode=mode):
                 layer = SimpleNamespace(
                     prefix="model.layers.0.self_attn.wo_a",
                     weight=torch.nn.Parameter(weight.clone(), requires_grad=False),
@@ -201,7 +201,12 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                     o_lora_rank=16,
                 )
 
-                def convert(final_weight, fmt):
+                checkpoint = layer.weight.detach()
+
+                def convert(final_weight, fmt, checkpoint=checkpoint):
+                    if checkpoint.ndim == 2:
+                        # NZ packing uses the storage's base shape, not a 3D view of the checkpoint.
+                        self.assertNotEqual(final_weight.data_ptr(), checkpoint.data_ptr())
                     self.assertEqual(tuple(final_weight.shape), (2, 64, 16))
                     self.assertTrue(final_weight.is_contiguous())
                     torch.testing.assert_close(final_weight, expected)
@@ -210,11 +215,15 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                 with (
                     patch.object(linear, "get_current_hardware_profile", return_value=profile),
                     patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
-                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
                     patch("torch_npu.npu_format_cast", side_effect=convert) as cast,
                 ):
                     AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
-                cast.assert_called_once()
+                if mode == 2:
+                    cast.assert_called_once()
+                else:
+                    cast.assert_not_called()
+                    self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
                 torch.testing.assert_close(layer.weight, expected)
 
 
