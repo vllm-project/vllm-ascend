@@ -87,7 +87,7 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 | Kernel | `tl.constexpr` specialization axes | Expected variants for the indicated geometry |
 | --- | --- | --- |
 | `_quantize_c8_query` | `DIM`, `BLOCK_ROWS`, `QUANT_MAX`, `SCALE_MIN` | `1` (`DIM=256, BLOCK_ROWS=16`) |
-| `_quantize_and_pad_qli_query` | `HEADS`, `DIM`, `PADDED_HEADS`, `HEAD_BLOCK`, `HEAD_WEIGHT`, `QUANT_MAX`, `SCALE_MIN` | `1` per TP geometry (e.g. `HEADS=4, PADDED_HEADS=4, DIM=128`) |
+| `_quantize_qli_query_blocked` | `HEADS`, `PADDED_HEADS`, `DIM`, `BLOCK_ROWS`, `HEAD_WEIGHT`, `QUANT_MAX`, `SCALE_MIN` | `1` per TP geometry (e.g. `HEADS=4, PADDED_HEADS=4, DIM=128, BLOCK_ROWS=32`) |
 | `_store_c8_kv_rows` | `PAGE`, `HEADS`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `1` (`PAGE=128, HEADS=1, DIM=256`) |
 | `_store_c8_rows` | `PAGE`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `0` when fused into `_compress_qsa_groups_kernel`, `1` (`PAGE=32, DIM=128`) otherwise |
 | `_compress_qsa_groups_kernel` (`qsa.py`, `FUSE_C8_STORE=True`) | `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `FUSE_C8_STORE`, rotary/cache geometry | `<= 9` combined variants (`num_rows` and `num_requests` each independently specialize on `{1, %16, generic}`, i.e. up to `3 x 3` per pool geometry, plus BF16 variant if draft MTP layer is skipped) |

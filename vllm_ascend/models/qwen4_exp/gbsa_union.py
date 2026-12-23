@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import broadcast_union_inputs
+from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
 
 from .gbsa import resolve_qsa_kv_layout
 

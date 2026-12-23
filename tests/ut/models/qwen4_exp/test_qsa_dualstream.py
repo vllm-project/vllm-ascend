@@ -20,7 +20,8 @@ from vllm.model_executor.parameter import (
 )
 
 from vllm_ascend.models.qwen4_exp import qsa
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import broadcast_union_inputs, uses_request_superset_pages
+from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import uses_request_superset_pages
 
 
 def make_indexer(*, skip_topk=False, pcp=False):
