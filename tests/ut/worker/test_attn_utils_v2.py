@@ -341,7 +341,7 @@ def test_huginn_loopmax_kv_cache_layout(monkeypatch, batch_invariant, padded):
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args: False)
 
-    key, value = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128])[name]
+    key, value = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])[name]
 
     assert key.shape == value.shape == (3, 128, 1, 4)
     assert key.is_contiguous() == value.is_contiguous() == (batch_invariant and not padded)
