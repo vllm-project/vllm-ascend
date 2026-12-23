@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import vllm.envs as envs_vllm
 
-from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
@@ -23,7 +22,7 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.ascend_config import AscendConfig, KVPPConfig
 
 
 def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -116,10 +115,9 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
         )
 
 
-def _validate_parallel_config(vllm_config: VllmConfig) -> None:
+def _validate_parallel_config(vllm_config: VllmConfig, kvpp_config: KVPPConfig) -> None:
     parallel_config = vllm_config.parallel_config
 
-    kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
     if kvpp_config.size > 1:
         kvpp_config.validate(vllm_config)
 
@@ -279,7 +277,7 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_draft_early_exit_config(vllm_config)
     _validate_adaptive_verification_config(vllm_config)
     _validate_draft_decode_context_parallel_config(vllm_config)
-    _validate_parallel_config(vllm_config)
+    _validate_parallel_config(vllm_config, ascend_config.kvpp_config)
     _validate_eplb_config(vllm_config)
     _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)

@@ -2450,15 +2450,16 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
     @patch("vllm_ascend.utils.enable_sp", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_user_input_derived_field_survives_factory(self, mock_fix, mock_enable_sp, mock_sparse):
+    def test_factory_resolves_shared_expert_dp_and_ignores_retired_sp_pass(self, mock_fix, mock_enable_sp, mock_sparse):
         vc = VllmConfig()
         vc.parallel_config.enable_expert_parallel = True
         vc.parallel_config.tensor_parallel_size = 2
-        vc.additional_config = {"enable_shared_expert_dp": True}
+        vc.additional_config = {"enable_shared_expert_dp": True, "enable_sp_by_pass": True}
 
         config = init_ascend_config(vc)
 
         self.assertTrue(config.enable_shared_expert_dp)
+        self.assertFalse(config.enable_sp_by_pass)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -2819,8 +2820,11 @@ class TestKVPPConfig(TestBase):
                 config.parallel_config.decode_context_parallel_size = dcp
                 config.model_config.use_mla = mla
                 config.model_config.is_hybrid = hybrid
+                kvpp = KVPPConfig.from_vllm_config(config)
+                # Validation must use the resolved layout even without the original switch.
+                config.additional_config = {}
                 with self.assertRaisesRegex(ValueError, error):
-                    _validate_parallel_config(config)
+                    _validate_parallel_config(config, kvpp)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_config_factory_keeps_kvpp_enabled(self, _check_config):

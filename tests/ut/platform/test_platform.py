@@ -21,7 +21,7 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend import platform
-from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend.ascend_config import EplbConfig, KVPPConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -963,10 +963,10 @@ def test_sfa_dcp_group_validation(model_role, pcp_size, dcp_size, valid):
         additional_config={},
     )
     if valid:
-        _validate_parallel_config(config)
+        _validate_parallel_config(config, KVPPConfig())
     else:
         with pytest.raises(AssertionError, match="DCP for SFA"):
-            _validate_parallel_config(config)
+            _validate_parallel_config(config, KVPPConfig())
 
 
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -982,11 +982,10 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
         },
     )
     with (
-        patch("vllm_ascend.feature_validation.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
         patch("vllm_ascend.feature_validation.enable_sfa_dcp", return_value=True),
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
-        _validate_parallel_config(config)
+        _validate_parallel_config(config, KVPPConfig())
 
 
 @pytest.mark.parametrize(
@@ -1205,6 +1204,7 @@ class TestNPUPlatform(TestBase):
     @staticmethod
     def mock_vllm_ascend_config():
         mock_ascend_config = MagicMock()
+        mock_ascend_config.kvpp_config = KVPPConfig()
         mock_ascend_config.xlite_graph_config.enabled = False
         mock_ascend_config.xlite_graph_config.full_mode = False
         mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
@@ -2911,7 +2911,7 @@ class TestNPUPlatform(TestBase):
         vllm_config = TestNPUPlatform.mock_vllm_config()
         vllm_config.parallel_config.prefill_context_parallel_size = 2
 
-        _validate_parallel_config(vllm_config)
+        _validate_parallel_config(vllm_config, KVPPConfig())
 
         # Exercise Pydantic construction, not just the patched Python method.
         from vllm.config.parallel import ParallelConfig
@@ -2947,14 +2947,14 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.data_parallel_size = 2
         vllm_config.parallel_config.prefill_context_parallel_size = 1
 
-        _validate_parallel_config(vllm_config)
+        _validate_parallel_config(vllm_config, KVPPConfig())
 
     def test_validate_parallel_config_accepts_neither(self):
         vllm_config = TestNPUPlatform.mock_vllm_config()
         vllm_config.parallel_config.data_parallel_size = 1
         vllm_config.parallel_config.prefill_context_parallel_size = 1
 
-        _validate_parallel_config(vllm_config)
+        _validate_parallel_config(vllm_config, KVPPConfig())
 
     def test_validate_deepseek_v4_tp_config_limits_are_hardware_independent(self):
         cases = (
