@@ -1742,22 +1742,13 @@ class TestNPUPlatform(TestBase):
 
                 self.assertEqual(pass_config.sp_min_token_num, 512)
 
-    def test_check_ascend_config_rejects_combining_hisparse_and_sparse_offload(self):
-        from vllm_ascend.feature_validation import _validate_sparse_kv_offload_config
+    def test_check_ascend_config_accepts_hisparse(self):
+        from vllm_ascend.feature_validation import validate_features
 
         vllm_config = self.mock_vllm_config()
         ascend_config = self.mock_vllm_ascend_config()
         vllm_config.attention_config = AttentionConfig(hisparse_config=HiSparseConfig())
-        ascend_config.sparse_kv_offload_config.enabled = True
-
-        with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
-            _validate_sparse_kv_offload_config(vllm_config, ascend_config)
-
-        ascend_config.sparse_kv_offload_config.enabled = False
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
-        vllm_config.attention_config = AttentionConfig()
-        ascend_config.sparse_kv_offload_config.enabled = True
-        _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+        validate_features(vllm_config, ascend_config)
 
     def test_check_ascend_config_finegrained_tp_requires_offload_connector(self):
         from vllm_ascend.feature_validation import _validate_finegrained_tp_config

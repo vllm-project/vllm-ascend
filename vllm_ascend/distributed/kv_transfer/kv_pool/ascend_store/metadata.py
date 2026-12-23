@@ -153,22 +153,6 @@ class LoadSpec:
         return max(start_block, self.store_skip_tokens // block_size)
 
 
-def affinity_session_id_of(request: Any) -> str:
-    """Return the placement identity of ``request``.
-
-    Prefers the ``affinity_session_id`` property of :class:`ReqMeta`, then the
-    raw ``session_id``, and finally the request id. Lightweight request fakes
-    without these attributes fall back to ``req_id``.
-    """
-    affinity = getattr(request, "affinity_session_id", None)
-    if isinstance(affinity, str) and affinity:
-        return affinity
-    session_id = getattr(request, "session_id", None)
-    if isinstance(session_id, str) and session_id:
-        return session_id
-    return request.req_id
-
-
 @dataclass(init=False)
 class ReqMeta:
     # Request id

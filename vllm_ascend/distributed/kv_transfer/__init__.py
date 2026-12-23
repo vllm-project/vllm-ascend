@@ -93,18 +93,18 @@ def register_connector():
         "MooncakeD2RHConnectorV1",
     )
 
-    _register_with_class_name_alias(
+    KVConnectorFactory.register_connector(
         "MooncakeConnectorV2",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
-        "MooncakeSFACompatibleConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        "MooncakeConnectorV2",
     )
 
-    # vLLM #61974 registers its own pull connector. Ascend routes this name through the SFA adapter.
+    # Override the upstream pull connector with the Ascend implementation.
     KVConnectorFactory._registry.pop("MooncakePullConnector", None)
     KVConnectorFactory.register_connector(
         "MooncakePullConnector",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
-        "MooncakeSFACompatibleConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        "MooncakePullConnector",
     )
 
     KVConnectorFactory.register_connector(
@@ -166,10 +166,4 @@ def register_connector():
         "PreemptOffloadConnector",
         "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.preempt_offload_connector",
         "PreemptOffloadConnectorV1",
-    )
-
-    KVConnectorFactory.register_connector(
-        "SfaRemoteD2HConnector",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector",
-        "SfaRemoteD2HConnector",
     )

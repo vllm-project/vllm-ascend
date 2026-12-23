@@ -1,0 +1,19 @@
+pr: 27212
+entries:
+  - category: breaking
+    text: >-
+      Remove `sparse_kv_offload_config` from `--additional-config` even if disabled
+      to avoid a startup error.
+      Ordinary SFA Decode now needs NPU memory for the full active KV cache.
+      Sparse KV offload's DSpark draft-prefix and resident-context transfers
+      have no direct replacement.
+  - category: breaking
+    text: >-
+      `MooncakeConnectorV2` and `MooncakePullConnector` now use the standard
+      Mooncake connectors without the former SFA shared Host slot handling.
+      Shared Prefill buffers cannot use Pull, so replace `SfaRemoteD2HConnector`
+      or Pull with `MooncakeConnectorV2`, set `use_layerwise: true` on both endpoints
+      and start the D-first proxy as shown in the
+      [migration guide](https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/layerwise_kv_cache_offloading.html#migrate-sparse-kv-offload).
+      For HiSparse Decode with shared Prefill buffers, also set
+      `transfer_backend: "memfabric"` on both V2 endpoints.

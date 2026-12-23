@@ -36,19 +36,6 @@ def test_mooncake_connector_aliases_pull_connector() -> None:
     assert MooncakeConnector is MooncakePullConnector
 
 
-@pytest.mark.parametrize("connector_cls", [MooncakeBaseConnector, MooncakePullConnector, MooncakePushConnector])
-def test_non_pull_facade_skips_sparse_preparation_hook(connector_cls) -> None:
-    connector = connector_cls.__new__(connector_cls)
-    connector.connector_worker = connector_module.MooncakePushConnectorWorker.__new__(
-        connector_module.MooncakePushConnectorWorker
-    )
-    # ModelRunner V2 invokes this optional hook before every connector step.
-    prepare = getattr(connector, "prepare_sparse_kv_offload", None)
-    if prepare is not None:
-        prepare(MooncakeConnectorMetadata())
-    assert prepare is None
-
-
 def test_loaded_group_ids_hook_is_version_gated() -> None:
     assert "get_loaded_kv_cache_group_ids" in MooncakeBaseConnector.__dict__
 
@@ -250,12 +237,10 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
             },
         ),
     )
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import connector as compatible
-
     children = AscendMultiConnector._get_connector_classes_and_configs(config)  # type: ignore[arg-type]
     assert [connector_cls for connector_cls, _ in children] == [
         MooncakeBaseConnector,
-        compatible.MooncakeSFACompatibleConnector,
+        MooncakePullConnector,
         hisparse_pd._HiSparseMooncakePullConnector,
         MooncakePushConnector,
     ]
@@ -271,7 +256,7 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     )
     children_without_hisparse = AscendMultiConnector._get_connector_classes_and_configs(config_without_hisparse)  # type: ignore[arg-type]
     assert [connector_cls for connector_cls, _ in children_without_hisparse] == [
-        compatible.MooncakeSFACompatibleConnector,
+        MooncakePullConnector,
         MooncakePullConnector,
         MooncakePushConnector,
     ]

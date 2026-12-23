@@ -161,15 +161,9 @@ def test_get_encoder_timing_stats_delegates_to_runner_and_drains_stats(monkeypat
 
     from vllm_ascend._310p.worker_310p import NPUWorker310
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-    from vllm_ascend.worker.v2.model_states import default as ascend_model_state_module
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
     from vllm_ascend.worker.worker import NPUWorker
 
-    monkeypatch.setattr(
-        ascend_model_state_module,
-        "get_ascend_config",
-        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
-    )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
             get_inputs_embeds_size=lambda: 8,

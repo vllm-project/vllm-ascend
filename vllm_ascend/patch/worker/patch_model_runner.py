@@ -221,9 +221,6 @@ def initialize_kv_cache(
             attn_groups=attn_groups,
             allocate=None,
         )
-    register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
-    if register_sparse_kv_caches is not None:
-        register_sparse_kv_caches(kv_caches_dict)
     self.kv_caches = [
         tensor
         for cache in kv_caches_dict.values()

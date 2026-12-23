@@ -15,13 +15,11 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import copy
 import tempfile
 import time
 import unittest
 from array import array
 from contextlib import ExitStack
-from dataclasses import replace
 from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -50,7 +48,6 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
-    LegacyMLAAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -61,7 +58,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map, get_backend_class
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreRecvingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -142,7 +138,6 @@ def test_layerwise_state_lookup_keeps_tp_rank_separate_from_pcp_without_scratch_
     scheduler.pcp_size = pcp_size
     scheduler.num_mamba_speculative_blocks_by_group = {}
     scheduler._finished_partial_tail_metas = {}
-    scheduler.dspark_prefix_keys = None
     scheduler.layerwise_keys = SimpleNamespace(make_hit_check_keys=MagicMock(return_value=["state-key"]))
 
     assert scheduler._make_layerwise_hit_check_keys(2, "block-hash") == ["state-key"]
@@ -170,77 +165,15 @@ def test_layerwise_existence_probes_all_keys_once_and_folds_variable_width_block
     assert scheduler._query_layerwise_block_hits([["a"], ["b", "c"]]) == [False, False]
 
 
-@pytest.mark.parametrize("dspark", [False, True])
-def test_joint_prefix_keys_keep_target_keys_and_require_every_final_pp_draft_replica(dspark):
-    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
-    scheduler.sharded_mamba_group_ids = set()
-    target_keys = ["target-pp0-rank0", "target-pp1-rank0"]
-    scheduler.layerwise_keys = SimpleNamespace(make_hit_check_keys=MagicMock(return_value=target_keys.copy()))
-    scheduler.tp_size, scheduler.put_step = 4, 4
-    scheduler.num_mamba_speculative_blocks_by_group = {}
-    scheduler._finished_partial_tail_metas = {}
-    scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4) if dspark else None
-    scheduler.dspark_draft_only_group_ids = frozenset()
-
-    keys = scheduler._make_layerwise_hit_check_keys(0, "block-hash")
-    scheduler.layerwise_keys.make_hit_check_keys.assert_called_once_with(0, "block-hash", 1)
-    expected_draft = [f"dspark-prefix-v1@draft-contract@pp1@tp{rank}@block-hash" for rank in range(4)] if dspark else []
-    assert keys == target_keys + expected_draft
-    scheduler.store_scheduler = SimpleNamespace(exists=MagicMock(return_value=[1] * len(keys)))
-    assert scheduler._query_layerwise_block_hits([keys]) == [True]
-    if dspark:
-        for missing_rank in range(4):
-            readable = [1] * len(keys)
-            readable[len(target_keys) + missing_rank] = 0
-            scheduler.store_scheduler.exists.return_value = readable
-            assert scheduler._query_layerwise_block_hits([keys]) == [False]
-
-
-@pytest.mark.parametrize("draft_only", [False, True])
-def test_joint_prefix_draft_only_group_uses_companion_keys_without_losing_mixed_target_keys(draft_only):
-    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
-    scheduler.sharded_mamba_group_ids = set()
-    scheduler.layerwise_keys = SimpleNamespace(make_hit_check_keys=MagicMock(return_value=["target-group3"]))
-    scheduler.tp_size, scheduler.put_step = 4, 4
-    scheduler.num_mamba_speculative_blocks_by_group = {}
-    scheduler._finished_partial_tail_metas = {}
-    scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4)
-    scheduler.dspark_draft_only_group_ids = frozenset({3}) if draft_only else frozenset()
-
-    keys = scheduler._make_layerwise_hit_check_keys(3, "block-hash")
-    draft_keys = scheduler.dspark_prefix_keys.make_hit_check_keys("block-hash")
-    expected_keys = draft_keys if draft_only else ["target-group3", *draft_keys]
-    assert keys == expected_keys
-    if draft_only:
-        scheduler.layerwise_keys.make_hit_check_keys.assert_not_called()
-    else:
-        scheduler.layerwise_keys.make_hit_check_keys.assert_called_once_with(3, "block-hash", 1)
-    scheduler.store_scheduler = SimpleNamespace(exists=MagicMock(return_value=[1] * len(keys)))
-    assert scheduler._query_layerwise_block_hits([keys]) == [True]
-    for missing_key in range(len(keys)):
-        readable = [1] * len(keys)
-        readable[missing_key] = 0
-        scheduler.store_scheduler.exists.return_value = readable
-        assert scheduler._query_layerwise_block_hits([keys]) == [False]
-
-
-@pytest.mark.parametrize("mode", ["dspark", "reuse"])
-def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
+def test_prefix_lookup_rechecks_after_save_and_eviction():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
     scheduler.backend_name = "memcache"
     scheduler.sharded_mamba_group_ids = set()
-    # A fresh key list per call: _make_layerwise_hit_check_keys extends the
-    # returned list in place when dspark joint keys are active, so a shared
-    # return_value would accumulate draft keys across lookups.
     scheduler.layerwise_keys = SimpleNamespace(make_hit_check_keys=MagicMock(side_effect=lambda *args: ["target"]))
     scheduler.tp_size, scheduler.put_step = 4, 4
     scheduler.num_mamba_speculative_blocks_by_group = {}
     scheduler._finished_partial_tail_metas = {}
-    scheduler.dspark_prefix_keys = (
-        DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4) if mode == "dspark" else None
-    )
-    scheduler.layerwise_offload = mode == "reuse"
-    scheduler.dspark_draft_only_group_ids = frozenset({1})
+    scheduler.layerwise_offload = True
     scheduler.hash_block_size = 16
     scheduler.grouped_block_size = [16, 16]
     scheduler.use_layerwise = True
@@ -251,140 +184,14 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     )
 
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 0
-    draft_keys = scheduler.dspark_prefix_keys.make_hit_check_keys("block-hash") if scheduler.dspark_prefix_keys else []
-    readable_keys.update(["target", *draft_keys])
+    readable_keys.add("target")
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 16
-    readable_keys.remove(draft_keys[-1] if draft_keys else "target")
+    readable_keys.remove("target")
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 0
-    probe = scheduler.store_scheduler.exists
-    assert probe.call_count == 6
-    scheduler.dspark_prefix_keys = None
+    assert scheduler.store_scheduler.exists.call_count == 6
     scheduler.layerwise_offload = False
-    # Without dspark/reuse key expansion the plain target key alone decides
-    # the hit, and the store is re-probed on every lookup.
-    assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == (16 if mode == "dspark" else 0)
-    assert probe.call_count == 8
-
-
-@pytest.mark.parametrize("draft_first", [False, True])
-@pytest.mark.parametrize("non_causal", [False, True])
-@pytest.mark.parametrize("empty_pp_layers", [False, True])
-def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp_layer_names(
-    draft_first, non_causal, empty_pp_layers
-):
-    target = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    # Ownership comes from is_draft, independently of the attention mask.
-    target = replace(target, non_causal_multi_token_decode=non_causal)
-    draft = replace(target, is_draft=True)
-    layer_specs = {"draft": draft, "target": target} if draft_first else {"target": target, "draft": draft}
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
-        speculative_config=SimpleNamespace(method="dspark"),
-        kv_transfer_config=None,
-    )
-    result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
-    assert result.dspark_draft_only_group_ids == (0, 3)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([result])
-    else:
-        from vllm.v1.engine.core import plan_kv_cache
-
-        # Core constructs a fresh scheduler config without worker-specific attributes.
-        scheduler_plan = replace(result, kv_cache_tensors=[])
-        with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [result])):
-            scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
-    assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
-    assert scheduler_config.kv_cache_groups[0].layer_names == []
-    assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
-    assert result.kv_cache_groups == original_groups
-
-    # A mixed group must retain target keys even when this PP stage has no
-    # local layers. A standalone draft group has no target object.
-    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
-    scheduler.sharded_mamba_group_ids = set()
-    scheduler.layerwise_keys = SimpleNamespace(
-        make_hit_check_keys=MagicMock(side_effect=lambda group_id, *_: [f"target-group{group_id}"])
-    )
-    scheduler.tp_size, scheduler.put_step = 4, 4
-    scheduler.num_mamba_speculative_blocks_by_group = {}
-    scheduler._finished_partial_tail_metas = {}
-    scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4)
-    scheduler.dspark_draft_only_group_ids = frozenset(scheduler_config.dspark_draft_only_group_ids)
-    draft_keys = scheduler.dspark_prefix_keys.make_hit_check_keys("block-hash")
-    for group_id in (0, 3):
-        assert scheduler._make_layerwise_hit_check_keys(group_id, "block-hash") == draft_keys
-    scheduler.layerwise_keys.make_hit_check_keys.assert_not_called()
-    for group_id in (1, 2):
-        assert scheduler._make_layerwise_hit_check_keys(group_id, "block-hash") == [
-            f"target-group{group_id}",
-            *draft_keys,
-        ]
-    assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 2
-
-
-def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_pp_layers):
-    from vllm_ascend.core import kv_cache_config_builder
-
-    kv_config = SimpleNamespace(
-        num_blocks=4,
-        hisparse_host_num_blocks=0,
-        kv_cache_groups=[
-            KVCacheGroupSpec([], draft, is_eagle_group=True),
-            KVCacheGroupSpec([] if empty_pp_layers else list(layer_specs), mixed, is_eagle_group=True),
-            KVCacheGroupSpec(["target-only"], target),
-            KVCacheGroupSpec([], UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={"draft": draft})),
-        ],
-    )
-    original_groups = copy.deepcopy(kv_config.kv_cache_groups)
-    with (
-        patch.object(kv_cache_config_builder, "is_deepseek_v41_cache", return_value=False),
-        patch.object(kv_cache_config_builder, "_get_glm5_next_cache_layout", return_value=None),
-        patch.object(kv_cache_config_builder, "_is_deepseek_v4_groups", return_value=False),
-        patch.object(
-            kv_cache_config_builder.DefaultKVCacheConfigBuilder,
-            "get_kv_cache_config_from_groups",
-            return_value=kv_config,
-        ),
-    ):
-        result = kv_cache_config_builder.get_ascend_kv_cache_config_from_groups(config, kv_config.kv_cache_groups, 0)
-    return result, original_groups
-
-
-def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers):
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
-
-    from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    layer_configs = make_layer_cache_configs(
-        {**layer_specs, "draft-only": draft, "target-only": target, "draft-hidden": draft}
-    )
-    groups = [
-        KVCacheGroup.from_layers({"draft-only": layer_configs["draft-only"]}),
-        KVCacheGroup.from_layers({name: layer_configs[name] for name in layer_specs}),
-        KVCacheGroup.from_layers({"target-only": layer_configs["target-only"]}),
-        KVCacheGroup.from_layers({"draft-hidden": layer_configs["draft-hidden"]}),
-    ]
-    builder = AscendKVCacheConfigBuilder()
-    with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=groups):
-        annotated = builder.get_kv_cache_groups(config, layer_configs)
-    worker_names = {"target-only"} if empty_pp_layers else {"target-only", *layer_specs}
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
-
-        projected = _project_kv_cache_groups_to_worker(annotated, {name: layer_configs[name] for name in worker_names})
-    else:
-        projected = [group.for_layers(worker_names) for group in annotated]
-    before = copy.deepcopy(projected)
-    planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
-    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
-        result = builder.get_kv_cache_config_from_groups(config, projected, 4)
-    return result, before
+    assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 0
+    assert scheduler.store_scheduler.exists.call_count == 8
 
 
 def make_config(kv_role="kv_producer", extra_config=None, block_size=16):

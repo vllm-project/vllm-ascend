@@ -4,8 +4,9 @@
 This script starts no vLLM service. The Prefill process owns a deterministic
 NPU buffer and publishes only its MemFabric session and address over a tiny TCP
 control channel. The Decode process creates a local destination, pulls the bytes
-with ``batch_transfer_sync_read``, and verifies them exactly. Only the remote
-Prefill source is registered, matching the production pull-read path.
+with ``batch_transfer_sync_read``, and verifies them exactly. This SDMA check
+registers only the Prefill source. It does not exercise Mooncake V2's default
+MemFabric device_urma protocol, Decode registration or HiSparse Host buffers.
 
 Run Prefill first::
 
@@ -18,9 +19,7 @@ Then run Decode on the peer machine::
         --role decode --local-ip 10.0.0.2 --prefill-ip 10.0.0.1 \
         --device-id 0
 
-The default destination is an aligned ``memfabric_hybrid.offload`` pinned CPU
-buffer, matching SparseKVOffloadManager. Use ``--dst-memory npu`` as an HBM to
-HBM control test.
+The Decode destination is an NPU buffer for an HBM-to-HBM read.
 """
 
 from __future__ import annotations
@@ -39,9 +38,9 @@ from typing import Any
 CONTROL_PORT = 29599
 DEFAULT_NUM_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 120.0
-CPU_BUFFER_ALIGNMENT = 2 * 1024 * 1024
-GIB = 1024 * 1024 * 1024
 PATTERN_PERIOD = 251
+TRANSFER_PROTOCOL = "sdma"
+TESTED_PATH = f"protocol={TRANSFER_PROTOCOL}, path=HBM-to-HBM, registration=source-only"
 MAX_CONTROL_MESSAGE_BYTES = 64 * 1024
 
 
@@ -92,18 +91,6 @@ def _parse_args() -> argparse.Namespace:
         help="Number of bytes in the Prefill source buffer.",
     )
     parser.add_argument(
-        "--dst-memory",
-        choices=("offload", "npu"),
-        default="offload",
-        help="Decode destination type; offload matches SparseKVOffloadManager.",
-    )
-    parser.add_argument(
-        "--dram-pool-gb",
-        type=_positive_int,
-        default=1,
-        help="Decode offload pool size in GiB (used only with --dst-memory offload).",
-    )
-    parser.add_argument(
         "--timeout",
         type=_positive_float,
         default=DEFAULT_TIMEOUT_SECONDS,
@@ -147,7 +134,7 @@ def _new_transfer_engine(role: str, local_ip: str, device_id: int):
 
     memfabric_role = MEMFABRIC_ROLE_PREFILL if role == "prefill" else MEMFABRIC_ROLE_DECODE
     manager = GlobalMemfabricTE()
-    manager.configure(role=memfabric_role, device_id=device_id)
+    manager.configure(role=memfabric_role, device_id=device_id, transfer_protocol=TRANSFER_PROTOCOL)
     engine = manager.get_transfer_engine(local_ip)
     return manager, engine
 
@@ -199,32 +186,6 @@ def _connect_with_retry(host: str, port: int, timeout: float) -> socket.socket:
             last_error = error
             time.sleep(0.5)
     raise TimeoutError(f"timed out connecting to {host}:{port}: {last_error}")
-
-
-def _allocate_offload_destination(torch, device_id: int, num_bytes: int, pool_gb: int):
-    try:
-        from memfabric_hybrid import offload
-    except ImportError as error:
-        raise RuntimeError("memfabric_hybrid.offload is required for CPU destination") from error
-
-    config = offload.OffloadConfig()
-    config.device_id = device_id
-    config.size = pool_gb * GIB
-    config.world_size = 1
-    config.rank_id = 0
-    offload.initialize(config)
-
-    backing = offload.empty(
-        [num_bytes + CPU_BUFFER_ALIGNMENT],
-        dtype=torch.uint8,
-        pin_memory=True,
-    )
-    offset = (-backing.data_ptr()) % CPU_BUFFER_ALIGNMENT
-    destination = backing[offset : offset + num_bytes]
-    destination.fill_(0xFF)
-    if destination.data_ptr() % CPU_BUFFER_ALIGNMENT != 0:
-        raise RuntimeError("failed to create a 2 MiB-aligned offload buffer")
-    return offload, backing, destination
 
 
 def _compare(torch, actual, expected) -> tuple[bool, str]:
@@ -285,7 +246,7 @@ def _run_prefill(args: argparse.Namespace) -> None:
     if not result.get("ok"):
         raise RuntimeError(f"Decode read verification failed: {result.get('error', result)}")
     print(
-        f"[P] PASS: Decode pulled and verified {result['num_bytes']} bytes, sha256={result['sha256']}",
+        f"[P] PASS: {TESTED_PATH}, bytes={result['num_bytes']}, sha256={result['sha256']}",
         flush=True,
     )
 
@@ -297,9 +258,6 @@ def _run_decode(args: argparse.Namespace) -> None:
     with _connect_with_retry(args.prefill_ip, args.control_port, args.timeout) as conn:
         conn.settimeout(args.timeout)
         engine = None
-        offload_module = None
-        backing = None
-        destination = None
         result = None
         operation_error = None
         try:
@@ -315,30 +273,18 @@ def _run_decode(args: argparse.Namespace) -> None:
             if metadata["sha256"] != expected_hash:
                 raise ValueError("Prefill metadata checksum does not match the test pattern")
 
-            if args.dst_memory == "offload":
-                offload_module, backing, destination = _allocate_offload_destination(
-                    torch,
-                    args.device_id,
-                    num_bytes,
-                    args.dram_pool_gb,
-                )
-            else:
-                destination = torch.full(
-                    (num_bytes,),
-                    0xFF,
-                    dtype=torch.uint8,
-                    device=f"npu:{args.device_id}",
-                )
-                backing = destination
-                torch.npu.synchronize()
+            destination = torch.full(
+                (num_bytes,),
+                0xFF,
+                dtype=torch.uint8,
+                device=f"npu:{args.device_id}",
+            )
+            torch.npu.synchronize()
 
-            # Match the production D-side order: SparseKVOffloadManager owns
-            # the CPU pool before the connector initializes its transfer
-            # engine. A pull destination is local and is not registered.
             _, engine = _new_transfer_engine("decode", args.local_ip, args.device_id)
             print(
                 f"[D] read: peer_session={metadata['session']}, "
-                f"local_dst_{args.dst_memory}={hex(destination.data_ptr())}, "
+                f"local_dst_npu={hex(destination.data_ptr())}, "
                 f"peer_src_hbm={hex(int(metadata['source_ptr']))}, bytes={num_bytes}",
                 flush=True,
             )
@@ -360,26 +306,16 @@ def _run_decode(args: argparse.Namespace) -> None:
                 "ok": True,
                 "num_bytes": num_bytes,
                 "sha256": actual_hash,
-                "dst_memory": args.dst_memory,
             }
         except Exception as error:
             operation_error = error
 
-        cleanup_errors = []
         if engine is not None:
             try:
                 _shutdown_transfer_engine(engine)
             except Exception as error:
-                cleanup_errors.append(str(error))
-        del destination
-        del backing
-        if offload_module is not None:
-            try:
-                offload_module.uninitialize()
-            except Exception as error:
-                cleanup_errors.append(f"offload.uninitialize: {type(error).__name__}: {error}")
-        if cleanup_errors and operation_error is None:
-            operation_error = RuntimeError("; ".join(cleanup_errors))
+                if operation_error is None:
+                    operation_error = error
 
         if operation_error is not None:
             with contextlib.suppress(OSError):
@@ -395,8 +331,7 @@ def _run_decode(args: argparse.Namespace) -> None:
         assert result is not None
         _send_json(conn, result)
         print(
-            f"[D] PASS: ret=0, bytes={result['num_bytes']}, "
-            f"sha256={result['sha256']}, destination={result['dst_memory']}",
+            f"[D] PASS: {TESTED_PATH}, ret=0, bytes={result['num_bytes']}, sha256={result['sha256']}",
             flush=True,
         )
 

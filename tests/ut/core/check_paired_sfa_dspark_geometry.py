@@ -46,11 +46,6 @@ def main():
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
-    ascend_config = SimpleNamespace(
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
-        is_sparse_li_c8_layer=lambda name: True,
-        is_sparse_li_c4_layer=lambda name: False,
-    )
 
     def make_mla(name, cache_dtype, *, sparse):
         layer = attn_utils.MLAAttention.__new__(attn_utils.MLAAttention)
@@ -110,7 +105,6 @@ def main():
         patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
         patch.object(attn_utils, "enable_sfa_dcp_replicated_indexer", return_value=False),
         patch.object(attn_utils, "enable_sfa", return_value=True),
-        patch.object(attn_utils, "get_ascend_config", return_value=ascend_config),
     ):
         captured = attn_utils.get_kv_cache_spec(config)
 

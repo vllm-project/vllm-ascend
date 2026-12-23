@@ -152,7 +152,6 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.vllm_config.aux_output_config.enabled = False
     runner.vllm_config.attention_config.hisparse_config = None
     runner.vllm_config.kv_transfer_config.has_connector = lambda name: name == "AscendStoreConnector"
-    runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)
     host_pool = SimpleNamespace(allocate=MagicMock(return_value=host), registered=host)
@@ -302,7 +301,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
     persistent_tables = MagicMock(name="persistent_block_tables")
     registration_order = []
-    runner._register_sparse_kv_caches.side_effect = lambda _: registration_order.append("offload")
 
     def allocate_caches(*_args, **_kwargs):
         registration_order.append("allocate")
@@ -358,14 +356,13 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     else:
         collect_trackers.assert_not_called()
         assert "replayssm_block_copy_tensors" not in vars(runner)
-    runner._register_sparse_kv_caches.assert_called_once_with(caches)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:
-        assert registration_order == ["allocate", "offload", "model_state"]
+        assert registration_order == ["allocate", "model_state"]
         connector.assert_not_called()
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
-        assert registration_order == ["allocate", "offload", "model_state", "connector"]
+        assert registration_order == ["allocate", "model_state", "connector"]
         if vllm_version_is("0.35.0"):
             connector.assert_called_once_with(runner.vllm_config, caches)
         else:

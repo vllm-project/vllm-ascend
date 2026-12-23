@@ -89,15 +89,9 @@ _CLASS_LABELS = {
     "BaseKVPoolScheduler": "ascend_store",
     "KVPoolScheduler": "ascend_store",
     "LayerwiseKVPoolScheduler": "ascend_store",
-    "SfaRemoteD2HConnector": "sfa",
-    "SFAPDRD2HScheduler": "sfa",
-    "SFAPDRD2HConsumerWorker": "sfa",
     "UCMConnectorV1": "ucm",
 }
-_CLASS_PREFIX_LABELS = (
-    ("SFA", "sfa"),
-    ("UCM", "ucm"),
-)
+_CLASS_PREFIX_LABELS = (("UCM", "ucm"),)
 _WAITING_ATTRIBUTES = ("_reqs_need_recv", "_reqs_recv_info", "_async_loading_req_ids")
 
 _CAMEL_CASE_BOUNDARY = re.compile(r"(?<!^)(?=[A-Z])")

@@ -1,0 +1,117 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, vllm-ascend team
+# This file is distributed under the same license as the vllm-ascend package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: vllm-ascend\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-08-19 01:55+0000\n"
+"PO-Revision-Date: 2026-08-19 01:55+0000\n"
+"Last-Translator: \n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"Generated-By: detect_po_changes.py\n"
+
+msgid "# Layerwise KV Cache Offloading Design"
+msgstr "# 逐层 KV 缓存卸载设计"
+
+msgid ""
+"Layerwise offload reduces the NPU memory needed for long prompts by reusing\n"
+"a small set of KV buffers across Prefill layers. In a disaggregated deployment,\n"
+"`AscendStoreConnector` loads and saves the prefix while `MooncakeConnectorV2`\n"
+"pushes each layer to Decode. Ordinary SFA Decode keeps the active KV cache on\n"
+"the NPU. [HiSparse](../../user_guide/feature_guide/hisparse.md) manages its own Host pool."
+msgstr "逐层卸载让多个 Prefill 层复用少量 KV 缓冲区，降低长提示词对 NPU 内存的需求。在分离部署中，`AscendStoreConnector` 负责加载和保存前缀，`MooncakeConnectorV2` 将各层 KV 推送到 Decode 端。普通 SFA Decode 将活跃 KV 缓存保留在 NPU 上。[HiSparse](../../user_guide/feature_guide/hisparse.md) 管理独立的 Host 内存池。"
+
+msgid ""
+"For installation and configuration, see\n"
+"[Layerwise KV Cache Offloading Guide](../../user_guide/feature_guide/layerwise_kv_cache_offloading.md)."
+msgstr "安装和配置方法见[逐层 KV 缓存卸载指南](../../user_guide/feature_guide/layerwise_kv_cache_offloading.md)。"
+
+msgid "## Layerwise Prefill Offload"
+msgstr "## 逐层 Prefill 卸载"
+
+msgid "*Layerwise Prefill Offload. Source [RFC #48203](https://github.com/vllm-project/vllm/issues/48203).*"
+msgstr "*逐层 Prefill 卸载。图片来源为 [RFC #48203](https://github.com/vllm-project/vllm/issues/48203)。*"
+
+msgid "## Buffer planning"
+msgstr "## 缓冲区规划"
+
+msgid ""
+"Layerwise Prefill Offload maps many logical cache-bearing layers onto fewer\n"
+"physical NPU buffers. Some layers can keep dedicated buffers; the remaining\n"
+"compatible layers share a reusable buffer pool."
+msgstr "分层Prefill卸载将许多承载缓存的逻辑层映射到更少的物理NPU缓冲区。某些层可以保留专用缓冲区；其余兼容的层共享一个可复用的缓冲区池。"
+
+msgid "For a uniform cache layout:"
+msgstr "对于统一的缓存布局："
+
+msgid ""
+"The footprint ratio assumes a uniform cache layout with equal-size layer\n"
+"buffers. It describes only main-KV storage and does not include the indexer or\n"
+"other fixed NPU allocations."
+msgstr "占用率假设采用等大小层缓冲区的统一缓存布局。它仅描述主KV存储，不包括索引器或其他固定的NPU分配。"
+
+msgid ""
+"Reusable layers are assigned to the shared buffers in round-robin order.\n"
+"Compatible KV entries participate in buffer rotation according to the model's\n"
+"reuse policy. Dedicated layers and MTP draft caches keep resident buffers.\n"
+"Indexer cache reuse depends on the model's cache layout."
+msgstr ""
+"可复用的层按轮询顺序分配给共享缓冲区。\n"
+"兼容的 KV 条目按照模型的重用策略参与缓冲区轮换。专用层和 MTP draft 缓存保留常驻缓冲区。\n"
+"Indexer 缓存复用取决于模型的缓存布局。"
+
+msgid ""
+"Before tensor descriptors are merged, the planner validates cache\n"
+"specifications, tensor sizes, and optional indexer layouts. An incompatible\n"
+"layout fails initialization instead of sharing incorrectly sized storage."
+msgstr "在合并张量描述符之前，规划器验证缓存规格、张量大小和可选的索引器布局。不兼容的布局会导致初始化失败，而不是共享大小错误的存储。"
+
+msgid "## Execution pipeline"
+msgstr "## 执行流程"
+
+msgid ""
+"The worker can queue a prefetch while an earlier layer is computing.\n"
+"Queuing the request does not write to the shared slot. For each layer, the\n"
+"worker follows these steps."
+msgstr "Worker 可以在前一层计算期间将预取请求加入队列。入队时不会写入共享缓冲区。Worker 按以下步骤处理每一层。"
+
+msgid ""
+"1. Wait for the previous layer's Store save and PD transfer to finish using the slot.\n"
+"2. Load the cached prefix into the slot if needed.\n"
+"3. Run attention and update KV.\n"
+"4. Start the Store save and PD transfer. Both must finish before the next writer reuses the slot."
+msgstr ""
+"1. 等待上一层对该缓冲区的 Store 保存和 PD 传输全部完成。\n"
+"2. 如有需要，将缓存前缀加载到缓冲区。\n"
+"3. 计算注意力并更新 KV。\n"
+"4. 启动 Store 保存和 PD 传输。两者都完成后，下一层才能写入该缓冲区。"
+
+msgid ""
+"Multiple physical buffers let transfer and computation overlap. Prefill has\n"
+"enough per-layer computation to hide much of the load and save latency, which\n"
+"is why full-layer transfer is suitable for this stage."
+msgstr "多个物理缓冲区使传输和计算可以重叠。Prefill有足够的每层计算量来隐藏大部分加载和保存延迟，这就是为什么完整层传输适合此阶段。"
+
+msgid "## Reuse invariant"
+msgstr "## 缓冲区复用条件"
+
+msgid ""
+"A physical buffer cannot be reused until every consumer of its previous\n"
+"contents has finished. The Store save and outstanding PD transfer must\n"
+"complete before reuse. In `MultiConnector`, the layerwise PD connector signals\n"
+"when the transfer has finished so AscendStore can safely reuse the buffer."
+msgstr "物理缓冲区必须等待所有使用方处理完原有数据后才能复用。Store 保存和正在进行的 PD 传输都必须完成。在 `MultiConnector` 中，逐层 PD 连接器会在传输结束后发出完成信号，让 AscendStore 安全地复用缓冲区。"
+
+msgid ""
+"The implementation tracks completion by physical storage slot rather than only\n"
+"by logical layer name. This matters because several logical layers can refer to\n"
+"the same NPU address."
+msgstr "该实现按物理存储槽位而非仅按逻辑层名称跟踪完成状态。这一点很重要，因为多个逻辑层可能引用同一个NPU地址。"

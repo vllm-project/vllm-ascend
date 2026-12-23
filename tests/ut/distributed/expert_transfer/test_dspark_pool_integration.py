@@ -353,8 +353,6 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
             "_should_skip_dp_metadata_sync": lambda *_: False,
             "nullcontext": nullcontext,
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
-            # This isolated runner owns no delayed-D2H buffers.
-            "d2h_retire": lambda *args: None,
             "vllm_version_is": vllm_version_is,
         },
     )

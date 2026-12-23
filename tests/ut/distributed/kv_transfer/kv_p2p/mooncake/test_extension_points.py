@@ -9,18 +9,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import connector as module
 
 
-def test_pull_subclass_constructs_only_its_selected_component():
-    scheduler = MagicMock()
+def test_pull_subclass_uses_default_scheduler_and_its_own_worker():
     worker = MagicMock()
 
     class SpecializedConnector(module.MooncakePullConnector):
-        def _create_scheduler(self, config, caches):
-            scheduler(config, caches)
-            return scheduler
-
         def _create_worker(self, config, caches):
-            worker(config, caches)
-            return worker
+            return worker(config, caches)
 
     def initialize_base(self, *_args):
         self.engine_id = "engine"
@@ -30,16 +24,15 @@ def test_pull_subclass_constructs_only_its_selected_component():
     config, caches = MagicMock(), MagicMock()
     with (
         patch.object(module.MooncakeBaseConnector, "__init__", initialize_base),
-        patch.object(module, "MooncakePullConnectorScheduler") as ordinary_scheduler,
+        patch.object(module, "MooncakePullConnectorScheduler") as scheduler,
         patch.object(module, "MooncakePullConnectorWorker") as ordinary_worker,
     ):
         selected_scheduler = SpecializedConnector(config, KVConnectorRole.SCHEDULER, caches)
         selected_worker = SpecializedConnector(config, KVConnectorRole.WORKER, caches)
-    assert selected_scheduler.connector_scheduler is scheduler
-    assert selected_worker.connector_worker is worker
-    scheduler.assert_called_once_with(config, caches)
+    assert selected_scheduler.connector_scheduler is scheduler.return_value
+    assert selected_worker.connector_worker is worker.return_value
+    scheduler.assert_called_once_with(config, "engine", caches)
     worker.assert_called_once_with(config, caches)
-    ordinary_scheduler.assert_not_called()
     ordinary_worker.assert_not_called()
 
 

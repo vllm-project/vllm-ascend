@@ -286,7 +286,6 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0)
         mla_v1,
         "get_ascend_config",
         lambda: SimpleNamespace(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
             mlapo_keep_prefill_weights=True,
         ),
     )
@@ -388,9 +387,7 @@ def test_post_load_reuses_mlapo_projection_storage(monkeypatch, free_source_weig
         monkeypatch.setattr(
             mla_v1,
             "get_ascend_config",
-            lambda: SimpleNamespace(
-                sparse_kv_offload_config=SimpleNamespace(enabled=False), mlapo_keep_prefill_weights=False
-            ),
+            lambda: SimpleNamespace(mlapo_keep_prefill_weights=False),
         )
 
     impl.process_weights_after_loading(torch.bfloat16)
@@ -447,7 +444,6 @@ def test_post_load_offloader_keeps_prolog_weights_lazy(monkeypatch, offloader_ty
         "pcp",
         "nz",
         "indexer",
-        "sparse_offload",
         "compress",
         "fa_quant",
         "unsupported_quant",
@@ -470,12 +466,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
         impl.enable_kv_nz = True
     elif excluded_path == "indexer":
         owner.indexer = nn.Identity()
-    elif excluded_path == "sparse_offload":
-        monkeypatch.setattr(
-            mla_v1,
-            "get_ascend_config",
-            lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=True)),
-        )
     elif excluded_path == "compress":
         config.model_config.hf_config.compress_ratios = [1]
     elif excluded_path == "fa_quant":
@@ -496,9 +486,7 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
 
     impl.process_weights_after_loading(torch.bfloat16)
 
-    # V2 no longer keeps these global cache modes on the legacy writer layout,
-    # so the sparse-offload/compress paths prepare the private weights.
-    if excluded_path in ("sparse_offload", "compress"):
+    if excluded_path == "compress":
         assert impl._prolog_v3_weights is not None
     else:
         assert impl._prolog_v3_weights is None

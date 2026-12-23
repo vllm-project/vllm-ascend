@@ -312,14 +312,6 @@ def get_or_register_attention_buffer(
     return buffer
 
 
-def build_valid_topk_mask(
-    topk_indices: torch.Tensor,
-    seq_len_thresholds: torch.Tensor,
-) -> torch.Tensor:
-    """Mask padding and unwritten tail-block positions in SFA top-k rows."""
-    return (topk_indices >= 0) & (topk_indices < seq_len_thresholds)
-
-
 def get_sfa_qsfa_packed_head_dim(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
@@ -480,18 +472,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Total number of tokens including padding, used for padding operations.
     num_input_tokens: int = 0
 
-    # Per-request / per-token request identity used by the Sparse KV offload
-    # resident LRU (request incarnation owners and token->request mapping).
-    req_ids_tensor: torch.Tensor | None = None
-    token_to_req: torch.Tensor | None = None
-    # CPU views of runner-owned CpuGpuBuffers; never exact sequence lengths.
-    req_topk_buffer_slots: torch.Tensor | None = None
-    req_topk_buffer_active: torch.Tensor | None = None
-    req_topk_buffer_stable_prefixes: torch.Tensor | None = None
-    copy_sfa_draft_index: int | None = None
-    copy_sfa_restore_tails: bool = False
-    offload_dummy: bool = False
-
     # vLLM main (#55353) removed the deprecated
     # CommonAttentionMetadata._seq_lens_cpu / _num_computed_tokens_cpu
     # fields and (#56157) renamed dcp_local_seq_lens_cpu to
@@ -590,14 +570,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             encoder_seq_lens_cpu=_slice_reqs(self.encoder_seq_lens_cpu),
             logits_indices_padded=self.logits_indices_padded,
             num_logits_indices=self.num_logits_indices,
-            req_topk_buffer_slots=_slice_reqs(self.req_topk_buffer_slots),
-            req_topk_buffer_active=_slice_reqs(self.req_topk_buffer_active),
-            req_topk_buffer_stable_prefixes=_slice_reqs(self.req_topk_buffer_stable_prefixes),
-            copy_sfa_draft_index=self.copy_sfa_draft_index,
-            offload_dummy=self.offload_dummy,
             replay_start=_slice_reqs(self.replay_start),
-            req_ids_tensor=_slice_reqs(self.req_ids_tensor),
-            token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
 
 

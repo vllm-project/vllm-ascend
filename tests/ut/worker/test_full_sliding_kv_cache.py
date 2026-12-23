@@ -197,7 +197,6 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     worker.requested_memory = available + 3
     worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=1)
     worker._kvpp_cache_allocation_plan = None
-    worker._apply_kv_offload_decode_memory_constraints = Mock(side_effect=lambda size: size)
     profile = SimpleNamespace(
         non_torch_increase=1,
         torch_peak_increase=1,
@@ -223,7 +222,6 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
 
     assert result == available
     assert worker.available_kv_cache_memory_bytes == available
-    worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(available)
     worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
     assert memory_profiling.call_count == (budget_source == "profiled")
 

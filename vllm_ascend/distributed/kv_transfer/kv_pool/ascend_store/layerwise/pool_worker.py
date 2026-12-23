@@ -45,13 +45,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     infer_dcp_mismatch_info,
     is_kv_save_role,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import (
-    DSparkPrefixCache,
-    DSparkPrefixKeys,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
-    KVTransferThread,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
     KVCacheStoreLayerSendingThread,
@@ -120,8 +113,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # step in process_layer_data(). masked_block_runs inputs are
         # layer-invariant, so only the first layer pays the O(blocks) scan.
         self._masked_runs_cache: dict[tuple[str, str, int, int, int], list[tuple[int, int]]] = {}
-        self._dspark_prefix_keys: DSparkPrefixKeys | None = None
-        self.dspark_prefix_cache: DSparkPrefixCache | None = None
         self._init_layerwise_config()
 
     def _init_kv_transfer_config(
@@ -266,7 +257,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         draft_names = getattr(self, "_dspark_draft_layer_names", ())
         layer_specs = get_layerwise_kv_cache_specs(self.kv_cache_config)
         target_specs = {name: spec for name, spec in layer_specs.items() if name not in draft_names}
-        if draft_names and reuse_layout is None and getattr(self, "_dspark_prefix_keys", None) is None:
+        if draft_names and reuse_layout is None:
             # Draft KV stays in the pool and must be saved after the speculator writes it.
             dflash_draft_names.update(draft_names)
             self._dspark_draft_layer_names = draft_names = set()
@@ -454,31 +445,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
         return builders
 
-    def configure_dspark_prefix_cache(self, keys: DSparkPrefixKeys) -> None:
-        self._dspark_prefix_keys = keys
-        self._dspark_draft_layer_names = set(getattr(self.kv_cache_config, "dspark_draft_layer_names", ()))
-        # Companion objects own draft-only groups; retain original group IDs
-        # and the existing cacheability policy for the ordinary target pool.
-        self.cacheable_group_ids = [
-            group_id
-            for group_id in self.cacheable_group_ids
-            if any(
-                name not in self._dspark_draft_layer_names
-                for name in self.kv_cache_config.kv_cache_groups[group_id].layer_names
-            )
-        ]
-        # A non-reuse initial plan may have included draft physical layers.
-        # Reset the target hook extent before rebuilding its separate view.
-        self.num_layers = len(
-            {
-                self._extract_physical_layer_index(name)
-                for group in self.kv_cache_config.kv_cache_groups
-                for name in group.layer_names
-                if name not in self._dspark_draft_layer_names
-            }
-        )
-        self._init_layerwise_config()
-
     def shutdown(self) -> None:
         if self._closed:
             return
@@ -584,37 +550,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.use_recoverssm:
             kv_caches = self._recoverssm_store_caches(kv_caches)
         draft_names = set(getattr(self, "_dspark_draft_layer_names", ()))
-        draft_caches = {name: cache for name, cache in kv_caches.items() if name in draft_names}
         target_caches = (
             {name: cache for name, cache in kv_caches.items() if name not in draft_names} if draft_names else kv_caches
         )
         self.num_blocks = self.kv_cache_config.num_blocks
-        self._register_dspark_prefix_cache(draft_caches)
-        auxiliary_caches = draft_caches if getattr(self, "dspark_prefix_cache", None) is not None else None
-        self._register_kv_caches(target_caches, auxiliary_caches, draft_names)
-
-    def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
-        prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
-        if prefix_keys is not None and self.pp_rank == self.pp_size - 1:
-            self.dspark_prefix_cache = DSparkPrefixCache(
-                prefix_keys,
-                self.m_store,
-                self.tp_rank,
-                self.block_size,
-                self.hash_block_size,
-                self._copy_dspark_prefix,
-            )
-            layer_group_ids = {
-                name: group_id
-                for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
-                for name in group.layer_names
-                if name in self._dspark_draft_layer_names
-            }
-            self.dspark_prefix_cache.register(draft_caches, layer_group_ids, self.original_block_size, self.num_blocks)
-
-    def _copy_dspark_prefix(self, gvas: Any, addrs: Any, sizes: Any, direction: int) -> int:
-        assert isinstance(self.kv_recv_thread, KVTransferThread)
-        return self.kv_recv_thread._batch_copy(gvas, addrs, sizes, direction)
+        self._register_kv_caches(target_caches, excluded_layer_names=draft_names)
 
     def start_load_kv(self, metadata: AscendConnectorMetadata) -> None:
         # wait_for_layer_load submits loads from tasks prepared at bind.

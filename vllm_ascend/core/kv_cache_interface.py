@@ -262,7 +262,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # view for NoPE models); only the payload dtype becomes uint8 HIF8
     # bytes. The flag exists for group-merge uniformity checks.
     cache_sparse_sfa_hif8: bool = False
-    store_on_host: bool = False
     # Ascend kernels consume padded pages through an explicit physical block
     # stride. vLLM main removed this field from AttentionSpec, but it remains
     # part of the Ascend runner/backend contract.
@@ -325,7 +324,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.cache_sparse_sfa_c8,
                 spec.cache_sparse_sfa_turboquant,
                 spec.cache_sparse_sfa_hif8,
-                spec.store_on_host,
                 spec.alignment,
                 get_kv_cache_compression_ratio(spec),
                 spec.indexes_kv_by_block_stride,

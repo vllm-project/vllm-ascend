@@ -110,8 +110,6 @@ skip_tests:
   - tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py
   # Temporarily skipped: this test is currently broken
   - tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py
-  # Temporarily skip while A3 NPU startup timeouts are investigated in PR #23118.
-  - tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py
 
 # === Accuracy Tests ===
 # The accuracy test files. All A3 partitions now target 560T labels directly,
@@ -193,9 +191,6 @@ runner_mapping:
     default: a5-4
   # XPress acceptance is calibrated on a single A3 device.
   tests/e2e/pull_request/one_card/spec_decode/test_xpress\.py$:
-    default: a3-2
-  # Sparse KV offload native ops require A3, even for the TP=1 runner test.
-  tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle\.py$:
     default: a3-2
   # A2 mooncake KV-pool cases run on the shared a2-1 pool (NUMA-cpuset bound).
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_bulk_tier2_a2\.py$:

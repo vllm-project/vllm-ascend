@@ -47,7 +47,6 @@ def runner():
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=8
         ),
-        ascend_config=SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
         speculative_config=SimpleNamespace(
             method="dspark",
             draft_model_config=SimpleNamespace(architectures=["K3DSparkModel"]),
@@ -116,7 +115,7 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
 
 @pytest.mark.parametrize(
     "draft,change",
-    [(draft, change) for draft in ("mla", "gqa") for change in ("offload", "adaptive", "pcp", "pp")]
+    [(draft, change) for draft in ("mla", "gqa") for change in ("adaptive", "pcp", "pp")]
     + [("gqa", change) for change in ("metadata", "uninitialized", "mixed", "fia", "draft_dcp", "draft", "target")]
     + [("mla", change) for change in ("unknown_target", "draft_only", "custom_recover", "a5")],
 )
@@ -145,8 +144,6 @@ def test_reinitialize_length_policy(runner, draft, change):
         runner.attn_groups[0].pop(0)
     elif change == "custom_recover":
         runner.model_state.recoverssm = object()
-    elif change == "offload":
-        runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif change == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
     elif change == "pcp":

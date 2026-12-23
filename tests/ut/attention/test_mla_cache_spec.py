@@ -158,21 +158,18 @@ def _get_owner_spec(monkeypatch, layer, *, model_type="glm_moe_dsa", is_draft=Fa
 @pytest.mark.parametrize(
     "format_name,width", [("bf16", 576), ("c8", 656), ("c8_nope", 528), ("tq", 386), ("tq_both", 386)]
 )
-@pytest.mark.parametrize("offload", [False, True])
-def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_name, width, offload):
+def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_name, width):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.enable_sparse_sfa_c8 = format_name in ("c8", "c8_nope", "tq_both")
     impl.enable_sparse_sfa_turboquant = format_name in ("tq", "tq_both")
     impl.sfa_qsfa_packed_kv_head_dim = 0 if format_name == "bf16" else width
     impl.c8_cache_dtype = torch.int8
     impl.kv_cache_dtype = "turboquant" if impl.enable_sparse_sfa_turboquant else "int8"
-    impl.store_kv_cache_on_host = offload
     layer = _make_owner(impl, AscendSFABackend, rope_dim=0 if format_name == "c8_nope" else 64)
     spec = _get_owner_spec(monkeypatch, layer)
     assert spec.mla_cache_layout is None
     assert spec.head_size == width
     assert spec.dtype == (torch.bfloat16 if format_name == "bf16" else torch.int8)
-    assert spec.store_on_host is offload
     assert spec.cache_sparse_sfa_c8 is (format_name in ("c8", "c8_nope"))
     assert spec.cache_sparse_sfa_turboquant is (format_name in ("tq", "tq_both"))
     assert spec.page_size_bytes == 128 * (1152 if format_name == "bf16" else width)
