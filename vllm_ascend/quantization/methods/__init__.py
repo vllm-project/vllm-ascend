@@ -48,6 +48,8 @@ from .kv_cache import AscendFAQuantAttentionMethod
 from .registry import get_scheme_class, register_scheme
 from .w4a4 import (
     AscendW4A4FlatQuantDynamicLinearMethod,
+    AscendW4A4HiF4DynamicFusedMoEMethod,
+    AscendW4A4HiF4DynamicLinearMethod,
     AscendW4A4LaosDynamicLinearMethod,
     AscendW4A4MXFP4DynamicFusedMoEMethod,
     AscendW4A4MXFP4DynamicLinearMethod,
@@ -88,6 +90,8 @@ def is_mx_quant_type(instance: Any) -> bool:
         AscendW4A8MXFPDynamicLinearMethod,
         AscendW4A8MXFPDynamicFusedMoEMethod,
         AscendW4A16MXFP4FusedMoEMethod,
+        AscendW4A4HiF4DynamicLinearMethod,
+        AscendW4A4HiF4DynamicFusedMoEMethod,
     )
     return isinstance(instance, MX_QUANT_TYPES)
 
@@ -130,6 +134,8 @@ __all__ = [
     "AscendW4A4MXFP4DynamicLinearMethod",
     "AscendW4A4MXFP4DynamicFusedMoEMethod",
     "AscendW4A4MXFP4FlatQuantDynamicLinearMethod",
+    "AscendW4A4HiF4DynamicLinearMethod",
+    "AscendW4A4HiF4DynamicFusedMoEMethod",
     "AscendW8A8MXFP8DSDynamicLinearMethod",
     "AscendW4A8MXFPDSDynamicFusedMoEMethod",
     "AscendFp8BlockLinearMethod",

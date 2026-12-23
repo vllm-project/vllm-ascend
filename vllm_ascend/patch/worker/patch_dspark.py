@@ -33,10 +33,15 @@ DSpark drafts can use different quantization schemes from their targets:
 This compatibility patch can be removed once upstream supports loading the
 same-checkpoint drafts that need the target quantization scheme.
 
+For a HiF4 target whose draft mixes formats, the inherited config is a copy
+without the target's checkpoint-wide ``group_size``; each native scheme then
+uses its own block size instead of the target's value.
+
 Mark draft reconstruction so disabled drafts can inherit the target collection phase.
 """
 
 from contextlib import AbstractContextManager, nullcontext
+from copy import copy
 from typing import cast
 from unittest.mock import patch
 
@@ -69,6 +74,29 @@ def _pp_safe_maybe_share_target_embed(draft_model, draft_inner, target_inner):
     return _original_maybe_share_target_embed(draft_model, draft_inner, target_inner)
 
 
+def _get_inherited_quant_config(quant_config):
+    """Adjust the target quant config for a same-checkpoint draft.
+
+    A HiF4 target can have a draft that mixes formats (MXFP4 experts and HiF4
+    shared experts). The target's checkpoint-wide ``group_size`` describes the
+    target layers, not the draft, so it must not be inherited. Removing it
+    lets each native scheme fall back to the block size of its own format.
+    """
+    quant_description = getattr(quant_config, "quant_description", None)
+    if not isinstance(quant_description, dict) or "group_size" not in quant_description:
+        return quant_config
+    # Modelslim spells the type W4A4_HIFP4 while the framework also registers
+    # W4A4_HIF4/W4A8_HIF4 aliases; accept both markers.
+    model_quant_type = str(quant_description.get("model_quant_type", ""))
+    if "HIF4" not in model_quant_type and "HIFP4" not in model_quant_type:
+        return quant_config
+    draft_quant_config = copy(quant_config)
+    draft_quant_config.quant_description = {
+        key: value for key, value in quant_description.items() if key != "group_size"
+    }
+    return draft_quant_config
+
+
 def _load_dspark_model_with_target_quant(target_model, vllm_config):
     # ``load_dspark_model`` imports ``get_draft_quant_config`` from inside the
     # function body, so overriding the module attribute before the call and
@@ -81,7 +109,8 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     )
     spec_pp_support = resolve_spec_pp_support(vllm_config)
     if inherits_target_quant:
-        model_utils.get_draft_quant_config = lambda _vllm_config: vllm_config.quant_config
+        draft_quant_config = _get_inherited_quant_config(vllm_config.quant_config)
+        model_utils.get_draft_quant_config = lambda _vllm_config: draft_quant_config
     eagle_utils.maybe_share_target_embed = _pp_safe_maybe_share_target_embed
     try:
         # Native draft loading already sets PP=1, but still reads the target's

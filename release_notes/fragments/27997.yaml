@@ -1,0 +1,8 @@
+pr: 27997
+entries:
+  - category: feature
+    text: >-
+      Added HiFloat4 (HiF4) quantization support for W4A4_HIF4 checkpoints on
+      supported Ascend devices, covering linear and MoE layers. The checkpoint
+      quantization description selects the scheme, and Modelslim HIFP4
+      spellings are accepted.
