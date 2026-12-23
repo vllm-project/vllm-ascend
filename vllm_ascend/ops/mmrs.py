@@ -201,9 +201,9 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     ) -> torch.Tensor:
         """Project and return this rank's shard of the selected token rows."""
         if self._pcp_group is not None:
-            output = self.try_run_pcp(input_, token_indices=token_indices)
-            if output is not None:
-                return output
+            if self._can_fuse_pcp(input_, token_indices=token_indices):
+                selected_input = input_ if token_indices is None else input_[token_indices]
+                return self._run_fused(selected_input)
             layer = self.layer
             assert layer.quant_method is not None
             bias = None if layer.tp_rank > 0 or layer.skip_bias_add else layer.bias
@@ -213,40 +213,36 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return self._pcp_group.reduce_scatter(output, dim=0)
         if token_indices is not None:
             raise ValueError("MMRS token indices require a PCP group")
-        # The only fused/fallback branch; every gate lives in _can_fuse and
-        # is evaluated per forward, before any collective.
         if not self._can_fuse(input_):
             return self._run_fallback(input_)
         return self._run_fused(input_)
 
-    def try_run_pcp(
+    def _can_fuse_pcp(
         self, x: torch.Tensor, *, token_indices: torch.Tensor | slice | None = None
-    ) -> torch.Tensor | None:
-        """Fuse a PCP projection when eligible, letting the caller own fallback."""
+    ) -> bool:
+        """Check whether the selected PCP rows can use the fused projection."""
         if self._pcp_group is None or x.device.type != "npu" or torch.is_grad_enabled():
-            return None
+            return False
         weight = getattr(self.layer, "weight", None)
         if weight is None or weight.device != x.device:
-            return None
+            return False
         metadata = self._get_attention_metadata()
         if metadata is None or getattr(metadata, "num_spec_decodes", 0) != 0:
-            return None
+            return False
         batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
         if batch is not None and (batch.is_dummy or not batch.is_prefilling_np.all()):
-            return None
+            return False
         if not self._can_fuse(x, metadata=metadata) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
-            return None
+            return False
         if isinstance(token_indices, torch.Tensor):
             if token_indices.ndim != 1 or token_indices.dtype not in (torch.int32, torch.int64):
-                return None
+                return False
             num_rows = token_indices.numel()
         elif isinstance(token_indices, slice):
             num_rows = len(range(*token_indices.indices(x.shape[0])))
         else:
             num_rows = x.shape[0]
-        if not max(1, self.min_tokens) <= num_rows < self.max_tokens or num_rows % self._scatter_size:
-            return None
-        return self._run_fused(x if token_indices is None else x[token_indices])
+        return max(1, self.min_tokens) <= num_rows < self.max_tokens and num_rows % self._scatter_size == 0
 
     def _get_attention_metadata(self):
         if self.attention_layer_name is None or not is_forward_context_available():
