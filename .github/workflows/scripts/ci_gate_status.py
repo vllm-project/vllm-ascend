@@ -746,7 +746,10 @@ def write_status(
     # success -> failure), mutating an already-completed check run in place
     # leaves `completed_at` frozen and can leave GitHub's branch-protection
     # merge box stuck on the prior conclusion; POST a fresh completed check run
-    # instead so GitHub re-evaluates the required `ci-gate` check.
+    # instead so GitHub re-evaluates the required `ci-gate` check. The
+    # superseded run is then retired to `neutral` (gray, like a skipped job) so
+    # the Checks list keeps a single colored ci-gate instead of a stale red
+    # entry next to the fresh one.
     if existing and existing[0].get("conclusion") == conclusion:
         try:
             gh_request(
@@ -760,12 +763,27 @@ def write_status(
             if exc.code not in (403, 404, 422):
                 raise
 
-    gh_request(
+    fresh = gh_request(
         f"{API_ROOT}/repos/{repo}/check-runs",
         token,
         {"name": GATE_CONTEXT, "head_sha": sha, **completed_payload},
         method="POST",
     )
+    fresh_id = (fresh or {}).get("id")
+    for cr in existing:
+        run_id = cr.get("id")
+        if not run_id or run_id == fresh_id or cr.get("conclusion") == "neutral":
+            continue
+        try:
+            gh_request(
+                f"{API_ROOT}/repos/{repo}/check-runs/{run_id}",
+                token,
+                {"status": "completed", "conclusion": "neutral"},
+                method="PATCH",
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (403, 404, 422):
+                raise
 
 
 def render_approval_status(failures: list[str]) -> list[str]:
