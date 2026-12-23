@@ -109,8 +109,7 @@ def test_post_process_aligns_weights_without_modifying_target(
         created.append(layer)
         return layer
 
-    def load_layer(layer, path, names, matrix, label, *, fallback_weight_names=()):
-        assert not fallback_weight_names
+    def load_layer(layer, path, names, matrix, label):
         source = target_embed_before if "embed_tokens" in label else target_head_before
         layer.weight.copy_(source @ matrix.T if matrix is not None else source)
 
