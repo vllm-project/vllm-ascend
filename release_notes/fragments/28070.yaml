@@ -1,0 +1,8 @@
+pr: 28070
+entries:
+  - category: feature
+    text: >-
+      Added an experimental GLM-5.4 decoder with DFlash2 target feature capture
+      for vLLM builds that include GLM Loop. Use BF16 weights and KV cache with
+      --enforce-eager and a single pipeline stage. The OPD-MXFP8 verifier is
+      unsupported in this path.
