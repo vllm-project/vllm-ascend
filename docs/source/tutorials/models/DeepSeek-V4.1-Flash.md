@@ -230,7 +230,8 @@ vLLM Ascend revision.
 
 !!! note "Performance baseline settings"
     All Prefill-only, Decode-only, and end-to-end performance baselines for
-    DeepSeek-V4.1-Flash use the following fixed settings.
+    DeepSeek-V4.1-Flash use the following fixed settings. Apply them to the
+    standard [1P1D launch commands in Section 5.3](#53-1p1d-pd-disaggregated-deployment).
 
     - **Prefill only** — Disable EPLB by removing `--enable-eplb` and the entire
       `--eplb-config` argument. Keep `--enable-expert-parallel` and linear expert
