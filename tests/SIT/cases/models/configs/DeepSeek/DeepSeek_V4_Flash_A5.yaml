@@ -39,6 +39,8 @@ test_cases:
     # Prefer hixl_tool local_comm_res on all eight NPUs before the P/D split.
     # Probe Mooncake endpoints only when hixl_tool is absent from PATH.
     prepare_hixl_comm_resources: true
+    # Some offline A5 runners have only the 128K snapshot of this GSM8K corpus.
+    prepare_deepseek_1m: true
     envs:
       <<: *envs
     pd_server_cmds:
