@@ -44,6 +44,30 @@ function fixture(change = () => {}) {
 const config = (extra = {}) => ({ renderer, recipes: fixture(), override: overrides, ...extra });
 const hasCode = (report, code) => report.findings.some((finding) => finding.code === code);
 
+test("DeepSeek-V4-Flash serves the OpenAI guide name even with local weights", () => {
+  const model = "deepseek-ai/DeepSeek-V4-Flash";
+  const recipe = yaml.load(fs.readFileSync(new URL(`../overlays/${model}.yaml`, import.meta.url), "utf8"));
+  // Supply just the checkpoint IDs owned by the core recipe.
+  recipe.model = { model_id: model };
+  recipe.variants.default.model_id = `${model}-0731`;
+  const taxonomy = yaml.load(fs.readFileSync(path.join(renderer, "taxonomy.yaml"), "utf8"));
+  for (const [hardware, variant, strategy] of [
+    ["ascend_910b", "ascend_w8a8_0731", "single_node_tep"],
+    ["ascend_910c", "ascend_w8a8", "single_node_tep"],
+    ["ascend_910b", "fp8", "single_node_tep"],
+    ["ascend_950pr_8x", "default", "single_node_dep"],
+    ["ascend_950dt_8x", "fp8", "single_node_dep"],
+  ]) {
+    const spec = yaml.load(fs.readFileSync(path.join(renderer, "strategies", strategy + ".yaml"), "utf8"));
+    const { argv } = synthesis.resolveCommand(recipe, variant, strategy, hardware, [], { [strategy]: spec }, taxonomy);
+    const checkpoint = argv[2];
+    argv[2] = "/mnt/local/weights";
+    const i = argv.indexOf("--served-model-name");
+    assert.equal(i === -1 ? argv[2] : argv[i + 1], model, variant);
+    if (checkpoint !== model) assert.equal(argv[i + 2], checkpoint);
+  }
+});
+
 function presetConfig({ pd = false, points = false, active = true, badRole = false } = {}) {
   const presetCore = path.join(tmp, `preset-core-${next++}`);
   write(path.join(presetCore, "models/test/Fixture.yaml"), { ...structuredClone(core),
