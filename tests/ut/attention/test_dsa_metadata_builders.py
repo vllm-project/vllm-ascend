@@ -581,31 +581,23 @@ class TestDSAMetadataBuilders(TestCase):
             )
             return builder.build(0, common, common_ratio_to_sas_metadata={})
 
-        solo = BatchSpec(seq_lens=[9], query_lens=[1])
-        mixed = BatchSpec(seq_lens=[9, 2], query_lens=[1, 2])
-        expected_in_image = [41, 42, 43, 44, 45, 46, 47, 48, -1]
+        solo, mixed = BatchSpec(seq_lens=[9], query_lens=[1]), BatchSpec(seq_lens=[9, 2], query_lens=[1, 2])
+        in_img = [41, 42, 43, 44, 45, 46, 47, 48, -1]
         with patch.object(dsa_v1, "split_decodes_and_prefills", side_effect=split_decodes_and_prefills):
-            for name, batch, ranges, expected_split in (
-                ("solo", solo, {0: [(1, 8)]}, (1, 0)),
-                ("mixed_text", mixed, {0: [(1, 8)]}, (1, 1)),
-                ("mixed_image", mixed, {0: [(1, 8)], 1: [(0, 1)]}, (1, 1)),
+            for name, batch, ranges, split, rows in (
+                ("solo", solo, {0: [(1, 8)]}, (1, 0), [in_img]),
+                ("mixed_text", mixed, {0: [(1, 8)]}, (1, 1), [in_img, [80, -1], [80, 81, -1]]),
+                ("mixed_image", mixed, {0: [(1, 8)], 1: [(0, 1)]}, (1, 1), [in_img, [80, 81, -1]]),
             ):
                 with self.subTest(case=name):
                     self.sas_op.reset_mock()
                     meta = build(batch, ranges)
-                    self.assertEqual((meta.num_decodes, meta.num_prefills), expected_split)
+                    self.assertEqual((meta.num_decodes, meta.num_prefills), split)
                     indices = meta.req_metadata.vision_swa_indices
                     self.assertIsNotNone(indices)
-                    self.assertEqual(indices[0, 0, :9].tolist(), expected_in_image)
-                    self.assertIs(
-                        self.sas_op.call_args.kwargs["cu_seqlens_ori_kv"],
-                        meta.req_metadata.query_start_loc,
-                    )
-                    if name == "mixed_text":
-                        self.assertEqual(indices[1, 0, :2].tolist(), [80, -1])
-                        self.assertEqual(indices[2, 0, :3].tolist(), [80, 81, -1])
-                    elif name == "mixed_image":
-                        self.assertEqual(indices[1, 0, :3].tolist(), [80, 81, -1])
+                    for r, expected in enumerate(rows):
+                        self.assertEqual(indices[r, 0, : len(expected)].tolist(), expected)
+                    self.assertIs(self.sas_op.call_args.kwargs["cu_seqlens_ori_kv"], meta.req_metadata.query_start_loc)
 
             # Ordinary post-image decode and non-causal DSpark draft skip vision indices.
             post_image = build(solo, {0: [(0, 7)]})
