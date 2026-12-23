@@ -35,7 +35,7 @@ import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
@@ -1400,6 +1400,7 @@ class NPUWorker(GPUWorker):
         set_random_seed(self.model_config.seed)
         # Skip startup objects in cyclic collections during inference, as GPUWorker does.
         freeze_gc_heap()
+        self._inductor_track_warmup_tail()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
@@ -1410,6 +1411,38 @@ class NPUWorker(GPUWorker):
                 0.0,
             ),
         )
+
+    def _inductor_track_warmup_tail(self) -> None:
+        """Post-warmup hooks for the inductor compile-backend track.
+
+        Mirrors the upstream GPUWorker compile_or_warm_up_model tail on the
+        active track only:
+        1. Trigger Inductor's once-per-process lazy inits during warmup so a
+           warm start from the on-disk compile cache does not pay them on the
+           first real-request cache miss.
+        2. Start the runtime JIT compilation monitor. triton-ascend may not
+           provide modules the monitor expects, so a failure degrades to a
+           warning.
+        """
+        c_config = self.vllm_config.compilation_config
+        if c_config.mode != CompilationMode.NONE and c_config.backend == "inductor":
+            from vllm.compilation.compiler_interface import trigger_inductor_lazy_init
+
+            trigger_inductor_lazy_init(self.device)
+
+            try:
+                from vllm.utils.jit_monitor import activate as activate_jit_monitor
+
+                activate_jit_monitor(
+                    mode=self.vllm_config.observability_config.jit_monitor_mode,
+                    verbose=self.vllm_config.observability_config.jit_monitor_verbose,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "JIT monitor unavailable on this stack (%s); "
+                    "continuing without runtime JIT compilation monitoring.",
+                    e,
+                )
 
     def _warm_up_atb(self):
         x = torch.rand((2, 4), dtype=torch.float16).npu()

@@ -31,6 +31,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -438,19 +439,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Invoking npu_chunk_gated_delta_rule will result in errors.
         # Remove this conditional block after the new A5 CANN package is released.
         try:
-            # Minimal smoke call matching the op constraints (Dk == Dv == 128,
-            # Nv % Nk == 0). B=1, one short sequence.
+            # Smoke call matching the op constraints (Dk == Dv == 128,
+            # Nv % Nk == 0). B=1, one sequence.
+            #
+            # Some torch_npu builds corrupt normal-magnitude inputs in the
+            # fused kernel (NaN at long sequences; zeros stay clean), which
+            # silently degrades GDN-family models to garbage output. Smoke
+            # with realistic magnitudes at a corruption-triggering length and
+            # verify finiteness; any corruption disables the fused path and
+            # falls back to the unfused FLA implementation.
             device = torch.npu.current_device()
             dk = dv = 128
-            nk, nv, seqlen = 1, 1, 64
-            q = torch.zeros((seqlen, nk, dk), dtype=torch.bfloat16, device=device)
-            k = torch.zeros((seqlen, nk, dk), dtype=torch.bfloat16, device=device)
-            v = torch.zeros((seqlen, nv, dv), dtype=torch.bfloat16, device=device)
-            beta = torch.full((seqlen, nv), 0.5, dtype=torch.bfloat16, device=device)
-            g = torch.full((seqlen, nv), -0.1, dtype=torch.float32, device=device)
+            nk, nv, seqlen = 1, 1, 256
+            gen = torch.Generator(device="cpu").manual_seed(0)
+
+            def _randn(*shape, dtype):
+                return torch.randn(*shape, generator=gen, dtype=torch.float32).to(device=device, dtype=dtype)
+
+            q = _randn(seqlen, nk, dk, torch.bfloat16)
+            k = _randn(seqlen, nk, dk, torch.bfloat16)
+            v = _randn(seqlen, nv, dv, torch.bfloat16)
+            beta = torch.sigmoid(_randn(seqlen, nv, torch.float32)).to(torch.bfloat16)
+            g = -(torch.rand((seqlen, nv), generator=gen, dtype=torch.float32) + 0.01).to(device=device)
             initial_state = torch.zeros((1, nv, dv, dk), dtype=torch.bfloat16, device=device)
             actual_seq_lengths = torch.tensor([seqlen], dtype=torch.int32, device=device)
-            torch_npu.npu_chunk_gated_delta_rule(
+            o, final_state = torch_npu.npu_chunk_gated_delta_rule(
                 q,
                 k,
                 v,
@@ -461,6 +474,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 g=g,
             )
             torch.npu.synchronize()
+            if not (torch.isfinite(o).all() and torch.isfinite(final_state).all() and o.abs().max() < 1e3):
+                cls._fused_chunk_available = False
+                logger.warning(
+                    "npu_chunk_gated_delta_rule failed the numeric smoke check "
+                    "(out finite=%s absmax=%s, final_state finite=%s); falling "
+                    "back to the unfused FLA path.",
+                    bool(torch.isfinite(o).all()),
+                    o.abs().max().item(),
+                    bool(torch.isfinite(final_state).all()),
+                )
+                return False
             cls._fused_chunk_available = True
         except Exception:
             cls._fused_chunk_available = False
