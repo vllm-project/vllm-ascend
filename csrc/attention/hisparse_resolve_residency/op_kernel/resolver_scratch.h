@@ -4,9 +4,24 @@
 #include <cstdint>
 
 namespace vllm_ascend::hisparse {
+// Extend the existing ACLNN miss-mask mode (0/1) without changing its ABI.
+// A refill plan and a separate miss mask are mutually exclusive.
+inline constexpr int64_t kRefillPlanMode = 2;
+
+// One bit per 32 compact attention positions. Two words cover TopK=2048;
+// eight words keep every plan row aligned for the attention kernel.
+inline constexpr int32_t kOverlapBitmapSuffix = 8;
+inline constexpr int32_t kOverlapBitmapRowsPerBit = 32;
+inline constexpr int32_t kOverlapBitmapMaxTopK = 64 * kOverlapBitmapRowsPerBit;
+
+constexpr bool is_overlap_bitmap_width(int64_t topk, int64_t width) {
+    return topk > 0 && topk <= kOverlapBitmapMaxTopK && topk % kOverlapBitmapSuffix == 0 &&
+           width == topk + kOverlapBitmapSuffix;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
-// same pattern as k2q_csr / scatter_nd_update_sk on this target).
+// same pattern as scatter_nd_update_sk on this target).
 inline constexpr uint64_t kResolverDcacheReserveBytes = 32 * 1024;
 // Host-side static upper bound: A5 reports 256 KiB of UB per AIV, minus the
 // DCache reservation. Used only where the platform API is unavailable.

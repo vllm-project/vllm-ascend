@@ -8,7 +8,6 @@ import torch.nn as nn
 import vllm.envs as envs
 from transformers import PretrainedConfig
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -234,7 +233,6 @@ class DeepSeekMultiTokenPredictor(nn.Module):
         return logits
 
 
-@support_torch_compile
 class DeepSeekV4MTP(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts):
     # Extend the target's checkpoint mapping with the MTP-specific renames.
     hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(

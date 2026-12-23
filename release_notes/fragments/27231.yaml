@@ -1,0 +1,9 @@
+pr: 27231
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore treats invalid readability responses as cache misses and
+      logs KV transfer and DSpark prefix errors. With multiple KV cache groups,
+      layerwise block load failures no longer stop the engine or trigger
+      scheduler recovery through block IDs. Incomplete KV data can cause
+      incorrect output for the current request and later prefix hits.

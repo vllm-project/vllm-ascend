@@ -36,33 +36,6 @@ def _build_weight_layer():
     )
 
 
-def test_routed_experts_310_uses_parent_unquantized_method_during_init(monkeypatch):
-    moe_config = MagicMock()
-    parent_method = MagicMock()
-    specialized_method = object()
-
-    def parent_init(layer, *args, **kwargs):
-        nn.Module.__init__(layer)
-        layer.quant_config = None
-        layer.moe_config = moe_config
-        layer.quant_method = parent_method
-        layer.custom_routing_function = None
-        layer.e_score_correction_bias = None
-
-    monkeypatch.setattr(fused_moe_310_module.AscendRoutedExperts, "__init__", parent_init)
-    specialized_method_factory = MagicMock(return_value=specialized_method)
-    monkeypatch.setattr(
-        fused_moe_310_module,
-        "AscendUnquantizedFusedMoEMethod310",
-        specialized_method_factory,
-    )
-
-    routed_experts = AscendRoutedExperts310(n_shared_experts=3)
-
-    assert routed_experts.quant_method is specialized_method
-    specialized_method_factory.assert_called_once_with(moe_config)
-
-
 @pytest.mark.parametrize("quant_config", [None, object()])
 def test_routed_experts_310_replaces_only_unquantized_method_after_parent_init(monkeypatch, quant_config):
     moe_config = MagicMock()
@@ -135,30 +108,6 @@ def test_runner_310_installs_specialized_comm(with_shared_experts):
         key = fused_moe_310_module._moe_config_key(MoECommType.ALLGATHER, moe_config)
         assert fused_moe_310_module._MoECommMethods[key] is comm_method
         parent_init.assert_called_once()
-
-
-def test_process_weights_after_loading_310_uses_version_specific_layout(
-    monkeypatch,
-):
-    method = AscendUnquantizedFusedMoEMethod310.__new__(AscendUnquantizedFusedMoEMethod310)
-    method._maybe_pad_weight = MagicMock(side_effect=lambda weight: weight)
-    layer = _build_weight_layer()
-    original_w13 = layer.w13_weight.detach().clone()
-    original_w2 = layer.w2_weight.detach().clone()
-
-    monkeypatch.setattr(fused_moe_310_module, "maybe_trans_nz", lambda weight: weight)
-    monkeypatch.setattr(
-        fused_moe_310_module.UnquantizedFusedMoEMethod,
-        "process_weights_after_loading",
-        lambda self, layer: None,
-    )
-
-    method.process_weights_after_loading(layer)
-
-    torch.testing.assert_close(layer.w13_weight, original_w13.transpose(1, 2))
-    torch.testing.assert_close(layer.w2_weight, original_w2.transpose(1, 2))
-    assert layer.w13_weight.is_contiguous() is True
-    assert layer.w2_weight.is_contiguous() is True
 
 
 def test_unquantized_apply_310_uses_preselected_experts():

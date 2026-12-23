@@ -1,6 +1,6 @@
 # Shared host Engram over HIXL
 
-This opt-in DeepSeek V4.1 backend keeps one immutable Engram table in an external owner process. Independent prefill and decode instances retrieve selected quantized rows over HIXL instead of loading a complete host table per instance. It supports INT8 codes with E8M0 or FP32 scales, and FP8 E4M3 codes with E8M0 scales.
+This opt-in DeepSeek V4.1 backend keeps one immutable Engram table in an external owner process. Independent prefill and decode instances retrieve selected quantized rows over HIXL instead of loading a complete host table per instance. This backend supports INT8 codes with E8M0 or FP32 scales, and FP8 E4M3 codes with E8M0 scales.
 
 ## Data path
 
@@ -72,7 +72,7 @@ For A5, use `--backend a5` for the owner; consumers detect the device automatica
 
 Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `engram_config.standalone_pool`; these options are mutually exclusive and omitted by default. Rebuild the native adapter when updating this code.
 
-`capacity` is a minimum number of selected rows in one lookup, not a token count. The consumer chooses the larger of 65536, configured capacity, and the maximum batch or graph size multiplied by the largest per-TP single-layer head count, then sends that capacity to the owner on attach. The supported limit is 262144 rows; configurations requiring more fail at startup. Two-layer batches may fall back to per-layer lookup. A single-layer lookup exceeding the negotiated capacity fails locally without retiring the reader and is not split automatically. The consumer allocates a bounded packed-row HBM buffer; the owner allocates a pinned stage of the same capacity per connected reader. Other Engram result/exchange buffers remain additional allocations.
+`capacity` is a minimum number of selected rows in one lookup, not a token count. The consumer chooses the larger of 65536, configured capacity, and the maximum batch or graph size multiplied by the largest per-TP single-layer head count, then sends that capacity to the owner on attach. The supported limit is 262144 rows; configurations requiring more fail at startup. Two-layer batches may fall back to per-layer lookup. A single-layer lookup exceeding the negotiated capacity fails locally without retiring the reader and is not split automatically. The consumer allocates a bounded packed-row HBM buffer; the owner allocates a pinned stage of the same capacity per connected consumer. Other Engram result/exchange buffers remain additional allocations.
 
 The consumer requires the accompanying core loader change that invokes the model's unused-checkpoint-weight filter before materializing a tensor. Metadata-only parameters alone do not prevent a loader from temporarily loading the full table. The multimodal wrapper forwards this filter too.
 
@@ -96,7 +96,7 @@ Report unique table bytes, owner/staging memory, device buffers and task reserva
 ## Static multi-owner placement
 
 To distribute tables across owners, start each owner with the same checkpoint
-and `--shard-count N`, and give it a distinct `--shard-index` in `[0, N)`.
+and `--shard-count N`, and give it a distinct `--shard-index` in [0, N).
 Use distinct control and HIXL endpoints for each owner. An owner with a
 co-located reader also binds its HIXL port + 1, so leave that port free and
 distinct from every configured endpoint. After every owner reports

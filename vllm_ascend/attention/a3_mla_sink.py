@@ -291,9 +291,9 @@ class A3MLAAdapter:
             return_softmax_lse=return_softmax_lse,
         )
         if return_softmax_lse:
-            if not isinstance(result, (tuple, list)) or len(result) != 4:
-                raise ValueError("A3 MLA must return (out, lse, out_accum, lse_accum)")
-            output, lse, _, _ = result
+            if not isinstance(result, (tuple, list)) or len(result) != 2:
+                raise ValueError("A3 MLA must return (out, lse)")
+            output, lse = result
             if lse.shape != (cfg.num_heads, tokens) or lse.dtype != torch.float32 or lse.device != device:
                 raise ValueError("A3 provider LSE must be FP32 [H,T] on the Query device")
         else:

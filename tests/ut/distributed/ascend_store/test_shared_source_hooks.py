@@ -131,6 +131,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
                 _get_layer_metadata=lambda _: layer_metadata,
                 _update_caches=lambda *args: events.append("cache-only-write"),
                 _prepare_inputs_and_caches=prepare_inputs_and_caches,
+                _supply_cache_pages=Mock(),
                 _select_sparse_indices=Mock(),
                 _forward_attention=Mock(),
                 _project_output=lambda *args, **kwargs: events.append("project"),
@@ -149,7 +150,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
         load(ATTENTION, "dsa_v41_write_kv", scope)
         load(ATTENTION, "dsa_v41_forward", scope)
         hidden = torch.ones(1)
-        scope["dsa_v41_write_kv"](hidden, hidden, "cut")
+        scope["dsa_v41_write_kv"](hidden, "cut")
         scope["dsa_v41_forward"](hidden, hidden, "cut")
         self.assertEqual(events, ["wait", "cache-only-write", "wait", "final-write", "project", "save"])
         scope["maybe_save_kv_layer_to_connector"].assert_called_once_with("cut", attn.dsa_attn.swa_cache_layer.kv_cache)

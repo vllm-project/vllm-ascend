@@ -185,16 +185,18 @@ class TestValidateSparseSfaHif8(TestBase):
             validate_sparse_sfa_hif8(self._vllm_config(), [])
         self.assertIn("recipes", str(ctx.exception))
 
-    def test_rejects_context_parallel(self):
-        # PCP/DCP gather flows would have to move the packed HIF8 payload.
+    def test_rejects_dcp(self):
+        # PCP keeps the packed HIF8 payload rank-local, but DCP would have
+        # to shard the cache; its attention dispatch does not cover the
+        # uint8 HIF8 layout, so it is rejected even alongside PCP.
         from vllm_ascend.quantization.methods.kv_cache.hif8_c8 import validate_sparse_sfa_hif8
 
-        with patch(f"{_HIF8_C8_MODULE}.get_current_hardware_profile", return_value=self._profile(True)):
-            with self.assertRaises(ValueError) as ctx:
-                validate_sparse_sfa_hif8(self._vllm_config(pcp=2), [3])
-            with self.assertRaises(ValueError):
-                validate_sparse_sfa_hif8(self._vllm_config(dcp=2), [3])
-        self.assertIn("context parallel", str(ctx.exception))
+        with (
+            patch(f"{_HIF8_C8_MODULE}.get_current_hardware_profile", return_value=self._profile(True)),
+            self.assertRaises(ValueError) as ctx,
+        ):
+            validate_sparse_sfa_hif8(self._vllm_config(pcp=2, dcp=2), [3])
+        self.assertIn("decode context parallel", str(ctx.exception))
 
     def test_accepts_950_with_recipes(self):
         from vllm_ascend.quantization.methods.kv_cache.hif8_c8 import validate_sparse_sfa_hif8
