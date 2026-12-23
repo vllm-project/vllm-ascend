@@ -38,8 +38,8 @@ def _from_logits(logits, num_sampled_tokens, max_num_kept=512, cu_num_logits=Non
 def _assert_compact_ids(cpu_tensors, expected_rows):
     width = cpu_tensors.token_ids.shape[1]
     for row, expected in enumerate(expected_rows):
-        if len(expected) <= width:
-            assert cpu_tensors.token_ids[row, : len(expected)].tolist() == expected
+        prefix = expected[:width]
+        assert cpu_tensors.token_ids[row, : len(prefix)].tolist() == prefix
 
 
 def _to_nested_list(tensors, num_sampled_tokens, max_num_kept, expected_rows=None):

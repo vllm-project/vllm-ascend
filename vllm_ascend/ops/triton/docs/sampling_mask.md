@@ -103,9 +103,11 @@ the compact buffer are decoded exactly from `packed_mask`.
 Compact token-ID generation uses the `tl.cumsum`-based dynamic scatter described
 above. That scatter could hang with Triton-Ascend 3.2.2, so earlier revisions
 returned zero-width `token_ids` and logged a compatibility warning. The zero-width
-fallback was removed after validation on the currently pinned Triton-Ascend
-3.6.0.post2. Validation covered compact, overflow-fallback, ragged request-major,
-graph replay, and non-contiguous inputs on Ascend 910B4-1 (A2).
+fallback was removed after validation with Triton-Ascend 3.6.0.post2 on Ascend
+910B4-1 (A2). Validation covered compact, overflow-fallback, ragged request-major,
+graph replay, and non-contiguous inputs. The repository requirement currently
+pins Triton-Ascend 3.6.0+dev20261215; validation on that pinned build is still
+pending CI confirmation.
 
 ## Stride handling
 
@@ -169,10 +171,10 @@ The NPU regression test covers empty, single-token, compact-width boundary,
 over-2048, full-vocabulary, randomly sparse, and inactive rows with a vocabulary
 size not divisible by eight. It also mirrors vLLM v0.29.0's processed top-k and
 top-p support test, retains the large stride-2 UB-overflow regression, adds NaN
-and positive infinity exclusions, checks the bounded compact shape and compact
-ID prefixes for rows that fit the width, and verifies exact counts, packed masks,
-and decoded token IDs for both compact and overflow-fallback rows. It also checks
-that the caller's non-contiguous `logits` view is unchanged.
+and positive infinity exclusions, checks the bounded compact shape and stored
+compact ID prefixes for both compact and overflow rows, and verifies exact
+counts, packed masks, and full decoded token IDs. It also checks that the caller's
+non-contiguous `logits` view is unchanged.
 Request-major cases also cover ragged offsets, inactive slots, empty batches,
 concatenation/slicing and graph replay with updated device metadata.
 
