@@ -1,0 +1,7 @@
+pr: 28057
+entries:
+  - category: bugfix
+    text: >-
+      Qwen4 DSpine2 can use pipeline parallelism on Ascend when the installed
+      vLLM supports it and the last stage owns layers 20 through 39. This
+      includes the default two-stage split of Qwen4-35B-A3B.
