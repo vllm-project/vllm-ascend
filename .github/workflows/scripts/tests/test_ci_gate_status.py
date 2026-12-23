@@ -878,18 +878,24 @@ class TestWriteStatusCheckRun:
         ]
         assert all(b["conclusion"] == "failure" for m, _, b in calls if m == "PATCH")
 
-    def test_pending_verdict_creates_or_patches_in_progress_check_run(self, monkeypatch):
+    def test_pending_verdict_creates_or_patches_queued_check_run(self, monkeypatch):
         methods: list[str] = []
+        bodies: list[dict] = []
 
         def fake_gh(url, token, body=None, method="GET"):
             methods.append(method)
             if "/check-runs?" in url:
                 return {"check_runs": []}
+            if method == "POST" and isinstance(body, dict):
+                bodies.append(body)
             return {"id": 801}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict("pending", "running"), "https://example/run/4", "chk-tok")
         assert methods == ["GET", "POST"]
+        # Pending waits as "queued" (static badge), not "in_progress" (spinner).
+        assert bodies[-1]["status"] == "queued"
+        assert "conclusion" not in bodies[-1]
 
     def test_falls_back_to_post_when_patch_returns_422(self, monkeypatch):
         methods: list[str] = []

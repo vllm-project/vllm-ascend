@@ -470,7 +470,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -567,7 +567,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -744,7 +744,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -862,7 +862,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export TP_SOCKET_IFNAME="$nic_name"
     export HCCL_SOCKET_IFNAME="$nic_name"
     export HCCL_BUFFSIZE=1024
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
@@ -1339,12 +1339,12 @@ export PYTHONHASHSEED=0
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 1GB
+    ock.mmc.local_service.dram.size = 128GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
+    This example allocates `128GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
 
     ##### Update the P and D launchers
 

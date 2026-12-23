@@ -167,7 +167,7 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | `schedule_weekly_test_a3.yaml` | - |
 | `schedule_weekly_test_a3_560t.yaml` | - |
 
-`pr_main2main_command.yml` also patrols the open main2main pull requests every two hours. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
+`pr_main2main_command.yml` also patrols the newest open main2main pull request every two hours: it comments the next slash command (`/pr main2main --resolve-review`, `/pr main2main --rebase`, `/pr main2main --fix`, `/ci run`, or `/ci rerun`) instead of running maintenance work directly. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
 
 ### Lightweight CI images
 

@@ -357,20 +357,17 @@ Before starting the service:
 
 === "Atlas 800I A2"
 
-    The following example is for Atlas 800I A2. On the 8-NPU (64GB) A2 node, TP2 is used; `HCCL_BUFFSIZE=1024` and `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` match the validated A2 deployment.
+    The following example is for Atlas 800I A2. On the 8-NPU (64GB) A2 node, TP2 is used; the parameter values match the validated A2 deployment.
 
     ```bash
     #!/bin/sh
     # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
     export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
     export VLLM_USE_MODELSCOPE=True
-    export ASCEND_RT_VISIBLE_DEVICES=0,1
-    export OMP_NUM_THREADS=1
-    export HCCL_BUFFSIZE=1024
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export ASCEND_BUFFER_POOL="0:0"
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
@@ -382,9 +379,9 @@ Before starting the service:
         --tensor-parallel-size 2 \
         --quantization ascend \
         --served-model-name qwen3.8 \
-        --max-num-seqs 12 \
+        --max-num-seqs 32 \
         --max-model-len 262144 \
-        --max-num-batched-tokens 512 \
+        --max-num-batched-tokens 16384 \
         --trust-remote-code \
         --allowed-local-media-path / \
         --dtype bfloat16 \
@@ -393,13 +390,10 @@ Before starting the service:
         --mm-encoder-tp-mode data \
         --mm-processor-cache-type shm \
         --enable-prefix-caching \
-        --gpu-memory-utilization 0.92 \
-        --async-scheduling \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
-        --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --additional-config '{"enable_cpu_binding":true}' \
-        --distributed-executor-backend mp \
-        --no-disable-hybrid-kv-cache-manager
+        --gpu-memory-utilization 0.9 \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+        --compilation-config '{"cudagraph_capture_sizes":[4,8,16,32,64,128],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{"enable_cpu_binding":true,"weight_nz_mode":2}'
     ```
 
     Key Parameter Descriptions:
@@ -407,18 +401,15 @@ Before starting the service:
     - `--data-parallel-size 1` and `--tensor-parallel-size 2` are common settings for data parallelism (DP) and tensor parallelism (TP) sizes. On the 8-NPU A2 node, a TP2 group leaves the remaining 6 NPUs free for more TP2/DP groups or the PD deployment in [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2).
     - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. `Qwen3.8-27B` supports up to 262144 tokens.
     - `--max-num-seqs` indicates the maximum number of requests that each DP group is allowed to process. If the number of requests sent to the service exceeds this limit, the excess requests will remain in a waiting state and will not be scheduled.
-    - `--max-num-batched-tokens` represents the maximum number of tokens that the model can process in a single step. On A2 the validated deployment uses 512 to prioritize decode latency; scale it up for prefill-heavy workloads (see [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2) for the prefill-side setting in PD mode).
+    - `--max-num-batched-tokens` represents the maximum number of tokens that the model can process in a single step. It is set to `16384`, same as the other platform examples.
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv_cache size. The default value is `0.9`.
     - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
     - `--enable-prefix-caching` enables prefix caching, which is the default behavior. To disable it, use `--no-enable-prefix-caching`.
-    - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`. On A2 the validated deployment uses `num_speculative_tokens: 4`.
-    - `--compilation-config` contains configurations related to the aclgraph graph mode. `cudagraph_mode` is set to `FULL_DECODE_ONLY`, which is recommended. On A2 the validated deployment sets `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): with `num_speculative_tokens = 4`, each capture size is a multiple of `num_speculative_tokens + 1 = 5`, so the actual decode batch size hits a captured graph.
-    - `--async-scheduling` enables asynchronous scheduling to overlap CPU scheduling work with model execution.
-    - `--distributed-executor-backend mp` uses multiprocessing on the node for the local workers.
-    - `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled, which manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
+    - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`. On A2 the validated deployment uses `num_speculative_tokens: 3`.
+    - `--compilation-config` contains configurations related to the aclgraph graph mode. `cudagraph_mode` is set to `FULL_DECODE_ONLY`, which is recommended. On A2 the validated deployment sets `cudagraph_capture_sizes` to `[4,8,16,32,64,128]`: with `num_speculative_tokens = 3`, each capture size is a multiple of `num_speculative_tokens + 1 = 4`, so the actual decode batch size hits a captured graph.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
-    - `HCCL_BUFFSIZE=1024` and `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` match the validated A2 deployment. The latter is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables the FlashComm communication optimization, which reduces tensor-parallel communication overhead for this dense model.
+        - `"weight_nz_mode": 2` pre-converts supported GEMM weights to the NZ layout at load time, which reduces the online layout-conversion overhead of the Ascend GEMM kernels on A2.
     - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
 
 === "Atlas 300I Duo"
@@ -1000,8 +991,8 @@ vllm serve "${MODEL_PATH}" \
     --tensor-parallel-size 1 \
     --kv-cache-dtype mxfp8 \
     --max-model-len 262144 \
-    --max-num-batched-tokens 16384 \
-    --max-num-seqs 64 \
+    --max-num-batched-tokens 512 \
+    --max-num-seqs 32 \
     --gpu-memory-utilization 0.90 \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
     --trust-remote-code \
