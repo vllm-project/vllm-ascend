@@ -15,7 +15,7 @@ Reference semantics (``csrc/attention/pivot_coarse_select/README.md``): the
 grouped route reserves up to ``2 * group_size - 1`` positions for the local
 window around each group's final query and ranks the historical prefix by the
 weighted head sum ``sum_h(weights[t, h] * dot(query[t, h], key[pos]))``. Reuse
-mode with ``is_modify_localwindow=True`` emits one row per raw token and
+mode with ``reuse_local_window=True`` emits one row per raw token and
 replaces the tail of the group row with the keys that become visible to each
 token. Unused positions carry ``-1``. ``aslk`` reports the number of valid
 entries of each row: for grouped refine rows that is the retained history plus
@@ -106,10 +106,9 @@ def run_coarse_screen(inputs, *, group_size, coarse_count, reuse=False):
         actual_seq_lengths_key=inputs["key_lengths"].npu(),
         block_table=inputs["block_table"].npu(),
         coarse_count=coarse_count,
-        has_window=1,
         group_size=group_size,
         proxy_mode=1,
-        is_modify_localwindow=reuse,
+        reuse_local_window=reuse,
     )
     torch.npu.synchronize()
     return candidates, aslk
@@ -216,7 +215,7 @@ def test_coarse_screen_argument_validation():
         run_coarse_screen(inputs, group_size=2, coarse_count=1000)
     with pytest.raises(RuntimeError, match="group_size must be between 1 and 16"):
         run_coarse_screen(inputs, group_size=17, coarse_count=COARSE_COUNT)
-    with pytest.raises(RuntimeError, match="has_window must be 1"):
+    with pytest.raises(RuntimeError, match="Local-window updates require raw queries"):
         torch.ops._C_ascend.npu_indexer_coarse_screen(
             inputs["query"].npu(),
             inputs["weights"].npu(),
@@ -225,10 +224,9 @@ def test_coarse_screen_argument_validation():
             actual_seq_lengths_key=inputs["key_lengths"].npu(),
             block_table=inputs["block_table"].npu(),
             coarse_count=COARSE_COUNT,
-            has_window=0,
             group_size=2,
-            proxy_mode=1,
-            is_modify_localwindow=False,
+            proxy_mode=0,
+            reuse_local_window=True,
         )
 
 
@@ -403,10 +401,9 @@ def test_refine_grouped_path_matches_reference_across_boundary(key_len):
         actual_seq_lengths_key=torch.tensor(horizons, dtype=torch.int32).npu(),
         block_table=group_table.npu(),
         coarse_count=COARSE_COUNT,
-        has_window=1,
         group_size=LONG_HISTORY_GROUP,
         proxy_mode=1,
-        is_modify_localwindow=False,
+        reuse_local_window=False,
     )
     torch.npu.synchronize()
     expected_candidates = reference_grouped_candidates(key_len, LONG_HISTORY_QUERY, LONG_HISTORY_GROUP, COARSE_COUNT)

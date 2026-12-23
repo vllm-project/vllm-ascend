@@ -3245,11 +3245,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "npu_indexer_coarse_screen("
             "Tensor q_bar, Tensor w_bar, Tensor key, "
             "*, "
-            "Tensor? actual_seq_lengths_query=None, "
-            "Tensor? actual_seq_lengths_key=None, "
+            "Tensor actual_seq_lengths_query, "
+            "Tensor actual_seq_lengths_key, "
             "Tensor block_table, "
-            "int coarse_count=4096, int has_window=1, int group_size=4, "
-            "int proxy_mode=0, bool is_modify_localwindow=False"
+            "int coarse_count=4096, int group_size=4, "
+            "int proxy_mode=0, bool reuse_local_window=False"
         ") -> (Tensor candidates, Tensor aslk)"
     );
     ops.impl("npu_indexer_coarse_screen", torch::kPrivateUse1, &vllm_ascend::npu_indexer_coarse_screen);

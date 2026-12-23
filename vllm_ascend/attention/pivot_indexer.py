@@ -240,10 +240,9 @@ class PivotIndexer:
             actual_seq_lengths_key=key_lengths,
             block_table=attn_metadata.block_table[:K],
             coarse_count=_REFINE_BUDGET if reuse else _COARSE_BUDGET,
-            has_window=1,
             group_size=g,
             proxy_mode=1,
-            is_modify_localwindow=reuse,
+            reuse_local_window=reuse,
         )
 
         if reuse:
@@ -298,10 +297,9 @@ class PivotIndexer:
             actual_seq_lengths_key=geo.request_seq_lens if reuse else geo.sequence_lengths,
             block_table=geo.request_block_table if reuse else geo.group_bt,
             coarse_count=_REFINE_BUDGET if reuse else _COARSE_BUDGET,
-            has_window=1,
             group_size=geo.g,
             proxy_mode=1,
-            is_modify_localwindow=reuse,
+            reuse_local_window=reuse,
         )
         if reuse:
             return C.unsqueeze(1)

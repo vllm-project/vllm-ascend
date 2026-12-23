@@ -594,7 +594,7 @@ class TestWeightedReuse(unittest.TestCase):
         torch.testing.assert_close(unchanged_weights, weights)
         torch.testing.assert_close(result, candidates.unsqueeze(1))
         self.assertEqual(coarse.call_args.kwargs["coarse_count"], 2048)
-        self.assertTrue(coarse.call_args.kwargs["is_modify_localwindow"])
+        self.assertTrue(coarse.call_args.kwargs["reuse_local_window"])
 
     def test_no_proposal_short_context_and_consumed_confidence_keep_original_queries(self):
         long_keys = torch.tensor([8192])
