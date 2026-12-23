@@ -452,8 +452,8 @@ class TestGlobalTE(unittest.TestCase):
         snap_new = object()
         meta = {"engine-p": snap_old}
         endpoints = {"engine-p": ("10.0.0.1", 6000)}
-        groups = {"engine-p": {0: {}}}
-        pairs = {"engine-p": {0: []}}
+        groups: dict[str, dict[int, object]] = {"engine-p": {0: {}}}
+        pairs: dict[str, dict[int, list[object]]] = {"engine-p": {0: []}}
 
         # Mismatched snapshot must not evict a newer entry.
         self.assertFalse(
