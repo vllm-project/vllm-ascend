@@ -447,6 +447,17 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
+        # When the router weight was already applied to the input above, combine
+        # must not re-apply it. Keep only the local-expert mask (0 for non-local
+        # experts) so unpermute still drops out-of-range experts; use ones
+        # otherwise for a plain unweighted sum. This matches upstream vLLM's
+        # TopKWeightAndReduce, which skips the combine weighting when
+        # apply_router_weight_on_input is True.
+        if apply_router_weight_on_input:
+            if expert_map is not None:
+                topk_weights = mask.to(topk_weights.dtype)
+            else:
+                topk_weights = torch.ones_like(topk_weights)
         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
             hidden_states,
             topk_ids,
