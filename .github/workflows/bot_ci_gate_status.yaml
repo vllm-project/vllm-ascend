@@ -75,7 +75,7 @@ jobs:
       ${{ github.event_name != 'workflow_run' ||
           github.event.workflow_run.event != 'repository_dispatch' }}
     name: Evaluate ci-gate
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 15
     steps:
       - name: Resolve the evaluation inputs
