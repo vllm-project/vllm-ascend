@@ -8,7 +8,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from vllm_ascend.models.glm54_dflash2 import ImageAuxCapture, validate_ascend_draft
+from vllm_ascend.models.glm54_spec_decode import ImageAuxCapture, validate_ascend_draft
 
 BOUNDARIES = (82, 88, 94, 100, 106)
 LAYOUT = SimpleNamespace(coda_start=82, effective_layers=106)
@@ -111,6 +111,23 @@ def mla_config():
         dspark_target_layer_ids=[0, 25, 53, 81, 105],
     )
     return cfg
+
+
+@pytest.mark.parametrize("architecture", ["Qwen3DSparkModel", "Glm5DSparkForCausalLM"])
+def test_offline_dspark_checks_resolved_engine(architecture):
+    script = Path(__file__).resolve().parents[3] / "examples/offline_glm54_spec_decode.py"
+    check = runpy.run_path(str(script))["check_engine_draft"]
+    spec = mla_config().speculative_config
+    spec.draft_model_config.hf_config.architectures = [architecture]
+    check(None, None)
+    check(spec, "dspark")
+    with pytest.raises(RuntimeError, match="Baseline"):
+        check(spec, None)
+    with pytest.raises(RuntimeError, match="engine resolved"):
+        check(config().speculative_config, "dspark")
+    spec.draft_model_config.hf_config.architectures = ["DFlash2DraftModel"]
+    with pytest.raises(RuntimeError, match="architecture"):
+        check(spec, "dspark")
 
 
 def test_glm_mla_dspark_without_gqa_heads():
@@ -221,7 +238,7 @@ def test_capture_and_unchanged_output(ids, sharded):
 
 @pytest.mark.parametrize(("tp", "expanded"), [(8, 24), (16, 48)])
 def test_replicated_kv_preserves_grouped_attention(tmp_path, tp, expanded):
-    script = Path(__file__).resolve().parents[3] / "examples/glm54_dflash2/prepare_draft.py"
+    script = Path(__file__).resolve().parents[3] / "examples/glm54_spec_decode/prepare_dflash2.py"
     prepare = runpy.run_path(str(script))["prepare"]
     text = dict(num_attention_heads=96, num_key_value_heads=12, head_dim=4, num_hidden_layers=1)
     raw = dict(architectures=["DFlash2DraftModel"], transformer_layer_config=text)

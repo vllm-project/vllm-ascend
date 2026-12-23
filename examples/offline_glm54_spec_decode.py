@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare two fresh eager engines with the same GLM-5.4 checkpoint.
 
-Requires the experimental image with the integration in examples/glm54_dflash2.
+Requires the experimental image with the integration in examples/glm54_spec_decode.
 Choose TP to fit the checkpoint and the draft head counts.
 """
 
@@ -11,6 +11,23 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+def check_engine_draft(spec, method):
+    """Check the resolved engine configuration before interpreting shared counters."""
+    if method is None:
+        if spec is not None:
+            raise RuntimeError("Baseline unexpectedly enabled speculative decoding")
+        return
+    actual = getattr(spec, "method", None)
+    if actual != method:
+        raise RuntimeError(f"Requested {method}, engine resolved {actual}")
+    hf = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
+    architectures = getattr(hf, "architectures", None) or []
+    expected = {"dspark": ("Qwen3DSparkModel", "Glm5DSparkForCausalLM"), "dflash": ("DFlash2DraftModel",)}
+    if not architectures or architectures[0] not in expected[method]:
+        raise RuntimeError(f"Unexpected draft architecture for {method}: {architectures}")
+    print(f"Resolved method={actual}, draft={architectures[0]}")
 
 
 def generate(args, draft):
@@ -26,6 +43,7 @@ def generate(args, draft):
         disable_log_stats=False,
         speculative_config=spec,
     )
+    check_engine_draft(llm.llm_engine.vllm_config.speculative_config, args.method if draft else None)
     outputs = llm.generate(
         ["The capital of France is", "Write a Python function that computes the Fibonacci sequence."],
         SamplingParams(temperature=0, max_tokens=64),

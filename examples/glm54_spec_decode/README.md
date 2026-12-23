@@ -16,13 +16,13 @@ Run the patch once, before starting the engine or any workers.
 set -e
 cd /vllm-workspace/vllm-ascend
 python -c 'import pathlib, vllm_ascend; assert pathlib.Path(vllm_ascend.__file__).resolve().parent == pathlib.Path.cwd() / "vllm_ascend"'
-git apply --check /pr/examples/glm54_dflash2/target.patch
+git apply --check /pr/examples/glm54_spec_decode/target.patch
 speculator=vllm_ascend/worker/v2/spec_decode/dflash2/speculator.py
 echo "ddd0f4e189d85e80c3b8131c7fdc9213c5922ccbf93c5343b6a8e0bdbf9fa852  $speculator" | sha256sum -c -
-test ! -e vllm_ascend/models/glm54_dflash2.py
+test ! -e vllm_ascend/models/glm54_spec_decode.py
 cp "/pr/$speculator" "$speculator"
-cp /pr/vllm_ascend/models/glm54_dflash2.py vllm_ascend/models/
-git apply /pr/examples/glm54_dflash2/target.patch
+cp /pr/vllm_ascend/models/glm54_spec_decode.py vllm_ascend/models/
+git apply /pr/examples/glm54_spec_decode/target.patch
 ```
 
 The model still uses its original target, indexers, loop windows, quantization and gates.
@@ -57,8 +57,8 @@ storage and cache use. TP8 expands 12 KV heads to 24 and TP16 expands them to 48
 Use a fresh output directory. Leave the original checkpoint intact.
 
 ```bash
-python /pr/examples/glm54_dflash2/prepare_draft.py /weights/dflash2 /work/dflash2-tp16 --tp 16
-python /pr/examples/offline_glm_loop_dflash2.py \
+python /pr/examples/glm54_spec_decode/prepare_dflash2.py /weights/dflash2 /work/dflash2-tp16 --tp 16
+python /pr/examples/offline_glm54_spec_decode.py \
     --target /weights/GLM-5.4-OPD-MXFP8 --draft /work/dflash2-tp16 --tp 16
 ```
 
@@ -79,7 +79,7 @@ of the target's MLA and loop windows. The image-specific validator handles
 this architecture even when the shared Qwen3 validator is installed.
 
 ```bash
-python /pr/examples/offline_glm_loop_dflash2.py --method dspark \
+python /pr/examples/offline_glm54_spec_decode.py --method dspark \
     --target "$TARGET" --draft "$DSPARK_DRAFT" --tp "$TP" --tokens "$PROPOSALS"
 ```
 
@@ -87,4 +87,9 @@ Set `--method dspark --tokens N` on the comparison script, using the positive
 proposal count from that draft. Choose a TP size compatible with both models.
 The preparation tool above only handles DFlash2. DSpark uses the draft's own
 layer list and can request features before, inside and after the repeated block.
-No matching DSpark checkpoint has been tested.
+The script checks the resolved engine method and draft architecture before
+reading the shared speculation counters. It also rejects a speculative baseline.
+
+DSpark coverage so far uses synthetic features and mocked cache writers.
+The image supplies the existing DSpark loader and speculator. Loading a matching
+GLM-5.4 draft, generating proposals, and verifying acceptance on NPU remain untested.

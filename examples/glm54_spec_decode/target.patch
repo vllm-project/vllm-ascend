@@ -4,7 +4,7 @@ diff --git a/vllm_ascend/models/glm54/config.py b/vllm_ascend/models/glm54/confi
 @@ -14,3 +14,4 @@
  from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index
  from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
-+from vllm_ascend.models.glm54_dflash2 import validate_ascend_draft
++from vllm_ascend.models.glm54_spec_decode import validate_ascend_draft
 
 @@ -300,5 +301,5 @@
          raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
@@ -26,7 +26,7 @@ diff --git a/vllm_ascend/models/glm54/model.py b/vllm_ascend/models/glm54/model.
 @@ -16,4 +16,5 @@
  from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
  from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
-+from vllm_ascend.models.glm54_dflash2 import ImageAuxCapture
++from vllm_ascend.models.glm54_spec_decode import ImageAuxCapture
 
 
 @@ -56,5 +57,5 @@
