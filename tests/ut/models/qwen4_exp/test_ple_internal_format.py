@@ -285,15 +285,16 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
 
 
 # [5, 49] needs 45 window rows on rank 0 and 54 on rank 1. Both must fall back.
-@pytest.mark.parametrize("lengths", [[1, 50], [32], [5, 49]])
-def test_pcp_prefill_keeps_global_layout_for_mixed_or_short_batch(monkeypatch, lengths):
+# With [127, 5], the largest boundary payload fills all 17 local rows.
+@pytest.mark.parametrize("lengths,pcp,dcp", [([1, 50], 2, 1), ([32], 2, 1), ([5, 49], 2, 1), ([127, 5], 8, 2)])
+def test_pcp_prefill_keeps_global_layout_for_mixed_or_short_batch(monkeypatch, lengths, pcp, dcp):
     layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
-    for context, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 2):
+    for context, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, pcp, dcp):
         assert torch.equal(metadata.pcp_restore_idx[: sum(lengths)], context.hidden_restore_idx)
 
 
-# With [127, 5], rank 0 owns the replicated request but has one padding row.
-@pytest.mark.parametrize("lengths,dcp,send_rows,local_tokens", [([256], 1, 18, 32), ([127, 5], 2, 20, 21)])
+# With [159, 5], each full 10-token chunk contributes only its last 9 rows.
+@pytest.mark.parametrize("lengths,dcp,send_rows,local_tokens", [([256], 1, 18, 32), ([159, 5], 2, 19, 21)])
 def test_pcp_prefill_gathers_only_boundary_rows(monkeypatch, lengths, dcp, send_rows, local_tokens):
     layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
     for _, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 8, dcp):
