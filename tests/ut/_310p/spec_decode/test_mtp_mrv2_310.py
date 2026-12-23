@@ -4,7 +4,7 @@
 # Lean UTs for 310P MRv2 MTP (rejection offset, capture-safe draft step, RoPE flag).
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import numpy as np
 import torch
@@ -30,7 +30,6 @@ class TestMRv2Mtp310(TestBase):
         speculator.device = torch.device("cpu")
         speculator.max_num_reqs = 2
         speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=512))
-        speculator.advance_draft_positions = True
         speculator.block_tables = SimpleNamespace(
             num_kv_cache_groups=1,
             block_sizes=[128],
@@ -38,15 +37,18 @@ class TestMRv2Mtp310(TestBase):
             _slot_mapping_enabled=[True],
             slot_mappings=torch.zeros((1, 2), dtype=torch.int32),
         )
-        slots, _ = speculator._precompute_decode_steps_310p(
-            num_reqs=2,
-            num_reqs_padded=2,
-            num_tokens_padded=2,
-            num_speculative_steps=3,
-            idx_mapping_np=np.array([0, -1]),
-            base_pos_np=np.array([127, 0]),
-            seq_ub_np=np.array([128, 0]),
-        )
+        with patch.object(
+            AscendMTPSpeculator310, "advance_draft_positions", new_callable=PropertyMock, return_value=True
+        ):
+            slots, _ = speculator._precompute_decode_steps_310p(
+                num_reqs=2,
+                num_reqs_padded=2,
+                num_tokens_padded=2,
+                num_speculative_steps=3,
+                idx_mapping_np=np.array([0, -1]),
+                base_pos_np=np.array([127, 0]),
+                seq_ub_np=np.array([128, 0]),
+            )
         self.assertEqual(slots.tolist(), [[[1023, -1]], [[384, -1]]])
 
     def test_greedy_rejection_uses_logit_idx_plus_one(self):
