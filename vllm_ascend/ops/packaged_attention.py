@@ -540,6 +540,11 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
 ):
     """Generate the core task table through the external operator package."""
     _, dsl_metadata = _get_dsl_ops("mixed_quant_sparse_flash_mla")
+    # The external Ascend 950DT DSL kernel currently requires N1 == 64.
+    # For TP8 (N1 == 8), query heads share the single KV head (N2 == 1),
+    # so padding Q/sinks to 64 heads and slicing back is mathematically exact.
+    if layout_q == "TND" and 0 < num_heads_q < 64:
+        num_heads_q = 64
 
     return dsl_metadata(
         ori_topk_length,
@@ -589,19 +594,33 @@ def _mixed_quant_sparse_flash_mla_impl(
     """Allocate outputs and pass the original inputs to the external DSL."""
     dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla")
 
-    attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+    orig_n1 = q.shape[1]
+    pad_n1 = 64
+    need_head_pad = layout_q == "TND" and 0 < orig_n1 < pad_n1
+    if need_head_pad:
+        q_call = torch.nn.functional.pad(q, (0, 0, 0, pad_n1 - orig_n1))
+        sinks_call = (
+            torch.nn.functional.pad(sinks, (0, pad_n1 - orig_n1))
+            if sinks is not None and sinks.shape == (orig_n1,)
+            else sinks
+        )
+    else:
+        q_call = q
+        sinks_call = sinks
+
+    attn_out_call = torch.empty(q_call.shape, dtype=torch.bfloat16, device=q.device)
     lse_shape: tuple[int, ...]
     if return_softmax_lse:
         n2 = ori_kv.shape[2]
         if layout_q == "TND":
-            lse_shape = (n2, q.shape[0], q.shape[1] // n2)
+            lse_shape = (n2, q_call.shape[0], q_call.shape[1] // n2)
         else:
-            lse_shape = (q.shape[0], n2, q.shape[1], q.shape[2] // n2)
+            lse_shape = (q_call.shape[0], n2, q_call.shape[1], q_call.shape[2] // n2)
     else:
         lse_shape = (0,)
-    softmax_lse = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
+    softmax_lse_call = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
     dsl_attention(
-        q,
+        q_call,
         ori_kv=ori_kv,
         cmp_kv=cmp_kv,
         ori_sparse_indices=ori_sparse_indices,
@@ -614,16 +633,22 @@ def _mixed_quant_sparse_flash_mla_impl(
         seqused_cmp_kv=seqused_cmp_kv,
         ori_topk_length=ori_topk_length,
         cmp_topk_length=cmp_topk_length,
-        sinks=sinks,
+        sinks=sinks_call,
         metadata=metadata,
         quant_mode=quant_mode,
         softmax_scale=softmax_scale,
         layout_q=layout_q,
         layout_kv=layout_kv,
         return_softmax_lse=return_softmax_lse,
-        out=attn_out,
-        lse=softmax_lse,
+        out=attn_out_call,
+        lse=softmax_lse_call,
     )
+    if need_head_pad:
+        attn_out = attn_out_call[:, :orig_n1, :].contiguous()
+        softmax_lse = softmax_lse_call[:, :, :orig_n1].contiguous() if return_softmax_lse else softmax_lse_call
+    else:
+        attn_out = attn_out_call
+        softmax_lse = softmax_lse_call
     # Temporary workaround for eager execution. CannBotDSL records these
     # temporaries on the submission stream. Retire those uses after a device
     # event so the allocator can reuse the buffers without synchronizing the
@@ -636,8 +661,8 @@ def _mixed_quant_sparse_flash_mla_impl(
         stream = torch.npu.current_stream(q.device)
         submitted = stream.record_event()
         stream.wait_event(submitted)
-        _erase_stream(q, stream)
-        _erase_stream(attn_out, stream)
+        _erase_stream(q_call, stream)
+        _erase_stream(attn_out_call, stream)
     return (attn_out, softmax_lse)
 
 

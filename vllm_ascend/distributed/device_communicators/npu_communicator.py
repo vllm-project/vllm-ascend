@@ -15,16 +15,22 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.distributed as dist
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.distributed import ubmem_comm
 from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
+
+if TYPE_CHECKING:
+    from dsv41_kernels.comm import UbMemWindowContext
 
 
 class _NpuAll2AllManager:
@@ -151,6 +157,8 @@ class _NpuAll2AllManager:
 
 
 class NPUCommunicator(DeviceCommunicatorBase):
+    ubmem_ctx: "UbMemWindowContext | None" = None
+
     def __init__(
         self,
         cpu_group: dist.ProcessGroup,
@@ -177,7 +185,8 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.all2all_manager: _NpuAll2AllManager | None = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
         # Select the configured backend; defaults are MXFP8 on A5, INT8 on A2.
         # Both wrappers use payload/shape gates and the existing process group.
-        quantized_cfg = get_ascend_config().quantized_all_reduce_config
+        ascend_config = get_ascend_config()
+        quantized_cfg = ascend_config.quantized_all_reduce_config
         self.quantized_ar: QuantizedAllReduce | Mxfp8AllReduce | None = None
         if quantized_cfg.enable:
             if quantized_cfg.quant_dtype == "int8":
@@ -205,7 +214,25 @@ class NPUCommunicator(DeviceCommunicatorBase):
                         self.quantized_ar.min_numel,
                     )
 
+        if self.quantized_ar is None and self.world_size == 8 and unique_name.partition(":")[0] == "tp":
+            self.ubmem_ctx = ubmem_comm.create_ubmem_context(
+                ascend_config.decode_backend == "latency_specialized",
+                device_group,
+                cpu_group,
+                self.rank_in_group,
+            )
+
+    def _close_ubmem(self) -> None:
+        if self.ubmem_ctx is not None:
+            ubmem_comm.close_ubmem_context(self.ubmem_ctx, self.cpu_group)
+            self.ubmem_ctx = None
+
+    def destroy(self) -> None:
+        self._close_ubmem()
+        super().destroy()
+
     def retire_device_collectives(self) -> DeviceCommunicatorBase:
+        self._close_ubmem()
         # vLLM #68132 retires DP, EP and optionally EPLB after redistribution.
         # Only EP owns a live MC2/MegaMoe mask. Its transport uses a separate
         # MC2 group, so the mask survives retirement of the EP device group.
@@ -224,5 +251,16 @@ class NPUCommunicator(DeviceCommunicatorBase):
             return input_
         if self.quantized_ar is not None and self.world_size > 1:
             return self.quantized_ar.all_reduce(input_)
+        ctx = self.ubmem_ctx
+        if ctx is not None and ubmem_comm.is_decode_or_capture() and ctx.can_all_reduce(input_):
+            out = torch.empty_like(input_)
+            ctx.all_reduce(input_, out=out)
+            return out
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())
+
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        ctx = self.ubmem_ctx
+        if ctx is not None and ubmem_comm.is_decode_or_capture() and ctx.can_all_gather(input_, dim):
+            return ctx.all_gather_dim(input_, dim=dim)
+        return super().all_gather(input_, dim=dim)

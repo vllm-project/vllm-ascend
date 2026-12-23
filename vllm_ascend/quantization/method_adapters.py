@@ -302,6 +302,7 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
+        intermediate_size_per_partition = vars(layer).get("physical_intermediate_size", intermediate_size_per_partition)
         self.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
 
         weight_param = self.quant_method.get_weight(
