@@ -235,20 +235,16 @@ reproducible, we use fixed targets for the mean acceptance length and the
 peak-to-mean load ratio. Based on production traffic observations and DeepSWE
 tests, we chose values that represent typical daily averages.
 
-For each benchmark below, start with the standard
+For performance benchmarks, modify the standard
 [1P1D launch commands in Section 5.3](#53-1p1d-pd-disaggregated-deployment)
-and apply the changes for the roles under test.
+as follows.
 
-- **Prefill only** — Disable EPLB by removing `--enable-eplb` and the entire
-  `--eplb-config` argument. Keep `--enable-expert-parallel` and linear expert
-  placement. Add `"enable_force_eplb": true` and `"force_eplb_peak_to_mean": 1.1`
-  to the existing `--additional-config` to simulate routing with a target
-  peak-to-mean load ratio of **1.1** across EP ranks.
-- **Decode only** — Add `"rejection_sample_method": "synthetic"` and
-  `"synthetic_acceptance_length": 3.51` to the existing `--speculative-config`
-  to simulate a mean acceptance length of **3.51 tokens per decoding step**.
-- **End-to-end** — Apply both configurations in the same run, each on
-  its respective node.
+- **Prefill** — Remove `--enable-eplb` and `--eplb-config`. Add
+  `"enable_force_eplb": true` and `"force_eplb_peak_to_mean": 1.1` to
+  `--additional-config` to set the target peak-to-mean load ratio to **1.1**.
+- **Decode** — Add `"rejection_sample_method": "synthetic"` and
+  `"synthetic_acceptance_length": 3.51` to `--speculative-config` to set the
+  target mean acceptance length to **3.51 tokens per decoding step**.
 
 For normal serving and accuracy evaluation, use the original deployment commands.
 
