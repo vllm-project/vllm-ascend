@@ -169,23 +169,83 @@ class _CrossNodeBudget:
         self.local = nodes[:, None] == nodes
         self.allowed = np.ones_like(self.local)
 
+    def eligible_pairs(self, redirect: bool) -> np.ndarray:
+        """Require one open direction for copies and both for swaps."""
+        if redirect:
+            return self.allowed | self.allowed.T
+        return self.allowed & self.allowed.T
+
     def record(self, src: int, dst: int) -> None:
-        a, b = self.nodes[src], self.nodes[dst]
-        if a == b:
+        """Charge one transfer, keeping local moves available at zero budget."""
+        sender, receiver = self.nodes[src], self.nodes[dst]
+        if sender == receiver:
             return
-        self.outgoing[a] -= 1
-        self.incoming[b] -= 1
-        if self.outgoing[a] == 0:
-            self.allowed[self.nodes == a] = self.local[self.nodes == a]
-        if self.incoming[b] == 0:
-            self.allowed[:, self.nodes == b] = self.local[:, self.nodes == b]
+        self.outgoing[sender] -= 1
+        self.incoming[receiver] -= 1
+        if self.outgoing[sender] == 0:
+            rows = self.nodes == sender
+            self.allowed[rows] = self.local[rows]
+        if self.incoming[receiver] == 0:
+            columns = self.nodes == receiver
+            self.allowed[:, columns] = self.local[:, columns]
 
 
 class _PairSide(NamedTuple):
+    """Original slots and traces for one rank, with a send mask for its current peer."""
+
     rank: int
     experts: np.ndarray
     traces: np.ndarray
     transferable: np.ndarray
+
+
+class _Exchange(NamedTuple):
+    """Replace retire_slot at src with return_slot from dst.
+
+    A one-way copy uses send_slot = -1. A swap sends the retired slot back,
+    while a replica change can send a different slot.
+    """
+
+    gain: float
+    src: int
+    dst: int
+    send_slot: int
+    return_slot: int
+    retire_slot: int
+
+    def apply(
+        self,
+        current: np.ndarray,
+        plan: PlacementPlan,
+        blocked: np.ndarray,
+        budget: _CrossNodeBudget | None,
+        owners: np.ndarray | None,
+    ) -> tuple[int, int]:
+        """Update the plan, blocked experts, budget and owners. Return the removed and incoming IDs at src."""
+
+        def put(dst: int, slot: int, src: int, src_slot: int) -> None:
+            """Record a transfer from the original placement and charge it."""
+            expert = current[src, src_slot]
+            plan.rank_expert_ids[dst, slot] = expert
+            plan.source_rank_ids[dst, slot] = src
+            plan.source_slot_ids[dst, slot] = src_slot
+            blocked[dst, expert] = True
+            if budget is not None:
+                budget.record(src, dst)
+
+        src, dst = self.src, self.dst
+        removed = current[src, self.retire_slot]
+        incoming = current[dst, self.return_slot]
+        put(src, self.retire_slot, dst, self.return_slot)
+        if self.send_slot >= 0:
+            put(dst, self.return_slot, src, self.send_slot)
+        if owners is not None:
+            owners[src, removed] = False
+            owners[src, incoming] = True
+            if self.send_slot >= 0:
+                owners[dst, incoming] = False
+                owners[dst, current[src, self.send_slot]] = True
+        return removed, incoming
 
 
 class StairEplbPolicy(AbstractEplbPolicy):
@@ -784,7 +844,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
     def _match_local_sources(
         choices: list[tuple[int, ...]], num_ranks: int, limit: int, *, ordered: bool
     ) -> list[int] | None:
-        """Match incoming demands to senders, preserving DFS order only for final plans."""
+        """Find a feasible sender for each demand, or return None.
+
+        Feasibility checks can use any matching. Final plans preserve the original DFS order.
+        """
         remaining = [limit] * num_ranks
         matched = [-1] * len(choices)
         flexible = []
@@ -1436,21 +1499,27 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
     @staticmethod
     def _rank_risk(traces: np.ndarray) -> np.ndarray:
+        """Return the mean plus the norm of each trace's scaled deviations."""
         deviations = traces[..., 1:]
-        return traces[..., 0] + np.sqrt(np.einsum("...i,...i->...", deviations, deviations))
+        squared = np.einsum("...i,...i->...", deviations, deviations)
+        return traces[..., 0] + np.sqrt(squared)
 
     @staticmethod
     def _combined_risk(left: np.ndarray, right: np.ndarray) -> np.ndarray:
-        """Score all sums left[i] + right[j] without a [slots, slots, bins] array."""
-        x, y = left[:, 1:], right[:, 1:]
-        squares = np.einsum("ij,ij->i", x, x)[:, None] + np.einsum("ij,ij->i", y, y)
-        variance = squares + 2 * (x @ y.T)
-        # Opposite deviations can leave a small residual of either sign in
-        # the dot product expansion. Recompute only those sums directly.
-        i, j = np.nonzero((squares > 0) & (variance <= 8 * x.shape[1] * np.finfo(float).eps * squares))
-        if i.size:
-            residual = x[i] + y[j]
-            variance[i, j] = np.einsum("ij,ij->i", residual, residual)
+        """Score all pairs of rows without a [slots, slots, bins] array."""
+        left_dev, right_dev = left[:, 1:], right[:, 1:]
+        left_sq = np.einsum("ij,ij->i", left_dev, left_dev)
+        right_sq = np.einsum("ij,ij->i", right_dev, right_dev)
+        squares = left_sq[:, None] + right_sq
+        variance = squares + 2 * (left_dev @ right_dev.T)
+
+        # Opposite deviations can cancel in the dot product expansion.
+        # Recompute only pairs within the roundoff margin of zero.
+        margin = 8 * left_dev.shape[1] * np.finfo(float).eps * squares
+        rows, cols = np.nonzero((squares > 0) & (variance <= margin))
+        if rows.size:
+            residual = left_dev[rows] + right_dev[cols]
+            variance[rows, cols] = np.einsum("ij,ij->i", residual, residual)
         return left[:, 0, None] + right[:, 0] + np.sqrt(variance)
 
     @classmethod
@@ -1464,60 +1533,113 @@ class StairEplbPolicy(AbstractEplbPolicy):
         loads: np.ndarray,
         risks: np.ndarray,
     ) -> tuple[float, int, int, int] | None:
-        """Retire a low-risk copy and compare peak risk over all affected ranks."""
-        src, a, x, valid_src = source
-        dst, b, y, valid_dst = destination
-        eligible = (target[src] == a) & (copies[a] > 1)
+        """Compare a direct copy and a return transfer over all affected ranks.
+
+        Return gain, send slot (-1 for a direct copy), return slot and retired
+        slot, or None when the source has no spare copy.
+        """
+        src, dst = source.rank, destination.rank
+        experts = source.experts
+        eligible = (target[src] == experts) & (copies[experts] > 1)
         if not eligible.any():
             return None
-        retire = int(np.argmin(np.where(eligible, cls._rank_risk(x), np.inf)))
-        cold = a[retire]
-        # Retiring one copy spreads its share across all remaining holders.
-        adjusted = loads + owners[:, cold, None] * (x[retire] / (copies[cold] - 1))
-        adjusted[src] = loads[src] - x[retire]
+        copy_risks = np.where(eligible, cls._rank_risk(source.traces), np.inf)
+        retire = int(np.argmin(copy_risks))
+        cold = experts[retire]
+        retired = source.traces[retire]
+        # Spread the retired copy's load across its remaining holders.
+        extra = retired / (copies[cold] - 1)
+        adjusted = loads + owners[:, cold, None] * extra
+        adjusted[src] = loads[src] - retired
         pair_peak = max(risks[src], risks[dst])
 
-        def split(ids: np.ndarray, traces: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            # Every existing holder gives up this much load to the new copy.
+        def split(side: _PairSide) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            """Return per-holder load drops and the other ranks' peak risks."""
+            ids, traces = side.experts, side.traces
             drop = traces / (copies[ids, None] + 1)
             before = np.full(len(ids), pair_peak)
             after = np.zeros(len(ids))
-            # Exclude the pair (scored below) and holders of zero-load copies.
+            # Score the pair separately. Zero-load copies affect no holders.
             holders = owners[:, ids]
-            affected = (owners[:, cold, None] & (x[retire, 0] > 0)) | (holders & (traces[:, 0] > 0))
+            retired_holders = owners[:, cold, None] & (retired[0] > 0)
+            affected = retired_holders | (holders & (traces[:, 0] > 0))
             affected[[src, dst]] = False
             ranks, slots = np.nonzero(affected)
             if ranks.size:
-                other = adjusted[ranks] - holders[ranks, slots, None] * drop[slots]
+                reduction = holders[ranks, slots, None] * drop[slots]
+                other = adjusted[ranks] - reduction
                 np.maximum.at(before, slots, risks[ranks])
                 np.maximum.at(after, slots, cls._rank_risk(other))
             return drop, before, after
 
-        # A direct copy of b[j] fills the vacancy at src.
-        drop, before, after = split(b, y)
-        src_risk = cls._rank_risk(adjusted[src] + y - drop)
+        # Copy the peer's expert directly into the vacant slot.
+        drop, before, after = split(destination)
+        src_risk = cls._rank_risk(adjusted[src] + destination.traces - drop)
         dst_risk = cls._rank_risk(adjusted[dst] - drop)
-        direct = np.where(valid_dst, before - np.maximum(after, np.maximum(src_risk, dst_risk)), -np.inf)
+        gain = before - np.maximum(after, np.maximum(src_risk, dst_risk))
+        direct = np.where(destination.transferable, gain, -np.inf)
         slot = int(np.argmax(direct))
 
-        # Alternatively, move b[j] to src and add a copy of a[i] at dst.
-        drop, before, after = split(a, x)
-        src_risk = cls._combined_risk(adjusted[src] - drop, y)
-        dst_risk = cls._combined_risk(adjusted[dst] + x - drop, -y)
-        scores = before[:, None] - np.maximum(after[:, None], np.maximum(src_risk, dst_risk))
-        scores[~valid_src, :] = scores[:, ~valid_dst] = -np.inf
+        # Or move that expert and send a different copy back to the peer.
+        drop, before, after = split(source)
+        src_risk = cls._combined_risk(adjusted[src] - drop, destination.traces)
+        dst_risk = cls._combined_risk(adjusted[dst] + source.traces - drop, -destination.traces)
+        pair_risk = np.maximum(src_risk, dst_risk)
+        scores = before[:, None] - np.maximum(after[:, None], pair_risk)
+        scores[~source.transferable, :] = -np.inf
+        scores[:, ~destination.transferable] = -np.inf
         scores[retire, :] = -np.inf
-        i, j = np.unravel_index(np.argmax(scores), scores.shape)
-        if direct[slot] >= scores[i, j]:
+        send, receive = np.unravel_index(np.argmax(scores), scores.shape)
+        if direct[slot] >= scores[send, receive]:
             return float(direct[slot]), -1, slot, retire
-        return float(scores[i, j]), int(i), int(j), retire
+        return float(scores[send, receive]), int(send), int(receive), retire
 
     @classmethod
     def _swap_gains(cls, x: np.ndarray, y: np.ndarray, left: np.ndarray, right: np.ndarray, peak: float) -> np.ndarray:
-        """Reduction in the larger of the two ranks' mean + z * std after each swap."""
+        """Return the drop in peak risk for each swap of x[i] and y[j].
+
+        Transpose the second matrix so both risks use row i for x and column j for y.
+        """
         left_risk = cls._combined_risk(left - x, y)
         right_risk = cls._combined_risk(right - y, x).T
         return peak - np.maximum(left_risk, right_risk)
+
+    @staticmethod
+    def _pair_distances(loads: np.ndarray) -> np.ndarray:
+        """Return pairwise distances in mean load and fluctuations."""
+        means, deviations = loads[:, 0], loads[:, 1:]
+        squares = np.einsum("ij,ij->i", deviations, deviations)
+        variance = squares[:, None] + squares - 2 * (deviations @ deviations.T)
+        mean_gap = np.abs(means[:, None] - means)
+        return mean_gap + np.sqrt(np.maximum(variance, 0.0))
+
+    @classmethod
+    def _best_exchange(
+        cls,
+        left: _PairSide,
+        right: _PairSide,
+        target: np.ndarray,
+        owners: np.ndarray | None,
+        copies: np.ndarray,
+        loads: np.ndarray,
+        risks: np.ndarray,
+        peak: float,
+    ) -> _Exchange:
+        """Score both directions, preferring swaps on equal gain."""
+        gains = cls._swap_gains(left.traces, right.traces, loads[left.rank], loads[right.rank], peak)
+        gains[~left.transferable, :] = gains[:, ~right.transferable] = -np.inf
+        send, receive = divmod(int(gains.argmax()), gains.shape[1])
+        best = _Exchange(gains[send, receive], left.rank, right.rank, send, receive, send)
+        if owners is None:
+            return best
+        for src, dst in ((left, right), (right, left)):
+            option = cls._replica_move(src, dst, target, owners, copies, loads, risks)
+            if option is None:
+                continue
+            gain, send, receive, retire = option
+            if gain > best.gain:
+                best = _Exchange(gain, src.rank, dst.rank, send, receive, retire)
+        return best
 
     @classmethod
     def _exchange_pairs(
@@ -1530,102 +1652,72 @@ class StairEplbPolicy(AbstractEplbPolicy):
         redirect: bool,
         budget: _CrossNodeBudget | None,
     ) -> tuple[bool, bool]:
-        """Score one pair at a time. Only successful exchanges reserve their ranks."""
+        """Apply disjoint exchanges in place, reserving ranks only after a gain.
+
+        Update the plan, blocked experts, replica counts and shared transfer budget.
+        Return whether any exchange succeeded and whether replica counts changed.
+        """
         target = plan.rank_expert_ids
         unit = traces / copies[:, None]
         loads = unit[target].sum(axis=1)
-
-        def pair_distances() -> np.ndarray:
-            # Equal means can still have complementary fluctuations.
-            means, deviations = loads[:, 0], loads[:, 1:]
-            squares = np.einsum("ij,ij->i", deviations, deviations)
-            variance = squares[:, None] + squares - 2 * (deviations @ deviations.T)
-            return np.abs(means[:, None] - means) + np.sqrt(np.maximum(variance, 0.0))
-
         risks = cls._rank_risk(loads)
-        distances = pair_distances()
+        distances = cls._pair_distances(loads)
         np.fill_diagonal(distances, -np.inf)
         if budget is not None and budget.limit == 0:
             distances[~budget.local] = -np.inf
             budget = None  # Only local pairs remain.
 
-        def put(dst, slot, src, src_slot) -> None:
-            # Never forward an incoming copy.
-            target[dst, slot] = current[src, src_slot]
-            plan.source_rank_ids[dst, slot] = src
-            plan.source_slot_ids[dst, slot] = src_slot
-            blocked[dst, current[src, src_slot]] = True
+        def pair_side(rank: int, peer: int) -> _PairSide:
+            """Exclude forwarded copies and experts already held by the peer."""
+            experts = current[rank]
+            valid = (experts == target[rank]) & ~blocked[peer, experts]
             if budget is not None:
-                budget.record(src, dst)
+                valid &= budget.allowed[rank, peer]
+            return _PairSide(rank, experts, unit[experts], valid)
 
+        owners = None
         if redirect:
             owners = np.zeros_like(blocked)
             owners[np.arange(len(target))[:, None], target] = True
         moved = redirected = False
         while True:
             if budget is not None:
-                # A direct copy needs only one direction. A swap needs both.
-                allowed = budget.allowed
-                eligible = allowed | allowed.T if redirect else allowed & allowed.T
-                distances[~eligible] = -np.inf
+                distances[~budget.eligible_pairs(redirect)] = -np.inf
             left, right = divmod(int(distances.argmax()), len(loads))
             if distances[left, right] <= 1e-14:
                 break
-            a, b = current[left], current[right]
-            valid_a = (a == target[left]) & ~blocked[right, a]
-            valid_b = (b == target[right]) & ~blocked[left, b]
-            if budget is not None:
-                valid_a &= budget.allowed[left, right]
-                valid_b &= budget.allowed[right, left]
-            x, y = unit[a], unit[b]
             peak = float(max(risks[left], risks[right]))
-            gains = cls._swap_gains(x, y, loads[left], loads[right], peak)
-            gains[~valid_a, :] = gains[:, ~valid_b] = -np.inf
-            i, j = divmod(int(gains.argmax()), gains.shape[1])
-            # (gain, src, dst, outgoing slot or -1, return slot, retired slot)
-            best = (gains[i, j], left, right, i, j, i)
-            if redirect:
-                lhs = _PairSide(left, a, x, valid_a)
-                rhs = _PairSide(right, b, y, valid_b)
-                for src, dst in ((lhs, rhs), (rhs, lhs)):
-                    option = cls._replica_move(src, dst, target, owners, copies, loads, risks)
-                    if option is not None and option[0] > best[0]:
-                        best = (option[0], src.rank, dst.rank, *option[1:])
-            score, u, v, i, j, k = best
-            if score <= 1e-14 * max(1.0, peak):
-                # Keep both ranks available, but never try the same pair twice in a pass.
+            move = cls._best_exchange(
+                pair_side(left, right), pair_side(right, left), target, owners, copies, loads, risks, peak
+            )
+            if move.gain <= 1e-14 * max(1.0, peak):
+                # Reject only this pair. Both ranks can try other partners.
                 distances[left, right] = distances[right, left] = -np.inf
                 continue
             distances[[left, right], :] = distances[:, [left, right]] = -np.inf
-            removed, incoming = current[u, k], current[v, j]
-            put(u, k, v, j)
-            if i >= 0:
-                put(v, j, u, i)
+            removed, incoming = move.apply(current, plan, blocked, budget, owners)
             moved = True
-            if not redirect:
-                # Neither rank will be scored again, and other loads are unchanged.
+            if owners is None:
+                # A swap leaves every unpaired rank's load unchanged.
                 continue
-            owners[u, removed] = False
-            owners[u, incoming] = True
-            if i >= 0:
-                owners[v, incoming] = False
-                owners[v, current[u, i]] = True
-            if i != k:
-                added = incoming if i < 0 else current[u, i]
+            src, dst = move.src, move.dst
+            if move.send_slot != move.retire_slot:
+                added = incoming if move.send_slot < 0 else current[src, move.send_slot]
                 copies[removed] -= 1
                 copies[added] += 1
                 unit[removed] = traces[removed] / copies[removed]
                 unit[added] = traces[added] / copies[added]
                 loads = unit[target].sum(axis=1)
                 risks = cls._rank_risk(loads)
-                # Other holders of the retired or split expert can belong to
-                # unpaired ranks. Refresh their priorities, keeping used pairs masked.
-                distances = np.where(np.isfinite(distances), pair_distances(), -np.inf)
+                # Other holders may still be waiting for a partner.
+                # Refresh their priorities without reviving masked pairs.
+                updated = cls._pair_distances(loads)
+                distances = np.where(np.isfinite(distances), updated, -np.inf)
                 redirected = True
             else:
-                loads[u] += unit[incoming] - unit[removed]
-                loads[v] += unit[removed] - unit[incoming]
-                risks[[u, v]] = cls._rank_risk(loads[[u, v]])
+                loads[src] += unit[incoming] - unit[removed]
+                loads[dst] += unit[removed] - unit[incoming]
+                risks[[src, dst]] = cls._rank_risk(loads[[src, dst]])
         return moved, redirected
 
     @classmethod
@@ -1637,7 +1729,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         node_ids: np.ndarray,
         config: StairConfig,
     ) -> Iterator[PlacementPlan]:
-        """Grow feasible prefixes of disjoint exchanges, retaining a swap-only alternative."""
+        """Yield a snapshot after each successful pass.
+
+        With extra copies, also try a single swap-only pass from the original placement.
+        """
         ranks, width = current.shape
         copies = cls.placement_replica_counts(current, values.shape[1])
         traces = cls._risk_traces(values, counts, config.z_score)
@@ -1647,15 +1742,18 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if cross_limit >= 0:
             _, node_ids, sizes = np.unique(node_ids, return_inverse=True, return_counts=True)
             # Each pair uses one rank on either side of a node boundary per pass.
-            if cross_limit >= limit * np.minimum(sizes, ranks - sizes).max():
+            max_pairs = np.minimum(sizes, ranks - sizes).max()
+            if cross_limit >= limit * max_pairs:
                 cross_limit = -1
-        for redirect in (False, True) if has_extras else (False,):
+        modes = (False, True) if has_extras else (False,)
+        for redirect in modes:
             budget = _CrossNodeBudget(node_ids, cross_limit) if cross_limit >= 0 else None
             replicas = copies.copy()
             plan = PlacementPlan(current.copy(), *np.indices(current.shape))
             blocked = np.zeros((ranks, len(copies)), dtype=bool)
             blocked[plan.source_rank_ids, current] = True
-            for depth in range(1 if has_extras and not redirect else limit):
+            passes = 1 if has_extras and not redirect else limit
+            for depth in range(passes):
                 moved, redirected = cls._exchange_pairs(current, plan, traces, replicas, blocked, redirect, budget)
                 if not moved:
                     break

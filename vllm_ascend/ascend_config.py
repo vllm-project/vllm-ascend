@@ -234,12 +234,8 @@ class AscendFusionConfig:
 class StairConfig:
     """Advanced tuning for the MRv2 STAIR policy.
 
-    Balance is the reciprocal of the mean max-to-average rank-load ratio.
-    A positive rank transfer limit below the number of slots per rank
-    selects incremental exchanges on any topology. Both incremental
-    exchanges and global placement use the risk quantile to score
-    absolute rank loads. Replica search controls and LPT backtracking
-    apply only to global placement.
+    Covariance-aware risk and hysteresis are mandatory policy behavior. Balance
+    is the reciprocal of the mean max-to-average rank-load ratio.
 
     Attributes:
         load_window_bins: Maximum chronological bins used to compress the
