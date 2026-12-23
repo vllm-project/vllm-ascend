@@ -4,6 +4,7 @@
 """Huginn decode graphs share weights, input buffers and per-layer KV pages."""
 
 from dataclasses import dataclass, replace
+from typing import cast
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
@@ -19,6 +20,8 @@ class HuginnDescriptor(BatchExecutionDescriptor):
 
 
 class HuginnGraphManager(ModelAclGraphManager):
+    _capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]]
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         config = self.vllm_config.model_config.hf_config
@@ -26,11 +29,11 @@ class HuginnGraphManager(ModelAclGraphManager):
         spec = getattr(self.vllm_config, "speculative_config", None)
         self.loopmax = is_loopmax(spec)
         self.serial_loopmax = self.loopmax and not use_batch_invariant_verification()
-        self.loopmax_graph_width = spec.num_speculative_tokens + 1 if self.loopmax else 0
+        self.loopmax_graph_width = spec.num_speculative_tokens + 1 if spec is not None and self.loopmax else 0
         self.loopmax_padding_limit = (
             self.loopmax_graph_width if self.loopmax_graph_width > MAX_DRAFT_TOKENS + 1 else BLOCK_SIZE
         )
-        self.variants = {}
+        self.variants: dict[tuple[int, BatchExecutionDescriptor], HuginnDescriptor] = {}
         shapes = self._capture_descs.get(CUDAGraphMode.FULL)
         if not shapes or self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
             return
@@ -56,7 +59,8 @@ class HuginnGraphManager(ModelAclGraphManager):
             return super().capture(model, model_state, *args, **kwargs)
         original = self._capture_descs
         # vLLM samples only the largest graphs during memory profiling.
-        descs = original[CUDAGraphMode.FULL]
+        # With variants enabled, __init__ replaces every FULL descriptor.
+        descs = cast(list[HuginnDescriptor], original[CUDAGraphMode.FULL])
         if self.serial_loopmax:
             descs = [desc for desc in descs if desc.num_tokens == 1]
         descs = descs[: self._max_full_descs_to_capture]

@@ -4,6 +4,7 @@
 """LoopMax proposals on top of MRV2's native target verification."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from math import ceil
 from pathlib import Path
@@ -501,7 +502,11 @@ class LoopMaxSpeculator(BaseSpeculator):
         assert model is not None and model.initial_states is not None
         layers = model.transformer
         rotation = model.rotation(positions)
-        weights = self.draft_weights if draft else [None] * 8
+        weights: Sequence[RavenAttention | None]
+        if draft:
+            weights = self.draft_weights
+        else:
+            weights = [None] * 8
         # Pass the optional kernel only through proposal calls. These blocks
         # share weights with the full-depth verifier.
         rms_ops = self.proposal_rms_ops
@@ -780,6 +785,7 @@ class LoopMaxSpeculator(BaseSpeculator):
                 if temperature is None:
                     rows, next_anchor, extend = shallow_extension(ids, shallow, stops, MIN_MATCH)
                 elif top_p is None:
+                    assert seed is not None
                     rows = positions.new_full((), BLOCK_SIZE)
                     extend = self._sampled_extension(draft, draft_output, shallow, positions, temperature, seed)
                     next_anchor = self._draw(shallow[-1:], positions[-1:] + 1, temperature, seed ^ SHALLOW_ANCHOR_SALT)

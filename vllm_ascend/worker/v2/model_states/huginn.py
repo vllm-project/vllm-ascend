@@ -78,7 +78,7 @@ class HuginnModelState(AscendModelState):
         if not self.overrides:
             return inputs
         # Use the final runner order, including all rows of each prefill chunk.
-        spans = {}
+        spans: dict[int, list[tuple[int, int]]] = {}
         for i, req_id in enumerate(input_batch.req_ids):
             depth = self.overrides.get(req_id, self.config.mean_recurrence)
             start, end = input_batch.query_start_loc_np[i : i + 2]

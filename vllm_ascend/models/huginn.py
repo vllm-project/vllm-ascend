@@ -41,6 +41,9 @@ from .huginn_c220 import (
 from .huginn_config import HuginnConfig
 
 Attend = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+FusedQKVRope = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+]
 HUGINN_QKV_ROPE_MAX_ROWS = 3072
 HUGINN_RMS_NORM_MAX_ROWS = 3072
 
@@ -57,7 +60,7 @@ def _init_truncated_latents(state: torch.Tensor, std: float, generator: torch.Ge
 
 class RavenRMSNorm(nn.Module):
     ops = None
-    fused_rms_norm = None
+    fused_rms_norm: Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None, float], torch.Tensor] | None = None
 
     def __init__(self, config: HuginnConfig):
         super().__init__()
@@ -97,10 +100,10 @@ class RavenRMSNorm(nn.Module):
 
 
 class RavenAttention(nn.Module):
-    ops = None
+    ops: torch._ops._OpNamespace | None = None
     loopmax_qkv_ops = None
     loopmax_attn_out_ops = None
-    fused_qkv_rope = None
+    fused_qkv_rope: FusedQKVRope | None = None
 
     def __init__(self, config: HuginnConfig):
         super().__init__()
@@ -128,7 +131,7 @@ class RavenAttention(nn.Module):
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache_attention: Attend, rotary=None
     ) -> torch.Tensor:
         qkv = project(self.ops, self.Wqkv, x, "qkv", loopmax_ops=self.loopmax_qkv_ops)
-        if rotary is not None and dense_bf16(qkv, self.qk_bias):
+        if rotary is not None and self.ops is not None and self.qk_bias is not None and dense_bf16(qkv, self.qk_bias):
             q, k = self.ops.rotary(qkv, self.qk_bias, *rotary)
             v = qkv[:, self.q_dim + self.kv_dim :].contiguous()
         elif (
@@ -157,7 +160,7 @@ class RavenMLP(nn.Module):
     ops = None
     loopmax_gate_up_ops = None
     loopmax_mlp_down_ops = None
-    fused_swiglu = None
+    fused_swiglu: Callable[[torch.Tensor], torch.Tensor] | None = None
 
     def __init__(self, config: HuginnConfig):
         super().__init__()
@@ -287,7 +290,7 @@ class RavenForCausalLM(nn.Module):
         self.loopmax_attn_out_ops = None
         self.loopmax_adapter_ops = None
         self.loopmax_vocab_ops = None
-        self.fused_qkv_rope = None
+        self.fused_qkv_rope: FusedQKVRope | None = None
         batch_invariant_910b3 = (
             self.loopmax
             and config.hidden_size == 5280
