@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-Next cache groups and source-compatible physical pool layout.
+"""GLM-Next cache groups and unified single-backing physical pool layout.
 
 The main MLA cache and compressed indexer cache share scheduler block IDs,
 while compressor tail and every KDA/Mamba group allocate IDs independently.
-Physical storage uses standard unpacked KV cache descriptors with two page-size
-classes: main MLA/KDA pages and compressed-indexer/tail pages.
+Physical storage places shared-slot KV cache descriptors within one backing
+allocation using two page-size classes: main MLA/KDA pages and
+compressed-indexer/tail pages.
 """
 
 from dataclasses import dataclass, replace
@@ -115,6 +116,25 @@ def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> dict[
         max(spec.page_size_bytes for spec in main_candidates),
         max(_unpadded_page_size(spec) for spec in main_candidates),
     )
+    packed_main_specs = [spec for spec in main_specs if getattr(spec, "uses_packed_sfa_main_cache", False)]
+    if packed_main_specs:
+        from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+        # CANN PA_BSND kernels require each kernel block's leading stride to be
+        # an integer multiple of the packed token width (e.g. 528 bytes for C8).
+        packed_main_alignments = []
+        for spec in packed_main_specs:
+            supported = AscendSFABackend.get_supported_kernel_block_sizes(spec)
+            kernel_block_size = max(
+                (size for size in supported if size > 0 and spec.num_states % size == 0),
+                default=spec.num_states,
+            )
+            packed_main_alignments.append(
+                (spec.num_states // kernel_block_size) * spec.head_size * get_dtype_size(spec.dtype)
+            )
+        if packed_main_alignments:
+            main_alignment = lcm(*packed_main_alignments)
+            main_page_size = (main_page_size + main_alignment - 1) // main_alignment * main_alignment
     small_candidates = (*indexer_specs, *tail_specs)
     small_page_size = max(
         max(spec.page_size_bytes for spec in small_candidates),
@@ -136,7 +156,12 @@ def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> dict[
     aligned: dict[str, KVCacheSpec] = {}
     for name, spec in kv_cache_spec.items():
         if _is_glm5_next_main_spec(spec) or isinstance(spec, MambaSpec):
-            aligned[name] = replace(spec, page_size_padded=main_page_size)
+            is_ascend_mla = isinstance(spec, AscendMLAAttentionSpec)
+            if is_ascend_mla:
+                # NoPE shares slots with KDA and advances by the physical page stride.
+                aligned[name] = replace(spec, page_size_padded=main_page_size, contiguous_cache_components=False)
+            else:
+                aligned[name] = replace(spec, page_size_padded=main_page_size)
         elif _is_glm5_next_indexer_spec(spec) or _is_glm5_next_tail_spec(spec):
             aligned[name] = replace(spec, page_size_padded=small_page_size)
         else:
@@ -328,7 +353,9 @@ def _group_glm5_next_mamba_layer_names(
 
     layer_is_mamba: dict[int, bool] = {}
     mamba_name_by_index: dict[int, str] = {}
-    for name in kv_cache_spec:
+    for name, spec in kv_cache_spec.items():
+        if name not in mamba_specs and not _is_glm5_next_spec(spec):
+            continue
         try:
             layer_idx = extract_layer_index(name)
         except ValueError as exc:
@@ -420,62 +447,83 @@ def get_glm5_next_kv_cache_config(
     groups: list[KVCacheGroupSpec],
     num_blocks: int,
 ) -> KVCacheConfig:
-    """Describe one standard unpacked tensor per physical cache slot."""
+    """Describe physical cache slots within one shared backing allocation."""
 
     layout = _get_glm5_next_cache_layout(groups)
     if layout is None:
         raise ValueError("Expected GLM-Next cache groups.")
 
+    backing_size = get_glm5_next_pool_bytes_per_block(groups) * num_blocks
+    main_slot_bytes = layout.main_page_size * num_blocks
+    small_slot_bytes = layout.small_page_size * num_blocks
     tensors: list[KVCacheTensor] = []
 
-    def make_tensor(size: int, layer_names: list[str], page_size: int) -> KVCacheTensor:
-        return KVCacheTensor(
-            size=size,
-            layers=layer_names,
-            offset=0,
-            layer_stride=0,
-            block_stride=page_size,
-        )
-
-    # Layers in independent scheduler groups can reuse the same physical slot
-    # because their block IDs are allocated independently. A standard unpacked
-    # descriptor lets the existing model-runner allocator create one backing
-    # tensor per slot without a model-specific allocation path.
-    for slot in range(layout.main_slot_count):
-        shared_by: list[str] = []
-        if slot < len(layout.mla_names):
-            shared_by.append(layout.mla_names[slot])
-        for group in layout.mamba_groups:
-            if slot < len(group.layer_names):
-                shared_by.append(group.layer_names[slot])
+    # Emit one homogeneous KVCacheTensor per scheduler group with positive
+    # layer_stride = num_blocks * block_stride (matching upstream LBNHC).
+    # Independent groups overlay the same slot base offset because their block
+    # IDs are allocated disjointly from the single global BlockPool.
+    if layout.mla_names:
         tensors.append(
-            make_tensor(
-                layout.main_page_size * num_blocks,
-                shared_by,
-                layout.main_page_size,
+            KVCacheTensor(
+                size=backing_size,
+                layers=list(layout.mla_names),
+                offset=0,
+                layer_stride=main_slot_bytes,
+                block_stride=layout.main_page_size,
             )
         )
-
-    for group in layout.draft_groups:
-        page_size = group.kv_cache_spec.page_size_bytes
-        for layer_name in group.layer_names:
+    for group in layout.mamba_groups:
+        if group.layer_names:
             tensors.append(
-                make_tensor(
-                    page_size * num_blocks,
-                    [layer_name],
-                    page_size,
+                KVCacheTensor(
+                    size=backing_size,
+                    layers=list(group.layer_names),
+                    offset=0,
+                    layer_stride=main_slot_bytes,
+                    block_stride=layout.main_page_size,
                 )
             )
 
-    for indexer_name, tail_name in zip(layout.indexer_names, layout.tail_names):
+    offset = layout.main_slot_count * main_slot_bytes
+    for group in layout.draft_groups:
+        if not group.layer_names:
+            continue
+        page_size = group.kv_cache_spec.page_size_bytes
+        layer_stride = page_size * num_blocks
         tensors.append(
-            make_tensor(
-                layout.small_page_size * num_blocks,
-                [indexer_name, tail_name],
-                layout.small_page_size,
+            KVCacheTensor(
+                size=backing_size,
+                layers=list(group.layer_names),
+                offset=offset,
+                layer_stride=layer_stride,
+                block_stride=page_size,
             )
         )
+        offset += len(group.layer_names) * layer_stride
 
+    if layout.indexer_names:
+        tensors.append(
+            KVCacheTensor(
+                size=backing_size,
+                layers=list(layout.indexer_names),
+                offset=offset,
+                layer_stride=small_slot_bytes,
+                block_stride=layout.small_page_size,
+            )
+        )
+    if layout.tail_names:
+        tensors.append(
+            KVCacheTensor(
+                size=backing_size,
+                layers=list(layout.tail_names),
+                offset=offset,
+                layer_stride=small_slot_bytes,
+                block_stride=layout.small_page_size,
+            )
+        )
+    offset += layout.small_slot_count * small_slot_bytes
+
+    assert offset == backing_size
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,

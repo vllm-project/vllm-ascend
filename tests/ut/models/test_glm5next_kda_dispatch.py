@@ -8,18 +8,17 @@ import pytest
 import torch
 
 import vllm_ascend.models.glm5next.kda as model_kda
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
-def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, needs_output_buffer):
-    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+def test_projection_tp_uses_live_metadata(monkeypatch, needs_output_buffer):
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
+    layer.pcp_size = 1
     layer.prefix = "projection_tp"
     layer._needs_output_buffer = needs_output_buffer
     layer.local_num_heads, layer.head_dim = 1, 4
-    context = SimpleNamespace(attn_metadata=None, no_compile_layers={layer.prefix: layer})
+    context = SimpleNamespace(attn_metadata=None)
     seen = []
 
     def project(owner, hidden):
@@ -45,21 +44,20 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
 
     layer.projection_tp = SimpleNamespace(project=project)
     layer._forward_core, layer.o_norm, layer.o_proj = core, norm, output_projection
+    layer._forward = Mock(wraps=layer._forward)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
-    name = "glm5next_kda_forward_with_output" if needs_output_buffer else "glm5next_kda_forward"
-    library = torch.library.Library("vllm", "IMPL", "CPU")
     hidden = torch.arange(8, dtype=torch.float32).view(2, 4)
-    try:
-        # CPU-platform runs already register the kernel when importing KDA.
-        if not torch._C._dispatch_has_kernel_for_dispatch_key(f"vllm::{name}", "CPU"):
-            library.impl(name, getattr(model_kda, name))
-        with torch.inference_mode():
-            compiled = torch.compile(layer, backend="eager", fullgraph=True)
-            torch.testing.assert_close(compiled(hidden, torch.arange(2)), torch.zeros_like(hidden))
-            context.attn_metadata = {"live": True}
-            torch.testing.assert_close(compiled(hidden, torch.arange(2)), hidden * 6)
-    finally:
-        library._destroy()
+    with torch.inference_mode():
+        output = layer(hidden, torch.arange(2))
+        torch.testing.assert_close(output, torch.zeros_like(hidden))
+        assert layer._forward.call_args.args[1] is (output if needs_output_buffer else None)
+        context.attn_metadata = {"live": True}
+        if needs_output_buffer:
+            # Replay runs only the eager segment with the original input and output buffers.
+            layer._forward(*layer._forward.call_args.args)
+        else:
+            output = layer(hidden, torch.arange(2))
+        torch.testing.assert_close(output, hidden * 6)
     assert seen == [
         (stage, metadata) for metadata in (None, {"live": True}) for stage in ("projection", "core", "norm", "output")
     ]
@@ -114,8 +112,6 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
     # Set by __init__ from the CUDA graph mode, which this fixture skips.
-    # True dispatches to the mutable op writing a graph-owned buffer, False to
-    # the variant returning its own output.
     layer._needs_output_buffer = needs_output_buffer
     layer.projection_tp = None
     layer.is_pcp_decode_sharded = decode_sharded and pcp_size > 1
@@ -131,7 +127,6 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     layer.in_proj_qkvbfg_a = project
     layer.f_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
-    # The gated norm runs directly inside the unified custom op.
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
     if pcp_projection:
@@ -182,7 +177,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     monkeypatch.setattr(
         model_kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"layer": metadata}, no_compile_layers={"layer": layer}),
+        lambda: SimpleNamespace(attn_metadata={"layer": metadata}),
     )
     gathered = torch.tensor(gathered_rows, dtype=torch.float32)[:, None].expand(-1, 2).clone()
     pcp_group = SimpleNamespace(
@@ -194,13 +189,19 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     layer.pcp_size = pcp_group.world_size
     layer.pcp_rank = pcp_group.rank_in_group
 
-    # Both KDA custom ops are registered against the NPU dispatch key, so a CPU
-    # runner cannot dispatch them. Call their implementations directly instead.
-    monkeypatch.setattr(torch.ops.vllm, "glm5next_kda_forward_with_output", model_kda.glm5next_kda_forward_with_output)
-    monkeypatch.setattr(torch.ops.vllm, "glm5next_kda_forward", model_kda.glm5next_kda_forward)
-
     local_input = gathered[pcp_rank * 4 : (pcp_rank + 1) * 4]
+    layer._forward_core = Mock(wraps=layer._forward_core)
+    layer._forward = Mock(wraps=layer._forward)
     output = layer(local_input, torch.arange(4))
+
+    if pcp_size == 1:
+        layer._forward.assert_not_called()
+        layer._forward_core.assert_called_once()
+        # The identity norm and projection return a view of the core buffer without a final copy.
+        assert output.data_ptr() == layer._forward_core.call_args.args[3].data_ptr()
+    else:
+        layer._forward_core.assert_called_once()
+        layer._forward.assert_called_once()
 
     assert seen == (list(range(len(restore))) if gathers_pcp else local_input[:, 0].tolist())
     expected = mapping[pcp_rank * 4 : (pcp_rank + 1) * 4] if gathers_pcp else local_input[:, 0].tolist()
@@ -289,26 +290,33 @@ def test_cache_spec_allocates_one_checkpoint_and_compact_records(recover):
     )
     layer.cache_config = cache
     config = SimpleNamespace(cache_config=cache, num_speculative_tokens=5, num_spec_tokens_for_verification=5)
-    if vllm_version_is("0.34.0"):
-        spec = layer.get_kv_cache_spec(config)
-        assert spec.num_speculative_blocks == (0 if recover else 5)
-    else:
-        allocation = layer.get_kv_cache_config(config)
-        spec = allocation.spec
-        assert allocation.manager_config.params.num_speculative_blocks == (0 if recover else 5)
+    allocation = layer.get_kv_cache_config(config)
+    spec = allocation.spec
+    assert allocation.manager_config.params.num_speculative_blocks == (0 if recover else 5)
     assert spec.shapes[1] == (2, 128, 128)
     assert len(spec.shapes) == len(spec.dtypes) == 2
     assert spec.dtypes == (torch.bfloat16, torch.float32)
 
 
 @pytest.mark.parametrize(
-    ("speculative", "spec_only", "recover"),
-    [(False, False, False), (True, False, False), (True, True, False), (True, False, True), (True, True, True)],
+    "mode,spec_only",
+    [
+        ("plain", False),
+        ("fixed", False),
+        ("fixed", True),
+        ("adaptive", False),
+        ("adaptive", True),
+        ("recover", False),
+        ("recover", True),
+        ("adaptive_recover", False),
+        ("adaptive_recover", True),
+    ],
 )
 @pytest.mark.parametrize("dim_first", [False, True])
-def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
-    monkeypatch, speculative, spec_only, dim_first, recover
-):
+def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch, mode, spec_only, dim_first):
+    speculative = mode != "plain"
+    recover = mode in ("recover", "adaptive_recover")
+    adaptive = mode in ("adaptive", "adaptive_recover")
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
@@ -316,13 +324,14 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     layer.head_dim = layer.local_projection_size = 128
     layer.kda_lower_bound = -4.0
     layer.use_recoverssm = recover
-    layer.num_spec = 1
-    state_shape = (8, 384, 6) if dim_first else (8, 6, 384)
+    layer.num_spec = 5 if adaptive else 1
+    history = 3 + layer.num_spec
+    state_shape = (8, 384, history) if dim_first else (8, history, 384)
     layer.kv_cache = (torch.zeros(state_shape, dtype=torch.bfloat16), torch.zeros(8, 1, 128, 128))
     layer.recoverssm_records = (
         SimpleNamespace(
-            correction=torch.zeros(1, 1, 2, 128),
-            key_gate=torch.zeros(1, 1, 2, 256, dtype=torch.bfloat16),
+            correction=torch.zeros(1, 1, layer.num_spec + 1, 128),
+            key_gate=torch.zeros(1, 1, layer.num_spec + 1, 256, dtype=torch.bfloat16),
             decay_cache=None,
             normalized_key_cache=None,
             chunked_workspace=None,
@@ -362,16 +371,18 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         non_spec_prefill_metadata=SimpleNamespace(chunk=object()),
     )
     if speculative:
+        # RecoverSSM has already compacted the accepted prefix into one checkpoint.
+        state_slots = 1 if recover else layer.num_spec + 1
         values.update(
             has_initial_state=torch.tensor([False]),
             non_spec_query_start_loc=torch.tensor([0, 3]),
             non_spec_state_indices_tensor=torch.tensor([5]),
-            spec_sequence_masks=torch.tensor([True, False]),
+            spec_sequence_masks=None if recover else torch.tensor([True, False]),
             spec_query_start_loc=torch.tensor([0, 2]),
-            spec_state_indices_tensor=torch.tensor([[2, 3]]),
+            spec_state_indices_tensor=torch.tensor([[2, 3, 4, 6, 7, 1][:state_slots]]),
             spec_token_indx=torch.tensor([0, 1]),
             non_spec_token_indx=torch.tensor([2, 3, 4]),
-            num_accepted_tokens=torch.tensor([1]),
+            num_accepted_tokens=torch.tensor([5 if adaptive and not recover else 1]),
             num_spec_decodes=1,
             num_decodes=0,
             num_decode_tokens=0,
@@ -379,7 +390,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     if spec_only:
         values.update(num_prefills=0, non_spec_token_indx=None)
         if recover:
-            values.update(spec_sequence_masks=None, spec_token_indx=None)
+            values.update(spec_token_indx=None)
     for name, value in values.items():
         setattr(metadata, name, value)
     prefill_conv = SimpleNamespace(
@@ -389,13 +400,16 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     )
     metadata.non_spec_prefill_metadata.causal_conv1d = prefill_conv
     if speculative:
+        spec_indices = metadata.spec_state_indices_tensor
         metadata.spec_decode_metadata = SimpleNamespace(
+            use_upstream_conv=adaptive,
+            use_upstream_recurrent=adaptive and not recover,
             spec_causal_conv1d=SimpleNamespace(
                 query_start_loc=metadata.spec_query_start_loc,
-                cache_indices=metadata.spec_state_indices_tensor,
+                cache_indices=spec_indices[:, 0] if recover else spec_indices,
                 num_accepted_tokens=metadata.num_accepted_tokens,
                 output_buffer=torch.zeros(tokens + 1, 384, dtype=torch.bfloat16),
-            )
+            ),
         )
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata}))
     events: list[object] = []
@@ -408,7 +422,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         # This UT checks model dispatch and layout; the NPU tests exercise the
         # non-contiguous state's device-side gather/scatter and original alias.
         assert state.data_ptr() == layer.kv_cache[0].data_ptr()
-        assert state.shape == (8, 6, 384)
+        assert state.shape == (8, history, 384)
         return conv_entry(x, weight, state.contiguous(), *args, **kwargs)
 
     monkeypatch.setattr(model_kda, "causal_conv1d", cpu_conv_entry)
@@ -418,7 +432,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         assert "save" not in events
         conv_calls.append(kwargs["run_mode"])
         state = kwargs["conv_state"]
-        assert state.shape == (8, 6, 384)
+        assert state.shape == (8, history, 384)
         assert weight.shape == (4, 384)
         assert weight.dtype == x.dtype == state.dtype == torch.bfloat16
         expected_weight = torch.arange(1, 4, dtype=torch.bfloat16).repeat_interleave(128).expand(4, 384)
@@ -430,7 +444,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
             assert kwargs["num_accepted_tokens_opt"] is None
         else:
             spec_conv = metadata.spec_decode_metadata.spec_causal_conv1d
-            torch.testing.assert_close(kwargs["cache_indices_opt"], spec_conv.cache_indices[:, 0])
+            torch.testing.assert_close(kwargs["cache_indices_opt"], metadata.spec_state_indices_tensor[:, 0])
             assert kwargs["cache_indices_opt"].is_contiguous()
             assert kwargs["num_accepted_tokens_opt"] is spec_conv.num_accepted_tokens
             assert kwargs["initial_state_mode_opt"] is None
@@ -462,19 +476,27 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
             num_accepted_tokens_opt=kwargs["num_accepted_tokens"],
         )
 
+    def varlen_update(x, conv_state, weight, **kwargs):
+        assert adaptive
+        assert kwargs["max_query_len"] == 6  # The current query has only two tokens.
+        assert kwargs["query_start_loc"] is metadata.spec_query_start_loc
+        return fla_update(x, conv_state, weight, **kwargs)
+
     monkeypatch.setattr(
         "vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_fn",
         fla_fn,
     )
     monkeypatch.setattr(
         "vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_update",
-        fla_update,
+        fla_update if not adaptive else Mock(side_effect=AssertionError("unexpected fixed-width convolution")),
     )
+    monkeypatch.setattr("vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_update_varlen", varlen_update)
     calls: list[str] = []
 
     def recurrent(q, k, v, gate, beta, state, starts, indices, *args, **kwargs):
         events.append("state_write")
         calls.append("recurrent")
+        assert kwargs.get("use_upstream_recurrent", False) is adaptive
         assert kwargs.get("output_buffer") is None
         assert q.shape[1] == (2 if speculative else 1)
         torch.testing.assert_close(starts, torch.tensor([0, q.shape[1]]))
@@ -483,7 +505,10 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         assert state is layer.kv_cache[1]
         expected_indices = metadata.spec_state_indices_tensor if speculative else metadata.non_spec_state_indices_tensor
         assert indices is expected_indices
-        state_slots = indices[: starts.numel() - 1].reshape(-1)
+        if adaptive:
+            assert args[-1] is metadata.num_accepted_tokens
+            assert indices[0, args[-1][0] - 1] == 7
+        state_slots = indices[0, : q.shape[1]] if speculative else indices[: starts.numel() - 1]
         state.index_fill_(0, state_slots, 2.0)
         return q * 2
 
@@ -503,7 +528,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
 
     def verify(q, k, v, gate, beta, a_log, bias, bound, state, correction, kg, starts, indices, capacity, **kwargs):
         assert correction is layer.recoverssm_records.correction and kg is layer.recoverssm_records.key_gate
-        assert capacity == 2 and a_log.shape == (1,)
+        assert capacity == layer.num_spec + 1 and a_log.shape == (1,)
         torch.testing.assert_close(indices, metadata.spec_state_indices_tensor[:, 0])
         assert state is layer.kv_cache[1]
         assert q.shape[1] == 2
@@ -533,7 +558,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     expected_state = torch.zeros_like(layer.kv_cache[1])
     if not recover:
         recurrent_slots = (
-            metadata.spec_state_indices_tensor.reshape(-1)
+            metadata.spec_state_indices_tensor[0, :recurrent_tokens]
             if speculative
             else metadata.non_spec_state_indices_tensor[: metadata.num_decodes]
         )

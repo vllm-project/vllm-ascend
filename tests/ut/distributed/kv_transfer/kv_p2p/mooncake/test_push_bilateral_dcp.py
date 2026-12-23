@@ -3,8 +3,10 @@
 
 import ctypes
 import threading
+from concurrent.futures import Executor, Future
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -18,6 +20,23 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import Mooncak
 from .test_push_dcp import configure, metadata
 
 worker = test_push_sending.worker
+
+
+class _InlineExecutor(Executor):
+    def submit(self, fn, /, *args, **kwargs):
+        future: Future[Any] = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+
+@pytest.fixture
+def inline_push_executor(monkeypatch):
+    # The byte-layout matrix uses synchronous CPU copies and mock notifications.
+    # Test real thread scheduling separately in the delayed-source case below.
+    monkeypatch.setattr(push_worker, "ThreadPoolExecutor", lambda **_: _InlineExecutor())
 
 
 @pytest.mark.parametrize("tp", [2, 4])
@@ -244,14 +263,14 @@ def _run_bilateral_chunks_case(
             assert list(target) == expected
         previous = end
     assert len(writes) == len(set(writes)), "Replicas/chunks must not overwrite the same D byte twice"
-    # Concurrent Mock calls can lose call_count increments; inspect the recorded
-    # destinations instead, checking that every D rank is notified exactly once.
+    # Check that every D rank is notified exactly once.
     for sender in senders:
         assert sorted(call.args[0]["consumer_rank"] for call in sender._send_done.call_args_list) == [
             [0, pcp, tp] for pcp in range(d_pcp) for tp in range(d_tp)
         ]
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "cache_kind",
     ["mla", "p_replicated", "d_replicated", "both_replicated", "p_unsharded", "d_unsharded", "both_unsharded"],
@@ -278,6 +297,7 @@ def test_bilateral_cache_kind_copies_each_token_once(worker, monkeypatch, produc
     )
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_dcp,d_dcp,p_tp,d_tp,p_pcp,d_pcp",
     [
@@ -320,6 +340,7 @@ def test_bilateral_topology_copies_each_token_once(
     )
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_interleave,d_interleave,p_scale,d_scale",
     [
@@ -370,14 +391,12 @@ _MAMBA_BASE_TOPOLOGY = (4, 4, 2, 8, 2, 2)
 
 def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, mamba_type, replicated):
     """DCP must neither drop TP state shards nor apply attention token stripes."""
-    backends = SimpleNamespace(MAMBA1="MAMBA1", MAMBA2="MAMBA2", GDN_ATTN="GDN_ATTN")
+    backends = SimpleNamespace(MAMBA2="MAMBA2", GDN_ATTN="GDN_ATTN")
     monkeypatch.setattr(base_worker, "MambaAttentionBackendEnum", backends)
-    if mamba_type == "MAMBA1":
-        monkeypatch.setattr(base_worker, "vllm_version_is", lambda version: version == "0.34.0")
     monkeypatch.setattr(
         base_worker, "torch", SimpleNamespace(tensor=lambda *args, **kwargs: SimpleNamespace(element_size=lambda: 1))
     )
-    widths = {"MAMBA1": (16,), "MAMBA2": (16, 8, 8), "GDN_ATTN": (8, 8, 16)}[mamba_type]
+    widths = {"MAMBA2": (16, 8, 8), "GDN_ATTN": (8, 8, 16)}[mamba_type]
 
     def shard(tp, rank):
         # Build each TP shard from global projection/state bytes independently
@@ -483,13 +502,15 @@ def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_
     assert all(call.args[1] is None for sender in senders for call in sender._send_done.call_args_list)
 
 
-@pytest.mark.parametrize("mamba_type", ["MAMBA1", "MAMBA2", "GDN_ATTN"])
+@pytest.mark.usefixtures("inline_push_executor")
+@pytest.mark.parametrize("mamba_type", ["MAMBA2", "GDN_ATTN"])
 @pytest.mark.parametrize("replicated", [False, True])
 def test_mamba_types_preserve_tp_state_bytes(worker, monkeypatch, producers, mamba_type, replicated):
     p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp = _MAMBA_BASE_TOPOLOGY
     _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, mamba_type, replicated)
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_tp,d_tp,p_dcp,d_dcp,p_pcp,d_pcp",
     _MAMBA_TOPOLOGIES,

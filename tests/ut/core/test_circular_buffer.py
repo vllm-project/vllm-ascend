@@ -16,7 +16,6 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, is_prefix_cacheable
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
-from vllm_ascend.utils import vllm_version_is
 
 
 def ring_spec():
@@ -32,7 +31,7 @@ def ring_spec():
 def test_ring_lifetime_reuse_and_external_tokens():
     pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=32)
     spec = ring_spec()
-    layout = spec if vllm_version_is("0.34.0") else KVCacheGroupSpec(["ring"], spec)
+    layout = KVCacheGroupSpec(["ring"], spec)
     manager = CircularBufferManager(
         layout,
         pool,
@@ -62,12 +61,12 @@ def test_ring_lifetime_reuse_and_external_tokens():
     # vLLM main moved the prefix-block query up to ``KVCacheManager`` and
     # dropped it from single-type managers, so check the ring's own view.
     assert manager.get_num_skipped_tokens(65536) == 0
-    manager.free("a")  # Finish or preempt, then resume under a new allocation.
-    manager.free("b")
+    pool.free_blocks(manager.pop_blocks_for_free("a"))  # Finish or preempt, then resume under a new allocation.
+    pool.free_blocks(manager.pop_blocks_for_free("b"))
     assert pool.get_num_free_blocks() == free
     manager.allocate_external_computed_blocks("a", 0, 65536)
     assert len(manager.req_to_blocks["a"]) == 1
-    manager.free("a")
+    pool.free_blocks(manager.pop_blocks_for_free("a"))
     assert pool.get_num_free_blocks() == free
 
 
@@ -89,9 +88,6 @@ def test_scratch_groups_do_not_reduce_prefix_hits_or_truncation():
     coordinator = AscendHybridKVCacheCoordinator.__new__(AscendHybridKVCacheCoordinator)
     coordinator.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
     coordinator.single_type_managers = (SimpleNamespace(), SimpleNamespace())
-    coordinator.eagle_group_ids = set()
-    coordinator.drop_eagle_group_ids = set()
-    coordinator.skips_eagle_block_drop = False
     coordinator.dcp_world_size = 1
     coordinator.scheduler_block_size = 128
     coordinator.verify_and_split_kv_cache_groups()
