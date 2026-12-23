@@ -1341,11 +1341,19 @@ def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> 
     return bool(hook(layer_spec)) if callable(hook) else bool(hook)
 
 
+def _uses_upstream_cache_view(backend: Any, layer_spec: KVCacheSpec) -> bool:
+    return (
+        isinstance(layer_spec, CircularBufferSpec)
+        or is_hidden_state_cache_spec(layer_spec)
+        or getattr(backend, "uses_upstream_cache_view", False)
+    )
+
+
 def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:
     return (
         hasattr(backend, "get_runtime_shapes_and_dtypes")
-        or isinstance(layer_spec, (MambaSpec, CircularBufferSpec))
-        or is_hidden_state_cache_spec(layer_spec)
+        or isinstance(layer_spec, MambaSpec)
+        or _uses_upstream_cache_view(backend, layer_spec)
     )
 
 
@@ -1427,11 +1435,7 @@ def create_kv_cache_runtime_views(
                 cache_shapes = tuple((num_blocks, *shape) for shape in layer_spec.shapes)
                 dtypes = layer_spec.dtypes
                 uses_contiguous = False
-            elif (
-                isinstance(layer_spec, CircularBufferSpec)
-                or is_hidden_state_cache_spec(layer_spec)
-                or getattr(backend, "uses_upstream_cache_view", False)
-            ):
+            elif _uses_upstream_cache_view(backend, layer_spec):
                 # Upstream single-tensor specs without an Ascend hook (e.g.
                 # extract_hidden_states and generic circular buffers) use
                 # upstream's [B, H, N, D] views directly. Narrow descriptor to
@@ -1626,6 +1630,9 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "kimi_linear",
     "qwen3_5_text",
     "qwen3_5_moe_text",
+    "step5",
+    "step5_mtp",
+    "step5_vl",
 )
 
 
