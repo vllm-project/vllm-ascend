@@ -26,6 +26,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
+from vllm_ascend.quantization.weight_reload import check_layerwise_checkpoint_reload
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -130,11 +131,21 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self._packed_importer = NPUPackedBufferImporter()
+        self._missing_checkpoint_weights: list[str] = []
 
     def start_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import start_reload
 
         start_reload(self.model)
+
+    def update_weights(self, update_info: dict[str, Any]) -> None:
+        try:
+            with check_layerwise_checkpoint_reload(self._missing_checkpoint_weights, final=False):
+                super().update_weights(update_info)
+        except BaseException:
+            # The worker ends a failed update without calling finish_weight_update.
+            self._packed_importer.close()
+            raise
 
     def finish_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import finish_reload
@@ -143,7 +154,8 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
             kwargs = {}
             if not vllm_version_is("0.35.0"):
                 kwargs["allow_partial"] = self.config.allow_partial_updates
-            finish_reload(self.model, self.model_config, self.device, **kwargs)
+            with check_layerwise_checkpoint_reload(self._missing_checkpoint_weights):
+                finish_reload(self.model, self.model_config, self.device, **kwargs)
         finally:
             self._packed_importer.close()
 
