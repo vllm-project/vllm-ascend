@@ -597,36 +597,6 @@ strategy_overrides:
       tp:
         ascend_910b: 2
 presets:
-  ascend_910b_core_python:
-    label: A2 core checkpoints (Python)
-    hardware: ascend_910b
-    variants:
-    - default
-    - fp8
-    - gptq_int4
-    default: true
-    select:
-      frontend: python
-  ascend_910c_core_python:
-    label: A3 core checkpoints (Python)
-    hardware: ascend_910c
-    variants:
-    - default
-    - fp8
-    - gptq_int4
-    default: true
-    select:
-      frontend: python
-  ascend_950dt_core_python:
-    label: 950DT core checkpoints (Python)
-    hardware: ascend_950dt
-    variants:
-    - default
-    - fp8
-    - gptq_int4
-    default: true
-    select:
-      frontend: python
   ascend_a2_w8a8_mp:
     label: A2 W8A8 MP (two nodes)
     hardware: ascend_910b
@@ -893,6 +863,10 @@ presets:
     - bfloat16
     roles:
       prefill:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - {}
         nodes: 1
@@ -932,6 +906,10 @@ presets:
               decode:
                 pp_size: null
       decode:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         instances:
         - {}
         nodes: 1
@@ -1695,6 +1673,10 @@ presets:
           python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     roles:
       prefill:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: tep
         tp: 8
@@ -1755,6 +1737,10 @@ presets:
           local_dp: 1
           http_port: 30060
       decode:
+        remove_env:
+        - VLLM_DEEP_GEMM_WARMUP
+        - VLLM_USE_DEEP_GEMM
+        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: dep
         tp: 2
@@ -2108,7 +2094,7 @@ guide_sections:
 
     ## Ascend deployment
 
-    The container and Python frontend also apply to explicit core checkpoint
+    The container also applies to explicit core checkpoint
     links. Only the listed ModelScope examples have tutorial launch settings.
 
     Use the [v0.34.0rc tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html)
