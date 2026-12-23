@@ -1738,9 +1738,9 @@ guide_sections:
 
     #### What the page selects on Ascend
 
-    The Variant row also lists NVFP4, FP8 and BF16 from the shared recipe. To follow this
-    guide, select the default for your hardware above or one of the listed W4A8 or
-    W4A8-MXFP alternatives. Keep Frontend set to Python.
+    The Variant row also lists NVFP4, FP8 and BF16 from the shared recipe.
+    To reproduce the presets, use W4A8 on A2, W4A8C8 on A3 and W4A8C8-MXFP
+    on 950DT. Keep Frontend set to Python.
 
     For two-node A2 W4A8, set Nodes to one per pool. The preset selects Ascend Router
     under PD Router and Mooncake (Ascend) under PD Connector (`MooncakeConnectorV2`).

@@ -47,19 +47,31 @@ const { recipe, errors } = overlayMerge.applyOverlay(core, overlay,
   { ctx: overlayMerge.resolveScope({ brands: ["Huawei"] }, taxonomy), source: "vllm-ascend" });
 assert.deepEqual(errors, []);
 
-test("Ascend presets are valid and the original W4A8 variants retain their hardware scope", () => {
+test("Ascend presets pass renderer validation", () => {
   assert.deepEqual(recipes.validatePresets(recipe, taxonomy, Object.keys(strategies), [],
     strategies.pd_cluster?.connectors || {}), []);
-  assert.deepEqual(recipe.variants.ascend_w4a8.supported_hardware, ["ascend_910b", "ascend_910c"]);
-  assert.deepEqual(recipe.variants.ascend_a5_w4a8_mxfp.supported_hardware, ["ascend_950dt"]);
 });
 
-// Let the builder select each hardware default, including the two C8 variants.
-for (const [hardware, variant, preset] of [
-  ["ascend_910b", "ascend_w4a8", "ascend_a2_w4a8_pd"],
-  ["ascend_910c", "ascend_w4a8c8", "ascend_910c_pd"],
-  ["ascend_950dt", "ascend_a5_w4a8c8_mxfp", "ascend_950dt_pd"],
+// Check the documented defaults in both strategies without requiring
+// alternative checkpoints that may no longer be available.
+for (const [hardware, variant, single, tp, preset] of [
+  ["ascend_910b", "ascend_w4a8", "a2_single_node", 8, "ascend_a2_w4a8_pd"],
+  ["ascend_910c", "ascend_w4a8c8", "a3_single_node", 8, "ascend_910c_pd"],
+  ["ascend_950dt", "ascend_a5_w4a8c8_mxfp", "a5_single_node", 4, "ascend_950dt_pd"],
 ]) {
+  test(`${hardware} single-node defaults to ${variant} at TP${tp}`, () => {
+    const query = new URLSearchParams({ hardware, strategy: "single_node_tp" });
+    const { selection, rendering: result } = rendering.resolveSelection(recipe, query, strategies, taxonomy);
+    assert.ok(recipe.variants[variant].supported_hardware.includes(hardware));
+    assert.equal(selection.hardware, hardware);
+    assert.equal(selection.variant, variant);
+    assert.equal(selection.frontend, "python");
+    assert.equal(result.preset, single);
+    const i = result.argv.indexOf("--tensor-parallel-size");
+    assert.ok(i >= 0);
+    assert.equal(result.argv[i + 1], String(tp));
+  });
+
   test(`${hardware} PD defaults to ${variant} with Ascend Router and MooncakeConnectorV2`, () => {
     const query = new URLSearchParams({ hardware, strategy: "pd_cluster" });
     const { selection, rendering: result } = rendering.resolveSelection(recipe, query, strategies, taxonomy);
@@ -90,6 +102,7 @@ for (const [hardware, variant, preset] of [
 test("the Ascend guide distinguishes shared controls from the A2 preset", () => {
   const guide = recipe.guide.replace(/\s+/g, " ");
   assert.match(guide, /Variant.*NVFP4, FP8 and BF16/);
+  assert.match(guide, /W4A8 on A2, W4A8C8 on A3 and W4A8C8-MXFP on 950DT/);
   assert.match(guide, /Frontend.*Python/);
   assert.match(guide, /A2 W4A8.*Nodes.*one per pool/);
   assert.match(guide, /Ascend Router.*PD Router.*Mooncake \(Ascend\).*PD Connector.*MooncakeConnectorV2/);
