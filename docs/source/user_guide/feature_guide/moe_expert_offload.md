@@ -135,6 +135,7 @@ for DSpark router requirements and mixed-batch behavior.
 | `num_device_experts` | int | `null` | When enabled | `top_k <= num_device_experts < num_experts` | Resident NPU slots per routed layer. |
 | `protected_positions` | int | `null` | Pool only | `1` to `num_speculative_tokens + 1` | Leading positions that contribute their full TopK, including the anchor. |
 | `suffix_experts` | int | `null` | Pool only | `0` to `top_k` | Candidates contributed by each remaining position. |
+| `resident_substitution` | bool | `false` | Optional | `true` or `false` | Serve a routed expert that is not resident with a similarly scored resident one and skip its transfer. **Lossy.** Requires `enabled`. |
 
 Set both pool parameters together. Omit both or set both to `null` to preserve
 native routing. Setting `suffix_experts` to zero still enables the pool when
