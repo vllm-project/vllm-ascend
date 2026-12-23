@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import msgspec
+import numpy as np
 import pytest
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again
@@ -15,6 +16,8 @@ from zmq.sugar.context import Context
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
+
+from .helpers import make_circular_spec, make_full_spec, make_metadata_groups
 
 
 @pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
@@ -330,3 +333,79 @@ def test_uncertain_metaserver_failure_waits_for_all_writes(worker, done_queued):
     send(worker, dict(first, producer_rank=[0, 0, 1]))
     result = finish(worker)
     assert result.finished_recving == result.failed_recving == {"d-request"}
+
+
+def test_push_build_attention_transfer_arrays_coalesces_packed_components() -> None:
+    lens = [512, 512, 32, 32]
+    stride = sum(lens)
+    offsets = [0, 512, 1024, 1056]
+    shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker.transfer_metadata = SimpleNamespace(
+        kv_caches_base_addr=[[10000 + off for off in offsets]],
+        block_strides=[[stride] * 4],
+        block_lens=[lens],
+        block_shapes=[shapes],
+    )
+    pp = SimpleNamespace(
+        block_strides=[[stride] * 4],
+        block_lens=[lens],
+        block_shapes=[shapes],
+    )
+    remote_worker = SimpleNamespace(kv_caches_base_addr=[[20000 + off for off in offsets]])
+    req = push_worker.LayerTransferRequest(
+        "d-req",
+        np.array([1, 2], dtype=np.uint64),
+        np.array([4, 5], dtype=np.uint64),
+        0,
+        32,
+    )
+    spec = make_full_spec(block_size=16, num_kv_heads=2)
+
+    remote_meta = make_metadata_groups()
+
+    # All 2 heads transferred: 4 packed components merge into 1 span and coalesce 2 contiguous blocks.
+    equal_batch = push_worker.LayerTransferBatch(
+        layer_name="layer.0",
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote_meta,
+        requests=(req,),
+        event=None,
+        partition=(0, 0, 2),
+    )
+    src, dst, lengths = worker._build_attention_transfer_arrays(equal_batch, 0, 0, pp, remote_worker, spec)
+    assert src.tolist() == [10000 + stride]
+    assert dst.tolist() == [20000 + 4 * stride]
+    assert lengths.tolist() == [2 * stride]
+
+    # Whole-block specs (MLA / circular) keep their existing per-entry path untouched.
+    whole_batch = push_worker.LayerTransferBatch(
+        layer_name="layer.0",
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote_meta,
+        requests=(req,),
+        event=None,
+        partition=(0, 0, 1),
+    )
+    src_w, dst_w, lengths_w = worker._build_attention_transfer_arrays(
+        whole_batch, 0, 0, pp, remote_worker, make_circular_spec(block_size=16)
+    )
+    assert len(lengths_w) == 8
+    assert lengths_w.tolist() == [512, 512, 512, 512, 32, 32, 32, 32]
+    assert src_w[0] == 10000 + stride
+    assert dst_w[0] == 20000 + 4 * stride
+
+    # Unequal-TP (1 of 2 heads): must stay per-component and slice head 1 only.
+    unequal_batch = push_worker.LayerTransferBatch(
+        layer_name="layer.0",
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote_meta,
+        requests=(req,),
+        event=None,
+        partition=(1, 1, 1),
+    )
+    src_u, dst_u, lengths_u = worker._build_attention_transfer_arrays(unequal_batch, 0, 0, pp, remote_worker, spec)
+    assert len(lengths_u) == 8
+    assert lengths_u.tolist() == [256, 256, 256, 256, 16, 16, 16, 16]
+    assert src_u[0] == 10000 + 256 + stride
+    assert dst_u[0] == 20000 + 256 + 4 * stride

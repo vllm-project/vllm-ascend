@@ -47,6 +47,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     SizedDict,
     align_swa_blocks,
+    coalesce_adjacent_page_components,
     ensure_zmq_recv,
     ensure_zmq_send,
     get_spec_dcp_rank,
@@ -899,21 +900,32 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         for req in batch.requests:
             if len(req.local_block_ids) != len(req.remote_block_ids):
                 raise ValueError("P/D block counts differ")
+        component_spans: list[tuple[int, int, int, int, int]] = []
+        full_block = not whole and local_offset == 0 and remote_offset == 0
         for cache_index, (local_addr, remote_addr) in enumerate(
             zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
         ):
             local_len = local.block_lens[local_index][cache_index]
             remote_len = pp.block_lens[remote_index][cache_index]
             if not whole:
-                local_len //= local.block_shapes[local_index][cache_index][0]
-                remote_len //= pp.block_shapes[remote_index][cache_index][0]
+                local_heads = local.block_shapes[local_index][cache_index][0]
+                remote_heads = pp.block_shapes[remote_index][cache_index][0]
+                full_block = full_block and heads == local_heads == remote_heads
+                local_len //= local_heads
+                remote_len //= remote_heads
             if local_len != remote_len:
                 raise ValueError("P/D cache slice lengths differ")
-            src_base = np.uint64(local_addr + local_offset * local_len)
-            dst_base = np.uint64(remote_addr + remote_offset * remote_len)
+            src_addr = local_addr + local_offset * local_len
+            dst_addr = remote_addr + remote_offset * remote_len
             local_stride = local.block_strides[local_index][cache_index]
             remote_stride = pp.block_strides[remote_index][cache_index]
             length = local_len * heads
+            component_spans.append((src_addr, dst_addr, local_stride, remote_stride, length))
+        if full_block:
+            component_spans = coalesce_adjacent_page_components(component_spans)
+        for src_addr, dst_addr, local_stride, remote_stride, length in component_spans:
+            src_base = np.uint64(src_addr)
+            dst_base = np.uint64(dst_addr)
             for req in batch.requests:
                 if req.local_block_ids.size:
                     local_offsets, remote_offsets, lengths = req.get_byte_ranges(local_stride, remote_stride, length)
