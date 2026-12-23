@@ -1,0 +1,8 @@
+pr: 27827
+entries:
+  - category: performance
+    text: >-
+      Model Runner V2 users can opt into static kernel preparation during graph warmup
+      with ascend_compilation_config.static_kernel_compile_during_warmup.
+      This keeps the npugraph_ex FX backend and collects static kernel operators across
+      the model forward, targeting repeated static compilation in PIECEWISE graphs.
