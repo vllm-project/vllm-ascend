@@ -82,20 +82,21 @@ class SplitVisitCache(dict):
         super().__init__()
         self.state = state
         self.attention = owner.kv_cache if md is not None else None
+        self.attention_prefix = None
         if md is None:
             return
         if owner.impl.use_bnsd_kv_cache:
             # Keep token-major views so reads and writes use the same slot arithmetic.
             self.attention = tuple(tensor.transpose(1, 2) for tensor in self.attention)
-        key, value = self.attention
+        key = self.attention[0]
         self.kv_indices = indices(md.slot_mapping, key.shape[1])
         self.conv_indices = indices(conv_md.slot_mapping, state.cache_block_size)
         if offset:
             window = owner.sliding_window
             first = max(0, offset - window + 1) if window is not None else 0
-            blocks, offsets = read_indices(md.block_tables, key.shape[1], first)
-            for name, tensor in (("key", key), ("value", value)):
-                self[name] = tensor[blocks, offsets]
+            self.attention_prefix = (md.block_tables, read_indices, first)
+            if prefix is None:
+                self.load_attention_prefix()
 
             taps = state.sliding_window - 1
             count = min(offset, taps)
@@ -108,6 +109,14 @@ class SplitVisitCache(dict):
                 for name, (begin, width) in zip(STREAMS, state.stream_ranges, strict=True):
                     rows = previous[..., begin : begin + width].flatten(1)
                     self[name] = rows if count == taps else F.pad(rows, (0, 0, taps - count, 0))
+
+    def load_attention_prefix(self):
+        if self.attention_prefix is not None:
+            table, read_indices, first = self.attention_prefix
+            key, value = self.attention
+            blocks, offsets = read_indices(table, key.shape[1], first)
+            self["key"] = key[blocks, offsets]
+            self["value"] = value[blocks, offsets]
 
     def write_kv(self, k, v):
         if self.attention is not None:

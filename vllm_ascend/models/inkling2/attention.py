@@ -71,6 +71,7 @@ class AscendInkling2Attention(nn.Module):
             attended = torch.empty_like(q, dtype=torch.float32)
             self._attend_batch(cache, q, k, v, r, projection, sink, attended)
         else:
+            cache.write_kv(k, v)
             attended = self._attend_cached(cache, q, k, v, r, projection, sink, offset)
         gated = attended.reshape(len(xq), -1) * project(xq, "gate_attn").float().sigmoid()
         return tensor_model_parallel_all_reduce(project(gated.bfloat16(), "wo_ud"))
@@ -78,13 +79,16 @@ class AscendInkling2Attention(nn.Module):
     @eager_break_during_capture
     def _attend_batch(self, batch, q, k, v, r, projection, sink, out):
         out.zero_()
+        # A request can hit a prefix page another request fills in this step.
+        for rows, _, cache in batch.caches:
+            cache.write_kv(k[rows], v[rows])
         for rows, offset, cache in batch.caches:
+            cache.load_attention_prefix()
             out[rows].copy_(
                 self._attend_cached(cache, q[rows], k[rows], v[rows], r[rows], projection, sink[rows], offset)
             )
 
     def _attend_cached(self, cache, q, k, v, r, projection, sink, offset):
-        cache.write_kv(k, v)
         if "key" in cache:
             k = torch.cat((cache["key"], k))
             v = torch.cat((cache["value"], v))

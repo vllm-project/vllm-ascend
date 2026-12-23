@@ -92,3 +92,50 @@ class TestInkling2(unittest.TestCase):
             _refresh_requests(("kv",), requests, indices)
             self.assertEqual(indices.tolist(), [[0, 5, 4], [1, 0, 5], [2, 1, 0], [0, 0, 0]])
             self.assertEqual([request[2] for request in requests], [3])
+
+    def test_piecewise_attention_writes_shared_prefix_before_reading(self):
+        from vllm.forward_context import override_forward_context
+
+        from vllm_ascend.models.inkling2.loop import _refresh_requests
+
+        cfg = {"num_attention_heads": 1, "num_key_value_heads": 1}
+        with patch.object(attention, "get_tp_group", return_value=SimpleNamespace(world_size=1)):
+            layer = attention.AscendInkling2Attention(cfg, is_local=False)
+        for order in ([0, 1], [1, 0]):
+            with self.subTest(order=order):
+                key = torch.zeros(2, 1, 1, 1)
+                value = torch.full_like(key, -30)
+                owner = SimpleNamespace(
+                    layer_name="kv",
+                    kv_cache=(key, value),
+                    impl=SimpleNamespace(use_bnsd_kv_cache=False),
+                    sliding_window=None,
+                )
+                state = SimpleNamespace(
+                    prefix="conv",
+                    kv_cache=torch.zeros(2, 1, 1, 4),
+                    cache_block_size=1,
+                    sliding_window=2,
+                    num_kv_heads=1,
+                )
+                slots = torch.tensor(order)
+                # Request 0 fills block 0, and request 1 uses it as its prefix.
+                tables = torch.tensor([[0, 0], [0, 1]])[order]
+                md = SimpleNamespace(
+                    block_tables=tables,
+                    slot_mapping=slots,
+                    actual_seq_lengths_q=[1, 2],
+                    seq_lens_list=[i + 1 for i in order],
+                    num_actual_tokens=2,
+                )
+                conv_md = sconv.ConvMetadata(block_table=tables.clone(), slot_mapping=slots.clone())
+                requests = []
+                indices = torch.empty(2, 2, dtype=torch.long)
+                with override_forward_context(SimpleNamespace(attn_metadata={"kv": md, "conv": conv_md})):
+                    _refresh_requests(("kv", "conv"), requests, indices)
+                    batch = sconv.GraphVisitCache(owner, state, requests, indices)
+                    q = torch.zeros(2, 1, 1)
+                    v = torch.tensor([6.0, 9.0])[order].view_as(q)
+                    out = torch.empty_like(q)
+                    layer._attend_batch(batch, q, q, v, q, torch.zeros(1, 1), q.squeeze(-1), out)
+                torch.testing.assert_close(out.flatten(), torch.tensor([3.0, 5.0])[order])
