@@ -1,0 +1,4 @@
+pr: 27886
+entries:
+  - category: performance
+    text: Improved batched prefill throughput for GLM-5.3 with INT8 KV on A3 by balancing sparse attention work across PCP ranks when multiple long prompts share a step.
