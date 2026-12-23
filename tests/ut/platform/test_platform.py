@@ -43,10 +43,10 @@ from vllm_ascend.feature_validation import (
     _validate_target_dcp_config,
 )
 from vllm_ascend.models.config import (
-    _validate_model_config,
     _normalize_mistral_large4_kv_cache_dtype,
     _validate_deepseek_v4_tp_config,
     _validate_indexer_pp_config,
+    _validate_model_config,
     validate_model_config,
 )
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
