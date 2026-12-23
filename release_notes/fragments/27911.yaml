@@ -10,3 +10,8 @@ entries:
       `enable_flashcomm1="yes"` or `"on"` under the same conditions as `true`.
       Setting `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` also works when the configuration
       contains `enable_flashcomm1="false"`.
+  - category: bugfix
+    text: >-
+      HY V4 Flash prefill with TP=4 now treats `enable_flashcomm1="false"` and
+      `"0"` as disabled when selecting Lightning Indexer sharding.
+      Setting `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` disables this sharding path.

@@ -5,7 +5,36 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_ascend.models.hy_v4_flash import attention
 from vllm_ascend.models.hy_v4_flash import native_model as model
+
+
+@pytest.mark.parametrize(
+    "tp,pp,pcp,sp,switch,env,expected",
+    [
+        (4, 1, 1, False, False, "0", True),
+        (4, 1, 1, False, "false", "0", True),
+        (4, 1, 1, False, "0", "0", True),
+        (4, 1, 1, False, True, "0", False),
+        (4, 1, 1, False, None, "1", False),
+        (4, 1, 1, True, False, "0", False),
+        (4, 1, 2, False, False, "0", False),
+        (2, 2, 1, True, True, "0", True),
+        (2, 2, 1, False, False, "0", False),
+    ],
+)
+def test_prefill_li_sharding(monkeypatch, tp, pp, pcp, sp, switch, env, expected):
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", env)
+    runtime = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp,
+            use_sequence_parallel_moe=sp,
+        ),
+        additional_config={} if switch is None else {"enable_flashcomm1": switch},
+    )
+    assert attention._supports_prefill_li_sharding(runtime) is expected
 
 
 @pytest.mark.parametrize("unsupported", ["graph", "decode", "speculative", "no_ihc"])

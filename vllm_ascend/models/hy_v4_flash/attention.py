@@ -28,6 +28,7 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.ascend_config import is_flashcomm1_requested
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -609,6 +610,20 @@ def _score_chunk(query_bf16, weights, pool_bf16, visible_len, stream):
     return group_ids.view(query_rows, BUDGET), used_k, offsets
 
 
+def _supports_prefill_li_sharding(vllm_config) -> bool:
+    """Check the parallel layout for sharding prefill Lightning Indexer queries."""
+    parallel = vllm_config.parallel_config
+    if parallel.prefill_context_parallel_size != 1:
+        return False
+    if parallel.tensor_parallel_size == 2:
+        return parallel.pipeline_parallel_size == 2 and parallel.use_sequence_parallel_moe
+    return (
+        parallel.tensor_parallel_size == 4
+        and not parallel.use_sequence_parallel_moe
+        and not is_flashcomm1_requested(vllm_config)
+    )
+
+
 def _prefill_query_shard(query_rows, first_visible, enabled, *, min_queries, ratio=RATIO):
     minimum_keys = (first_visible - 1) // ratio
     if not enabled or query_rows < min_queries or query_rows % SCORE_ROWS or minimum_keys < TP_SHARD_MIN_KEYS:
@@ -820,22 +835,11 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         is_a5 = get_ascend_device_type() is AscendDeviceType.A5
         use_a5_c8 = has_fused_ops and self.use_fp8_cache and is_a5
         parallel = vllm_config.parallel_config
-        tp2_pipeline_li = (
-            parallel.tensor_parallel_size == 2
-            and parallel.pipeline_parallel_size == 2
-            and parallel.use_sequence_parallel_moe
-        )
-        tp4_li = (
-            parallel.tensor_parallel_size == 4
-            and not parallel.use_sequence_parallel_moe
-            and not vllm_config.additional_config.get("enable_flashcomm1", False)
-        )
         self.shard_prefill_li = (
             self.use_cann_prefill
             and use_a5_c8
             and vllm_config.model_config.enforce_eager
-            and parallel.prefill_context_parallel_size == 1
-            and (tp2_pipeline_li or tp4_li)
+            and _supports_prefill_li_sharding(vllm_config)
         )
         self.fuse_c8_write = use_a5_c8
         self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)
