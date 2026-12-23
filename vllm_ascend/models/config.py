@@ -73,7 +73,7 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
 
 
 def _validate_model_config(model_config: ModelConfig) -> None:
-    # TODO: Replace model-specific hardware checks once each attention backend
+    # TODO(#20851): Replace model-specific hardware checks once each attention backend
     # can validate its own hardware requirements.
     is_mistral_large4 = model_config.architecture == "MistralLarge4ForCausalLM" or (
         model_config.architecture == "PixtralForConditionalGeneration"
