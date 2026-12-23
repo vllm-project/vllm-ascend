@@ -42,6 +42,7 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
+    from vllm_ascend.ascend_config import AscendConfig
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -227,6 +228,7 @@ class AscendPCPManager(PCPManager):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         global_input_buffers: AscendInputBuffers,
+        ascend_config: "AscendConfig | None" = None,
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
         self.vllm_config = vllm_config
@@ -270,7 +272,7 @@ class AscendPCPManager(PCPManager):
             decode_graph_eligible=decode_graph_eligible,
         )
 
-    def set_dispatch_batch_req_state(self, batch_state) -> None:
+    def set_dispatch_batch_req_state(self, batch_state, cost_context_lens: np.ndarray | None = None) -> None:
         """Keep dispatch classification in the runner's final request order.
 
         FlashMLA can reorder requests after PCP classification. Dispatch must
@@ -889,6 +891,33 @@ class AscendPCPDecodeBalanceManager(AscendPCPManager):
         self._decode_partition_plan = None
         self._decode_owner_ranks = None
 
+    def set_runner_state(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
+        global_input_buffers: AscendInputBuffers,
+        ascend_config: "AscendConfig | None" = None,
+    ) -> None:
+        super().set_runner_state(vllm_config, kv_cache_config, global_input_buffers, ascend_config)
+        if ascend_config is not None:
+            self.decode_balance_flatten_guard_tau = ascend_config.pcp_decode_balance_flatten_guard_tau
+
+    def set_dispatch_batch_req_state(
+        self, batch_state, cost_context_lens: np.ndarray | None = None
+    ) -> None:
+        # A failed step can leave a plan behind. Clear it before collecting the
+        # next step's state, then create a new plan from final CPU metadata.
+        self.clear_decode_partition_plan()
+        super().set_dispatch_batch_req_state(batch_state, cost_context_lens)
+        if batch_state is None or cost_context_lens is None:
+            return
+        self.prepare_decode_partition(
+            batch_state.req_ids,
+            batch_state.num_scheduled_tokens,
+            batch_state.is_prefilling_np,
+            cost_context_lens,
+        )
+
     def prepare_decode_partition(
         self,
         req_ids: list[str],
@@ -973,6 +1002,10 @@ class AscendPCPDecodeBalanceManager(AscendPCPManager):
             self.clear_decode_partition_plan()
             raise RuntimeError("PCP dispatch metadata changed after decode planning.")
         return plan.max_num_tokens
+
+    def get_global_graph_num_reqs(self, batch_desc: BatchExecutionDescriptor) -> int | None:
+        self.validate_decode_dispatch(batch_desc)
+        return super().get_global_graph_num_reqs(batch_desc)
 
     def _get_local_request_capacity(self, num_global_reqs: int) -> int:
         # At most two prefill segments or one decode row per global request.

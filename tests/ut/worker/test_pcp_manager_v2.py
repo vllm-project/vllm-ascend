@@ -572,6 +572,31 @@ def test_partition_batch_assigns_mla_short_prefill_as_sharded_decode(pcp_rank, e
     assert local_batch.attn_state == "global-decode-state"
 
 
+def test_decode_balance_manager_owns_runner_dispatch_hooks():
+    manager = AscendPCPDecodeBalanceManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
+    buffers = AscendInputBuffers(max_num_reqs=4, max_num_tokens=8, device=torch.device("cpu"))
+    ascend_config = SimpleNamespace(pcp_decode_balance_flatten_guard_tau=0.25)
+    manager.set_runner_state(_make_pcp_config(CUDAGraphMode.NONE), KVCacheConfig(0, [], []), buffers, ascend_config)
+    assert manager.decode_balance_flatten_guard_tau == 0.25
+
+    batch_state = SimpleNamespace(
+        req_ids=["decode-0", "decode-1"],
+        num_scheduled_tokens=np.array([1, 1], dtype=np.int32),
+        is_prefilling_np=np.array([False, False]),
+        prefill_runs_as_decode_np=None,
+    )
+    manager.set_dispatch_batch_req_state(batch_state, np.array([10, 20], dtype=np.int64))
+    assert manager._decode_partition_plan is not None
+
+    with patch.object(manager, "validate_decode_dispatch") as validate:
+        descriptor = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 2, 2, 1)
+        assert manager.get_global_graph_num_reqs(descriptor) is None
+        validate.assert_called_once_with(descriptor)
+
+    manager.set_dispatch_batch_req_state(None)
+    assert manager._decode_partition_plan is None
+
+
 @pytest.mark.parametrize("query_len", [1, 4])
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_len, graph_mode):
