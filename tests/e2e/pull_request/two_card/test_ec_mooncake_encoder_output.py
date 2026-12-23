@@ -271,7 +271,7 @@ def _common_server_args() -> list[str]:
     ]
 
 
-def _run_epd(baseline_outputs: dict[str, str]) -> None:
+def _run_epd(baseline_outputs: dict[str, str], encoder_graph: bool = False) -> None:
     encode_port = get_open_port()
     pd_port = get_open_port()
     reservation_port = get_open_port()
@@ -295,11 +295,26 @@ def _run_epd(baseline_outputs: dict[str, str]) -> None:
         "ec_connector_extra_config": {"mooncake_protocol": "ascend"},
     }
     common_args = _common_server_args()
+    encoder_args = list(common_args)
+    if encoder_graph:
+        encoder_args.remove("--enforce-eager")
+        encoder_args.extend(
+            [
+                "--compilation-config",
+                json.dumps(
+                    {
+                        "cudagraph_mm_encoder": True,
+                        "cudagraph_mode": "NONE",
+                        "encoder_cudagraph_token_budgets": [256, 1024, 2048],
+                    }
+                ),
+            ]
+        )
     server_args = [
         [
             "--port",
             str(encode_port),
-            *common_args,
+            *encoder_args,
             "--gpu-memory-utilization",
             "0.1",
             "--enable-request-id-headers",
@@ -325,6 +340,9 @@ def _run_epd(baseline_outputs: dict[str, str]) -> None:
             "MOONCAKE_EC_PROTOCOL": "ascend",
         },
     ):
+        assert _run_epd_requests(encode_port, pd_port, reservation_port) == baseline_outputs
+        # Repeat while the same E/PD processes remain alive, exercising later
+        # replays and transfers after the first concurrently published outputs.
         assert _run_epd_requests(encode_port, pd_port, reservation_port) == baseline_outputs
 
 
@@ -369,11 +387,13 @@ def baseline_outputs() -> dict[str, str]:
     deploy="epd",
     hardware="A3",
     quantization="BF16",
-    graph_mode="eager",
+    graph_mode="",
 )
 @wait_until_npu_memory_free()
+@pytest.mark.parametrize("encoder_graph", [False, True], ids=["eager", "encoder_acl_graph"])
 def test_mooncake_staging_matches_single_server(
     baseline_outputs: dict[str, str],
+    encoder_graph: bool,
 ) -> None:
     """Validate the production-shaped staging-first transfer path."""
-    _run_epd(baseline_outputs)
+    _run_epd(baseline_outputs, encoder_graph=encoder_graph)
