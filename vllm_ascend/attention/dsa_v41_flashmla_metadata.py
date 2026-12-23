@@ -5,6 +5,7 @@
 from math import prod
 
 import torch
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41AttentionMetadataBuilder,
@@ -180,6 +181,11 @@ class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
 
 
 class FlashMLASWABackend(DeepseekV41SWABackend):
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Core packs the mixed-size SWA, long KV and indexer pages within each block.
+        return (KVCacheLayout.BLHNC,)
+
     @staticmethod
     def get_builder_cls():
         return FlashMLASWAMetadataBuilder

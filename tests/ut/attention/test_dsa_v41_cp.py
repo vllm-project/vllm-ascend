@@ -455,7 +455,9 @@ def builders(monkeypatch):
             )
             if role
             else None,
-            speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
+            speculative_config=None
+            if decode_sharded
+            else SimpleNamespace(num_speculative_tokens=5, use_dspark=lambda: False),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
                 cudagraph_mode=CUDAGraphMode.NONE if decode_sharded else CUDAGraphMode.FULL_DECODE_ONLY,

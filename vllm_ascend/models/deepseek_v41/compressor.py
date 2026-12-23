@@ -13,7 +13,7 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
 )
 from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.cache_config import compressor_ring_rows, uses_a5_packed_cache
 
 
 class DeepseekV41Compressor(nn.Module):
@@ -45,7 +45,7 @@ class DeepseekV41Compressor(nn.Module):
                     vllm_config,
                     f"{prefix}.state_cache",
                     state_spec(
-                        block_size=STATE_RING_ROWS,
+                        block_size=compressor_ring_rows(vllm_config),
                         num_kv_heads=1,
                         head_size=2 * self.width,
                         dtype=torch.float32,

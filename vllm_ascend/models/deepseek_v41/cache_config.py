@@ -49,7 +49,7 @@ FLASHMLA_LONG_BYTES = 288
 
 # Single-head V4.1 caches in place_deepseek_v41_cache's layer-major pool are
 # byte-identical in LBNHC and LBHNC; keep LBNHC first as the default order.
-SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
+LAYER_MAJOR_LAYOUTS: tuple[KVCacheLayout, ...] = (
     KVCacheLayout.LBNHC,
     KVCacheLayout.LBHNC,
 )
@@ -58,6 +58,47 @@ SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
+
+
+def supports_v41_blhnc() -> bool:
+    """Both the packed indexer and the native INT8/FP16 indexer support strided pages."""
+    return uses_a5_packed_cache() or get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+
+
+def requests_v41_blhnc(use_flashmla: bool = False) -> bool:
+    """Select the spec geometry before engine-core negotiates the layout."""
+    if use_flashmla:
+        return uses_a5_packed_cache()
+    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "BLHNC" and supports_v41_blhnc()
+
+
+def compressor_ring_rows(config: VllmConfig) -> int:
+    """Keep the legacy pool unchanged. Match upstream C2 rollback on BLHNC."""
+    if not requests_v41_blhnc(config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
+        return STATE_RING_ROWS
+    # Keep the predecessor and the bonus token alongside the speculative rows.
+    rows_per_step = config.num_speculative_tokens + 2
+    return max(8, 1 << (rows_per_step - 1).bit_length())
+
+
+def validate_v41_layout(config: VllmConfig, *, use_flashmla: bool) -> bool:
+    """Validate the requested layout before constructing the attention layers."""
+    if not requests_v41_blhnc(use_flashmla):
+        return False
+    if config.cache_config.kv_cache_layout not in (None, "BLHNC"):
+        raise ValueError("V4.1 BLHNC pages conflict with the previously resolved cache layout.")
+    if config.kv_transfer_config is not None and not uses_a5_packed_cache():
+        raise ValueError("A3 V4.1 BLHNC requires a single-node BLHNC layout without KV transfer.")
+    parallel = config.parallel_config
+    if (
+        config.cache_config.block_size != 128
+        or config.attention_config.hisparse_config is not None
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+    ):
+        raise ValueError("V4.1 block-outermost requires main128, PP=PCP=DCP=1 and no HiSparse.")
+    return True
 
 
 def validate_topology(parallel: ParallelConfig) -> None:
@@ -80,11 +121,11 @@ def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
     # resolve_kv_cache_layout does not misclassify mixed dcp_sharded + mixed
     # page-size specs as a replicated draft requiring block-outermost layout.
     requested = config.cache_config.kv_cache_layout or vllm_envs.VLLM_KV_CACHE_LAYOUT
-    layout = SUPPORTED_KV_CACHE_LAYOUTS[0] if requested is None else _layout_from_name(requested)
-    if layout not in SUPPORTED_KV_CACHE_LAYOUTS:
+    layout = LAYER_MAJOR_LAYOUTS[0] if requested is None else _layout_from_name(requested)
+    if layout not in LAYER_MAJOR_LAYOUTS:
         raise ValueError(
             f"KV cache layout {requested!r} is not supported for DeepSeek V4.1 producer DCP; "
-            f"valid layouts: {[m.name for m in SUPPORTED_KV_CACHE_LAYOUTS]}."
+            f"valid layouts: {[m.name for m in LAYER_MAJOR_LAYOUTS]}."
         )
     if config.cache_config.kv_cache_layout is None:
         record_kv_cache_layout(config.cache_config, layout.name)
@@ -115,6 +156,8 @@ def make_swa_cache_spec(
         if use_flashmla:
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
+    if requests_v41_blhnc(use_flashmla):
+        block_size = 32
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -172,6 +215,9 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
+        # Placement advances by state width between equal-spec layers. Include
+        # the packed scale plane so the next layer cannot overwrite it.
+        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize,
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
     )

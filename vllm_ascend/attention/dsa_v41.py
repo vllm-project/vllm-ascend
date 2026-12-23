@@ -11,7 +11,7 @@ moving cache or scheduler knowledge back into the model.
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -54,8 +54,9 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    STATE_RING_ROWS,
-    SUPPORTED_KV_CACHE_LAYOUTS,
+    LAYER_MAJOR_LAYOUTS,
+    requests_v41_blhnc,
+    supports_v41_blhnc,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.rope_dsv4 import (
@@ -332,7 +333,7 @@ def scatter_cache_sk(
 ) -> None:
     """Store rows using builder-prepared coordinates and V4's Ascend op.
 
-    V4.1 cache planes can be views into a larger layer-outermost slot, so the
+    V4.1 cache planes can be views into a larger shared allocation, so the
     physical page stride is not necessarily the contiguous stride implied by
     the plane shape. ``npu_scatter_nd_update_sk`` preserves that stride and
     treats the builder's ``[-1, -1]`` coordinates as skipped rows, matching V4.
@@ -1028,7 +1029,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # Every proposed row is written to the C2 ring before rejection. Keep
         # the first accepted row available when the next step rolls back to it.
         # Wider blocks could overwrite that row even if only the anchor survives.
-        return min(max_decode_query_len(vllm_config), STATE_RING_ROWS)
+        max_query_len = max_decode_query_len(vllm_config)
+        if isinstance(kv_cache_spec, CircularBufferSpec):
+            return min(max_query_len, kv_cache_spec.block_size)
+        return max_query_len
 
     def __init__(
         self,
@@ -1078,8 +1082,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
-        spec = getattr(vllm_config, "speculative_config", None)
+        spec = vllm_config.speculative_config
         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
+        self._share_draft_window = self._cache_kind == "swa" and spec is not None and spec.use_dspark()
         if self._cache_kind == "swa":
             # Replay padding and query masking must use the same fixed window.
             spec_window = int(kv_cache_spec.sliding_window)
@@ -1170,9 +1175,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         )
 
     def build_for_drafting(self, common_attn_metadata, draft_index, **kwargs):
-        # DSpark issues one eager block per step. Group-local tables and slots
-        # remain independent; the builder owns the operator metadata buffers.
-        return self.build(0, common_attn_metadata)
+        return self.build(0, common_attn_metadata, **kwargs)
 
     def prepare_source_rope(self) -> None:
         """Validate and cache V4.1 source RoPE tables without async tasks.
@@ -1316,6 +1319,24 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self.common_v41_metadata = {} if shared is None else shared
         batch_shared = kwargs.get("common_v41_batch_metadata")
         self.common_v41_batch_metadata = self.common_v41_metadata if batch_shared is None else batch_shared
+        causal = getattr(common, "causal", True)
+        draft = causal is False and self._share_draft_window
+        if draft:
+            # Groups may have identical shapes but different request boundaries.
+            # Keep slot mappings and block tables in the physical group cache.
+            coordinates = (
+                "dspark_swa",
+                self._window_size,
+                self._dspark_num_query_per_req,
+                num_reqs,
+                num_actual_reqs,
+                common.num_actual_tokens,
+                num_input_tokens,
+                common.query_start_loc,
+                common.seq_lens,
+                common.positions,
+            )
+            self.common_v41_batch_metadata = self.common_v41_batch_metadata.setdefault(coordinates, {})
         # Classification alone depends on is_prefilling. Lengths, positions and
         # compression calculations remain shared when that field is overridden.
         counts_cache = (
@@ -1331,15 +1352,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             )
             counts_cache["request_counts"] = counts
         self._request_counts_metadata = counts
-        separate_smla = (
-            kwargs.get("v41_smla_override", False)
-            or getattr(common, "causal", True) is not True
-            or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache)
-            or kwargs.get("replay_start") is not None
-            or kwargs.get("ori_sparse_indices") is not None
-            or kwargs.get("num_query_heads") is not None
+        # Query overrides belong to one group. A5 causal replay plans are
+        # further partitioned by their visibility floor in _prepare_query_inputs.
+        replay = getattr(common, "replay_start", None) is not None
+        override = not kwargs.keys().isdisjoint(
+            ("replay_start", "replay_max_seq_len", "replay_seq_lens", "ori_sparse_indices", "num_query_heads")
         )
-        self.common_v41_smla_metadata = self.common_v41_metadata if separate_smla else self.common_v41_batch_metadata
+        share_plan = not override and (
+            (causal is True and (not replay or self._uses_a5_packed_cache)) or (draft and not replay)
+        )
+        self.common_v41_smla_metadata = self.common_v41_batch_metadata if share_plan else self.common_v41_metadata
         # Cache references are rebound for every build. Physical addressing is
         # group-local; compatible request coordinates span cache groups.
         if "batch" not in self.common_v41_batch_metadata:
@@ -1491,6 +1513,31 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self.common_v41_batch_metadata["rope"] = rope
             req.cos, req.sin = rope
 
+    def _build_draft_window(self, common, req: AscendDSAV41Metadata) -> tuple[torch.Tensor, torch.Tensor]:
+        indices, lengths = build_dspark_swa_indices(
+            common.block_table_tensor[: req.num_reqs],
+            self.vllm_config.speculative_config.num_speculative_tokens,
+            self._window_size,
+            req.storage_block_size,
+            common.query_start_loc[: req.num_reqs + 1],
+            req.seq_lens,
+            req.num_actual_tokens,
+            use_logical_indices=True,
+            num_query_per_req=self._dspark_num_query_per_req,
+        )
+        # Full draft graphs retain these addresses from capture. Rebuild
+        # the values in persistent buffers rather than returning temporary
+        # tensors whose capture-time contents never advance with decoding.
+        if self._dspark_swa_indices is None:
+            self._dspark_swa_indices = indices.new_empty((self._max_tokens, *indices.shape[1:]))
+            self._dspark_swa_lengths = lengths.new_empty((self._max_tokens, *lengths.shape[1:]))
+        indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
+        assert self._dspark_swa_lengths is not None
+        lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
+        indices_view.copy_(indices)
+        lengths_view.copy_(lengths)
+        return indices_view, lengths_view
+
     def _prepare_query_inputs(self, common, req: AscendDSAV41Metadata, **kwargs) -> int:
         window_size = self._window_size
         req.ori_sparse_indices = kwargs.get("ori_sparse_indices")
@@ -1517,33 +1564,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 ).view(req.num_reqs, blocks_per_req)
         noncausal = not bool(getattr(common, "causal", True))
         if noncausal and req.ori_sparse_indices is None:
-            req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
-                common.block_table_tensor[: req.num_reqs],
-                self.vllm_config.speculative_config.num_speculative_tokens,
-                window_size,
-                req.storage_block_size,
-                common.query_start_loc[: req.num_reqs + 1],
-                req.seq_lens,
-                req.num_actual_tokens,
-                use_logical_indices=True,
-                num_query_per_req=self._dspark_num_query_per_req,
-            )
-            # Full draft graphs retain these addresses from capture. Rebuild
-            # the values in persistent buffers rather than returning temporary
-            # tensors whose capture-time contents never advance with decoding.
-            if self._dspark_swa_indices is None:
-                self._dspark_swa_indices = req.ori_sparse_indices.new_empty(
-                    (self._max_tokens, *req.ori_sparse_indices.shape[1:])
-                )
-                self._dspark_swa_lengths = req.ori_topk_length.new_empty(
-                    (self._max_tokens, *req.ori_topk_length.shape[1:])
-                )
-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
-            assert self._dspark_swa_lengths is not None
-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
-            indices_view.copy_(req.ori_sparse_indices)
-            lengths_view.copy_(req.ori_topk_length)
-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
+            cache = self.common_v41_smla_metadata
+            window = cache.get("draft_window") if cache is not self.common_v41_metadata else None
+            if window is None:
+                window = self._build_draft_window(common, req)
+                if cache is not self.common_v41_metadata:
+                    cache["draft_window"] = window
+            req.ori_sparse_indices, req.ori_topk_length = window
         replay_start = getattr(common, "replay_start", None)
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":
@@ -2138,6 +2165,9 @@ def _get_v41_role_builder(role: str):
 class DeepseekV41CacheBackend(AttentionBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
+    # All V4.1 cache roles consume the physical block stride from the planner.
+    supports_block_outermost_views: ClassVar[bool] = True
+
     @staticmethod
     def get_name():
         return "ASCEND_DSA_V41_CACHE"
@@ -2170,7 +2200,9 @@ class DeepseekV41CacheBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return SUPPORTED_KV_CACHE_LAYOUTS
+        if supports_v41_blhnc():
+            return (*LAYER_MAJOR_LAYOUTS, KVCacheLayout.BLHNC)
+        return LAYER_MAJOR_LAYOUTS
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
@@ -2203,6 +2235,14 @@ class DeepseekV41StateBackend(_DeepseekV41RoleBackend):
 
 class DeepseekV41SWABackend(_DeepseekV41RoleBackend):
     metadata_role = "SWA"
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Native SWA uses layer-major pages unless BLHNC was requested before
+        # spec construction. In particular, producer DCP requires layer-major.
+        if requests_v41_blhnc():
+            return (KVCacheLayout.BLHNC,)
+        return LAYER_MAJOR_LAYOUTS
 
 
 class DeepseekV41AttentionBackend(_DeepseekV41RoleBackend):

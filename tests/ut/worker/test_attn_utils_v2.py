@@ -1377,6 +1377,49 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
     )
 
 
+@pytest.mark.parametrize(
+    "model_type,backend",
+    [
+        ("deepseek_v4", AscendDSASWABackend),
+        ("glm5_next", AscendSFABackend),
+        ("glm5_next_mtp", AscendSFABackend),
+        ("glm5_next_text", AscendSFABackend),
+        ("glm_moe_dsa", AscendSFABackend),
+        ("qwen3_5_text", AscendAttentionBackend),
+        ("qwen3_5_moe_text", AscendAttentionBackend),
+    ],
+)
+def test_block_outermost_keeps_existing_allocator_fallback(model_type, backend):
+    config = SimpleNamespace(
+        additional_config={}, model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
+    )
+    spec = _plain_full_attention_spec()
+    group = KVCacheGroup({"layer": spec}, FullAttentionManager.config(), spec.block_size)
+    plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
+    groups = [AttentionGroup(backend, ["layer"], spec, 0)]
+    assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, groups)
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, groups)
+
+
+def test_block_outermost_requires_every_backend_to_support_strided_views():
+    from vllm_ascend.attention.dsa_v41 import DeepseekV41AttentionBackend
+
+    config = SimpleNamespace(
+        additional_config={}, model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="deepseek_v41"))
+    )
+    spec = AscendMLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=512, dtype=torch.bfloat16, model_version="deepseek_v41"
+    )
+    group = KVCacheGroup({"a": spec, "b": spec}, FullAttentionManager.config(), spec.block_size)
+    plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
+    groups = [
+        AttentionGroup(DeepseekV41AttentionBackend, ["a"], spec, 0),
+        AttentionGroup(AscendMLABackend, ["b"], spec, 0),
+    ]
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, groups)
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, [])
+
+
 def test_kimi_uses_unified_cache_only_for_supported_placements():
     config = SimpleNamespace(
         additional_config={},

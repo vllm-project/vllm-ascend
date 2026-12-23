@@ -131,7 +131,9 @@ def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text_config),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens, max_num_seqs=requests),
-        speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=query_width),
+        speculative_config=SimpleNamespace(
+            method="dspark", num_speculative_tokens=query_width, use_dspark=lambda: True
+        ),
     )
     spec = AscendSlidingWindowMLASpec(
         block_size=page_size,

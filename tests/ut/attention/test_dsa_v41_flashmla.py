@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config import AttentionConfig, CUDAGraphMode
+from vllm.config import AttentionConfig, CacheConfig, CUDAGraphMode
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend import utils
@@ -222,7 +222,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
 
     vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(backend=backend),
-        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto", enable_prefix_caching=False),
+        cache_config=CacheConfig(block_size=128, enable_prefix_caching=False),
         model_config=SimpleNamespace(max_model_len=4096, architecture="DeepseekV41ForCausalLM", dtype=torch.bfloat16),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
@@ -321,6 +321,9 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     if pcp > 1 and dcp > 1 and role == "kv_producer":
         assert f"{prefix}.attn" not in context
         check_attention_cp_compatibility(vllm_config)
+    elif backend is not None:
+        assert f"{prefix}.attn" not in context
+        assert swa.block_size == 32
     else:
         assert context[f"{prefix}.attn"] is layer.dsa_attn.dsa_attn
     assert type(layer.v41_impl) is impl_cls
@@ -461,7 +464,8 @@ def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
         288,
         rows * 288,
     )
-    assert (swa.dtype, swa.head_size, swa.sliding_window) == (torch.uint8, 528, 128)
+    assert long.block_size == 128
+    assert (swa.dtype, swa.head_size, swa.sliding_window, swa.block_size) == (torch.uint8, 528, 128, 32)
 
 
 @pytest.fixture
@@ -589,6 +593,36 @@ def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch, flashmla_decode
     monkeypatch.setattr(dsa_v41_flashmla, "build_swa_rows", unexpected_mapping)
     impl._call_fused = fused
     assert impl._decode(SimpleNamespace(), q, torch.tensor([1, -1]), metadata, cache, None, None, None) == (q, None)
+
+
+@pytest.mark.parametrize(
+    "field,message",
+    [
+        ("hardware", "Ascend 950"),
+        ("tensor_parallel_size", "TP=1"),
+        ("use_sequence_parallel_moe", "TP=1"),
+        ("oproj_tensor_parallel_size", "TP=1"),
+        ("head_dim", "head size 512"),
+    ],
+)
+def test_flashmla_rejects_unsupported_kernel_config(monkeypatch, field, message):
+    parallel = SimpleNamespace(tensor_parallel_size=1, use_sequence_parallel_moe=False)
+    projection = SimpleNamespace(oproj_tensor_parallel_size=1)
+    config = SimpleNamespace(num_attention_heads=64, head_dim=512, qk_rope_head_dim=64)
+    monkeypatch.setattr(dsa_v41_flashmla, "uses_a5_packed_cache", lambda: field != "hardware")
+    monkeypatch.setattr(
+        dsa_v41_flashmla, "get_ascend_config", lambda: SimpleNamespace(finegrained_tp_config=projection)
+    )
+    if field == "oproj_tensor_parallel_size":
+        projection.oproj_tensor_parallel_size = 2
+    elif field == "head_dim":
+        config.head_dim = 256
+    elif field == "tensor_parallel_size":
+        parallel.tensor_parallel_size = 2
+    elif field == "use_sequence_parallel_moe":
+        parallel.use_sequence_parallel_moe = True
+    with pytest.raises(ValueError, match=message):
+        dsa_v41_flashmla.validate_flashmla_config(SimpleNamespace(parallel_config=parallel), config)
 
 
 def test_flashmla_prefill_workspace_covers_longest_request():

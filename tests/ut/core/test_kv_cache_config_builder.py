@@ -607,7 +607,9 @@ def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
     monkeypatch.setattr(builder_module, "group_layer_configs", ascend_mock)
     monkeypatch.setattr(builder_module, "_get_kimi_k3_dspark_mixed_kv_cache_groups", kimi_mock)
     inputs = builder_inputs(generic_specs())
-    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), inputs) is sentinel
+    runtime = make_runtime()
+    runtime.cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
+    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs) is sentinel
     ascend_mock.assert_called_once_with(inputs)
     kimi_mock.assert_not_called()
 

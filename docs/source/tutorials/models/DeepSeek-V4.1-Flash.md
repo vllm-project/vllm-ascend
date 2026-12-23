@@ -261,6 +261,17 @@ vLLM Ascend revision.
 
 ### 5.1 Single-Node Colocated Deployment {: #51-single-node-colocated-deployment }
 
+On A3 and Ascend 950, native MLA uses layer-major KV storage by default.
+To enable block-outermost storage, export `VLLM_KV_CACHE_LAYOUT=BLHNC`
+before launch and keep `--block-size 128`. vLLM plans 128-token main and
+indexer pages and 32-token sliding-window pages. The attention window
+remains 128 tokens. This layout requires `PP=PCP=DCP=1` and HiSparse
+disabled. On A3, it also requires KV transfer disabled.
+
+On Ascend 950, `--attention-backend FLASHMLA_MEGA_ATTN_DSV41` selects
+block-outermost storage automatically. FlashMLA additionally requires
+`TP=1` and sequence parallelism disabled.
+
 === "950DT products"
 
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`
