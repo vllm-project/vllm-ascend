@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 from copy import deepcopy
-from dataclasses import is_dataclass
+from dataclasses import is_dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -225,3 +225,84 @@ def test_fused_metadata_reuses_kernel_across_batch_counts(mode, graph_mode):
     assert len(compiled_kernels) == len(counts)
     assert compiled_kernels[0] is not None
     assert all(kernel is compiled_kernels[0] for kernel in compiled_kernels)
+
+
+@pytest.mark.parametrize("mode", ["align", "none"])
+def test_grouped_q6_replay_keeps_addresses_and_refreshes_live_rows(mode):
+    device = torch.device("npu:0")
+    builders = [
+        _make_builder(
+            device=device,
+            num_heads=32,
+            num_speculative_tokens=5,
+            builder_cls=AscendGDNHostMetadataBuilder,
+            mamba_cache_mode=mode,
+            num_speculative_blocks=5,
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        )
+        for _ in range(3)
+    ]
+    for builder in builders:
+        if mode == "none":
+            builder.vllm_config.scheduler_config.max_num_seqs = 1
+        builder.vllm_config.model_config.dtype = torch.bfloat16
+        builder.compilation_config.static_forward_context = {
+            "layer0": SimpleNamespace(
+                use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=11
+            )
+        }
+
+    def step(seq_lens, table_start, counts):
+        n = len(seq_lens)
+        common = create_common_attn_metadata(BatchSpec(seq_lens, [6] * n), 16, device)
+        common.is_prefilling.zero_()
+        tables = torch.arange(n * 16, dtype=torch.int32, device=device).view(n, 16) + table_start
+        if mode == "none":
+            tables = tables[:, :6].contiguous()
+        groups = [replace(common, block_table_tensor=tables + 100 * i) for i in range(len(builders))]
+        accepted = torch.tensor(counts, dtype=torch.int32, device=device)
+        drafts = torch.full((n,), 5, dtype=torch.int32)
+        individual = [
+            b.build(0, metadata, accepted, drafts, num_actual_reqs=n)
+            for b, metadata in zip(builders, groups, strict=True)
+        ]
+        expected = deepcopy(individual)
+        for b, ref in zip(builders, expected, strict=True):
+            b.spec_state_indices_tensor.fill_(-1)
+            b.num_accepted_tokens.fill_(-1)
+            b._spec_conv_indices.fill_(-1)
+            b._conv_output_buffer.fill_(1)
+            ref.spec_decode_metadata.spec_causal_conv1d.output_buffer[common.num_actual_tokens :].fill_(1)
+        grouped = builders[0].begin_grouped_spec_gdn()
+        with patch.object(_prepare_gdn_kernel, "run", wraps=_prepare_gdn_kernel.run) as run:
+            actual = [
+                b.build_grouped_spec_gdn(metadata, accepted, grouped)
+                for b, metadata in zip(builders, groups, strict=True)
+            ]
+            run.assert_not_called()
+            grouped.launch(clear_conv_tokens=common.num_actual_tokens)
+            run.assert_called_once()
+        for before, after, ref in zip(individual, actual, expected, strict=True):
+            # The generic builder can rebind a later group's table. Q6 builds
+            # every group directly, so only its rebind bookkeeping is absent.
+            for name in ("gdn_num_reqs", "gdn_seq_lens", "spec_sequence_indices", "non_spec_sequence_indices"):
+                delattr(ref, name)
+            _assert_metadata_equal(after, ref)
+            for name in ("spec_state_indices_tensor", "spec_query_start_loc", "num_accepted_tokens"):
+                assert getattr(after, name).data_ptr() == getattr(before, name).data_ptr()
+            orig_conv = before.spec_decode_metadata.spec_causal_conv1d
+            conv = after.spec_decode_metadata.spec_causal_conv1d
+            assert conv.cache_indices.data_ptr() == orig_conv.cache_indices.data_ptr()
+            assert conv.output_buffer.data_ptr() == orig_conv.output_buffer.data_ptr()
+        return actual
+
+    if mode == "none":
+        first = step([32768], 1, [2])
+        second = step([131072], 61, [5])
+        assert all(a is b for a, b in zip(first, second, strict=True))
+        return
+    first = step([15, 32], 1, [2, 5])
+    second = step([17, 34], 61, [1, 3])
+    assert all(a is b for a, b in zip(first, second, strict=True))
+    narrower = step([34], 19, [4])
+    assert all(a is not b for a, b in zip(second, narrower, strict=True))

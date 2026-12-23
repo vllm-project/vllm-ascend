@@ -2,9 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Shared HiSparse cache operations, layouts and Core backend integration."""
 
+from contextvars import ContextVar
+
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.utils import vllm_version_is
+
+HISPARSE_GROUPED_QUERY_LEN = 6
+hisparse_refill_capture = ContextVar("hisparse_refill_capture", default=False)
 
 
 def uses_pooled_hisparse(vllm_config: VllmConfig) -> bool:
@@ -33,3 +40,16 @@ def supports_pooled_hisparse(vllm_config: VllmConfig) -> bool:
         and parallel.decode_context_parallel_size == 1
         and get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.FP8_OPTIMIZED
     )
+
+
+def supports_hisparse_resident_decode_graph(vllm_config: VllmConfig) -> bool:
+    return (
+        supports_pooled_hisparse(vllm_config)
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    )
+
+
+def all_context_pages_on_device(metadata) -> bool:
+    # Treat missing metadata as a miss: resident-only graphs cannot restore KV.
+    field = "all_context_pages_resident" if vllm_version_is("0.35.0") else "all_context_pages_on_device"
+    return getattr(metadata, field, False)

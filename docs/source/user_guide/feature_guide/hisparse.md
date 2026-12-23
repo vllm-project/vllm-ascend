@@ -69,7 +69,9 @@ option and add the connector:
 ```
 
 The 8 GiB Host pool per tensor-parallel rank stores target DSA pages. The KeyPool index and KDA state stay
-on device and keep the existing MTP5 cache lifecycle.
+on device. With FULL_DECODE_ONLY, MTP5 verification uses the device page table for fully resident requests.
+Uniform resident Q6 batches defer current-row Host copies. Batches that need cold rows use the original
+write-back path and run the target eagerly, without disabling draft graph replay.
 
 ### Usage Example
 

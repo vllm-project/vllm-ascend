@@ -18,6 +18,23 @@ from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_me
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     async_restore = False
     _restore_executor = None
+    defer_decode_row_mirror = False
+
+    # Only skip this step's target rows. Core binds _enqueue_layer_mirror at
+    # initialization; previous drafts and whole-page transfers use other paths.
+    def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
+        if not self.defer_decode_row_mirror:
+            super()._stage_row_mirror_mapping(num_tokens)
+
+    def _enqueue_layer_mirror(self, layer_index: int) -> None:
+        if not self.defer_decode_row_mirror:
+            super()._enqueue_layer_mirror(layer_index)
+
+    def _enqueue_host_mirror(self, ready_event=None) -> None:
+        if self.defer_decode_row_mirror:
+            self.defer_decode_row_mirror = False
+            return
+        super()._enqueue_host_mirror(ready_event)
 
     def initialize(
         self,

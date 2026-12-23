@@ -959,6 +959,8 @@ class NPUModelRunner(GPUModelRunner):
         ) and not requires_lmhead_dp_sync(self.vllm_config)
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
+        manager = getattr(self, "cudagraph_manager", None)
+        check_residency = not dummy_run and not is_profile and getattr(manager, "requires_device_pages", False)
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
@@ -975,6 +977,17 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     else:
                         dummy_buffers.dummy_batch_shape = None
+                if check_residency:
+                    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+                        HiSparseConnectorMetadata,
+                    )
+
+                    from vllm_ascend.hisparse import all_context_pages_on_device
+
+                    metadata = scheduler_output.kv_connector_metadata
+                    manager.force_eager_target = not (
+                        isinstance(metadata, HiSparseConnectorMetadata) and all_context_pages_on_device(metadata)
+                    )
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -987,6 +1000,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if check_residency:
+                    manager.force_eager_target = False
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)

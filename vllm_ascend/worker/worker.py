@@ -544,6 +544,12 @@ class NPUWorker(GPUWorker):
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
+        manager = getattr(getattr(self, "model_runner", None), "cudagraph_manager", None)
+        if getattr(manager, "captures_refill", False) is True:
+            # Captured gathers still reference the registered host pool.
+            self.synchronize_device()
+            manager.release_graphs()
+        del manager  # Do not keep other graphs alive through static kernel teardown.
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
         if ensure_ec_transfer_shutdown is not None:

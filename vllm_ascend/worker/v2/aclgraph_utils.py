@@ -47,6 +47,11 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.hisparse import (
+    HISPARSE_GROUPED_QUERY_LEN,
+    hisparse_refill_capture,
+    supports_hisparse_resident_decode_graph,
+)
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -87,6 +92,10 @@ class AscendGraphManagerMixin:
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    force_eager_target = False
+    requires_device_pages = False
+    captures_refill = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -111,9 +120,32 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
+        self.requires_device_pages = supports_hisparse_resident_decode_graph(vllm_config)
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        if self.force_eager_target:
+            # Exclude both uniform and variable decode graphs for this target
+            # only. BatchReqState.decode_graph_eligible also controls the draft.
+            uniform_token_count = max_query_len = None
+        return super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len=max_query_len,
+            num_ubatches=num_ubatches,
+        )
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -169,6 +201,24 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
+    def _needs_refill_graph(self, kv_cache_config: KVCacheConfig) -> bool:
+        # For a single synchronous stream, even devoting the entire device
+        # pool to one sparse layer can fall short. Capture Core's refill path
+        # instead of a resident-only graph that cannot serve long decodes.
+        config = self.vllm_config
+        return (
+            not vllm_version_is("0.35.0")
+            and config.scheduler_config.max_num_seqs == 1
+            and not config.scheduler_config.async_scheduling
+            and not config.cache_config.enable_prefix_caching
+            and config.num_speculative_tokens == HISPARSE_GROUPED_QUERY_LEN - 1
+            and any(
+                (kv_cache_config.num_blocks - 1) * group.block_size < config.model_config.max_model_len
+                for group in kv_cache_config.kv_cache_groups
+                if group.host_resident
+            )
+        )
+
     def capture(
         self,
         model: nn.Module,
@@ -190,9 +240,16 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
+        token = None
         try:
+            if self.requires_device_pages or self.captures_refill:
+                # Partial captures also own registered Host pointers. Allow a
+                # nonresident replay only after all captures have succeeded.
+                self.requires_device_pages = True
+                self.captures_refill = self._needs_refill_graph(kv_cache_config)
+                token = hisparse_refill_capture.set(self.captures_refill)
             with communicator_switch():
-                return super().capture(
+                super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -206,7 +263,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     progress_bar_desc=progress_bar_desc,
                     **capture_kwargs,
                 )
+            if self.captures_refill:
+                self.requires_device_pages = False
         finally:
+            if token is not None:
+                hisparse_refill_capture.reset(token)
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()

@@ -6,6 +6,11 @@ from __future__ import annotations
 
 import torch
 
+from vllm_ascend.hisparse import (
+    HISPARSE_GROUPED_QUERY_LEN,
+    all_context_pages_on_device,
+    supports_hisparse_resident_decode_graph,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -144,11 +149,13 @@ class HostMirrorConnector:
         logger=None,
         rank=None,
         *,
+        defer_resident_decode_row_mirror: bool = False,
         pd_connector=None,
         finish_order=(None,),
     ):
         self._connector = connector
         self._worker = worker
+        self._defer_resident_decode_row_mirror = defer_resident_decode_row_mirror
         self._output_copy_stream = output_copy_stream
         self._sources = sources
         self._logger = logger
@@ -175,6 +182,8 @@ class HostMirrorConnector:
         # The runner calls this before preemption or any scheduler state writes.
         self.join_pending()
         self._allow_step = allow_step
+        if self._defer_resident_decode_row_mirror:
+            self._worker.defer_decode_row_mirror = False
         self._eligible_forward = False
 
     def pre_forward(self, scheduler_output, input_batch=None, attn_metadata=None):
@@ -187,7 +196,30 @@ class HostMirrorConnector:
             and not input_batch.has_prefill
             and input_batch.num_tokens > 0
         )
-        return self._connector.pre_forward(scheduler_output, input_batch, attn_metadata=attn_metadata)
+        if self._defer_resident_decode_row_mirror:
+            self._worker.defer_decode_row_mirror = (
+                self._eligible_forward
+                and not self._connector._disabled
+                and all_context_pages_on_device(scheduler_output.kv_connector_metadata)
+                and bool((input_batch.num_scheduled_tokens == HISPARSE_GROUPED_QUERY_LEN).all())
+                and self._only_target_decodes(attn_metadata)
+            )
+        try:
+            return self._connector.pre_forward(scheduler_output, input_batch, attn_metadata=attn_metadata)
+        except BaseException:
+            if self._defer_resident_decode_row_mirror:
+                self._worker.defer_decode_row_mirror = False
+            raise
+
+    def _only_target_decodes(self, metadata) -> bool:
+        found = False
+        for name, handle in self._worker._group_leaders:
+            if not handle.draft_layer:
+                layer = metadata.get(name)
+                if layer is None or not 0 < layer.num_decode_tokens == layer.num_actual_tokens:
+                    return False
+                found = True
+        return found
 
     def finish_forward(self) -> None:
         from vllm_ascend.hisparse.pcp import PCPHiSparseConnector
@@ -331,5 +363,19 @@ def overlap_target_host_mirror(runner):
     rank = get_tensor_model_parallel_rank()
     logger.info("HiSparse direct Target Host mirror overlap enabled: rank=%d", rank)
     return HostMirrorConnector(
-        connector, worker, output_stream, sources, logger, rank, pd_connector=pd_connector, finish_order=finish_order
+        connector,
+        worker,
+        output_stream,
+        sources,
+        logger,
+        rank,
+        defer_resident_decode_row_mirror=(
+            pd_connector is None
+            and type(connector) is ActiveKVConnector
+            and not worker.cache_handles[0].runtime.eager_host_mirror
+            and supports_hisparse_resident_decode_graph(runner.vllm_config)
+            and runner.vllm_config.num_speculative_tokens == HISPARSE_GROUPED_QUERY_LEN - 1
+        ),
+        pd_connector=pd_connector,
+        finish_order=finish_order,
     )

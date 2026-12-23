@@ -410,3 +410,54 @@ def test_async_restore_propagates_submission_failure():
     worker._restore_futures = deque([failed])
     with pytest.raises(RuntimeError, match="restore failed"):
         worker.take_transfer_updates()
+
+
+@pytest.mark.parametrize(
+    "case", ["local", "multi", "restore", "shared", "async", "prefix", "other", "no_mtp", "batched"]
+)
+def test_pooled_q6_output_wait_is_only_elided_for_ordered_loads(monkeypatch, case):
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
+    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+    from vllm_ascend import hisparse
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    if not hasattr(KVConnectorBase_V1, "has_unordered_loads"):
+        pytest.skip("Core predates the V2 drafter fence")
+    monkeypatch.setattr(
+        hisparse,
+        "get_current_hardware_profile",
+        lambda: NS(device_adaptor_family=hisparse.DeviceAdaptorFamily.FP8_OPTIMIZED),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker.get_hisparse_backend", AscendHiSparseBackend
+    )
+    config = NS(
+        kv_transfer_config=NS(is_kv_consumer=True, is_kv_producer=True, enable_kv_checksum=False),
+        scheduler_config=NS(async_scheduling=case == "async", max_num_seqs=8 if case == "batched" else 1),
+        cache_config=NS(enable_prefix_caching=case == "prefix", cache_dtype="fp8"),
+        model_config=NS(hf_text_config=NS(index_kpool=1 if case == "other" else 4, qk_rope_head_dim=0)),
+        attention_config=NS(hisparse_config=NS(), indexer_kv_dtype="fp8"),
+        parallel_config=NS(
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        compilation_config=NS(cudagraph_mode=hisparse.CUDAGraphMode.FULL_DECODE_ONLY),
+        num_speculative_tokens=0 if case == "no_mtp" else 5,
+    )
+    kv_config = NS(hisparse_host_num_blocks=16)
+    connector = HiSparseConnector(config, KVConnectorRole.WORKER, kv_config)
+    worker = connector.connector_worker
+    worker._initialized = worker.is_host_writer = True
+    worker.shared_host_region = object() if case == "shared" else None
+    worker.async_restore = case == "restore"
+    monkeypatch.setattr(worker, "register_kv_caches", lambda _: None)
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", object() if case == "multi" else connector)
+    if case == "multi":
+        assert connector.has_unordered_loads
+    else:
+        active = ActiveKVConnector(config, kv_config, {}, Mock())
+        assert active.requires_step_completion == (case != "local")

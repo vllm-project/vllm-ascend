@@ -201,7 +201,11 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     // Source/Resident tables are immutable for this invocation. A complete
     // device-table proof lets every AIV translate its own row independently;
     // a mixed request still uses the original leader-owned union/LRU path.
-    if (kQualified && source && resident && requests && attention && num_valid_rows &&
+    // Flash's KPool tail expands top-k beyond 2048. Resident translation
+    // uses the same 128-token pages without fixed Hot/hash capacities.
+    const bool can_translate_resident = kQualified ||
+        (topk == 2176 && d[42] == 128 && d[46] == 128 && d[48] == 128);
+    if (can_translate_resident && source && resident && requests && attention && num_valid_rows &&
         int(d[50]) == topk && state_valid && state < int(d[43]) &&
         request >= 0 && request < int(d[39]) && int(d[40]) > 0 && int(d[44]) > 0) {
         const int host0 = source[int64_t(request) * d[41]];
@@ -277,6 +281,22 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     __ubuf__ int* sums = offsets + (hot + 31) / 32;
     if (tid < kWarps + 8) sums[tid] = 0;
     if (tid < 8 && errors) errors[first * 8 + tid] = 0;
+    const int source_blocks = int(d[40]), resident_blocks = int(d[44]);
+    const bool stage_page_rows = !kQualified && can_translate_resident && compact && num_valid_rows &&
+        valid_rows == 6 && first == 0 && end == valid_rows &&
+        source && resident && state_valid && state < int(d[43]) && request >= 0 && request < int(d[39]) &&
+        source_blocks > 0 && source_blocks <= minimum(topk, hash_size) &&
+        resident_blocks > 0 && resident_blocks <= minimum(topk, hash_size);
+    // The leader's hash storage is idle until translation finishes. Fetch
+    // each page row once for all six queries without enlarging scratch.
+    if (stage_page_rows) {
+        for (int col = tid; col < source_blocks; col += kThreads) {
+            keys[col] = source[int64_t(request) * d[41] + col];
+        }
+        for (int col = tid; col < resident_blocks; col += kThreads) {
+            values[col] = resident[int64_t(state) * d[45] + col];
+        }
+    }
     asc_syncthreads();
     int cold_references = 0;
     for (int row = first; row < end; ++row) {
@@ -284,7 +304,15 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         for (int i = tid; i < topk; i += kThreads) {
             int token = logical[int64_t(row) * d[36] + i];
             int host = token, device = -1;
-            if (source) {
+            if (stage_page_rows) {
+                const int col = token >= 0 ? token >> 7 : -1;
+                const int offset = token & 127;
+                const int source_page = col >= 0 && col < source_blocks ? keys[col] : 0;
+                const int null_page = int(d[47]);
+                const int resident_page = col >= 0 && col < resident_blocks ? values[col] : null_page;
+                host = source_page > 0 ? source_page * 128 + offset : -1;
+                device = resident_page >= 0 && resident_page != null_page ? resident_page * 128 + offset : -1;
+            } else if (source) {
                 int col = token >= 0 ? token / int(d[42]) : -1;
                 bool valid = state_valid && token >= 0 && request >= 0 && request < int(d[39]) && col < int(d[40]);
                 int page = valid ? source[int64_t(request) * d[41] + col] : 0;
@@ -432,9 +460,29 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         temp[hit ? rank - 1 : hot - 1 - (p - rank)] = slot;
     }
     asc_syncthreads();
+    const int positions = (end - first) * topk;
+    const bool compact_miss_scan = positions <= minimum(tiles, kThreads) * 32;
+    const int position_tiles = compact_miss_scan ? (positions + 31) / 32 : 0;
+    const bool reuse_first_refs = stage_page_rows && compact_miss_scan;
+    // The LRU partition has retired these masks. A nonnegative hash value
+    // still holds the earliest position of a distinct miss after Hot lookup.
+    if (reuse_first_refs) {
+        for (int tile = tid; tile < position_tiles; tile += kThreads) masks[tile] = 0;
+        asc_syncthreads();
+    }
     // Count distinct misses first: bounds failure must not partially mutate LRU.
     int own_misses = 0;
-    for (int h = tid; h < hash_size; h += kThreads) own_misses += keys[h] >= 0 && values[h] >= 0;
+    for (int h = tid; h < hash_size; h += kThreads) {
+        if (keys[h] < 0) continue;
+        const int position = values[h];
+        if (position >= 0) {
+            ++own_misses;
+            if (reuse_first_refs) {
+                auto mask = (__ubuf__ int*)(masks + (position >> 5));
+                asc_atomic_or(mask, int(uint32_t(1) << (position & 31)));
+            }
+        }
+    }
     prefix(own_misses, sums, tid);
     int total_misses = sums[kTotal];
     asc_syncthreads();
@@ -452,27 +500,29 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     }
     // Scan all first-reference miss flags before changing hash values.
     // Stable global-position offsets preserve duplicate ordering and victims.
-    int positions = (end - first) * topk;
-    if (positions <= minimum(tiles, kThreads) * 32) {
-        for (int base = 0; base < positions; base += kThreads) {
-            int position = base + tid;
-            bool active = position < positions;
-            int row = first + position / topk, col = position % topk;
-            int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
-            int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
-            uint32_t mask = asc_ballot(int(h >= 0 && values[h] == position));
-            if ((tid & 31) == 0 && active) {
-                masks[position >> 5] = mask;
-                offsets[position >> 5] = __popc(mask);
+    if (compact_miss_scan) {
+        if (reuse_first_refs) {
+            for (int tile = tid; tile < position_tiles; tile += kThreads) offsets[tile] = __popc(masks[tile]);
+        } else {
+            for (int base = 0; base < positions; base += kThreads) {
+                int position = base + tid;
+                bool active = position < positions;
+                int row = first + position / topk, col = position % topk;
+                int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
+                int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
+                uint32_t mask = asc_ballot(int(h >= 0 && values[h] == position));
+                if ((tid & 31) == 0 && active) {
+                    masks[position >> 5] = mask;
+                    offsets[position >> 5] = __popc(mask);
+                }
             }
         }
         asc_syncthreads();
-        int tiles = (positions + 31) / 32;
-        if (tiles <= 32) {
-            scan_tiles_small(tid < tiles ? offsets[tid] : 0, offsets, sums, tid, tiles);
+        if (position_tiles <= 32) {
+            scan_tiles_small(tid < position_tiles ? offsets[tid] : 0, offsets, sums, tid, position_tiles);
         } else {
-            int preceding = prefix(tid < tiles ? offsets[tid] : 0, sums, tid);
-            if (tid < tiles) offsets[tid] = preceding - __popc(masks[tid]);
+            int preceding = prefix(tid < position_tiles ? offsets[tid] : 0, sums, tid);
+            if (tid < position_tiles) offsets[tid] = preceding - __popc(masks[tid]);
             asc_syncthreads();
         }
         for (int position = tid; position < positions; position += kThreads) {
@@ -529,6 +579,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     }
     // The successful union path leaves kError clear. Its final barrier below
     // also retires all LRU readers before any compaction reuses scratch.
+    const bool check_packed_tail = stage_page_rows && attention && topk == 2176;
     bool attention_invalid = false;
     for (int row = first; row < end; ++row) {
         if (tid == 0 && swap_counts) swap_counts[row] = minimum(topk, maximum(0, total_misses - (row - first) * topk));
@@ -547,7 +598,17 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 const int mapped = compact ? attention_row<kQualified>(d, physical) :
                     (physical >= 0 ? physical / int(d[48]) * int(d[51]) + physical % int(d[48]) : -1);
                 attention[int64_t(row) * d[50] + i] = mapped;
-                attention_invalid |= mapped < 0;
+                if (check_packed_tail && i >= 2048) {
+                    // KPool appends up to three tokens, then pads to 2176. Skip
+                    // compaction only for a dense 2048-token body, a low-bit
+                    // prefix in the first tail warp and no later valid tokens.
+                    const uint32_t mask = asc_ballot(int(mapped >= 0));
+                    attention_invalid |= i < 2080 ? (mask & (mask + 1U)) != 0 : mask != 0;
+                    // The fallback recomputes counts for every row on any hole.
+                    if (i == 2048 && counts) counts[int64_t(row) * d[52]] = 2048 + __popc(mask);
+                } else {
+                    attention_invalid |= mapped < 0;
+                }
             }
         }
     }
@@ -557,7 +618,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (sums[kError]) {
             asc_syncthreads();
             for (int row = first; row < end; ++row) compact_attention<kQualified>(d, scratch, row, true);
-        } else if (tid == 0 && counts) {
+        } else if (tid == 0 && counts && !check_packed_tail) {
             for (int row = first; row < end; ++row) counts[int64_t(row) * d[52]] = topk;
         }
     }

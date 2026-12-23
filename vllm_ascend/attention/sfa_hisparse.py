@@ -30,7 +30,12 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import (
+    all_context_pages_on_device,
+    cache_ops,
+    hisparse_refill_capture,
+    supports_hisparse_resident_decode_graph,
+)
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
@@ -670,6 +675,93 @@ class AscendHiSparseImpl(AscendSFAImpl):
             outputs.append(result)
         return torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
 
+    def _try_c8_resident_decode(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
+        """Share direct paged Attention across resident decode capture and unpadded mixed batches."""
+        cache = self.hisparse_cache
+        if (
+            not self.enable_sparse_sfa_c8
+            or self.qk_rope_head_dim
+            or self.c8_cache_dtype != torch.float8_e4m3fn
+            or cache.draft_layer
+            or not supports_hisparse_resident_decode_graph(self.vllm_config)
+        ):
+            return None
+        if metadata.hisparse_for_capture:
+            if hisparse_refill_capture.get():
+                logger.info_once("[hisparse] Capturing target with Core residency and gather", scope="process")
+                return None
+            # The runner checks residency before replay; capture has no live requests.
+            if metadata.num_prefills or metadata.num_decode_tokens != query.shape[0]:
+                return None
+        elif (
+            not metadata.num_prefills
+            or not all_context_pages_on_device(cache)
+            or cache.dummy_batch
+            or metadata.num_reqs != metadata.num_decodes + metadata.num_prefills
+            or not (metadata.num_actual_tokens == metadata.num_input_tokens == query.shape[0] == logical_topk.shape[0])
+            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or torch.npu.is_current_stream_capturing()
+        ):
+            return None
+        states = cache.runtime.request_state_indices
+        if (
+            cache.view is None
+            or cache.block_table is None
+            or states is None
+            or states.numel() < metadata.num_reqs
+            or query_ends.shape != (metadata.num_reqs,)
+            or key_lengths.shape != (metadata.num_reqs,)
+        ):
+            return None
+        try:
+            flat, block, stride_rows, _ = c8_storage_view(cache.view.cache)
+        except ValueError:
+            return None
+        if block != metadata.block_size or stride_rows % block:
+            return None
+        # Core binds the same persistent residency rows to all layers in a
+        # device group. Share the conversion within this forward only. FULL
+        # replay still reads both updated inputs and masks padded states.
+        context = get_forward_context()
+        tables = getattr(context, "_ascend_hisparse_c8_tables", None)
+        if tables is None:
+            tables = context._ascend_hisparse_c8_tables = {}
+        pages = cache.block_table
+        states = states[: metadata.num_reqs]
+        page_stride = stride_rows // block
+        key = (
+            pages.data_ptr(),
+            pages.shape,
+            pages.stride(),
+            states.data_ptr(),
+            states.shape,
+            states.stride(),
+            page_stride,
+            pages.device,
+            torch.npu.current_stream().npu_stream,
+        )
+        table = tables.get(key)
+        if table is None:
+            table = pages.index_select(0, states.clamp_min(0).long())
+            table.clamp_min_(0).mul_(page_stride).masked_fill_(states[:, None] < 0, 0)
+            tables[key] = table
+        config = self.vllm_config.model_config.hf_text_config
+        topk = config.index_topk + config.index_kpool - 1
+        self.index_group.set_logical_topk_ready(self.index_group_index)
+        logger.info_once(
+            "[hisparse] Resident paged target active: capture=%s", metadata.hisparse_for_capture, scope="process"
+        )
+        return super()._execute_sparse_flash_attention_process(
+            query,
+            query_rope,
+            (flat.view(-1, block, 1, flat.size(-1)),),
+            logical_topk[:, :topk].contiguous().unsqueeze(1),
+            metadata,
+            query_ends,
+            key_lengths,
+            block_table=table,
+        )
+
     def _can_use_paged_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths) -> bool:
         num_prefill_tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
         if self.qk_rope_head_dim:
@@ -716,11 +808,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
-        all_context_pages_on_device = (
-            cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
-        )
         if (
-            not all_context_pages_on_device
+            not all_context_pages_on_device(cache)
             or cache.dummy_batch
             or cache.draft_layer
             or view is None
@@ -778,6 +867,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
+        if metadata.num_decode_tokens and (metadata.num_prefills or metadata.hisparse_for_capture):
+            output = self._try_c8_resident_decode(
+                ql_nope, q_pe, logical, metadata, actual_seq_lengths_query, actual_seq_lengths_key
+            )
+            if output is not None:
+                return output
         if metadata.num_prefills:
             assert metadata.prefill_valid_token_mask is not None
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)

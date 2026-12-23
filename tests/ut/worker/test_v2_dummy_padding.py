@@ -79,6 +79,50 @@ def _make_graph_manager(buffers, mode, uniform, capture_size):
     return manager
 
 
+def test_cold_hisparse_dispatch_excludes_only_target_graph(buffers):
+    target = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 6, 12)
+    draft = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 1, 2)
+    target.force_eager_target = True
+    assert target.dispatch(2, 12, 6, 0, max_query_len=6).cg_mode == CUDAGraphMode.NONE
+    assert draft.dispatch(2, 2, 1, 0, max_query_len=1).cg_mode == CUDAGraphMode.FULL
+    target.force_eager_target = False
+    assert target.dispatch(2, 12, 6, 0, max_query_len=6).cg_mode == CUDAGraphMode.FULL
+
+
+@pytest.mark.parametrize(
+    "blocks, seqs, legacy, resident_only",
+    [(8, 1, False, False), (9, 1, False, True), (8, 2, False, True), (8, 1, True, True)],
+)
+def test_single_stream_capture_keeps_refill_when_max_context_cannot_fit(buffers, blocks, seqs, legacy, resident_only):
+    from vllm_ascend.worker.v2 import aclgraph_utils
+
+    target = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 6, 6)
+    target.requires_device_pages = True
+    target.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=seqs, async_scheduling=False)
+    target.vllm_config.num_speculative_tokens = 5
+    target.vllm_config.cache_config.enable_prefix_caching = False
+    # Eight 8-token pages cover 64 tokens. Block zero cannot hold user data.
+    cache = SimpleNamespace(num_blocks=blocks, kv_cache_groups=[SimpleNamespace(host_resident=True, block_size=8)])
+    with (
+        patch.object(aclgraph_utils, "communicator_switch", nullcontext),
+        patch.object(aclgraph_utils, "vllm_version_is", return_value=legacy),
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "capture") as capture,
+    ):
+        capture.side_effect = RuntimeError("capture interrupted")
+        with pytest.raises(RuntimeError, match="capture interrupted"):
+            target.capture(None, None, None, None, None, [], cache)
+        assert not aclgraph_utils.hisparse_refill_capture.get()
+        assert target.requires_device_pages
+        assert target.captures_refill is not resident_only
+        observed = []
+        capture.side_effect = lambda *args, **kwargs: observed.append(aclgraph_utils.hisparse_refill_capture.get())
+        for _ in range(2):
+            target.capture(None, None, None, None, None, [], cache)
+    assert observed == [not resident_only] * 2
+    assert not aclgraph_utils.hisparse_refill_capture.get()
+    assert target.requires_device_pages is resident_only
+
+
 @pytest.mark.parametrize("num_reqs,valid_tokens,padded_tokens", [(1, 2, 16), (3, 6, 8), (3, 7, 16), (2, 4, 4)])
 def test_piecewise_dummy_keeps_queries_and_pads_only_inputs(buffers, num_reqs, valid_tokens, padded_tokens):
     buffers.input_ids.fill_(99)

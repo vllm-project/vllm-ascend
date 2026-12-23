@@ -1027,6 +1027,87 @@ def test_unsupported_indexer_formats_are_rejected_before_pool_binding(indexer_sp
         AscendHiSparseBackend().validate_kv_cache_config(config)
 
 
+@pytest.mark.parametrize(
+    "capture, resident, padded",
+    [(True, False, False), (False, True, False), (False, False, False), (False, True, True)],
+)
+def test_pooled_resident_attention_masks_padding_and_reorders_pages(monkeypatch, capture, resident, padded):
+    from vllm.config.compilation import CUDAGraphMode
+
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.enable_sparse_sfa_c8, impl.qk_rope_head_dim, impl.c8_cache_dtype = True, 0, torch.float8_e4m3fn
+    impl.vllm_config = NS(model_config=NS(hf_text_config=NS(index_topk=2048, index_kpool=4)))
+    impl.index_group, impl.index_group_index = Mock(), 0
+    slab = torch.empty(5, 9, 128, 528, dtype=torch.float8_e4m3fn)
+    cache = NS(
+        view=NS(cache=slab[:, 0]),
+        block_table=torch.tensor([[1, 3], [4, 2]], dtype=torch.int32),
+        runtime=NS(request_state_indices=torch.tensor([1, -1 if capture else 0])),
+        all_context_pages_on_device=resident,
+        all_context_pages_resident=resident,
+        draft_layer=False,
+        dummy_batch=capture,
+    )
+    impl.hisparse_cache = cache
+    metadata = NS(
+        hisparse_for_capture=capture,
+        num_decode_tokens=12 if capture else 6,
+        num_reqs=2,
+        num_decodes=2 if capture else 1,
+        num_prefills=int(not capture),
+        num_actual_tokens=12,
+        num_input_tokens=12 + int(padded),
+        block_size=128,
+    )
+    monkeypatch.setattr(sfa_hisparse, "supports_hisparse_resident_decode_graph", lambda _: True)
+    monkeypatch.setattr(sfa_hisparse, "get_forward_context", lambda: NS(cudagraph_runtime_mode=CUDAGraphMode.NONE))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    paged = Mock()
+    monkeypatch.setattr(sfa_hisparse.AscendSFAImpl, "_execute_sparse_flash_attention_process", paged)
+    topk = torch.arange(12 * 2176, dtype=torch.int32).view(12, 2176)
+    lengths = torch.tensor([6, 12])
+    result = impl._try_c8_resident_decode(torch.empty(12, 1, 1), None, topk, metadata, lengths, lengths)
+    if not capture and (not resident or padded):
+        assert result is None
+        paged.assert_not_called()
+        return
+    args, kwargs = paged.call_args
+    assert args[2][0].data_ptr() == slab.data_ptr() and args[2][0].shape == (37, 128, 1, 528)
+    assert kwargs["block_table"].tolist() == [[36, 18], [0, 0] if capture else [9, 27]]
+    torch.testing.assert_close(args[3], topk[:, None, :2051])
+
+
+@pytest.mark.parametrize(
+    "widths, resident, defer", [([6, 6], True, True), ([5, 7], True, False), ([6, 6], False, False)]
+)
+def test_resident_q6_defers_only_current_mirror(monkeypatch, widths, resident, defer):
+    from vllm_ascend.hisparse.host_mirror import HostMirrorConnector
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker, _core
+
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker._group_leaders = [("target", NS(draft_layer=False))]
+    stage, layer, finish = Mock(), Mock(), Mock()
+    for method, callback in [
+        ("_stage_row_mirror_mapping", stage),
+        ("_enqueue_layer_mirror", layer),
+        ("_enqueue_host_mirror", finish),
+    ]:
+        monkeypatch.setattr(_core.HiSparseConnectorWorker, method, callback)
+    connector = HostMirrorConnector(Mock(_disabled=False), worker, None, None, defer_resident_decode_row_mirror=True)
+    batch = NS(has_prefill=False, num_tokens=12, num_scheduled_tokens=torch.tensor(widths))
+    schedule = NS(
+        has_sync_kv_loads=True,
+        kv_connector_metadata=NS(all_context_pages_on_device=resident, all_context_pages_resident=resident),
+    )
+    connector.begin_execution(True)
+    connector.pre_forward(schedule, batch, {"target": NS(num_decode_tokens=12, num_actual_tokens=12)})
+    worker._stage_row_mirror_mapping(12)
+    worker._enqueue_layer_mirror(0)
+    worker._enqueue_host_mirror()
+    assert stage.called == layer.called == finish.called == (not defer)
+    assert not worker.defer_decode_row_mirror
+
+
 def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
     capture_metadata = NS(hisparse_for_capture=False)
     monkeypatch.setattr(
