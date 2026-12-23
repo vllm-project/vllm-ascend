@@ -65,7 +65,7 @@ import torch
 import torch.distributed as dist
 import vllm.v1.core.sched.scheduler as _sched_mod
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import IterationDetails, KVConnectorBlockState, NewRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
@@ -78,6 +78,8 @@ from vllm.v1.utils import record_function_or_nullcontext
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import vllm_version_is
+
+_HAS_RECYCLABLE_HIT_BLOCKS = hasattr(KVCacheManager, "num_recyclable_hit_blocks")
 
 
 def _balance_scheduling_enabled(vllm_config) -> bool:
@@ -777,8 +779,9 @@ class BalanceScheduler(Scheduler):
                 if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
                     num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
 
+                has_recyclable_admission = not vllm_version_is("0.35.0") and _HAS_RECYCLABLE_HIT_BLOCKS
                 num_recyclable_hit_blocks = 0
-                if not vllm_version_is("0.35.0"):
+                if has_recyclable_admission:
                     num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(  # type: ignore[attr-defined]
                         new_computed_blocks
                     )
@@ -789,8 +792,10 @@ class BalanceScheduler(Scheduler):
                     # only if it fits in (free - other in-flight reservations), to
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
-                    if not vllm_version_is("0.35.0"):
+                    if has_recyclable_admission:
                         reserved_blocks += num_recyclable_hit_blocks
+                    elif not vllm_version_is("0.35.0"):
+                        reserved_blocks += self._spec_decode_step_blocks  # type: ignore[attr-defined]
 
                 skip_zeroing_group_ids = (
                     self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
@@ -809,9 +814,9 @@ class BalanceScheduler(Scheduler):
                     "reserved_blocks": reserved_blocks,
                     "has_scheduled_reqs": bool(self.running),
                 }
-                if not vllm_version_is("0.35.0"):
+                if has_recyclable_admission:
                     allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
-                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens  # type: ignore[attr-defined]
                 new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:

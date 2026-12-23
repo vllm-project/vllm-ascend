@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import (
@@ -32,6 +32,8 @@ from vllm.v1.utils import record_function_or_nullcontext
 from vllm_ascend.ascend_config import DyntraLBConfig
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import vllm_version_is
+
+_HAS_RECYCLABLE_HIT_BLOCKS = hasattr(KVCacheManager, "num_recyclable_hit_blocks")
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler as _SchedulerBase
@@ -195,6 +197,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             if not load_async or not ext_tokens:
                 continue
 
+            has_recyclable_admission = not vllm_version_is("0.35.0") and _HAS_RECYCLABLE_HIT_BLOCKS
             num_recyclable_hit_blocks = 0
             allocate_kwargs: dict[str, Any] = {
                 "num_new_computed_tokens": num_new_local_computed_tokens,
@@ -204,7 +207,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 "delay_cache_blocks": True,
                 "full_sequence_must_fit": self.scheduler_reserve_full_isl,
             }
-            if not vllm_version_is("0.35.0"):
+            if has_recyclable_admission:
                 num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(  # type: ignore[attr-defined]
                     new_computed_blocks
                 )
@@ -212,7 +215,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_async
                 allocate_kwargs["reserved_blocks"] = reserved_blocks
                 allocate_kwargs["has_scheduled_reqs"] = bool(self.running)
-                allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+                allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens  # type: ignore[attr-defined]
             new_blocks = self.kv_cache_manager.allocate_slots(request, 0, **allocate_kwargs)
             if new_blocks is None:
                 kv_not_ready_req_ids.add(request.request_id)
@@ -1125,8 +1128,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
                     num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
 
+                has_recyclable_admission = not vllm_version_is("0.35.0") and _HAS_RECYCLABLE_HIT_BLOCKS
                 num_recyclable_hit_blocks = 0
-                if not vllm_version_is("0.35.0"):
+                if has_recyclable_admission:
                     num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(  # type: ignore[attr-defined]
                         new_computed_blocks
                     )
@@ -1137,8 +1141,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # only if it fits in (free - other in-flight reservations), to
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
-                    if not vllm_version_is("0.35.0"):
+                    if has_recyclable_admission:
                         reserved_blocks += num_recyclable_hit_blocks
+                    elif not vllm_version_is("0.35.0"):
+                        reserved_blocks += self._spec_decode_step_blocks  # type: ignore[attr-defined]
 
                 skip_zeroing_group_ids: tuple[int, ...] = ()
                 if load_kv_async and self.connector is not None:
@@ -1160,9 +1166,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     "reserved_blocks": reserved_blocks,
                     "has_scheduled_reqs": bool(self.running),
                 }
-                if not vllm_version_is("0.35.0"):
+                if has_recyclable_admission:
                     allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
-                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens  # type: ignore[attr-defined]
                 new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:
