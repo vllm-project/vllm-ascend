@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-FROM ascendai/python:3.12-ubuntu22.04
+# Ubuntu 24.04 ships Git 2.43. Overlay analysis requires Git >= 2.36 when the
+# repository has submodules (the CodeQL CLI path needs 2.38+); Ubuntu 22.04's
+# Git 2.34 disabled overlay analysis and forced a full database build.
+# Python 3 is needed by codeql_gate.py in the PR codeql job.
+FROM ubuntu:24.04
 
 # Keep the bundle compatible with github/codeql-action@v4.
 ARG CODEQL_BUNDLE_VERSION=2.27.7
@@ -9,8 +13,11 @@ ARG CODEQL_TOOLCACHE=/opt/codeql-toolcache
 
 RUN apt-get update -y && \
     apt-get install --no-install-recommends -y \
-        ca-certificates curl git tar gzip && \
+        ca-certificates curl git python3 tar gzip && \
     rm -rf /var/cache/apt/* /var/lib/apt/lists/*
+
+RUN git --version && \
+    git --version | awk '{ split($3, v, "."); exit !(v[1] > 2 || (v[1] == 2 && v[2] >= 38)) }'
 
 # Pre-extract the bundle into the @actions/tool-cache layout under
 # /opt/codeql-toolcache so PR scans can reuse it from RUNNER_TOOL_CACHE
