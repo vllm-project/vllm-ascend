@@ -1,8 +1,0 @@
-pr: 28055
-entries:
-  - category: bugfix
-    text: >-
-      Fixed a regression that could increase decode latency and reduce output
-      throughput on Ascend A2 and A3 when using MegaMoE with data parallelism.
-      No configuration changes are required.
-    hardware: [A2, A3]
