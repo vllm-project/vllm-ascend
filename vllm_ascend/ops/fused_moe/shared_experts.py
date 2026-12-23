@@ -809,7 +809,14 @@ class AscendSharedExperts:
             down_input = self.apply_activation(part1_out)
         split_out = self.part2(test_input, down_input)
 
-        if not torch.allclose(integrated_out, split_out):
+        if self.in_dtype == torch.bfloat16:
+            rtol, atol = 1e-2, 1e-2
+        elif self.in_dtype == torch.float16:
+            rtol, atol = 1e-3, 1e-3
+        else:
+            rtol, atol = 1e-5, 1e-8
+
+        if not torch.allclose(integrated_out, split_out, rtol=rtol, atol=atol):
             diff = (integrated_out - split_out).abs()
             logger.error(
                 "[fused_moe/layer] Shared expert split computation validation failed."

@@ -242,3 +242,34 @@ def test_apply_output_gate_keeps_prefill_on_shared_expert_gate_add(monkeypatch):
     add_mock.assert_not_called()
     gate_mock.assert_called_once_with(hidden)
     prefill_gate_add.assert_called_once_with(shared, gate_out, routed)
+
+
+def test_validate_consistency_uses_dtype_aware_tolerances(monkeypatch):
+    def _fake_rand(*shape, device=None, dtype=torch.float32):
+        del device
+        return torch.zeros(shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "rand", _fake_rand)
+
+    def _run_validate(dtype: torch.dtype, delta: float) -> None:
+        base = torch.ones((10, 64), dtype=dtype)
+        split = (base.float() + delta).to(dtype)
+        expert = shared_experts_module.AscendSharedExperts.__new__(shared_experts_module.AscendSharedExperts)
+        expert.shared_expert_input_size = 64
+        expert.in_dtype = dtype
+        expert.layer = MagicMock(return_value=base)
+        expert.part1 = MagicMock(return_value=base)
+        expert._select_mlp_path = MagicMock(return_value=None)
+        expert.apply_activation = MagicMock(return_value=base)
+        expert.part2 = MagicMock(return_value=split)
+        expert.validate_consistency()
+
+    # 1-ULP BF16 rounding between Cube F.linear and fused Triton gate must pass.
+    _run_validate(torch.bfloat16, 2**-7)
+    _run_validate(torch.float16, 5e-4)
+
+    # Genuine numerical divergence must still fail validation.
+    with pytest.raises(ValueError, match="does not match"):
+        _run_validate(torch.bfloat16, 0.25)
+    with pytest.raises(ValueError, match="does not match"):
+        _run_validate(torch.float32, 1e-2)
