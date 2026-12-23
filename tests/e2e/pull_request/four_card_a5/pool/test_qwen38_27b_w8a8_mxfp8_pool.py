@@ -131,9 +131,9 @@ def test_qwen38_27b_w8a8_mxfp8_pool_ab() -> None:
     def accuracy(runner) -> None:
         block_size = runner.model.llm_engine.vllm_config.cache_config.block_size
         state["block_size"] = block_size
-        assert (
-            CACHE_ALIGNMENT_TOKENS % block_size == 0
-        ), f"Revalidate A5 cache alignment: block_size={block_size}, alignment={CACHE_ALIGNMENT_TOKENS}"
+        assert CACHE_ALIGNMENT_TOKENS % block_size == 0, (
+            f"Revalidate A5 cache alignment: block_size={block_size}, alignment={CACHE_ALIGNMENT_TOKENS}"
+        )
         tokenizer = runner.model.get_tokenizer()
         prompts, params = [], []
         for index in range(BOUNDARY_REQUESTS):

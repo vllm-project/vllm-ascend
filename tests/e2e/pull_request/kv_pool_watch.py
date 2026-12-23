@@ -875,9 +875,7 @@ def run_pool_ab(
             flush=True,
         )
     perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * throughput_ratio
+        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_ratio
     )
     if token_diff:
         _report_token_diff(a_result, b_result)
