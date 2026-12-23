@@ -53,6 +53,7 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
         overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
+        resolve_plan_requests=runtime.max_num_reqs if getattr(runtime.index_group, "_uses_resolve_plan", False) else 0,
     )
 
 

@@ -56,6 +56,7 @@ class ResolverWorkspace:
         *,
         max_topk: int | None = None,
         overlap: bool = False,
+        resolve_plan_requests: int = 0,
     ) -> None:
         if not 0 < max_union_rows <= hot_size <= 32768 or max_rows <= 0:
             raise ValueError("HiSparse requires 0 < union <= hot_size <= 32768 and positive max_rows")
@@ -65,6 +66,11 @@ class ResolverWorkspace:
         self.max_topk = hot_size if max_topk is None else max_topk
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
+        self.resolve_plan = None
+        if resolve_plan_requests:
+            from vllm_ascend.hisparse.resolve_plan import ResolvePlan
+
+            self.resolve_plan = ResolvePlan(resolve_plan_requests, hot_size, device)
         self.native = _load_resolver()
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # One resolved Host row per selected token, not per Hot-cache slot.
@@ -138,6 +144,7 @@ class HiSparseNPUOps:
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
+        self.plan_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
@@ -275,6 +282,10 @@ class HiSparseNPUOps:
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
         """
+        if self.plan_inputs is not None:
+            assert workspace.resolve_plan is not None
+            workspace.resolve_plan.resolve(arguments, self.attention_block_stride, *self.plan_inputs)
+            return
         rows, topk = arguments["global_indices"].shape
         plan = arguments["overlap_plan"]
         resolved = workspace.first_refs[: rows * topk].view(rows, topk) if plan is None else plan

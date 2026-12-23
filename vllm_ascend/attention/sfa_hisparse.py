@@ -42,6 +42,7 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
+from vllm_ascend.hisparse.resolve_plan import supports_resolve_plan
 from vllm_ascend.hisparse.urma_group import (
     register_urma_index_layer,
     resolve_direct,
@@ -238,6 +239,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    _use_resolve_plan = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -282,6 +285,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
+        runtime = self.hisparse_cache.runtime
+        if self.has_indexer and not self.skip_topk and supports_resolve_plan(runtime, self.vllm_config, self.topk):
+            self._use_resolve_plan = True
+            # Bind before workspace profiling. Followers reuse the physical
+            # mapping and descriptors managed by the group's leader.
+            runtime.index_group._uses_resolve_plan = True
+            logger.info_once(
+                "[HiSparse] Using fused HisparseResolvePlan for %s.",
+                "draft" if self._is_mtp_layer else "target",
+                scope="process",
+            )
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
@@ -829,6 +843,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             decode_query = ql_nope[:num_decode]
             decode_rope = q_pe[:num_decode] if q_pe is not None else None
             physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
+            if self._use_resolve_plan:
+                cache.runtime.cache_ops.plan_inputs = (
+                    None if metadata.num_prefills else (metadata.query_start_loc, metadata.seq_lens, cache.slot_mapping)
+                )
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths

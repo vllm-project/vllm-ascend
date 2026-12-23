@@ -55,6 +55,7 @@
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
+#include "attention/hisparse_resolve_plan/hisparse_resolve_plan_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
@@ -2945,6 +2946,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def("hisparse_resolve_plan(Tensor logical, Tensor starts, Tensor states, Tensor source, Tensor resident, "
+            "Tensor hot, Tensor valid_rows, Tensor? lengths, Tensor? write_slots, Tensor request_ids, "
+            "Tensor(a!) tags, Tensor(b!) shadow, Tensor(c!) lru, Tensor(d!) physical, Tensor(e!) attention, "
+            "Tensor(f!) swap_host, Tensor(g!) swap_device, Tensor(h!) swap_counts, Tensor(i!) stats, "
+            "int host_rows, int hot_rows, int attention_block_stride, int requests, "
+            "Tensor(j!) exchange, int team_size, Tensor(k!)? refill_plan=None) -> ()");
+    ops.impl("hisparse_resolve_plan", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_plan);
     const std::string resolver_schema =
             "(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
