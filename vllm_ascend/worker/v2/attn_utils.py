@@ -1288,9 +1288,13 @@ def _allocate_kv_cache(
                 layer_spec = layer_kv_cache_spec[layer_name]
                 if not getattr(layer_spec, "store_on_host", False):
                     raise ValueError("Sparse KV offload cannot share a cache allocation with device-resident layers")
-                k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
-                k_factor, v_factor = calc_split_factor([k_dim, v_dim])
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                if kv_cache_spec_uses_packed_sfa_main_cache(layer_spec):
+                    k_size, v_size = layer_size, 0
+                else:
+                    k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
+                    k_factor, v_factor = calc_split_factor([k_dim, v_dim])
+                    k_size, v_size = int(layer_size // k_factor), int(layer_size // v_factor)
                 offload_cfg = get_ascend_config().sparse_kv_offload_config
                 alloc_kwargs = (
                     {"rank_local_host_pool": True}
@@ -1299,8 +1303,8 @@ def _allocate_kv_cache(
                     else {}
                 )
                 kv_cache_raw_tensors[layer_name] = allocate_kv_cache_tensors_for_sparse_kv_offload(
-                    int(layer_size // k_factor),
-                    int(layer_size // v_factor),
+                    k_size,
+                    v_size,
                     alignment,
                     get_tensor_model_parallel_rank(),
                     offload_cfg.keep_device_kv_cache,

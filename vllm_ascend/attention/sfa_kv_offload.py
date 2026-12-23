@@ -43,6 +43,7 @@ from vllm_ascend.attention.indexer import (
     INDEXER_K_CACHE_SLOT,
     INDEXER_SCALE_CACHE_SLOT,
 )
+from vllm_ascend.attention.ordered_indexer import encode_native
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -605,9 +606,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
         if (
-            (self.use_fused_copy_sfa or self.use_echo_decode)
-            and not get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache
-        ):
+            self.use_fused_copy_sfa or self.use_echo_decode
+        ) and not get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache:
             return super()._resolve_preprocess_type(act_dtype)
         logger.warning_once(
             "Sparse KV offload requires the native SFA preprocessing path; sfa_prolog_v3/mlapo is disabled."
@@ -705,8 +705,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
 
     @staticmethod
     def _is_decode_only(attn_metadata: M) -> bool:
+        # V2 labels multi-token speculative verification as ChunkedPrefill.
+        # Use the same decode partition as the resident attention reader.
         return (
-            attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            attn_metadata.attn_state
+            in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding, AscendAttentionState.ChunkedPrefill)
             and int(getattr(attn_metadata, "num_prefills", 0) or 0) == 0
             and int(getattr(attn_metadata, "num_decodes", 0) or 0) > 0
         )
@@ -968,11 +971,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         slot_mapping: torch.Tensor,
         attn_metadata: M | None = None,
     ):
-        if (
-            self.use_echo_decode
-            and attn_metadata is not None
-            and self._is_decode_only(attn_metadata)
-        ):
+        if self.use_echo_decode and attn_metadata is not None and self._is_decode_only(attn_metadata):
             manager = get_sparse_kv_offload_manager()
             echo = getattr(manager, "echo_decode", None)
             direct = getattr(echo, "direct", None)
@@ -1008,11 +1007,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                     self.enable_sparse_sfa_c8 = prev_c8
                 direct.commit_bank(layer, slot_mapping, attn_metadata, rows)
                 return out
-        if (
-            self.use_fused_copy_sfa
-            and attn_metadata is not None
-            and self._is_decode_only(attn_metadata)
-        ):
+        if self.use_fused_copy_sfa and attn_metadata is not None and self._is_decode_only(attn_metadata):
             kv_cache = self._get_current_layer_resident_cache_tensors()
             slot_mapping = attn_metadata.copy_sfa_device_slots
         return super()._sfa_preprocess_prolog_v3(
@@ -1107,6 +1102,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         # shared CPU pool.
         _check_device_kv_cache_exist()
         result = super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
+        if self.uses_packed_sfa_main_cache:
+            return result
         manager = get_sparse_kv_offload_manager()
         layer_name = self._offload_layer_name()
         k_cache_cpu, v_cache_cpu = self._cpu_cache_pair(manager, layer_name)
@@ -1124,6 +1121,26 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         )
         self._copy_prefill_kv_to_copy_sfa_row(kv_cache, attn_metadata, manager, layer_name)
         return result
+
+    def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata):
+        if self._is_decode_only(attn_metadata):
+            # PackedDirectKV writes decode rows to the host and resident cache.
+            return
+        super()._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
+        manager = get_sparse_kv_offload_manager()
+        layer_name = self._offload_layer_name()
+        k_cache_cpu, _ = self._cpu_cache_pair(manager, layer_name)
+        manager.offload_new_kv(
+            layer_name=layer_name,
+            slot_mapping=slot_mapping_sfa,
+            k_cache_cpu=k_cache_cpu,
+            v_cache_cpu=None,
+            k_cache_npu=kv_cache[0],
+            v_cache_npu=None,
+            k=None,
+            v=None,
+            has_prefill=True,
+        )
 
     def _copy_prefill_kv_to_copy_sfa_row(self, kv_cache, attn_metadata: M, manager, layer_name: str) -> None:
         """Colocate: D2D this batch's new prefill KV from the paged main cache
@@ -1852,6 +1869,24 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             block_table=resident_block_table,
         )
 
+    def _order_mtp_prefill_cache(self, manager, layer_name: str, num_decode_tokens: int, num_actual_tokens: int):
+        """Keep native prefill input intact while preparing the MTP reuse buffer for Echo."""
+        if (
+            self.skip_topk
+            or not self.use_index_cache
+            or self.topk_indices_buffer is None
+            or manager.mtp_layer_id < 0
+            or manager._get_offload_layer_id(layer_name) != manager.mtp_layer_id
+            or not manager.echo_decode.ordered_input
+        ):
+            return
+        # Draft step zero writes native prefill rows alongside already ordered
+        # decode rows. The proposer compacts the buffer before reusing it in
+        # later draft steps, which bypass the indexer and go straight to Echo.
+        rows = self.topk_indices_buffer[num_decode_tokens:num_actual_tokens]
+        if rows.shape[0]:
+            rows.copy_(encode_native(rows))
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -1868,6 +1903,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         num_prefills = int(getattr(attn_metadata, "num_prefills", 0) or 0)
         manager = get_sparse_kv_offload_manager()
         layer_name = self._offload_layer_name()
+
+        if num_prefills and getattr(self, "use_echo_decode", False):
+            self._order_mtp_prefill_cache(manager, layer_name, num_decode_tokens, attn_metadata.num_actual_tokens)
 
         if attn_metadata.fused_copy_sfa_enabled:
             result = self._copy_sfa_attention(ql_nope, q_pe, topk_indices, attn_metadata, manager, layer_name)

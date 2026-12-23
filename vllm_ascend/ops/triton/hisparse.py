@@ -128,23 +128,77 @@ def gather_rows_kernel(
     HAS_STATE: tl.constexpr,
     BLOCK: tl.constexpr,
     PARALLEL_COLUMNS: tl.constexpr = 0,
+    START_PCT: tl.constexpr = 0,
+    END_PCT: tl.constexpr = 100,
+    FORCE_MISS_COUNT: tl.constexpr = 0,
+    BATCHED_ROWS: tl.constexpr = 0,
     prefill_hot_rows=None,
     prefill_plan_width=None,
 ):
-    row = tl.program_id(1) if PARALLEL_COLUMNS > 0 else tl.program_id(0)
     offset = tl.arange(0, BLOCK)
-    padding = tl.load(state + row) < 0 if HAS_STATE else False
-    if PARALLEL_COLUMNS > 0:
+    if PARALLEL_COLUMNS > 0 and BATCHED_ROWS > 0:
         tl.static_assert(not HAS_ATTENTION)
-        count = tl.minimum(TOP_K, tl.maximum(tl.load(counts + row), 0))
+        pid = tl.program_id(0)
+        host = host_address.to(tl.pointer_type(tl.uint8))
+        for row in range(0, BATCHED_ROWS):
+            padding = tl.load(state + row) < 0 if HAS_STATE else False
+            real_count = tl.minimum(TOP_K, tl.maximum(tl.load(counts + row), 0))
+            count = (
+                tl.where(real_count > 0, tl.minimum(TOP_K, tl.maximum(real_count, FORCE_MISS_COUNT)), 0)
+                if FORCE_MISS_COUNT > 0
+                else real_count
+            )
+            if (~padding) & (count > 0):
+                start_col = (count * START_PCT) // 100 if START_PCT > 0 else 0
+                end_col = (count * END_PCT) // 100 if END_PCT < 100 else count
+                for col in range(start_col + pid, end_col, PARALLEL_COLUMNS):
+                    index = row * TOP_K + col
+                    if FORCE_MISS_COUNT > 0 and col >= real_count:
+                        src = (row * 131 + col * 17) % HOST_ROWS
+                        dst = HOT_ROWS - 1
+                    else:
+                        src = tl.load(source + index)
+                        dst = tl.load(destination + index)
+                    valid = (src >= 0) & (dst >= 0) & (dst < HOT_ROWS)
+                    if valid:
+                        destination_offset = (
+                            dst.to(tl.int64) // HOT_BLOCK * HOT_STRIDE_BYTES + dst % HOT_BLOCK * ROW_BYTES
+                        )
+                        for start in range(0, ROW_BYTES, BLOCK):
+                            payload = tl.load(
+                                host + src.to(tl.int64) * ROW_BYTES + start + offset,
+                                mask=(src < HOST_ROWS) & (start + offset < ROW_BYTES),
+                                other=0,
+                            )
+                            tl.store(
+                                hot + destination_offset + start + offset,
+                                payload,
+                                mask=start + offset < ROW_BYTES,
+                            )
+    elif PARALLEL_COLUMNS > 0:
+        row = tl.program_id(1)
+        padding = tl.load(state + row) < 0 if HAS_STATE else False
+        tl.static_assert(not HAS_ATTENTION)
+        real_count = tl.minimum(TOP_K, tl.maximum(tl.load(counts + row), 0))
+        count = (
+            tl.where(real_count > 0, tl.minimum(TOP_K, tl.maximum(real_count, FORCE_MISS_COUNT)), 0)
+            if FORCE_MISS_COUNT > 0
+            else real_count
+        )
         # Empty compact plans do not inspect stale source/destination entries.
         # Keep enough independent programs for small misses and retain the
         # original contiguous byte-copy shape instead of a wide 2-D payload.
+        start_col = (count * START_PCT) // 100 if START_PCT > 0 else 0
+        end_col = (count * END_PCT) // 100 if END_PCT < 100 else count
         if ~padding:
-            for col in range(tl.program_id(0), count, PARALLEL_COLUMNS):
+            for col in range(start_col + tl.program_id(0), end_col, PARALLEL_COLUMNS):
                 index = row * TOP_K + col
-                src = tl.load(source + index)
-                dst = tl.load(destination + index)
+                if FORCE_MISS_COUNT > 0 and col >= real_count:
+                    src = (row * 131 + col * 17) % HOST_ROWS
+                    dst = HOT_ROWS - 1
+                else:
+                    src = tl.load(source + index)
+                    dst = tl.load(destination + index)
                 valid = (src >= 0) & (dst >= 0) & (dst < HOT_ROWS)
                 if valid:
                     host = host_address.to(tl.pointer_type(tl.uint8))
@@ -157,6 +211,8 @@ def gather_rows_kernel(
                         )
                         tl.store(hot + destination_offset + start + offset, payload, mask=start + offset < ROW_BYTES)
     else:
+        row = tl.program_id(0)
+        padding = tl.load(state + row) < 0 if HAS_STATE else False
         plan_width = TOP_K if prefill_plan_width is None else prefill_plan_width
         hot_rows = HOT_ROWS if prefill_hot_rows is None else prefill_hot_rows
         col = tl.program_id(1)

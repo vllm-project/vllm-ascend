@@ -655,7 +655,11 @@ class FusedMC2CommImpl(MoECommMethod):
         from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.echo_decode import (
             maybe_dispatch_echo_megamoe_prefetch,
         )
+        from vllm_ascend.hisparse.split_prefetch import (
+            maybe_dispatch_hisparse_megamoe_prefetch,
+        )
         maybe_dispatch_echo_megamoe_prefetch()
+        maybe_dispatch_hisparse_megamoe_prefetch(layer)
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
             fused_experts_input.topk_ids.to(torch.int32),

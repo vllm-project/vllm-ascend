@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _cor
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.hisparse.split_prefetch import init_hisparse_split_prefetch
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
@@ -48,6 +49,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         self._host_write_sync = (
             torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
         )
+        init_hisparse_split_prefetch(cache_handles, cache_layer_names)
 
     def _init_dma(self):
         super()._init_dma()

@@ -34,7 +34,13 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
-from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    enable_custom_op,
+    get_ascend_device_type,
+    kv_cache_spec_uses_packed_sfa_main_cache,
+)
 
 # Main BF16 cache:
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
@@ -394,10 +400,7 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
             k_tensor_size,
             alignment,
         )
-        v_tensor = npu_kv_cache_allocate_func(
-            v_tensor_size,
-            alignment,
-        )
+        v_tensor = npu_kv_cache_allocate_func(v_tensor_size, alignment) if v_tensor_size else None
     else:
         k_tensor = None
         v_tensor = None
@@ -423,6 +426,23 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
         current_kv_cache_spec.head_size,
     )
     mla_num_blocks, mla_block_size, num_kv_heads, _ = kv_cache_shape
+    if kv_cache_spec_uses_packed_sfa_main_cache(current_kv_cache_spec):
+        if (
+            current_kv_cache_spec.dtype != torch.float8_e4m3fn
+            or current_kv_cache_spec.head_size != C8_ROW_BYTES
+            or not sparse_kv_offload_config.use_echo_decode
+            or not sparse_kv_offload_config.use_direct_decode_slots
+            or not sparse_kv_offload_config.use_fp8_kv_cache
+            or sparse_kv_offload_config.a5_host_pool_scope != "rank_local"
+        ):
+            raise ValueError("Packed SFA offload requires rank-local Echo with FP8 direct decode slots")
+        dtype = current_kv_cache_spec.dtype
+        shape = (mla_num_blocks, mla_block_size, num_kv_heads, C8_ROW_BYTES)
+        k_cache = None if raw_k_tensor is None else raw_k_tensor.view(dtype).view(shape)
+        k_cache_cpu = None if raw_k_tensor_cpu is None else raw_k_tensor_cpu.view(dtype).view(shape)
+        topk_k, topk_v = allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config)
+        return (k_cache, None, k_cache_cpu, raw_v_tensor_cpu, topk_k, topk_v)
+
     k_dim = vllm_config.model_config.hf_text_config.kv_lora_rank
     v_dim = vllm_config.model_config.hf_text_config.qk_rope_head_dim
     k_shape = (
@@ -575,7 +595,8 @@ class SparseKVOffloadManager:
         self.use_fused_copy_sfa = sparse_kv_offload_config.use_fused_copy_sfa
         self.use_echo_decode = getattr(sparse_kv_offload_config, "use_echo_decode", False)
         self.a5_tp_shared_host_pool = (
-            self.use_echo_decode and getattr(sparse_kv_offload_config, "a5_host_pool_scope", "rank_local") == "tp_shared"
+            self.use_echo_decode
+            and getattr(sparse_kv_offload_config, "a5_host_pool_scope", "rank_local") == "tp_shared"
         )
         self.rank_local_host_pool = self.use_echo_decode and not self.a5_tp_shared_host_pool
         self.echo_decode = None
@@ -652,7 +673,10 @@ class SparseKVOffloadManager:
             if self.a5_tp_shared_host_pool:
                 config.flags = offload.OFFLOAD_FLAG_ACL_SHARED_HOST
         assert offload.initialize(config) == 0, "Sparse KV offload offload.initialize failed."
-        self._d2h_init_state()
+        # Echo writes each layer directly. Its packed cache has no separate
+        # RoPE plane for the delayed two-plane D2H planner.
+        if not self.use_echo_decode:
+            self._d2h_init_state()
         self.tp_group.barrier()
 
     def _warmup_external_lru_planner_threads(self) -> int:
@@ -1010,8 +1034,12 @@ class SparseKVOffloadManager:
             self._device_pool_address(address, tensor_name=f"k_cache_cpu[{layer_id}]")
             for layer_id, address in enumerate(self.gvas_k_bases)
         ]
+        # The sliced load ABI requires two mapped addresses even for a
+        # packed row. Its zero-byte V copy never dereferences the second one.
         self.dvas_v_bases = [
             self._device_pool_address(address, tensor_name=f"v_cache_cpu[{layer_id}]")
+            if address or not self.use_echo_decode or self.k_caches_cpu[layer_id].dtype != torch.float8_e4m3fn
+            else self.dvas_k_bases[layer_id]
             for layer_id, address in enumerate(self.gvas_v_bases)
         ]
         if getattr(self, "_d2h_state_ready", False):
@@ -1069,16 +1097,16 @@ class SparseKVOffloadManager:
             and getattr(self, "token_size_bytes_v", 0) == 128
             and getattr(self, "k_caches_cpu", None)
             and getattr(self, "topk_buffers_k", None)
-            and self.k_caches_cpu[0].dtype == torch.bfloat16
+            and self.k_caches_cpu[0].dtype in (torch.bfloat16, torch.float8_e4m3fn)
         )
         if use_fp8_c8:
-            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
             fp8 = torch.float8_e4m3fn
             for layer, (host, hot) in enumerate(zip(self.k_caches_cpu, self.topk_buffers_k, strict=True)):
                 for planes, t in ((self.k_caches_cpu, host), (self.topk_buffers_k, hot)):
                     if t.is_contiguous() and t.shape[-2:] == (1, 512):
-                        packed = t.view(fp8).flatten()[: t.numel() // 512 * C8_ROW_BYTES].view(*t.shape[:-1], C8_ROW_BYTES)
+                        packed = (
+                            t.view(fp8).flatten()[: t.numel() // 512 * C8_ROW_BYTES].view(*t.shape[:-1], C8_ROW_BYTES)
+                        )
                         planes[layer] = packed
             self.token_size_bytes_k = C8_ROW_BYTES
             self.token_size_bytes_v = 0
@@ -1443,6 +1471,11 @@ class SparseKVOffloadManager:
             # writes new decode tokens. PD pull fills disjoint parts of this
             # shared pool from all TP ranks through the broadcast GVA.
             return
+        if has_prefill and self.token_size_bytes_v == 0:
+            if k_cache_cpu is None or k_cache_npu is None or layer_name is None:
+                raise ValueError("Packed FP8 prefill requires device and host KV caches and a layer name")
+            self._offload_packed_prefill_kv(layer_name, slot_mapping, k_cache_npu, k_cache_cpu)
+            return
         if k_cache_cpu is None or v_cache_cpu is None:
             raise RuntimeError("Sparse KV offload TP0 CPU cache is not registered")
         if has_prefill and not self.sparse_kv_offload_config.keep_device_kv_cache:
@@ -1515,6 +1548,23 @@ class SparseKVOffloadManager:
         self.d2h_lengths_npu[token_count : 2 * token_count].masked_fill_(~valid, 0)
         self.d2h_size_npu.fill_(2 * token_count)
         self._submit_kv_writeback(device)
+
+    def _offload_packed_prefill_kv(
+        self, layer_name: str, slot_mapping: torch.Tensor, device_cache: torch.Tensor, host_cache: torch.Tensor
+    ) -> None:
+        slots = slot_mapping.reshape(-1).to(device=device_cache.device, dtype=torch.int64)
+        rows = slots.numel()
+        capacity = min(device_cache.numel(), host_cache.numel()) // C8_ROW_BYTES
+        if rows > self.max_num_tokens or capacity <= 0:
+            raise ValueError("Packed FP8 prefill KV exceeds the writeback capacity")
+        valid = (slots >= 0) & (slots < capacity)
+        offsets = slots.clamp(min=0, max=capacity - 1) * C8_ROW_BYTES
+        layer_id = self._get_offload_layer_id(layer_name)
+        self.d2h_src_ptrs_npu[:rows].copy_(device_cache.data_ptr() + offsets)
+        self.d2h_dst_ptrs_npu[:rows].copy_(self.dvas_k_bases[layer_id] + offsets)
+        self.d2h_lengths_npu[:rows].fill_(C8_ROW_BYTES).masked_fill_(~valid, 0)
+        self.d2h_size_npu.fill_(rows)
+        self._submit_kv_writeback(device_cache.device)
 
     def _submit_kv_writeback(self, device: torch.device) -> None:
         result = offload.sparse_copy(

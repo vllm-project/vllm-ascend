@@ -606,6 +606,15 @@ class EchoDecode:
         self.prefetched: int | None = None
         self.stage1_enqueued: int = 0
         self.stage2_enqueued: int = 0
+        self.mtp_step0_slots: torch.Tensor | None = None
+        self.mtp_reuse_slots: torch.Tensor | None = None
+        if manager.mtp_layer_id >= 0:
+            self.mtp_step0_slots = torch.full(
+                (max_batch * manager.decode_width, TOPK), -1, dtype=torch.int32, device=device
+            )
+            self.mtp_reuse_slots = torch.full(
+                (max_batch, TOPK), -1, dtype=torch.int32, device=device
+            )
         logger.info(
             "EchoDecode initialized: mode=%s ordered=%s groups=%d edges=%d "
             "split_edges=%d split_pct=%d oproj_aivs=%d prolog_aivs=%d wait_oproj=%s",
@@ -890,6 +899,13 @@ class EchoDecode:
         query_ends: torch.Tensor | None = None,
     ) -> None:
         layer = self.manager._get_offload_layer_id(layer_name)
+        is_mtp = layer == getattr(self.manager, "mtp_layer_id", -1)
+        if is_mtp and skip_topk and getattr(self, "mtp_reuse_slots", None) is not None:
+            reused = self.mtp_reuse_slots[:num_tokens]
+            if current_slots_npu is not None and current_slots_npu.data_ptr() != reused.data_ptr():
+                current_slots_npu.copy_(reused)
+            self.pending = None
+            return reused
         owner = self.owner[layer]
         group = self.groups[owner]
         if owner == layer:
@@ -930,9 +946,22 @@ class EchoDecode:
             current_slots_npu.copy_(group.slots)
         if not skip_load:
             self.copy(layer, group, block_table, source)
+        if is_mtp and not skip_topk and getattr(self, "mtp_step0_slots", None) is not None:
+            self.mtp_step0_slots[: group.slots.shape[0]].copy_(group.slots)
         following = self.successor.get(layer)
+        if following is None:
+            # Let LRU updates overlap all loads in this IndexShare group.
+            # Rejoin before graph capture ends or the next step reuses the plan.
+            group.plan.join_bookkeeping()
         self.pending = (following, group, block_table) if following is not None else None
         return group.slots
+
+    def compact_mtp_slots(self, slot_ids: torch.Tensor) -> None:
+        if self.mtp_step0_slots is None or self.mtp_reuse_slots is None:
+            return
+        num_slots = slot_ids.numel()
+        if num_slots > 0:
+            self.mtp_reuse_slots[:num_slots].copy_(self.mtp_step0_slots.index_select(0, slot_ids))
 
 
 def maybe_dispatch_echo_split_prefetch(layer: torch.nn.Module) -> tuple[int, int]:

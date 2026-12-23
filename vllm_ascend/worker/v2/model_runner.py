@@ -76,6 +76,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.host_seq_lens import backend_needs_exact_host_seq_lens
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -319,6 +320,9 @@ class NPUModelRunner(GPUModelRunner):
         # The authoritative host state is the shared NumPy/torch RequestState view.
         self.num_computed_tokens_event = torch.npu.Event()
         self.num_computed_tokens_stream = torch.npu.Stream()
+        # Stay conservative until all target and draft attention backends are
+        # initialized and their host-length requirements can be inspected.
+        self._device_native_spec_seq_lens = False
         self.num_computed_tokens_cpu = torch.empty(
             self.max_num_reqs,
             dtype=torch.int32,
@@ -1481,6 +1485,36 @@ class NPUModelRunner(GPUModelRunner):
         if callable(initialize_cpu_lengths):
             initialize_cpu_lengths(self)
 
+        target_backends = [group.backend for groups in self.attn_groups for group in groups]
+        draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
+        draft_backends.extend(getattr(self.speculator, "attn_backends", {}).values())
+        active_backends = target_backends + draft_backends
+        parallel_config = self.parallel_config
+        spec = self.speculative_config
+        safe_parallelism = (
+            not self.sync_spec_pp_cpu_counts
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+        )
+        safe_speculation = (
+            spec is not None
+            and self.speculator is not None
+            and not self.ascend_config.sparse_kv_offload_config.enabled
+            and not spec.enable_adaptive_verification
+        )
+        self._device_native_spec_seq_lens = (
+            bool(active_backends)
+            and safe_parallelism
+            and safe_speculation
+            and not any(backend_needs_exact_host_seq_lens(backend) for backend in active_backends)
+        )
+        logger.info(
+            "Speculative CPU sequence-length D2H sync %s for backends %s",
+            "skipped" if self._device_native_spec_seq_lens else "retained",
+            sorted({backend.__name__ for backend in active_backends}) or ["none"],
+        )
+
         draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
         # FA3 consumes corrected device lengths. The full class name distinguishes
         # it from fa_v1 without importing the optional FA3 package.
@@ -1493,6 +1527,9 @@ class NPUModelRunner(GPUModelRunner):
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
+
+        if self._device_native_spec_seq_lens:
+            return True
 
         if is_deepseek_v41(self.model_config.hf_config):
             return True
@@ -1659,11 +1696,23 @@ class NPUModelRunner(GPUModelRunner):
         req_ids: list[str],
     ):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        warmup_cached_reqs = scheduler_output.scheduled_cached_reqs
+        has_cached_reqs = bool(warmup_cached_reqs.req_ids)
+        warmup_cached_lengths = dict(zip(warmup_cached_reqs.req_ids, warmup_cached_reqs.num_computed_tokens))
+        is_synthetic_warmup = bool(req_ids) and all(
+            req_id.startswith(("_warmup", "_context_warmup", "_v2_mixed_warmup")) for req_id in req_ids
+        )
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
-        if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
-            # Blocks CPU submission until D2H completes; may stall the async pipeline.
+        if (
+            (self.speculator is not None or self.sync_spec_pp_cpu_counts)
+            and not self._can_skip_spec_cpu_length_sync()
+            and has_cached_reqs
+            and not is_synthetic_warmup
+        ):
+            # New requests start with zero computed tokens and have no D2H
+            # snapshot to consume. Cached requests need the corrected snapshot.
             self.num_computed_tokens_event.synchronize()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
@@ -1673,7 +1722,16 @@ class NPUModelRunner(GPUModelRunner):
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
         for i, req_id in enumerate(req_ids):  # type: ignore
             req_index = self.req_states.req_id_to_index[req_id]
-            num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
+            if is_synthetic_warmup:
+                # Synthetic schedules are known in advance and need no D2H
+                # snapshot. Use scheduler counts for cached warmup requests.
+                num_computed_tokens = (
+                    warmup_cached_lengths[req_id]
+                    if req_id in warmup_cached_lengths
+                    else self.req_states.num_computed_tokens_cpu[req_index]
+                )
+            else:
+                num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
             self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
 
     def _pad_query_start_loc_for_fia(

@@ -9,6 +9,7 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from vllm.triton_utils import triton
@@ -290,9 +291,29 @@ class HiSparseNPUOps:
         )
 
     def hisparse_gather_compact(
-        self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
+        self,
+        host_cache,
+        hot_cache,
+        miss_global_indices,
+        miss_hot_indices,
+        miss_counts,
+        *,
+        start_pct: int = 0,
+        end_pct: int = 100,
     ) -> None:
-        self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
+        self._gather(
+            host_cache,
+            hot_cache,
+            miss_global_indices,
+            miss_hot_indices,
+            miss_counts,
+            None,
+            None,
+            None,
+            0,
+            start_pct=start_pct,
+            end_pct=end_pct,
+        )
 
     def hisparse_gather_plan(
         self,
@@ -318,7 +339,19 @@ class HiSparseNPUOps:
         )
 
     def _gather(
-        self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
+        self,
+        host_cache,
+        hot_cache,
+        source,
+        destination,
+        counts,
+        mask,
+        state,
+        attention,
+        attention_block,
+        *,
+        start_pct: int = 0,
+        end_pct: int = 100,
     ) -> None:
         row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
         device = hot_cache.device
@@ -344,8 +377,13 @@ class HiSparseNPUOps:
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
         is_prefill = counts is None and state is None and attention is None
-        parallel_columns = min(topk, 128) if counts is not None else 0
-        gather_rows_kernel[(parallel_columns, rows) if parallel_columns else (rows, topk)](
+        max_cols = int(os.environ.get("HISPARSE_GATHER_PARALLEL_COLS", "128"))
+        parallel_columns = min(topk, max(1, max_cols)) if counts is not None else 0
+        batched_rows = (
+            rows if (parallel_columns > 0 and os.environ.get("HISPARSE_GATHER_BATCHED_ROWS", "1") == "1") else 0
+        )
+        grid = (parallel_columns,) if batched_rows > 0 else ((parallel_columns, rows) if parallel_columns else (rows, topk))
+        gather_rows_kernel[grid](
             self.host_mapping.address_of(host_cache),
             hot_cache.view(torch.uint8),
             source,
@@ -365,6 +403,10 @@ class HiSparseNPUOps:
             HAS_STATE=state is not None,
             BLOCK=min(1024, triton.next_power_of_2(row_bytes)),
             PARALLEL_COLUMNS=parallel_columns,
+            START_PCT=start_pct,
+            END_PCT=end_pct,
+            FORCE_MISS_COUNT=int(os.environ.get("HISPARSE_FORCE_MISS_COUNT", "0")),
+            BATCHED_ROWS=batched_rows,
             prefill_hot_rows=hot_rows if is_prefill else None,
             prefill_plan_width=topk if is_prefill else None,
             multibuffer=False,

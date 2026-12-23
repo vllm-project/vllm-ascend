@@ -181,6 +181,12 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             topk_indices_buffer = mla_attn.topk_indices_buffer
             assert topk_indices_buffer is not None
             topk_indices_buffer[:num_slots] = topk_indices_buffer[slot_ids]
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.echo_decode import (
+            get_active_echo_decode,
+        )
+        echo = get_active_echo_decode()
+        if echo is not None:
+            echo.compact_mtp_slots(slot_ids)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

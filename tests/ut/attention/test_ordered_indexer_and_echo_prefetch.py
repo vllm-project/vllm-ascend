@@ -309,6 +309,41 @@ def test_select_ordered_indexer_dispatch_paths():
     assert torch.equal(out_adaptor, tag_cutoff(raw_idx, raw_scores))
 
 
+@pytest.mark.parametrize("group_size", [1, 3])
+def test_echo_joins_bookkeeping_after_last_group_load(group_size):
+    # MTP has its own single-layer plan. Target layers may share a plan.
+    echo = EchoDecode.__new__(EchoDecode)
+    echo.manager = SimpleNamespace(_get_offload_layer_id=int)
+    echo.owner = dict.fromkeys(range(group_size), 0)
+    echo.successor = {layer: layer + 1 for layer in range(group_size - 1)}
+    group = MagicMock()
+    echo.groups = {0: group}
+    echo.pending = echo.prefetched = echo.partial_prefetched = None
+    echo.load = MagicMock()
+    echo.copy = MagicMock()
+    rows = torch.zeros(1, dtype=torch.int32)
+    for layer in range(group_size):
+        group.plan.join_bookkeeping.assert_not_called()
+        echo.onload(
+            str(layer),
+            num_tokens=1,
+            num_reqs=1,
+            block_table=rows,
+            topk_indices_npu=rows,
+            current_slots_npu=group.slots,
+            req_ids_npu=rows,
+            stable_prefix_lens_npu=rows,
+            visible_seq_lens_npu=rows,
+            token_to_req_npu=rows,
+            query_ends=rows,
+            capturing=True,
+        )
+    group.prepare.assert_called_once()
+    assert echo.copy.call_count == group_size
+    group.plan.join_bookkeeping.assert_called_once_with()
+    assert echo.pending is None
+
+
 def test_echo_two_stage_oproj_prolog_state_machine():
     # Build a minimal mock EchoDecode instance without touching real NPU streams
     echo = EchoDecode.__new__(EchoDecode)

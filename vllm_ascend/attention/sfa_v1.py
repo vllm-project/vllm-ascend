@@ -2184,14 +2184,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             # The indexer owns and consumes its own cache. No LightningIndexer
             # cache layout is imposed on this attention operator.
             return main_cache
+        if len(main_cache) == OFFLOAD_KV_CACHE_TUPLE_LEN:
+            main_cache = (
+                (main_cache[OFFLOAD_K_CACHE_NPU_INDEX],)
+                if self.uses_packed_sfa_main_cache
+                else (main_cache[OFFLOAD_K_CACHE_NPU_INDEX], main_cache[OFFLOAD_V_CACHE_NPU_INDEX])
+            )
         if not self.runtime_has_indexer:
             return main_cache
-
-        # Sparse KV offload registers the main MLA cache as a 6-tuple
-        # (k_npu, v_npu, k_cpu, v_cpu, topk_buffer_k, topk_buffer_v); the
-        # attention kernels only consume the leading NPU pair.
-        if len(main_cache) == OFFLOAD_KV_CACHE_TUPLE_LEN:
-            main_cache = (main_cache[OFFLOAD_K_CACHE_NPU_INDEX], main_cache[OFFLOAD_V_CACHE_NPU_INDEX])
 
         indexer_cache = self.indexer.k_cache.kv_cache
         if indexer_cache is None:

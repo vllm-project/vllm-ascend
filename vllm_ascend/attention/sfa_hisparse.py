@@ -26,6 +26,7 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.hisparse.split_prefetch import maybe_dispatch_hisparse_prolog_prefetch
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
@@ -368,6 +369,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None):
         if attn_metadata is None:
             raise ValueError("HiSparse Prolog requires current row-validity metadata")
+        maybe_dispatch_hisparse_prolog_prefetch(self.hisparse_cache)
         rows = hidden_states.shape[0]
         if self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             # Prolog writes local rows before the collective. Its cache indices
