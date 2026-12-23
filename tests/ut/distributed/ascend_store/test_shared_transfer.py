@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import PACKED_MLA_CACHE_FORMAT
@@ -472,6 +472,77 @@ def test_producer_lookup_batches_blocks_and_requires_every_shard(max_blocks, bat
     lookup.side_effect = lambda keys: [True] * len(keys)
     assert executor.lookup(260, hashes) == 260
     assert [len(call.args[0]) for call in lookup.call_args_list] == batch_sizes
+
+
+@pytest.mark.parametrize(("limit", "fallback_sizes"), [(0, [64, 64]), (8, [16] * 8)])
+def test_sliding_lookup_batches_older_pages_only_after_a_miss(limit, fallback_sizes):
+    executor, _ = transfer(MemoryBackend(), 2, 0, False, False)
+    executor.worker.vllm_config.kv_transfer_config.kv_connector_extra_config["layerwise_max_transfer_blocks"] = limit
+    executor.layouts = {
+        0: SimpleNamespace(
+            chunk_size=4,
+            hash_block_size=4,
+            store_tp=2,
+            state=False,
+            retained_tokens=16,
+            key=lambda shard, digest: (shard, digest),
+        )
+    }
+    hashes = [i.to_bytes(2, "big") for i in range(68)]
+    keys = [(shard, block_hash_to_str(h)) for h in hashes for shard in range(2)]
+    available = set(keys[-8:])
+    lookup = MagicMock(side_effect=lambda requested: [key in available for key in requested])
+    executor.worker.m_store.batch_is_readable = lookup
+
+    assert executor.lookup(272, hashes) == 272
+    lookup.assert_called_once_with(keys[-8:])
+
+    # Only one shard of the newest page is missing. Earlier speculative
+    # misses in the same batch must not invalidate the preceding window.
+    available.remove(keys[-1])
+    available.update(keys[-10:-8])
+    lookup.reset_mock()
+    assert executor.lookup(272, hashes) == 268
+    assert [len(call.args[0]) for call in lookup.call_args_list] == [8, fallback_sizes[0]]
+
+    available.clear()
+    lookup.reset_mock()
+    assert executor.lookup(272, hashes) == 0
+    batches = [call.args[0] for call in lookup.call_args_list]
+    assert [len(batch) for batch in batches] == [8, *fallback_sizes]
+    assert sorted(key for batch in batches for key in batch) == sorted(keys)
+
+
+def test_sliding_lookup_retries_match_draft_and_checkpoint_at_one_boundary():
+    executor, _ = transfer(MemoryBackend(), 2, 0, False, False, kv_role="kv_producer")
+
+    def layout(name, chunk, *, retained=0, state=False):
+        return SimpleNamespace(
+            chunk_size=chunk,
+            hash_block_size=4,
+            store_tp=1,
+            state=state,
+            retained_tokens=retained,
+            key=lambda shard, digest: (name, digest),
+        )
+
+    executor.layouts = {
+        0: layout("full", 4),
+        1: layout("window", 4, retained=8),
+        2: layout("state", 8, state=True),
+    }
+    executor.draft_layouts = {1: layout("draft", 4, retained=8)}
+    hashes = [i.to_bytes(2, "big") for i in range(10)]
+    digests = [block_hash_to_str(h) for h in hashes]
+    missing = {("state", digests[7]), ("draft", f"mtp2_{digests[5]}_5")}
+    lookup = MagicMock(side_effect=lambda requested: [key not in missing for key in requested])
+    executor.worker.m_store.batch_is_readable = lookup
+    # No hashes past 40, no draft suffix at 40, no checkpoint at 32,
+    # and the last draft page at 24 is missing. Both windows fit at 16.
+    assert executor.lookup(48, hashes, list(range(8))) == 16
+    probes = [key for call in lookup.call_args_list for key in call.args[0]]
+    assert [digest for name, digest in probes if name == "state"] == [digests[i] for i in (9, 7, 5, 3)]
+    assert len(probes) == len(set(probes))
 
 
 def test_sliding_pool_requires_only_the_live_window_and_all_full_pages():
@@ -1046,7 +1117,7 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
         speculative_config=None,
         kv_events_config=None,
     )
-    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=["layer.0"])])
+    cache_config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer.0"], spec)])
     validate_shared_pool(config, cache_config)
     config.model_config.enforce_eager = False
     validate_shared_pool(config, cache_config)
@@ -1071,9 +1142,9 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     with pytest.raises(ValueError, match="actual cache configuration"):
         validate_shared_pool(config, SimpleNamespace(kv_cache_groups=[]))
     for groups in (
-        [SimpleNamespace(kv_cache_spec=packed, layer_names=[])],
-        [SimpleNamespace(kv_cache_spec=mixed, layer_names=["a", "b"])],
-        [*cache_config.kv_cache_groups, SimpleNamespace(kv_cache_spec=spec, layer_names=["other"])],
+        [KVCacheGroupSpec([], packed)],
+        [KVCacheGroupSpec(["a", "b"], mixed)],
+        [*cache_config.kv_cache_groups, KVCacheGroupSpec(["other"], spec)],
     ):
         with pytest.raises(ValueError, match="ownership"):
             validate_shared_pool(config, SimpleNamespace(kv_cache_groups=groups))
@@ -1085,9 +1156,7 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     # every draft marker, leaving draft caches silently treated as target KV.
     with pytest.raises(ValueError, match="ownership"):
         validate_shared_pool(config, cache_config)
-    cache_config.kv_cache_groups.append(
-        SimpleNamespace(kv_cache_spec=replace(spec, is_draft=True), layer_names=["draft.layer.0"])
-    )
+    cache_config.kv_cache_groups.append(KVCacheGroupSpec(["draft.layer.0"], replace(spec, is_draft=True)))
     validate_shared_pool(config, cache_config)
     cache_config.kv_cache_groups.pop()
     # Speculators without a draft model (e.g. n-gram) have no draft KV owners.

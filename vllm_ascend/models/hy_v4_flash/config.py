@@ -30,35 +30,54 @@ def has_cann_prefill_operators(*names: str) -> bool:
     return all(hasattr(ops, name) for name in names)
 
 
-def validate_kv_transfer(transfer) -> None:
+def _connector_options(extra) -> dict:
+    if extra is None:
+        return {}
+    if not isinstance(extra, dict):
+        raise ValueError("HY4 Flash requires kv_connector_extra_config to be a dictionary")
+    if extra.get("use_layerwise"):
+        raise ValueError("HY4 Flash requires non-layerwise KV transfer")
+    return extra
+
+
+def _parse_multi_connector(extra: dict) -> tuple[str, dict]:
+    """Resolve the dedicated PD role and store options regardless of child order."""
+    children = extra.get("connectors")
+    message = "HY4 Flash MultiConnector requires one MooncakeConnectorV2 and one AscendStoreConnector"
+    if not isinstance(children, list) or len(children) != 2:
+        raise ValueError(message)
+    role = None
+    store = None
+    for child in children:
+        if not isinstance(child, dict):
+            raise ValueError(message)
+        options = _connector_options(child.get("kv_connector_extra_config"))
+        if child.get("kv_connector") == "MooncakeConnectorV2":
+            role = child.get("kv_role")
+            if role not in ("kv_producer", "kv_consumer"):
+                raise ValueError("HY4 Flash requires an explicit PD role on the MooncakeConnectorV2 child")
+        elif child.get("kv_connector") == "AscendStoreConnector":
+            store = options
+    if role is None or store is None:
+        raise ValueError(message)
+    return role, store
+
+
+def validate_kv_transfer(transfer, *, disable_hybrid_kv_cache_manager: bool | None = None) -> None:
     """Only whole packed pages can be transferred, including the IndexPool stripes."""
     if transfer is None:
         return
-    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
-    if extra.get("use_layerwise"):
-        raise ValueError("HY4 Flash requires non-layerwise KV transfer")
+    extra = _connector_options(getattr(transfer, "kv_connector_extra_config", None))
     if transfer.kv_connector == "MultiConnector":
-        children = extra.get("connectors")
-        if (
-            not isinstance(children, list)
-            or len(children) != 2
-            or not all(isinstance(child, dict) for child in children)
-            or {child.get("kv_connector") for child in children} != {"MooncakeConnectorV2", "AscendStoreConnector"}
-        ):
-            raise ValueError("HY4 Flash MultiConnector requires one MooncakeConnectorV2 and one AscendStoreConnector")
-        for child in children:
-            options = child.get("kv_connector_extra_config") or {}
-            if options.get("use_layerwise"):
-                raise ValueError("HY4 Flash requires non-layerwise KV transfer")
-            if child["kv_connector"] == "MooncakeConnectorV2":
-                if child.get("kv_role") not in ("kv_producer", "kv_consumer"):
-                    raise ValueError("HY4 Flash requires an explicit PD role on the MooncakeConnectorV2 child")
-            else:
-                extra = options
+        _, extra = _parse_multi_connector(extra)
     elif transfer.kv_connector == "MooncakeConnectorV2":
         return
     elif transfer.kv_connector != "AscendStoreConnector":
         raise ValueError("HY4 Flash requires MooncakeConnectorV2 in pull mode or AscendStoreConnector")
+    # Without HMA the model advertises a single hidden-state cache, losing
+    # the packed page and sliding-window specs required by shared transfer.
+    if disable_hybrid_kv_cache_manager:
+        raise ValueError("HY4 Flash AscendStoreConnector requires disable_hybrid_kv_cache_manager=False")
     if extra.get("discard_partial_chunks", True) is not True:
         raise ValueError("HY4 Flash requires discard_partial_chunks=true to transfer complete packed pages")
 
@@ -69,11 +88,9 @@ def pd_role(config) -> str | None:
     if transfer is None or getattr(transfer, "kv_connector", None) == "AscendStoreConnector":
         return None
     if getattr(transfer, "kv_connector", None) == "MultiConnector":
-        return next(
-            child["kv_role"]
-            for child in transfer.kv_connector_extra_config["connectors"]
-            if child["kv_connector"] == "MooncakeConnectorV2"
-        )
+        extra = _connector_options(getattr(transfer, "kv_connector_extra_config", None))
+        role, _ = _parse_multi_connector(extra)
+        return role
     return transfer.kv_role
 
 

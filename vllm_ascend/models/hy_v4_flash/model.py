@@ -39,7 +39,10 @@ def validate_runtime(config):
     parallel = config.parallel_config
     if config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         raise ValueError("HY4 Flash supports eager or FULL_DECODE_ONLY ACLGraph execution")
-    validate_kv_transfer(config.kv_transfer_config)
+    validate_kv_transfer(
+        config.kv_transfer_config,
+        disable_hybrid_kv_cache_manager=config.scheduler_config.disable_hybrid_kv_cache_manager,
+    )
     if config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "dfly":
         raise ValueError("HY4 Flash speculative decoding requires DFly")
     if get_ascend_config().enable_fused_mc2:

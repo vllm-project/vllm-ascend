@@ -1,5 +1,13 @@
 pr: 23973
 entries:
-  - category: feature
+  - category: performance
     hardware: [A5]
-    text: Automatically fuse HiSparse Host KV refill with packed C8 attention and prefetch shared layers for eligible decode and verification batches on Ascend 950. Unsupported groups use standard Gather and attention.
+    text: >-
+      HiSparse decode and speculative verification on Ascend 950 overlap Host
+      KV refill with attention automatically in eligible batches, removing the
+      wait for a separate Gather step. On GLM-5.3 HiSparse W4A4C8-MXFP4
+      decode-only serving on eight 950DT NPUs at TP8/EP (16K and 128K inputs,
+      concurrency 1-16, MTP disabled), P50 TPOT dropped 2.63-4.05% and decode
+      throughput rose 2.70-5.61% across the eight tested configurations.
+      Ineligible groups keep the standard path; no configuration change is
+      required.

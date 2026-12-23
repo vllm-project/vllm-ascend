@@ -51,6 +51,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout impo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
+# Bound speculative reads of older page metadata after a sliding-window miss.
+_WINDOW_LOOKUP_BATCH_BLOCKS = 32
+
 
 def target_group_specs(group, draft_names=()):
     """Use runner-provided ownership to keep the target object schema stable."""
@@ -978,7 +981,7 @@ class SharedPoolTransfer:
             first_miss = hits.index(False) if False in hits else len(hits)
             return first_miss * layout.chunk_size // alignment * alignment
 
-        windows = [(layout, draft) for layout, draft in layouts if getattr(layout, "retained_tokens", 0)]
+        windows = [(layout, draft, {}) for layout, draft in layouts if getattr(layout, "retained_tokens", 0)]
         attention = [
             (layout, draft)
             for layout, draft in layouts
@@ -997,26 +1000,41 @@ class SharedPoolTransfer:
         # Recurrent checkpoints are sparse and only the chosen boundary will
         # be loaded. Probe candidates newest first without scanning history.
         checkpoints = [(layout, draft) for layout, draft in layouts if layout.state]
-        # Sliding layers require the live suffix at the same boundary as
-        # full attention. Avoid probing the same pages on overlapping retries.
-        window_hits = {}
+        batch_blocks = _WINDOW_LOOKUP_BATCH_BLOCKS
+        if windows:
+            limit = int(config.kv_connector_extra_config.get("layerwise_max_transfer_blocks", 0))
+            if limit > 0:
+                batch_blocks = min(batch_blocks, limit)
 
-        def window_ready(layout, draft, end):
+        def window_ready(layout, draft, hits, end):
             pages = sliding_window_pages(end, layout.retained_tokens, layout.chunk_size)
             keys = []
             for index in range(pages.start, pages.stop):
                 page_keys = block_keys(layout, draft, (index + 1) * layout.chunk_size)
-                if not page_keys:
+                if not page_keys or not all(hits.get(key, True) for key in page_keys):
                     return False
                 keys.extend(page_keys)
-            missing = [key for key in keys if key not in window_hits]
-            if missing:
-                window_hits.update(zip(missing, self.io.batch_is_exist(missing), strict=True))
-            return all(window_hits[key] for key in keys)
+            missing = dict.fromkeys(key for key in keys if key not in hits)
+            if not missing:
+                return True
+            # Probe only the live suffix on this layout's first attempt. On a
+            # retry, fill the remaining batch with older pages to avoid one
+            # round trip per boundary. Only the current suffix decides the hit.
+            if hits:
+                extra = batch_blocks - math.ceil(len(missing) / layout.store_tp)
+                for index in range(max(0, pages.start - extra), pages.start):
+                    page_keys = block_keys(layout, draft, (index + 1) * layout.chunk_size)
+                    missing.update(dict.fromkeys(key for key in page_keys if key not in hits))
+            pending = list(missing)
+            batch_size = batch_blocks * layout.store_tp
+            for start in range(0, len(pending), batch_size):
+                batch = pending[start : start + batch_size]
+                hits.update(zip(batch, self.io.batch_is_exist(batch), strict=True))
+            return all(hits[key] for key in keys)
 
         for end in range(upper, 0, -alignment):
             if all(readable(layout, draft, end) for layout, draft in checkpoints) and all(
-                window_ready(layout, draft, end) for layout, draft in windows
+                window_ready(layout, draft, hits, end) for layout, draft, hits in windows
             ):
                 return end
         return 0

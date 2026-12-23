@@ -166,6 +166,8 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
         spec.enable_adaptive_verification = False
     if method == "mtp":
         spec.method = method
+        spec.use_draft_logits = False
+        spec.use_acceptance_estimator = False
         # Trigger a second reconstruction inside the real MTP weight loader.
         target_config.speculative_config.moe_backend = "auto"
         spec.draft_vllm_config = spec._create_draft_vllm_config()
