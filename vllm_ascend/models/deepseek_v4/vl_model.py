@@ -20,6 +20,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.deepseek_v4.common.mm_preprocess import (
+    COMPRESS_PAD_TO,
     IMAGE_PLACEHOLDER,
     IMAGE_SENTINEL_BASE_ID,
     DeepseekV4VLDummyInputsBuilder,
@@ -60,7 +61,7 @@ class AscendDeepseekV4ForConditionalGeneration(
 
     requires_raw_input_tokens = True
     mm_prefix_clamp_sliding_window = True
-    mm_prefix_span_leading_pad_modulus = 4
+    mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -74,8 +75,8 @@ class AscendDeepseekV4ForConditionalGeneration(
         model_config = vllm_config.model_config
         config = model_config.hf_config
         if getattr(config, "vision_n_layers", 0) > 0:
-            config.mm_prefix_clamp_sliding_window = True
-            config.mm_prefix_span_leading_pad_modulus = 4
+            config.mm_prefix_clamp_sliding_window = self.mm_prefix_clamp_sliding_window
+            config.mm_prefix_span_leading_pad_modulus = self.mm_prefix_span_leading_pad_modulus
         self.config = config
         self.multimodal_config = model_config.multimodal_config
         assert self.multimodal_config is not None

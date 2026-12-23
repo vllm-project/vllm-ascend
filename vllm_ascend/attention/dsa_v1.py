@@ -792,10 +792,10 @@ def _active_vision_mm_ranges(
 ) -> dict[int, list[tuple[int, int]]]:
     """Select requests needing bidirectional vision SWA indices.
 
-    Keeps prefill-partition image requests and any decode-partition request
-    whose scheduled query tokens still overlap an image span (e.g. a 1-token
-    interior APC hit at the end of an image), while keeping post-image decodes
-    on the causal sliding-window path.
+    Keeps any request whose scheduled query tokens overlap an image span
+    (prefill chunks as well as decode-partition short extends such as a 1-token
+    interior APC hit), while skipping post-image text-only prefill chunks and
+    decodes so they stay on the causal sliding-window path.
     """
     q_locs: list[int] = query_start_loc_cpu.tolist() if query_start_loc_cpu is not None else []
     seq_lens: list[int] = seq_lens_cpu.tolist() if seq_lens_cpu is not None else []
@@ -803,10 +803,9 @@ def _active_vision_mm_ranges(
     for req_idx, ranges in mm_prefix_ranges.items():
         if not ranges or req_idx < 0 or req_idx >= num_actual_reqs:
             continue
-        if has_prefill and req_idx >= num_decodes:
-            active[req_idx] = ranges
-            continue
         if req_idx >= len(seq_lens) or req_idx + 1 >= len(q_locs):
+            if has_prefill and req_idx >= num_decodes:
+                active[req_idx] = ranges
             continue
         q_len = int(q_locs[req_idx + 1]) - int(q_locs[req_idx])
         if q_len <= 0:
