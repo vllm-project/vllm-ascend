@@ -589,6 +589,7 @@ def test_current_and_persistent_caches_preserve_packed_components():
         "torch": torch,
         "math": math,
         "Sequence": Sequence,
+        "kvi": SimpleNamespace(),
         "get_dtype_size": lambda dtype: torch.empty(0, dtype=dtype).element_size(),
     }
     ast_symbols(

@@ -1582,9 +1582,7 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
         )
         if kernel_size != group.kv_cache_spec.block_size:
             group.kernel_block_size = kernel_size
-    caches = attn_utils_v2.allocate_ascend_kv_cache(
-        config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=attn_groups, shared_layers={}
-    )
+    caches = allocate_cache(config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=attn_groups, shared_layers={})
     return config, grouped[0], block_sizes[0], caches
 
 

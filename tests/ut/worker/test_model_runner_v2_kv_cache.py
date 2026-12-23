@@ -105,6 +105,36 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
     assert metadata == expected
 
 
+def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
+    from vllm.v1.worker.gpu import attn_utils as core_attn
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    layers = {name: SimpleNamespace() for name in ("target", "draft", "indexer")}
+    pages = {"target": torch.zeros(2), "draft": torch.zeros(3), "indexer": (torch.zeros(4),)}
+    target, draft, indexer = MagicMock(), MagicMock(), MagicMock()
+    for name, group in zip(layers, (target, draft, indexer), strict=True):
+        group.layer_names = [name]
+        group.kernel_block_size = 128
+    indexer.kv_cache_spec = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.int8)
+    runner = MagicMock(attn_groups=[[target, indexer]])
+    runner.speculator.attn_groups = [[draft]]
+    runner.compilation_config.static_forward_context = layers
+    runner.vllm_config.attention_config.hisparse_config = object()
+    with (
+        patch.object(core_attn, "init_hisparse_kv_cache", return_value=pages),
+        patch.object(core_attn, "get_shared_kv_cache_layers", return_value={}),
+    ):
+        caches = patch_model_runner._init_kv_cache(runner, None)
+
+    for name, group in (("target", target), ("draft", draft)):
+        group.map_kv_cache_to_kernel_blocks.assert_called_once_with(pages[name])
+        assert layers[name].kv_cache is group.map_kv_cache_to_kernel_blocks.return_value
+    indexer.map_kv_cache_to_kernel_blocks.assert_not_called()
+    assert layers["indexer"].kv_cache is pages["indexer"]
+    assert caches is pages
+
+
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     pytest.importorskip("vllm.v1.hisparse.backend")
     pytest.importorskip("vllm.v1.hisparse.binding")

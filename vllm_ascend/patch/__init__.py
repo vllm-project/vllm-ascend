@@ -737,8 +737,8 @@
 # ** 18. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `worker/patch_attn_utils.py` installs it onto
-#   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
+#   `worker/patch_attn_utils.py` calls it from
+#   `vllm.v1.worker.gpu.attn_utils.bind_kv_caches` (see entry 4 under
 #   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
 #   directly. Known unpackers and opted-in layers use their own hooks.
 #   Other layers use a registered `kv_cache_adapter` or receive the views
@@ -845,13 +845,13 @@
 #    Future Plan:
 #       Remove this patch once upstream stops treating alias layouts as packed.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
+#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_caches`
 #    Why:
 #       HiSparse prepares Ascend Indexer tuples before Core binds the layers.
 #       The default Indexer hook expects a single tensor and calls squeeze().
 #    How:
-#       Use the materialized-view binder for HiSparse. The ordinary V2 path
-#       uses the same helper locally after Core allocation and view splitting.
+#       Split Core pages once at binding so layers and connectors see the same
+#       components. Preserve native kernel mapping for HiSparse tensor views.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/53781
 #    Future Plan:

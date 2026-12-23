@@ -50,7 +50,6 @@ from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_top
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
-    RuntimeComponentShape,
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
 )
@@ -322,15 +321,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe typed SFA indexer components in physical [B, N, H, ...] order."""
-        del layout
-        tokens = kernel_block_size or spec.block_size
-        blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (spec.block_size // tokens)
-        prefix = (blocks, tokens, spec.num_kv_heads)
-        key_shape: RuntimeComponentShape = (*prefix, spec.head_size)
-        if not spec.scale_dim:
-            return (key_shape,), (spec.dtype,)
-        scale_shape = (*prefix, spec.scale_dim // 2, 2) if spec.cache_sparse_li_c4 else (*prefix, spec.scale_dim)
-        return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
+        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
 
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``

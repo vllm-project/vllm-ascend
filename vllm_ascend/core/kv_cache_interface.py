@@ -12,6 +12,7 @@ from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheSpec,
@@ -29,6 +30,17 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_allocation_blocks,
     legacy_block_table_width,
 )
+
+
+def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
+    """Dense GQA stores one uncompressed K vector and V vector per head and token."""
+    return (
+        type(spec) is FullAttentionSpec
+        and spec.kv_quant_mode == kvi.KVQuantMode.NONE
+        and spec.num_head_slots is None
+        and spec.state_content_bytes is None
+        and spec.tokens_per_state == 1
+    )
 
 
 @dataclass(frozen=True)
@@ -295,6 +307,21 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         )
 
     @property
+    def has_dense_component_planes(self) -> bool:
+        """Both FIA planes cover the complete layer without padding or packed scales."""
+        return (
+            self.supports_single_raw_backing
+            and self.mla_cache_layout == "component_major"
+            and self.contiguous_cache_components
+            and self.page_size_padded is None
+            and self.kv_lora_rank is not None
+            and self.qk_rope_head_dim is not None
+            and self.kv_lora_rank + self.qk_rope_head_dim == self.head_size
+            and not self.scale_dim
+            and not self.uses_packed_sfa_main_cache
+        )
+
+    @property
     def state_content_size_bytes(self) -> int:
         # Core uses this width for both page allocation and kernel-page splits.
         return super().state_content_size_bytes + self.scale_dim * get_dtype_size(self.scale_dtype)
@@ -367,6 +394,14 @@ class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
 class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
     """Attention with multiple components in each kernel cache page."""
 
+    def get_runtime_shapes_and_dtypes(
+        self, num_blocks: int, kernel_block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        """Expand one packed kernel slot to the layer's physical components."""
+        blocks = num_blocks * (self.block_size // kernel_block_size)
+        shapes, dtypes = self.get_packed_cache_layout(kernel_block_size)
+        return tuple((blocks, *shape) for shape in shapes), dtypes
+
     @abstractmethod
     def get_packed_cache_layout(
         self, kernel_block_size: int
@@ -425,6 +460,22 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     indexer_cp_size: int = 1
 
     block_table_block_size: int | None = None
+
+    def get_runtime_shapes_and_dtypes(
+        self, num_blocks: int, kernel_block_size: int | None = None
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        """Describe local Indexer keys and scales for both shared and separate storage."""
+        local_tokens = self.block_size // self.indexer_cp_size
+        tokens = kernel_block_size or local_tokens
+        if tokens <= 0 or local_tokens % tokens:
+            raise ValueError("Indexer kernel block size must divide the local block size.")
+        blocks = num_blocks * self.sfa_dcp_replicated_indexer_size * (local_tokens // tokens)
+        prefix = (blocks, tokens, self.num_kv_heads)
+        key = (*prefix, self.head_size)
+        if not self.scale_dim:
+            return (key,), (self.dtype,)
+        scale = (*prefix, self.scale_dim // 2, 2) if self.cache_sparse_li_c4 else (*prefix, self.scale_dim)
+        return (key, scale), (self.dtype, self.scale_dtype)
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes

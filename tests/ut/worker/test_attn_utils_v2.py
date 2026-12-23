@@ -70,6 +70,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
 from vllm_ascend.core.kv_cache_interface import (
+    AscendMiniMaxM3Int8CacheSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
@@ -252,8 +253,11 @@ def test_main_allocator_attention_layout(
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
         kernel_block_sizes=[kernel_block_size],
+        context={layer_name: layer, second_layer_name: second_layer},
     )
 
+    assert layer.kv_cache is kv_caches[layer_name]
+    assert second_layer.kv_cache is kv_caches[second_layer_name]
     key_cache, value_cache = kv_caches[layer_name]
     expected_shape = (
         num_blocks * block_size // kernel_block_size,
@@ -2765,7 +2769,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
     assert upstream_model_runner.get_kv_cache_layer_configs is patch_attn_utils.get_kv_cache_layer_configs
     assert upstream_model_runner.init_kv_cache is upstream_attn_utils.init_kv_cache
     assert upstream_model_runner.init_kv_cache.__globals__ is vars(upstream_attn_utils)
-    assert upstream_attn_utils.allocate_kv_cache is attn_utils.allocate_kv_cache
+    assert upstream_attn_utils.bind_kv_caches is patch_attn_utils.bind_kv_caches
     caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
     bind_kv_cache_to_layers(caches, layers)
     expected_dims: dict[str, tuple[int, ...]]
@@ -4325,7 +4329,7 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
 
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *args, **kwargs: {name: raw})
     group.kernel_block_size = 128 if manager_block_size != 128 else None
-    key, value = attn_utils.allocate_ascend_kv_cache(
+    key, value = allocate_cache(
         config, torch.device("cpu"), KVCacheLayout.LBNHC, [common_size], attn_groups=[group], shared_layers={}
     )[name]
 
@@ -4380,7 +4384,7 @@ def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
     ]
     common_sizes = [manager_block_size]
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", MagicMock(side_effect=AssertionError("re-grouped")))
-    caches = attn_utils.allocate_ascend_kv_cache(
+    caches = allocate_cache(
         config, torch.device("cpu"), KVCacheLayout.LBNHC, common_sizes, attn_groups=selected_groups, shared_layers={}
     )
 
@@ -4631,6 +4635,44 @@ def _assert_runtime_views_isolated(backing: torch.Tensor, views) -> None:
         for other_idx, other in enumerate(views):
             if other_idx != idx:
                 assert torch.count_nonzero(other) == 0
+
+
+def test_packed_spec_binds_without_a_backend_layout_or_model_name(monkeypatch):
+    spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=2, head_size=64, dtype=torch.int8)
+    config, _, groups, _ = _build_runtime_view_fixture([("packed", spec, object)])
+    runtime = SimpleNamespace(model_config=SimpleNamespace(), kv_transfer_config=None)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    layer = SimpleNamespace()
+    caches = allocate_cache(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, [128], attn_groups=groups, context={"packed": layer}
+    )
+    assert caches["packed"] is layer.kv_cache
+    key, value, scale = layer.kv_cache
+    assert key.shape == value.shape == (4, 128, 2, 64)
+    assert scale.shape == (4, 2, 128, 1)
+    assert scale.dtype == torch.float32
+    assert value.data_ptr() == key.data_ptr() + key[0].nbytes
+    assert scale.data_ptr() == value.data_ptr() + value[0].nbytes
+    assert key[1].data_ptr() == scale.data_ptr() + scale[0].nbytes
+
+
+def test_indexer_spec_counts_only_local_replicated_kernel_pages():
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=512,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.int8,
+        indexer_cp_size=2,
+        sfa_dcp_replicated_indexer_size=3,
+        scale_dim=4,
+        scale_dtype=torch.float16,
+        cache_sparse_li_c4=True,
+    )
+    shapes, dtypes = spec.get_runtime_shapes_and_dtypes(2, 128)
+    assert shapes == ((12, 128, 1, 64), (12, 128, 1, 2, 2))
+    assert dtypes == (torch.int8, torch.float16)
+    with pytest.raises(ValueError, match="local block size"):
+        spec.get_runtime_shapes_and_dtypes(2, 512)
 
 
 def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():

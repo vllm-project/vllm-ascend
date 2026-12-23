@@ -902,7 +902,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         raise AssertionError("Packed cache allocation must produce final shared runtime views")
 
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reject_legacy_reshape)
-    views = attn_utils.allocate_ascend_kv_cache(
+    views = allocate_cache(
         config,
         torch.device("cpu"),
         KVCacheLayout.LBHNC,
@@ -929,7 +929,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     with pytest.raises(
         ValueError, match="require dense unpadded layer blocks|does not store blocks as contiguous pages"
     ):
-        attn_utils.allocate_ascend_kv_cache(
+        allocate_cache(
             config,
             torch.device("cpu"),
             KVCacheLayout.LBHNC,
