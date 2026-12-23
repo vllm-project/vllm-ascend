@@ -2,8 +2,9 @@
 
 ## Description
 
-- **Function**: identifies finite logits for committed tokens, packs the boolean
-  keep mask into request-major output rows, and counts the kept vocabulary entries.
+- **Function**: identifies finite logits for committed tokens, emits bounded
+  compact token IDs and exact packed masks into request-major output rows, and
+  counts the kept vocabulary entries.
 - **Python entry point**: `sampling_mask_from_logits_npu` in
   `vllm_ascend/ops/triton/sample/sampling_mask.py`.
 - **Triton kernel**: `_pack_sampling_mask_kernel_ascend`.
@@ -26,6 +27,14 @@ packed_mask[output_row, i // 8] bit (i % 8) = keep[output_row, i]
 counts[output_row] = sum_i keep[output_row, i]
 ```
 
+The compact output width is bounded to the upstream limit:
+
+```text
+compact_width = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
+token_ids[output_row, :min(counts[output_row], compact_width)]
+    = finite token IDs of output_row in ascending order
+```
+
 An inactive slot has a zero mask and count. Its logits load is masked and
 filled with negative infinity, so slots without a source row are not read.
 Vocabulary tails that are not divisible by eight do not contribute bits or counts.
@@ -38,18 +47,24 @@ The kernel processes one reserved output row per Triton program and scans its vo
 ```text
 logits tile [4096]
     -> finite and active mask [4096]
-    -> int32 sum -> row count
+    -> int32 cumsum prefix positions -> masked compact token-ID writes
     -> reshape [512, 8]
     -> transpose [8, 512]
     -> multiply by bit weights [8, 1]
     -> reduce axis 0
     -> packed bytes [512]
+    -> int32 sum -> row count
 ```
 
 The transpose makes the eight bits for 512 output bytes the reduction axis.
 The bit weights are compile-time constants, so the packing lowers to vector
 transpose, multiply, and reduction operations instead of a tensor-wide loop of
 variable shifts.
+
+For compact IDs, `pos = count + cumsum(keep_i32) - keep_i32` gives each kept
+element its running output position across vocabulary blocks. Stores are masked
+by `keep & (pos < max_num_kept)`, so each row keeps the first `compact_width`
+finite token IDs in ascending order and never writes beyond its compact buffer.
 
 The 4096-element block size also limits temporary storage. The original
 8192-element implementation can exceed Ascend UB capacity for a large
@@ -65,9 +80,9 @@ different row count, with each request starting at its cumulative offset.
 | `logits` | Input | `[num_logits, vocab_size]` | floating point | Processed logits. NaN, `+inf`, and `-inf` entries are excluded. |
 | `cu_num_logits` | Input | `[num_reqs + 1]` or longer | integer | Cumulative source-row offsets; chunk offsets may start above zero. |
 | `num_sampled_tokens` | Input | `[num_reqs]` | integer | Committed-token count per request; slots below this count are active. |
-| `max_num_kept` | Attribute | scalar | Python int | Accepted for upstream compatibility; compact IDs remain unsupported. |
+| `max_num_kept` | Attribute | scalar | Python int | Requested compact width; clamped to `vocab_size` and `MAX_COMPACT_SUPPORT`. |
 | `rows_per_request` | Attribute/Output metadata | scalar | Python int | Reserved slots per request; defaults to 1 and is retained for decoding. |
-| `token_ids` | Output | `[num_output_rows, 0]` | int32 | Zero-width buffer selecting exact packed-mask decoding. |
+| `token_ids` | Output | `[num_output_rows, compact_width]` | int32 | Ascending compact finite token IDs; rows wider than `compact_width` keep their first `compact_width` IDs here and decode from `packed_mask`. |
 | `packed_mask` | Output | `[num_output_rows, ceil(vocab_size / 8)]` | uint8 | Little-bit-order packed finite-logit mask. |
 | `counts` | Output | `[num_output_rows]` | int32 | Number of set bits in each row. |
 | `vocab_size` | Output metadata | scalar | Python int | Original vocabulary size used when unpacking the mask. |
@@ -81,13 +96,16 @@ SamplingMaskTensors.from_logits(
 
 It returns the five-field
 `SamplingMaskTensors(token_ids, packed_mask, counts, vocab_size, rows_per_request)`
-with zero-width `token_ids`. The upstream `tolists()` method consequently uses
-exact packed-mask decoding for non-empty rows.
+with `token_ids` shaped `[num_output_rows, compact_width]`. Upstream `tolists()`
+reads compact IDs directly when `counts[row] <= compact_width`; rows wider than
+the compact buffer are decoded exactly from `packed_mask`.
 
-Compact token-ID generation is temporarily unsupported on Ascend because its
-`tl.cumsum`-based dynamic scatter can hang with Triton-Ascend 3.2.2. The wrapper
-logs this compatibility fallback once per process. Sampling results are
-unchanged, but CPU decoding may be slower than the upstream compact path.
+Compact token-ID generation uses the `tl.cumsum`-based dynamic scatter described
+above. That scatter could hang with Triton-Ascend 3.2.2, so earlier revisions
+returned zero-width `token_ids` and logged a compatibility warning. The zero-width
+fallback was removed after validation on the currently pinned Triton-Ascend
+3.6.0.post2. Validation covered compact, overflow-fallback, ragged request-major,
+graph replay, and non-contiguous inputs on Ascend 910B4-1 (A2).
 
 ## Stride handling
 
@@ -123,6 +141,10 @@ inputs are passed through without a copy.
   legacy three-/four-field interface adapters are not provided.
 - Empty batches skip the kernel launch. Device-side offsets/counts can change
   during graph replay while the captured layouts and `rows_per_request` stay fixed.
+- Compact token IDs occupy `num_output_rows * compact_width` int32 elements per
+  call. The kernel writes only entries below `counts[row]`, or the first
+  `compact_width` entries for wider rows. Upstream `tolists()` reads compact
+  `token_ids` only when `counts[row] <= compact_width`.
 
 ## Origin and differences
 
@@ -138,7 +160,8 @@ inputs are passed through without a copy.
   using compile-time bit weights.
 - The packed bit order, finite-support counts and final decoded token IDs are
   unchanged. Request-major row mapping additionally supports multiple committed
-  tokens; the compact `token_ids` optimization remains an exact bitmask fallback.
+  tokens. Compact token IDs are restored with the bounded width, while wide rows
+  retain the exact bitmask fallback.
 
 ## Test cases
 
@@ -146,8 +169,10 @@ The NPU regression test covers empty, single-token, compact-width boundary,
 over-2048, full-vocabulary, randomly sparse, and inactive rows with a vocabulary
 size not divisible by eight. It also mirrors vLLM v0.29.0's processed top-k and
 top-p support test, retains the large stride-2 UB-overflow regression, adds NaN
-and positive infinity exclusions, checks exact counts and decoded token IDs,
-and verifies that the caller's non-contiguous `logits` view is unchanged.
+and positive infinity exclusions, checks the bounded compact shape and compact
+ID prefixes for rows that fit the width, and verifies exact counts, packed masks,
+and decoded token IDs for both compact and overflow-fallback rows. It also checks
+that the caller's non-contiguous `logits` view is unchanged.
 Request-major cases also cover ragged offsets, inactive slots, empty batches,
 concatenation/slicing and graph replay with updated device metadata.
 
