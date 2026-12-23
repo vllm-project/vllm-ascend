@@ -182,6 +182,8 @@ def plan_hisparse_store_views(
     forward_context: dict[str, Any],
     as_cache_tuple: Callable[..., tuple[torch.Tensor, ...]],
     get_storage_key: Callable[[torch.Tensor], int],
+    *,
+    tp_rank: int,
 ) -> tuple[HiSparseTransferLayout, dict[str, torch.Tensor], set[str]]:
     from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
 
@@ -193,8 +195,10 @@ def plan_hisparse_store_views(
     host_layers = set()
     host_storage_base_ptrs: set[int] = set()
     host_memory_group_ids = set()
+    shared = config.hisparse_shared_host_pool
     for group_id, group in enumerate(config.kv_cache_groups):
-        if not group.enable_kv_transfer:
+        # Only the TP leader can register the shared Host mapping. Each rank keeps its own Indexer.
+        if not group.enable_kv_transfer or (group.host_resident and shared and tp_rank != 0):
             excluded_layer_names.update(group.layer_names)
             continue
         if group.host_resident:

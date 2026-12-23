@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Own pinned HiSparse Host storage and its device mapping.
 
-Core registers an aligned pageable allocation through ``pin_tensor``. AIV
-mapping alone does not make that storage a valid asynchronous DMA destination
-on Ascend. Use pinned storage and Core's existing release ownership.
-Remove the allocation adapter when Core exposes a backend Host-allocation hook.
+Use Core's shared mmap for colocated MLA and pinned storage for private
+pools. Explicit MemFabric pools supply their own NPU mappings.
+Keep the adapter until Core supports backend-managed shared pools and registrations.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import logger
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
@@ -37,16 +37,17 @@ _LEGACY_MEMFABRIC_POOL = Lock()
 _shared_owners: list[torch.Tensor] = []
 
 
-def validate_hisparse_pd_order(vllm_config) -> None:
-    transfer = vllm_config.kv_transfer_config
+def _connectors(transfer: KVTransferConfig | None) -> list[dict]:
     if transfer is None:
-        return
+        return []
     extra = transfer.kv_connector_extra_config or {}
-    children = (
-        extra.get("connectors", [])
-        if transfer.kv_connector == "MultiConnector"
-        else [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra}]
-    )
+    if transfer.kv_connector == "MultiConnector":
+        return extra.get("connectors", [])
+    return [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra}]
+
+
+def validate_hisparse_pd_order(vllm_config) -> None:
+    children = _connectors(vllm_config.kv_transfer_config)
     names = [child.get("kv_connector") for child in children]
     for index, child in enumerate(children):
         if (
@@ -62,7 +63,9 @@ def validate_hisparse_pd_order(vllm_config) -> None:
 class MemFabricSharedHostRegion:
     """One Offload SHARED contribution, exposed through Core's region contract."""
 
-    def __init__(self, tensor_sizes: list[int], *, group=None) -> None:
+    base_tensor: torch.Tensor
+
+    def __init__(self, tensor_sizes: list[int], *, group=None, retain_until_exit: bool = True) -> None:
         from memfabric_hybrid import offload
         from vllm.utils.network_utils import get_open_port
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
@@ -94,28 +97,63 @@ class MemFabricSharedHostRegion:
         config.scene = offload.Scene.SHARED
         config.flags = offload.OFFLOAD_FLAG_HOST_SHM
         config.store_url = f"tcp://127.0.0.1:{port}"
-        # The SDK owns both the shared storage and its per-device mappings.
+        # Core releases a single-rank mapped allocation through the pinned tensor.
+        tensor_owned = group is None and not retain_until_exit
+        self._cleanup = ExitStack()
         try:
-            status = offload.initialize(config)
-            init_error = f"status {status}" if status != 0 else None
+            arena = offload
+            size_bytes = pool_size
+            if tensor_owned:
+                size_bytes = triton.cdiv(self._size, mmap.PAGESIZE) * mmap.PAGESIZE
+                if hasattr(offload, "Offload"):
+                    arena = offload.Offload()
+                else:
+                    # SDK 1.3.0 exposes only a process-wide allocator.
+                    if not _LEGACY_MEMFABRIC_POOL.acquire(blocking=False):
+                        raise RuntimeError("This MemFabric SDK supports one HiSparse Host pool per process")
+                    self._cleanup.callback(_LEGACY_MEMFABRIC_POOL.release)
+            with self._check_tp_stage(group, "initialization"):
+                status = arena.initialize(config)
+                if status != 0:
+                    raise RuntimeError(f"status {status}")
+                self._cleanup.callback(arena.uninitialize)
+            if group is not None:
+                group.barrier()
+            with self._check_tp_stage(group, "mapping"):
+                self._bind_host_pool(arena, size_bytes, group, leader=leader)
+            if retain_until_exit:
+                _shared_owners.append(self.base_tensor)
+                self._cleanup.pop_all()
+            elif tensor_owned:
+                self.base_tensor._hisparse_registration._memfabric_cleanup = self._cleanup.pop_all()
+            else:
+                from vllm_ascend.cpu_binding import register_pinned_host_memory
+
+                register_pinned_host_memory()
+        except BaseException:
+            self.abort_startup_cleanup()
+            raise
+
+    @staticmethod
+    @contextmanager
+    def _check_tp_stage(group, stage: str) -> Iterator[None]:
+        """Keep rollback active on every rank until all local mappings are ready."""
+        error = None
+        try:
+            yield
         except Exception as exc:
-            init_error = str(exc)
+            error = exc
         if group is not None:
-            failures = torch.tensor([init_error is not None], dtype=torch.int32)
+            failures = torch.tensor([error is not None], dtype=torch.int32)
             group.cpu_all_reduce_(failures)
-            failed = bool(failures.item())
-        else:
-            failed = init_error is not None
-        if failed:
-            detail = f": {init_error}" if init_error is not None else " on another TP rank"
-            raise RuntimeError(f"MemFabric shared HiSparse Host pool initialization failed{detail}")
-        if group is not None:
-            group.barrier()
-        self._bind_host_pool(offload, pool_size, group, leader=leader)
+            if failures.item() and error is None:
+                raise RuntimeError(f"MemFabric shared HiSparse Host pool {stage} failed on another TP rank")
+        if error is not None:
+            raise RuntimeError(f"MemFabric shared HiSparse Host pool {stage} failed: {error}") from error
 
     def _bind_host_pool(self, offload, pool_size: int, group, *, leader: bool) -> None:
         result: tuple[int | None, int | None, int, str | None] | None = None
-        owner = None
+        owner: torch.Tensor
         if leader:
             try:
                 owner = offload.empty([pool_size], dtype=torch.int8, pin_memory=True)
@@ -147,15 +185,18 @@ class MemFabricSharedHostRegion:
             if not local_device_ptr:
                 raise RuntimeError("MemFabric did not expose a device address for HiSparse Host Source")
             mapping = MappedHostTensor(owner, memfabric_device_ptr=local_device_ptr)
-        if owner is None:
-            raise RuntimeError("MemFabric shared HiSparse Host allocation is missing")
-        self.base_tensor = owner
+        # Attach the registration to a view to avoid a cycle back to mapping.tensor.
+        self.base_tensor = owner.view_as(owner)
         self.base_tensor._hisparse_registration = mapping
-        _shared_owners.append(owner)
+
+    def abort_startup_cleanup(self) -> None:
+        try:
+            self.cleanup()
+        except Exception:
+            logger.warning("Failed to release the HiSparse Host pool during startup rollback", exc_info=True)
 
     def cleanup(self) -> None:
-        # TransferEngine MRs retain the backing until process exit.
-        pass
+        self._cleanup.close()
 
 
 class MappedHostTensor:
@@ -248,39 +289,9 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
         raise ValueError("HiSparse host allocation must be nonempty")
     allocated_bytes = triton.cdiv(nbytes, mmap.PAGESIZE) * mmap.PAGESIZE
     if memfabric:
-        from memfabric_hybrid import offload
-        from vllm.utils.network_utils import get_open_port
-
-        config = offload.OffloadConfig()
-        config.device_id = torch.npu.current_device()
-        config.reserve_size = triton.cdiv(allocated_bytes, 1024**3) * 1024**3
-        config.alloc_size = config.reserve_size
-        config.world_size = 1
-        config.rank_id = 0
-        config.scene = offload.Scene.SHARED
-        config.flags = offload.OFFLOAD_FLAG_HOST_SHM
-        config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
-        with ExitStack() as cleanup:
-            # SDK 1.3.0 exposes only a process-wide allocator.
-            if hasattr(offload, "Offload"):
-                arena = offload.Offload()
-            else:
-                if not _LEGACY_MEMFABRIC_POOL.acquire(blocking=False):
-                    raise RuntimeError("This MemFabric SDK supports one HiSparse Host pool per process")
-                cleanup.callback(_LEGACY_MEMFABRIC_POOL.release)
-                arena = offload
-            status = arena.initialize(config)
-            if status:
-                raise RuntimeError(f"Failed to initialize the MemFabric HiSparse Host pool: {status}")
-            cleanup.callback(arena.uninitialize)
-            raw = arena.empty([allocated_bytes], dtype=torch.uint8, pin_memory=True)
-            if raw.data_ptr() % mmap.PAGESIZE:
-                raise RuntimeError("MemFabric HiSparse Host allocation is not page aligned")
-            device_ptr = arena.get_dva(raw.data_ptr())
-            if not device_ptr:
-                raise RuntimeError("MemFabric did not provide a HiSparse device address")
-            mapping = MappedHostTensor(raw, memfabric_device_ptr=device_ptr)
-            mapping._memfabric_cleanup = cleanup.pop_all()
+        region = MemFabricSharedHostRegion([allocated_bytes], retain_until_exit=False)
+        raw = region.base_tensor
+        mapping = raw._hisparse_registration
     else:
         # Align a view of PTA's pinned allocation without creating a second pool.
         owner = torch.empty(allocated_bytes + mmap.PAGESIZE - 1, dtype=torch.uint8, pin_memory=True)
@@ -295,17 +306,10 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
 
 
 def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
-    if transfer is None:
-        return False
-    extra = transfer.kv_connector_extra_config or {}
-    if transfer.kv_connector == "MultiConnector":
-        connectors = extra.get("connectors", [])
-    else:
-        connectors = [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra}]
     return any(
         connector.get("kv_connector") == "HiSparseConnector"
         and (connector.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
-        for connector in connectors
+        for connector in _connectors(transfer)
     )
 
 
@@ -321,89 +325,75 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
     return False
 
 
+def _can_share_mmap(config) -> bool:
+    from vllm.utils.host_memory import HOST_REGISTER_CHUNK_BYTES
+    from vllm.v1.hisparse.layout import get_hisparse_host_pool_bytes
+
+    transfer = config.kv_transfer_config
+    if transfer is None or transfer.kv_role != "kv_both":
+        return False
+    # The entire pool must fit in one contiguous AIV mapping.
+    return (
+        all(child.get("kv_role", "kv_both") == "kv_both" for child in _connectors(transfer))
+        and get_hisparse_host_pool_bytes(config) <= HOST_REGISTER_CHUNK_BYTES
+    )
+
+
 @contextmanager
-def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
-    """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
-    token = share_host_pool_for_planning.set(uses_memfabric_pd(transfer))
+def plan_shared_host_pool(config) -> Iterator[None]:
+    """Let Core apply the MLA and parallel layout checks for TP sharing."""
+    transfer = config.kv_transfer_config
+    # Colocated TP ranks need a node-local mmap or MemFabric loopback store.
+    share = uses_memfabric_pd(transfer) or (
+        getattr(config.parallel_config, "nnodes_within_dp", None) == 1
+        and (_uses_memfabric(transfer) or _can_share_mmap(config))
+    )
+    token = share_host_pool_for_planning.set(share)
     try:
         yield
     finally:
         share_host_pool_for_planning.reset(token)
 
 
-class AscendHiSparseOffloadManager:
-    def __init__(self, size: int, *, shared: bool) -> None:
-        from vllm.distributed import get_tp_group
-
-        if size <= 0:
-            raise ValueError("HiSparse Source must be nonempty")
-        group = get_tp_group() if shared else None
-        region = MemFabricSharedHostRegion([size], group=group)
-        self.shared_region = region if group is not None else None
-        self.is_host_writer = group is None or group.rank_in_group == 0
-        self.source = region.base_tensor[:size]
-        self.source._hisparse_registration = region.base_tensor._hisparse_registration
-        self.source._hisparse_registration.offload_manager = self
-
-    @classmethod
-    def from_host_pool(cls, pool):
-        registration = getattr(pool.registered, "_hisparse_registration", None)
-        manager = getattr(registration, "offload_manager", None)
-        if not isinstance(manager, cls):
-            raise RuntimeError("Ascend HiSparse worker requires a manager-owned Source")
-        return manager
-
-
 def install() -> None:
-    from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.hisparse import runtime
     from vllm.v1.hisparse.backend import get_hisparse_backend
 
-    from vllm_ascend import ascend_config
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
-    original_pinned = runtime.allocate_pinned_host_pool
-    if getattr(original_pinned, "_ascend_pinned_private_pool", False):
-        return
-
-    @wraps(original_pinned)
-    def allocate_pinned(size):
-        backend = get_hisparse_backend()
-        if isinstance(backend, AscendHiSparseBackend):
-            config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
-            transfer = config.kv_transfer_config if config is not None else None
-            payload = allocate_mapped_host((size,), torch.int8, memfabric=_uses_memfabric(transfer))
-            registration = payload._hisparse_registration
-            registered = registration.tensor.view(torch.int8)
-            registered._hisparse_registration = registration
-            return registered[:size], registered
-        return original_pinned(size)
-
-    allocate_pinned.__dict__["_ascend_pinned_private_pool"] = True
-    runtime.allocate_pinned_host_pool = allocate_pinned
-
     original = runtime.HiSparseHostPool.allocate
-    if getattr(original, "_ascend_memfabric_host_pool", False):
+    if getattr(original, "_ascend_host_pool", False):
         return
 
     @wraps(original)
     def allocate(pool, size):
-        shared = pool.kv_cache_config.hisparse_shared_host_pool
-        if (
-            pool.backing is not None
-            or not isinstance(get_hisparse_backend(), AscendHiSparseBackend)
-            or not (shared or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
-        ):
+        if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)
-        manager = AscendHiSparseOffloadManager(size, shared=shared)
-        registration = manager.source._hisparse_registration
-        registered = registration.tensor.view(torch.int8)
-        registered._hisparse_registration = registration
-        pool.registered = registered
-        pool.pinned = [registered]
-        pool.shared_region = manager.shared_region
-        pool.backing = registered[:size]
+        shared = pool.kv_cache_config.hisparse_shared_host_pool
+        transfer = pool.vllm_config.kv_transfer_config
+        pd = uses_memfabric_pd(transfer)
+        if pd or _uses_memfabric(transfer):
+            from vllm.distributed import get_tp_group
+
+            region = MemFabricSharedHostRegion([size], group=get_tp_group() if shared else None, retain_until_exit=pd)
+            pool.shared_region = region if shared else None
+            pool.registered = region.base_tensor
+        elif shared:
+            from vllm_ascend.cpu_binding import register_pinned_host_memory
+
+            backing = original(pool, size)
+            # Core pins one view per host_registration_ranges entry. AIV needs one contiguous mapping.
+            if len(pool.pinned) != 1:
+                raise RuntimeError(f"HiSparse shared mmap requires one pinned range, got {len(pool.pinned)}")
+            pool.registered = pool.pinned[0]
+            register_pinned_host_memory()
+            return backing
+        else:
+            runtime.check_hisparse_host_memory(size)
+            pool.registered = allocate_mapped_host((size,), torch.int8)
+        pool.pinned = [pool.registered]
+        pool.backing = pool.registered[:size]
         return pool.backing
 
-    allocate.__dict__["_ascend_memfabric_host_pool"] = True
+    allocate.__dict__["_ascend_host_pool"] = True
     runtime.HiSparseHostPool.allocate = allocate  # type: ignore[method-assign, assignment]

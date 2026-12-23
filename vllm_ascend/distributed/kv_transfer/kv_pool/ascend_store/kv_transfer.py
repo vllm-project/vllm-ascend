@@ -603,7 +603,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         group_uses_align_state: list[bool] | None = None,
         enable_kv_event: bool = False,
         worker: Any = None,
-        sharded_mamba_group_ids: set[int] | None = None,
+        full_write_group_ids: set[int] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
         num_hash_lookahead_tokens: int = 0,
     ):
@@ -627,7 +627,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         self.stored_requests: dict[str, set[int]] = {}
         self._next_local_store_job_id = -1
         self.group_uses_align_state = group_uses_align_state or []
-        self.sharded_mamba_group_ids = sharded_mamba_group_ids or set()
+        self.full_write_group_ids = full_write_group_ids or set()
         self.enable_kv_event = enable_kv_event
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.completed_events_lock = threading.Lock()
@@ -1088,7 +1088,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
              1        0 / 2            2      2, 6, ...
              1        1 / 3            3      3, 7, ...
         """
-        if group_id in self.sharded_mamba_group_ids:
+        if group_id in self.full_write_group_ids:
             return 0, 1
         if self.dcp_size > 1:
             align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]

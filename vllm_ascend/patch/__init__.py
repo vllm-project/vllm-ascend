@@ -29,12 +29,12 @@
 # What's Patched and how it works:
 # --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
-#   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
-#   Why: AIV mapping alone does not enable DMA to pageable Host storage.
-#   How: Installed only by the HiSparse backend; allocate private pinned storage
-#        before Core builds cache views, retaining Core's release lifecycle.
-#   Related PR: No backend Host-allocation hook exists in the supported Core.
-#   Future plan: Replace this adapter with that upstream hook when available.
+#   Target: vllm.v1.hisparse.runtime.HiSparseHostPool.allocate.
+#   Why: Ascend requires an AIV mapping and DMA access to the same Host storage.
+#   How: Reuse Core's shared mmap or allocate private pinned or MemFabric storage.
+#        Core owns the pool lifetime.
+#   Core's allocate_host_pool hook only handles private storage on recent versions.
+#   Future plan: Remove the adapter when Core supports shared pools and registration ownership.
 # --------------------------------
 # * vllm_ascend/hisparse/backend.py (HiSparse backend initialization):
 #   Target: HiSparseConnectorWorker._init_dma and invalidate_blocks in vLLM Core.

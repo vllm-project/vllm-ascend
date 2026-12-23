@@ -313,7 +313,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if hisparse_enabled:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
-            host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
+            host_pool_plan = plan_shared_host_pool(vllm_config)
         with host_pool_plan:
             if get_shared_backing_layers(kv_cache_groups):
                 # Only materialize the target. The draft aliases its first BF16 descriptor.

@@ -549,10 +549,20 @@ def test_shared_host_boundary_puts_keep_indexer_on_follower(finishing_tail):
         )
         store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
         host_ids = frozenset() if rank else frozenset({2})
-        send = KVCacheStoreSendingThread(store, db, sizes, tp_rank=rank, tp_size=2, host_memory_group_ids=host_ids)
+        send = KVCacheStoreSendingThread(
+            store,
+            db,
+            sizes,
+            tp_rank=rank,
+            tp_size=2,
+            put_step=2,
+            host_memory_group_ids=host_ids,
+            full_write_group_ids=set(host_ids),
+            group_uses_align_state=[False, True, False],
+        )
         assert send._store_boundary_puts(req)
         calls = store.put.call_args_list
-        assert calls[0].args[1] == [[1020], [1024], [1028], [2800]]
+        assert calls[0].args[1] == ([[1024], [2800]] if rank else [[1020], [1028], [2800]])
         if rank:
             assert len(calls) == 1
         else:

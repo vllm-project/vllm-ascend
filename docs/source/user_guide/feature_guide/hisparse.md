@@ -70,6 +70,12 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
 --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":4}}'
 ```
 
+For colocated MLA with or without MemCache, eligible TP ranks share one Host
+pool per replica. TP groups spanning nodes keep private pools.
+The default path uses `/dev/shm`, so reserve enough space
+for `host_pool_gib` per local replica. Each rank keeps its own Indexer cache.
+Explicit `memfabric` configurations use MemFabric for the Host pool.
+
 For native C8 on 950PR&950DT Products, replace the two dtype options with:
 
 ```bash
