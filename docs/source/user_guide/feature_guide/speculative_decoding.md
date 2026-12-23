@@ -49,6 +49,13 @@ In the matrix MTP column, `✅` means supported, a number is the validated
 The tables below summarize that column and the MTP configurations documented in
 the model tutorials.
 
+The A2/A3 entries in all three tables below follow the support matrix's A2/A3
+tab, whose feature status applies only to A3 hardware; for A2, refer to the
+[Model Tutorials](../../tutorials/models/index.md). The Atlas 300I Duo table has
+only a generic speculative decoding column and no method-specific columns, so
+this guide lists Atlas 300I Duo MTP support only where a model tutorial
+documents an MTP configuration.
+
 Models with verified MTP support:
 
 | Model | 950DT Products | A2/A3 | Atlas 300I Duo |
@@ -97,9 +104,9 @@ Models whose MTP support is unverified (`🟡`):
 | [Kimi-K2.6](../../tutorials/models/Kimi-K2.6.md) | A2/A3 |
 | [Kimi-K3.1-Pro](../../tutorials/models/Kimi-K3.1-Pro.md) | 950DT Products, A2/A3 |
 | [Muse Glimmer 1.5 30B](../../tutorials/models/MuseGlimmer.md) | 950DT Products |
-| [Qwen3-Dense](../../tutorials/models/Qwen3-Dense.md) | A2/A3, Atlas 300I Duo |
-| [Qwen3-30B-A3B](../../tutorials/models/Qwen3-30B-A3B.md) | A2/A3, Atlas 300I Duo |
-| [Qwen3-VL](../../tutorials/models/Qwen-VL-Dense.md) | A2/A3, Atlas 300I Duo |
+| [Qwen3-Dense](../../tutorials/models/Qwen3-Dense.md) | A2/A3 |
+| [Qwen3-30B-A3B](../../tutorials/models/Qwen3-30B-A3B.md) | A2/A3 |
+| [Qwen3-VL](../../tutorials/models/Qwen-VL-Dense.md) | A2/A3 |
 | [Qwen3-VL-30B-A3B](../../tutorials/models/Qwen3-VL-30B-A3B-Instruct.md) | A2/A3 |
 
 Models not listed in these tables either have no MTP entry in the support matrix or are not listed there. The support matrix marks `GLM-5.1`, `Kimi-K2.6`, `Qwen3-30B-A3B`, and `Qwen3.5-27B` as unmaintained (`🔴`).
