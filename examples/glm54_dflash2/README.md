@@ -17,7 +17,10 @@ set -e
 cd /vllm-workspace/vllm-ascend
 python -c 'import pathlib, vllm_ascend; assert pathlib.Path(vllm_ascend.__file__).resolve().parent == pathlib.Path.cwd() / "vllm_ascend"'
 git apply --check /pr/examples/glm54_dflash2/target.patch
+speculator=vllm_ascend/worker/v2/spec_decode/dflash2/speculator.py
+echo "ddd0f4e189d85e80c3b8131c7fdc9213c5922ccbf93c5343b6a8e0bdbf9fa852  $speculator" | sha256sum -c -
 test ! -e vllm_ascend/models/glm54_dflash2.py
+cp "/pr/$speculator" "$speculator"
 cp /pr/vllm_ascend/models/glm54_dflash2.py vllm_ascend/models/
 git apply /pr/examples/glm54_dflash2/target.patch
 ```
@@ -32,6 +35,12 @@ image's pinned vLLM lacks that module, so a local validator supports the
 same boundary conventions. The image owns its decoder and captures residuals
 locally. Each new loop cycle sees the previous gate's committed output.
 The compatibility patch applies only to this decoder.
+
+The checksum verifies the original A5 DFlash2 speculator before copying the
+chunked projection implementation. For five separate 6,144-wide BF16 features,
+each eager concatenation holds at most 2,048 rows (120 MiB per rank), compared
+with 960 MiB for a single 16,384-row concatenation. These are tensor sizes.
+Measure peak device memory and prefill latency separately.
 
 ## Run the DFlash2 comparison
 
