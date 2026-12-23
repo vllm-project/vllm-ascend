@@ -27,7 +27,7 @@ Tool calling lets the model select a client-defined function and return its argu
 | Engine | vLLM Ascend. |
 | Model | Verified models and their parsers are listed in the parser mapping table below. Other models follow vLLM parser support. |
 | Feature Mutual Exclusion | Can be used with reasoning parsers. Gemma4 also requires the tool chat template described below. |
-| Software Dependencies | Gemma4 requires the Gemma4 tool chat template from the matching vLLM release, downloaded to an absolute local path. |
+| Software Dependencies | Gemma4 requires the Gemma4 tool chat template from the matching vLLM release, downloaded to a local path. |
 | Other Limitations | The serving process parses tool calls but does not execute the functions. |
 
 ## Feature Usage
@@ -35,7 +35,7 @@ Tool calling lets the model select a client-defined function and return its argu
 ### Environment Preparation
 
 - A deployed model service, as described in the model tutorial. See [Supported Models](../support_matrix/supported_models.md) and the [Feature Guide](index.md) for the wider support matrix and configuration options.
-- For Gemma4, the Gemma4 tool chat template from vLLM downloaded to an absolute path inside the serving environment (for example, `/root/.cache/tool_chat_template_gemma4.jinja` after entering the container; see the Gemma4 command below).
+- For Gemma4, the Gemma4 tool chat template from vLLM downloaded to a local path inside the serving environment (for example, `${HOME}/.cache/tool_chat_template_gemma4.jinja` after entering the container; see the Gemma4 command below).
 
 ### Usage Example
 
@@ -56,7 +56,7 @@ Key parameter description:
 | --- | --- |
 | `--enable-auto-tool-choice` | Lets the model select a tool when the request contains `tools`. |
 | `--tool-call-parser` | Converts the generated tool-call text into OpenAI-compatible `tool_calls` entries. The value is model-specific; select it from the mapping table below. |
-| `--chat-template` | Chat template used by the model. Gemma4 requires the Gemma4 tool chat template from vLLM downloaded to an absolute path. |
+| `--chat-template` | Chat template used by the model. Gemma4 requires the Gemma4 tool chat template from vLLM downloaded to a local path. |
 | `--reasoning-parser` | Splits reasoning content from the final answer. Models that pair a reasoning parser with tool calling, such as Hy4 (`hy_v4`) and Muse Glimmer (`muse_glimmer`), configure both flags as shown in their tutorials. |
 
 Supported models and parsers:
@@ -87,12 +87,13 @@ Supported models and parsers:
 
 Parser availability depends on the vLLM version bundled with vLLM Ascend. For example, vLLM v0.22.1 does not register the `dots` parser used by [Dots3 Note](../../tutorials/models/Dots3-Note.md), and vLLM v0.23.0 does not register the `hy_v4` tool or reasoning parsers used by [Hy4-preview](../../tutorials/models/Hy4-preview.md) and the related Hy4 models. Use a vLLM build that provides the parser before passing these flags; vLLM v0.35.0 provides both `dots` and `hy_v4`.
 
-Gemma4 requires an absolute path to the Gemma4 tool chat template from vLLM. Run the template download inside the serving environment (for example, after entering the container, where the prebuilt image mounts the host user cache at `/root/.cache`), then pass the template to the command. The following example uses the `google/gemma-4-31B-it` checkpoint and the four-NPU deployment settings from the [Gemma4 tutorial](../../tutorials/models/Gemma4.md); substitute a local model path if you downloaded the weights:
+Gemma4 requires the Gemma4 tool chat template from vLLM. Downloading it to an absolute path inside the serving environment is a portable choice, because the launch command then works from any working directory, including wheel installations. Run the template download inside the serving environment (for example, after entering the container, where `${HOME}` is `/root` and the prebuilt image mounts the host user cache at `/root/.cache`), then pass the template to the command. The following example uses the `google/gemma-4-31B-it` checkpoint and the four-NPU deployment settings from the [Gemma4 tutorial](../../tutorials/models/Gemma4.md); substitute a local model path if you downloaded the weights:
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
-curl -fsSL -o /root/.cache/tool_chat_template_gemma4.jinja \
+mkdir -p "${HOME}/.cache"
+curl -fsSL -o "${HOME}/.cache/tool_chat_template_gemma4.jinja" \
   https://raw.githubusercontent.com/vllm-project/vllm/{{ vllm_version }}/examples/tool_chat_template_gemma4.jinja
 
 vllm serve google/gemma-4-31B-it \
@@ -100,9 +101,10 @@ vllm serve google/gemma-4-31B-it \
   --trust-remote-code \
   --enable-auto-tool-choice \
   --tool-call-parser gemma4 \
-  --chat-template /root/.cache/tool_chat_template_gemma4.jinja \
+  --chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja" \
   --tensor-parallel-size 4 \
-  --max-model-len 32768
+  --max-model-len 32768 \
+  --enforce-eager
 ```
 
 ### Verifying the Feature
@@ -139,7 +141,7 @@ Expected result: the response returns HTTP 200. Because `tool_choice` is `auto`,
 | --- | --- | --- | --- | --- | --- |
 | `--enable-auto-tool-choice` | flag | off | Yes | on/off | Lets the model select a tool when the request contains `tools`. |
 | `--tool-call-parser` | str | none | Yes | Parser name from the mapping table above | Converts generated tool-call text into OpenAI-compatible `tool_calls` entries. |
-| `--chat-template` | str | model default | For Gemma4 | Path to a chat template file | Chat template applied by the server. Gemma4 requires the Gemma4 tool chat template from vLLM downloaded to an absolute path. |
+| `--chat-template` | str | model default | For Gemma4 | Path to a chat template file | Chat template applied by the server. Gemma4 requires the Gemma4 tool chat template from vLLM downloaded to a local path. |
 | `--reasoning-parser` | str | none | No | Matching reasoning parser name | Splits reasoning content from the final answer. Required for models that pair reasoning output with tool calling, as shown in their tutorials. |
 
 For additional parser options and request examples, see the [vLLM tool calling documentation](https://docs.vllm.ai/en/latest/features/tool_calling/).
