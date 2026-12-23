@@ -194,6 +194,10 @@ def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int
         )
     ):
         return 0
+    bound = getattr(metadata, "qsa_av_query_bound", None)
+    if bound is not None:
+        # Mixed eager batches can include prefills longer than the decode bound.
+        return max(bound, int(getattr(metadata, "max_query_len", 0)))
     if getattr(metadata, "num_prefills", None) == 0:
         width = int(getattr(metadata, "decode_query_len", 0) or 0)
         if width >= 1:

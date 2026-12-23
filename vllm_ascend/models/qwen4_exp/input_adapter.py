@@ -400,7 +400,13 @@ class Qwen4ExpPreparedInputAdapter:
 
         import cann_ops_transformer  # noqa: F401
 
+        av_bound = getattr(metadata, "qsa_av_query_bound", None)
+        if av_bound is not None and query_start_loc.numel() != requests + 1:
+            raise ValueError("Adaptive QLI requires one device boundary per request and a final offset")
         cu_q_clamped = query_start_loc.clamp_max(live_rows)
+        if av_bound is not None:
+            # Padded slots can still point at previously occupied sequence entries.
+            lengths = torch.where(cu_q_clamped.diff() > 0, lengths, 0)
         compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
         residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
         generated = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
