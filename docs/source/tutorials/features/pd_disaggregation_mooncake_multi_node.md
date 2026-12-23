@@ -355,12 +355,12 @@ Please note that each P/D node will occupy ports ranging from `kv_port` to `kv_p
 
 #### Choosing kv_port
 
-On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which randomly allocates ports within range `[20000, 20000 + npu_per_node × 1000)`. If `kv_port` overlaps with this range, intermittent port conflicts may occur. To avoid this, configure `kv_port` according to the table below:
+On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer. Its host listener allocator reserves 100 ports per physical NPU ID starting at base port 20000 (configurable with `MC_ASCEND_BASE_PORT`/`ASCEND_BASE_PORT`), so the ports used on a node fall within range `[20000, 20000 + npu_per_node × 100)`. If `kv_port` overlaps with this range, intermittent port conflicts may occur. To avoid this, configure `kv_port` according to the table below:
 
 | NPUs per Node | Reserved Port Range | Recommended kv_port |
 |---------------|---------------------|---------------------|
-| 8             | 20000 - 27999       | >= 28000            |
-| 16            | 20000 - 35999       | >= 36000            |
+| 8             | 20000 - 20799       | >= 20800            |
+| 16            | 20000 - 21599       | >= 21600            |
 
 !!! warning
 
@@ -1057,7 +1057,7 @@ export HCCL_ALGO=level0:fullmesh
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export VLLM_RPC_TIMEOUT=3600000
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_BUFFSIZE=512
 export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
@@ -1140,7 +1140,7 @@ export HCCL_ALGO=level0:fullmesh
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export VLLM_RPC_TIMEOUT=3600000
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_BUFFSIZE=512
 export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
@@ -1262,7 +1262,7 @@ export D_IP=192.0.2.20
 curl --fail "http://${P_IP}:8100/health"
 curl --fail "http://${D_IP}:8200/health"
 python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-    --host 0.0.0.0 --port 8000 \
+    --host 0.0.0.0 --port 9000 \
     --prefiller-hosts "$P_IP" --prefiller-ports 8100 \
     --decoder-hosts "$D_IP" --decoder-ports 8200
 ```
@@ -1271,15 +1271,15 @@ The proxy points at each node's single API endpoint; the server distributes
 requests across its local DP ranks. Do not also run `launch_online_dp.py` for
 this example. Keep these unauthenticated example endpoints on a trusted network.
 
-## 7. Example Proxy for Deployment
+## 7. Example Proxy for Deployment {: #7-example-proxy-for-deployment}
+
+For `MooncakeConnectorV2` with `use_layerwise=true` on both P and D, use
+`load_balance_proxy_layerwise_server_example.py`. With pull mode, use
+`load_balance_proxy_server_example.py`.
 
 The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
 `regex`, and `uvicorn` on the proxy host.
-
-With the Mooncake layerwise push connector, send one prompt per HTTP request;
-multi-prompt requests can hang waiting for KV transfer. Concurrent requests are
-supported with any worker count.
 
 In layerwise multi-worker mode, clients use `--port`, while D nodes send callbacks
 directly to the owning worker on ports `--port + 1` through `--port + --workers`.
@@ -1417,7 +1417,7 @@ Both proxies share the following backend options.
 
 | Parameter | Applies to | Default | Example value | Meaning and constraints |
 | --- | --- | --- | --- | --- |
-| `--port` | Both | Layerwise: `9000`, non-layerwise: `8000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`, avoiding the default P/D ports `8001`/`8002`. |
+| `--port` | Both | `9000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`. |
 | `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
 | `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
 | `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
@@ -1463,7 +1463,7 @@ models = [
         request_rate = 14,
         retry = 2,
         host_ip = "192.0.0.1", # Proxy service host IP
-        host_port = 8000,  # Proxy service Port
+        host_port = 9000,  # Proxy service Port
         max_out_len = 10,
         batch_size=768,
         trust_remote_code=True,

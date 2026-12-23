@@ -3,12 +3,14 @@
 
 from unittest.mock import patch
 
+from vllm import ModelRegistry
+
 from vllm_ascend import models
 
 
 def _registered_architectures() -> list[str]:
     architectures: list[str] = []
-    with patch.object(models.ModelRegistry, "register_model", side_effect=lambda name, _: architectures.append(name)):
+    with patch.object(ModelRegistry, "register_model", side_effect=lambda name, _: architectures.append(name)):
         models.register_model()
     return architectures
 

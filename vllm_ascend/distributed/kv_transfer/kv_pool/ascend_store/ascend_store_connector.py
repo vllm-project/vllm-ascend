@@ -32,8 +32,12 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
+    validate_standalone_memcache_worker_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
@@ -265,6 +269,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
         else:
+            if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
+                validate_standalone_memcache_worker_config()
             self.connector_worker = create_kv_pool_worker(
                 vllm_config,
                 self.use_layerwise,
@@ -626,9 +632,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """Return KV block IDs that failed to load on the worker."""
+        """Drain load failures and report block IDs the scheduler can handle."""
         assert self.connector_worker is not None
-        return self.connector_worker.get_block_ids_with_load_errors()
+        invalid_blocks = self.connector_worker.get_block_ids_with_load_errors()
+        if invalid_blocks and self.use_layerwise and self.connector_worker.num_kv_cache_groups > 1:
+            # The scheduler rejects flat block IDs because IDs can repeat across KV cache groups.
+            logger.error(
+                "Layerwise KV load failed for %d block IDs in a multi-group cache. "
+                "Continuing without scheduler recovery may produce incorrect output.",
+                len(invalid_blocks),
+            )
+            return set()
+        return invalid_blocks
 
     def get_kv_connector_kv_cache_events(self) -> AscendStoreKVEvents | None:
         """Return this poll's events, including an empty batch.

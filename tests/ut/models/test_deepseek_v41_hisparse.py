@@ -492,6 +492,7 @@ def test_mla_indexer_state_content_size_bytes_prevents_scale_overlap():
         key, scale = kv_caches[name]
         assert torch.all(key == idx * 10) and torch.all(scale == idx * 10 + 1)
 
+
 def test_cache_groups_rejects_partly_missing_source_list():
     config = _vllm_config_with_sources([2, 20])
     config.model_config = SimpleNamespace(hf_config=SimpleNamespace(index_topk=512))
@@ -568,6 +569,7 @@ def test_mixed_source_page_dma_descriptors(restore):
     assert actual.src_np.tolist() == expected_src
     assert actual.dst_np.tolist() == expected_dst
     assert actual.sizes_np.tolist() == [128 * 8, 64 * 8]
+
 
 @pytest.mark.parametrize("legacy_v41", [False, True])
 def test_runtime_hooks_require_a_legacy_v41_handle(legacy_v41):

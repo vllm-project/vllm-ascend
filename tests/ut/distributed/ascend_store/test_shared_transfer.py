@@ -10,10 +10,9 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
-from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
@@ -179,24 +178,27 @@ def transfer(
     kv_role=None,
     prefetch=False,
     parallel_lookup=False,
+    store_tp=4,
 ):
     layout, caches = attention(tp, rank, source=source, chunk=4)
     spec = next(iter(layout.specs.values()))
+    draft_name = "draft.attn"
+    modules: dict[str, SimpleNamespace] = {}
     if mtp:
-        draft_name = "draft.attn"
         values = next(iter(caches.values()))
         caches[draft_name] = tuple(value + 100 if source else value.clone() for value in values)
-        specs = {**layout.specs, draft_name: replace(spec, is_draft=True)}
-        spec = UniformTypeKVCacheSpecs(block_size=4, kv_cache_specs=specs)
+        modules = {name: SimpleNamespace(is_draft_layer=(name == draft_name)) for name in caches}
+    group = KVCacheGroup.from_layers(dict.fromkeys(caches, FullAttentionManager.layer_config(spec)))
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=enforce_eager),
             speculative_config=SimpleNamespace(method="mtp", draft_model_config=None) if mtp else None,
+            compilation_config=SimpleNamespace(static_forward_context=modules),
             kv_transfer_config=SimpleNamespace(
                 kv_connector="LayerwisePoolConnector",
                 kv_role=kv_role,
                 kv_connector_extra_config={
-                    "store_tp_size": 4,
+                    "store_tp_size": store_tp,
                     "use_layerwise": layerwise,
                     "shared_pool_prefetch": prefetch,
                     "cache_prefix": "weights-v1",
@@ -209,9 +211,7 @@ def transfer(
         cache_transfer_granularity=4,
         kv_cache_config=SimpleNamespace(
             num_blocks=3,
-            kv_cache_groups=[
-                SimpleNamespace(layer_names=list(caches), kv_cache_spec=spec),
-            ],
+            kv_cache_groups=[group],
         ),
         tp_size=tp,
         tp_rank=rank,
@@ -568,39 +568,74 @@ def test_prefetch_checks_cross_owner_byte_ranges():
     assert _disjoint_buffer_owners({"first": storage[:9], "second": storage[8:12], "third": storage[12:]}) == {"third"}
 
 
-def test_shared_slot_prefetch_requires_distinct_groups_and_exact_page_stride():
+@pytest.mark.parametrize("overlay_style", ["positive_layer_stride", "legacy_zero_stride"])
+def test_shared_slot_prefetch_requires_distinct_groups_and_exact_page_stride(overlay_style):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 
     alignment = KV_CACHE_BUFFER_ALIGNMENT
     blocks, stride = 4, 32
-    backing = torch.empty(alignment + blocks * stride, dtype=torch.uint8)
+    slot_bytes = blocks * stride
+    total_bytes = 2 * slot_bytes
+    backing = torch.empty(alignment + total_bytes, dtype=torch.uint8)
     offset = -backing.data_ptr() % alignment
-    first = backing[offset:].as_strided((blocks, 16), (stride, 1))
-    second = backing[offset + 4 :].as_strided((blocks, 16), (stride, 1))
-    config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(layer_names=["first"]), SimpleNamespace(layer_names=["second"])],
-        kv_cache_tensors=[
+    aligned_base = backing[offset:].data_ptr()
+    first_0 = backing[offset:].as_strided((blocks, 16), (stride, 1))
+    second_0 = backing[offset + 4 :].as_strided((blocks, 16), (stride, 1))
+    first_1 = backing[offset + slot_bytes :].as_strided((blocks, 16), (stride, 1))
+    second_1 = backing[offset + slot_bytes + 4 :].as_strided((blocks, 16), (stride, 1))
+    if overlay_style == "positive_layer_stride":
+        kv_cache_tensors = [
             SimpleNamespace(
-                layers=["first", "second"], block_stride=stride, layer_stride=0, offset=0, size=blocks * stride
-            )
+                layers=["first_0", "first_1"], block_stride=stride, layer_stride=slot_bytes, offset=0, size=total_bytes
+            ),
+            SimpleNamespace(
+                layers=["second_0", "second_1"],
+                block_stride=stride,
+                layer_stride=slot_bytes,
+                offset=0,
+                size=total_bytes,
+            ),
+        ]
+    else:
+        kv_cache_tensors = [
+            SimpleNamespace(
+                layers=["first_0", "second_0"], block_stride=stride, layer_stride=0, offset=0, size=total_bytes
+            ),
+            SimpleNamespace(
+                layers=["first_1", "second_1"], block_stride=stride, layer_stride=0, offset=slot_bytes, size=total_bytes
+            ),
+        ]
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["first_0", "first_1"]),
+            SimpleNamespace(layer_names=["second_0", "second_1"]),
         ],
+        kv_cache_tensors=kv_cache_tensors,
         num_blocks=blocks,
     )
-    caches = {"first": first, "second": second}
+    caches = {"first_0": first_0, "second_0": second_0, "first_1": first_1, "second_1": second_1}
     assert not _disjoint_buffer_owners(caches)
     slots = _certified_shared_slots(config, caches)
     assert set(slots) == set(caches)
-    assert [slots[name].group for name in caches] == [0, 1]
+    assert [slots[name].group for name in caches] == [0, 1, 0, 1]
     assert _disjoint_buffer_owners(caches, slots) == set(caches)
-    slot = slots["first"]
-    assert slot.contains(2, first[2].data_ptr(), 16)
-    assert not slot.contains(2, first[1].data_ptr(), 16)
-    assert not slot.contains(2, first[2].data_ptr(), stride + 1)
-    assert not slot.contains(0, first[0].data_ptr(), 16)
+    assert slots["first_0"].index == slots["second_0"].index
+    assert slots["first_1"].index == slots["second_1"].index
+    assert slots["first_1"].index != slots["first_0"].index
+    assert slots["first_0"].base == aligned_base
+    assert slots["first_1"].base == slots["second_1"].base == aligned_base + slot_bytes
+    slot_0 = slots["first_0"]
+    slot_1 = slots["first_1"]
+    assert slot_0.contains(2, first_0[2].data_ptr(), 16)
+    assert not slot_0.contains(2, first_0[1].data_ptr(), 16)
+    assert not slot_0.contains(2, first_0[2].data_ptr(), stride + 1)
+    assert not slot_0.contains(0, first_0[0].data_ptr(), 16)
+    assert slot_1.contains(2, first_1[2].data_ptr(), 16)
+    assert not slot_1.contains(2, first_0[2].data_ptr(), 16)
 
     wrong_stride = backing[offset + 4 :].as_strided((blocks, 16), (stride - 1, 1))
-    assert not _certified_shared_slots(config, {"first": first, "second": wrong_stride})
-    config.kv_cache_groups = [SimpleNamespace(layer_names=["first", "second"])]
+    assert set(_certified_shared_slots(config, {**caches, "second_0": wrong_stride})) == {"first_1", "second_1"}
+    config.kv_cache_groups = [SimpleNamespace(layer_names=list(caches))]
     assert not _certified_shared_slots(config, caches)
 
 
@@ -879,6 +914,25 @@ def test_save_range_skips_previous_chunks_and_uncommitted_hashes():
         worker._plans(request, writing=True)
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("malformed", [False, True])
+def test_shared_probe_shape_error_skips_save_and_releases_pin(monkeypatch, warm, malformed):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    writer, _ = transfer(backend, 2, 0, False, True)
+    request = saved_request()
+    request.event_id = 7
+    request.shared_pool_prefix_end = 4 if warm else 0
+    reply = [] if malformed else BatchResultShapeError("invalid metadata")
+    monkeypatch.setattr(backend, "batch_is_readable", MagicMock(side_effect=[reply]))
+    writer.prepare_step(step(request))
+    assert writer.completed_events == {7: 1}
+    assert not writer.saves and not backend.objects and not backend.leases
+    writer.close()
+
+
 @pytest.mark.parametrize("concurrent_publish", [False, True])
 def test_warm_write_skips_address_planning_for_readable_chunks(monkeypatch, concurrent_publish):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
@@ -925,6 +979,9 @@ def test_layerwise_missing_owner_cannot_publish(monkeypatch):
 
 
 def test_supported_contract_and_fail_fast_on_unsupported_features():
+    def _group(name, spec, manager_cls=FullAttentionManager, **params):
+        return KVCacheGroup.from_layers({name: manager_cls.layer_config(spec, **params)})
+
     layout, _ = attention(2, 0, source=False, chunk=4)
     spec = next(iter(layout.specs.values()))
     config = SimpleNamespace(
@@ -942,30 +999,42 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
             decode_context_parallel_size=1,
         ),
         model_config=SimpleNamespace(enforce_eager=True),
+        attention_config=SimpleNamespace(use_non_causal=False),
+        compilation_config=SimpleNamespace(static_forward_context={}),
         speculative_config=None,
         kv_events_config=None,
     )
-    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=["layer.0"])])
+    cache_config = SimpleNamespace(kv_cache_groups=[_group("layer.0", spec)])
     validate_shared_pool(config, cache_config)
     config.model_config.enforce_eager = False
     validate_shared_pool(config, cache_config)
-    for changed in (replace(spec, non_causal=True), replace(spec, tokens_per_state=2)):
-        cache_config.kv_cache_groups[0].kv_cache_spec = changed
+    config.attention_config.use_non_causal = True
+    with pytest.raises(ValueError, match="causal full-context"):
+        validate_shared_pool(config, cache_config)
+    config.attention_config.use_non_causal = False
+    for invalid_group in (
+        _group("layer.0", spec, SlidingWindowManager, sliding_window=4),
+        _group("layer.0", replace(spec, tokens_per_state=2)),
+    ):
+        cache_config.kv_cache_groups[0] = invalid_group
         with pytest.raises(ValueError):
             validate_shared_pool(config, cache_config)
-    cache_config.kv_cache_groups[0].kv_cache_spec = spec
-    config.speculative_config = SimpleNamespace(use_eagle=lambda: True)
+    cache_config.kv_cache_groups[0] = _group("layer.0", spec)
+    config.speculative_config = SimpleNamespace(uses_target_hidden_states=True)
     # Adding a default-false field is insufficient: grouping may have lost
     # every draft marker, leaving draft caches silently treated as target KV.
     with pytest.raises(ValueError, match="ownership"):
         validate_shared_pool(config, cache_config)
-    cache_config.kv_cache_groups.append(
-        SimpleNamespace(kv_cache_spec=replace(spec, is_draft=True), layer_names=["draft.layer.0"])
-    )
+    config.compilation_config.static_forward_context = {
+        "layer.0": SimpleNamespace(is_draft_layer=False),
+        "draft.layer.0": SimpleNamespace(is_draft_layer=True),
+    }
+    cache_config.kv_cache_groups.append(_group("draft.layer.0", spec))
     validate_shared_pool(config, cache_config)
     cache_config.kv_cache_groups.pop()
+    config.compilation_config.static_forward_context = {}
     # Speculators without a draft model (e.g. n-gram) have no draft KV owners.
-    config.speculative_config = SimpleNamespace(use_eagle=lambda: False)
+    config.speculative_config = SimpleNamespace(uses_target_hidden_states=False)
     validate_shared_pool(config, cache_config)
     config.speculative_config = None
     config.kv_transfer_config.kv_connector_extra_config["store_tp_size"] = 2
@@ -973,28 +1042,31 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
         block_size=640,
         shapes=((3, 3072), (8, 128, 128)),
         dtypes=(torch.bfloat16, torch.float32),
-        mamba_cache_mode="align",
     )
-    cache_config.kv_cache_groups[0].kv_cache_spec = state_spec
+    cache_config.kv_cache_groups[0] = _group("layer.0", state_spec, MambaManager, enable_prefix_caching=True)
     validate_shared_pool(config, cache_config)
-    for invalid in (replace(state_spec, mamba_cache_mode="none"), replace(state_spec, shapes=((3, 3072),))):
-        cache_config.kv_cache_groups[0].kv_cache_spec = invalid
+    for invalid_group in (
+        _group("layer.0", state_spec, MambaManager, enable_prefix_caching=False),
+        _group("layer.0", replace(state_spec, shapes=((3, 3072),)), MambaManager, enable_prefix_caching=True),
+    ):
+        cache_config.kv_cache_groups[0] = invalid_group
         with pytest.raises(ValueError, match="aligned committed"):
             validate_shared_pool(config, cache_config)
-    cache_config.kv_cache_groups[0].kv_cache_spec = MLAAttentionSpec(
+    mla_spec = MLAAttentionSpec(
         block_size=640,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
         tokens_per_state=4,
     )
+    cache_config.kv_cache_groups[0] = _group("layer.0", mla_spec)
     validate_shared_pool(config, cache_config)
 
 
 def test_cpu_gqa_replica_ownership_uses_target_and_draft_architectures():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import _head_ownership
 
-    target = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=2, dtype=torch.float32)
+    target = AttentionSpec(block_size=4, num_kv_heads=1, head_size=2, dtype=torch.float32)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(tensor_parallel_size=8),
         model_config=SimpleNamespace(model_arch_config=SimpleNamespace(total_num_kv_heads=4, per_layer_overrides=None)),
@@ -1004,8 +1076,8 @@ def test_cpu_gqa_replica_ownership_uses_target_and_draft_architectures():
             )
         ),
     )
-    owners = _head_ownership({"target": target, "draft": replace(target, is_draft=True)}, config)
-    assert [spec.max_tp_shards for spec in owners.values()] == [4, 2]
+    assert _head_ownership({"target": target}, config)["target"].max_tp_shards == 4
+    assert _head_ownership({"draft": target}, config, draft=True)["draft"].max_tp_shards == 2
     explicit = replace(target, max_tp_shards=1)
     assert _head_ownership({"explicit": explicit}, config)["explicit"] is explicit
     with pytest.raises(ValueError, match="ownership disagrees"):
