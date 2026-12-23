@@ -5,6 +5,7 @@ import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call
 
 import msgspec
@@ -1208,7 +1209,7 @@ def test_recving_thread_shutdown_closes_resources_in_owner_thread() -> None:
     context.destroy.side_effect = lambda **kwargs: cleanup_threads.append(threading.get_ident())
 
     def send_done(*args):
-        thread.remote_sockets["tcp://10.0.0.1:6000"].append(socket)
+        thread._return_remote_socket("tcp://10.0.0.1:6000", socket)
         thread.zmq_context = context
         thread.stop_event.set()
 
@@ -2149,3 +2150,196 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"max_endpoints": 0}, "max_endpoints"),
+        ({"max_endpoints": True}, "max_endpoints"),
+        ({"idle_ttl": 0}, "idle_ttl"),
+        ({"idle_ttl": -5.0}, "idle_ttl"),
+        ({"idle_ttl": float("nan")}, "idle_ttl"),
+        ({"idle_ttl": float("inf")}, "idle_ttl"),
+        ({"idle_ttl": float("-inf")}, "idle_ttl"),
+        ({"idle_ttl": True}, "idle_ttl"),
+        ({"sweep_interval": 0}, "sweep_interval"),
+        ({"sweep_interval": float("nan")}, "sweep_interval"),
+        ({"sweep_interval": float("inf")}, "sweep_interval"),
+        ({"sweep_interval": float("-inf")}, "sweep_interval"),
+        ({"sweep_interval": True}, "sweep_interval"),
+    ],
+)
+def test_recving_thread_validates_socket_pool_limits(kwargs: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        MooncakeSchedulerRecvingThread(threading.Event(), **kwargs)
+
+
+def test_recving_thread_lru_bounds_sockets_across_producer_churn_and_preserves_hot_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(pull_scheduler.time, "monotonic", lambda: now)
+    created_sockets: list[MagicMock] = []
+
+    def make_socket(**kwargs: Any) -> MagicMock:
+        sock = MagicMock(name=f"sock-{len(created_sockets)}")
+        created_sockets.append(sock)
+        return sock
+
+    context = MagicMock()
+    monkeypatch.setattr(pull_scheduler.zmq, "Context", MagicMock(return_value=context))
+    monkeypatch.setattr(pull_scheduler, "make_zmq_socket", make_socket)
+    monkeypatch.setattr(pull_scheduler, "ensure_zmq_send", MagicMock())
+    monkeypatch.setattr(pull_scheduler, "ensure_zmq_recv", MagicMock(return_value=ACK_MSG))
+
+    thread = MooncakeSchedulerRecvingThread(threading.Event(), max_endpoints=4, idle_ttl=300.0)
+    hot_host, hot_port = "10.0.0.1", 6000
+    hot_path = f"tcp://{hot_host}:{hot_port}"
+
+    thread._send_done_recving(hot_host, hot_port, "req-hot-0")
+    hot_sock = created_sockets[0]
+
+    for idx in range(1, 501):
+        now += 0.1
+        thread._send_done_recving(f"10.1.{idx // 256}.{idx % 256}", 6000, f"req-churn-{idx}")
+        assert len(thread.remote_sockets) <= 4
+        if idx % 3 == 0:
+            now += 0.05
+            thread._send_done_recving(hot_host, hot_port, f"req-hot-{idx}")
+
+    assert hot_path in thread.remote_sockets
+    assert list(thread.remote_sockets[hot_path]) == [hot_sock]
+    hot_sock.close.assert_not_called()
+    assert len(thread.remote_sockets) == 4
+    assert set(thread._remote_socket_last_used) == set(thread.remote_sockets)
+
+    cached_sockets = {sock for sockets in thread.remote_sockets.values() for sock in sockets}
+    assert len(cached_sockets) == 4
+    for sock in created_sockets:
+        if sock in cached_sockets:
+            sock.close.assert_not_called()
+        else:
+            sock.close.assert_called_once_with(linger=0)
+
+
+def test_recving_thread_multi_socket_borrow_refreshes_lru_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(pull_scheduler.time, "monotonic", lambda: now)
+
+    thread = MooncakeSchedulerRecvingThread(threading.Event(), max_endpoints=2, idle_ttl=300.0)
+    s1a, s1b, s2, s3 = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    p1, p2, p3 = "tcp://10.0.0.1:6000", "tcp://10.0.0.2:6000", "tcp://10.0.0.3:6000"
+
+    thread._return_remote_socket(p1, s1a)
+    thread._return_remote_socket(p1, s1b)
+    now = 10.0
+    thread._return_remote_socket(p2, s2)
+
+    # Borrowing one socket from p1 must move p1 to MRU and refresh its timestamp.
+    now = 20.0
+    assert thread._get_remote_socket(p1) is s1a
+    assert list(thread.remote_sockets) == [p2, p1]
+    assert thread._remote_socket_last_used[p1] == 20.0
+
+    # Adding a third endpoint must evict the colder p2, not the refreshed p1.
+    now = 30.0
+    thread._return_remote_socket(p3, s3)
+    assert list(thread.remote_sockets) == [p1, p3]
+    s2.close.assert_called_once_with(linger=0)
+    s1b.close.assert_not_called()
+    s3.close.assert_not_called()
+
+
+def test_recving_thread_does_not_reuse_expired_socket_on_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(pull_scheduler.time, "monotonic", lambda: now)
+    s1, s2 = MagicMock(), MagicMock()
+    monkeypatch.setattr(pull_scheduler.zmq, "Context", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(pull_scheduler, "make_zmq_socket", MagicMock(side_effect=[s1, s2]))
+
+    thread = MooncakeSchedulerRecvingThread(threading.Event(), max_endpoints=4, idle_ttl=60.0)
+    path = "tcp://10.0.0.1:6000"
+
+    assert thread._get_remote_socket(path) is s1
+    thread._return_remote_socket(path, s1)
+
+    now = 60.0
+    borrowed = thread._get_remote_socket(path)
+    assert borrowed is s2
+    s1.close.assert_called_once_with(linger=0)
+    s2.close.assert_not_called()
+    assert not thread.remote_sockets
+
+
+def test_recving_thread_evicts_expired_sockets_on_queue_idle_in_owner_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(pull_scheduler.time, "monotonic", lambda: now)
+
+    s1_closed = threading.Event()
+    s2_closed = threading.Event()
+    close_threads: dict[str, list[int]] = {"s1": [], "s2": []}
+
+    s1 = MagicMock(name="s1")
+    s2 = MagicMock(name="s2")
+
+    def make_close_hook(label: str, event: threading.Event):
+        def _close(**kwargs: Any) -> None:
+            close_threads[label].append(threading.get_ident())
+            event.set()
+
+        return _close
+
+    s1.close.side_effect = make_close_hook("s1", s1_closed)
+    s2.close.side_effect = make_close_hook("s2", s2_closed)
+
+    context = MagicMock()
+    monkeypatch.setattr(pull_scheduler.zmq, "Context", MagicMock(return_value=context))
+    monkeypatch.setattr(pull_scheduler, "make_zmq_socket", MagicMock(side_effect=[s1, s2]))
+    monkeypatch.setattr(pull_scheduler, "ensure_zmq_send", MagicMock())
+    monkeypatch.setattr(pull_scheduler, "ensure_zmq_recv", MagicMock(return_value=ACK_MSG))
+
+    thread = MooncakeSchedulerRecvingThread(
+        threading.Event(),
+        max_endpoints=8,
+        idle_ttl=300.0,
+        sweep_interval=0.02,
+    )
+    thread.start()
+    try:
+        assert thread.ready_event.wait(timeout=5)
+
+        thread.add_request("10.0.0.1", 6000, "req-1")
+        thread.request_queue.join()
+        now = 200.0
+        thread.add_request("10.0.0.2", 6000, "req-2")
+        thread.request_queue.join()
+
+        # Expire only the older endpoint (idle 305s >= 300s) while keeping the fresher one (idle 115s).
+        now = 315.0
+        assert s1_closed.wait(timeout=5)
+        s1.close.assert_called_once_with(linger=0)
+        assert close_threads["s1"] == [thread.ident]
+        assert not s2_closed.is_set()
+        with thread.remote_sockets_lock:
+            assert list(thread.remote_sockets) == ["tcp://10.0.0.2:6000"]
+
+        # Advance past the second endpoint's idle TTL; queue idle sweep should reclaim it too.
+        now = 505.0
+        assert s2_closed.wait(timeout=5)
+        s2.close.assert_called_once_with(linger=0)
+        assert close_threads["s2"] == [thread.ident]
+        with thread.remote_sockets_lock:
+            assert not thread.remote_sockets
+            assert not thread._remote_socket_last_used
+    finally:
+        thread.shutdown()
+
+    context.destroy.assert_called_once_with(linger=0)
+    assert not thread.is_alive()

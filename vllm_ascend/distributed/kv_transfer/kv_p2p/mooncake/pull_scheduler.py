@@ -3,11 +3,12 @@
 """Scheduler-side logic for Mooncake pull transfers."""
 
 import logging
+import math
 import queue
 import threading
 import time
-from collections import OrderedDict, defaultdict, deque
-from collections.abc import Mapping, Sequence
+from collections import OrderedDict, deque
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -54,6 +55,9 @@ DONE_RECVING_MSG = b"done_recving_msg"
 ACK_MSG = b"ACK"
 PRODUCER_LEASE_CACHE_TTL_SECONDS = 600
 PRODUCER_LEASE_CACHE_MAX_SIZE = 1024
+DONE_SOCKET_CACHE_MAX_SIZE = 256
+DONE_SOCKET_IDLE_TTL_SECONDS = 300.0
+DONE_SOCKET_SWEEP_INTERVAL_SECONDS = 30.0
 
 # Cadence of the DEBUG-only "Mooncake delayed-free status" sample. 10s keeps
 # the diagnostic cheap while still showing a pending-release backlog on the
@@ -288,13 +292,40 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
 class MooncakeSchedulerRecvingThread(threading.Thread):
     """Send scheduler-level completion messages from D to P."""
 
-    def __init__(self, ready_event: threading.Event) -> None:
+    def __init__(
+        self,
+        ready_event: threading.Event,
+        *,
+        max_endpoints: int = DONE_SOCKET_CACHE_MAX_SIZE,
+        idle_ttl: float = DONE_SOCKET_IDLE_TTL_SECONDS,
+        sweep_interval: float = DONE_SOCKET_SWEEP_INTERVAL_SECONDS,
+    ) -> None:
         super().__init__(daemon=True, name="MooncakeSchedulerRecvingThread")
+        if type(max_endpoints) is not int or max_endpoints < 1:
+            raise ValueError("Mooncake completion socket max_endpoints must be a positive integer")
+        if (
+            isinstance(idle_ttl, bool)
+            or not isinstance(idle_ttl, (int, float))
+            or not math.isfinite(idle_ttl)
+            or idle_ttl <= 0
+        ):
+            raise ValueError("Mooncake completion socket idle_ttl must be a finite positive number")
+        if (
+            isinstance(sweep_interval, bool)
+            or not isinstance(sweep_interval, (int, float))
+            or not math.isfinite(sweep_interval)
+            or sweep_interval <= 0
+        ):
+            raise ValueError("Mooncake completion socket sweep_interval must be a finite positive number")
         self.ready_event = ready_event
         self.stop_event = threading.Event()
         self.request_queue: queue.Queue[tuple[str, int, str] | None] = queue.Queue()
         self.encoder = msgspec.msgpack.Encoder()
-        self.remote_sockets: dict[str, deque[Any]] = defaultdict(deque)
+        self._max_endpoints = max_endpoints
+        self._idle_ttl = float(idle_ttl)
+        self._sweep_interval = float(sweep_interval)
+        self.remote_sockets: OrderedDict[str, deque[Any]] = OrderedDict()
+        self._remote_socket_last_used: dict[str, float] = {}
         self.remote_sockets_lock = threading.Lock()
         self.zmq_context: Any | None = None
 
@@ -319,11 +350,56 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
                 break
             self.request_queue.task_done()
 
+    @staticmethod
+    def _close_sockets(sockets: Iterable[Any]) -> None:
+        for sock in sockets:
+            try:
+                sock.close(linger=0)
+            except Exception:
+                logger.warning("Failed to close Mooncake scheduler completion socket", exc_info=True)
+
+    def _collect_evicted_remote_sockets_locked(self, now: float) -> list[Any]:
+        evicted: list[Any] = []
+        while self.remote_sockets:
+            oldest_path, oldest_sockets = next(iter(self.remote_sockets.items()))
+            last_used = self._remote_socket_last_used.get(oldest_path)
+            if last_used is None or now - last_used < self._idle_ttl:
+                break
+            self.remote_sockets.popitem(last=False)
+            self._remote_socket_last_used.pop(oldest_path, None)
+            evicted.extend(oldest_sockets)
+        while len(self.remote_sockets) > self._max_endpoints:
+            evicted_path, evicted_sockets = self.remote_sockets.popitem(last=False)
+            self._remote_socket_last_used.pop(evicted_path, None)
+            evicted.extend(evicted_sockets)
+        return evicted
+
+    def _next_idle_timeout_locked(self, now: float) -> float | None:
+        if not self.remote_sockets:
+            return None
+        oldest_path = next(iter(self.remote_sockets))
+        last_used = self._remote_socket_last_used.get(oldest_path)
+        if last_used is None:
+            return None
+        remaining = last_used + self._idle_ttl - now
+        return min(self._sweep_interval, max(0.0, remaining))
+
+    def _evict_idle_remote_sockets(self) -> None:
+        with self.remote_sockets_lock:
+            evicted = self._collect_evicted_remote_sockets_locked(time.monotonic())
+        self._close_sockets(evicted)
+
     def run(self) -> None:
         self.ready_event.set()
         try:
             while not self.stop_event.is_set():
-                request = self.request_queue.get()
+                with self.remote_sockets_lock:
+                    timeout = self._next_idle_timeout_locked(time.monotonic())
+                try:
+                    request = self.request_queue.get(timeout=timeout)
+                except queue.Empty:
+                    self._evict_idle_remote_sockets()
+                    continue
                 try:
                     if request is None or self.stop_event.is_set():
                         break
@@ -340,16 +416,20 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
                     self.request_queue.task_done()
         finally:
             self.stop_event.set()
-            # Close sockets in their owning thread, after the last send ends.
+            # Detach sockets and context under lock, then close sockets before
+            # destroying the ZMQ context on the owning thread.
             with self.remote_sockets_lock:
-                for sockets in self.remote_sockets.values():
-                    for sock in sockets:
-                        sock.close(linger=0)
+                sockets_to_close = [sock for sockets in self.remote_sockets.values() for sock in sockets]
                 self.remote_sockets.clear()
-                if self.zmq_context is not None:
-                    self.zmq_context.destroy(linger=0)
-                    self.zmq_context = None
-            self._clear_pending_requests()
+                self._remote_socket_last_used.clear()
+                zmq_context = self.zmq_context
+                self.zmq_context = None
+            try:
+                self._close_sockets(sockets_to_close)
+                if zmq_context is not None:
+                    zmq_context.destroy(linger=0)
+            finally:
+                self._clear_pending_requests()
 
     def _send_done_recving(self, remote_host: str, remote_port: int, request_id: str) -> None:
         path = make_zmq_path("tcp", remote_host, remote_port)
@@ -370,27 +450,55 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 
     def _get_remote_socket(self, path: str) -> Any:
         """Borrow a persistent REQ socket for one producer scheduler."""
+        sock: Any | None = None
         with self.remote_sockets_lock:
-            sockets = self.remote_sockets[path]
+            now = time.monotonic()
+            evicted = self._collect_evicted_remote_sockets_locked(now)
+            sockets = self.remote_sockets.get(path)
             if sockets:
-                return sockets.popleft()
+                sock = sockets.popleft()
+                if sockets:
+                    self._remote_socket_last_used[path] = now
+                    self.remote_sockets.move_to_end(path)
+                else:
+                    del self.remote_sockets[path]
+                    self._remote_socket_last_used.pop(path, None)
+            elif sockets is not None:
+                del self.remote_sockets[path]
+                self._remote_socket_last_used.pop(path, None)
 
+        self._close_sockets(evicted)
+        if sock is not None:
+            return sock
+
+        with self.remote_sockets_lock:
             if self.zmq_context is None:
                 self.zmq_context = zmq.Context()  # type: ignore[attr-defined]
-            sock = make_zmq_socket(
-                ctx=self.zmq_context,
-                path=path,
-                socket_type=zmq.REQ,  # type: ignore[attr-defined]
-                bind=False,
-            )
-            sock.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
-            sock.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
-            return sock
+            context = self.zmq_context
+        sock = make_zmq_socket(
+            ctx=context,
+            path=path,
+            socket_type=zmq.REQ,  # type: ignore[attr-defined]
+            bind=False,
+        )
+        sock.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
+        sock.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+        return sock
 
     def _return_remote_socket(self, path: str, sock: Any) -> None:
         """Return a healthy REQ socket to its endpoint pool."""
         with self.remote_sockets_lock:
-            self.remote_sockets[path].append(sock)
+            now = time.monotonic()
+            evicted = self._collect_evicted_remote_sockets_locked(now)
+            sockets = self.remote_sockets.get(path)
+            if sockets is None:
+                sockets = deque()
+                self.remote_sockets[path] = sockets
+            sockets.append(sock)
+            self._remote_socket_last_used[path] = now
+            self.remote_sockets.move_to_end(path)
+            evicted.extend(self._collect_evicted_remote_sockets_locked(now))
+        self._close_sockets(evicted)
 
 
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
