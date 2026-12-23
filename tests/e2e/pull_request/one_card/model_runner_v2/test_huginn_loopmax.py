@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from typing import Any
+
 import pytest
 import torch
 from vllm import SamplingParams
@@ -28,7 +30,7 @@ def test_huginn_loopmax_greedy_parity(graph_replay, monkeypatch, capfd):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if graph_replay else "0")
     if graph_replay:
         pytest.importorskip("batch_invariant_ops")
-    options = dict(
+    options: dict[str, Any] = dict(
         revision=TARGET_REVISION,
         dtype="bfloat16",
         max_model_len=256,
