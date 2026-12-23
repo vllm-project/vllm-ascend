@@ -209,7 +209,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         spec = vllm_config.speculative_config
         draft_config = spec.draft_model_config.hf_config if spec and spec.draft_model_config else None
-        self.supports_aux_hidden_states_over_pp = (
+        # DSpine2 can already own every hc_mix tap on the last stage.
+        # Preserve the validated upstream capability when enabling DFlash2.
+        self.supports_aux_hidden_states_over_pp = getattr(self, "supports_aux_hidden_states_over_pp", False) or (
             spec is not None
             and spec.method == "dflash"
             and "DFlash2DraftModel" in (getattr(draft_config, "architectures", None) or ())
