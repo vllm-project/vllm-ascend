@@ -1,0 +1,8 @@
+pr: 25975
+entries:
+  - category: performance
+    text: >-
+      Long prompts on Atlas A3 can reach the first token sooner when MoE
+      prefill uses All2AllV expert parallelism. In preliminary GLM-5.1 W4A8
+      tests with 128K input tokens and TP16, mean time to first token fell
+      by 0.57% to 1.10% across two baseline comparisons.
