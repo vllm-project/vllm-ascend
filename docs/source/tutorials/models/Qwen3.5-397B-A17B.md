@@ -1976,7 +1976,7 @@ ock.mmc.local_service.max.dram.size = 1024GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-On each serving host, create an example `mmc-local-standalone.conf` for the standalone Memcache provider, and keep `mmc-local.conf` for the vLLM workers. The following examples show a DRAM-only provider configuration and the changes for a DRAM and SSD pool; use the one that matches your host memory and SSD setup.
+On each serving host, create an example `mmc-local-standalone.conf` for the standalone Memcache provider, and keep `mmc-local.conf` for the vLLM workers. The following examples show a DRAM-only provider configuration and the changes for an SSD pool; use the one that matches your host memory and SSD setup.
 
 **Example: DRAM-only pool (`mmc-local-standalone.conf`)**
 
@@ -1991,7 +1991,7 @@ ock.mmc.local_service.max.dram.size = 1024GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-**Example: DRAM and SSD pool:** update the DRAM-only provider configuration with the following values:
+**Example: SSD pool:** update the DRAM-only provider configuration with the following values:
 
 ```ini
 ock.mmc.local_service.dram.size = 30GB
