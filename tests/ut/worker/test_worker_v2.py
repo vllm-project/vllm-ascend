@@ -691,7 +691,7 @@ class TestNPUWorkerV2(TestBase):
             ]
 
 
-class TestNPUWorkerV2WeightUpdate(TestBase):
+class WeightUpdateTestBase(TestBase):
     def setUp(self):
         super().setUp()
         ascend_config = patch(
@@ -708,6 +708,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         worker = NPUWorker.__new__(NPUWorker)
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
+        worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
         worker._staging_future = None
         worker._weight_update_active = False
@@ -720,7 +721,9 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         worker.rank = 0
         worker.vllm_config = SimpleNamespace(
             weight_transfer_config=SimpleNamespace(backend="hccl"),
-            speculative_config=SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False),
+            speculative_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(sleep_preserve_parameter_names=[]), prefill_context_kv_only=False
+            ),
         )
         worker.speculative_config = worker.vllm_config.speculative_config
         worker.vllm_config.parallel_config = worker.parallel_config
@@ -733,6 +736,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         )
         return worker, draft
 
+
+class TestNPUWorkerV2WeightUpdate(WeightUpdateTestBase):
     def test_draft_update_then_target_update(self):
         worker, draft = self._make_worker()
         engine = worker.weight_transfer_engine
