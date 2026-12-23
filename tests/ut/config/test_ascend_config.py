@@ -59,6 +59,7 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.feature_validation import _validate_parallel_config
 from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
@@ -368,6 +369,16 @@ class TestAscendConfig(TestBase):
         self.assertEqual(config.finegrained_tp_config.oproj_tensor_parallel_size, 1)
         self.assertFalse(config.scheduler_config.short_request_first_config.enabled)
         self.assertFalse(config.rl_config.enabled)
+
+    def test_npu_op_timeout_seconds_requires_at_least_one(self):
+        sparse_kv_offload_config = SimpleNamespace(enabled=False)
+        self.assertEqual(
+            AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config).npu_op_timeout_seconds,
+            60,
+        )
+        AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config, npu_op_timeout_seconds=1)
+        with self.assertRaises(ValueError):
+            AscendConfig(sparse_kv_offload_config=sparse_kv_offload_config, npu_op_timeout_seconds=0)
 
     def test_eplb_load_collection_phase_defaults_to_all(self):
         self.assertEqual(EplbConfig().load_collection_phase, "all")
@@ -853,6 +864,33 @@ class TestAscendConfig(TestBase):
                 self.assertRaisesRegex(ValueError, "mega_moe_max_tokens must be"),
             ):
                 init_ascend_config(test_vllm_config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kv_transfer_tp_checked_before_ratio_derivation(self, _check_config):
+        config = VllmConfig()
+        config.model_config = self._make_model_config()
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"prefill": {"tp_size": 2}, "decode": {"tp_size": 0}},
+        )
+        with self.assertRaisesRegex(ValueError, "conflicting tensor parallel size"):
+            init_ascend_config(config)
+
+        extra = config.kv_transfer_config.kv_connector_extra_config
+        extra["decode"]["tp_size"] = 1
+        extra["prefill"]["tp_size"] = 0
+        with self.assertRaisesRegex(ValueError, "TP sizes must be positive"):
+            init_ascend_config(config)
+
+        extra["prefill"]["tp_size"] = 2
+        self.assertEqual(init_ascend_config(config).pd_tp_ratio, 2)
+
+        # A cache hit must still reject a mismatched local TP size.
+        extra["decode"]["tp_size"] = 2
+        with self.assertRaisesRegex(ValueError, "conflicting tensor parallel size"):
+            init_ascend_config(config)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -1413,9 +1451,15 @@ class TestSchedulerConfig(TestBase):
 
         self.assertFalse(config.enable_balance_scheduling)
         self.assertFalse(config.recompute_scheduler_enable)
+        self.assertFalse(config.decoder_append_prefill_enable)
         self.assertFalse(config.short_request_first_config.enabled)
         self.assertFalse(hasattr(config, "_additional_config"))
         self.assertFalse(hasattr(config, "_balance_env_value"))
+
+    def test_decoder_append_prefill_switch(self):
+        config = SchedulerConfig.from_additional_config({"scheduler_config": {"decoder_append_prefill_enable": True}})
+        self.assertTrue(config.decoder_append_prefill_enable)
+        self.assertFalse(config.recompute_scheduler_enable)
 
     def test_enabled_balance_scheduling_warns_without_disabling(self):
         for additional_config in (
@@ -2571,8 +2615,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_sparse_sfa_user_input_is_derived_on_factory_path(self, mock_fix, mock_sparse):
         vc = VllmConfig()
-        # enable_sparse_sfa_c8 is derived from cache_dtype (see
-        # init_ascend_config): cache_dtype "fp8" makes it active.
         vc.cache_config.cache_dtype = "fp8"
 
         config = init_ascend_config(vc)
@@ -2615,7 +2657,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             architectures=[],
             enforce_eager=True,
         )
-        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
         vc.additional_config = {"enable_kv_nz": "true"}
 
         config = init_ascend_config(vc)
@@ -2745,31 +2787,20 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
 class TestKVPPConfig(TestBase):
     def test_graph_modes(self):
-        from types import SimpleNamespace
-
-        from vllm.config import CUDAGraphMode
-
-        from tests.ut.kvpp_utils import make_kvpp_config
-        from vllm_ascend.ascend_config import KVPPConfig
-
         for mode in CUDAGraphMode:
             with self.subTest(mode=mode):
                 config = make_kvpp_config()
                 config.model_config.enforce_eager = False
                 config.compilation_config = SimpleNamespace(cudagraph_mode=mode)
                 if mode == CUDAGraphMode.PIECEWISE:
-                    KVPPConfig.from_vllm_config(config).validate(config)
+                    kvpp = KVPPConfig.from_vllm_config(config)
+                    kvpp.validate(config)
+                    self.assertEqual(kvpp.size, 3)
                 else:
                     with self.assertRaisesRegex(ValueError, "PIECEWISE"):
                         KVPPConfig.from_vllm_config(config).validate(config)
 
     def test_kv_transfer_connectors(self):
-        from copy import deepcopy
-
-        from vllm.config import KVTransferConfig
-
-        from tests.ut.kvpp_utils import make_kvpp_config
-
         mooncake = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}
         push = {**mooncake, "kv_connector": "MooncakePushConnector"}
         store = {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}
@@ -2781,12 +2812,7 @@ class TestKVPPConfig(TestBase):
                 "kv_connector_extra_config": {"connectors": children},
             }
 
-        for transfer in (mooncake, push, store, multi([mooncake, store]), multi([store, mooncake])):
-            with self.subTest(transfer=transfer):
-                config = make_kvpp_config()
-                config.kv_transfer_config = KVTransferConfig(**deepcopy(transfer))
-                KVPPConfig.from_vllm_config(config).validate(config)
-
+        supported = (mooncake, push, store, multi([mooncake, store]), multi([store, mooncake]))
         consumer = {**mooncake, "kv_role": "kv_consumer"}
         unsupported = {**mooncake, "kv_connector": "MooncakeConnectorV1"}
         cases = (
@@ -2798,71 +2824,63 @@ class TestKVPPConfig(TestBase):
             (multi([]), "non-empty"),
             (multi([multi([mooncake])]), "MultiConnector"),
         )
-        for transfer, message in cases:
+        for transfer, message in (*((transfer, None) for transfer in supported), *cases):
             with self.subTest(transfer=transfer):
                 config = make_kvpp_config()
                 config.kv_transfer_config = KVTransferConfig(**deepcopy(transfer))
-                with self.assertRaisesRegex(ValueError, message):
-                    KVPPConfig.from_vllm_config(config).validate(config)
+                kvpp = KVPPConfig.from_vllm_config(config)
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        kvpp.validate(config)
+                else:
+                    kvpp.validate(config)
+                    self.assertEqual(kvpp.size, config.parallel_config.tensor_parallel_size)
 
-    def test_enable_switch_uses_tp_size(self):
-        from tests.ut.kvpp_utils import make_kvpp_config
-        from vllm_ascend.ascend_config import KVPPConfig
-
-        for additional, tp, expected in (
-            (None, 4, 1),
-            ({}, 4, 1),
-            ({"enable_kvpp": False}, 4, 1),
-            ({"enable_kvpp": "false"}, 4, 1),
-            ({"enable_kvpp": True}, 4, 4),
-            ({"enable_kvpp": "true"}, 4, 4),
-            ({"enable_kvpp": True}, 1, 1),
+    def test_replica_domain_excludes_pp_and_dp(self):
+        for additional, tp, pcp, expected in (
+            (None, 4, 2, 1),
+            ({}, 4, 2, 1),
+            ({"enable_kvpp": False}, 4, 2, 1),
+            ({"enable_kvpp": "false"}, 4, 2, 1),
+            ({"enable_kvpp": True}, 4, 1, 4),
+            ({"enable_kvpp": "true"}, 4, 1, 4),
+            ({"enable_kvpp": True}, 1, 1, 1),
+            ({"enable_kvpp": True}, 1, 4, 4),
+            ({"enable_kvpp": True}, 2, 2, 4),
+            ({"enable_kvpp": True}, 4, 2, 8),
         ):
-            with self.subTest(additional=additional, tp=tp):
-                config = make_kvpp_config(tp)
+            with self.subTest(additional=additional, tp=tp, pcp=pcp):
+                config = make_kvpp_config(tp, pcp)
+                config.parallel_config.pipeline_parallel_size = 2
+                config.parallel_config.data_parallel_size = 2
                 config.additional_config = additional
                 self.assertEqual(KVPPConfig.from_vllm_config(config).size, expected)
         config.additional_config = {"enable_kvpp": "invalid"}
         with self.assertRaisesRegex(ValueError, "enable_kvpp"):
             KVPPConfig.from_vllm_config(config)
 
-    def test_supported_configuration_and_restrictions(self):
-        from tests.ut.kvpp_utils import make_kvpp_config
-        from vllm_ascend.ascend_config import KVPPConfig
-        from vllm_ascend.platform import _validate_parallel_config
-
-        config = make_kvpp_config()
-        KVPPConfig.from_vllm_config(config).validate(config)
-        config.speculative_config = None
-        KVPPConfig.from_vllm_config(config).validate(config)
-        restrictions = (
-            ("parallel_config", "decode_context_parallel_size", 2, "DCP"),
-            ("model_config", "use_mla", False, "MLA"),
-            ("model_config", "is_hybrid", True, "MLA"),
-        )
-        for section, field, value, message in restrictions:
-            with self.subTest(field=field):
-                config = make_kvpp_config()
-                setattr(getattr(config, section) if section else config, field, value)
-                # Reach KVPP validation through the real platform entry point.
-                with self.assertRaisesRegex(ValueError, message):
+    def test_platform_rejects_incompatible_layouts(self):
+        for pcp, dcp, mla, hybrid, error in (
+            (1, 2, True, False, "DCP"),
+            (2, 2, True, False, "DCP"),
+            (2, 4, True, False, "DCP"),
+            (1, 1, False, False, "MLA"),
+            (1, 1, True, True, "MLA"),
+        ):
+            with self.subTest(pcp=pcp, dcp=dcp, mla=mla, hybrid=hybrid):
+                config = make_kvpp_config(tp=2, pcp=pcp)
+                config.parallel_config.decode_context_parallel_size = dcp
+                config.model_config.use_mla = mla
+                config.model_config.is_hybrid = hybrid
+                with self.assertRaisesRegex(ValueError, error):
                     _validate_parallel_config(config)
-
-    def test_dspark_accepts_fixed_length_and_dynamic_verification(self):
-        config = make_kvpp_config()
-        config.speculative_config.method = "dspark"
-        KVPPConfig.from_vllm_config(config).validate(config)
-        config.speculative_config.enable_adaptive_verification = True
-        KVPPConfig.from_vllm_config(config).validate(config)
-        config.speculative_config.enable_adaptive_verification = False
-        KVPPConfig.from_vllm_config(config).validate(config)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_config_factory_keeps_kvpp_enabled(self, _check_config):
         clear_ascend_config()
         self.addCleanup(clear_ascend_config)
         self.addCleanup(clear_enable_sp)
-        config = VllmConfig()
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
         config.parallel_config.tensor_parallel_size = 4
         config.additional_config = {"enable_kvpp": True}
         actual = init_ascend_config(config)

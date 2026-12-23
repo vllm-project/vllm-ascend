@@ -261,7 +261,7 @@ Run these checks when `vllm serve` exits before it prints `Application startup c
 
 2. **Container mounts by hardware**:
     - **All hardware**: Mount `/usr/local/Ascend/driver`, `/usr/local/sbin/npu-smi`, `/etc/hccn.conf`, and `/usr/local/dcmi`.
-    - **950PR and 950DT Products (A5)**: Also mount `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`. Disable custom-op signature checks if the HDK release requires it. See [KV Cache Pool (Ascend Store)](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for mount commands.
+    - **950PR/950DT Products (A5)**: Also mount `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`. Disable custom-op signature checks if the HDK release requires it. See [KV Cache Pool (Ascend Store)](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for mount commands.
 
 3. **Shared library paths (`LD_LIBRARY_PATH`)**:
     - **Route A**: Run `python3 -c "import memcache_hybrid, memfabric_hybrid; print(memcache_hybrid.__file__, memfabric_hybrid.__file__)"`. Keep only `memcache_hybrid/lib` and `memfabric_hybrid/lib` from that exact Python environment in `LD_LIBRARY_PATH`.
@@ -337,7 +337,7 @@ Host memory errors and NPU HBM errors often share similar messages. Use this tab
 | Error String | Log Source | Exhausted Resource | Check and Pass Criteria | Fix |
 | :--- | :--- | :--- | :--- | :--- |
 | `aclrtMallocHostWithCfg ... 207001` / `EL0018` (`rc=-600`) | `vllm serve` stderr + CANN `plog` | Host 2 MB contiguous pinned memory | Run the `/proc/buddyinfo` script in Section 2.3. Pass: `free_2mb_blocks >= (segment_bytes / 2097152) * local_ranks`. | Run `echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory` before start, or reduce `global_segment_size`. See [FAQ #26](../../faqs.md#faq-host-pinned-memory-207001). |
-| `Unable to alloc ... with hugepage via mmap, error: 12` | MemFabric `HYBM` log (`/var/log/memfabric_hybrid/`) | OS huge pages (`HugePages_Total=0`) or per-NUMA contiguous RAM | Run `grep -i huge /proc/meminfo` and `mfcli mem scan`. | `MemCache LocalService` falls back to `halMemAlloc` on 950PR/950DT; `mfcli benchmark` requires huge pages. Follow [Huge Page Cleanup and Setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#huge-page-cleanup-and-setup) before serving. |
+| `Unable to alloc ... with hugepage via mmap, error: 12` | MemFabric `HYBM` log (`/var/log/memfabric_hybrid/`) | OS huge pages (`HugePages_Total=0`) or per-NUMA contiguous RAM | Run `grep -i huge /proc/meminfo` and `mfcli mem scan`. | `MemCache LocalService` falls back to `halMemAlloc` on 950PR/950DT; `mfcli benchmark` requires huge pages. |
 | `DevMemAllocHugePageManaged` / `torch.OutOfMemoryError` | `vllm serve` stderr + CANN `plog` | NPU HBM capacity | Run `npu-smi info` and inspect `HBM-Usage`. | Lower `--gpu-memory-utilization` or `--max-model-len`. |
 | `ibv_cmd_create_cq failed, ret 12` | CANN host `plog` | NPU Device OS system memory (not HBM) | Compare `plog` `ENOMEM` (`ret 12`) against free HBM in `npu-smi info`. | Reduce concurrent HIXL connections, registered regions, or `global_segment_size` ([cann/hixl#382](https://gitcode.com/cann/hixl/issues/382)). |
 | `adxl MallocMem` / `aclrtMapMem` `Invalid_Argument` | `vllm serve` stderr + CANN `plog` | Memory size alignment | Check `global_segment_size` and `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`. | Align sizes to `2 MB` on HCCS, or to an integer multiple of `1 GiB` when `ASCEND_ENABLE_USE_FABRIC_MEM=1`. |
@@ -350,7 +350,7 @@ Host memory errors and NPU HBM errors often share similar messages. Use this tab
 
 #### Hardware Differences
 
-| Item | Atlas A2 (Ascend 910B) | Atlas A3 (Ascend 910C) | 950PR and 950DT Products (A5) |
+| Item | Atlas A2 (Ascend 910B) | Atlas A3 (Ascend 910C) | 950PR/950DT Products (A5) |
 | :--- | :--- | :--- | :--- |
 | **Data Fabric** | Intra-node and inter-node RoCE (`HCCL_INTRA_ROCE_ENABLE=1` for intra-node) | Intra-SuperPoD HCCS (`SDMA` / `FabricMem`), inter-SuperPoD RoCE | Unified Bus (`UB_CTP`, `UB_MEM`, `UB_RTP`), UBoE, and Host RoCE |
 | **MemCache Protocol (`ock.mmc.local_service.protocol`)** | `device_rdma` (do not use `device_sdma`), `host_rdma`, or `host_tcp` | `device_sdma` (intra-SuperPoD HCCS), `device_rdma`, or `host_rdma` | `device_urma` (UB), `device_uboe` (UBoE), `host_rdma`, or `host_tcp` |
@@ -515,7 +515,7 @@ flowchart LR
 | **Small-IO allocator contention** | `msprof` (`aclrtMallocWithCfg`) and `plog` (`avg size`) | Per-IO device descriptor allocation contends on the ACL allocator lock ([cann/hixl#1089](https://gitcode.com/cann/hixl/issues/1089)). | Coalesce contiguous blocks into larger batch transfers and avoid too many HIXL instances per process. |
 | **Metadata lookup stalls** | `vllm:ascend_store_load_get_duration_seconds` and MetaService / Master metrics | Lock contention during eviction or unbatched `ExistKey` lookups delays scheduling ([Ascend/memcache#424](https://gitcode.com/Ascend/memcache/issues/424)). | Upgrade MemCache/Mooncake and increase free eviction headroom (`evict_threshold_high` / `low`). |
 | **Eviction before SSD flush** | Mooncake `/metrics/summary` (`Eviction: Attempts` and `AllocFail`) | High eviction watermark leaves less free space than one `BatchPut` burst. | Lower `--eviction_high_watermark_ratio` (for example `0.75` to `0.85`) and raise `--eviction_ratio`. |
-| **Residual huge pages (A5) or NUMA imbalance** | `kvpool_envcheck.py`, `/proc/meminfo`, and `mfcli mem scan` | Residual 1 GB or 2 MB huge pages on 950PR/950DT or unbalanced per-NUMA free RAM slow allocations. | Run [Huge Page Cleanup and Setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#huge-page-cleanup-and-setup) and check per-NUMA free memory with `mfcli mem scan`. |
+| **Residual huge pages (A5) or NUMA imbalance** | `kvpool_envcheck.py`, `/proc/meminfo`, and `mfcli mem scan` | Residual 1 GB or 2 MB huge pages on 950PR/950DT or unbalanced per-NUMA free RAM slow allocations. | Check per-NUMA free memory with `mfcli mem scan`. |
 | **Layerwise prefetch imbalance** | `msprof` stream gaps and `vllm` TTFT/TPOT | `layerwise_prefetch_layers` is too low to hide load latency, or `layerwise_max_transfer_blocks` saturates the link. | Tune `layerwise_prefetch_layers` and `layerwise_max_transfer_blocks`. See [Mooncake Layerwise Adaptation and Optimization](../../user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md). |
 
 ---
@@ -712,7 +712,7 @@ for i in {0..7}; do hccn_tool -i "$i" -tls -g | grep switch; done
 for i in {0..7}; do hccn_tool -i "$i" -pfc -g; done
 hccn_tool -i 0 -ping -g address <peer_ip>
 
-# --- 950PR and 950DT Products (A5) UB Check ---
+# --- 950PR/950DT Products (A5) UB Check ---
 # For A5 mode-first hccn_tool syntax, see the HIXL Troubleshooting Handbook linked in Section 3.4.
 urma_admin show                                          # List UB devices, EIDs, and ACTIVE link state
 

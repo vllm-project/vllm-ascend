@@ -5,7 +5,9 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,7 +16,10 @@ import psutil
 import pytest
 import requests
 import vllm
+from vllm.utils.network_utils import get_ip
 
+from tests.e2e.common.glm53flash_comm_res import prepare_comm_resources
+from tests.e2e.common.multi_node.utils import get_net_interface
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -37,6 +42,7 @@ from tests.e2e.conftest import (
     RemoteEPDServer,
     RemoteOpenAIServer,
     RemotePDServer,
+    _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
 from tools.aisbench import run_aisbench_cases
@@ -47,6 +53,7 @@ from tools.profiling.capture import (
     configure_profiler_command,
     profile_root,
 )
+from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
     from tools.spec_decode_metrics import Baseline
@@ -448,6 +455,116 @@ def _primary_server_cmd(config: SingleNodeConfig) -> list[str]:
     return []
 
 
+def _has_valid_comm_res_dir(cmd: list[str]) -> bool:
+    extra = parse_json_flag(cmd, "--kv-transfer-config").get("kv_connector_extra_config")
+    if not isinstance(extra, dict):
+        return False
+    comm_path = extra.get("ascend_local_comm_res_path")
+    if not isinstance(comm_path, str) or not comm_path:
+        return False
+    comm_dir = Path(comm_path)
+    return comm_dir.is_dir() and any(comm_dir.glob("ub_endpoint_npu_*.json"))
+
+
+def _inject_comm_res_path(cmd: list[str], comm_res_path: str) -> list[str]:
+    updated = list(cmd)
+    for index, arg in enumerate(updated):
+        raw_json: str | None = None
+        value_index: int | None = None
+        if arg in ("--kv-transfer-config", "--kv_transfer_config") and index + 1 < len(updated):
+            raw_json = updated[index + 1]
+            value_index = index + 1
+        elif arg.startswith(("--kv-transfer-config=", "--kv_transfer_config=")):
+            raw_json = arg.split("=", 1)[1]
+            value_index = index
+        if raw_json is None or value_index is None:
+            continue
+        payload = json.loads(raw_json)
+        if not isinstance(payload, dict):
+            continue
+        extra = payload.setdefault("kv_connector_extra_config", {})
+        if isinstance(extra, dict):
+            extra["ascend_local_comm_res_path"] = comm_res_path
+            encoded = json.dumps(payload, separators=(",", ":"))
+            if value_index == index:
+                updated[index] = f"{arg.split('=', 1)[0]}={encoded}"
+            else:
+                updated[value_index] = encoded
+    return updated
+
+
+def _prepare_a5_single_node_pd_comm_resources(
+    pd_server_cmds: list[list[str]],
+    env_dict: dict[str, str],
+    pd_server_envs: list[dict[str, str]],
+    stack: ExitStack,
+) -> list[list[str]]:
+    """Pre-discover reciprocal UB CTP endpoints on A5 before RemotePDServer isolates P/D devices."""
+    if not is_950() or len(pd_server_cmds) < 2:
+        return pd_server_cmds
+    uses_mooncake = any(
+        str(parse_json_flag(cmd, "--kv-transfer-config").get("kv_connector", "")).startswith("Mooncake")
+        for cmd in pd_server_cmds
+    )
+    if not uses_mooncake or all(_has_valid_comm_res_dir(cmd) for cmd in pd_server_cmds):
+        return pd_server_cmds
+
+    total_devices = sum(_get_pd_server_required_devices(cmd) for cmd in pd_server_cmds)
+    if total_devices < 2:
+        return pd_server_cmds
+
+    merged_env: dict[str, str] = {**os.environ, **env_dict}
+    for per_env in pd_server_envs:
+        for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG", "ASCEND_LOCAL_COMM_RES"):
+            if key in per_env and key not in env_dict:
+                merged_env[key] = per_env[key]
+    if any(merged_env.get(key) for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG")):
+        return pd_server_cmds
+    raw_local_res = merged_env.get("ASCEND_LOCAL_COMM_RES", "")
+    if raw_local_res:
+        try:
+            parsed_local_res = json.loads(raw_local_res)
+        except json.JSONDecodeError:
+            return pd_server_cmds
+        if parsed_local_res not in ({}, {"version": "1.3"}):
+            return pd_server_cmds
+
+    first_instance_env = pd_server_envs[0] if pd_server_envs else {}
+    host_ip = (
+        env_dict.get("VLLM_HOST_IP")
+        or first_instance_env.get("VLLM_HOST_IP")
+        or os.environ.get("VLLM_HOST_IP")
+        or env_dict.get("HCCL_IF_IP")
+        or first_instance_env.get("HCCL_IF_IP")
+        or os.environ.get("HCCL_IF_IP")
+        or get_ip()
+    )
+    env_dict.setdefault("VLLM_HOST_IP", host_ip)
+    env_dict.setdefault("HCCL_IF_IP", host_ip)
+
+    discovery_env: dict[str, str] = {
+        **first_instance_env,
+        **env_dict,
+        "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+        "VLLM_HOST_IP": host_ip,
+        "HCCL_IF_IP": host_ip,
+        "TEST_MF_TRANSPORT_FULL_MESH": "1",
+    }
+    try:
+        interface = get_net_interface(host_ip)
+    except RuntimeError:
+        interface = ""
+    if interface:
+        for iface_key in ("HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME"):
+            discovery_env.setdefault(iface_key, interface)
+
+    temp_dir = stack.enter_context(
+        tempfile.TemporaryDirectory(prefix="single-node-pd-hixl-", dir=os.environ.get("RUNNER_TEMP"))
+    )
+    comm_resources = prepare_comm_resources(Path(temp_dir) / "discovery", discovery_env, device_count=total_devices)
+    return [_inject_comm_res_path(cmd, str(comm_resources)) for cmd in pd_server_cmds]
+
+
 def _pd_ports_by_role(pd_server_cmds: list[list[str]]) -> tuple[list[int], list[int]]:
     """Split PD instance ports into (prefiller_ports, decoder_ports) by kv_role."""
     prefiller_ports: list[int] = []
@@ -793,20 +910,32 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
             logger.warning("Profiling is not supported for the single-node PD service mode")
             (profile_root() / "serve_manifest.json").unlink(missing_ok=True)
         prefiller_ports, decoder_ports = _pd_ports_by_role(config.pd_server_cmds)
-        with (
-            kv_pool_manager,
-            RemotePDServer(
-                vllm_serve_args=config.pd_server_cmds,
-                env_dict={**config.envs, **kv_pool_manager.server_envs},
-                env_dicts=config.pd_server_envs or None,
-            ),
-            DisaggPDProxy(
-                port=config.proxy_port,
-                prefiller_ports=prefiller_ports,
-                decoder_ports=decoder_ports,
-                env_dict=config.envs,
-            ) as proxy,
-        ):
+        pd_env_dict = {**config.envs, **kv_pool_manager.server_envs}
+        with ExitStack() as pd_stack:
+            pd_stack.enter_context(kv_pool_manager)
+            pd_cmds = _prepare_a5_single_node_pd_comm_resources(
+                config.pd_server_cmds,
+                pd_env_dict,
+                config.pd_server_envs,
+                pd_stack,
+            )
+            pd_stack.enter_context(
+                RemotePDServer(
+                    vllm_serve_args=pd_cmds,
+                    env_dict=pd_env_dict,
+                    env_dicts=config.pd_server_envs or None,
+                    # Cold static-kernel compilation on A5 can exceed the default 2800s.
+                    max_wait_seconds=5400 if config.name == "Qwen4-35B-A3B-W4A8C8-A5-PD" else None,
+                )
+            )
+            proxy = pd_stack.enter_context(
+                DisaggPDProxy(
+                    port=config.proxy_port,
+                    prefiller_ports=prefiller_ports,
+                    decoder_ports=decoder_ports,
+                    env_dict=config.envs,
+                )
+            )
             await _dispatch_tests(config, proxy)
             await _run_benchmarks_and_spec_decode(config, proxy, proxy.port)
         return

@@ -27,6 +27,10 @@ def _fused_eh_norm_kernel(
     out_stride,
     H: tl.constexpr,
     BLOCK: tl.constexpr,
+    EMBEDS_COL_STRIDE: tl.constexpr,
+    PREV_COL_STRIDE: tl.constexpr,
+    HAS_POSITIONS: tl.constexpr,
+    hidden_eps,
 ):
     """MTP input fusion: zero embeds at position 0, RMSNorm(embeds) with enorm
     and RMSNorm(prev_hidden) with hnorm, written side-by-side into ``out``
@@ -35,28 +39,39 @@ def _fused_eh_norm_kernel(
     off = tl.arange(0, BLOCK)
     mask = off < H
 
-    pos = tl.load(pos_ptr + tok)
-    e = tl.load(embeds_ptr + tok * embeds_stride + off, mask=mask, other=0.0)
-    e = tl.where(pos == 0, 0.0, e.to(tl.float32))
+    e = tl.load(embeds_ptr + tok * embeds_stride + off * EMBEDS_COL_STRIDE, mask=mask, other=0.0)
+    if HAS_POSITIONS:
+        pos = tl.load(pos_ptr + tok)
+        e = tl.where(pos == 0, 0.0, e.to(tl.float32))
     ew = tl.load(enorm_w_ptr + off, mask=mask)
     e_normed = _rms_norm(e, ew, eps, H)
     tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
 
-    p = tl.load(prev_ptr + tok * prev_stride + off, mask=mask, other=0.0)
+    p = tl.load(prev_ptr + tok * prev_stride + off * PREV_COL_STRIDE, mask=mask, other=0.0)
     hw = tl.load(hnorm_w_ptr + off, mask=mask)
-    p_normed = _rms_norm(p, hw, eps, H)
+    p_normed = _rms_norm(p, hw, hidden_eps, H)
     tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
 
 
 def fused_eh_norm(
-    positions: torch.Tensor,
+    positions: torch.Tensor | None,
     inputs_embeds: torch.Tensor,
     previous_hidden: torch.Tensor,
     enorm_w: torch.Tensor,
     hnorm_w: torch.Tensor,
     eps: float,
+    *,
+    hidden_eps: float | None = None,
+    enable_fp_fusion: bool = True,
 ) -> torch.Tensor:
-    """Returns cat([enorm(masked embeds), hnorm(prev_hidden)]) -> [N, 2H]."""
+    """Concatenate two weighted RMSNorms, masking embeds only with positions.
+
+    None positions leave both inputs unchanged, as required by HY4 DFly.
+    Defaults retain GLM's position-zero masking, shared epsilon and compiler
+    fusion. HY4 can preserve its distinct epsilons and unfused FP32 arithmetic.
+    """
+    if inputs_embeds.shape != previous_hidden.shape:
+        raise ValueError("RMSNorm concatenation inputs must have matching shapes")
     n, h = inputs_embeds.shape
     out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
     _fused_eh_norm_kernel[(n,)](
@@ -72,5 +87,10 @@ def fused_eh_norm(
         out.stride(0),
         h,
         triton.next_power_of_2(h),
+        inputs_embeds.stride(1),
+        previous_hidden.stride(1),
+        positions is not None,
+        eps if hidden_eps is None else hidden_eps,
+        enable_fp_fusion=enable_fp_fusion,
     )
     return out

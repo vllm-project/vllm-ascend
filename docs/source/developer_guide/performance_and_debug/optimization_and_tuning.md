@@ -11,7 +11,7 @@ The container needs [Ascend Docker Runtime](../../getting_started/installation.m
 ```bash
 # Update ASCEND_VISIBLE_DEVICES according to the NPU you want (/dev/davinci[0-7])
 export ASCEND_VISIBLE_DEVICES=0
-# Update the cann base image
+# Update the CANN base image
 export IMAGE=m.daocloud.io/quay.io/ascend/cann:{{ cann_image_tag }}
 docker run --rm \
 --name performance-test \
@@ -34,7 +34,7 @@ echo "deb-src https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ jammy-backports
 echo "deb https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ jammy-security main restricted universe multiverse" >> /etc/apt/sources.list && \
 echo "deb-src https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ jammy-security main restricted universe multiverse" >> /etc/apt/sources.list
 
-# Install os packages
+# Install OS packages
 apt update && apt install wget gcc g++ libnuma-dev git vim -y
 ```
 
@@ -61,7 +61,7 @@ Please follow the [Installation Guide](https://docs.vllm.ai/projects/ascend/en/l
 
 #### 1.1. TCMalloc
 
-**TCMalloc (Thread Caching Malloc)** is a universal memory allocator that improves overall performance while ensuring low latency by introducing a multi-level cache structure, reducing lock contention and optimizing large object processing flow. Find more [details](https://www.hiascend.com/document/detail/zh/Pytorch/700/ptmoddevg/trainingmigrguide/performance_tuning_0068.html).
+**TCMalloc (Thread-Caching Malloc)** is a universal memory allocator that improves overall performance while ensuring low latency by introducing a multi-level cache structure, reducing lock contention and optimizing large object processing flow. Find more [details](https://www.hiascend.com/document/detail/zh/Pytorch/700/ptmoddevg/trainingmigrguide/performance_tuning_0068.html).
 
 ```bash
 # Install tcmalloc
@@ -159,7 +159,7 @@ Benefits
 
 #### 4.2 Disable Swap Usage
 
-```shell
+```bash
 sysctl -w vm.swappiness=0
 ```
 
@@ -179,7 +179,7 @@ Notes
 
 #### 4.3 Disable Automatic NUMA Balancing
 
-```shell
+```bash
 sysctl -w kernel.numa_balancing=0
 ```
 
@@ -201,7 +201,7 @@ Recommended For
 
 #### 4.4 Increase Scheduler Migration Cost
 
-```shell
+```bash
 sysctl -w kernel.sched_migration_cost_ns=50000
 ```
 
@@ -220,3 +220,11 @@ Parameter Details
 - Unit: nanoseconds (ns)
 - Typical recommended range: 50000–100000
 - Higher values encourage threads to stay on the same CPU core
+
+### 5. Block Size
+
+`--block-size` sets the number of tokens in each KV cache block. On the generic Ascend path, the default block size is `128` tokens. If you pass another value such as `32` or `64` while prefix caching or chunked prefill is enabled, vLLM Ascend resolves it to `128` and logs a notice, so both settings effectively use the same block size. Model-specific paths can use other sizes; for example, DeepSeek V4 accepts `32`, `64`, and `128` and falls back to `32` for other values.
+
+Before comparing configurations, confirm the effective value from the `block_size` label of `vllm:cache_config_info` in the `/metrics` endpoint.
+
+Smaller block sizes allocate KV cache at a finer granularity, which can reduce unused cache capacity for short requests and allow finer-grained prefix cache reuse, but they create more blocks and increase block-table and scheduling metadata overhead. Larger block sizes reduce that metadata overhead and can be preferable for long sequences, but allocate KV cache more coarsely, which can waste capacity when many requests are short. Choose the block size according to the request-length distribution and available KV cache capacity.
