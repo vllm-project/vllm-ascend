@@ -115,6 +115,28 @@ def test_install_preserves_queued_workload_across_all_lanes(policy):
     assert tally.summary().num_prefill_requests == 0
 
 
+def test_cached_long_request_ages_across_fcfs_reorders():
+    scheduler = make_scheduler()
+    scheduler.cache_aware_window = 2
+    scheduler.cache_aware_threshold = 0.5
+    long = make_request("long", 1281)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        usage=0.75, get_num_cached_tokens=lambda req: 1280 if req is long else 0
+    )
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue = install_short_request_first_waiting_queue(scheduler, threshold=640, long_max_wait_ms=100)
+        queue.add_request(long)
+        for step in range(1, 5):
+            clock.monotonic.return_value = step * 0.03
+            short = make_request(f"short-{step}", 639)
+            queue.add_request(short)
+            # The cached long prompt sorts before the cold short prompt in
+            # every window, but SRF still visits the short lane first.
+            Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+            assert queue.pop_request() is (short if step < 4 else long)
+
+
 def test_install_is_idempotent():
     scheduler = make_scheduler()
     queue = install_short_request_first_waiting_queue(
