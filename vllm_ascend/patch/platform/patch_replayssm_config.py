@@ -27,7 +27,7 @@ def validate_mamba_cached_kernel(config):
                 # The upstream switch also activates the linear cache and
                 # metadata. Keep the resolved tree path on the engine's copy.
                 cache_config = copy(config.cache_config)
-                setattr(cache_config, "_ascend_tree_recoverssm", True)
+                cache_config._ascend_tree_recoverssm = True
                 cache_config.use_replayssm = False
                 config.cache_config = cache_config
                 return _original_validate(config)
