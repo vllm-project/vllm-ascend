@@ -319,107 +319,6 @@ presets:
     select: { frontend: python }
     env: { ASCEND_RT_VISIBLE_DEVICES: '0' }
 
-  ascend_a3_pd:
-    label: A3 W8A8 direct 1P1D (one host)
-    description: >-
-      Run Prefill on NPUs 4,5 and Decode on NPUs 6,7 of one A3 host.
-      Set PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP.
-    hardware: ascend_910c
-    strategy: pd_cluster
-    variants: [ascend_w8a8_a3]
-    shared_node: false
-    router_port: 8000
-    source:
-      label: vLLM Ascend Mooncake component preparation
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/features/pd_disaggregation_mooncake_multi_node.html#4-mooncake-component-preparation
-    select: &direct_select
-      pd_router: ascend
-      pd_connector: mooncake_ascend
-      frontend: python
-      features: { spec_decoding: true }
-      kv_offload: 'off'
-    remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
-    args:
-      - '--seed'
-      - '1024'
-      - '--tokenizer'
-      - Eco-Tech/Qwen3.6-35B-A3B-w8a8
-      - '--no-disable-hybrid-kv-cache-manager'
-      - '--max-num-batched-tokens'
-      - '16384'
-    json_args:
-      --additional-config:
-        enable_fused_mc2: 0
-        ascend_compilation_config: &direct_compilation
-          enable_npugraph_ex: true
-          enable_static_kernel: false
-          enable_super_kernel: false
-    env:
-      <<: &direct_env
-        NETWORK_CARD_NAME: $IFACE_NAME
-        GLOO_SOCKET_IFNAME: $IFACE_NAME
-        TP_SOCKET_IFNAME: $IFACE_NAME
-        HCCL_SOCKET_IFNAME: $IFACE_NAME
-        HCCL_BUFFSIZE: '1024'
-        HCCL_EXEC_TIMEOUT: '204'
-        HCCL_CONNECT_TIMEOUT: '120'
-        VLLM_KV_CACHE_LAYOUT: HND
-        VLLM_USE_V2_MODEL_RUNNER: '1'
-      VLLM_USE_FASTOKENS: '1'
-    roles:
-      prefill:
-        nodes: 1
-        parallelism: tp
-        devices: [4, 5]
-        args: ['--host', $PREFILL_NODE_1, '--port', '30060']
-        env: &direct_prefill_env
-          IP_ADDRESS: $PREFILL_NODE_1
-          HCCL_IF_IP: $PREFILL_NODE_1
-          VLLM_HOST_IP: $PREFILL_NODE_1
-        json_args:
-          --kv-transfer-config: &direct_prefill_kv
-            kv_buffer_device: npu
-            kv_port: '55440'
-            engine_id: '4'
-            kv_connector_extra_config: &direct_topology
-              prefill: { pp_size: null }
-              decode: { pp_size: null }
-      decode:
-        nodes: 1
-        parallelism: tp
-        devices: [6, 7]
-        args: ['--host', $DECODE_NODE_1, '--port', '30050']
-        env: &direct_decode_env
-          IP_ADDRESS: $DECODE_NODE_1
-          HCCL_IF_IP: $DECODE_NODE_1
-          VLLM_HOST_IP: $DECODE_NODE_1
-        json_args:
-          --compilation-config: { cudagraph_mode: FULL_AND_PIECEWISE }
-          --kv-transfer-config: &direct_decode_kv
-            kv_buffer_device: npu
-            kv_port: '56460'
-            engine_id: '6'
-            kv_connector_extra_config: *direct_topology
-    runbook: |
-      Run both workers on one A3 host even if the page counts two nodes.
-      In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
-      service IP and `IFACE_NAME` to its network interface. Use NPUs 4,5
-      for Prefill and 6,7 for Decode (TP2 each).
-
-      In each worker shell, add the installed Mooncake package directory to
-      the library search path before starting vLLM:
-
-      ```bash
-      mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
-      export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-      ```
-
-      To use local weights, mount the W8A8 checkpoint directory into the
-      container and use its container path for both the model and tokenizer.
-      Start the workers in separate shells with MooncakeConnectorV2. Once
-      ports 30060 and 30050 are ready, start the Ascend proxy on port 8000.
-      Set its `--host` to the same service IP to match the tutorial.
-
   ascend_a3_w4a8c8_pd: &w4a8c8_direct_pd
     label: A3 W4A8C8 4P + DP2 Decode (direct Mooncake)
     description: >-
@@ -431,7 +330,12 @@ presets:
     default: true
     shared_node: false
     router_port: 9000
-    select: *direct_select
+    select: &direct_select
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features: { spec_decoding: true }
+      kv_offload: 'off'
     remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
     args: ['--seed', '1024', '--max-model-len', '262144', '--served-model-name', 'qwen3.6-35b', '--enable-chunked-prefill']
     json_args: &w4a8c8_pd_json
@@ -441,9 +345,21 @@ presets:
         enable_fused_mc2: 0
         enable_flashcomm1: false
         multistream_overlap_shared_expert: true
-        ascend_compilation_config: *direct_compilation
+        ascend_compilation_config:
+          enable_npugraph_ex: true
+          enable_static_kernel: false
+          enable_super_kernel: false
     env: &w4a8c8_pd_env
-      <<: *direct_env
+      <<: &direct_env
+        NETWORK_CARD_NAME: $IFACE_NAME
+        GLOO_SOCKET_IFNAME: $IFACE_NAME
+        TP_SOCKET_IFNAME: $IFACE_NAME
+        HCCL_SOCKET_IFNAME: $IFACE_NAME
+        HCCL_BUFFSIZE: '1024'
+        HCCL_EXEC_TIMEOUT: '204'
+        HCCL_CONNECT_TIMEOUT: '120'
+        VLLM_KV_CACHE_LAYOUT: HND
+        VLLM_USE_V2_MODEL_RUNNER: '1'
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5'
       VLLM_SERVER_DEV_MODE: '1'
       VLLM_USE_FASTOKENS: '1'
@@ -459,7 +375,10 @@ presets:
         tp: 1
         dp: 1
         args: ['--host', $PREFILL_NODE_1, '--max-num-batched-tokens', '32768']
-        env: *direct_prefill_env
+        env: &direct_prefill_env
+          IP_ADDRESS: $PREFILL_NODE_1
+          HCCL_IF_IP: $PREFILL_NODE_1
+          VLLM_HOST_IP: $PREFILL_NODE_1
         json_args:
           --kv-transfer-config:
             kv_connector: MooncakeConnectorV2
@@ -492,7 +411,10 @@ presets:
         dp: 2
         data_parallel_lb: internal
         args: ['--host', $DECODE_NODE_1, '--max-num-batched-tokens', '512']
-        env: *direct_decode_env
+        env: &direct_decode_env
+          IP_ADDRESS: $DECODE_NODE_1
+          HCCL_IF_IP: $DECODE_NODE_1
+          VLLM_HOST_IP: $DECODE_NODE_1
         json_args:
           --compilation-config: { cudagraph_mode: FULL_DECODE_ONLY }
           --kv-transfer-config:
@@ -762,23 +684,25 @@ presets:
       Follow the [950PR&950DT communication configuration guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/features/pd_disaggregation_mooncake_multi_node.html#950pr950dt-products-communication-configuration)
       for the endpoint contents and Host RoCE container requirements.
 
-  ascend_a3_memcache_pd:
-    label: A3 W8A8 1P1D MemCache (validation only)
+  ascend_a3_w4a8c8_pool:
+    label: A3 W4A8C8 MemCache setup and validation
+    description: >-
+      Create or reuse a DRAM pool. Validate it with one TP1/DP1 Prefill
+      and one TP1/DP2 Decode group, or use it for the 4P preset.
     hardware: ascend_910c
     strategy: pd_cluster
-    variants: [ascend_w8a8_a3]
-    router_port: 8000
-    source:
-      label: Qwen3.6-35B-A3B, section 5.3
-      href: &a3_pool_guide https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#53-pooled-prefill-decode-disaggregation
-    select: &a3_pool_select
+    variants: [ascend_w4a8c8_a3]
+    router_port: 9000
+    source: *w4a8c8_pool_source
+    select:
       pd_router: ascend
       pd_connector: mooncake_ascend
       frontend: python
       features: { spec_decoding: true }
       kv_offload: ascend_store_memcache
     remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
-    args: ['--host', $HOST_IP, '--seed', '1024', '--trust-remote-code', '--tokenizer', /mnt/weight/Qwen3.6-35B-A3B-w8a8, '--no-disable-hybrid-kv-cache-manager', '--max-num-batched-tokens', '16384']
+    args: ['--host', $HOST_IP, '--seed', '1024', '--max-model-len', '262144', '--served-model-name', 'qwen3.6-35b', '--enable-chunked-prefill']
+    json_args: *w4a8c8_pd_json
     env:
       <<: &pool_env
         IP_ADDRESS: $HOST_IP
@@ -797,202 +721,6 @@ presets:
         VLLM_USE_V2_MODEL_RUNNER: '1'
       ACL_OP_INIT_MODE: '1'
       ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-      VLLM_USE_FASTOKENS: '1'
-    pd_launch:
-      hosts: [pd0]
-      setup_url: *a3_pool_guide
-      proxy: { host: pd0, bind: $HOST_PD0 }
-      memcache_storage: dram
-      memcache_client_only: true
-      unset_env: [http_proxy, https_proxy, ftp_proxy, HTTP_PROXY, HTTPS_PROXY, FTP_PROXY]
-      model_path: /mnt/weight/Qwen3.6-35B-A3B-w8a8
-      container: &a3_pool_container
-        name: qwen36-pool
-        shm_size: 1g
-        volumes:
-          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - /etc/hccn.conf:/etc/hccn.conf:ro
-          - ${WEIGHTS_DIR}:/mnt/weight:ro
-        passthrough_env: [MEMCACHE_CONFIG_DIR]
-        host_prep: &prepare_pool |
-          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
-          mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: &reuse_pool |
-          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
-          test -d "${MEMCACHE_CONFIG_DIR}"
-        note: Set WEIGHTS_DIR to the directory containing Qwen3.6-35B-A3B-w8a8.
-      stages:
-        - { start: [p, d], wait: http_ready }
-        - { start: [proxy] }
-      pool_config:
-        - &meta_config
-          id: meta
-          label: mmc-meta.conf
-          host: pd0
-          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
-          memcache_template: false
-          text: |
-            ock.mmc.meta_service_url = tcp://127.0.0.1:55037
-            ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:56037
-            ock.mmc.meta_service.metrics_url = http://127.0.0.1:58037
-            ock.mmc.log_level = info
-        - id: client
-          label: mmc-local.conf
-          path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
-          memcache_template: false
-          text: |
-            ock.mmc.meta_service_url = tcp://127.0.0.1:55037
-            ock.mmc.local_service.config_store_url = tcp://127.0.0.1:56037
-            ock.mmc.log_level = info
-            ock.mmc.local_service.world_size = 256
-            ock.mmc.local_service.protocol = device_sdma
-            ock.mmc.local_service.dram.size = 0GB
-            ock.mmc.local_service.max.dram.size = 1024GB
-            ock.mmc.local_service.storage.enabled = false
-        - id: provider
-          label: mmc-local-standalone.conf
-          path: ${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf
-          memcache_template: false
-          text: |
-            ock.mmc.meta_service_url = tcp://127.0.0.1:55037
-            ock.mmc.local_service.config_store_url = tcp://127.0.0.1:56037
-            ock.mmc.log_level = info
-            ock.mmc.local_service.world_size = 256
-            ock.mmc.local_service.protocol = device_sdma
-            ock.mmc.local_service.dram.size = 160GB
-            ock.mmc.local_service.max.dram.size = 1024GB
-            ock.mmc.local_service.storage.enabled = false
-      pool_service:
-        - &meta_service
-          id: metaservice
-          label: MetaService
-          host: pd0
-          ready_when: Check TCP ports 55037 and 56037 and HTTP 200 from http://127.0.0.1:58037/metrics.
-          command: |-
-            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
-            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
-        - &a3_standalone_service
-          id: standalone
-          label: Standalone LocalService
-          host: pd0
-          memcache_config: provider
-          memcache_storage: dram
-          ready_when: Wait for the provider to report that it is ready. Keep it running for both workers.
-          command: |-
-            python3 -u - <<'PY'
-            import time
-            from memcache_hybrid import DistributedObjectStore
-
-            store = DistributedObjectStore()
-            status = store.init(0)
-            if status != 0:
-                raise RuntimeError(f"LocalService failed to initialize ({status})")
-            print("LocalService ready")
-            while True:
-                time.sleep(60)
-            PY
-    roles:
-      prefill:
-        nodes: 1
-        parallelism: tp
-        tp: 2
-        args:
-          - '--additional-config'
-          - '{"enable_cpu_binding":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
-        json_args:
-          --kv-transfer-config:
-            kv_connector: MultiConnector
-            kv_role: kv_producer
-            kv_load_failure_policy: fail
-            kv_port: '55440'
-            engine_id: '4'
-            kv_connector_extra_config:
-              connectors:
-                - kv_connector: MooncakeConnectorV2
-                  kv_buffer_device: npu
-                  kv_role: kv_producer
-                  kv_port: '55440'
-                  engine_id: '4'
-                  kv_connector_extra_config:
-                    prefill: { dp_size: 1, tp_size: 2 }
-                    decode: { dp_size: 1, tp_size: 2 }
-                - kv_connector: AscendStoreConnector
-                  kv_role: kv_producer
-                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '47', use_layerwise: false, enable_lookup: true }
-              prefill: null
-              decode: null
-        processes:
-          - { id: p, host: pd0, devices: [4, 5], dp_start: 0, local_dp: 1, http_port: 30060 }
-      decode:
-        nodes: 1
-        parallelism: tp
-        tp: 2
-        args:
-          - '--compilation-config'
-          - '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
-          - '--additional-config'
-          - '{"enable_cpu_binding":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
-        json_args:
-          --kv-transfer-config:
-            kv_connector: MultiConnector
-            kv_role: kv_consumer
-            kv_load_failure_policy: fail
-            kv_port: '56460'
-            engine_id: '6'
-            kv_connector_extra_config:
-              connectors:
-                - kv_connector: MooncakeConnectorV2
-                  kv_buffer_device: npu
-                  kv_role: kv_consumer
-                  kv_port: '56460'
-                  engine_id: '6'
-                  kv_connector_extra_config:
-                    prefill: { dp_size: 1, tp_size: 2 }
-                    decode: { dp_size: 1, tp_size: 2 }
-                - kv_connector: AscendStoreConnector
-                  kv_role: kv_consumer
-                  kv_connector_extra_config: { backend: memcache, lookup_rpc_port: '48', use_layerwise: false, enable_lookup: false }
-              prefill: null
-              decode: null
-        processes:
-          - { id: d, host: pd0, devices: [6, 7], dp_start: 0, local_dp: 1, http_port: 30050 }
-    runbook: |
-      Use one A3 host with LingQu Computing Network 1.5 or later. Check free
-      host memory and adjust the example 160 GB standalone pool before starting
-      LocalService. Keep both embedded clients at 0 GB.
-      This preset sets `engine_id` on both MultiConnector and its Mooncake
-      child (4 for Prefill and 6 for Decode). If RC1 reports a duplicate
-      `engine_id` keyword at startup, remove only the child field in each
-      command so the child inherits the outer ID.
-      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
-      on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell.
-
-      Wait for Prefill (port 30060) and Decode (port 30050) to return HTTP 200
-      on `/health`, then start the proxy on port 8000. Send two requests to
-      the proxy with model `qwen3.6`, the same long prefix and different suffixes.
-      Follow [section 5.3.3](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#533-start-and-verify-the-pooled-service)
-      to confirm from Prefill logs or metrics that the second request loaded
-      the prefix from MemCache.
-
-  ascend_a3_w4a8c8_pool:
-    label: A3 W4A8C8 MemCache setup and validation
-    description: >-
-      Create or reuse a DRAM pool. Validate it with one TP1/DP1 Prefill
-      and one TP1/DP2 Decode group, or use it for the 4P preset.
-    hardware: ascend_910c
-    strategy: pd_cluster
-    variants: [ascend_w4a8c8_a3]
-    router_port: 9000
-    source: *w4a8c8_pool_source
-    select: *a3_pool_select
-    remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
-    args: ['--host', $HOST_IP, '--seed', '1024', '--max-model-len', '262144', '--served-model-name', 'qwen3.6-35b', '--enable-chunked-prefill']
-    json_args: *w4a8c8_pd_json
-    env:
-      <<: *pool_env
-      ACL_OP_INIT_MODE: '1'
-      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
       VLLM_SERVER_DEV_MODE: '1'
       VLLM_USE_FASTOKENS: '1'
       VLLM_ENGINE_READY_TIMEOUT_S: '36000'
@@ -1003,18 +731,31 @@ presets:
       memcache_storage: dram
       memcache_client_only: true
       unset_env: [http_proxy, https_proxy, ftp_proxy, HTTP_PROXY, HTTPS_PROXY, FTP_PROXY, ALL_PROXY, all_proxy]
-      model_path: /mnt/weight/Qwen3.6-35B-A3B-w4a8c8
       container:
-        <<: *a3_pool_container
         name: qwen36-w4a8c8-pool
+        shm_size: 1g
+        volumes:
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+        passthrough_env: [MEMCACHE_CONFIG_DIR]
+        host_prep: &prepare_pool |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: &reuse_pool |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         # Include the other dies for the optional 4P deployment in this container.
         devices: [/dev/davinci1, /dev/davinci2, /dev/davinci3, /dev/davinci6, /dev/davinci7]
-        note: Set WEIGHTS_DIR to the directory containing Qwen3.6-35B-A3B-w4a8c8.
+        note: Prefill and Decode share the ModelScope cache mounted from ~/.cache/modelscope.
       stages:
         - { start: [p, d], wait: http_ready }
         - { start: [proxy] }
       pool_config:
-        - <<: *meta_config
+        - id: meta
+          label: mmc-meta.conf
+          host: pd0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
           text: |
             ock.mmc.meta_service_url = tcp://127.0.0.1:32100
             ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:32200
@@ -1049,9 +790,33 @@ presets:
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
       pool_service:
-        - <<: *meta_service
+        - &meta_service
+          id: metaservice
+          label: MetaService
+          host: pd0
           ready_when: Check TCP ports 32100 and 32200 and HTTP 200 from http://127.0.0.1:32300/metrics.
-        - *a3_standalone_service
+          command: |-
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+        - id: standalone
+          label: Standalone LocalService
+          host: pd0
+          memcache_config: provider
+          memcache_storage: dram
+          ready_when: Wait for the provider to report that it is ready. Keep it running for both workers.
+          command: |-
+            python3 -u - <<'PY'
+            import time
+            from memcache_hybrid import DistributedObjectStore
+
+            store = DistributedObjectStore()
+            status = store.init(0)
+            if status != 0:
+                raise RuntimeError(f"LocalService failed to initialize ({status})")
+            print("LocalService ready")
+            while True:
+                time.sleep(60)
+            PY
     roles:
       prefill:
         nodes: 1
@@ -1083,9 +848,11 @@ presets:
           - { id: d, host: pd0, devices: [4, 5], dp_start: 0, local_dp: 2, http_port: 8200, kv_port: 36400, lookup_id: '51' }
     runbook: |
       Set `HOST_PD0` to the service IP and `IFACE_NAME` to its interface.
-      Follow the A3 prerequisites in section 5.3. In Container, set the
-      weights and configuration directories. Source `memcache-env.sh`
-      from the tutorial in each service and worker shell inside the container.
+      Follow the A3 prerequisites in section 5.3. Set `MEMCACHE_CONFIG_DIR`
+      before starting the container. Prefill and Decode load
+      `Eco-Tech/Qwen3.6-35B-A3B-w4a8c8` from ModelScope. For offline use,
+      cache the model on the host first. Source `memcache-env.sh` from the
+      tutorial in each service and worker shell inside the container.
 
       For a new pool, select **Prepare new pool**. In Pool Config, create
       all three files. The standalone provider contributes 30 GB of DRAM
@@ -1143,7 +910,16 @@ presets:
         - { start: [p, d], wait: http_ready }
         - { start: [proxy] }
       pool_config:
-        - *meta_config
+        - id: meta
+          label: mmc-meta.conf
+          host: pd0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://127.0.0.1:55037
+            ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:56037
+            ock.mmc.meta_service.metrics_url = http://127.0.0.1:58037
+            ock.mmc.log_level = info
         - id: client
           label: mmc-local.conf
           path: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
@@ -1158,7 +934,8 @@ presets:
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
       pool_service:
-        - *meta_service
+        - <<: *meta_service
+          ready_when: Check TCP ports 55037 and 56037 and HTTP 200 from http://127.0.0.1:58037/metrics.
     roles:
       prefill:
         nodes: 1
@@ -1294,11 +1071,11 @@ notes:
       For the four-die direct example, see [Ascend A3 W4A8C8 2P2D](#ascend-a3-w4a8c8-2p2d).
   - title: Choose direct 1P1D or MemCache on a single host
     when:
-      hardware: [ascend_910c, ascend_950dt]
-      variants: [ascend_w8a8_a3, ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
+      hardware: [ascend_950dt]
+      variants: [ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
       strategies: [pd_cluster]
     body: >-
-      Use W8A8 on A3 or W8A8 MXFP8 on 950DT. For direct 1P1D, set
+      For direct 1P1D on 950DT, set
       PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP and keep
       Ascend Router and MooncakeConnectorV2 selected. Choose MemCache
       only for pooled validation.
@@ -1378,8 +1155,7 @@ guide_sections:
     For other deployments, use the [online deployment examples](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#5-online-service-deployment).
     Section 5.1 uses two logical devices on Atlas 300I Duo with FP16 and TP2.
     For direct 1P1D, use the paired Prefill and Decode commands from the
-    [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd) or the
-    [A3 W8A8 TP2 preset](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=pd_cluster&preset=ascend_a3_pd).
+    [950DT preset](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=pd_cluster&preset=ascend_950dt_pd).
     Run both workers on one host and use the same service IP for
     `PREFILL_NODE_1` and `DECODE_NODE_1`.
     On 950DT, follow the preset runbook for automatic HIXL discovery or
@@ -1394,10 +1170,10 @@ guide_sections:
     After Pool Service, use its validation workers or switch to the
     [4P + DP2 MemCache preset](?hardware=ascend_910c&variant=ascend_w4a8c8_a3&strategy=pd_cluster&preset=ascend_a3_w4a8c8_memcache_pd)
     for four independent Prefill instances. The recipe also
-    provides 1P1D MemCache presets for A3 W8A8 TP2 and 950DT W8A8 MXFP8.
-    Both run on one host and use port 8000. Source
+    provides a 1P1D MemCache preset for 950DT W8A8 MXFP8.
+    It runs on one host and uses port 8000. Source
     `"${MEMCACHE_CONFIG_DIR}/memcache-env.sh"` in each shell. Use
-    the pooled presets only for validation.
+    this preset only for validation.
 
     ### Ascend A3 W4A8C8 2P2D
 
