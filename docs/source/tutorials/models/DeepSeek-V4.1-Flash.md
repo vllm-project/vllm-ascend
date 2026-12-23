@@ -223,6 +223,24 @@ vLLM Ascend revision.
 
 ### 5.1 Patch for Ascend 950 NPUs with 36 Cube Cores {: #950-36-core-patch }
 
+!!! note "Performance baseline settings"
+    All Prefill-only, Decode-only, and end-to-end performance baselines for
+    DeepSeek-V4.1-Flash use the following fixed settings. Apply them to the
+    standard [1P1D launch commands in Section 5.3](#53-1p1d-pd-disaggregated-deployment).
+
+    - **Prefill only** — Disable EPLB by removing `--enable-eplb` and the entire
+      `--eplb-config` argument. Keep `--enable-expert-parallel` and linear expert
+      placement. Add `"enable_force_eplb": true` and `"force_eplb_peak_to_mean": 1.1`
+      to the existing `--additional-config` to simulate routing with a target
+      peak-to-mean load ratio of 1.1 across EP ranks.
+    - **Decode only** — Add `"rejection_sample_method": "synthetic"` and
+      `"synthetic_acceptance_length": 3.51` to the existing `--speculative-config`
+      to simulate a mean acceptance length of 3.51 tokens per decoding step.
+    - **End-to-end** — Apply both configurations in the same run, each on
+      its respective node.
+
+    For normal serving and accuracy evaluation, use the original deployment commands.
+
 This patch applies to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
 products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
