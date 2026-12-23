@@ -78,6 +78,18 @@ Select an image based on your machine type and start the Docker container on you
         -it $IMAGE bash
     ```
 
+    !!! note "Missing libm/libc libraries in a 950DT&950PR container"
+
+        If a 950DT&950PR container exits during startup because `libm` or `libc` cannot be loaded, create these compatibility links inside the active container session before starting vLLM:
+
+        ```bash
+        ln -sf /usr/lib64/libm.so.6 /lib64/libm.so.6
+        ln -sf /usr/lib64/libmvec.so.1 /lib64/libmvec.so.1
+        ln -sf /lib/aarch64-linux-gnu/libc.so.6 /lib64/libc.so.6
+        ```
+
+        These links are local to the running container. Recreate them if the container is replaced.
+
 === "Atlas 800I A3"
 
     Start the Docker image on each node.
