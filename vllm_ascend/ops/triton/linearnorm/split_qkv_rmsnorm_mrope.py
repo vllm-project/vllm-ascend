@@ -459,33 +459,34 @@ def split_qkv_rmsnorm_mrope_kernel(
                 out_index_k_ptr + token_id * INDEX_K_SIZE + tl.arange(0, INDEX_K_SIZE),
                 index_k_tensor,
             )
-            # Pack adjacent BF16 bit patterns into the low/high halves of an int32.
-            BF16_BITS: tl.constexpr = 16
-            BF16_MASK: tl.constexpr = (1 << BF16_BITS) - 1
-            KEY_WORDS: tl.constexpr = INDEX_K_SIZE // 2
-            POSITION_AXES: tl.constexpr = INDEX_PAYLOAD_WIDTH - KEY_WORDS
-            key_bits = index_k_tensor.to(tl.uint16, bitcast=True).to(tl.int32)
-            even_bits = extract_slice(
-                key_bits,
-                offsets=(0,),
-                sizes=(KEY_WORDS,),
-                strides=(2,),
-            )
-            odd_bits = extract_slice(
-                key_bits,
-                offsets=(1,),
-                sizes=(KEY_WORDS,),
-                strides=(2,),
-            )
-            payload = out_index_payload_ptr + token_id * INDEX_PAYLOAD_WIDTH
-            tl.store(
-                payload + tl.arange(0, KEY_WORDS),
-                (even_bits & BF16_MASK) | ((odd_bits & BF16_MASK) << BF16_BITS),
-            )
-            tl.store(
-                payload + KEY_WORDS + tl.arange(0, POSITION_AXES),
-                tl.load(position_row + tl.arange(0, POSITION_AXES) * position_stride_axis).to(tl.int32),
-            )
+            if INDEX_PAYLOAD_WIDTH > 0:
+                # Pack adjacent BF16 bit patterns into the low/high halves of an int32.
+                BF16_BITS: tl.constexpr = 16
+                BF16_MASK: tl.constexpr = (1 << BF16_BITS) - 1
+                KEY_WORDS: tl.constexpr = INDEX_K_SIZE // 2
+                POSITION_AXES: tl.constexpr = INDEX_PAYLOAD_WIDTH - KEY_WORDS
+                key_bits = index_k_tensor.to(tl.uint16, bitcast=True).to(tl.int32)
+                even_bits = extract_slice(
+                    key_bits,
+                    offsets=(0,),
+                    sizes=(KEY_WORDS,),
+                    strides=(2,),
+                )
+                odd_bits = extract_slice(
+                    key_bits,
+                    offsets=(1,),
+                    sizes=(KEY_WORDS,),
+                    strides=(2,),
+                )
+                payload = out_index_payload_ptr + token_id * INDEX_PAYLOAD_WIDTH
+                tl.store(
+                    payload + tl.arange(0, KEY_WORDS),
+                    (even_bits & BF16_MASK) | ((odd_bits & BF16_MASK) << BF16_BITS),
+                )
+                tl.store(
+                    payload + KEY_WORDS + tl.arange(0, POSITION_AXES),
+                    tl.load(position_row + tl.arange(0, POSITION_AXES) * position_stride_axis).to(tl.int32),
+                )
 
 
 def _triton_split_qkv_rmsnorm_mrope(
@@ -715,6 +716,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
     rope_dim: int,
     index_projection: torch.Tensor | None = None,
     planar_kv: bool = False,
+    write_index_payload: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare QKV, Indexer QK and PCP payloads from packed or separate projections.
 
@@ -765,7 +767,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
         device=projection.device,
     )
     index_k_output = torch.empty((num_tokens, 1, index_head_size), dtype=projection.dtype, device=projection.device)
-    payload_width = _index_payload_width(index_head_size)
+    payload_width = _index_payload_width(index_head_size) if write_index_payload else 0
     index_payload = torch.empty((num_tokens, payload_width), dtype=torch.int32, device=projection.device)
     if not num_tokens:
         return q_output, kv_output, index_q_output, index_k_output, index_payload
@@ -855,6 +857,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(
     rope_dim: int,
     index_projection: torch.Tensor | None = None,
     planar_kv: bool = False,
+    write_index_payload: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     del (
         q_weight,
@@ -877,7 +880,8 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(
     )
     index_q = projection.new_empty((rows, index_num_q_heads, index_head_size))
     index_k = projection.new_empty((rows, 1, index_head_size))
-    payload = torch.empty((rows, _index_payload_width(index_head_size)), dtype=torch.int32, device=projection.device)
+    payload_width = _index_payload_width(index_head_size) if write_index_payload else 0
+    payload = torch.empty((rows, payload_width), dtype=torch.int32, device=projection.device)
     if gate_output.shape != q.shape:
         raise ValueError("Fused QSA fake gate output has an invalid layout")
     return q, kv, index_q, index_k, payload

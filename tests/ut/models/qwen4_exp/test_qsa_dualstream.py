@@ -149,7 +149,7 @@ def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
 
 @pytest.mark.parametrize("cache_dtype,planar", [("auto", False), ("mxfp8", True)])
 def test_joint_projection_selects_kv_layout(monkeypatch, cache_dtype, planar):
-    layer = Mock(kv_cache_dtype=cache_dtype)
+    layer = Mock(kv_cache_dtype=cache_dtype, _write_index_payload=not planar)
     layer.rotary_emb.mrope_section = [11, 11, 10]
     dispatch = Mock()
     monkeypatch.setattr(
@@ -159,6 +159,7 @@ def test_joint_projection_selects_kv_layout(monkeypatch, cache_dtype, planar):
         layer, torch.empty(2, 8), torch.arange(2), torch.empty(2, 4)
     )
     assert dispatch.call_args.kwargs["planar_kv"] is planar
+    assert dispatch.call_args.kwargs["write_index_payload"] is not planar
 
 
 @pytest.mark.parametrize(

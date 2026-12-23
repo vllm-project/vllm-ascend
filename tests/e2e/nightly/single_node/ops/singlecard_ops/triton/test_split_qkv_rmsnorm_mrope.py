@@ -510,6 +510,7 @@ def test_joint_indexer_qk_and_payload(rows, separate, planar_kv):
         projection=qkv if separate else torch.cat((qkv, projection), dim=1),
         index_projection=projection if separate else None,
         planar_kv=planar_kv,
+        write_index_payload=not planar_kv,
         q_weight=weights[0],
         k_weight=weights[1],
         index_q_weight=weight,
@@ -522,7 +523,8 @@ def test_joint_indexer_qk_and_payload(rows, separate, planar_kv):
         **geometry,
     )
     q, kv, actual_q, actual_k, actual_payload = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(**kwargs)
-    fake_kv = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(**kwargs)[1]
+    _, fake_kv, _, _, fake_payload = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(**kwargs)
+    assert fake_payload.shape == actual_payload.shape
     assert fake_kv.shape == kv.shape and fake_kv.stride() == kv.stride()
     if planar_kv:
         assert kv[:, 0].is_contiguous() and kv[:, 1].is_contiguous()
@@ -532,4 +534,7 @@ def test_joint_indexer_qk_and_payload(rows, separate, planar_kv):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
     torch.testing.assert_close(actual_q, index_q, rtol=2**-6, atol=2**-6)
     torch.testing.assert_close(actual_k, index_k, rtol=0, atol=0)
-    torch.testing.assert_close(actual_payload, payload, rtol=0, atol=0)
+    if planar_kv:
+        assert actual_payload.shape == (rows, 0)
+    else:
+        torch.testing.assert_close(actual_payload, payload, rtol=0, atol=0)

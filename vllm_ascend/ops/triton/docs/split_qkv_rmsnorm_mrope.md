@@ -150,3 +150,11 @@ CPU wrapper contracts are covered in `tests/ut/ops/test_rope_cache_specializatio
 For NPU checks of gate output, packed and separate Indexer projections,
 and PCP payloads, run
 `pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py`.
+
+### Optional Indexer payload
+
+The joint operator defaults to writing the PCP payload. Non-PCP callers set
+`write_index_payload=False` and receive an empty INT32 tensor of shape
+`[tokens, 0]` in the same output slot. The zero compile-time payload width
+removes both packing and stores while preserving raw Indexer K. At D128 this
+avoids 268 bytes of output per token. This flag is independent of KV layout.

@@ -2105,6 +2105,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         use_mxfp4 = kv_format is QSAKVCacheFormat.MXFP4_C4
         use_int8_c8 = kv_format is QSAKVCacheFormat.INT8_C8
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self._write_index_payload = use_pcp
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
         if use_dcp and kv_format.is_mx:
@@ -2490,6 +2491,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             rope_dim=self.rotary_emb.rotary_dim,
             index_projection=index_projection,
             planar_kv=layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8,
+            write_index_payload=self._write_index_payload,
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
