@@ -2,20 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
-from vllm.distributed import divide, get_pcp_group, get_tp_group
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.distributed import divide, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    MergedColumnParallelLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
@@ -25,7 +23,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -39,7 +36,20 @@ from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjecti
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
-from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.head_parallel import (
+    HeadParallelColumnLinear,
+    HeadParallelReplicatedMergedColumnLinear,
+    HeadParallelRowLinear,
+    ReplicatedMergedColumnLinear,
+    get_head_parallel_rank,
+    get_head_parallel_size,
+    load_head_shard,
+)
+from vllm_ascend.ops.recurrent_pcp import (
+    finish_recurrent_pcp_projection,
+    gather_recurrent_pcp_tokens,
+    select_recurrent_pcp_tokens,
+)
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -61,62 +71,6 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
-def prepare_glm_pcp_config(vllm_config):
-    if (
-        vllm_config.parallel_config.pcp_shard_decode_requests
-        and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
-    ):
-        return prepare_recurrent_pcp_config(vllm_config)
-    return vllm_config
-
-
-class Glm5NextPCPMetadataMixin:
-    def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
-        self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
-        self._pcp_gather_indices: torch.Tensor | None = None
-        if self._pcp_size > 1:
-            capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, decode_cudagraph_max_bs)
-            self._pcp_gather_indices = torch.empty(capacity * self._pcp_size, dtype=torch.int64, device=device)
-
-    def _attach_pcp_permutation(self, metadata):
-        context = getattr(metadata, "pcp_context", None)
-        if context is None or self._pcp_size == 1:
-            return metadata
-        if not self._is_pcp_decode_sharded and not context.global_batch.has_prefill:
-            # Replicated decode never gathers KDA tokens or consumes this permutation.
-            return metadata
-        local_tokens = context.local_num_tokens
-        if local_tokens is None or local_tokens <= 0:
-            raise ValueError("GLM KDA PCP metadata requires a positive padded local token count")
-        count = self._pcp_size * local_tokens
-        if self._pcp_gather_indices is None or count > self._pcp_gather_indices.numel():
-            raise ValueError("GLM KDA PCP permutation exceeds the metadata buffer capacity")
-        indices = self._pcp_gather_indices[:count]
-        source = context.padded_gather_idx
-        if source is not None:
-            if source.numel() != count:
-                raise ValueError("GLM KDA PCP permutation does not match the padded local token count")
-            indices.copy_(source)
-        elif context.global_batch.is_dummy:
-            global_tokens = context.global_batch.num_tokens_after_padding
-            if global_tokens <= 0:
-                raise ValueError("GLM KDA PCP dummy metadata requires positive global tokens")
-            torch.arange(count, device=indices.device, out=indices)
-            if global_tokens == local_tokens:
-                # Nonuniform profiling and replicated decode share one global view.
-                indices.remainder_(global_tokens)
-            else:
-                # Sharded capture has disjoint rank segments, with capped global padding.
-                indices.masked_fill_(indices >= global_tokens, 0)
-        else:
-            raise ValueError("GLM KDA PCP runtime metadata requires a partitioned token layout")
-        # Only GLM KDA retains this address in a graph. Keep the common PCP
-        # context and upstream partition indices unchanged for other consumers.
-        metadata.pcp_context = replace(context, padded_gather_idx=indices)
-        return metadata
-
-
 def __getattr__(name: str):
     # vLLM's GDN backend imports FLA through the FlashInfer KDA checkpoint
     # module. Defer the existing metadata exports until the caller needs them.
@@ -133,186 +87,6 @@ def __getattr__(name: str):
 
         return getattr(gdn_metadata, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def get_kda_parallel_size(parallel_config: ParallelConfig) -> int:
-    """Number of head shards shared by projections and KDA state."""
-    return parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size
-
-
-def _get_kda_parallel_rank(tp_group, pcp_group) -> int:
-    # Match the TP-major ordering of Mooncake state transfer.
-    return tp_group.rank_in_group * pcp_group.world_size + pcp_group.rank_in_group
-
-
-class PCPColumnParallelLinear(ColumnParallelLinear):
-    """Column-parallel projection using combined TP and PCP head shards."""
-
-    def __init__(self, input_size: int, output_size: int, *, tp_group=None, **kwargs) -> None:
-        # An explicit input-projection group already defines all its shards.
-        self.pcp_group = get_pcp_group() if tp_group is None else None
-        self.tp_group = get_tp_group() if tp_group is None else tp_group
-        rank = self.tp_group.rank_in_group
-        size = self.tp_group.world_size
-        if self.pcp_group is not None:
-            rank = _get_kda_parallel_rank(self.tp_group, self.pcp_group)
-            size *= self.pcp_group.world_size
-        super().__init__(
-            input_size,
-            output_size,
-            tp_rank=rank,
-            tp_size=size,
-            **kwargs,
-        )
-
-    def forward(self, input_):
-        bias = self.bias if not self.skip_bias_add else None
-        output = self.quant_method.apply(self, input_, bias)
-        if self.gather_output:
-            if self.pcp_group is not None and self.pcp_group.world_size > 1:
-                output = self.pcp_group.all_gather(output, dim=-1)
-            if self.tp_group.world_size > 1:
-                output = self.tp_group.all_gather(output, dim=-1)
-        if not self.return_bias:
-            return output
-        return output, self.bias if self.skip_bias_add else None
-
-
-class PCPRowParallelLinear(RowParallelLinear):
-    """Row-parallel projection reducing PCP and TP head contributions separately."""
-
-    def __init__(self, input_size: int, output_size: int, *, tp_group=None, **kwargs) -> None:
-        self.pcp_group = get_pcp_group() if tp_group is None else None
-        self.tp_group = get_tp_group() if tp_group is None else tp_group
-        rank = self.tp_group.rank_in_group
-        shard_count = self.tp_group.world_size
-        if self.pcp_group is not None:
-            rank = _get_kda_parallel_rank(self.tp_group, self.pcp_group)
-            shard_count *= self.pcp_group.world_size
-        # The pinned RowParallelLinear has no rank/size overrides. Allocate
-        # the local input shard, then bind its inherited weight loaders to the combined rank.
-        super().__init__(divide(input_size, shard_count), output_size, disable_tp=True, **kwargs)
-        self.input_size = input_size
-        self.disable_tp = False
-        self.tp_size = shard_count
-        self.tp_rank = rank
-        self.update_param_tp_status()
-
-    def forward(self, input_, pcp_output_indices=None):
-        if self.input_is_parallel:
-            input_parallel = input_
-        else:
-            input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
-        bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
-        output = self.quant_method.apply(self, input_parallel, bias)
-        # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
-        # It does not reduce over PCP, so always combine those shards here.
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
-            if pcp_output_indices is not None:
-                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.pcp_group.all_reduce(output)
-        if self.reduce_results and self.tp_group.world_size > 1:
-            if self.pcp_group is None and pcp_output_indices is not None:
-                output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.tp_group.all_reduce(output)
-        if not self.return_bias:
-            return output
-        return output, self.bias if self.skip_bias_add else None
-
-
-class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
-    """Merged projection with multiple replicated output shards.
-
-    Extends K3's ``_KimiGDNMergedColumnParallelLinear`` to support two
-    replicated shards (f_a, g_a) instead of one. Pre-multiplies each
-    replicated entry's output_size by tp_size so the per-rank shard
-    divides back to the full size, and forces tp_rank=0 during weight
-    loading for replicated shards.
-    """
-
-    # Owned by the base class; declared here so the temporary override in the
-    # weight loaders below does not read the attribute before its type is known.
-    tp_rank: int
-
-    def __init__(
-        self,
-        input_size: int,
-        output_sizes: list[int],
-        replicated_shard_ids: tuple[int, ...],
-        tp_size: int,
-        **kwargs,
-    ) -> None:
-        self.replicated_shard_ids = set(replicated_shard_ids)
-        output_sizes = output_sizes.copy()
-        for sid in self.replicated_shard_ids:
-            output_sizes[sid] *= tp_size
-        super().__init__(input_size, output_sizes, **kwargs)
-
-    def weight_loader(
-        self,
-        param: nn.Parameter,
-        loaded_weight: torch.Tensor,
-        loaded_shard_id: tuple[int, ...] | int | None = None,
-    ) -> None:
-        tp_rank = self.tp_rank
-        param_tp_rank = getattr(param, "tp_rank", None)
-        if loaded_shard_id in self.replicated_shard_ids:
-            self.tp_rank = 0
-            if param_tp_rank is not None:
-                param.tp_rank = 0
-        try:
-            super().weight_loader(param, loaded_weight, loaded_shard_id)
-        finally:
-            self.tp_rank = tp_rank
-            if param_tp_rank is not None:
-                param.tp_rank = param_tp_rank
-
-    def weight_loader_v2(
-        self,
-        param: nn.Parameter,
-        loaded_weight: torch.Tensor,
-        loaded_shard_id: tuple[int, ...] | int | None = None,
-    ) -> None:
-        tp_rank = self.tp_rank
-        param_tp_rank = getattr(param, "tp_rank", None)
-        if loaded_shard_id in self.replicated_shard_ids:
-            self.tp_rank = 0
-            if param_tp_rank is not None:
-                param.tp_rank = 0
-        try:
-            super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
-        finally:
-            self.tp_rank = tp_rank
-            if param_tp_rank is not None:
-                param.tp_rank = param_tp_rank
-
-
-class PCPGlm5NextMergedColumnParallelLinear(_Glm5NextMergedColumnParallelLinear, PCPColumnParallelLinear):
-    """PCP-sharded Q/K/V/b with replicated low-rank f_a/g_a shards."""
-
-    def __init__(
-        self,
-        input_size: int,
-        output_sizes: list[int],
-        replicated_shard_ids: tuple[int, ...],
-        tp_size: int,
-        **kwargs,
-    ) -> None:
-        self.replicated_shard_ids = set(replicated_shard_ids)
-        # #66784's inherited merged loaders read this even for unpadded PCP
-        # projections, whose constructor bypasses the merged initializer.
-        self.padding_size = 0
-        self.output_sizes = output_sizes.copy()
-        for sid in self.replicated_shard_ids:
-            self.output_sizes[sid] *= tp_size
-        # MergedColumnParallelLinear's constructor hardcodes the TP group.
-        # Retain its shard loaders while allocating through the PCP column layer.
-        PCPColumnParallelLinear.__init__(self, input_size, sum(self.output_sizes), **kwargs)
-        # vLLM #63752: the PCP allocation bypasses the stacked initializer.
-        self.shard_ids = tuple(range(len(self.output_sizes)))
-        self.loaded_shard_ids: dict[str, set[str | int]] = {}
 
 
 def _fused_qkv_conv1d(
@@ -424,16 +198,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.pcp_group = get_pcp_group()
         self.pcp_size = self.pcp_group.world_size
         self.pcp_rank = self.pcp_group.rank_in_group
-        self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
+        self.use_pcp_head_sharding = self.pcp_size > 1
         column_linear = ColumnParallelLinear
-        merged_linear = _Glm5NextMergedColumnParallelLinear
+        merged_linear = ReplicatedMergedColumnLinear
         row_linear = RowParallelLinear
-        if self.pcp_size > 1:
-            self.tp_size = get_kda_parallel_size(vllm_config.parallel_config)
-            self.tp_rank = _get_kda_parallel_rank(get_tp_group(), self.pcp_group)
-            column_linear = PCPColumnParallelLinear
-            merged_linear = PCPGlm5NextMergedColumnParallelLinear
-            row_linear = PCPRowParallelLinear
+        if self.use_pcp_head_sharding:
+            self.tp_size = get_head_parallel_size(vllm_config.parallel_config)
+            self.tp_rank = get_head_parallel_rank()
+            column_linear = HeadParallelColumnLinear
+            merged_linear = HeadParallelReplicatedMergedColumnLinear
+            row_linear = HeadParallelRowLinear
 
         self.head_dim = config.linear_head_dim
         self.num_heads = config.linear_num_heads
@@ -454,7 +228,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             group = get_qkv_iproj_tp_group()
             projection_tp_size = group.world_size
             self.projection_tp = KDAInputProjectionTP(group, self.num_heads, self.head_dim)
-            merged_linear = PCPGlm5NextMergedColumnParallelLinear
+            merged_linear = HeadParallelReplicatedMergedColumnLinear
             merged_linear_kwargs["tp_group"] = group
 
         # Merge q, k, v, b, f_a, g_a projections into one GEMM (6→1 launches).
@@ -585,15 +359,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight.copy_(merged)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
-        shard_size = param.shape[0]
-        default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * shard_size, shard_size))
+        load_head_shard(param, loaded_weight, self.tp_rank)
 
     def _a_log_weight_loader(self, param, loaded_weight):
         # Checkpoints store A_log as 1-D; the model parameter is 4-D.
         if loaded_weight.dim() == 1:
             loaded_weight = loaded_weight.view(1, 1, -1, 1)
-        shard_size = param.shape[2]
-        default_weight_loader(param, loaded_weight.narrow(2, self.tp_rank * shard_size, shard_size))
+        load_head_shard(param, loaded_weight, self.tp_rank, dim=2)
 
     def get_attn_backend(self):
         from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
@@ -652,12 +424,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             projected = try_pcp_all_gather_matmul(projection, hidden_states, self.pcp_group)
         # Restore request order on every rank before recurrent state updates.
         if projected is None:
-            gathered = self.pcp_group.all_gather(hidden_states, dim=0)[restore_idx]
+            gathered = gather_recurrent_pcp_tokens(
+                hidden_states, self.pcp_group, restore_idx.clamp_min(0), restore_idx >= 0
+            )
             result = projection(gathered)
             del gathered
             projected = result[0] if isinstance(result, tuple) else result
         else:
-            projected = projected[restore_idx]
+            projected = select_recurrent_pcp_tokens(projected, restore_idx.clamp_min(0), restore_idx >= 0)
         return self._finish_input_projection(projected)
 
     def _finish_input_projection(
@@ -691,11 +465,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # PCP and fine-grained TP also need live metadata for projections and token routing.
     @eager_break_during_capture
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
-        attn_metadata_raw = get_forward_context().attn_metadata
+        forward_context = get_forward_context()
+        attn_metadata_raw = forward_context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
-        pcp_context = getattr(attn_metadata, "pcp_context", None)
-        if pcp_context is not None and not (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
-            pcp_context = None
+        local_num_tokens = hidden_states.size(0)
+        gather = getattr(attn_metadata, "pcp_needs_token_gather", False)
+        if gather:
+            assert attn_metadata is not None
+            if forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE:
+                context = attn_metadata.pcp_context
+                restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
+            else:
+                restore = attn_metadata.pcp_fixed_hidden_restore_idx
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -706,12 +487,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             qkv, g1, beta, g2 = projections
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
-            if pcp_context is not None:
-                assert pcp_context.padded_gather_idx is not None
-                qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, pcp_context.hidden_restore_idx)
+            if gather:
+                qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, restore)
             else:
                 qkv, g1, beta, g2 = self._input_projection(hidden_states)
-            core_attn_out = torch.empty(
+            # Recurrence only writes live tokens, while the norm covers the captured extent.
+            allocate_output = torch.zeros if gather else torch.empty
+            core_attn_out = allocate_output(
                 (1, qkv.shape[0], self.local_num_heads, self.head_dim),
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
@@ -727,9 +509,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return self._output_projection(
             core_attn_out,
             g2,
-            local_num_tokens=hidden_states.size(0),
+            local_num_tokens=local_num_tokens,
             output_buffer=output_buffer,
-            pcp_context=pcp_context,
+            metadata=attn_metadata,
         )
 
     def _output_projection(
@@ -738,19 +520,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g2: torch.Tensor,
         local_num_tokens: int,
         output_buffer: torch.Tensor | None,
-        pcp_context=None,
+        metadata=None,
     ) -> torch.Tensor | None:
         """Normalize and project in request order or directly into rank-local output rows."""
-        indices: torch.Tensor | slice | None = None
-        if pcp_context is not None:
-            if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
-                raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
-            # Sharded decodes have one owner, just like prefill chunks. Only
-            # replicated mixed batches need the full AllReduce output.
-            if isinstance(self.o_proj, PCPRowParallelLinear) and (
-                self.is_pcp_decode_sharded or bool(pcp_context.global_batch.is_prefilling_np.all())
-            ):
-                indices = pcp_context.padded_gather_idx
+        indices: torch.Tensor | slice | None = getattr(metadata, "pcp_output_indices", None)
+        if not isinstance(self.o_proj, HeadParallelRowLinear):
+            indices = None
         if (
             indices is not None
             and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
@@ -758,7 +533,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
             and getattr(self.o_norm, "supports_token_indices", False)
         ):
-            core_attn_out = self.o_norm(core_attn_out, g2, token_indices=pcp_context.padded_gather_idx)
+            core_attn_out = self.o_norm(core_attn_out, g2, token_indices=indices)
             # Indexed RMSNorm already produced the rows in scatter order.
             indices = slice(None)
         else:
@@ -769,20 +544,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             output = self.o_proj(core_attn_out, pcp_output_indices=indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-            if pcp_context is not None:
-                local_start = self.pcp_rank * local_num_tokens
-                local_indices = pcp_context.padded_gather_idx[local_start : local_start + local_num_tokens]
-                if output_buffer is None:
-                    return torch.index_select(output, 0, local_indices)
-                # Preserve the graph-owned output address on the fallback path.
-                torch.index_select(output, 0, local_indices, out=output_buffer)
-                return None
-            if self.projection_tp is not None:
-                output = output[:local_num_tokens]
-        if output_buffer is None:
-            return output
-        output_buffer.copy_(output)
-        return None
+        local_output = finish_recurrent_pcp_projection(
+            output,
+            metadata,
+            local_num_tokens,
+            select_rows=getattr(metadata, "pcp_needs_token_gather", False) and indices is None,
+            out=output_buffer,
+        )
+        return local_output if output_buffer is None else None
 
     @eager_break_during_capture
     def _forward_core(

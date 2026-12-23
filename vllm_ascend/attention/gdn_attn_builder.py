@@ -34,7 +34,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPProjectionMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -1636,8 +1636,25 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
         return True
 
 
-class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+class AscendGDNPCPMetadataBuilder(PCPProjectionMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
+    def _init_pcp_buffers(self, capacity: int, device: torch.device) -> None:
+        super()._init_pcp_buffers(capacity, device)
+        if self._is_pcp_decode_sharded:
+            self._pcp_scatter_mask = torch.empty(capacity * self.pcp_size, device=device, dtype=torch.bool)
+
+    def _attach_pcp(self, metadata, context):
+        metadata = super()._attach_pcp(metadata, context)
+        if context is not None and self.pcp_size > 1 and self._is_pcp_decode_sharded:
+            # Qwen HC sequence parallelism can fold the decoder TP scatter into
+            # the PCP reduction. Each live row has one owner in this layout.
+            metadata.pcp_local_idx = metadata.pcp_local_output_indices
+            metadata.pcp_scatter_idx = metadata.pcp_output_indices
+            mask = self._pcp_scatter_mask[: metadata.pcp_scatter_idx.numel()]
+            mask.zero_()
+            restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
+            mask.index_fill_(0, restore, True)
+            metadata.pcp_scatter_mask = mask
+        return metadata
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):
