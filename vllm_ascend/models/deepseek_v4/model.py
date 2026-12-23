@@ -92,7 +92,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -691,8 +691,6 @@ class DeepseekV4Attention(nn.Module):
 
 
 class DeepseekV4DecoderLayer(nn.Module):
-    _use_delivered_mhc: bool = False
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -763,7 +761,6 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
-        self._use_delivered_mhc = get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED)
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
@@ -774,36 +771,12 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
     def hc_pre(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        if self._use_delivered_mhc:
-            import cann_ops_transformer  # noqa: F401
-
-            hin, h_post, h_res = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
-                x,
-                hc_fn,
-                hc_scale,
-                hc_base,
-                self.hc_mult,
-                self.hc_sinkhorn_iters,
-                self.hc_eps,
-                self.norm_eps,
-                False,
-                None,
-            )[:3]
-            return hin, h_post, h_res.unflatten(-1, (self.hc_mult, self.hc_mult))
-        y = torch.ops._C_ascend.npu_hc_pre_v2(
+        return DeviceOperator.mhc_pre(
             x, hc_fn, hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
         )
-        return y
 
     def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
-        if self._use_delivered_mhc:
-            import cann_ops_transformer  # noqa: F401
-
-            return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
-        y = torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(dim=0), residual.unsqueeze(dim=0), post.unsqueeze(dim=0), comb.unsqueeze(dim=0)
-        )
-        return y.squeeze(dim=0)
+        return DeviceOperator.mhc_post(x, residual, post, comb)
 
     def forward(
         self,

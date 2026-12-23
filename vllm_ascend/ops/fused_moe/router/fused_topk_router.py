@@ -23,6 +23,7 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
@@ -303,20 +304,13 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 norm_type=2,
                 out_flag=False,
             )
-            if (
-                get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
-                and bias_vl is None
-                and expert_replica_routing_table is None
-            ):
-                topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(**hash_kwargs)
-            else:
-                topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
-                    **hash_kwargs,
-                    bias_vl=bias_vl,
-                    image_sentinel_lo=self.image_sentinel_lo,
-                    image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
-                    expert_replica_routing_table=expert_replica_routing_table,
-                )
+            topk_weights, topk_ids, _ = DeviceOperator.moe_gating_top_k_hash(
+                **hash_kwargs,
+                bias_vl=bias_vl,
+                image_sentinel_lo=self.image_sentinel_lo,
+                image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
+                expert_replica_routing_table=expert_replica_routing_table,
+            )
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
         if self.e_score_correction_bias is not None and self.e_score_correction_bias.dtype != router_logits.dtype:

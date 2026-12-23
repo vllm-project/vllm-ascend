@@ -195,18 +195,6 @@ class HardwareCapability(Enum):
     MC2_HIERARCHY_COMM = auto()
     # Pass TP group/rank metadata required by the newer MoE dispatch/combine ABI.
     MOE_DISPATCH_EXTRA_ARGS = auto()
-    # Route DeepSeek-V4 compressor through CANN cann_ops_transformer.compressor
-    # followed by RMSNorm and partial RoPE.
-    COMPRESSOR_DELIVERED = auto()
-    # Route FP8 indexer cache quant+scatter and QLI through CANN cann_ops_transformer.ops.
-    INDEXER_QUANT_CACHE_DELIVERED = auto()
-    # Route partial RoPE through CANN cann_ops_transformer.inplace_partial_rotary_mul
-    # with npu_rotary_mul fallback.
-    INPLACE_PARTIAL_ROTARY_MUL_DELIVERED = auto()
-    # Route text-only DeepSeek-V4 hash gating through PTA torch_npu.npu_moe_gating_top_k.
-    MOE_GATING_TOP_K_HASH_PTA = auto()
-    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
-    MHC_DELIVERED = auto()
     # Pass shared-expert, expert-scale, quant-mode, and output-dtype metadata to MoE dispatch.
     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
     # Route DeepSeek-V4 vision and hash rows through the fused
@@ -256,6 +244,19 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Route DeepSeek-V4 compressor through CANN cann_ops_transformer.compressor
+    # followed by RMSNorm and partial RoPE.
+    COMPRESSOR_DELIVERED = auto()
+    # Route FP8 indexer cache quant+scatter and QLI through CANN cann_ops_transformer.ops.
+    INDEXER_QUANT_CACHE_DELIVERED = auto()
+    # Route partial RoPE through CANN cann_ops_transformer.inplace_partial_rotary_mul
+    # with npu_rotary_mul fallback.
+    INPLACE_PARTIAL_ROTARY_MUL_DELIVERED = auto()
+    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
+    MHC_DELIVERED = auto()
+    # Route text-only DeepSeek-V4 hash gating through PyTorch Adapter (PTA)
+    # torch_npu.npu_moe_gating_top_k while keeping VL/EPLB on the custom op.
+    MOE_GATING_TOP_K_HASH_PTA = auto()
 
 
 class WeightFormat(Enum):
@@ -655,11 +656,11 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit minimal whitelist of capabilities verified on Ascend 960
-            # (DT) or required by its baseline runtime paths. Model-specific and
-            # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
-            # Engram, Kimi/MiniMax/Qwen4Exp, etc.) are intentionally omitted
-            # until validated in their respective follow-up PRs.
+            # Explicit whitelist of Ascend 960 (A6) baseline and DeepSeek-V4 Flash
+            # delivered-operator capabilities (E2E hardware validation tracked in
+            # #27926). Other model-specific or unverified capabilities (graph
+            # fusion, LoRA, TileLang, MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp,
+            # etc.) remain omitted until validated in their respective PRs.
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
