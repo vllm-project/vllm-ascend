@@ -54,6 +54,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.recurrent_pcp import run_recurrent_pcp_projection
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -216,6 +217,7 @@ def shard_gdn_heads_over_pcp(
         HeadParallelRowLinear,
         get_head_parallel_rank,
         get_head_parallel_size,
+        load_head_shard,
     )
 
     layer.tp_size = get_head_parallel_size(parallel_config)
@@ -244,7 +246,7 @@ def shard_gdn_heads_over_pcp(
         quant_config=layer.quant_config,
         prefix=f"{prefix}.in_proj_ba",
     )
-    loader = mamba_v2_sharded_weight_loader([(layer.num_v_heads, 0, False)], layer.tp_size, layer.tp_rank)
+    loader = partial(load_head_shard, rank=layer.tp_rank)
     local_heads = layer.num_v_heads // layer.tp_size
     for name in ("dt_bias", "A_log"):
         param = nn.Parameter(getattr(layer, name).new_empty(local_heads))
@@ -258,6 +260,8 @@ def shard_gdn_heads_over_pcp(
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+        pcp_output_layer_name=prefix,
+        pcp_shard_decode_requests=parallel_config.pcp_shard_decode_requests,
         head_parallel_group=head_parallel_group,
     )
 
@@ -577,6 +581,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
     ):
+        pcp_group = getattr(self.out_proj, "pcp_group", None)
+        if pcp_group is not None and not self.out_proj.pcp_shard_decode_requests:
+            out = run_recurrent_pcp_projection(hidden_states, self.prefix)
+        else:
+            if pcp_group is not None:
+                hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
+            out = self._forward_projections(hidden_states)
+        if output is not None:
+            output[: out.shape[0]] = out
+        return out
+
+    def _forward_projections(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """
         Forward pass with three parts:
         1. Input projection
@@ -584,17 +600,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        metadata = None
+        if pcp_group is not None and self.out_proj.pcp_shard_decode_requests and not self.out_proj.reduce_results:
+            metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
         use_combined_scatter = (
-            pcp_group is not None
-            and metadata is not None
-            and not self.out_proj.reduce_results
+            metadata is not None
             and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
-        if pcp_group is not None:
-            hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
         input_is_scatter_ordered = False
@@ -610,9 +624,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
-                    # Stream/event lifetime operations are eager-only and cannot
-                    # be represented in the FX graph used for ACLGraph capture.
+                # A replicated PCP projection runs inside a custom op, where
+                # is_compiling() is false even during FULL graph capture.
+                if torch.compiler.is_compiling() or (
+                    pcp_group is not None and not self.out_proj.pcp_shard_decode_requests
+                ):
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
                     packed_ba, _ = self.in_proj_ba(hidden_states)
                 else:
@@ -745,10 +761,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         else:
             out, _ = self.out_proj(core_attn_out)
-            if pcp_group is not None:
-                out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
-        if output is not None:
-            output[: out.shape[0]] = out
         return out
 
     def _forward_core(

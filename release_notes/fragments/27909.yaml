@@ -1,0 +1,7 @@
+pr: 27909
+entries:
+  - category: performance
+    text: >-
+      With PCP and DCP enabled on Ascend, Kimi K3.1 KDA and Qwen3.8-Flash-Next GDN skip the input AllGather for
+      decode-only batches. Processing only local token rows reduces projection work and
+      output communication in eager execution, PIECEWISE and FULL decode graphs.

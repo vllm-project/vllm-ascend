@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -64,6 +64,8 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+    _fixed_restore_buffer: Callable[[int], torch.Tensor] | None = field(default=None, repr=False, compare=False)
+    _fixed_restore_views: dict[int, torch.Tensor] = field(default_factory=dict, init=False, repr=False, compare=False)
     # CPU slices before padding, in the exact order used to partition this step.
     segments_by_rank: list[list[RankSegment]] | None = None
 
@@ -71,6 +73,20 @@ class AscendPCPAttentionContext:
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
         default_factory=dict, repr=False, compare=False
     )
+
+    def fixed_hidden_restore_idx(self, count: int) -> torch.Tensor:
+        """Use a fixed gathered extent with -1 for rows outside the scheduled batch."""
+        indices = self._fixed_restore_views.get(count)
+        if indices is None:
+            source = self.hidden_restore_idx[: self.global_batch.num_tokens]
+            if source.numel() > count:
+                raise ValueError("Recurrent PCP restore layout exceeds the gathered token count")
+            get_buffer = self._fixed_restore_buffer
+            indices = source.new_empty(count) if get_buffer is None else get_buffer(count)
+            indices[: source.numel()].copy_(source)
+            indices[source.numel() :].fill_(-1)
+            self._fixed_restore_views[count] = indices
+        return indices
 
     def for_attention_group(self, attn_group: AttentionGroup) -> "AscendPCPAttentionContext":
         """Expose global tables in the same units as this Group's local table."""
@@ -169,6 +185,7 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
+        self._fixed_hidden_restore_idx_buffer: torch.Tensor | None = None
         self._segments_by_rank: list[list[RankSegment]] | None = None
 
         if max_num_reqs is not None and max_num_tokens is not None:
@@ -485,6 +502,15 @@ class AscendPCPManager(PCPManager):
         restore_idx[num_tokens:].zero_()
         self._hidden_restore_idx = restore_idx
 
+    def _get_fixed_hidden_restore_buffer(self, count: int) -> torch.Tensor:
+        # Reserve one shared address for capture and replay across recurrent groups.
+        capacity = self._hidden_restore_idx_buffer.numel() * self.pcp_world_size
+        if count > capacity:
+            raise ValueError("Recurrent PCP restore layout exceeds the runner token capacity")
+        if self._fixed_hidden_restore_idx_buffer is None:
+            self._fixed_hidden_restore_idx_buffer = self._hidden_restore_idx_buffer.new_empty(capacity)
+        return self._fixed_hidden_restore_idx_buffer[:count]
+
     @staticmethod
     def _pad_uniform_query_start_loc(global_batch: AscendInputBatch, local_batch: AscendInputBatch) -> None:
         """Give every row of a uniform FULL graph the captured query width.
@@ -761,6 +787,7 @@ class AscendPCPManager(PCPManager):
             global_block_tables=self._block_tables.get_dummy_block_tables(num_reqs),
             global_slot_mappings=self._global_batch_slot_mappings[:, :num_tokens].fill_(-1),
             hidden_restore_idx=hidden_restore_idx,
+            _fixed_restore_buffer=self._get_fixed_hidden_restore_buffer,
         )
 
     def build_attention_context(
@@ -791,6 +818,7 @@ class AscendPCPManager(PCPManager):
                     :, self.pcp_rank
                 ],
                 hidden_restore_idx=torch.arange(restore_start, restore_start + num_tokens, device=self.device),
+                _fixed_restore_buffer=self._get_fixed_hidden_restore_buffer,
             )
 
         global_batch = self._global_batch
@@ -828,6 +856,7 @@ class AscendPCPManager(PCPManager):
             ),
             global_slot_mappings=self._global_batch_slot_mappings[:, : global_batch.num_tokens_after_padding],
             hidden_restore_idx=hidden_restore_idx,
+            _fixed_restore_buffer=self._get_fixed_hidden_restore_buffer,
             padded_gather_idx=self._padded_gather_idx,
             gathered_kv_write_mask=self._gathered_kv_write_mask,
             global_block_table_num_blocks=global_block_table_num_blocks,
