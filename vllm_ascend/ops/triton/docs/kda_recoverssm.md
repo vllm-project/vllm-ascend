@@ -27,7 +27,8 @@
   Verification records `correction`, the unnormalized `k`, and the per-token
   decay/normalized-key pair. Commit reconstructs `next_state` through the
   accepted prefix from those records and the original checkpoint. Softplus
-  uses its linear branch above 20.
+  uses its linear branch above 20 and a Kahan-compensated `log1p` formulation
+  below 20 to preserve negative tails in FP32.
 - **Algorithm flow** (independent requests and heads, with value-dimension tiles):
   1. `_kda_recoverssm_verify_kernel` loads a request's checkpoint, advances a
      register-held recurrence, writes outputs and compact records, and leaves the

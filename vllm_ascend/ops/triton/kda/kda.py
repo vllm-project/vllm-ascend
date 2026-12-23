@@ -1487,48 +1487,60 @@ def kda_gate_fwd_kernel(
     stride_row = H * D
     stride_col = 1
 
-    g_ptr = tl.make_block_ptr(
-        base=g + i_h * D,
-        shape=(T, D),
-        strides=(stride_row, stride_col),
-        offsets=(n_t, 0),
-        block_shape=(BT, BD),
-        order=(1, 0),
-    )
+    # Cap per-iteration feature tile at 128 to keep Kahan-compensated softplus
+    # temporaries within the 192 KiB Ascend UB budget for D >= 256.
+    BLOCK_D: tl.constexpr = 128 if BD > 128 else BD
 
-    y_ptr = tl.make_block_ptr(
-        base=y + i_h * D,
-        shape=(T, D),
-        strides=(stride_row, stride_col),
-        offsets=(n_t, 0),
-        block_shape=(BT, BD),
-        order=(1, 0),
-    )
+    for d_off in range(0, D, BLOCK_D):
+        g_ptr = tl.make_block_ptr(
+            base=g + i_h * D,
+            shape=(T, D),
+            strides=(stride_row, stride_col),
+            offsets=(n_t, d_off),
+            block_shape=(BT, BLOCK_D),
+            order=(1, 0),
+        )
 
-    b_g = tl.load(g_ptr, boundary_check=(0, 1)).to(tl.float32)
+        y_ptr = tl.make_block_ptr(
+            base=y + i_h * D,
+            shape=(T, D),
+            strides=(stride_row, stride_col),
+            offsets=(n_t, d_off),
+            block_shape=(BT, BLOCK_D),
+            order=(1, 0),
+        )
 
-    if HAS_BIAS:
-        n_d = tl.arange(0, BD)
-        bias_mask = n_d < D
-        b_bias = tl.load(g_bias + i_h * D + n_d, mask=bias_mask, other=0.0).to(tl.float32)
-        b_g = b_g + b_bias[None, :]
+        b_g = tl.load(g_ptr, boundary_check=(0, 1)).to(tl.float32)
 
-    if USE_LOWER_BOUND:
-        # Upstream's bounded gate: y = lower_bound * sigmoid(a * g), a
-        # closed form that replaces the softplus path. b_a carries the
-        # negated A here (see its load above), so the flip restores
-        # upstream's sign.
-        b_y = lower_bound * tl.sigmoid(-b_a * b_g)
-    else:
-        # softplus(x, beta) = (1/beta) * log(1 + exp(beta * x))
-        # When beta * x > threshold, use linear approximation x
-        # Use threshold to switch to linear when beta*x > threshold
-        g_scaled = b_g * beta
-        use_linear = g_scaled > threshold
-        sp = tl.where(use_linear, b_g, (1.0 / beta) * tl.log(1.0 + tl.exp(g_scaled)))
-        b_y = b_a * sp
+        if HAS_BIAS:
+            n_d = d_off + tl.arange(0, BLOCK_D)
+            bias_mask = n_d < D
+            b_bias = tl.load(g_bias + i_h * D + n_d, mask=bias_mask, other=0.0).to(tl.float32)
+            b_g = b_g + b_bias[None, :]
 
-    tl.store(y_ptr, b_y.to(y.dtype.element_ty), boundary_check=(0, 1))
+        if USE_LOWER_BOUND:
+            # Upstream's bounded gate: y = lower_bound * sigmoid(a * g), a
+            # closed form that replaces the softplus path. b_a carries the
+            # negated A here (see its load above), so the flip restores
+            # upstream's sign.
+            b_y = lower_bound * tl.sigmoid(-b_a * b_g)
+        else:
+            # softplus(x, beta) = (1/beta) * log1p(exp(beta * x)) when beta * x <= threshold, else x.
+            # Rewrite as max(bx, 0) + log1p(exp(-|bx|)) with Kahan-compensated log1p so
+            # negative tails (bx <= -16.64) do not round 1 + exp(bx) to 1 and collapse to 0,
+            # while keeping the exp argument <= 0 (avoiding overflow on unselected lanes or
+            # large custom thresholds).
+            g_scaled = b_g if beta == 1.0 else b_g * beta
+            u = tl.exp(-tl.abs(g_scaled))
+            one_plus = 1.0 + u
+            log1p_u = tl.where(one_plus == 1.0, u, tl.log(one_plus) * (u / (one_plus - 1.0)))
+            sp_nonlin = tl.where(g_scaled > 0.0, g_scaled, 0.0) + log1p_u
+            if beta != 1.0:
+                sp_nonlin = sp_nonlin * (1.0 / beta)
+            sp = tl.where(g_scaled > threshold, b_g, sp_nonlin)
+            b_y = b_a * sp
+
+        tl.store(y_ptr, b_y.to(y.dtype.element_ty), boundary_check=(0, 1))
 
 
 def fused_kda_gate(

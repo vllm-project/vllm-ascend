@@ -136,9 +136,13 @@ def _gdn_recoverssm_verify_kernel(
             0.0 if mask_v is not None else None,
         ).to(tl.float32)
         x = tl.load(a_ptr + token * stride_a_token + pid_h * stride_a_head).to(tl.float32) + dt_bias
+        bx = softplus_beta * x
+        u = tl.exp(-tl.abs(bx))
+        one_plus = 1.0 + u
+        log1p_u = tl.where(one_plus == 1.0, u, tl.log(one_plus) * (u / (one_plus - 1.0)))
         softplus_x = tl.where(
-            softplus_beta * x <= softplus_threshold,
-            tl.log(1.0 + tl.exp(softplus_beta * x)) / softplus_beta,
+            bx <= softplus_threshold,
+            (tl.where(bx > 0.0, bx, 0.0) + log1p_u) / softplus_beta,
             x,
         )
         gdn_gate = neg_A * softplus_x

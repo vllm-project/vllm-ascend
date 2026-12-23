@@ -21,8 +21,9 @@ For one value head, let `S` be `[V, K]`. Its query/key head is
 
 ```text
 x = a + dt_bias
-softplus_x = log(1 + exp(softplus_beta * x)) / softplus_beta
-             if softplus_beta * x <= softplus_threshold else x
+bx = softplus_beta * x
+softplus_x = (max(bx, 0) + log1p(exp(-|bx|))) / softplus_beta
+             if bx <= softplus_threshold else x  # Kahan-compensated log1p in FP32
 g = -exp(A_log) * softplus_x
 d = exp(g)
 beta = sigmoid(b)

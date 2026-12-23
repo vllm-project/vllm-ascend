@@ -1470,3 +1470,69 @@ def test_commit_window_uses_device_path(
         )
     record_property("commit_kernel", kernel_name)
     record_property("spec_query_len", span)
+
+
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_recoverssm_unbounded_negative_softplus_tail(record_property):
+    """Unbounded KDA RecoverSSM gate (lower_bound=None) must preserve negative softplus tails."""
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    device = "npu"
+    heads, dim, capacity = 1, 16, 1
+    blocks = [1]
+    starts = [0, 1]
+    accepted = [1]
+    indices = torch.tensor(blocks, dtype=torch.int32, device=device)
+    query_starts = torch.tensor(starts, dtype=torch.int64, device=device)
+
+    state = torch.zeros(2, heads, dim, dim, dtype=torch.float32, device=device)
+    state[1].fill_(1.0)
+    correction = torch.full((1, heads, capacity, dim), float("nan"), dtype=torch.float32, device=device)
+    kg = torch.full((1, heads, capacity, 2 * dim), float("nan"), dtype=torch.bfloat16, device=device)
+    decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg, dtype=torch.float32)
+
+    a_log = torch.tensor([18.0], dtype=torch.float32, device=device)
+    bias = torch.zeros(heads * dim, dtype=torch.float32, device=device)
+    q = torch.ones(1, 1, heads, dim, dtype=torch.bfloat16, device=device)
+    k = torch.zeros(1, 1, heads, dim, dtype=torch.bfloat16, device=device)
+    v = torch.zeros(1, 1, heads, dim, dtype=torch.bfloat16, device=device)
+    raw_g = torch.full((1, 1, heads, dim), -18.0, dtype=torch.bfloat16, device=device)
+    beta = torch.zeros(1, 1, heads, dtype=torch.bfloat16, device=device)
+
+    expected_out, _, _ = reference(
+        q,
+        k,
+        v,
+        raw_g,
+        beta,
+        a_log.view(1, 1, heads, 1),
+        bias,
+        None,
+        state,
+        starts,
+        blocks,
+        accepted,
+        verify_dtype=torch.float32,
+    )
+    output = kda_recoverssm_verify(
+        q,
+        k,
+        v,
+        raw_g,
+        beta,
+        a_log,
+        bias,
+        None,
+        state,
+        correction,
+        kg,
+        query_starts,
+        indices,
+        capacity,
+        decay_cache=decay,
+        normalized_key_cache=normalized_key,
+    )
+    assert_accuracy(output, expected_out, record_property, "kda_recoverssm_negative_softplus_tail")
+    # Naive log(1 + exp(-18)) gave decay=1.0; compensated softplus gives decay=exp(-1) ~= 0.367879.
+    torch.testing.assert_close(decay[0, 0, 0].cpu(), torch.full((dim,), math.exp(-1.0)), rtol=1e-4, atol=1e-4)

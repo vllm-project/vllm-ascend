@@ -56,8 +56,11 @@ def _reference(logits, roles, bias, suffix_experts, scaling):
     (unbiased) scores: weight[i] = raw(id[i]) / max(sum_j raw(id[j]), 1e-20) * scaling.
     """
     x = logits.float()
-    # Preserve the original small-score rounding; the large-score branch is stable.
-    raw = torch.where(x > 20.0, x, torch.log(torch.exp(x.clamp_max(20.0)) + 1.0)).sqrt()
+    raw = (
+        torch.nn.functional.softplus(x.cpu().double(), beta=1.0, threshold=20.0)
+        .to(device=logits.device, dtype=torch.float32)
+        .sqrt()
+    )
     score = raw + bias.float()
     valid = torch.isfinite(raw) & torch.isfinite(score)
     order = torch.sort(score.masked_fill(~valid, -float("inf")), dim=1, descending=True, stable=True).indices
@@ -237,13 +240,15 @@ def test_public_wrapper_handles_verification_parameter_boundaries(drafts, protec
     for tensor, original in zip((logits, roles, bias), originals):
         assert tensor.equal(original)
     assert torch.all(votes < 123)
-    torch.testing.assert_close(raw, torch.sqrt(torch.log(torch.exp(logits) + 1.0)), rtol=RTOL, atol=ATOL)
+    expected_raw = torch.nn.functional.softplus(logits.cpu().double(), beta=1.0, threshold=20.0).float().sqrt()
+    torch.testing.assert_close(raw.cpu(), expected_raw, rtol=RTOL, atol=ATOL)
 
 
 @pytest.mark.skipif(get_ascend_device_type() not in SUPPORTED_DEVICES, reason="Requires Ascend A2/A3/A5")
 @pytest.mark.parametrize("experts", [TOP_K, EXPERTS])
 def test_public_wrapper_zero_scores_preserve_ties_and_denominator_floor(experts):
-    logits = torch.full((6, experts), -40.0, dtype=torch.float32, device=DEVICE)
+    # -110 underflows FP32 exp(x) to 0, exercising true zero scores and the 1e-20 denominator floor.
+    logits = torch.full((6, experts), -110.0, dtype=torch.float32, device=DEVICE)
     roles = torch.tensor([CONTRIBUTOR] * 2 + [RESTRICTED] * 4, dtype=torch.int32, device=DEVICE)
     bias = torch.zeros(experts, dtype=torch.float32, device=DEVICE)
     result = route_experts(
@@ -387,3 +392,35 @@ def test_real_zero_draft_decode_contributes_but_padding_does_not():
     _assert_routing_matches("real decode contribution", result, _reference(logits, pool.roles, bias, 0, SCALING))
     assert torch.all(result[1][3:7, 0] == 99)
     assert all(200 not in row for row in result[1][:7].tolist())
+
+
+@pytest.mark.skipif(get_ascend_device_type() not in SUPPORTED_DEVICES, reason="Requires Ascend A2/A3/A5")
+def test_negative_softplus_tail_preserves_ranking_and_weights():
+    """RFC #27461 repro: negative logits (-18..-25) must keep strict ranking and ~0.414085 top weight."""
+    desc_logits = torch.tensor([[-18.0, -19.0, -20.0, -21.0, -22.0, -23.0, -24.0, -25.0]], dtype=torch.float32)
+    asc_logits = desc_logits.flip(-1)
+    cliff_logits = torch.tensor([[-16.6356, -16.6355, -18.0, -20.0, -25.0, -30.0, -40.0, -50.0]], dtype=torch.float32)
+    uniform_neg40 = torch.full((1, 8), -40.0, dtype=torch.float32)
+    logits = torch.cat([desc_logits, asc_logits, cliff_logits, uniform_neg40], dim=0).to(DEVICE)
+    roles = torch.full((4,), CONTRIBUTOR, dtype=torch.int32, device=DEVICE)
+    bias = torch.zeros(8, dtype=torch.float32, device=DEVICE)
+
+    result = route_experts(
+        logits,
+        roles,
+        bias,
+        torch.empty_like(logits),
+        torch.empty(8, dtype=torch.int32, device=DEVICE),
+        0,
+        1.0,
+    )
+    reference = _reference(logits, roles, bias, 0, 1.0)
+    _assert_routing_matches("negative_softplus_tail", result, reference)
+    weights, ids = result[0].cpu(), result[1].cpu()
+    # Descending and ascending rows must select the largest logits rather than collapsing to a 0-tie.
+    assert ids[0].tolist() == [0, 1, 2, 3, 4, 5]
+    assert ids[1].tolist() == [7, 6, 5, 4, 3, 2]
+    assert torch.isclose(weights[0, 0], torch.tensor(0.41408545), rtol=1e-4, atol=1e-5)
+    assert torch.isclose(weights[1, 0], torch.tensor(0.41408545), rtol=1e-4, atol=1e-5)
+    # Uniform -40 logits remain positive in FP32 and normalize uniformly to 1/TOP_K.
+    torch.testing.assert_close(weights[3], torch.full((TOP_K,), 1.0 / TOP_K), rtol=1e-4, atol=1e-5)

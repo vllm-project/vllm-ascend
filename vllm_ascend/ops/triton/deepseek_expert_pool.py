@@ -37,11 +37,22 @@ def _build_pool(
         expert = tl.arange(0, BLOCK)
         valid = expert < EXPERTS
         x = tl.load(logits_ptr + row * ROW_STRIDE + expert * EXPERT_STRIDE, valid, 0).to(tl.float32)
-        # Above 20 softplus rounds to x in FP32. Bound exp even in the
-        # unselected branch, while preserving small-score rounding and ties.
+        # Above 20 softplus rounds to x in FP32. Rewrite via max(x, 0) +
+        # log1p(exp(-|x|)) with Kahan-compensated log1p so exp input stays <= 0
+        # (no overflow on unselected lanes) and negative tails do not collapse to 0.
         SOFTPLUS_THRESHOLD: tl.constexpr = 20.0
-        exp_input = tl.where(x > SOFTPLUS_THRESHOLD, SOFTPLUS_THRESHOLD, x)
-        softplus = tl.where(x > SOFTPLUS_THRESHOLD, x, tl.log(tl.exp(exp_input) + 1.0))
+        exp_neg_abs = tl.exp(-tl.abs(x))
+        one_plus = 1.0 + exp_neg_abs
+        log1p_exp = tl.where(
+            one_plus == 1.0,
+            exp_neg_abs,
+            tl.log(one_plus) * (exp_neg_abs / (one_plus - 1.0)),
+        )
+        softplus = tl.where(
+            x > SOFTPLUS_THRESHOLD,
+            x,
+            tl.where(x > 0.0, x, 0.0) + log1p_exp,
+        )
         raw = tl.sqrt(softplus)
         tl.store(raw_scores_ptr + row * EXPERTS + expert, raw, valid)
         role = tl.load(roles_ptr + row)

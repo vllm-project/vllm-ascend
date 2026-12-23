@@ -64,9 +64,10 @@ All parameters are required. Let `R` be the row count and `E` the expert count.
   least one protected position, so a normal valid verification pool contains at
   least TopK distinct experts. P0 is rejected. The operator does not copy roles
   or scores to the host to validate their contents.
-- Softplus uses its linear branch above 20 and bounds the exponential branch
-  to avoid FP32 overflow. Below this threshold it retains the original
-  `log(exp(x) + 1)` rounding, including zero scores and tie behavior.
+- Softplus uses its linear branch above 20 and evaluates
+  `max(x, 0) + log1p(exp(-|x|))` via Kahan-compensated `log1p` below 20,
+  avoiding FP32 overflow on large inputs and preventing premature zero collapse
+  on negative tails (`x <= -16.64`) until true FP32 exponential underflow.
 - Nonfinite selection scores are excluded. If invalid data or an insufficient
   pool leaves fewer than TopK candidates, missing slots receive expert ID 0 and
   weight 0. Gather indices remain in range. This prevents invalid memory access;

@@ -59,13 +59,18 @@ def _kda_gate(
         tl.static_assert(scaled_gate.dtype == tl.float32)
         return lower_bound * tl.sigmoid(scaled_gate)
     tl.static_assert(gate_input.dtype == tl.float32)
-    softplus_input = 1.0 + tl.exp(gate_input)
-    tl.static_assert(softplus_input.dtype == tl.float32)
-    log_softplus = tl.log(softplus_input)
+    exp_neg_abs = tl.exp(-tl.abs(gate_input))
+    one_plus = 1.0 + exp_neg_abs
+    tl.static_assert(one_plus.dtype == tl.float32)
+    log1p_exp = tl.where(
+        one_plus == 1.0,
+        exp_neg_abs,
+        tl.log(one_plus) * (exp_neg_abs / (one_plus - 1.0)),
+    )
     softplus_gate = tl.where(
         gate_input > 20.0,
         gate_input,
-        log_softplus,
+        tl.where(gate_input > 0.0, gate_input, 0.0) + log1p_exp,
     )
     return -A * softplus_gate
 

@@ -154,3 +154,71 @@ def test_verify_configured_window_dispatch(
     value_tile = 128 if gdn.is_950() and batch * hv >= 96 else 64
     assert args["BV"] == min(1 << (value - 1).bit_length(), value_tile)
     assert grid == (math.ceil(value / args["BV"]), hv, batch)
+
+
+def test_verify_negative_softplus_tail_and_threshold(npu, record_property):
+    """RFC #27461 repro: negative softplus tail (a=-18, A_log=18) and large custom threshold."""
+    hk, hv, key, value, spec_query_len = 1, 1, 4, 4, 1
+    layer, _ = packed_layer(npu, 2, hk, hv, key, value, spec_query_len, torch.float32, True)
+    _, checkpoint, replay = layer.kv_cache
+    checkpoint.zero_()
+    checkpoint[1].fill_(1.0)
+
+    a_log = torch.tensor([18.0], dtype=torch.float32, device=npu)
+    a = torch.tensor([[-18.0]], dtype=torch.float32, device=npu)
+    b = torch.zeros((1, 1), dtype=torch.float32, device=npu)
+    dt_bias = torch.zeros((1,), dtype=torch.float32, device=npu)
+    q = torch.ones((1, 1, hk, key), dtype=torch.float32, device=npu)
+    k = torch.zeros((1, 1, hk, key), dtype=torch.float32, device=npu)
+    v = torch.zeros((1, 1, hv, value), dtype=torch.float32, device=npu)
+    inputs = (a_log, a, b, dt_bias, q, k, v)
+    offsets = torch.tensor([0, 1], dtype=torch.int32, device=npu)
+    pages = torch.tensor([1], dtype=torch.int32, device=npu)
+
+    expected, _, records = cpu_reference(
+        inputs,
+        checkpoint,
+        [0, 1],
+        [1],
+        normalize=False,
+        scale=1.0,
+    )
+    actual = verify(
+        inputs,
+        layer,
+        offsets,
+        pages,
+        spec_query_len,
+        scale=1.0,
+        use_qk_l2norm_in_kernel=False,
+    )
+    check_accuracy(actual, expected, record_property, "negative_softplus_tail")
+    check_records(replay, records, value, record_property, "negative_softplus_tail_records")
+    # Naive log(1 + exp(-18)) collapsed to 0 -> decay=1.0 -> out=4.0; compensated gives 4*exp(-1) ~= 1.471518.
+    torch.testing.assert_close(actual.cpu(), torch.full_like(actual.cpu(), 4.0 * math.exp(-1.0)), rtol=1e-4, atol=1e-4)
+
+    # Also verify large custom threshold (> 88.7) does not overflow exp(bx) to inf/NaN.
+    a_large = torch.tensor([[90.0]], dtype=torch.float32, device=npu)
+    a_log_zero = torch.tensor([0.0], dtype=torch.float32, device=npu)
+    inputs_large = (a_log_zero, a_large, b, dt_bias, q, k, v)
+    expected_large, _, records_large = cpu_reference(
+        inputs_large,
+        checkpoint,
+        [0, 1],
+        [1],
+        normalize=False,
+        threshold=100.0,
+        scale=1.0,
+    )
+    actual_large = verify(
+        inputs_large,
+        layer,
+        offsets,
+        pages,
+        spec_query_len,
+        scale=1.0,
+        softplus_threshold=100.0,
+        use_qk_l2norm_in_kernel=False,
+    )
+    check_accuracy(actual_large, expected_large, record_property, "large_custom_threshold")
+    check_records(replay, records_large, value, record_property, "large_custom_threshold_records")
