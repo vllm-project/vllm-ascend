@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu
@@ -114,9 +116,13 @@ def test_small_m_moe_routing_invalid_ids(case: str, monkeypatch: pytest.MonkeyPa
         ids = torch.tensor([[-1, 1], [0, 2]], dtype=I32, device=dev)
         rx, ri, rc = _ref_routing(x, ids, 4)
         gx, gi, gc, _ = small_m_moe_init_routing(x, ids, num_experts=4, quant_mode=-1)
+        # Also verify out-of-range positive expert IDs (>= num_experts) emit -1 on both A2 and A5.
+        ids_hi = torch.tensor([[4, 1], [0, 2]], dtype=I32, device=dev)
+        rx_hi, ri_hi, rc_hi = _ref_routing(x, ids_hi, 4)
+        gx_hi, gi_hi, gc_hi, _ = small_m_moe_init_routing(x, ids_hi, num_experts=4, quant_mode=-1)
         torch.npu.synchronize()
         v = gi[gi >= 0]
-        _eq((gc, rc), (gi, ri), (gx[v], rx[v]))
+        _eq((gc, rc), (gi, ri), (gx[v], rx[v]), (gc_hi, rc_hi), (gi_hi, ri_hi), (gx_hi[v], rx_hi[v]))
         if get_ascend_device_type() == A5:
             ax, ai, ac, _ = _aclnn(x, ids, 4, -1)
             torch.npu.synchronize()
@@ -132,6 +138,41 @@ def test_small_m_moe_routing_invalid_ids(case: str, monkeypatch: pytest.MonkeyPa
             comb = d.token_combine(eo, dispatch_out.combine_metadata)
             torch.npu.synchronize()
             assert torch.equal(comb, torch.tensor([10.0, 20.0], dtype=BF16, device=dev)[:, None].expand(2, 2048))
+        else:
+            # On Atlas A2 (BaseDeviceAdaptor), out-of-range producers must fall back to native dispatch.
+            d = _dispatcher(4, 2)
+            with monkeypatch.context() as mp:
+                mp.setattr(routing_mod, "get_ascend_config", lambda: SimpleNamespace(mix_placement=True))
+                mp.setattr(
+                    td_mod,
+                    "small_m_moe_init_routing",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("mix_placement must use native dispatch")),
+                )
+                _dispatch(
+                    d,
+                    x,
+                    torch.tensor([[0, 1], [2, 3]], dtype=I32, device=dev),
+                    torch.full((2, 2), 0.5, dtype=FP32, device=dev),
+                )
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    routing_mod,
+                    "get_current_vllm_config_or_none",
+                    lambda: SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=4))),
+                )
+                mp.setattr(
+                    td_mod,
+                    "small_m_moe_init_routing",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        AssertionError("zero_expert_num must use native dispatch")
+                    ),
+                )
+                _dispatch(
+                    d,
+                    x,
+                    torch.tensor([[0, 1], [2, 3]], dtype=I32, device=dev),
+                    torch.full((2, 2), 0.5, dtype=FP32, device=dev),
+                )
     elif case == "all_invalid":
         x = torch.randn((2, 2048), generator=g, dtype=BF16).to(dev)
         ids = torch.full((2, 4), -1, dtype=I32, device=dev)

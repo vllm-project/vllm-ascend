@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import torch
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -83,6 +84,23 @@ def _is_super_kernel_enabled() -> bool:
     except RuntimeError:
         # Unit tests or standalone operator callers may run without init_ascend_config.
         return False
+
+
+def _has_out_of_range_expert_id_producer() -> bool:
+    try:
+        if getattr(get_ascend_config(), "mix_placement", False):
+            return True
+    except RuntimeError:
+        pass
+    vllm_config = get_current_vllm_config_or_none()
+    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+    if hf_config is None:
+        return False
+    return any(
+        cfg is not None
+        and ((getattr(cfg, "zero_expert_num", 0) or 0) > 0 or getattr(cfg, "zero_expert_type", None) is not None)
+        for cfg in (hf_config, getattr(hf_config, "text_config", None))
+    )
 
 
 def _next_power_of_2(value: int) -> int:
@@ -394,6 +412,7 @@ def can_use_small_m_moe_init_routing(
     dynamic_scale: torch.Tensor | None,
     has_lora_active: bool,
     act_quant_type: torch.dtype | None = None,
+    expected_top_k: int | None = None,
 ) -> bool:
     """Return True when TokenDispatcherWithAllGather.token_dispatch may use the small-M Triton kernel."""
     if not HAS_TRITON or envs.VLLM_BATCH_INVARIANT or _is_super_kernel_enabled():
@@ -410,6 +429,14 @@ def can_use_small_m_moe_init_routing(
         or not (0 < num_experts <= SMALL_M_MAX_EXPERTS)
         or quant_mode not in _SUPPORTED_QUANT_MODES
     ):
+        return False
+    # BaseDeviceAdaptor.npu_moe_token_unpermute applies torch.abs(sorted_indices),
+    # which turns -1 invalid-route sentinels into row 1 instead of masking them out.
+    # On non-FP8_OPTIMIZED profiles (e.g. Atlas A2), restrict small-M Triton routing
+    # to provably in-range EP == 1 configs (excluding mix_placement, zero-expert
+    # models, and appended extra topk_ids columns).
+    requires_in_range_ids = profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+    if requires_in_range_ids and _has_out_of_range_expert_id_producer():
         return False
     if quant_mode == _QUANT_MODE_DYNAMIC_MXFP8 and (
         _FP8_E4M3FN_DTYPE is None
@@ -436,6 +463,7 @@ def can_use_small_m_moe_init_routing(
         and ids_tokens == num_tokens
         and hidden_size > 0
         and 0 < top_k <= SMALL_M_MAX_TOPK
+        and (not requires_in_range_ids or expected_top_k is None or top_k == expected_top_k)
         and num_tokens * top_k <= SMALL_M_MAX_EXPANDED_ROWS
         and (quant_mode != _QUANT_MODE_DYNAMIC_INT8 or hidden_size <= _INIT_ROUTING_BLOCK_H)
         and (quant_mode != _QUANT_MODE_DYNAMIC_MXFP8 or hidden_size % _MXFP8_HIDDEN_ALIGNMENT == 0)

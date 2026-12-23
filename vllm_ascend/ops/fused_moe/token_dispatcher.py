@@ -464,6 +464,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             dynamic_scale=dynamic_scale,
             has_lora_active=has_lora(self.lora_context),
             act_quant_type=act_quant_type,
+            expected_top_k=self.top_k,
         ):
             sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = small_m_moe_init_routing(
                 hidden_states,

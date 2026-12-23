@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 import sys
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -361,3 +362,79 @@ def test_cache_count_and_npu_device_context(monkeypatch: pytest.MonkeyPatch) -> 
     assert [c.args for c in perm.stride.call_args_list] == [(-1,), (0,)]
     assert [c.args for c in probs.stride.call_args_list] == [(-1,), (0,)]
     assert idx.is_contiguous.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # (chip, mix_placement, hf_cfg, topk_cols, exp_triton_dispatch)
+        (A2, False, None, 8, True),
+        (A2, True, None, 8, False),
+        (A2, False, SimpleNamespace(zero_expert_num=4, zero_expert_type=None), 8, False),
+        (A2, False, SimpleNamespace(zero_expert_num=0, zero_expert_type="identity"), 8, False),
+        (A2, False, SimpleNamespace(text_config=SimpleNamespace(zero_expert_num=4)), 8, False),
+        (A2, False, None, 9, False),
+        (A5, True, None, 8, True),
+        (A5, False, SimpleNamespace(zero_expert_num=4, zero_expert_type="identity"), 8, True),
+        (A5, False, None, 9, True),
+    ],
+)
+def test_a2_excludes_out_of_range_expert_id_producers(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
+    chip, mix_placement, hf_cfg, topk_cols, exp_d = case
+    _set_profile(monkeypatch, chip)
+    monkeypatch.setattr(mod, "get_ascend_config", lambda: SimpleNamespace(mix_placement=mix_placement))
+    monkeypatch.setattr(
+        mod,
+        "get_current_vllm_config_or_none",
+        lambda: None if hf_cfg is None else SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_cfg)),
+    )
+    d = _dispatcher()
+    ret = (_fake((4 * topk_cols, 2048)), _fake((4 * topk_cols,), I32), _fake((256,), I64), None)
+    din = MoETokenDispatchInput(
+        _fake((4, 2048)),
+        _fake((4, topk_cols), FP32),
+        _fake((4, topk_cols), I32),
+        MoeRouterInput(None, 0, None, False),
+        MoEQuantParams(QuantType.NONE),
+    )
+    with (
+        patch.object(td_mod, "small_m_moe_init_routing", return_value=ret) as mt,
+        patch.object(td_mod.DeviceOperator, "npu_moe_init_routing", return_value=ret) as mn,
+    ):
+        d.token_dispatch(din)
+    assert (mt.call_count, mn.call_count) == (int(exp_d), int(not exp_d))
+
+
+def test_oversized_profile_caps_clamped_to_small_m_max_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    oversized = replace(
+        get_hardware_profile(A5),
+        small_m_moe_init_routing_max_tokens=64,
+        small_m_moe_unpermute_max_tokens=64,
+    )
+    _set_profile(monkeypatch, A5)
+    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: oversized)
+    # K=4 keeps M*K <= 256 so only the SMALL_M_MAX_TOKENS (32) clamp decides M=32 vs M=33.
+    assert mod.can_use_small_m_moe_init_routing(_fake((32, 2048)), _fake((32, 4), I32), **_RKW) is True
+    assert mod.can_use_small_m_moe_init_routing(_fake((33, 2048)), _fake((33, 4), I32), **_RKW) is False
+    assert (
+        mod.can_use_small_m_moe_token_unpermute(
+            _fake((32 * 4, 2048)),
+            _fake((32 * 4,), I32),
+            _fake((32, 4)),
+            num_experts=256,
+            num_local_experts=256,
+            has_lora_active=False,
+        )
+        is True
+    )
+    assert (
+        mod.can_use_small_m_moe_token_unpermute(
+            _fake((33 * 4, 2048)),
+            _fake((33 * 4,), I32),
+            _fake((33, 4)),
+            num_experts=256,
+            num_local_experts=256,
+            has_lora_active=False,
+        )
+        is False
+    )
