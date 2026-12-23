@@ -4,7 +4,7 @@
 
 Dots3 Note is a large language model based on the Dots3 Note MoE + MLA architecture, with audio and vision multimodal encoders. The text, image, and audio forms are not mutually exclusive and can be enabled simultaneously; when device memory is limited, it is recommended to enable the required forms on demand. The forms cannot be switched dynamically within the same process, and the service must be restarted when switching.
 
-| Form | Input | Typical scenario | Modal configuration |
+| Form | Input | Typical scenario | Modality configuration |
 |---|---|---|---|
 | text-only | Text | Long-context dialogue, text reasoning | `--language-model-only` |
 | image | Text + images (≤ 7 per request) | MMMU and other vision tasks | `--limit-mm-per-prompt '{"image":7,"video":0,"audio":0}'` |
@@ -20,7 +20,7 @@ Dots3 Note supports the following features on vLLM-Ascend:
 
 | Feature | Support | Description |
 |---|---|---|
-| Model architecture | Dots3 Note MoE + MLA | MoE mixture of experts + multi-head latent attention |
+| Model architecture | Dots3 Note MoE + MLA | MoE (Mixture of Experts) + multi-head latent attention |
 | Multimodal | audio + vision | Audio / vision encoders, enabled per form (see §5.1) |
 | MTP speculative decoding | ✅ (text-only / audio) | MTP3 + draft eager; disabled for image (Model Runner V1 limitation) |
 | FusedMC2 | ✅ | Fused `dispatch_ffn_combine` / `mega_moe` operators for MoE (`--additional-config`) |
@@ -39,7 +39,7 @@ The validation environment of this document is as follows:
 | Item | Specification |
 |---|---|
 | Server | Single-node Atlas A3 inference series (Atlas 800I A3, board model `IT22HMDA_4_S`) |
-| NPU | Atlas A3 products (8 cards, each dual-die (2 chips)), 16 chips in total, corresponding to `/dev/davinci[0-15]` |
+| NPU | Atlas A3 products (8 cards, each dual-die (2 chips)), 16 chips in total, selected with `ASCEND_VISIBLE_DEVICES=0-15` |
 | Memory | 64 GB device memory per chip |
 | Chip software version | SOC_VERSION = `ascend910_9391` (A3 series) |
 | Host form | Single-node deployment (not multi-node) |
@@ -51,7 +51,7 @@ npu-smi info
 ls -l /dev/davinci{0..15} /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc
 ```
 
-Pass criteria: `npu-smi info` recognizes 8 cards with 16 chips in total, and all chips report normal device memory status; the device files required for container startup all exist. If the number of devices or device files differs from this document, adjust the device mapping in Section 4.2 and the subsequent parallel parameters accordingly; the TP16 configuration cannot be applied directly.
+Pass criteria: `npu-smi info` recognizes 8 cards with 16 chips in total, and all chips report normal device memory status; the device files required for container startup all exist. If the number of devices or device files differs from this document, adjust `ASCEND_VISIBLE_DEVICES` in Section 4.2 and the subsequent parallel parameters accordingly; the TP16 configuration cannot be applied directly.
 
 ### 3.2 Driver Version Requirements
 
@@ -62,7 +62,7 @@ The software environment validated in this document is as follows:
 | NPU driver (npu-smi) | 26.0.rc1 |
 | Firmware | 9.0.0.0.205 |
 | CANN | 9.0.0 |
-| torch-npu | 2.10.0 |
+| TorchNPU | 2.10.0 |
 
 The driver and firmware are installed on the host and mounted into the container through paths such as `/usr/local/Ascend/driver/version.info` and `/usr/local/Ascend/driver/lib64/`. First run the following on the host:
 
@@ -96,14 +96,18 @@ This chapter provides a single installation method: use the official prebuilt im
 |---|---|---|
 | vLLM | 0.22.1 | Inference serving framework, provides OpenAI-compatible service (`vllm serve`) |
 | vLLM-Ascend (vllm-ascend) | 0.22.1rc1 | Community-maintained Ascend NPU hardware plugin that connects the NPU to vLLM through the vLLM hardware pluggable interface, aligned with the vLLM version |
-| torch-npu | 2.10.0 | PyTorch NPU operator library, paired with the torch version |
+| TorchNPU | 2.10.0 | PyTorch NPU operator library, paired with the torch version |
 | CANN | 9.0.0 | Ascend software stack (development kit + operator packages), in-container path `/usr/local/Ascend/cann-9.0.0` |
 
-> This document recommends the all-in-one image `quay.io/ascend/vllm-ascend:dots3-note-prev-a3-openeuler`. The image bundles vLLM, vLLM-Ascend, torch-npu, and CANN, so no separate installation is required.
+> This document recommends the all-in-one image `quay.io/ascend/vllm-ascend:dots3-note-prev-a3-openeuler`. The image bundles vLLM, vLLM-Ascend, TorchNPU, and CANN, so no separate installation is required.
 
-### 4.2 Image Acquisition and Build
+### 4.2 Image Acquisition
 
-The runtime uses the official vLLM-Ascend all-in-one image, which already contains vLLM, vLLM-Ascend, torch-npu, CANN, and NNAL. Choose the image matching your hardware series and OS:
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
+The runtime uses the official vLLM-Ascend all-in-one image, which already contains vLLM, vLLM-Ascend, TorchNPU, CANN, and NNAL. Choose the image matching your hardware series and OS:
 
 | Image | Hardware | OS |
 |---|---|---|
@@ -128,38 +132,15 @@ export HOST_MODEL_PATH=/path/to/dots3_note
 test -d "$HOST_MODEL_PATH"
 ```
 
-Atlas A3 requires mapping all 16 `davinci` devices and mounting the drivers. The command below has expanded all devices and can be copied directly; if the host directories differ, adjust the mount source paths first:
+Atlas A3 exposes 16 DIE devices. With [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) installed, `ASCEND_VISIBLE_DEVICES=0-15` selects all of them and the runtime mounts the driver libraries, so the command below can be copied directly; if the host directories differ, adjust the mount source paths first:
 
 ```bash
 docker run -it --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-15 \
     --name vllm-ascend \
     --shm-size=1g \
     --net=host \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci8 \
-    --device /dev/davinci9 \
-    --device /dev/davinci10 \
-    --device /dev/davinci11 \
-    --device /dev/davinci12 \
-    --device /dev/davinci13 \
-    --device /dev/davinci14 \
-    --device /dev/davinci15 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
-    -v /usr/local/dcmi:/usr/local/dcmi \
     -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-    -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /root/.cache:/root/.cache \
     -v "$HOST_MODEL_PATH":/models/dots3_note:ro \
     "$IMAGE" bash
@@ -217,11 +198,11 @@ This chapter starts one service form at a time. For the first deployment, it is 
 
 The three deployment forms are compared as follows:
 
-| Form | Input | Typical scenario | Modal configuration | Context | KV cache | MTP | Weight per worker |
+| Form | Input | Typical scenario | Modality configuration | Context | KV cache | MTP | Weight per worker |
 |---|---|---|---|---|---|---|---|
 | text-only | Text | Long-context dialogue, text reasoning | `--language-model-only` | 32768 | `--gpu-memory-utilization 0.92` | ✅ MTP3 | 36.26 GB |
-| image | Text + images (≤ 7 per request) | MMMU and other vision tasks | `--limit-mm-per-prompt '{"image":7,"video":0,"audio":0}'` | 32768 | `--kv-cache-memory-bytes 2816M` | ❌ | ~48.8 GB (+12.5 GB) |
-| audio | Text + audio | MMAR and other audio tasks | `--limit-mm-per-prompt '{"image":0,"video":0,"audio":1}'` | 4096 | `--kv-cache-memory-bytes 4G` | ✅ MTP3 | 37.88 GB (+1.62 GB) |
+| image | Text + images (≤ 7 per request) | MMMU and other vision tasks | `--limit-mm-per-prompt '{"image":7,"video":0,"audio":0}'` | 32768 | `--kv-cache-memory-bytes 2816MB` | ❌ | ~48.8 GB (+12.5 GB) |
+| audio | Text + audio | MMAR and other audio tasks | `--limit-mm-per-prompt '{"image":0,"video":0,"audio":1}'` | 4096 | `--kv-cache-memory-bytes 4GB` | ✅ MTP3 | 37.88 GB (+1.62 GB) |
 
 All three forms share 16 chips with TP16 + MoE expert parallelism (EP16). Before startup, confirm:
 
@@ -242,7 +223,7 @@ pkill -9 -f VLLM::Worker
 
 After confirming that the old process has exited and port 8000 is released, start another form to avoid residual processes occupying NPU memory.
 
-> **Concurrency suggestion**: text-only / audio use `--max-num-seqs 4`; image can use `--max-num-seqs 16`. The 2816MB KV for the image form is the upper limit allowed by the FusedMC2 computation peak under 16 concurrency (about 3.64 GiB per card); increasing KV to ≥3072MB will cause OOM. If a larger KV capacity is needed, reduce the concurrency to 8.
+> **Concurrency suggestion**: text-only / audio use `--max-num-seqs 4`; image can use `--max-num-seqs 16`. The 2.816GB KV for the image form is the upper limit allowed by the FusedMC2 computation peak under 16 concurrency (about 3.64 GiB per card); increasing KV to ≥3.072GB will cause OOM. If a larger KV capacity is needed, reduce the concurrency to 8.
 
 ### 5.2 text-only Online Deployment
 
@@ -277,7 +258,7 @@ Keep this terminal running. After seeing the success log listed in Section 5.6, 
 
 ### 5.3 image Online Deployment
 
-The vision form disables MTP (Model Runner V1 limitation) and forces chunked vision prefill to avoid peak OOM. `MEDIA_DIR` must be an in-container path and must contain the test images in Section 6.2:
+The image form disables MTP (Model Runner V1 limitation) and forces chunked vision prefill to avoid peak OOM. `MEDIA_DIR` must be an in-container path and must contain the test images in Section 6.2:
 
 ```bash
 export MEDIA_DIR=/path/to/local-image-root   # Local image media root directory (whitelist)
@@ -383,7 +364,7 @@ The parameter classification and descriptions refer to the vLLM official [Engine
 | `--limit-mm-per-prompt` | — | `{"image":7,...}` | `{"audio":1,...}` | Upper limit of each modality input per request; when the corresponding modality is `0`, that encoder is not loaded (see §5.1). image uses 7 because up to 7 images per request are supported; for single-image scenarios, it can be tightened to 1 |
 | `--max-model-len` | 32768 | 32768 | 4096 | Model context length (prompt + output) |
 | `--max-num-batched-tokens` | 8192 | 1024 | 4096 | Maximum tokens per batch; image uses 1024 to chunk large-image prefill, avoiding FusedMC2 peak OOM |
-| `--allowed-local-media-path` | — | `MEDIA_DIR` | `MEDIA_ROOT` | Directory whitelist that allows the API to read local media files (security-sensitive; enable only in trusted environments) |
+| `--allowed-local-media-path` | — | `MEDIA_DIR` | `MEDIA_ROOT` | Directory allowlist that allows the API to read local media files (security-sensitive; enable only in trusted environments) |
 | `--mm-processor-cache-gb` | — | 0 | — | Multimodal processor cache size (GB) |
 | `--mm-encoder-tp-mode` | — | `data` | `data` | Tensor parallel mode of the multimodal encoder (data = replicate the encoder on each rank) |
 | `--skip-mm-profiling` | — | ✅ | — | Skip multimodal memory profiling |
@@ -395,8 +376,8 @@ The parameter classification and descriptions refer to the vLLM official [Engine
 | Form | KV cache | Reason |
 |---|---|---|
 | text-only | `--gpu-memory-utilization 0.92` | Automatic profiling, validated |
-| image | `--kv-cache-memory-bytes 2816M` | FusedMC2 peak needs about 3.64 GiB per card; too large a KV (3328MB) causes OOM; combined with `--max-num-batched-tokens 1024` to chunk large-image prefill |
-| audio | `--kv-cache-memory-bytes 4G` | Single-request budget is about 1,131 tokens (text 360 + audio 259 + output 512); 1GB provides only 2,220 tokens, insufficient, while 4GB provides 8,956 tokens (2.19x) |
+| image | `--kv-cache-memory-bytes 2816MB` | FusedMC2 peak needs about 3.64 GiB per card; too large a KV (3.072GB) causes OOM; combined with `--max-num-batched-tokens 1024` to chunk large-image prefill |
+| audio | `--kv-cache-memory-bytes 4GB` | Single-request budget is about 1,131 tokens (text 360 + audio 259 + output 512); 1GB provides only 2,220 tokens, insufficient, while 4GB provides 8,956 tokens (2.19x) |
 
 > **Why image/audio use explicit `--kv-cache-memory-bytes` (measured)**: automatic profiling under v0.22.1 can allocate a large KV (audio gets 21,565 tokens at 0.92 and 25,686 tokens at 0.95), but the actual peak memory during graph capture exceeds the limit and causes the worker to exit, with logs showing `Worker proc VllmWorker-* died unexpectedly`. Explicit KV is more conservative than automatic profiling and reserves headroom for the about 3.76 GiB peak of graph capture, so it is the currently validated stable approach.
 >
@@ -416,7 +397,7 @@ The parameter classification and descriptions refer to the vLLM official [Engine
 
 Do not judge startup success only by process existence. First wait for model loading and graph capture to complete; the success log should contain:
 
-```text
+```output
 GPU KV cache size: <tokens>
 Maximum concurrency for ... tokens per request: ...
 Graph capturing finished ...
@@ -456,7 +437,7 @@ Pass criteria: the HTTP request succeeds, the `model` in the response matches th
 
 ### 6.2 image
 
-First confirm that the test image is within the `MEDIA_DIR` whitelist configured in Section 5.3, and replace the path below with the actual file:
+First confirm that the test image is within the `MEDIA_DIR` allowlist configured in Section 5.3, and replace the path below with the actual file:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -477,7 +458,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 Pass criteria: the HTTP request succeeds, the response contains valid text related to the image content, and the service terminal shows no media path rejection, HTTP 400, or OOM.
 
-> The local path must be within the `--allowed-local-media-path` whitelist; base64 data URLs are submitted over HTTP and do not require the local path whitelist.
+> The local path must be within the `--allowed-local-media-path` allowlist; base64 data URLs are submitted over HTTP and do not require the local path whitelist.
 
 ### 6.3 audio
 
@@ -506,9 +487,9 @@ Pass criteria: the HTTP request succeeds, the response contains valid text relat
 
 > This chapter provides an accuracy evaluation guide for reference only. It covers the GSM8K dataset, which is used to evaluate text-only math reasoning. The evaluation commands in this chapter are for reference; the deployment and service startup procedures in Chapters 3-5 are the prerequisite for running them.
 
-GSM8K is used to evaluate pure text mathematical reasoning. The `gsm8k` dataset is built into evalscope, downloaded automatically from ModelScope, and includes a 4-shot template and `\boxed{}` answer extraction. Before evaluating, confirm the text-only service in Section 5.2 is running, and the model name in the client requests must be `dots3_note` (the default model name `default` returns 404).
+GSM8K is used to evaluate pure text mathematical reasoning. The `gsm8k` dataset is built into EvalScope, downloaded automatically from ModelScope, and includes a 4-shot template and `\boxed{}` answer extraction. Before evaluating, confirm the text-only service in Section 5.2 is running, and the model name in the client requests must be `dots3_note` (the default model name `default` returns 404).
 
-First install evalscope inside the container:
+First install EvalScope inside the container:
 
 ```bash
 # Install inside the container (for domestic networks, use the Tsinghua mirror)
@@ -556,4 +537,12 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+
+## 9 FAQ
+
+For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

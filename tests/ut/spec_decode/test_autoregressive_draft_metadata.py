@@ -32,6 +32,9 @@ def test_gqa_draft_block_table_matches_padded_batch():
         "AscendAttentionState": SimpleNamespace(DecodeOnly="decode_only"),
         "BatchExecutionDescriptor": lambda **kwargs: SimpleNamespace(**kwargs),
         "CUDAGraphMode": SimpleNamespace(FULL="full"),
+        # The initializer reads the prepared count through the shared getter;
+        # the stub returns the live-batch fallback this fixture exercises.
+        "active_draft_request_count": lambda speculator: speculator.input_batch.num_reqs,
     }
     module = ast.Module(body=[method], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(SPECULATOR_PATH), "exec"), namespace)

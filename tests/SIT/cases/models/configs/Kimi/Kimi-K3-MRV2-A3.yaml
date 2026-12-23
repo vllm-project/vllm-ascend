@@ -10,7 +10,6 @@ npu_per_node: 16
 dp_load_balancing: internal
 
 env_common: &env_common
-  VLLM_USE_V2_MODEL_RUNNER: "1"
   VLLM_USE_MODELSCOPE: true
   HCCL_BUFFSIZE: 800
   PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
@@ -32,6 +31,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1
@@ -65,6 +65,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1
@@ -98,6 +99,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1
@@ -131,6 +133,7 @@ deployment:
         --allowed-local-media-path /
         --trust-remote-code
         --tokenizer-mode kimi_k3
+        --renderer-num-workers 1
         --tensor-parallel-size 16
         --data-parallel-size 4
         --data-parallel-size-local 1
@@ -165,8 +168,8 @@ benchmarks:
     thinking: true
     temperature: 1.0
     top_p: 0.95
-    baseline: 93
-    threshold: 3
+    baseline: 95
+    threshold: 5
   perf_16k_prefix0:
     case_type: performance
     dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs200_kimi
@@ -178,3 +181,11 @@ benchmarks:
     request_rate: 0
     baseline: 100
     threshold: 0.95
+
+test_content:
+  - spec_decode_acceptance
+
+acceptance_rate:
+  benchmark: acc_gpqa
+  baseline: [0.62, 0.39, 0.25]
+  tolerance: 0.05

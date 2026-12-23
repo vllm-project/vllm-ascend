@@ -24,10 +24,33 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAll
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
 
+pytestmark = pytest.mark.usefixtures("mock_npu_histc")
 
-@pytest.fixture(autouse=True)
-def v2_forward_context(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", True)
+
+def test_allgather_prefill_counts():
+    num_tokens, top_k = 20480, 10
+    num_experts, local_experts = 512, 64
+    rng = torch.Generator().manual_seed(1024)
+    routes = torch.randint(num_experts, (num_tokens, top_k), generator=rng, dtype=torch.int32)
+    mask = torch.rand(num_tokens, generator=rng) > 0.3
+    # Exercise both sides of every rank boundary, including the two outer bounds.
+    edges = torch.arange(0, num_experts + 1, local_experts, dtype=routes.dtype)
+    routes[:2, : edges.numel()] = torch.stack((edges - 1, edges))
+    mask[:2] = True
+
+    valid = routes[mask]
+    expected = torch.bincount(valid[(valid >= 0) & (valid < num_experts)], minlength=num_experts)
+    counts = [
+        count_allgather_tokens(routes, mask, start, local_experts) for start in range(0, num_experts, local_experts)
+    ]
+    torch.testing.assert_close(torch.cat(counts), expected)
+
+
+@pytest.mark.parametrize("rows", [0, 4], ids=["empty", "fully_masked"])
+def test_allgather_no_eligible_tokens(rows):
+    routes = torch.zeros((rows, 1), dtype=torch.int32)
+    mask = torch.zeros(rows, dtype=torch.bool)
+    torch.testing.assert_close(count_allgather_tokens(routes, mask, 0, 1), torch.tensor([0]))
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
@@ -386,12 +409,10 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     )
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
     layer.router = SimpleNamespace(eplb_state=state)
-    layer._use_v2_model_runner = True
     layer.enable_npugraph_ex_static_kernel = False
     layer.moe_config = config
     layer._select_experts = select_experts
     object.__setattr__(layer, "quant_method", SimpleNamespace(apply=apply_experts))
-    layer.dynamic_eplb = False
     layer.return_with_event = False
     context = SimpleNamespace(
         is_padding=torch.zeros(4, dtype=torch.bool),

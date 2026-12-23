@@ -4,7 +4,162 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackend,
+    AscendC8MXFPAttentionBackendImpl,
+    mxfp_packet_size_bytes,
+    mxfp_paged_cache_views,
+)
+from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
+
+
+class TestC8ParallelConfig(TestBase):
+    def test_replicated_draft_skips_only_pcp_while_tag_is_active(self):
+        from vllm.compilation.backends import set_model_tag
+
+        with patch("vllm_ascend.attention.utils.get_current_vllm_config") as config:
+            parallel = config.return_value.parallel_config
+            parallel.prefill_context_parallel_size = 2
+            for select in (AscendC8MXFPAttentionBackend.get_impl_cls, AscendC8MXFPAttentionBackend.get_builder_cls):
+                with self.subTest(select=select):
+                    with set_model_tag("dspark_head"):
+                        parallel.decode_context_parallel_size = 1
+                        self.assertIsNotNone(select())
+                        parallel.decode_context_parallel_size = 2
+                        with self.assertRaisesRegex(NotImplementedError, "PCP/DCP"):
+                            select()
+
+                    parallel.decode_context_parallel_size = 1
+                    with self.assertRaisesRegex(NotImplementedError, "PCP/DCP"):
+                        select()
+
+
+class TestC8TransferConnector(TestBase):
+    def test_forward_waits_before_cache_write(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        impl.kv_sharing_target_layer_name = None
+        layer = SimpleNamespace(layer_name="model.layers.0.attn", v_cache_scale_float_reciprocal=torch.ones(1))
+        tensor = torch.ones(1, 1, 64)
+        metadata = SimpleNamespace(num_actual_tokens=1)
+        output = torch.zeros(1)
+        calls: list[tuple[str, ...]] = []
+
+        with (
+            patch(
+                "vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector",
+                side_effect=lambda name: calls.append(("wait", name)),
+            ),
+            patch(
+                "vllm_ascend.attention.attention_c8_mxfp.torch_npu.npu_dynamic_mx_quant", return_value=(tensor, tensor)
+            ),
+            patch("vllm_ascend.attention.attention_c8_mxfp.torch_npu.npu_quantize", return_value=tensor, create=True),
+            patch.object(impl, "reshape_and_cache", side_effect=lambda *_args: calls.append(("write",))),
+            patch.object(impl, "_forward_mxfp8_attention", side_effect=lambda *_args: calls.append(("attention",))),
+        ):
+            impl.forward(layer, tensor, tensor, tensor, (tensor,) * 4, metadata, output=output)
+
+        self.assertEqual(calls, [("wait", layer.layer_name), ("write",), ("attention",)])
+
+    def test_scatter_and_qfa_use_the_same_packet_sections(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.num_heads, impl.head_size, impl.scale = 1, 256, 0.0625
+        raw = torch.empty(mxfp_packet_size_bytes(1, 512, 256, 256), dtype=torch.int8)
+        cache = mxfp_paged_cache_views(raw, 1, 1, 256, 256, 512)
+        k, ks, v, vs = cache
+        metadata = SimpleNamespace(slot_mapping=torch.tensor([0]), block_tables=torch.tensor([[0]]))
+        token = torch.empty(1, 1, 256, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(1, 1, 4, 2, dtype=torch.uint8)
+        output = torch.empty_like(token, dtype=torch.bfloat16)
+        ops = MagicMock()
+        ops.quant_flash_attn.return_value = output
+        with (
+            patch("vllm_ascend.attention.attention_c8_mxfp.scatter_mxfp_pa_nz_kv_cache") as scatter_kv,
+            patch("vllm_ascend.attention.attention_c8_mxfp.scatter_mxfp_k_scale_cache") as scatter_scale,
+            patch.dict("sys.modules", {"cann_ops_transformer.ops": ops}),
+        ):
+            impl.reshape_and_cache(token, token, scale, cache, metadata)
+            impl._run_qfa(
+                token,
+                scale,
+                cache,
+                metadata,
+                cu_seqlens_q=torch.tensor([0, 1]),
+                seqused_kv=torch.tensor([1]),
+                qfa_metadata=None,
+                max_seqlen_q=1,
+                mask_mode=0,
+                layout_q_descale="TND",
+                num_tokens=1,
+                output=output,
+            )
+        self.assertIs(scatter_kv.call_args.args[2], k)
+        self.assertIs(scatter_kv.call_args.args[3], v)
+        self.assertIs(scatter_scale.call_args.args[1], ks)
+        _, key, value, _, key_scale, value_scale, _ = ops.quant_flash_attn.call_args.args
+        self.assertIs(key, k)
+        self.assertIs(value, v)
+        # QFA receives E8M0 reinterpretations of the original scale storage.
+        self.assertEqual(key_scale.data_ptr(), ks.data_ptr())
+        self.assertEqual(value_scale.data_ptr(), vs.data_ptr())
+
+    def test_memcache_connector_is_separate_from_mooncake(self):
+        memcache = {
+            "kv_connector": "AscendStoreConnector",
+            "kv_connector_extra_config": {"backend": "memcache"},
+        }
+        multi = {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {"connectors": [memcache]},
+        }
+        object_config = SimpleNamespace(
+            kv_connector="AscendStoreConnector",
+            kv_connector_extra_config=SimpleNamespace(backend="MEMCACHE"),
+        )
+        object_multi = SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config=SimpleNamespace(connectors=[object_config]),
+        )
+        for config in (memcache, multi, SimpleNamespace(**memcache), object_config, object_multi):
+            with self.subTest(config=config):
+                self.assertTrue(uses_ascend_store_memcache(config))
+                self.assertFalse(uses_mooncake_connector(config))
+
+        self.assertFalse(
+            uses_ascend_store_memcache(
+                {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"backend": "mooncake"}}
+            )
+        )
+
+    def test_memcache_passes_forward_connector_check(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        output = torch.zeros(1)
+        for backend, expected_error in (
+            ("memcache", "requires a.*KV cache"),
+            ("mooncake", "requires MooncakeConnectorV1"),
+        ):
+            with self.subTest(backend=backend):
+                impl.vllm_config = SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector="AscendStoreConnector",
+                        kv_connector_extra_config={"backend": backend},
+                    )
+                )
+                error_type = RuntimeError if backend == "memcache" else NotImplementedError
+                with self.assertRaisesRegex(error_type, expected_error):
+                    impl.forward(None, None, None, None, (), SimpleNamespace(), output=output)
+
+    def test_no_transfer_config_skips_connector_checks(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        with (
+            patch("vllm_ascend.attention.attention_c8_mxfp.uses_mooncake_connector") as uses_mooncake,
+            patch("vllm_ascend.attention.attention_c8_mxfp.uses_ascend_store_memcache") as uses_memcache,
+            self.assertRaisesRegex(RuntimeError, "requires a.*KV cache"),
+        ):
+            impl.forward(None, None, None, None, (), SimpleNamespace(), output=torch.zeros(1))
+        uses_mooncake.assert_not_called()
+        uses_memcache.assert_not_called()
 
 
 class TestC8MXFPQfaQueryPlan(TestBase):
