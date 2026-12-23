@@ -39,6 +39,7 @@ GPU_MEMORY_UTILIZATION = 0.95
 
 
 @pytest.mark.parametrize("model_name", MODELS)
+@pytest.mark.parametrize("layout", [None, "BLHNC"], ids=["default", "packed"])
 @pytest.mark.parametrize(
     ("expected_acceptance_length", "num_speculative_tokens", "additional_config"),
     [
@@ -66,10 +67,14 @@ GPU_MEMORY_UTILIZATION = 0.95
 )
 def test_qwen36_35b_dflash_acceptance_tp2(
     model_name,
+    layout,
+    monkeypatch,
     expected_acceptance_length,
     num_speculative_tokens,
     additional_config,
 ):
+    if layout:
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", layout)
     _run_speculative_decoding(
         model_name=model_name,
         speculative_config={

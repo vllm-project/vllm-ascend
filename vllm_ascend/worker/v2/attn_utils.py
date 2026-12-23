@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+import vllm.envs as envs_vllm
 import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
 import vllm.v1.worker.gpu.spec_decode.speculator as _speculator
 from vllm.config import (
@@ -62,7 +63,7 @@ from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -122,7 +123,11 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
@@ -139,6 +144,37 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
 def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
     layouts, configs = _collect_cache_layouts(vllm_config)
     return {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
+
+
+def uses_dflash_blhnc(config: VllmConfig) -> bool:
+    if getattr(getattr(config, "speculative_config", None), "method", None) != "dflash":
+        return False
+    text_config = getattr(getattr(config, "model_config", None), "hf_text_config", None)
+    layout = getattr(config.cache_config, "kv_cache_layout", None) or envs_vllm.VLLM_KV_CACHE_LAYOUT
+    return layout == "BLHNC" and getattr(text_config, "model_type", None) in ("qwen3_5_text", "qwen3_5_moe_text")
+
+
+def _size_packed_windows(cache_config, specs: dict[str, KVCacheSpec], configs: dict[str, KVCacheLayerConfig]) -> None:
+    # Each SWA manager block costs a whole pool row, even for a single kernel page.
+    windows = {
+        name: spec
+        for name, spec in specs.items()
+        if isinstance(spec, AttentionSpec) and configs[name].manager_cls is DFlashSlidingWindowManager
+    }
+    if not windows:
+        return
+    full_bytes = sum(
+        specs[n].page_size_bytes for n, layer in configs.items() if layer.manager_cls is FullAttentionManager
+    )
+    block = cache_config.block_size
+    window_bytes = sum(spec.real_page_size_bytes * block // spec.block_size for spec in windows.values())
+    # Half blocks can keep the window in one group without changing scheduler alignment.
+    if full_bytes < window_bytes <= 2 * full_bytes and all(
+        block % (2 * math.lcm(spec.block_size, cache_config.prefix_match_unit or 1)) == 0 for spec in windows.values()
+    ):
+        block //= 2
+    for name, spec in windows.items():
+        specs[name] = replace(spec, block_size=block, page_size_padded=None)
 
 
 def _collect_cache_layouts(vllm_config: VllmConfig):
@@ -186,11 +222,13 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = config.spec
         # Full and sliding-window managers can both expose a plain AttentionSpec.
         full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        if full_attention and is_qfa_int8_kv_quant(vllm_config):
+        if full_attention and spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
 
+    if uses_dflash_blhnc(vllm_config):
+        _size_packed_windows(vllm_config.cache_config, kv_cache_spec, configs)
     if hisparse_enabled:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
@@ -1376,6 +1414,59 @@ def _has_contiguous_cache_in_cross_group_slot(
     )
 
 
+def _packed_kernel_stride(spec: AttentionSpec, block_stride: int, kernel_size: int) -> tuple[int, int]:
+    ratio, remainder = divmod(spec.block_size, kernel_size)
+    if remainder or spec.page_size_bytes % ratio or spec.page_size_bytes != spec.real_page_size_bytes:
+        raise ValueError("Packed attention requires unpadded, whole kernel pages.")
+    page_bytes = spec.page_size_bytes // ratio
+    stride, remainder = divmod(block_stride, page_bytes)
+    if remainder or stride < ratio:
+        raise ValueError("BLHNC block stride must cover an integral number of kernel pages.")
+    return stride, page_bytes
+
+
+def bind_packed_block_strides(
+    kv_cache_config: KVCacheConfig,
+    target_groups: Sequence[Sequence[AttentionGroup]],
+    draft_groups: Sequence[Sequence[AttentionGroup]],
+    block_tables,
+    caches,
+) -> torch.Tensor:
+    """Bind native kernel tables, target scatter slots and page copies to the same pool."""
+    num_blocks = kv_cache_config.num_blocks
+    descriptors = kv_cache_config.kv_cache_tensors
+    row_bytes = descriptors[0].block_stride
+    if any(t.block_stride != row_bytes or t.size != num_blocks * row_bytes for t in descriptors):
+        raise ValueError("DFlash BLHNC requires one shared block pool.")
+
+    # Draft query and context writes use their own AttentionGroup's stride.
+    # The target slot kernel only needs one stride per logical cache group.
+    draft_names = {n for groups in draft_groups for g in groups for n in g.layer_names}
+    target_strides: dict[int, int] = {}
+    for groups in (*target_groups, *draft_groups):
+        for group in groups:
+            kernel_size = group.kernel_block_size
+            if kernel_size is None or not isinstance(group.kv_cache_spec, AttentionSpec):
+                continue
+            stride, _ = _packed_kernel_stride(group.kv_cache_spec, row_bytes, kernel_size)
+            group.kernel_block_stride = stride
+            slot_stride = stride * kernel_size
+            if num_blocks * slot_stride > 2**31:
+                raise ValueError("BLHNC physical slots exceed the int32 slot mapping range.")
+            if any(n not in draft_names for n in group.layer_names):
+                if target_strides.setdefault(group.kv_cache_group_id, slot_stride) != slot_stride:
+                    raise ValueError("Target layers sharing a block table require a common write stride.")
+    block_tables.block_strides_tensor = block_tables.block_sizes_tensor.new_tensor(
+        [target_strides.get(i, group.block_size) for i, group in enumerate(kv_cache_config.kv_cache_groups)]
+    )
+
+    # Each manager block belongs to one group. Copy it once, including padding,
+    # instead of treating the gaps in its per-layer kernel views as valid pages.
+    first = next(t for t in descriptors if t.offset == 0)
+    base = caches[first.layers[0]][0].view(torch.int8)
+    return base.as_strided((num_blocks, row_bytes), (row_bytes, 1))
+
+
 def create_kv_cache_runtime_views(
     kv_cache_config: KVCacheConfig,
     backing: torch.Tensor,
@@ -1464,7 +1555,12 @@ def create_kv_cache_runtime_views(
                 ratio, rem = divmod(cache_shapes[0][0], num_blocks)
                 if rem != 0 or ratio <= 0:
                     raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
-                if ratio > 1:
+                if ratio > 1 and layout is KVCacheLayout.BLHNC and isinstance(layer_spec, AttentionSpec):
+                    # Other layers occupy the gap between consecutive manager blocks.
+                    stride, block_stride = _packed_kernel_stride(layer_spec, block_stride, kernel_block_size)
+                    span = (num_blocks - 1) * stride + ratio
+                    cache_shapes = tuple((span, *shape[1:]) for shape in cache_shapes)
+                elif ratio > 1:
                     # Splitting a manager page into multiple kernel slots requires adjacent
                     # physical slots (block_stride == page_size_bytes divisible by ratio).
                     if block_stride != layer_spec.page_size_bytes or block_stride % ratio != 0:
@@ -1644,7 +1740,19 @@ def _can_use_unified_kv_cache(
         getattr(spec, "store_on_host", False) for spec in layer_specs.values()
     ):
         return False
-    if not layout.is_block_compact or layout.is_block_outermost:
+    if layout is KVCacheLayout.BLHNC and uses_dflash_blhnc(vllm_config):
+        parallel = vllm_config.parallel_config
+        if (
+            vllm_config.kv_transfer_config is not None
+            or parallel.decode_context_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or any(
+                not isinstance(group.kv_cache_spec, MambaSpec) and group.backend is not AscendAttentionBackend
+                for group in attn_groups
+            )
+        ):
+            raise ValueError("DFlash BLHNC requires local Ascend attention without context parallelism.")
+    elif not layout.is_block_compact or layout.is_block_outermost:
         return False
     if not all(
         _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
@@ -1684,6 +1792,8 @@ def allocate_kv_cache_main(
             shared_layers=shared_layers,
         )
 
+    if layout is KVCacheLayout.BLHNC and uses_dflash_blhnc(vllm_config):
+        raise ValueError("DFlash BLHNC requires a unified device pool without KVPP or host offload.")
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,
         shared_layers=shared_layers,

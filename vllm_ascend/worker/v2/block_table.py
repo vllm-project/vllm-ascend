@@ -32,6 +32,7 @@ class AscendBlockTables(BlockTables):
     """Block table for Ascend NPUs."""
 
     block_sizes_tensor: torch.Tensor
+    block_strides_tensor: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -131,5 +132,6 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
+            block_strides=self.block_strides_tensor,
         )
         return view
