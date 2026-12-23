@@ -37,20 +37,17 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
         model_config=SimpleNamespace(dtype=torch.float16),
         quant_config=quant_config,
     )
-    draft_impls = []
 
     def layer(*args, **kwargs):
         result = torch.nn.Module()
         result.use_sequence_parallel_moe = False
-        impl = MagicMock(spec=AscendDSAImpl)
-        draft_impls.append(impl)
         cache = torch.nn.Module()
-        cache.impl = impl
+        cache.impl = MagicMock(spec=AscendDSAImpl)
         cache.uses_dspark_rope = False
         result.self_attn = SimpleNamespace(
             kv_norm=torch.nn.Identity(),
             dsa_attn=SimpleNamespace(dsa_attn=cache, rope_update_layer_names=None),
-            rotary_emb=SimpleNamespace(layername=f"layer-{len(draft_impls)}"),
+            rotary_emb=SimpleNamespace(layername=kwargs["prefix"] + ".attn"),
         )
         return result
 
@@ -71,10 +68,10 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
             expected.update((draft_layer.self_attn.kv_norm, draft_layer.self_attn.dsa_attn.dsa_attn))
         assert set(model.context_kv_modules()) == expected
 
-    assert model._rope_layers == ["layer-1", "layer-2", "layer-3"]
-    assert len(draft_impls) == 3
-    for i, (layer, impl) in enumerate(zip(model.layers.values(), draft_impls, strict=True)):
+    assert model._rope_layers == [f"model.mtp.{i}.attn" for i in range(3)]
+    for i, layer in enumerate(model.layers.values()):
         wrapper = layer.self_attn.dsa_attn
+        impl = wrapper.dsa_attn.impl
         assert wrapper.rope_update_layer_names == (model._rope_layers if not context_only and i == 0 else None)
         assert wrapper.dsa_attn.uses_dspark_rope == (not context_only)
         if context_only:

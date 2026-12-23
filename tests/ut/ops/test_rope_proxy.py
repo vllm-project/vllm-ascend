@@ -221,43 +221,15 @@ class TestEquivalenceWithGatherSemantics:
                 )
 
 
-def test_get_cos_and_sin_filters_configs_by_layer():
-    old_state = (
-        _ROPE_STATE.full_rope_cache,
-        _ROPE_STATE.registry_summary,
-        _ROPE_STATE.layer_info,
-    )
-    try:
-        ordinary = torch.arange(24, dtype=torch.float32).view(6, 1, 1, 4)
-        compressed = ordinary + 100
-        _ROPE_STATE.full_rope_cache = {
-            "ordinary": (ordinary, -ordinary),
-            "compressed": (compressed, -compressed),
-        }
-        _ROPE_STATE.registry_summary = {
-            "ordinary": {"default"},
-            "compressed": {"default"},
-        }
-        _ROPE_STATE.layer_info = {
-            "mtp.0.self_attn.attn": ("ordinary", ["default"]),
-            "model.layers.0.self_attn.attn": ("compressed", ["default"]),
-        }
+def test_get_cos_and_sin_filters_configs_by_layer(monkeypatch):
+    names, configs, tables = _dspark_rope_tables(monkeypatch, shared_config=False)
+    positions = torch.tensor([1, 3], device="cpu")
+    cos, sin = get_cos_and_sin_dsa(positions, layer_names="mtp.0.self_attn.swa_cache")
 
-        cos, sin = get_cos_and_sin_dsa(
-            torch.tensor([1, 3]),
-            layer_names="mtp.0.self_attn.swa_cache",
-        )
-
-        assert set(cos._data) == {"ordinary"}
-        assert set(sin._data) == {"ordinary"}
-        assert torch.equal(cos["mtp.0.self_attn.attn"], ordinary[[1, 3]])
-        assert torch.equal(sin["mtp.0.self_attn.attn"], -ordinary[[1, 3]])
-    finally:
-        (
-            _ROPE_STATE.full_rope_cache,
-            _ROPE_STATE.registry_summary,
-            _ROPE_STATE.layer_info,
-        ) = old_state
+    assert set(cos._data) == set(sin._data) == {configs[0]}
+    expected = tables[configs[0]][positions]
+    assert torch.equal(cos[names[0]], expected)
+    assert torch.equal(sin[names[0]], -expected)
 
 
 def _dspark_rope_tables(monkeypatch, shared_config):
