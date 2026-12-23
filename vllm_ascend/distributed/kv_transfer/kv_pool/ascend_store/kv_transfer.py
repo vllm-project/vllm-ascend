@@ -71,6 +71,17 @@ def get_bulk_by_memory_location(
 
 _MLA_EXCHANGE_BYTES = 128 * 1024 * 1024
 _DEVICE_TO_DEVICE = 2
+_MLA_PROFILE_PHASES = (
+    "get",
+    "status",
+    "status_reduce",
+    "status_d2h",
+    "allocation",
+    "pack",
+    "all_gather",
+    "unpack",
+    "stream_wait",
+)
 
 
 def _mla_shard(count: int, size: int, rank: int) -> range:
@@ -102,17 +113,39 @@ def _mla_ranges(
     return ptrs[starts], offsets[np.append(starts, len(ptrs))]
 
 
-def _copy_mla_chunk(ranges: tuple[np.ndarray, np.ndarray], start: int, buffer: torch.Tensor, *, pack: bool) -> None:
+def _mla_chunk_descriptors(
+    ranges: tuple[np.ndarray, np.ndarray],
+    start: int,
+    buffer: torch.Tensor,
+    *,
+    pack: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     ptrs, offsets = ranges
     bounds = np.clip(offsets, start, start + buffer.numel())
     lengths = np.diff(bounds)
     active = lengths > 0
     if not active.any():
-        return
-    cache = torch.from_numpy((ptrs + bounds[:-1] - offsets[:-1])[active])
-    packed = torch.from_numpy((buffer.data_ptr() + bounds[:-1] - start)[active])
+        return None
+    cache = (ptrs + bounds[:-1] - offsets[:-1])[active]
+    packed = (buffer.data_ptr() + bounds[:-1] - start)[active]
     src, dst = (cache, packed) if pack else (packed, cache)
-    torch.ops._C_ascend.swap_blocks_batch(src, dst, torch.from_numpy(lengths[active]), _DEVICE_TO_DEVICE)
+    return src, dst, lengths[active]
+
+
+def _copy_mla_descriptors(
+    descriptors: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+) -> None:
+    if not descriptors:
+        return
+    src = torch.from_numpy(np.concatenate([item[0] for item in descriptors]))
+    dst = torch.from_numpy(np.concatenate([item[1] for item in descriptors]))
+    sizes = torch.from_numpy(np.concatenate([item[2] for item in descriptors]))
+    torch.ops._C_ascend.swap_blocks_batch(src, dst, sizes, _DEVICE_TO_DEVICE)
+
+
+def _copy_mla_chunk(ranges: tuple[np.ndarray, np.ndarray], start: int, buffer: torch.Tensor, *, pack: bool) -> None:
+    descriptor = _mla_chunk_descriptors(ranges, start, buffer, pack=pack)
+    _copy_mla_descriptors([descriptor] if descriptor is not None else [])
 
 
 def get_mla_kv(
@@ -121,10 +154,21 @@ def get_mla_kv(
     addrs: list[list[int]],
     sizes: list[list[int]],
     group: torch.distributed.ProcessGroup,
+    exchange_buffers: dict[str, Any] | None = None,
+    profile: dict[str, float] | None = None,
 ) -> list[int]:
-    """Read each key on one TP rank, then exchange successful ranges in bounded chunks."""
+    """Read each key on one TP rank, then exchange successful ranges in bounded chunks.
+
+    When ``profile`` is provided, accumulate host-side elapsed seconds for the
+    major phases under ``get``, ``status``, ``status_reduce``, ``status_d2h``,
+    ``allocation``, ``pack``, ``all_gather``, ``unpack`` and ``stream_wait``.
+    The optional dictionary keeps the default path free of timing calls.
+    """
     if not keys:
         return []
+    if profile is not None:
+        for phase in _MLA_PROFILE_PHASES:
+            profile.setdefault(phase, 0.0)
     rank = torch.distributed.get_rank(group)
     world = torch.distributed.get_world_size(group)
     shards = [_mla_shard(len(keys), world, i) for i in range(world)]
@@ -133,37 +177,86 @@ def get_mla_kv(
     failed = [0] * len(keys)
     if owned:
         try:
+            started = time.perf_counter() if profile is not None else 0.0
             result = backend.get(keys[shard], addrs[shard], sizes[shard])
+            if profile is not None:
+                profile["get"] = profile.get("get", 0.0) + time.perf_counter() - started
             codes = require_aligned_batch_results("MLA GET", keys[shard], result)
             failed[shard] = [int(code != 0) for code in codes]
         except Exception:
+            if profile is not None:
+                profile["get"] = profile.get("get", 0.0) + time.perf_counter() - started
             # Still participate in the collectives so peers can use the other shards.
             logger.exception("MLA KV pool shard GET failed on rank %d", rank)
             failed[shard] = [1] * len(owned)
 
     status = torch.tensor(failed, dtype=torch.uint8, device=torch.npu.current_device())
+    started = time.perf_counter() if profile is not None else 0.0
     torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MAX, group=group)
+    if profile is not None:
+        elapsed = time.perf_counter() - started
+        profile["status_reduce"] += elapsed
+        profile["status"] += elapsed
+    started = time.perf_counter() if profile is not None else 0.0
     failed = status.cpu().tolist()
+    if profile is not None:
+        elapsed = time.perf_counter() - started
+        profile["status_d2h"] += elapsed
+        profile["status"] += elapsed
     ranges = [_mla_ranges(addrs, sizes, indices, failed) for indices in shards]
     largest = max(int(offsets[-1]) for _, offsets in ranges)
     if not largest:
         return failed
 
     capacity = min(largest, _MLA_EXCHANGE_BYTES // world)
-    send = torch.empty(capacity, dtype=torch.uint8, device=status.device)
-    recv = torch.empty(capacity * world, dtype=torch.uint8, device=status.device)
+    cached = exchange_buffers if exchange_buffers is not None else {}
+    cached_device = cached.get("device")
+    started = time.perf_counter() if profile is not None else 0.0
+    if (
+        cached.get("send") is None
+        or cached.get("recv") is None
+        or cached.get("world") != world
+        or cached.get("capacity", 0) < capacity
+        or cached_device != status.device
+    ):
+        cached["send"] = torch.empty(capacity, dtype=torch.uint8, device=status.device)
+        cached["recv"] = torch.empty(capacity * world, dtype=torch.uint8, device=status.device)
+        cached["capacity"] = capacity
+        cached["world"] = world
+        cached["device"] = status.device
+    if profile is not None:
+        profile["allocation"] = profile.get("allocation", 0.0) + time.perf_counter() - started
+    send = cached["send"]
+    recv = cached["recv"]
     for start in range(0, largest, capacity):
         width = min(largest - start, capacity)
         if start + width > ranges[rank][1][-1]:
             send[:width].zero_()
+        started = time.perf_counter() if profile is not None else 0.0
         _copy_mla_chunk(ranges[rank], start, send[:width], pack=True)
+        if profile is not None:
+            profile["pack"] = profile.get("pack", 0.0) + time.perf_counter() - started
         gathered = recv[: width * world]
+        started = time.perf_counter() if profile is not None else 0.0
         torch.distributed.all_gather_into_tensor(gathered, send[:width], group=group)
-        for owner, chunk in enumerate(gathered.view(world, width).unbind()):
-            if owner != rank:  # GET already populated our own cache pages.
-                _copy_mla_chunk(ranges[owner], start, chunk, pack=False)
+        if profile is not None:
+            profile["all_gather"] = profile.get("all_gather", 0.0) + time.perf_counter() - started
+        unpack_descriptors = [
+            descriptor
+            for owner, chunk in enumerate(gathered.view(world, width).unbind())
+            if owner != rank
+            for descriptor in [_mla_chunk_descriptors(ranges[owner], start, chunk, pack=False)]
+            if descriptor is not None
+        ]
+        started = time.perf_counter() if profile is not None else 0.0
+        _copy_mla_descriptors(unpack_descriptors)
+        if profile is not None:
+            profile["unpack"] = profile.get("unpack", 0.0) + time.perf_counter() - started
     # Complete cache writes before the receive thread publishes completion.
+    started = time.perf_counter() if profile is not None else 0.0
     torch.npu.current_stream().synchronize()
+    if profile is not None:
+        profile["stream_wait"] = profile.get("stream_wait", 0.0) + time.perf_counter() - started
     return failed
 
 
@@ -1379,7 +1472,11 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self.worker = worker
         self.mla_read_group = mla_read_group
         self.mla_read_stream = torch.npu.Stream() if mla_read_group is not None else None
+        self._mla_exchange_buffers: dict[str, Any] = {}
         self._record_operation_cb = record_operation
+
+    def release_exchange_buffers(self) -> None:
+        self._mla_exchange_buffers.clear()
 
     def _handle_request_exception(self, request_data: ReqMeta) -> None:
         # run() holds the submission lock, and _handle_request already
@@ -1513,7 +1610,14 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             ret: list[int] | None
             if self.mla_read_group is not None:
                 with torch.npu.stream(self.mla_read_stream):
-                    ret = get_mla_kv(self.m_store, key_list, addr_list, size_list, self.mla_read_group)
+                    ret = get_mla_kv(
+                        self.m_store,
+                        key_list,
+                        addr_list,
+                        size_list,
+                        self.mla_read_group,
+                        exchange_buffers=self._mla_exchange_buffers,
+                    )
             elif memory_locations is None:
                 ret = self.m_store.get(key_list, addr_list, size_list)
             else:

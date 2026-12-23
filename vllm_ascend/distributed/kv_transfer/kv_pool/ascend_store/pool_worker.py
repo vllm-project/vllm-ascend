@@ -6,6 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import Any
 
 import torch
 import vllm.envs as envs
@@ -499,6 +500,9 @@ class BaseKVPoolWorker(ABC):
         for thread in threads:
             if thread.is_alive():
                 thread.join()
+            release = getattr(thread, "release_exchange_buffers", None)
+            if release is not None:
+                release()
 
     def shutdown(self) -> None:
         if self._closed:
@@ -1613,6 +1617,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._mla_exchange_buffers: dict[str, Any] = {}
         self._init_cache_layout()
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
@@ -1665,6 +1670,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         if self._mla_read_group is not None and self.load_async:
             torch.distributed.destroy_process_group(self._mla_read_group)
         self._mla_read_group = None
+        self._mla_exchange_buffers.clear()
 
     def _start_kv_transfer_threads(self) -> None:
         if self._transfer_threads_started:
@@ -1850,7 +1856,14 @@ class KVPoolWorker(BaseKVPoolWorker):
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
             if self._mla_read_group is not None:
-                ret = get_mla_kv(self.m_store, key_list_c, addr_list_c, size_list_c, self._mla_read_group)
+                ret = get_mla_kv(
+                    self.m_store,
+                    key_list_c,
+                    addr_list_c,
+                    size_list_c,
+                    self._mla_read_group,
+                    exchange_buffers=self._mla_exchange_buffers,
+                )
             else:
                 ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(

@@ -37,7 +37,9 @@ class TestMLAReadDedup(unittest.TestCase):
         self.dist = start_patch(self, "torch.distributed")
         self.dist.get_world_size.return_value = 2
         start_patch(self, f"{kv_transfer.__name__}.torch.npu.current_device", return_value="cpu")
-        start_patch(self, "torch.ops._C_ascend.swap_blocks_batch", _copy_ranges, create=True)
+        self.swap_blocks = start_patch(
+            self, "torch.ops._C_ascend.swap_blocks_batch", MagicMock(side_effect=_copy_ranges), create=True
+        )
         # Force packets to split inside a page.
         start_patch(self, f"{kv_transfer.__name__}._MLA_EXCHANGE_BYTES", 6)
 
@@ -148,6 +150,52 @@ class TestMLAReadDedup(unittest.TestCase):
             self.assertEqual(
                 cache.tolist(), list(range(1, 10)) + [0] * 3 if rank == 0 else [4, 5, 7, 8, 9, 6, 0, 1, 2, 3, 0, 0]
             )
+
+    def test_exchange_buffers_reuse_and_unpack_is_coalesced(self):
+        store = MagicMock()
+        cache = torch.zeros(12, dtype=torch.uint8, device="cpu")
+        addrs = [[cache.data_ptr()], [cache.data_ptr() + 4, cache.data_ptr() + 8]]
+        sizes = [[2], [2, 2]]
+        buffers: dict[str, object] = {}
+
+        def get(keys, ptrs, lengths):
+            self.assertEqual(keys, ["local"])
+            ctypes.memmove(ptrs[0][0], b"AB", lengths[0][0])
+            return [0]
+
+        store.get.side_effect = get
+        profile: dict[str, float] = {}
+        with patch.object(kv_transfer, "_MLA_EXCHANGE_BYTES", 64):
+            self.simulate_peers(0, [0, 0], [b"AB", b"CDEF"])
+            kv_transfer.get_mla_kv(store, ["local", "remote"], addrs, sizes, self.dist.group, buffers, profile)
+
+        self.assertTrue(
+            {
+                "get",
+                "status",
+                "status_reduce",
+                "status_d2h",
+                "allocation",
+                "pack",
+                "all_gather",
+                "unpack",
+                "stream_wait",
+            }.issubset(profile)
+        )
+        self.assertTrue(all(value >= 0 for value in profile.values()))
+
+        # One pack call and one coalesced unpack call containing both remote ranges.
+        self.assertEqual(self.swap_blocks.call_count, 2)
+        self.assertEqual(self.swap_blocks.call_args_list[-1].args[2].tolist(), [2, 2])
+        send, recv = buffers["send"], buffers["recv"]
+
+        self.simulate_peers(0, [0, 0], [b"AB", b"CDEF"])
+        empty = MagicMock(wraps=torch.empty)
+        with patch.object(kv_transfer.torch, "empty", empty):
+            kv_transfer.get_mla_kv(store, ["local", "remote"], addrs, sizes, self.dist.group, buffers)
+        empty.assert_not_called()
+        self.assertIs(buffers["send"], send)
+        self.assertIs(buffers["recv"], recv)
 
     def test_backend_failure_reaches_peers(self):
         buf = torch.zeros(5, dtype=torch.uint8, device="cpu")
