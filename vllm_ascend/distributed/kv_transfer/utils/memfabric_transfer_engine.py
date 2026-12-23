@@ -16,7 +16,13 @@ from vllm.logger import logger
 BACKEND_MEMFABRIC = "memfabric"
 MEMFABRIC_ROLE_PREFILL = "Prefill"
 MEMFABRIC_ROLE_DECODE = "Decode"
-_VALID_MEMFABRIC_ROLES = (MEMFABRIC_ROLE_PREFILL, MEMFABRIC_ROLE_DECODE)
+MEMFABRIC_ROLE_BOTH = "Both"
+_VALID_STORE_SERVER_ROLES = (MEMFABRIC_ROLE_PREFILL, MEMFABRIC_ROLE_DECODE)
+_VALID_MEMFABRIC_ROLES = (
+    MEMFABRIC_ROLE_PREFILL,
+    MEMFABRIC_ROLE_DECODE,
+    MEMFABRIC_ROLE_BOTH,
+)
 # MemFabric data-path protocol, selected via kv_connector_extra_config so this
 # module never needs to branch on machine type: sdma/device_rdma for A3 nodes,
 # device_urma for 950PR&950DT Products.
@@ -73,6 +79,47 @@ class MemfabricBackend:
         return 0
 
 
+class DualRoleMemfabricBackend(MemfabricBackend):
+    """Co-host Prefill and Decode TransferEngines on one NPU for kv_both.
+
+    ``memfabric_hybrid`` C++ strictly restricts each ``TransferEngine`` to
+    either ``"Prefill"`` or ``"Decode"``. Pairing two engines on the same die
+    and co-registering the shared HBM KV buffers allows a single ``kv_both``
+    worker to serve remote Decode reads while issuing remote Prefill reads.
+    """
+
+    def __init__(self, prefill_engine: Any, decode_engine: Any, advertised_rpc_port: int):
+        super().__init__(prefill_engine, advertised_rpc_port)
+        self._decode_engine = decode_engine
+
+    def register_memory(self, ptr: int, size: int) -> int:
+        r_prefill = self._engine.register_memory(ptr, size)
+        r_decode = self._decode_engine.register_memory(ptr, size)
+        return 0 if (r_prefill == 0 and r_decode == 0) else -1
+
+    def batch_transfer_sync_read(
+        self,
+        session_id: str,
+        local_buffers: list[int],
+        peer_buffers: list[int],
+        length_list: list[int],
+    ) -> int:
+        ret = self._decode_engine.batch_transfer_sync_read(
+            session_id,
+            local_buffers,
+            peer_buffers,
+            length_list,
+        )
+        if ret != 0:
+            logger.error(
+                "MemFabric DualRole batch_transfer_sync_read failed (ret=%s) for session %s",
+                ret,
+                session_id,
+            )
+            return -1
+        return 0
+
+
 class GlobalMemfabricTE:
     """Lazily create one role-bound MemFabric engine per process."""
 
@@ -113,7 +160,7 @@ class GlobalMemfabricTE:
         """
         if role not in _VALID_MEMFABRIC_ROLES:
             raise ValueError(f"Invalid MemFabric role {role!r}; expected one of {_VALID_MEMFABRIC_ROLES}")
-        if store_server_role not in _VALID_MEMFABRIC_ROLES:
+        if store_server_role not in _VALID_STORE_SERVER_ROLES:
             raise ValueError(f"Invalid MemFabric store_server_role {store_server_role!r}")
         if device_id < 0:
             raise ValueError(f"MemFabric device_id must be non-negative, got {device_id}")
@@ -192,10 +239,58 @@ class GlobalMemfabricTE:
         # Match the MemFabric initialization sequence used by its examples.
         set_log_level(2)
         set_conf_store_tls(False, "")
-        raw_engine = TransferEngine()
         store_url = f"tcp://{hostname}"
-
         data_op_type = self._get_transfer_protocol()
+
+        if self._role == MEMFABRIC_ROLE_BOTH:
+            prefill_engine = TransferEngine()
+            r_prefill = prefill_engine.initialize(
+                store_url,
+                hostname,
+                MEMFABRIC_ROLE_PREFILL,
+                self._device_id,
+                store_server_role=self._store_server_role,
+                data_op_type=data_op_type,
+            )
+            if r_prefill != 0:
+                raise RuntimeError(
+                    "MemFabric DualRole Prefill TransferEngine initialization failed with "
+                    f"ret_value={r_prefill}; hostname={hostname!r} must be a numeric IPv4 "
+                    "address reachable by the peer"
+                )
+            decode_engine = TransferEngine()
+            r_decode = decode_engine.initialize(
+                store_url,
+                hostname,
+                MEMFABRIC_ROLE_DECODE,
+                self._device_id,
+                store_server_role=self._store_server_role,
+                data_op_type=data_op_type,
+            )
+            if r_decode != 0:
+                raise RuntimeError(
+                    "MemFabric DualRole Decode TransferEngine initialization failed with "
+                    f"ret_value={r_decode}; hostname={hostname!r} must be a numeric IPv4 "
+                    "address reachable by the peer"
+                )
+            server_engine = (
+                decode_engine if self._store_server_role == MEMFABRIC_ROLE_DECODE else prefill_engine
+            )
+            advertised_rpc_port = server_engine.get_rpc_port()
+            self._unique_id = f"{hostname}:{advertised_rpc_port}"
+            logger.info(
+                "MemFabric DualRole TransferEngine initialized: store_url=%s, prefill_port=%s, "
+                "decode_port=%s, advertised_port=%s, device_id=%s, data_op_type=%s",
+                store_url,
+                prefill_engine.get_rpc_port(),
+                decode_engine.get_rpc_port(),
+                advertised_rpc_port,
+                self._device_id,
+                getattr(data_op_type, "name", data_op_type),
+            )
+            return DualRoleMemfabricBackend(prefill_engine, decode_engine, advertised_rpc_port)
+
+        raw_engine = TransferEngine()
         logger.info(
             "MemFabric TransferEngine initialize: store_url=%s, unique_id=%s, role=%s, device_id=%s, data_op_type=%s",
             store_url,

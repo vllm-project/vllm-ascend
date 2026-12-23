@@ -10,8 +10,10 @@ import pytest
 pytest.importorskip("vllm")
 
 from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import (  # noqa: E402
+    MEMFABRIC_ROLE_BOTH,
     MEMFABRIC_ROLE_DECODE,
     MEMFABRIC_ROLE_PREFILL,
+    DualRoleMemfabricBackend,
     GlobalMemfabricTE,
 )
 
@@ -194,3 +196,122 @@ def test_memfabric_transfer_protocol_rejects_unknown_value():
 
     with pytest.raises(ValueError, match="Invalid MemFabric transfer_protocol"):
         manager.configure(role=MEMFABRIC_ROLE_DECODE, device_id=0, transfer_protocol="rocev2")
+
+
+def test_memfabric_dual_role_kv_both_pull_mode():
+    prefill_engine = MagicMock()
+    prefill_engine.initialize.return_value = 0
+    prefill_engine.get_rpc_port.return_value = 31001
+    prefill_engine.register_memory.return_value = 0
+    prefill_engine.batch_transfer_sync_write.return_value = 0
+
+    decode_engine = MagicMock()
+    decode_engine.initialize.return_value = 0
+    decode_engine.get_rpc_port.return_value = 31002
+    decode_engine.register_memory.return_value = 0
+    decode_engine.batch_transfer_sync_read.return_value = 0
+
+    module = ModuleType("memfabric_hybrid")
+    module.TransferEngine = MagicMock(side_effect=[prefill_engine, decode_engine])  # type: ignore[attr-defined]
+    module.set_conf_store_tls = MagicMock()  # type: ignore[attr-defined]
+    module.set_log_level = MagicMock()  # type: ignore[attr-defined]
+    module.TransDataOpType = _FakeTransDataOpType  # type: ignore[attr-defined]
+
+    manager = GlobalMemfabricTE()
+    manager.configure(
+        role=MEMFABRIC_ROLE_BOTH,
+        device_id=2,
+        transfer_protocol="device_urma",
+        store_server_role=MEMFABRIC_ROLE_PREFILL,
+    )
+
+    with patch.dict(sys.modules, {"memfabric_hybrid": module}):
+        backend = manager.get_transfer_engine("10.0.0.5")
+
+    assert isinstance(backend, DualRoleMemfabricBackend)
+    assert manager.unique_id == "10.0.0.5:31001"
+    assert backend.get_rpc_port() == 31001
+    prefill_engine.initialize.assert_called_once_with(
+        "tcp://10.0.0.5",
+        "10.0.0.5",
+        MEMFABRIC_ROLE_PREFILL,
+        2,
+        store_server_role=MEMFABRIC_ROLE_PREFILL,
+        data_op_type=_FakeTransDataOpType.DEVICE_URMA,
+    )
+    decode_engine.initialize.assert_called_once_with(
+        "tcp://10.0.0.5",
+        "10.0.0.5",
+        MEMFABRIC_ROLE_DECODE,
+        2,
+        store_server_role=MEMFABRIC_ROLE_PREFILL,
+        data_op_type=_FakeTransDataOpType.DEVICE_URMA,
+    )
+
+    manager.register_buffer([1000, 2000], [64, 128])
+    assert prefill_engine.register_memory.call_args_list == [call(1000, 64), call(2000, 128)]
+    assert decode_engine.register_memory.call_args_list == [call(1000, 64), call(2000, 128)]
+
+    assert backend.batch_transfer_sync_read("peer:31001", [1000], [5000], [64]) == 0
+    decode_engine.batch_transfer_sync_read.assert_called_once_with("peer:31001", [1000], [5000], [64])
+    prefill_engine.batch_transfer_sync_read.assert_not_called()
+
+    assert backend.batch_transfer_sync_write("peer:31002", [1000], [5000], [64]) == 0
+    prefill_engine.batch_transfer_sync_write.assert_called_once_with("peer:31002", [1000], [5000], [64])
+    decode_engine.batch_transfer_sync_write.assert_not_called()
+
+
+def test_memfabric_dual_role_push_mode_advertises_decode_port():
+    prefill_engine = MagicMock()
+    prefill_engine.initialize.return_value = 0
+    prefill_engine.get_rpc_port.return_value = 32001
+
+    decode_engine = MagicMock()
+    decode_engine.initialize.return_value = 0
+    decode_engine.get_rpc_port.return_value = 32002
+
+    module = ModuleType("memfabric_hybrid")
+    module.TransferEngine = MagicMock(side_effect=[prefill_engine, decode_engine])  # type: ignore[attr-defined]
+    module.set_conf_store_tls = MagicMock()  # type: ignore[attr-defined]
+    module.set_log_level = MagicMock()  # type: ignore[attr-defined]
+    module.TransDataOpType = _FakeTransDataOpType  # type: ignore[attr-defined]
+
+    manager = GlobalMemfabricTE()
+    manager.configure(
+        role=MEMFABRIC_ROLE_BOTH,
+        device_id=0,
+        transfer_protocol="device_urma",
+        store_server_role=MEMFABRIC_ROLE_DECODE,
+    )
+
+    with patch.dict(sys.modules, {"memfabric_hybrid": module}):
+        backend = manager.get_transfer_engine("10.0.0.6")
+
+    assert manager.unique_id == "10.0.0.6:32002"
+    assert backend.get_rpc_port() == 32002
+
+
+def test_memfabric_dual_role_validation_and_partial_failure():
+    manager = GlobalMemfabricTE()
+    with pytest.raises(ValueError, match="Invalid MemFabric store_server_role"):
+        manager.configure(role=MEMFABRIC_ROLE_BOTH, device_id=0, store_server_role=MEMFABRIC_ROLE_BOTH)
+
+    prefill_engine = MagicMock()
+    prefill_engine.initialize.return_value = 0
+    decode_engine = MagicMock()
+    decode_engine.initialize.return_value = -2000
+
+    module = ModuleType("memfabric_hybrid")
+    module.TransferEngine = MagicMock(side_effect=[prefill_engine, decode_engine])  # type: ignore[attr-defined]
+    module.set_conf_store_tls = MagicMock()  # type: ignore[attr-defined]
+    module.set_log_level = MagicMock()  # type: ignore[attr-defined]
+    module.TransDataOpType = _FakeTransDataOpType  # type: ignore[attr-defined]
+
+    manager.configure(role=MEMFABRIC_ROLE_BOTH, device_id=0, transfer_protocol="device_urma")
+    with (
+        patch.dict(sys.modules, {"memfabric_hybrid": module}),
+        pytest.raises(RuntimeError, match="DualRole Decode TransferEngine initialization failed"),
+    ):
+        manager.get_transfer_engine("127.0.0.1")
+    with pytest.raises(RuntimeError, match="has not been initialized"):
+        _ = manager.unique_id
