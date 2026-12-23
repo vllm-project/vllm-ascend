@@ -56,7 +56,7 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "ascend950|ascend960")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
     ascendc_library(vllm_ascend_kernels SHARED
@@ -198,7 +198,12 @@ if(SOC_VERSION MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
 endif()
 
-if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
+# Expose ASCEND_PLATFORM_960 to vllm_ascend_C bindings for A6 (ascend960).
+if(SOC_VERSION MATCHES "ascend960")
+    target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_960)
+endif()
+
+if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950|ascend960"))
     target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
 endif()
 
@@ -230,7 +235,7 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "ascend950|ascend960")
   target_link_libraries(
     vllm_ascend_C
     PUBLIC
@@ -285,7 +290,7 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "ascend950|ascend960")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
