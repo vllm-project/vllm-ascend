@@ -186,7 +186,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--enforce-eager`: enables eager execution for baseline verification.
 - `--compilation-config`: configures graph execution. `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, and `PIECEWISE` is also supported.
 - `--trust-remote-code`: allows vLLM to load model-specific code when required by the model repository.
-- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja"`: enable function calling for Gemma4's native tool-call protocol. The chat template must be downloaded to this path inside the serving environment as described in Section 3.2. Omit these flags if requests do not use `tools`.
+- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template "${HOME}/.cache/tool_chat_template_gemma4.jinja"`: enable function calling for Gemma4's native tool-call protocol. `--chat-template` takes the actual path of the downloaded Gemma4 tool chat template inside the serving environment, as described in Section 3.2; `${HOME}/.cache/tool_chat_template_gemma4.jinja` is the example path and can be replaced by the path or in-container mount path where you placed the template. Omit these flags if requests do not use `tools`.
 
 #### Service Verification
 

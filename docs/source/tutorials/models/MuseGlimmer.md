@@ -128,7 +128,7 @@ For function calling, the startup commands also include
 `--enable-auto-tool-choice --tool-call-parser muse_glimmer`. The `muse_glimmer`
 tool parser converts `to=tool` messages into OpenAI-compatible `tool_calls`.
 Add both tool-calling flags only when requests use `tools`; for PD deployment,
-put them on the API-serving role. See
+add them to both the Prefill and Decode commands. See
 [Tool Calling](../../user_guide/feature_guide/tool_calling.md)
 for a request example.
 
