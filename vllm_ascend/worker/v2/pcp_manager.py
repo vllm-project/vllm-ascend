@@ -18,7 +18,6 @@
 #
 
 from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -123,7 +122,6 @@ class AscendPCPManager(PCPManager):
     vllm_config: VllmConfig
     kv_cache_config: KVCacheConfig | None = None
     _balance_prefills: bool = False
-    _prefill_widths: tuple[int, ...] = ()
     _hidden_restore_idx: torch.Tensor | None
     _global_batch_slot_mappings: torch.Tensor | None
     _gathered_kv_slot_mappings: torch.Tensor | None
@@ -270,18 +268,6 @@ class AscendPCPManager(PCPManager):
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
 
-    @contextmanager
-    def _prefill_chunk_widths(self, lengths: np.ndarray, prefills: np.ndarray) -> Iterator[None]:
-        """Compute widths once per rank sweep, scoped to the current batch."""
-        num_chunks = 2 * self.pcp_world_size
-        # At (2P)^2 tokens even the last ceil-divided chunk is nonempty.
-        if self._balance_prefills and len(lengths) > 1 and prefills.all() and lengths.min() >= num_chunks**2:
-            self._prefill_widths = tuple((int(n) + num_chunks - 1) // num_chunks for n in lengths)
-        try:
-            yield
-        finally:
-            self._prefill_widths = ()
-
     # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
     # vLLM's PCPManager. Keep the PCP-only sparse prefill path below.
     def replicated_requests(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> np.ndarray:
@@ -298,11 +284,15 @@ class AscendPCPManager(PCPManager):
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
+        if self._balance_prefills and len(num_scheduled_tokens) > 1 and is_prefilling.all():
+            lengths = num_scheduled_tokens.tolist()
+            # At (2P)^2 tokens even the last ceil-divided chunk is nonempty.
+            if min(lengths) >= (2 * self.pcp_world_size) ** 2:
+                yield from self._balanced_prefill_chunks(rank, lengths)
+                return
+
         if self.dcp_world_size <= 1:
-            if self._prefill_widths:
-                yield from self._balanced_prefill_chunks(rank, num_scheduled_tokens)
-            else:
-                yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
 
         pcp_size = self.pcp_world_size
@@ -332,25 +322,25 @@ class AscendPCPManager(PCPManager):
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
 
-    def _balanced_prefill_chunks(self, rank: int, lengths: np.ndarray) -> Iterator[tuple[int, int, int]]:
+    def _balanced_prefill_chunks(self, rank: int, lengths: list[int]) -> Iterator[tuple[int, int, int]]:
         """Rotate ownership of whole DualChunkSwap pairs, preserving request order."""
         size = self.pcp_world_size
         count = len(lengths)
         balance_last_three = count % 2 == 1 and size % 2 == 0
-        for idx, width in enumerate(self._prefill_widths):
-            # Adjacent requests assign complementary pairs to each rank.
-            owner = rank if idx % 2 == 0 else size - 1 - rank
+        num_chunks = 2 * size
+        for idx, length in enumerate(lengths):
+            width = (length + num_chunks - 1) // num_chunks
             # Last three rows on PCP8: 01234567, 45670123, 75316420.
-            # The sum of the three pair indices differs by at most one across ranks.
             if balance_last_three and idx == count - 2:
                 owner = (rank + size // 2) % size
             elif balance_last_three and idx == count - 1:
                 half, offset = divmod(rank, size // 2)
                 owner = size - 1 - 2 * offset - half
+            else:
+                owner = rank if idx % 2 == 0 else size - 1 - rank
             yield idx, owner * width, width
-            tail = (2 * size - 1 - owner) * width
-            # Only pair zero owns the potentially truncated final chunk.
-            yield idx, tail, int(lengths[idx]) - tail if owner == 0 else width
+            tail = (num_chunks - 1 - owner) * width
+            yield idx, tail, min(width, length - tail)
 
     def get_num_tokens_for_dispatch(
         self,
@@ -359,8 +349,7 @@ class AscendPCPManager(PCPManager):
     ) -> int:
         """Size dispatch from the same phase classification as partitioning."""
         effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
-        with self._prefill_chunk_widths(num_scheduled_tokens, effective_is_prefilling):
-            return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
+        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     @staticmethod
     def validate_config(
@@ -422,11 +411,8 @@ class AscendPCPManager(PCPManager):
             and global_batch.num_draft_tokens == 0
         )
 
-    def _build_batch_layout(self, num_scheduled_tokens, num_computed_tokens, is_prefilling, *args, **kwargs):
-        with self._prefill_chunk_widths(num_scheduled_tokens, is_prefilling):
-            segments, counts = super()._build_batch_layout(
-                num_scheduled_tokens, num_computed_tokens, is_prefilling, *args, **kwargs
-            )
+    def _build_batch_layout(self, *args, **kwargs):
+        segments, counts = super()._build_batch_layout(*args, **kwargs)
         self._segments_by_rank = segments
         return segments, counts
 
