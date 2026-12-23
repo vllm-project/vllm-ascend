@@ -24,3 +24,6 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.fc, vllm_config)
+        from vllm_ascend.models.dspark_fc_mxfp8 import maybe_enable_fc_mx_fp8
+
+        maybe_enable_fc_mx_fp8(self, vllm_config)
