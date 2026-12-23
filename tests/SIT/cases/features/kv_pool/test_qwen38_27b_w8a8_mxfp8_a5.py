@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""A5 TP1 Qwen3.8-27B W8A8-MXFP8 mooncake pool A/B nightly case."""
+"""A5 TP1 Qwen3.8-27B W8A8-MXFP8 mooncake pool A/B nightly cases.
+
+The e2e case covers the non-layerwise, non-speculative baseline. This nightly
+file stacks the pool with the features it does not cover: the layerwise data
+plane and qwen3_5_mtp speculative decoding.
+"""
 
 from __future__ import annotations
 
@@ -41,7 +46,9 @@ BOUNDARY_REQUESTS = 8
 BOUNDARY_PROMPT_HEADROOM = 16
 BOUNDARY_OUTPUT_TOKENS = 64
 BOUNDARY_OUTPUT_STEP = 8
-CASE_NAME = "a5_qwen38_w8a8_mxfp8_mooncake"
+CASE_PREFIX = "a5_qwen38_w8a8_mxfp8_mooncake"
+MTP_CONFIG = {"method": "qwen3_5_mtp", "num_speculative_tokens": 3}
+THROUGHPUT_RATIO = {"layerwise": 0.95, "mtp": 0.85}
 
 
 def _build_mooncake_pool_config() -> MooncakeKVPoolConfig:
@@ -62,7 +69,7 @@ def _build_mooncake_pool_config() -> MooncakeKVPoolConfig:
 
 
 @contextmanager
-def _leg(use_pool: bool, case_name: str):
+def _leg(variant: str, use_pool: bool, case_name: str):
     """Leg A enables the mooncake pool; leg B keeps everything else identical."""
     with ExitStack() as stack:
         kwargs: dict[str, Any] = {
@@ -86,6 +93,8 @@ def _leg(use_pool: bool, case_name: str):
                 "ascend_compilation_config": {"enable_static_kernel": False},
             },
         }
+        if variant == "mtp":
+            kwargs["speculative_config"] = MTP_CONFIG
         if use_pool:
             manager = stack.enter_context(SingleNodeMooncakeManager(_build_mooncake_pool_config(), case_name))
             stack.enter_context(patch.dict(os.environ, manager.server_envs))
@@ -96,34 +105,15 @@ def _leg(use_pool: bool, case_name: str):
                 "kv_connector_extra_config": {
                     "backend": "mooncake",
                     "lookup_rpc_port": "1",
-                    "use_layerwise": False,
+                    "use_layerwise": variant == "layerwise",
                 },
             }
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
 
 
-@pytest.mark.e2e_model(MODEL)
-@pytest.mark.e2e_coverage(
-    arch="dense",
-    feature="aclgraph,prefix_caching,chunked_prefill,long_sequence",
-    parallel="TP",
-    deploy="pd_mix",
-    hardware="A5",
-    quantization="W8A8",
-    graph_mode="full_decode_only",
-)
-@patch.dict(
-    os.environ,
-    {
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-        "PYTHONHASHSEED": "0",
-        "HCCL_BUFFSIZE": "512",
-        "OMP_NUM_THREADS": "1",
-    },
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_qwen38_w8a8_mxfp8_pool_ab() -> None:
+def _run_case(variant: str) -> None:
+    case_name = f"{CASE_PREFIX}_{variant}"
+    strict_output = variant == "layerwise"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, ACCURACY_PROMPT_TOKENS, MAX_MODEL_LEN)
     state: dict[str, int] = {}
@@ -167,7 +157,7 @@ def test_qwen38_w8a8_mxfp8_pool_ab() -> None:
         secret_outputs = runner.generate_greedy([prompt_ids], max_tokens=MAX_OUTPUT_TOKENS)
         answer = extract_pool_answer(secret_outputs[0][1])
         assert answer == POOL_SECRET, answer
-        print(f"[kv_pool_acc] case={CASE_NAME} secret answer={answer}", flush=True)
+        print(f"[kv_pool_acc] case={case_name} secret answer={answer}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
         summary = run_pool_hit_sequence(
@@ -178,25 +168,76 @@ def test_qwen38_w8a8_mxfp8_pool_ab() -> None:
             lcm_block_size=CACHE_ALIGNMENT_TOKENS,
             min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS),
             reset_local_cache=True,
+            check_output=strict_output,
             answer_secret=POOL_SECRET,
-            tag="a5-qwen38-mooncake",
+            tag=f"a5-qwen38-{variant}",
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
     run_pool_ab(
-        case_name=CASE_NAME,
+        case_name=case_name,
         pool_first=False,
-        build_leg=_leg,
+        build_leg=lambda use_pool, leg_name: _leg(variant, use_pool, leg_name),
         accuracy=accuracy,
         hit=hit,
         prompt_ids=prompt_ids,
-        token_identity=False,
+        token_identity=strict_output,
         perf_prompt_tokens=PERF_PROMPT_TOKENS,
         perf_shared_tokens=PERF_SHARED_TOKENS,
         perf_seed_block_tokens=CACHE_ALIGNMENT_TOKENS,
         perf_reset_local=True,
         perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
-        throughput_ratio=0.95,
+        throughput_ratio=THROUGHPUT_RATIO[variant],
     )
+
+
+@pytest.mark.e2e_model(MODEL)
+@pytest.mark.e2e_coverage(
+    arch="dense",
+    feature="aclgraph,prefix_caching,chunked_prefill,long_sequence",
+    parallel="TP",
+    deploy="pd_mix",
+    hardware="A5",
+    quantization="W8A8",
+    graph_mode="full_decode_only",
+)
+@patch.dict(
+    os.environ,
+    {
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "PYTHONHASHSEED": "0",
+        "HCCL_BUFFSIZE": "512",
+        "OMP_NUM_THREADS": "1",
+    },
+)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_qwen38_27b_w8a8_mxfp8_pool_ab_layerwise() -> None:
+    _run_case("layerwise")
+
+
+@pytest.mark.e2e_model(MODEL)
+@pytest.mark.e2e_coverage(
+    arch="dense",
+    feature="aclgraph,prefix_caching,chunked_prefill,long_sequence,mtp",
+    parallel="TP",
+    deploy="pd_mix",
+    hardware="A5",
+    quantization="W8A8",
+    graph_mode="full_decode_only",
+)
+@patch.dict(
+    os.environ,
+    {
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+        "PYTHONHASHSEED": "0",
+        "HCCL_BUFFSIZE": "512",
+        "OMP_NUM_THREADS": "1",
+    },
+)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_qwen38_27b_w8a8_mxfp8_pool_ab_mtp() -> None:
+    _run_case("mtp")

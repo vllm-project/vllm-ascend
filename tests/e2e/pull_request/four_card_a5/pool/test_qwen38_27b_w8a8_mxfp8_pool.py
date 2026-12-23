@@ -178,6 +178,7 @@ def test_qwen38_27b_w8a8_mxfp8_pool_ab() -> None:
             lcm_block_size=CACHE_ALIGNMENT_TOKENS,
             min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS),
             reset_local_cache=True,
+            check_output=True,
             answer_secret=POOL_SECRET,
             tag="qwen38",
         )
@@ -191,7 +192,7 @@ def test_qwen38_27b_w8a8_mxfp8_pool_ab() -> None:
         accuracy=accuracy,
         hit=hit,
         prompt_ids=prompt_ids,
-        token_identity=False,
+        token_identity=True,
         perf_prompt_tokens=PERF_PROMPT_TOKENS,
         perf_shared_tokens=PERF_SHARED_TOKENS,
         perf_seed_block_tokens=CACHE_ALIGNMENT_TOKENS,
