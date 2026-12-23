@@ -7,10 +7,11 @@ no transient full-vocabulary placeholder modules are allocated at startup.
 """
 
 from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
 import pytest
 import torch
-from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
+from vllm.model_executor.model_loader.reload import layerwise
 
 from vllm_ascend.models.deepseek_v4 import dspark as dspark_v4_module
 from vllm_ascend.models.deepseek_v4.dspark import DSparkDeepseekV4ForCausalLM
@@ -109,6 +110,8 @@ class _FakeVocabModule(torch.nn.Module):
 @pytest.mark.parametrize("prefix", ["", "draft", "model.draft"])
 def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, module, cls, prefix):
     """Checkpoints that ship mtp.* embed/head weights still get own modules."""
+    # Reload initialization installs loaders that retain the test layers.
+    monkeypatch.setattr(layerwise, "LAYERWISE_INFO", WeakKeyDictionary())
     monkeypatch.setattr(module, "VocabParallelEmbedding", _FakeVocabModule)
     monkeypatch.setattr(module, "ParallelLMHead", _FakeVocabModule)
 
@@ -151,5 +154,5 @@ def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, mod
 
     # Lazy modules miss the metadata snapshot taken at model construction.
     for layer in (first_embed, draft.lm_head):
-        initialize_layerwise_reload(layer)
+        layerwise.initialize_layerwise_reload(layer)
         assert "weight" in dict(layer.named_parameters())
