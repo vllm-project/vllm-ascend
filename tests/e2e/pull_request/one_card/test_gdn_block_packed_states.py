@@ -459,3 +459,66 @@ def test_adaptive_recurrent_reads_full_state_row_after_nine_drafts():
     torch.testing.assert_close(state[1], torch.full_like(state[1], 10), rtol=0, atol=0)
     torch.testing.assert_close(state[11], torch.full_like(state[11], 20), rtol=0, atol=0)
     assert torch.count_nonzero(state[0]) == 0
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_packed_verify_conv_matches_native(tp):
+    width = 8192 // tp
+    packed = torch.randn(8, width + width // 2, device="npu", dtype=torch.bfloat16)
+    qkv = packed[:, :width]
+    weight = torch.randn(4, width, device="npu", dtype=torch.bfloat16) * 0.01
+    state = torch.randn(4, 6, width, device="npu", dtype=torch.bfloat16)
+    reference_state = state.clone()
+    kwargs = dict(
+        conv_state_indices=torch.tensor([1, 3], dtype=torch.int32, device="npu"),
+        num_accepted_tokens=torch.ones(2, dtype=torch.int32, device="npu"),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32, device="npu"),
+        max_query_len=4,
+        activation="silu",
+        null_block_id=0,
+    )
+    expected = causal_conv1d_update(qkv.contiguous(), reference_state, weight, out=torch.empty_like(qkv), **kwargs)
+    actual = causal_conv1d_update_varlen(qkv, state, weight, out=torch.empty_like(qkv), **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.001)
+    torch.testing.assert_close(state, reference_state, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_packed_conv_and_strided_norm_replay(tp):
+    from types import SimpleNamespace
+    from vllm_ascend.ops.triton.gdn.packed_conv import norm_out, prepare_conv
+
+    width, heads = 8192 // tp, 32 // tp
+    x = torch.randn(8, width + heads * 128, dtype=torch.bfloat16, device="npu")
+    table = torch.arange(32, device="npu", dtype=torch.int32).view(8, 4)
+    norm = SimpleNamespace(weight=torch.randn(128, device="npu"), eps=1e-6, activation="silu")
+    value = torch.randn(8, heads, 128, dtype=torch.bfloat16, device="npu")
+    out = torch.empty_like(value)
+    end = torch.tensor([6], dtype=torch.int32, device="npu")
+
+    def run():
+        qkv, indices = prepare_conv(x, width, table)
+        norm_out(value, x[:, width:], norm, out, end)
+        return qkv, indices
+
+    run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        qkv, indices = run()
+    for live in (6, 8, 0):
+        end.fill_(live)
+        x.neg_()
+        table.add_(1)
+        graph.replay()
+        torch.npu.synchronize()
+        assert qkv.is_contiguous() and indices.is_contiguous()
+        assert torch.equal(qkv.cpu(), x.cpu()[:, :width])
+        assert torch.equal(indices.cpu(), table.cpu()[:, 0])
+        z = x.cpu()[:, width:].reshape_as(value).float()
+        v = value.cpu().float()
+        ref = v * torch.rsqrt(v.square().mean(-1, keepdim=True) + norm.eps)
+        ref = ref * norm.weight.cpu() * torch.nn.functional.silu(z)
+        ref[live:] = 0
+        torch.testing.assert_close(out.cpu(), ref.bfloat16(), atol=0.015625, rtol=0.015625)
+        assert not torch.count_nonzero(out.cpu()[live:])

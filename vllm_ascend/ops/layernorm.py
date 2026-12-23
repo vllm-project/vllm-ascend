@@ -129,10 +129,15 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         import torch_npu
 
+        weight = getattr(self, "qwen_offset_weight", None)
         if residual is not None:
-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            if weight is None:
+                weight = 1.0 + self.weight
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, weight, self.variance_epsilon)
             return x, residual
 
+        if weight is not None:
+            return torch_npu.npu_rms_norm(x, weight, self.variance_epsilon)[0]
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
 
         return x

@@ -178,3 +178,16 @@ With `query_start_loc=[0, 3]`, `state_indices=[1]` and `Q=5`,
 verify reads checkpoint page 1 and returns three token outputs.
 It writes records into `replay_cache[1, :, :3, :]` and leaves checkpoint page 1
 unchanged. The records are available to commit after sampling.
+
+## Optional Qwen packed verification
+
+On Ascend 950, `ascend_fusion_config.qwen_gdn_packed_verify` enables the
+Qwen3.6-35B path for pure speculative verification with TP1 or TP2.
+The preparation kernel packs the QKV input for native CausalConv1d and
+gathers the first column of the state table. A and B retain their projection
+strides. The convolution output is split into strided views for RecoverSSM.
+
+Verify writes BF16 results directly to the input buffer for gated RMSNorm.
+A separate kernel reads Z from the packed projection, normalizes each head,
+applies the gate, and zeros rows beyond the last live query boundary.
+The optional gated Verify kernel remains available for standalone tests.
