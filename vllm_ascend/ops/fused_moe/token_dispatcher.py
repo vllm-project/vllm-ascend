@@ -29,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
 from vllm_ascend.device.device_op import DeviceOperator
@@ -367,9 +368,18 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         return combined_output
 
 
+def _quantize_sorted_mxfp8(states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize valid routing rows using the same exponent rule as standalone MX quantization."""
+    data, scale = torch_npu.npu_dynamic_mx_quant(
+        states, axis=-1, dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT
+    )
+    return data, scale.reshape(states.shape[0], states.shape[-1] // 32)
+
+
 class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadata]):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self.explicit_mxfp8_quant = envs.VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT
         self.max_num_tokens = kwargs.get("max_num_tokens")
         num_experts_local = kwargs.get("num_local_experts", 0)
         self.num_experts_local = (
@@ -447,6 +457,16 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
+        use_floor = (
+            self.explicit_mxfp8_quant
+            and quant_type == QuantType.W8A8MXFP
+            and quant_mode == 3
+            and hidden_states.dtype == torch.bfloat16
+            and act_quant_type in (None, torch.float8_e4m3fn)
+            and hidden_states.ndim == 2
+            and hidden_states.size(0) > 0
+            and hidden_states.shape[-1] % 64 == 0
+        )
         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
             hidden_states,
             topk_ids,
@@ -456,9 +476,11 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             expert_tokens_num_type=1,
             expert_tokens_num_flag=True,
             active_expert_range=[first_expert_idx, last_expert_idx],
-            quant_mode=quant_mode,
-            act_quant_type=act_quant_type,
+            quant_mode=-1 if use_floor else quant_mode,
+            act_quant_type=None if use_floor else act_quant_type,
         )
+        if use_floor:
+            sorted_hidden_states, dynamic_scale = _quantize_sorted_mxfp8(sorted_hidden_states)
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 

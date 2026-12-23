@@ -565,6 +565,49 @@ class TestTokenDispatcherWithMC2(TestBase):
                 self.assertIs(kwargs["expand_x"], hidden_states)
 
 
+@pytest.mark.parametrize("enabled,prequantized", [(True, False), (True, True), (False, False)])
+def test_allgather_explicit_mxfp8_quantization(enabled, prequantized):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
+    dispatcher.explicit_mxfp8_quant = enabled
+    hidden = torch.arange(256, dtype=torch.bfloat16).reshape(2, 128)
+    sorted_rows = hidden.flip(0)
+    quantized = torch.zeros_like(hidden, dtype=torch.float8_e4m3fn)
+    scales = torch.arange(8, dtype=torch.uint8).reshape(2, 2, 2)
+    inputs = build_token_dispatch_input_fixture(
+        hidden_states=quantized if prequantized else hidden,
+        topk_weights=torch.ones(2, 1),
+        topk_ids=torch.tensor([[1], [0]], dtype=torch.int32),
+        pertoken_scale=scales if prequantized else None,
+        quant_type=QuantType.W8A8MXFP,
+        act_quant_type=torch.float8_e4m3fn,
+    )
+    explicit = enabled and not prequantized
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_dynamic_mx_quant_scale_alg", return_value=0),
+        patch("torch_npu.npu_dynamic_mx_quant", return_value=(quantized, scales)) as quantize,
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=(
+                sorted_rows if explicit else quantized,
+                torch.arange(2),
+                torch.ones(2),
+                None if explicit else scales,
+            ),
+        ) as route,
+    ):
+        output = dispatcher.token_dispatch(token_dispatch_input=inputs)
+    assert route.call_args.kwargs["quant_mode"] == (-1 if enabled else 3)
+    assert output.hidden_states is quantized
+    if explicit:
+        quantize.assert_called_once()
+        assert quantize.call_args.args[0] is sorted_rows
+        assert quantize.call_args.kwargs["scale_alg"] == 0
+        assert torch.equal(output.dynamic_scale, scales.reshape(2, 4))
+    else:
+        quantize.assert_not_called()
+        assert output.dynamic_scale is scales
+
+
 @pytest.mark.parametrize("prequantized", [False, True])
 def test_allgather_mxfp8_ceil_quantization(prequantized):
     dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
