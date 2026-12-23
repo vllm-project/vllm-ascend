@@ -50,6 +50,11 @@ def _fake(shape: tuple[int, ...], dtype: torch.dtype = BF16, dev: int = 0) -> Ma
     return t
 
 
+_NORMAL_VLLM_CONFIG = SimpleNamespace(
+    model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=0, zero_expert_type=None))
+)
+
+
 def _set_profile(mp: pytest.MonkeyPatch, chip: AscendDeviceType, inv: bool = False) -> None:
     getter = partial(get_hardware_profile, chip)
     mp.setattr(mod, "HAS_TRITON", True)
@@ -57,6 +62,7 @@ def _set_profile(mp: pytest.MonkeyPatch, chip: AscendDeviceType, inv: bool = Fal
     mp.setattr(mod.envs, "VLLM_BATCH_INVARIANT", inv)
     mp.setattr(mod, "get_current_hardware_profile", getter)
     mp.setattr(td_mod, "get_current_hardware_profile", getter)
+    mp.setattr(mod, "get_current_vllm_config_or_none", lambda: _NORMAL_VLLM_CONFIG)
 
 
 def _dispatcher(num_local_experts: int = 256, lora_context: Any = None) -> TokenDispatcherWithAllGather:
@@ -368,12 +374,13 @@ def test_cache_count_and_npu_device_context(monkeypatch: pytest.MonkeyPatch) -> 
     "case",
     [
         # (chip, mix_placement, hf_cfg, topk_cols, exp_triton_dispatch)
-        (A2, False, None, 8, True),
-        (A2, True, None, 8, False),
+        (A2, False, SimpleNamespace(zero_expert_num=0, zero_expert_type=None), 8, True),
+        (A2, False, None, 8, False),
+        (A2, True, SimpleNamespace(zero_expert_num=0, zero_expert_type=None), 8, False),
         (A2, False, SimpleNamespace(zero_expert_num=4, zero_expert_type=None), 8, False),
         (A2, False, SimpleNamespace(zero_expert_num=0, zero_expert_type="identity"), 8, False),
         (A2, False, SimpleNamespace(text_config=SimpleNamespace(zero_expert_num=4)), 8, False),
-        (A2, False, None, 9, False),
+        (A2, False, SimpleNamespace(zero_expert_num=0, zero_expert_type=None), 9, False),
         (A5, True, None, 8, True),
         (A5, False, SimpleNamespace(zero_expert_num=4, zero_expert_type="identity"), 8, True),
         (A5, False, None, 9, True),
@@ -382,7 +389,14 @@ def test_cache_count_and_npu_device_context(monkeypatch: pytest.MonkeyPatch) -> 
 def test_a2_excludes_out_of_range_expert_id_producers(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
     chip, mix_placement, hf_cfg, topk_cols, exp_d = case
     _set_profile(monkeypatch, chip)
-    monkeypatch.setattr(mod, "get_ascend_config", lambda: SimpleNamespace(mix_placement=mix_placement))
+    monkeypatch.setattr(
+        mod,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            mix_placement=mix_placement,
+            ascend_compilation_config=SimpleNamespace(enable_super_kernel=False),
+        ),
+    )
     monkeypatch.setattr(
         mod,
         "get_current_vllm_config_or_none",
@@ -403,6 +417,59 @@ def test_a2_excludes_out_of_range_expert_id_producers(monkeypatch: pytest.Monkey
     ):
         d.token_dispatch(din)
     assert (mt.call_count, mn.call_count) == (int(exp_d), int(not exp_d))
+
+
+@pytest.mark.parametrize(
+    ("init_hf_cfg", "use_init", "exp_triton_dispatch"),
+    [
+        # LongCat captured at __init__ stays rejected on A2 even when V2 eager clears runtime vllm_config.
+        (SimpleNamespace(zero_expert_num=4, zero_expert_type=None), True, False),
+        # Normal model captured at __init__ stays accepted on A2 even when V2 eager clears runtime vllm_config.
+        (SimpleNamespace(zero_expert_num=0, zero_expert_type=None), True, True),
+        # Uninitialized dispatcher with no runtime vllm_config conservatively falls back on A2.
+        (None, False, False),
+    ],
+)
+def test_a2_zero_expert_flag_survives_eager_none_vllm_config(
+    monkeypatch: pytest.MonkeyPatch,
+    init_hf_cfg: Any,
+    use_init: bool,
+    exp_triton_dispatch: bool,
+) -> None:
+    _set_profile(monkeypatch, A2)
+    monkeypatch.setattr(
+        mod,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            mix_placement=False,
+            ascend_compilation_config=SimpleNamespace(enable_super_kernel=False),
+        ),
+    )
+    if use_init:
+        monkeypatch.setattr(
+            mod,
+            "get_current_vllm_config_or_none",
+            lambda: SimpleNamespace(model_config=SimpleNamespace(hf_config=init_hf_cfg)),
+        )
+        d = TokenDispatcherWithAllGather(num_experts=256, num_local_experts=256, top_k=8)
+    else:
+        d = _dispatcher()
+    # Simulate V2 eager set_forward_context() where _current_vllm_config is None at dispatch time.
+    monkeypatch.setattr(mod, "get_current_vllm_config_or_none", lambda: None)
+    ret = (_fake((32, 2048)), _fake((32,), I32), _fake((256,), I64), None)
+    din = MoETokenDispatchInput(
+        _fake((4, 2048)),
+        _fake((4, 8), FP32),
+        _fake((4, 8), I32),
+        MoeRouterInput(None, 0, None, False),
+        MoEQuantParams(QuantType.NONE),
+    )
+    with (
+        patch.object(td_mod, "small_m_moe_init_routing", return_value=ret) as mt,
+        patch.object(td_mod.DeviceOperator, "npu_moe_init_routing", return_value=ret) as mn,
+    ):
+        d.token_dispatch(din)
+    assert (mt.call_count, mn.call_count) == (int(exp_triton_dispatch), int(not exp_triton_dispatch))
 
 
 def test_oversized_profile_caps_clamped_to_small_m_max_tokens(monkeypatch: pytest.MonkeyPatch) -> None:

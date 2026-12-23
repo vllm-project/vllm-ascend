@@ -53,6 +53,7 @@ from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_se
 from vllm_ascend.ops.triton.moe_small_m_routing import (
     can_use_small_m_moe_init_routing,
     can_use_small_m_moe_token_unpermute,
+    has_zero_expert_config,
     small_m_moe_init_routing,
     small_m_moe_token_unpermute,
 )
@@ -381,6 +382,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
         )
+        self._has_zero_experts: bool | None = has_zero_expert_config()
 
     def token_dispatch(
         self,
@@ -465,6 +467,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             has_lora_active=has_lora(self.lora_context),
             act_quant_type=act_quant_type,
             expected_top_k=self.top_k,
+            has_zero_experts=getattr(self, "_has_zero_experts", None),
         ):
             sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = small_m_moe_init_routing(
                 hidden_states,

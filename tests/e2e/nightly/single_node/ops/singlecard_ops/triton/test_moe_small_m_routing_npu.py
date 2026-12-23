@@ -44,9 +44,14 @@ def _aclnn(x: torch.Tensor, ids: torch.Tensor, e: int, qm: int):
     return torch_npu.npu_moe_init_routing_v2(x, ids, active_expert_range=[0, e], quant_mode=qm, **kw)
 
 
+_NORMAL_VLLM_CONFIG = SimpleNamespace(
+    model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=0, zero_expert_type=None))
+)
+
+
 def _dispatcher(e: int = 256, k: int = 8) -> TokenDispatcherWithAllGather:
     d = object.__new__(TokenDispatcherWithAllGather)
-    d.num_experts, d.num_experts_local, d.top_k, d.lora_context = e, e, k, None
+    d.num_experts, d.num_experts_local, d.top_k, d.lora_context, d._has_zero_experts = e, e, k, None, False
     return d
 
 
@@ -142,7 +147,14 @@ def test_small_m_moe_routing_invalid_ids(case: str, monkeypatch: pytest.MonkeyPa
             # On Atlas A2 (BaseDeviceAdaptor), out-of-range producers must fall back to native dispatch.
             d = _dispatcher(4, 2)
             with monkeypatch.context() as mp:
-                mp.setattr(routing_mod, "get_ascend_config", lambda: SimpleNamespace(mix_placement=True))
+                mp.setattr(
+                    routing_mod,
+                    "get_ascend_config",
+                    lambda: SimpleNamespace(
+                        mix_placement=True,
+                        ascend_compilation_config=SimpleNamespace(enable_super_kernel=False),
+                    ),
+                )
                 mp.setattr(
                     td_mod,
                     "small_m_moe_init_routing",
@@ -160,6 +172,9 @@ def test_small_m_moe_routing_invalid_ids(case: str, monkeypatch: pytest.MonkeyPa
                     "get_current_vllm_config_or_none",
                     lambda: SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=4))),
                 )
+                d_zero = TokenDispatcherWithAllGather(num_experts=4, num_local_experts=4, top_k=2)
+                # Keep fallback active even when runtime vllm_config is None (V2 eager execution).
+                mp.setattr(routing_mod, "get_current_vllm_config_or_none", lambda: None)
                 mp.setattr(
                     td_mod,
                     "small_m_moe_init_routing",
@@ -168,7 +183,7 @@ def test_small_m_moe_routing_invalid_ids(case: str, monkeypatch: pytest.MonkeyPa
                     ),
                 )
                 _dispatch(
-                    d,
+                    d_zero,
                     x,
                     torch.tensor([[0, 1], [2, 3]], dtype=I32, device=dev),
                     torch.full((2, 2), 0.5, dtype=FP32, device=dev),
@@ -259,7 +274,9 @@ def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles(monkeypatch: p
     _clear_cache(k0)
     _clear_cache(k1)
     assert _kernel_cache_count(k0) == 0 and _kernel_cache_count(k1) == 0
-    d = _dispatcher(e, k)
+    with monkeypatch.context() as mp:
+        mp.setattr(routing_mod, "get_current_vllm_config_or_none", lambda: _NORMAL_VLLM_CONFIG)
+        d = TokenDispatcherWithAllGather(num_experts=e, num_local_experts=e, top_k=k)
     ba = torch.randn((max_m + 2, h + 64), dtype=BF16, device=dev)
     bm = torch.randn((max_m + 2, h + 3), dtype=BF16, device=dev)
 

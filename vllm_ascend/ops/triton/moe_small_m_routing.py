@@ -27,6 +27,8 @@ zero serving-phase recompilations across dynamic batch sizes.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from vllm import envs
 from vllm.config import get_current_vllm_config_or_none
@@ -86,21 +88,29 @@ def _is_super_kernel_enabled() -> bool:
         return False
 
 
-def _has_out_of_range_expert_id_producer() -> bool:
-    try:
-        if getattr(get_ascend_config(), "mix_placement", False):
-            return True
-    except RuntimeError:
-        pass
-    vllm_config = get_current_vllm_config_or_none()
+def has_zero_expert_config(vllm_config: Any = None) -> bool | None:
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config_or_none()
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
     if hf_config is None:
-        return False
+        return None
     return any(
         cfg is not None
         and ((getattr(cfg, "zero_expert_num", 0) or 0) > 0 or getattr(cfg, "zero_expert_type", None) is not None)
         for cfg in (hf_config, getattr(hf_config, "text_config", None))
     )
+
+
+def _has_out_of_range_expert_id_producer(has_zero_experts: bool | None = None) -> bool:
+    try:
+        if getattr(get_ascend_config(), "mix_placement", False):
+            return True
+    except RuntimeError:
+        pass
+    if has_zero_experts is not None:
+        return bool(has_zero_experts)
+    resolved = has_zero_expert_config()
+    return True if resolved is None else resolved
 
 
 def _next_power_of_2(value: int) -> int:
@@ -413,6 +423,7 @@ def can_use_small_m_moe_init_routing(
     has_lora_active: bool,
     act_quant_type: torch.dtype | None = None,
     expected_top_k: int | None = None,
+    has_zero_experts: bool | None = None,
 ) -> bool:
     """Return True when TokenDispatcherWithAllGather.token_dispatch may use the small-M Triton kernel."""
     if not HAS_TRITON or envs.VLLM_BATCH_INVARIANT or _is_super_kernel_enabled():
@@ -436,7 +447,7 @@ def can_use_small_m_moe_init_routing(
     # to provably in-range EP == 1 configs (excluding mix_placement, zero-expert
     # models, and appended extra topk_ids columns).
     requires_in_range_ids = profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
-    if requires_in_range_ids and _has_out_of_range_expert_id_producer():
+    if requires_in_range_ids and _has_out_of_range_expert_id_producer(has_zero_experts=has_zero_experts):
         return False
     if quant_mode == _QUANT_MODE_DYNAMIC_MXFP8 and (
         _FP8_E4M3FN_DTYPE is None
