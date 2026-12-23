@@ -181,6 +181,18 @@ def resolve_ascend_hisparse_specs(
     aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=C8_ROW_BYTES if c8_sources else None)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
     resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
+    from vllm_ascend.hisparse.indexer_pages import install_indexer_page_adapter
+
+    for name, spec in final_specs.items():
+        if (
+            isinstance(spec, MLAAttentionSpec)
+            and not isinstance(spec, AscendSFAIndexerCacheSpec)
+            and spec.cache_role is SparseCacheRole.INDEXER
+            and spec.dtype == torch.bfloat16
+            and isinstance(spec.tokens_per_state, int)
+            and spec.tokens_per_state > 1
+        ):
+            install_indexer_page_adapter(attn_layers[name], spec, PA_BLOCK_ALIGNMENT)
     return final_specs, resolved_configs
 
 
@@ -199,6 +211,9 @@ def get_hisparse_indexer_specs(
 
 def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:
     """Recover logical pages from the dense Indexer alias used by attention."""
+    pages = getattr(layer, "_ascend_hisparse_indexer_pages", None)
+    if pages is not None:
+        return tuple(pages.transfer_view(cache) for cache in caches)
     stride = getattr(layer, "hisparse_block_stride", 1)
     if stride > 1:
         (dense_cache,) = caches

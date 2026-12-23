@@ -1,0 +1,3 @@
+features:
+  - |
+    Avoid implicit Indexer cache copies with dense physical-page aliases, logical transfer and zeroing views, and persistent graph-replay address tables.
