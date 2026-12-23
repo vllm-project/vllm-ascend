@@ -55,7 +55,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.l2norm import USE_DEFAULT_FLA_NORM, l2norm_fwd
-from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata, AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata, CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -103,6 +103,8 @@ from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
     RECOVERSSM_SNAPSHOT,
     RECOVERSSM_VISIT_ORDER,
     _tree_visit_order_kernel,
+    get_tree_snapshot_state,
+    tree_recoverssm_verify,
     tree_snapshot_branches,
     verify_block_v,
 )
@@ -118,11 +120,6 @@ if TYPE_CHECKING:
         TreeVerifyPlan,
         TreeVerifyPlanBuffers,
     )
-
-# Per-rank GDN state geometries registered at engine init; the builder
-# pre-allocates the snapshot pool from it before the first compiled forward.
-# (moved from gdn.py)
-_TREE_RECOVER_GEOMETRY: set[tuple[int, int, int]] = set()
 
 # Cross-builder dedupe state for the visit-order refresh: (device, slots) ->
 # (shared-metadata creation stamp, the order buffer, the branch-index buffer).
@@ -351,21 +348,11 @@ def _verify_gdn_tree_indexed(
 class AscendGdnTreeAttention(AscendGatedDeltaNetAttention):
     """Tree GDN forward; a code carrier grafted onto the upstream class.
 
-    ``patch_qwen3_5.py`` installs ``get_state_shape``/``get_attn_backend``/
-    ``_forward_core`` onto ``QwenGatedDeltaNetAttention`` after the stock
+    ``patch_qwen3_5.py`` installs ``get_attn_backend`` and ``_forward_core``
+    onto ``QwenGatedDeltaNetAttention`` after the stock
     grafts.  Instances are never of this class, hence the explicit
     base-class calls instead of ``super()``.
     """
-
-    def get_state_shape(
-        self,
-    ) -> tuple[tuple[int, ...], ...]:
-        # Engine-init call: record the per-rank GDN geometry so the metadata
-        # builder can pre-size the RecoverSSM snapshot pool.
-        _TREE_RECOVER_GEOMETRY.add(
-            (self.num_v_heads, self.head_v_dim, self.head_k_dim)
-        )
-        return AscendGatedDeltaNetAttention.get_state_shape(self)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
@@ -791,11 +778,6 @@ class AscendGdnTreeAttention(AscendGatedDeltaNetAttention):
                 # Opt-in tree RecoverSSM: verify writes one compact record per
                 # node (checkpoint pages stay read-only); commit composes the
                 # accepted root-to-leaf path.
-                from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
-                    get_tree_snapshot_state,
-                    tree_recoverssm_verify,
-                )
-
                 meta = attn_metadata.spec_decode_metadata
                 state_pages = meta.tree_state_pages
                 parent_slots = meta.tree_parent_slots
@@ -1468,7 +1450,13 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             root_state_indices=torch.zeros((capacity,), dtype=torch.int32, device=device),
             row_mask=torch.zeros((capacity,), dtype=torch.bool, device=device),
         )
-
+        if RECOVERSSM_SNAPSHOT:
+            # The recurrent checkpoint already has TP-local [HV, V, K] geometry.
+            # Use the allocated device's concrete index, just as forward does.
+            hv, dv, dk = self.kv_cache_spec.shapes[1]
+            get_tree_snapshot_state(
+                self.vllm_config.scheduler_config.max_num_seqs, hv, dv, dk, self.tree_recover_buffers.state_pages.device
+            )
 
     def _allocate_tree_verify_plan_buffers(self, device: torch.device, slots: int) -> None:
         """Allocate stable indexed-plan tensors for wide-tree graph replay.
@@ -1910,21 +1898,6 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             # One builder-owned callback list: each GDN layer appends its own
             # committer on its first RecoverSSM forward.
             self.tree_recover_committers = []
-            if self.tree_recoverssm and not torch.npu.is_current_stream_capturing():
-                # Pre-allocate the snapshot pool before the first compiled forward
-                # (an fx-compiled first allocation would hold the compiler lock);
-                # geometry from the GDN registry, lazy fallback for empty/in-capture.
-                from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
-                    get_tree_snapshot_state,
-                )
-
-                snapshot_capacity = (
-                    self.vllm_config.scheduler_config.max_num_seqs
-                )
-                for hv, dv, dk in tuple(_TREE_RECOVER_GEOMETRY):
-                    get_tree_snapshot_state(
-                        snapshot_capacity, hv, dv, dk, tree_state_pages.device
-                    )
         use_upstream_recurrent = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
             if getattr(self.speculative_config, "enable_adaptive_verification", False):
