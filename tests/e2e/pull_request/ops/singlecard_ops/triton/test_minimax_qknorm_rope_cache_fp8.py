@@ -49,6 +49,11 @@ def assert_same_bytes(actual, expected):
 @pytest.mark.parametrize(
     "tokens,split,kv_heads,index_heads,prefill,compact,padding,q_heads",
     [
+        # A partially filled wide prefill tile and decode schedules that widen Q or KV.
+        (1793, False, 1, 1, True, False, 3, 16),
+        (112, False, 4, 4, False, True, 1, 64),
+        (96, False, 1, 1, False, True, 1, 16),
+        (192, False, 1, 1, False, False, 3, 16),
         (4096, False, 1, 1, True, False, 0, 16),
         (4127, True, 1, 1, True, False, 3, 16),
         (8192, False, 1, 1, True, False, 0, 16),
