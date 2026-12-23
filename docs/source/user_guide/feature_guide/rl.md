@@ -36,7 +36,8 @@ vllm serve Qwen/Qwen3-0.6B \
 ```
 
 The master switch disables FRACTAL_NZ and enables the development endpoints.
-It preserves your allocator configuration. The optional fields are:
+It removes `expandable_segments` from `PYTORCH_NPU_ALLOC_CONF` only when
+sleep mode is off. The optional fields are:
 
 | Field | When to enable it |
 | --- | --- |

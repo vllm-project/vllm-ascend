@@ -647,12 +647,12 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def get_hf_processor(self, **kwargs: object):
         return self._glm5_next_hf_processor
 
-    def _processor_pixel_budget(self, proc) -> tuple[int, int]:
+    def _processor_pixel_budget(self, proc, max_tokens: int | None = None) -> tuple[int, int]:
         from vllm_ascend.models.glm5next.processor import _pixel_budget
 
         return _pixel_budget(
             proc.min_image_tokens,
-            proc.max_image_tokens,
+            proc.max_image_tokens if max_tokens is None else max_tokens,
             proc.patch_size,
             proc.merge_size,
             proc.temporal_patch_size,
@@ -679,10 +679,14 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         return self._processor_pixel_budget(self.get_hf_processor().image_processor)[1]
 
     def _get_video_max_pixels(self) -> int:
-        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
-        if (override := mm_kwargs.get("max_pixels")) is not None:
-            return int(override)
-        return self._processor_pixel_budget(self.get_hf_processor().video_processor)[1]
+        proc = self.get_video_processor()
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        videos = kwargs.get("videos_kwargs") or {}
+        max_tokens = videos.get("max_image_tokens", kwargs.get("max_image_tokens"))
+        if max_tokens is not None and videos.get("do_resize", kwargs.get("do_resize", proc.do_resize)):
+            # Requests can raise a smaller startup default up to the checkpoint budget.
+            return self._processor_pixel_budget(proc, max(proc.max_image_tokens, int(max_tokens)))[1]
+        return self._processor_pixel_budget(proc)[1]
 
     def get_image_size_with_most_features(self) -> ImageSize:
         # A square probe leaves valid tokens unused, e.g. 89 x 89 instead of 80 x 100.
@@ -702,10 +706,13 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         return ImageSize(width=best_width * factor, height=best_height * factor)
 
     def _get_max_video_frames(self, max_tokens: int) -> int:
-        proc = self.get_image_processor()
+        proc = self.get_video_processor()
         step = proc.temporal_patch_size
         factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
         max_pixels = self._get_video_max_pixels()
+        # max_pixels only limits the dummy canvas. The video processor ignores it.
+        if (probe_limit := self.ctx.get_merged_mm_kwargs({}).get("max_pixels")) is not None:
+            max_pixels = min(max_pixels, int(probe_limit))
         # Every temporal group needs at least one aligned spatial cell.
         max_frames = min(
             _MAX_FRAMES_PER_VIDEO, max_pixels // factor**2, max_tokens * step // proc.patch_expand_factor**2
@@ -813,13 +820,11 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         """
         from vllm_ascend.models.glm5next.processor import smart_resize
 
-        vision_config = self.get_hf_config().vision_config
-        patch_size = vision_config.patch_size
-        merge_size = vision_config.spatial_merge_size
-        temporal_patch_size = vision_config.temporal_patch_size
-
-        image_processor = self.get_hf_processor().image_processor
-        factor = patch_size * merge_size * image_processor.patch_expand_factor
+        proc = self.get_image_processor() if num_frames == 1 else self.get_video_processor()
+        patch_size = proc.patch_size
+        merge_size = proc.merge_size
+        temporal_patch_size = proc.temporal_patch_size
+        factor = patch_size * merge_size * proc.patch_expand_factor
         # Keep the profiling search viable when the caller's budget is below
         # one aligned canvas of the requested duration.
         max_image_pixels = max(max_image_pixels, temporal_patch_size * factor * factor)

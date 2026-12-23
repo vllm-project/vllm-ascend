@@ -62,6 +62,7 @@ def test_worker_wraps_nested_pull_consumer_after_cache_initialization(is_consume
     runner.kv_cache_config.hash_block_size = 128
     runner.kv_cache_config.cache_hit_alignment_tokens = 128
     worker = NPUWorker.__new__(NPUWorker)
+    worker._kvpp_cache_allocation_plan = None
     worker.model_runner = runner
     worker.cache_config = SimpleNamespace()
     worker.vllm_config = SimpleNamespace(

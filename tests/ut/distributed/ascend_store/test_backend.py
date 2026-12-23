@@ -139,41 +139,20 @@ def test_mooncake_fabric_setup_never_creates_private_transfer_engine(monkeypatch
     assert backend.local_seg == "10.0.0.7"
 
 
-@pytest.mark.parametrize(
-    "enable_data_plane,use_layerwise", [(False, True), (False, False)], ids=["layerwise-only", "plain"]
-)
-def test_yuanrong_constructor_initializes_only_required_data_plane(enable_data_plane, use_layerwise):
-    config = YuanrongConfig(
-        worker_addr="127.0.0.1:18000",
-        enable_remote_h2d=True,
-        remote_h2d_transport_backend="HIXL",
-        enable_fabric_mem=False,
-        use_layerwise=use_layerwise,
-        enable_dev_mem_pregister=True,
-    )
-    constructed, initialized = [], []
-    client = SimpleNamespace(init=lambda: initialized.append(True))
-
-    def create_client(host, port, **kwargs):
-        constructed.append((host, port, kwargs))
-        return client
-
+def test_yuanrong_scheduler_needs_neither_sdk_config_nor_npu():
     with (
-        patch.object(YuanrongConfig, "load_from_env", return_value=config),
-        patch.object(sys.modules["yr.datasystem.hetero_client"], "HeteroClient", create_client),
+        patch.object(YuanrongConfig, "load_from_env") as load_config,
+        patch.object(backend_base.torch, "npu") as npu,
+        patch.object(sys.modules["yr.datasystem.hetero_client"], "HeteroClient") as client,
     ):
-        backend = YuanrongBackend(SimpleNamespace(), enable_data_plane=enable_data_plane)
-    assert backend.store is client
-    assert constructed == [
-        (
-            "127.0.0.1",
-            18000,
-            {"connect_timeout_ms": 9000, "req_timeout_ms": 0, "enable_remote_h2d": enable_data_plane},
-        )
-    ]
-    assert initialized == ([True] if enable_data_plane or use_layerwise else [])
-    assert backend.config is config
-    assert backend.requires_exists_before_put is False
+        backend = YuanrongBackend.create_scheduler_client(MagicMock())
+        assert backend.device_id is None
+        backend.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
+        backend.close()
+    load_config.assert_not_called()
+    client.assert_not_called()
+    npu.current_device.assert_not_called()
+    npu.set_device.assert_not_called()
 
 
 def _format_log_call(call):
@@ -574,45 +553,24 @@ class TestYuanrongConfig(unittest.TestCase):
         self.addCleanup(os.remove, path)
         return path
 
-    def test_from_file(self):
+    def test_worker_address_and_timeouts_with_sdk_options(self):
         path = self._write_config(
             worker_addr="host:1234",
-            enable_remote_h2d=False,
-            remote_h2d_transport_backend="HIXL",
+            tenant_id="test-tenant",
             connect_timeout_ms=12000,
-            request_timeout_ms=8000,
-            get_sub_timeout_ms=3000,
-            enable_dev_mem_pregister=True,
+            req_timeout_ms=8000,
         )
-        cfg = YuanrongConfig.from_file(path)
-        self.assertEqual(cfg.worker_addr, "host:1234")
-        self.assertFalse(cfg.enable_remote_h2d)
-        self.assertEqual(cfg.remote_h2d_transport_backend, "HIXL")
-        self.assertFalse(cfg.enable_fabric_mem)
-        self.assertEqual(cfg.connect_timeout_ms, 12000)
-        self.assertEqual(cfg.request_timeout_ms, 8000)
-        self.assertEqual(cfg.get_sub_timeout_ms, 3000)
-        self.assertTrue(cfg.enable_dev_mem_pregister)
-
-    def test_from_file_defaults(self):
-        path = self._write_config(worker_addr="h:1")
-        cfg = YuanrongConfig.from_file(path)
-        self.assertFalse(cfg.enable_remote_h2d)
-        self.assertEqual(cfg.remote_h2d_transport_backend, "HIXL")
-        self.assertFalse(cfg.enable_fabric_mem)
-        self.assertEqual(cfg.connect_timeout_ms, 9000)
-        self.assertEqual(cfg.request_timeout_ms, 0)
-        self.assertEqual(cfg.get_sub_timeout_ms, 0)
-        self.assertFalse(cfg.enable_dev_mem_pregister)
-
-    def test_from_file_fabric_mem_with_hixl(self):
-        path = self._write_config(
-            worker_addr="h:1",
-            remote_h2d_transport_backend="HIXL",
-            enable_fabric_mem=True,
+        with patch.object(sys.modules[YuanrongConfig.__module__], "split_host_port", return_value=("host", 1234)):
+            cfg = YuanrongConfig.from_file(path)
+        self.assertEqual((cfg.host, cfg.port), ("host", 1234))
+        self.assertEqual(
+            cfg.client,
+            {
+                "tenant_id": "test-tenant",
+                "connect_timeout_ms": 12000,
+                "req_timeout_ms": 8000,
+            },
         )
-        cfg = YuanrongConfig.from_file(path)
-        self.assertTrue(cfg.enable_fabric_mem)
 
 
 # =========================================================================
@@ -1698,17 +1656,6 @@ class TestYuanrongBackendMethods(unittest.TestCase):
             backend.store.mset_d2h_from_multi_buffers.return_value = None
             backend.store.batch_is_exist.return_value = [1, 0]
             backend._ds_set_param = MagicMock()
-            backend._needs_dev_mem_pregister = False
-            backend._registered_buffers = None
-            backend._buffers_registered = False
-            backend.config = YuanrongConfig(
-                worker_addr="127.0.0.1:0",
-                enable_remote_h2d=False,
-                remote_h2d_transport_backend="P2P_TRANSFER",
-                enable_fabric_mem=False,
-                get_sub_timeout_ms=1234,
-                enable_dev_mem_pregister=False,
-            )
             backend.rank = 0
             return backend
 
@@ -1730,7 +1677,7 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         b.store.mget_h2d_from_multi_buffers.return_value = []
         result = b.get(["k1"], [[100]], [[10]])
         self.assertEqual(result, [0])
-        b.store.mget_h2d_from_multi_buffers.assert_called_once_with(["k1"], [[100]], [[10]], 1234)
+        b.store.mget_h2d_from_multi_buffers.assert_called_once_with(["k1"], [[100]], [[10]])
 
     def test_get_partial_failure(self):
         b = self._make_backend()
@@ -1773,54 +1720,14 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         self.assertIn("RuntimeError", error_log)
         self.assertIn("backend fail", error_log)
 
-    def test_register_buffer_noop_when_remote_h2d_disabled(self):
+    def test_register_buffer_retries_after_failure(self):
         b = self._make_backend()
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffer_when_remote_h2d_enabled_hixl(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_called_once_with([100], [200])
-
-    def test_register_buffer_noop_when_p2p_transfer_link(self):
-        # P2P-Transfer RoCE transport backend does not use device memory pre-registration.
-        b = self._make_backend()
-        b.config.enable_remote_h2d = True
-        b.config.remote_h2d_transport_backend = "P2P_TRANSFER"
-        b._needs_dev_mem_pregister = False
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffer_idempotent(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.register_buffer([BufferDescriptor(address=300, size_bytes=400)])
-        b.store.pre_register_device_memory.assert_called_once_with([100], [200])
-
-    def test_register_buffers_if_needed_no_buffers(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b._registered_buffers = None
-        b._register_buffers_if_needed()
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffers_if_needed_already_registered(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b._registered_buffers = ([100], [200])
-        b._buffers_registered = True
-        b._register_buffers_if_needed()
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffers_if_needed_disabled(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = False
-        b._registered_buffers = ([100], [200])
-        b._register_buffers_if_needed()
-        b.store.pre_register_device_memory.assert_not_called()
+        buffers = [BufferDescriptor(address=100, size_bytes=200)]
+        b.store.pre_register_device_memory.side_effect = [RuntimeError("registration failed"), None]
+        with self.assertRaisesRegex(RuntimeError, "registration failed"):
+            b.register_buffer(buffers)
+        b.register_buffer(buffers)
+        self.assertEqual(b.store.pre_register_device_memory.call_count, 2)
 
 
 # =========================================================================

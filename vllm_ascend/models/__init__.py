@@ -1,7 +1,5 @@
 from importlib import import_module
 
-from vllm import ModelRegistry
-
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
     "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
@@ -23,6 +21,8 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from vllm import ModelRegistry
+
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
         from .mistral5.config import register_mistral5_config

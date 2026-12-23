@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest import TestCase
-from unittest.mock import Mock
 
 import torch
-from vllm.config import CacheConfig, KVTransferConfig, set_current_vllm_config
-from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
 
 from tests.ut.kvpp_utils import (
     indexer_name,
     layer_name,
-    make_attention_cache_case,
+    make_cache_config,
     make_dspark_kvpp_case,
     make_kvpp_config,
     make_kvpp_specs,
@@ -52,56 +49,6 @@ class TestKVPPLayout(TestCase):
                     self.assertEqual(plan.layer_bundles[layer_name(11)], (layer_name(11), indexer_name(11)))
                     self.assertEqual(plan.logical_cache_spec, specs)
                     self.assertEqual(reverse.logical_cache_spec, specs)
-                    self.assertEqual(plan.tensor_sizes, reverse.tensor_sizes)
-
-    def test_mla_and_indexer_components_cover_one_contiguous_bundle(self):
-        for packed, scale_dtype, sizes, layout, total in (
-            (False, torch.float16, ((32, 16), (8, 4)), (((0, 96), (96, 48)), ((144, 24), (168, 12))), 180),
-            (True, torch.float16, ((32,), (8, 4)), (((0, 96),), ((96, 24), (120, 12))), 132),
-            (True, torch.float32, ((32,), (8, 8)), (((0, 96),), ((96, 24), (120, 24))), 144),
-        ):
-            with self.subTest(packed=packed, scale_dtype=scale_dtype):
-                config, specs, layers = make_attention_cache_case(packed)
-                config.compilation_config.static_forward_context = layers
-                config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
-                main, indexer = layer_name(9), indexer_name(9)
-                pair = {main: specs[main], indexer: replace(specs[indexer], scale_dtype=scale_dtype)}
-                actual = placement.build_kvpp_buffer_sizes(config, pair)
-                self.assertEqual(actual, dict(zip(pair, sizes)))
-                offsets, nbytes = placement.build_kvpp_layer_layout(tuple(pair), actual, 3)
-                self.assertEqual(offsets, dict(zip(pair, layout)))
-                self.assertEqual(nbytes, total)
-
-    def test_mla_dimensions_follow_the_registered_layer_type(self):
-        config, specs, layers = make_attention_cache_case(False)
-        config.compilation_config.static_forward_context = layers
-        config.cache_config = CacheConfig(block_size=16, cache_dtype="bfloat16")
-        main = layer_name(9)
-        spec = specs[main]
-        with set_current_vllm_config(config):
-            CacheOnlyAttentionLayer(1, spec.head_size, prefix="hidden")
-            DeepseekV32IndexerCache(spec.head_size, spec.dtype, "indexer", config.cache_config)
-        for name, expected in ((main, (8, 4)), ("hidden", (12, 12)), ("indexer", None)):
-            with self.subTest(name=name):
-                if expected is None:
-                    with self.assertRaisesRegex(TypeError, "Unsupported KVPP attention layer: indexer"):
-                        placement.get_kvpp_attention_kv_dims(config, name, spec)
-                else:
-                    self.assertEqual(placement.get_kvpp_attention_kv_dims(config, name, spec), expected)
-
-    def test_quantized_mla_uses_recipe_and_unquantized_indexer_has_no_scale(self):
-        config, specs, layers = make_attention_cache_case(False)
-        config.compilation_config.static_forward_context = layers
-        config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
-        config.quant_config = Mock(enable_fa_quant=True)
-        config.quant_config.get_kv_quant_split_factor.return_value = (2, 2)
-        main, indexer = layer_name(9), indexer_name(9)
-        pair = {
-            main: replace(specs[main], head_size=16, dtype=torch.int8),
-            indexer: replace(specs[indexer], dtype=torch.bfloat16, scale_dim=0, cache_sparse_li_c8=False),
-        }
-        self.assertEqual(placement.build_kvpp_buffer_sizes(config, pair), {main: (16, 16), indexer: (16,)})
-        config.quant_config.get_kv_quant_split_factor.assert_called_once_with(main, [8, 4])
 
     def test_physical_budget_counts_whole_blocks_only(self):
         for tp, rank, cost in ((3, 0, 404), (3, 1, 392), (3, 2, 328), (10, 9, 248)):
@@ -145,7 +92,7 @@ class TestKVPPLayout(TestCase):
                 self.assertEqual(list(plan.layer_bundles), [*reference.layer_bundles, *drafts])
                 for name in drafts:
                     self.assertEqual(plan.layer_bundles[name], (name,))
-                    self.assertEqual(plan.tensor_sizes[name], (64, 64))
+                    self.assertEqual(plan.logical_cache_spec[name].page_size_bytes, 128)
                 cost = target_cost + 3 * 128
                 self.assertEqual(plan.get_num_blocks(cost - 1), 0)
                 self.assertEqual(plan.get_num_blocks(3 * cost), 3)
@@ -191,3 +138,67 @@ class TestKVPPLayout(TestCase):
                 with self.assertRaisesRegex(ValueError, "sharing target KV caches"):
                     placement.register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
                 self.assertEqual(placement.find_draft_layers(config, specs), set())
+
+    def test_apply_kvpp_kv_cache_plan_builds_single_backing_descriptors(self):
+        for kvpp_rank in (0, 1, 2):
+            for with_dspark in (False, True):
+                with self.subTest(kvpp_rank=kvpp_rank, with_dspark=with_dspark):
+                    if with_dspark:
+                        config, specs, drafts = make_dspark_kvpp_case(tp=3)
+                    else:
+                        config = make_kvpp_config(tp=3)
+                        specs = make_kvpp_specs()
+                        drafts = ()
+
+                    num_blocks = 3
+                    cache_config = make_cache_config(specs, num_blocks=num_blocks)
+                    original_tensors = list(cache_config.kv_cache_tensors)
+                    plan = placement.create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=kvpp_rank)
+                    worker_config = placement.apply_kvpp_kv_cache_plan(cache_config, plan)
+
+                    self.assertEqual(cache_config.kv_cache_tensors, original_tensors)
+                    self.assertIsNone(placement.get_kvpp_allocation_plan(cache_config))
+                    self.assertIs(placement.get_kvpp_allocation_plan(worker_config), plan)
+
+                    descriptors = worker_config.kv_cache_tensors
+                    self.assertEqual(len(descriptors), len(specs))
+                    backing_sizes = {tensor.size for tensor in descriptors}
+                    self.assertEqual(len(backing_sizes), 1)
+                    backing_size = backing_sizes.pop()
+                    self.assertEqual(plan.get_num_blocks(backing_size), num_blocks)
+                    self.assertEqual(plan.get_num_blocks(backing_size - 1), num_blocks - 1)
+
+                    by_layer: dict[str, Any] = {}
+                    for tensor in descriptors:
+                        self.assertEqual(len(tensor.layers), 1)
+                        self.assertEqual(tensor.layer_stride, num_blocks * specs[tensor.layers[0]].page_size_bytes)
+                        self.assertEqual(tensor.block_stride, specs[tensor.layers[0]].page_size_bytes)
+                        self.assertGreaterEqual(tensor.offset, 0)
+                        self.assertLessEqual(tensor.offset + num_blocks * tensor.block_stride, backing_size)
+                        by_layer[tensor.layers[0]] = tensor
+
+                    persistent_ranges = []
+                    foreign_bundle_starts = []
+                    for bundle_name, bundle in plan.layer_bundles.items():
+                        expected_offset = by_layer[bundle[0]].offset
+                        for entry_name in bundle:
+                            tensor = by_layer[entry_name]
+                            self.assertEqual(tensor.offset, expected_offset)
+                            expected_offset += num_blocks * specs[entry_name].page_size_bytes
+                        owner = plan.layer_owner_ranks.get(bundle_name)
+                        bundle_end = expected_offset
+                        if owner is None or owner == kvpp_rank:
+                            persistent_ranges.append((by_layer[bundle[0]].offset, bundle_end, bundle_name))
+                        else:
+                            foreign_bundle_starts.append(by_layer[bundle[0]].offset)
+
+                    persistent_ranges.sort()
+                    for (_, prev_end, _), (next_start, _, _) in zip(persistent_ranges, persistent_ranges[1:]):
+                        self.assertLessEqual(prev_end, next_start)
+                    self.assertLessEqual(len(set(foreign_bundle_starts)), placement.KVPP_SCRATCH_BUFFER_COUNT)
+                    if persistent_ranges:
+                        self.assertEqual(persistent_ranges[0][0], 0)
+                    if persistent_ranges and foreign_bundle_starts:
+                        self.assertLessEqual(persistent_ranges[-1][1], min(foreign_bundle_starts))
+                    for name in drafts:
+                        self.assertNotIn(name, plan.layer_owner_ranks)
