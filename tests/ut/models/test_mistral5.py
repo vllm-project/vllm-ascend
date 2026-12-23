@@ -104,6 +104,16 @@ class TestMistral5Nano(unittest.TestCase):
         config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=4)
         with self.assertRaisesRegex(ValueError, "one to three"):
             Mistral5NanoConfig.verify_and_update_config(config)
+        config.speculative_config.num_speculative_tokens = 1
+        with self.assertRaisesRegex(ValueError, "checkpoint's MTP head"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+        config.speculative_config.draft_model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="mistral5_mtp")
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
+        config.model_config.hf_text_config.hidden_size = 5632
+        with self.assertRaisesRegex(ValueError, "Flash requires speculation disabled"):
+            Mistral5NanoConfig.verify_and_update_config(config)
         config.speculative_config = None
         config.model_config.enforce_eager = False
         config.compilation_config = CompilationConfig()

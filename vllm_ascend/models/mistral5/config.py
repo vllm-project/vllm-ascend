@@ -3,7 +3,7 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-NANO_ARCHITECTURES = tuple(f"Mistral5For{task}" for task in ("CausalLM", "ConditionalGeneration"))
+from . import NANO_ARCHITECTURES
 
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
@@ -57,7 +57,9 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
                 raise ValueError("Mistral 5 Flash requires speculation disabled")
             if spec.method != "mtp" or not 1 <= spec.num_speculative_tokens <= 3:
                 raise ValueError("Nano supports native MTP with one to three draft tokens")
-            if spec.draft_model_config.hf_text_config.model_type != "mistral5_mtp":
+            draft = getattr(spec, "draft_model_config", None)
+            text_config = getattr(draft, "hf_text_config", None)
+            if getattr(text_config, "model_type", None) != "mistral5_mtp":
                 raise ValueError("Nano requires its checkpoint's MTP head")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
