@@ -215,7 +215,9 @@ vLLM Ascend revision.
 
 ### 5.1 Single-Node Colocated Deployment {: #51-single-node-colocated-deployment }
 
-=== "950DT products"
+=== "950 products"
+
+    950PR and 950DT use the same configuration.
 
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`
     to the local checkpoint path.
