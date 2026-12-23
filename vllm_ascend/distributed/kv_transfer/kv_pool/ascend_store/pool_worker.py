@@ -646,33 +646,6 @@ class BaseKVPoolWorker(ABC):
         )
         return get_physical_layer_index(layer_name, base_layers)
 
-    def _global_group_alloc_size(self, group_id: int) -> int:
-        gbl = self.group_block_len.get(group_id) or []
-        if not gbl:
-            return self.page_size_bytes
-        # Backward compatibility: when total_layers is not set (unit tests,
-        # partial init), fall back to the LOCAL sum (pre-PP behavior).
-        total_layers = getattr(self, "total_layers", None)
-        if not total_layers or not isinstance(total_layers, int):
-            return sum(gbl)
-        n_local = int(self.group_num_layers.get(group_id, 0))
-        if n_local <= 0:
-            return sum(gbl)
-        shard_bytes = sum(gbl)
-        # DCP shard-major layout: ranks sharing head_or_tp_rank (put_step>1,
-        # e.g. MLA) hold different context shards of the same logical block
-        # and share ONE region, so the region must cover all shards. The
-        # per-shard stride covers the stage-local group payload, aligned
-        # up to the GVA hugepage size. Hybrid DSA groups have non-uniform
-        # per-layer bytes, and an unaligned stride yields GVA addresses that
-        # SDMA rejects. With put_step == 1 every rank owns a distinct region
-        # key and no shard separation is needed.
-        if self.put_step > 1 and self.dcp_size > 1:
-            gva_align = 2 * 1024 * 1024
-            shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
-            return shard_stride * self.dcp_size
-        return shard_bytes
-
     def _infer_cache_group_metadata(self, group_id: int, layer_names: list[str]):
         group_addrs: list[int] = []
         group_block_lens: list[int] = []
