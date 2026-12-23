@@ -26,6 +26,7 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.patch.platform import patch_kv_cache_admission  # noqa: F401
+from vllm_ascend.utils import vllm_version_is
 
 
 def _manager_layout(kind):
@@ -98,6 +99,13 @@ def test_local_hit_counts_only_evictable_blocks_inside_window(kind, ref_cnt):
     blocks = [manager._null_block] * 51196 + [KVCacheBlock(block_id=i + 1, ref_cnt=ref_cnt) for i in range(4)]
     expected = 5546 if kind == "sliding" and ref_cnt == 0 else 5542
     assert _required(manager, new_blocks=blocks, local=102400) == expected
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Upstream recycling-aware first admission is main-only")
+def test_first_admission_does_not_discount_shared_local_hits():
+    manager = _manager("sliding", cap=10)
+    hits = [KVCacheBlock(block_id=i + 1, ref_cnt=2) for i in range(2)]
+    assert _required(manager, tokens=40, computed=6, new_blocks=hits, local=4) == 10
 
 
 @pytest.mark.parametrize("kind", ["sliding", "chunked"])
