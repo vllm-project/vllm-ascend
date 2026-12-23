@@ -533,7 +533,7 @@ def test_validate_target_dcp_config_accepts_supported_configs(use_mla, pcp_size,
 
 
 def _layerwise_pd_transfer_config(
-    *, pd=True, pool=True, layerwise=True, connector="MooncakeConnectorV2", role="kv_producer"
+    *, pd=True, pool=True, layerwise=True, connector="MooncakeConnectorV2", role="kv_producer", parent_role="kv_both"
 ):
     connectors = []
     if pd:
@@ -554,8 +554,10 @@ def _layerwise_pd_transfer_config(
         )
     if len(connectors) == 1:
         return KVTransferConfig(**connectors[0])
+    # MultiConnector derives producer/consumer state from its children. The
+    # parent role may remain kv_both for a P/D connector bundle.
     return KVTransferConfig(
-        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": connectors}
+        kv_connector="MultiConnector", kv_role=parent_role, kv_connector_extra_config={"connectors": connectors}
     )
 
 
@@ -613,6 +615,7 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
     "pcp,dcp,transfer,dispatch",
     [
         (2, 2, _layerwise_pd_transfer_config(), True),
+        (2, 2, _layerwise_pd_transfer_config(parent_role="kv_producer"), True),
         (2, 1, _layerwise_pd_transfer_config(), False),
         (2, 1, _layerwise_pd_transfer_config(role="kv_consumer"), False),
         (1, 2, _layerwise_pd_transfer_config(), False),

@@ -465,7 +465,7 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
 def get_group_physical_specs(group) -> Collection[kvi.KVCacheSpec]:
     """Global specs, including layers absent from this PP worker."""
     if isinstance(group, kvi.KVCacheGroup):
-        return getattr(group, "pool_specs", ()) or group.kv_cache_specs.values()
+        return group.kv_cache_specs.values()
     layout = group.kv_cache_spec
     return layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
 

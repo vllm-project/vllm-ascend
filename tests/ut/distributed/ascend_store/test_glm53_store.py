@@ -6,12 +6,11 @@ import ctypes
 import queue
 import threading
 import unittest
-from copy import copy
 from dataclasses import replace
 from itertools import product
 from types import MethodType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import numpy as np
 import torch
@@ -25,13 +24,11 @@ from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, star
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
-    get_dcp_pool_storage_formats,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec, AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import _cp_layout_namespace
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -152,46 +149,6 @@ class TestGLM53Store(unittest.TestCase):
         ordinary = get_glm5_next_kv_cache_groups(config, make_specs(pool=4))
         worker = builder.get_kv_cache_config_from_groups(config, ordinary, num_blocks=32)
         self.assertNotIn("requires_full_dcp_page_checkpoints", worker.scheduler_metadata_fields)
-
-    def test_native_cache_groups_preserve_memcache_checkpoint_namespace(self):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        plan = make_glm53_plan(dcp_size=4)
-        worker = make_worker(
-            self,
-            kv_cache_config=plan,
-            use_layerwise=True,
-            use_mla=True,
-            num_layers=4,
-            pcp_size=4,
-            dcp_size=4,
-            extra_config={"backend": "memcache"},
-        )
-        native = copy(plan)
-        native.kv_cache_groups = [
-            KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size, group.dcp_sharded)
-            for group in plan.kv_cache_groups
-        ]
-        from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-        config = SimpleNamespace(
-            kv_transfer_config=worker.vllm_config.kv_transfer_config,
-            parallel_config=SimpleNamespace(pipeline_parallel_size=2, decode_context_parallel_size=4),
-        )
-        layers = {
-            name: SimpleNamespace(spec=spec)
-            for group in native.kv_cache_groups
-            for name, spec in group.kv_cache_specs.items()
-        }
-        builder = AscendKVCacheConfigBuilder()
-        with patch.object(builder, "_get_native_groups", return_value=native.kv_cache_groups):
-            groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
-        projected = copy(native)
-        projected.kv_cache_groups = [replace(group, kv_cache_specs={}) for group in groups]
-        expected = _cp_layout_namespace(worker.vllm_config, plan, worker.grouped_block_size)
-        for view in (plan, native, projected):
-            self.assertEqual(get_dcp_pool_storage_formats(view), ("glm-kpool-dcp-sharded",))
-            self.assertEqual(_cp_layout_namespace(worker.vllm_config, view, worker.grouped_block_size), expected)
 
     @staticmethod
     def make_metadata(blocks, hashes, *, load=False, req_id=None):
@@ -514,7 +471,9 @@ class TestGLM53Store(unittest.TestCase):
             self.fill_caches(plan, caches, source, target, state_rank)
             if dcp_size > 1:
                 for name in plan.kv_cache_groups[0].layer_names:
-                    if name.endswith(".attn"):
+                    if name.endswith((".attn", ".indexer.k_cache")):
+                        # Both sharded caches need rank-unique payloads so a wrong
+                        # indexer shard cannot pass the round-trip assertion.
                         caches[name][0][source[0]] = 40 + worker.dcp_rank
             metadata = self.make_metadata(source, hashes)
             metadata.requests[0].is_last_chunk = True

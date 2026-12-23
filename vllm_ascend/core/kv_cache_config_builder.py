@@ -117,23 +117,6 @@ from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass
-class _DCPPoolKVCacheGroup(KVCacheGroup):
-    # Core projects kv_cache_specs onto each PP stage with dataclasses.replace.
-    # Preserve the global layout for matching reader and writer namespaces.
-    pool_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
-
-
-def _annotate_dcp_pool_groups(groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
-    return [
-        _DCPPoolKVCacheGroup(
-            **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
-            pool_specs=tuple(dict.fromkeys(group.kv_cache_specs.values())),
-        )
-        for group in groups
-    ]
-
-
-@dataclass
 class _DSparkKVCacheGroup(KVCacheGroup):
     # Keep global ownership when Core projects the group onto a PP rank.
     draft_prefix_only: bool = field(default=False, compare=False)
@@ -268,16 +251,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
-            elif (
-                getattr(vllm_config, "kv_transfer_config", None) is not None
-                and any(
-                    isinstance(getattr(layer.spec, "dcp_pool_storage_format", None), str)
-                    for layer in kv_cache_spec.values()
-                )
-                and vllm_config.parallel_config.pipeline_parallel_size > 1
-                and vllm_config.parallel_config.decode_context_parallel_size > 1
-            ):
-                groups = _annotate_dcp_pool_groups(groups)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
