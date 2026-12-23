@@ -238,7 +238,7 @@ def _warmup_token_budget(
     *,
     speculative: bool = False,
 ) -> int:
-    """Return a tiered V2 token budget, or zero to skip synthetic forwards."""
+    """Scale the feasible V2 request count by free memory, or return zero to skip warmup."""
     # An empty speculative batch still indexes request 0 in the decode step.
     num_reqs = min(max_num_seqs, max_num_tokens // tokens_per_req)
     if num_reqs == 0 or free_bytes <= 0:
@@ -249,13 +249,12 @@ def _warmup_token_budget(
     # Short synthetic prompts often hit the sequence limit first. Scaling the
     # token budget alone can leave the entire batch unchanged (e.g. 256 x 5
     # tokens still fit after reducing an 8192-token budget to 2852).
-    # The mixed draft/no-draft step needs two requests. Never exceed the
-    # original limits when only one synthetic prompt fits.
+    # Apply the original free-memory ratio to complete requests. Round down
+    # once, using bytes to keep the result exact near a request boundary.
+    scaled_reqs = num_reqs * free_bytes // headroom
+    # The mixed draft/no-draft step needs two requests when both fit.
     min_reqs = min(2, num_reqs) if speculative else 1
-    while free_bytes < headroom and num_reqs > min_reqs:
-        num_reqs = max(min_reqs, num_reqs // 2)
-        headroom //= 2
-    return num_reqs * tokens_per_req
+    return max(min_reqs, scaled_reqs) * tokens_per_req
 
 
 class NPUWorker(GPUWorker):
@@ -1242,7 +1241,7 @@ class NPUWorker(GPUWorker):
             scaled_max_num_tokens = 0
             if HAS_TRITON and supports_v2_triton_warmup is not None and supports_v2_triton_warmup():
                 # Synthetic forwards run collectives, so all ranks must pick
-                # the same tier (including the decision to skip warmup).
+                # the same request cap (including the decision to skip warmup).
                 free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
                 original_max_num_tokens = self.model_runner.max_num_tokens
                 # Match vLLM's _warmup_kernels prompt length and the extra

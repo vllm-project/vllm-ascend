@@ -538,7 +538,7 @@ class TestNPUWorkerV2(TestBase):
             patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
             patch("vllm_ascend.worker.worker.set_random_seed"),
-            patch.object(torch.npu, "mem_get_info", return_value=(5600 << 20, 64 << 30)),
+            patch.object(torch.npu, "mem_get_info") as mem_get_info,
             patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
@@ -560,14 +560,16 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
             mock_warmup_kernels.side_effect = record_batch
-            for max_tokens, max_seqs, query_len, expected in (
-                (8192, 256, 4, [(320, 64)]),  # short MTP3 prompts used to admit all 256
-                (8192, 3, 4, [(10, 2)]),  # keep mixed speculative/non-speculative decode
-                (9, 3, 4, [(5, 1)]),  # only one complete prompt fits
-                (4, 1, 4, []),  # no prompt fits, so do not enter upstream warmup
-                (8192, 3, 1, [(2, 1)]),  # ordinary decode needs no speculative pair
+            for free_mib, max_tokens, max_seqs, query_len, expected in (
+                (5704, 8192, 256, 4, [(445, 89)]),  # short MTP3 prompts used to admit all 256
+                (5704, 8192, 3, 4, [(10, 2)]),  # keep mixed speculative/non-speculative decode
+                (5704, 9, 3, 4, [(5, 1)]),  # only one complete prompt fits
+                (5704, 4, 1, 4, []),  # no prompt fits
+                (5704, 8192, 3, 1, [(2, 1)]),  # ordinary decode needs no speculative pair
+                (0, 8192, 256, 4, []),  # no free memory across ranks
             ):
-                with self.subTest(max_tokens=max_tokens, max_seqs=max_seqs, query_len=query_len):
+                with self.subTest(free_mib=free_mib, max_tokens=max_tokens, max_seqs=max_seqs, query_len=query_len):
+                    mem_get_info.return_value = (free_mib << 20, 64 << 30)
                     runner = worker.model_runner
                     runner.max_num_tokens = max_tokens
                     runner.scheduler_config.max_num_seqs = max_seqs
