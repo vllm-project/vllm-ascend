@@ -2,7 +2,7 @@
 
 This document explains how the nightly and weekly CI system works and how to
 trigger nightly hardware CI tests against your own PR code on the supported
-Ascend CI platforms and resource pools (A2, A3, A3-560T, Atlas 300I Duo, and Ascend 950), without
+Ascend CI platforms and resource pools (A2, A3, A3-560T, Atlas 300I Duo, and 950PR&950DT products), without
 waiting for the scheduled nightly run. For how CI works in general, see
 [How CI works](./ci.md).
 
@@ -129,7 +129,7 @@ Post one of the following comments in the PR to specify which tests to run:
 
 | Comment | Effect |
 |---------|--------|
-| `/ci nightly all` | Run the regular nightly matrices on A2, A3, Atlas 300I Duo, and Ascend 950. A3-560T is separate. |
+| `/ci nightly all` | Run the regular nightly matrices on A2, A3, Atlas 300I Duo, and 950PR&950DT products. A3-560T is separate. |
 | `/ci nightly all --a3-560t` | Run all A3-560T nightly tests |
 | `/ci nightly test1 test2 ...` | Run only the **named** tests |
 | `/ci nightly <tests> --a3-560t` | Run only the named A3-560T tests |
@@ -197,7 +197,7 @@ runs are dispatched, the bot replies to your comment with the workflow run links
 
 ### Examples
 
-Run the regular nightly matrices on A2, A3, Atlas 300I Duo, and Ascend 950:
+Run the regular nightly matrices on A2, A3, Atlas 300I Duo, and 950PR&950DT products:
 
 ```text
 /ci nightly all
@@ -485,7 +485,7 @@ with `skip_base=true` after publishing the runtime images.
 controls the timing. The workflow runs its regular test selection separately
 from the nightly subset, so filtering the subset does not limit the entire run.
 
-The `daily-select-tests` job resolves names for A2, A3, A3-560T, and Ascend 950.
+The `daily-select-tests` job resolves names for A2, A3, A3-560T, and 950PR&950DT products.
 The `daily_test_cases` input determines how it selects cases.
 
 - **Empty input** uses `.github/workflows/configs/daily_config.yaml` or the
@@ -581,7 +581,7 @@ Ubuntu and openEuler files. There is no CANN version input to the dispatch.
 
 Check `Dockerfile.310p` or `Dockerfile.310p.openEuler` and the shared package
 requirements separately. The Dockerfiles for Atlas 300I Duo omit the chip-specific FLA
-installation used on A2, A3, and Ascend 950. Check the installed versions of
+installation used in the other runtime images. Check the installed versions of
 `memcache-hybrid` and `memfabric-hybrid` in the snapshot before diagnosing a
 missing shared dependency.
 
@@ -639,8 +639,9 @@ docker run --rm --entrypoint cat "$image" /usr/share/vllm-ascend/build-info.json
 ```
 
 The snapshot includes CANN, PyTorch, TorchNPU (`framework_pt_adapter`), vLLM,
-vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. A2,
-A3, and Ascend 950 images also report the `flash_attn_npu` version. vLLM and vLLM
+vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. The
+snapshot also reports the `flash_attn_npu` version for all platforms except
+Atlas 300I Duo. vLLM and vLLM
 Ascend include their source commit SHA alongside the installed version.
 Nightly images include the same fields for AISBench. Each architecture reports
 its own installed versions. Individual fields show their values directly,
