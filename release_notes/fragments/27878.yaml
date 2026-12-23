@@ -1,7 +1,0 @@
-pr: 27878
-entries:
-  - category: documentation
-    text: >-
-      The DeepSeek-V4-Pro recipe now offers an A3 W4A8 preset for disaggregated
-      serving with two Prefill hosts and two Decode hosts. Select A3 W4A8 0813 PD
-      to generate the worker and Ascend Router commands.
