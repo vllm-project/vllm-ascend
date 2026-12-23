@@ -53,11 +53,36 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets as runtime_prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
+from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import TreeCommitAddressCache, TreeRecoverPool
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
+
+
+@pytest.mark.parametrize("step", ["profile", "prefill", "chain"])
+def test_tree_forward_delegates_before_non_tree_side_effects(monkeypatch, step):
+    layer = SimpleNamespace(
+        prefix="gdn", vllm_config=SimpleNamespace(additional_config={}), _ascend_internal_checkpoint_enabled=True
+    )
+    backend = Mock()
+    forward = Mock()
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "get_attn_backend", backend)
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_forward_core", forward)
+    assert gdn_tree.AscendGdnTreeAttention.get_attn_backend(layer) is backend.return_value
+    backend.assert_called_once_with(layer)
+
+    metadata = SimpleNamespace(num_spec_decodes=int(step == "chain"), spec_decode_metadata=SimpleNamespace())
+    context = SimpleNamespace(attn_metadata=None if step == "profile" else {"gdn": metadata})
+    monkeypatch.setattr(gdn_tree, "get_forward_context", lambda: context)
+    for hook in ("ensure_gdn_checkpoint_workspace", "wait_for_kv_layer_from_connector"):
+        monkeypatch.setattr(gdn_tree, hook, Mock(side_effect=AssertionError(f"duplicate tree hook {hook}")))
+    x = torch.empty(1)
+    assert gdn_tree.AscendGdnTreeAttention._forward_core(layer, x, x, x, x) is forward.return_value
+    forward.assert_called_once()
+    assert forward.call_args.kwargs["core_attn_out"] is x
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_tree_snapshot_preallocation_uses_local_checkpoint_geometry(monkeypatch, tp_size):
+def test_tree_snapshot_preallocation_uses_local_checkpoint_geometry(tp_size):
     layer = SimpleNamespace(
         tp_size=tp_size,
         num_k_heads=4,
@@ -73,15 +98,88 @@ def test_tree_snapshot_preallocation_uses_local_checkpoint_geometry(monkeypatch,
     builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=3))
     builder.decode_cudagraph_max_bs = 48
     builder.tree_recoverssm = True
-    allocate = Mock()
-    monkeypatch.setattr(gdn_tree, "get_tree_snapshot_state", allocate)
-    monkeypatch.setattr(gdn_tree, "RECOVERSSM_SNAPSHOT", True)
     builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=16)
-    allocate.assert_called_once_with(3, 8 // tp_size, 32, 16, torch.device("cpu"))
+    pool = TreeRecoverPool()
+    builder.bind_tree_recover_workspace(pool, ["a"])
+    workspace = builder.tree_recover_workspace
+    assert workspace.snapshots.shape == (3, 8, 8 // tp_size, 32, 16)
+    assert workspace.chain.shape == (3, 8 // tp_size, 1, 16)
+    replay = workspace.replays["a"]
+    assert replay.shape == (3, 8 // tp_size, 16, 49)
 
-    monkeypatch.setattr(gdn_tree, "RECOVERSSM_SNAPSHOT", False)
-    builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=16)
-    allocate.assert_called_once()
+    builder.bind_tree_recover_workspace(pool, ["a", "b"])
+    assert builder.tree_recover_workspace is workspace
+    assert workspace.replays["a"] is replay
+    assert workspace.replays["b"].data_ptr() != replay.data_ptr()
+    builder.bind_tree_recover_workspace(TreeRecoverPool(), ["a"])
+    assert builder.tree_recover_workspace.snapshots.data_ptr() != workspace.snapshots.data_ptr()
+
+
+def test_tree_step_shares_only_current_batch(monkeypatch):
+    step = GDNTreeStep()
+    starts = torch.tensor([0, 3, 7])
+    drafts = torch.tensor([-1, 3])
+    split = gdn_tree._get_shared_spec_setup(starts, drafts, 2, step)
+    assert split["spec_indices_np"].tolist() == [1]
+    assert gdn_tree._get_shared_spec_setup(starts, drafts, 2, step) is split
+    drafts.copy_(torch.tensor([2, -1]))
+    next_step = GDNTreeStep()
+    assert gdn_tree._get_shared_spec_setup(starts, drafts, 2, next_step)["spec_indices_np"].tolist() == [0]
+
+    def launch(parents, order, branches, *args, **kwargs):
+        order.copy_(parents[: len(order)])
+        branches.fill_(7)
+
+    kernel = Mock()
+    kernel.__getitem__ = Mock(return_value=Mock(side_effect=launch))
+    monkeypatch.setattr(gdn_tree, "_tree_visit_order_kernel", kernel)
+    builders = []
+    for _ in range(2):
+        builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
+        builder.tree_recoverssm = True
+        builder.decode_cudagraph_max_bs = 2
+        builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=2))
+        builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=4)
+        builders.append(builder)
+    first, second = builders
+    first.tree_recover_buffers.parent_slots.fill_(3)
+    first._refresh_tree_visit_order(2, step)
+    assert second._refresh_tree_visit_order(2, step).tolist() == [[3] * 4] * 2
+    assert second.tree_recover_buffers.branch_index.tolist() == [[7] * 4] * 2
+    assert kernel.__getitem__.call_count == 1
+    second.tree_recover_buffers.parent_slots.fill_(1)
+    assert second._refresh_tree_visit_order(2, next_step).tolist() == [[1] * 4] * 2
+    assert kernel.__getitem__.call_count == 2
+
+
+def test_tree_commit_addresses_refresh_on_layer_or_storage_change():
+    cache = TreeCommitAddressCache()
+    base = torch.empty(8, 4)
+    checkpoints = [base[:4], base[4:]]
+    replays, pages, roots, masks = [[torch.empty(2, 4) for _ in range(2)] for _ in range(4)]
+    names = ["a", "b"]
+    groups = [0, 1]
+
+    def tables():
+        return cache.get(names, checkpoints, replays, groups, list(zip(pages, roots, masks)))
+
+    initial = tables()
+    pages[0] = pages[0][:1]
+    assert tables() is initial
+    assert initial["state_base_addrs"].tolist() == [t.data_ptr() for t in checkpoints]
+    roots[1] = torch.empty_like(roots[1])
+    rebound = tables()
+    assert rebound is not initial
+    assert rebound["root_index_base_addrs"].tolist() == [t.data_ptr() for t in roots]
+    checkpoints[0] = base[::2]
+    strided = tables()
+    assert strided is not rebound
+    assert strided["state_block_strides"].tolist() == [8, 4]
+    groups[1] = 0
+    shared = tables()
+    assert shared["state_page_base_addrs"].tolist() == [pages[0].data_ptr()] * 2
+    names.reverse()
+    assert tables() is not shared
 
 
 def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):

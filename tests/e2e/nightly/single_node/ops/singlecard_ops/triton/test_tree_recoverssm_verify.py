@@ -10,7 +10,7 @@ Three checks for MegaTree with ``use_replayssm`` enabled:
    destination checkpoint page, with the memory footprint of records instead
    of per-node full state pages;
 3. the GDN metadata builder routes the flag (``tree_recoverssm`` tables,
-   local parent slots, accepted-cursor root pages, committer list) without
+   local parent slots, accepted-cursor root pages, per-layer replay storage) without
    touching the baseline verify plan, and BS1 tree replay reuses the
    graph-stable ``[base, length]`` view instead of issuing a device copy.
 """
@@ -27,9 +27,11 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+    TreeCommitAddressCache,
+    TreeRecoverPool,
+    TreeRecoverWorkspace,
     _int64_address_table,
     build_tree_visit_order,
-    get_tree_snapshot_state,
     tree_recoverssm_commit,
     tree_recoverssm_verify,
     verify_block_v,
@@ -143,6 +145,47 @@ def _commit_single_layer(pool, replay_cache, state_pages, roots, path_node_ids, 
         tree_row_base_addrs=_int64_address_table([tree_rows]),
     )
     torch.npu.synchronize()
+
+
+@pytest.mark.e2e_coverage(
+    arch="mamba_ssm", feature="spec_decode", parallel="", deploy="", hardware="A2", quantization="BF16"
+)
+def test_recoverssm_model_commit_preserves_each_layers_records():
+    device = torch.device("npu")
+    workspace = TreeRecoverPool().reserve(["a", "b"], 1, 3, (1, 32, 16), device)
+    state = AscendTreeMambaHybridModelState.__new__(AscendTreeMambaHybridModelState)
+    state._tree_commit_addresses = TreeCommitAddressCache()
+    layers = {}
+    state.attn_metadata = {}
+    for i, name in enumerate(("a", "b")):
+        checkpoint = torch.zeros(5, 1, 32, 16, device=device)
+        checkpoint[i].fill_(i + 1)
+        layers[name] = SimpleNamespace(kv_cache=(None, checkpoint))
+        spec = SimpleNamespace(
+            tree_recoverssm=True,
+            tree_recover_workspace=workspace,
+            tree_state_pages=torch.tensor([[2, 1, 3 + i]], dtype=torch.int32, device=device),
+            tree_root_state_indices=torch.tensor([i], dtype=torch.int32, device=device),
+            tree_row_mask=torch.ones(1, dtype=torch.bool, device=device),
+        )
+        state.attn_metadata[name] = SimpleNamespace(spec_decode_metadata=spec)
+        # Unit decay and unit key. Only the root and the second child are accepted.
+        replay = workspace.replays[name].fill_(1)
+        replay[:, :, 0, :32].fill_(i + 1)
+        replay[:, :, 1, :32].fill_(99)
+        replay[:, :, 2, :32].fill_(i + 2)
+
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    acceptance = SimpleNamespace(
+        path_node_ids=torch.tensor([[2, 0]], dtype=torch.int32, device=device),
+        num_sampled=torch.tensor([2], dtype=torch.int32, device=device),
+    )
+    state.commit_tree_recoverssm(acceptance)
+    for i, name in enumerate(("a", "b")):
+        expected = torch.zeros(5, 1, 32, 16)
+        expected[i].fill_(i + 1)
+        expected[3 + i].fill_(3 * i + 4)
+        torch.testing.assert_close(layers[name].kv_cache[1].cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.e2e_coverage(
@@ -453,7 +496,7 @@ def test_recoverssm_chain_dfs_visit_order_matches_reference():
     """The chain-first (preorder DFS) visitation order preserves the records.
 
     ``build_tree_visit_order`` is the device-side producer behind the
-    builder's ``RECOVERSSM_VISIT_ORDER`` refresh: it must reproduce a host
+    builder's visit-order refresh: it must reproduce a host
     preorder DFS on arbitrary forests (including unreachable second roots
     and all-dead padded rows) and feed the verify kernel a permutation whose
     records stay in the same tolerance band as the slot-order scan.
@@ -579,6 +622,7 @@ def _make_builder(use_replayssm, device):
     )
     builder = AscendGdnTreeMetadataBuilder(cache_spec, ["gdn"], config, device)
 
+    builder.bind_tree_recover_workspace(TreeRecoverPool(), ["gdn"])
     # Provide the persistent buffers normally initialized by the full model runner.
     model_state = AscendTreeMambaHybridModelState.__new__(AscendTreeMambaHybridModelState)
     model_state.vllm_config = config
@@ -669,7 +713,8 @@ def test_recoverssm_flag_routes_metadata_and_keeps_baseline_plan():
     assert spec_on.tree_visit_order.cpu().tolist() == [[0, 1, 2, 3]] * 3
     assert spec_on.tree_row_mask.cpu().tolist() == [True, True, False]
     assert spec_on.tree_query_start_loc is metadata.spec_query_start_loc
-    assert spec_on.tree_recover_committers == []
+    assert spec_on.tree_recover_workspace is builder_on.tree_recover_workspace
+    assert set(spec_on.tree_recover_workspace.replays) == {"gdn"}
     # The baseline verify inputs are untouched: the same indexed plan presence
     # (None here: the tree is narrower than the chunking threshold) and the
     # packed init-state table keep the flag-off replay path selectable.
@@ -686,7 +731,7 @@ def test_recoverssm_flag_routes_metadata_and_keeps_baseline_plan():
     assert spec_off.tree_recoverssm is False
     assert spec_off.tree_state_pages is None
     assert spec_off.tree_visit_order is None
-    assert spec_off.tree_recover_committers is None
+    assert spec_off.tree_recover_workspace is None
     assert spec_off.verify_plan is None and spec_off.init_state_indices is not None
     assert spec_off.actual_seq_lengths.cpu().tolist() == [0, width, width, 0]
 
@@ -754,7 +799,7 @@ def test_recoverssm_branch_snapshots_bitwise_match_walks():
         roots = torch.arange(rows, dtype=torch.int32, device=device)
         query_start_loc = torch.arange(0, tokens + 1, slots, dtype=torch.int32, device=device)
         scratch = torch.zeros((rows, heads, dv // verify_block_v(dv), slots), dtype=torch.int32, device=device)
-        snapshots = get_tree_snapshot_state(rows, heads, dv, dk, device)
+        snapshots = TreeRecoverWorkspace(rows, slots, heads, dv, dk, device).snapshots
         q = torch.randn(tokens, heads, dk, device=device).to(torch.bfloat16)
         k = torch.randn_like(q)
         v = torch.randn(tokens, heads, dv, device=device).to(torch.bfloat16)
@@ -845,7 +890,7 @@ def test_recoverssm_ragged_rows_skip_dead_tail_records():
     pool = torch.randn(rows + 4, hv, dv, dk, device=device)
     v_tiles = (dv + verify_block_v(dv) - 1) // verify_block_v(dv)
     chain_scratch = torch.zeros((rows, hv, v_tiles, slots), dtype=torch.int32, device=device)
-    snapshot = get_tree_snapshot_state(rows, hv, dv, dk, device)
+    snapshot = TreeRecoverWorkspace(rows, slots, hv, dv, dk, device).snapshots
 
     q = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
     k = (torch.randn(tokens, hk, dk, device=device) * scale).to(torch.bfloat16)

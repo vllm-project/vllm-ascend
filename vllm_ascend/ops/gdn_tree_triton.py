@@ -21,9 +21,6 @@ all entries inside active prefixes must contain valid token and page IDs.
 import torch
 from vllm.triton_utils import tl, triton
 
-# ---- Pre-bound fast dispatch cache ----
-_CK_CACHE = {}
-
 
 def _validate_inputs(
     query,
@@ -72,20 +69,6 @@ def _validate_inputs(
         assert token_indices.numel() >= T and out_indices.numel() >= T, (
             "the indirection tables must cover every token position of the call"
         )
-
-
-_raw_stream_fn = None
-
-
-def _raw_stream(device):
-    global _raw_stream_fn
-    if _raw_stream_fn is None:
-        try:
-            from torch_npu._C import _npu_getCurrentRawStreamNoWait as fn
-        except ImportError:
-            from torch_npu._C import _npu_getCurrentRawStream as fn
-        _raw_stream_fn = fn
-    return _raw_stream_fn(device)
 
 
 @triton.jit(do_not_specialize=["B"])
@@ -349,68 +332,17 @@ def npu_recurrent_gated_delta_rule_tree_triton(
         state.stride(0),
         NV // NK,
     )
-    spec_key = (
-        BLOCK_V,
-        BLOCK_K,
-        BLOCK_B,
-        has_g,
-        SYNC_RELOAD,
-        has_idx,
-        metadata_row_stride,
-        NK,
-        DK,
-        NV,
-        DV,
-        state.stride(0),
-        NV // NK,
-        query.dtype,
-        state.dtype,
-        beta.dtype,
-        actual_seq_lengths.dtype,
-        ssm_state_indices.dtype,
-        init_state_indices.dtype,
-        token_indices.dtype if has_idx else None,
-        out_indices.dtype if has_idx else None,
-        out.dtype,
-    )
-
-    ck = _CK_CACHE.get(spec_key)
-    if ck is None:
-        ck = recurrent_gated_delta_rule_tree_kernel.warmup(
-            *args,
-            grid=grid,
-            BLOCK_V=BLOCK_V,
-            BLOCK_K=BLOCK_K,
-            BLOCK_B=BLOCK_B,
-            HAS_G=has_g,
-            SYNC_RELOAD=SYNC_RELOAD,
-            HAS_IDX=has_idx,
-            METADATA_ROW_STRIDE=metadata_row_stride,
-            B=B,
-        )
-        _CK_CACHE[spec_key] = ck
-
-    # triton-ascend's launcher stub uses the full signature (constexprs are placeholders)
-    device = torch.npu.current_device()
-    stream = _raw_stream(device)
-    ck.run(
-        grid[0],
-        grid[1],
-        grid[2],
-        stream,
-        ck.function,
-        ck.packed_metadata,
-        None,
-        None,
-        None,
+    # Triton's launcher owns specialization per device and resolves the
+    # current stream for every launch, including graph capture.
+    recurrent_gated_delta_rule_tree_kernel[grid](
         *args,
-        BLOCK_V,
-        BLOCK_K,
-        BLOCK_B,
-        has_g,
-        SYNC_RELOAD,
-        has_idx,
-        metadata_row_stride,
-        B,
+        BLOCK_V=BLOCK_V,
+        BLOCK_K=BLOCK_K,
+        BLOCK_B=BLOCK_B,
+        HAS_G=has_g,
+        SYNC_RELOAD=SYNC_RELOAD,
+        HAS_IDX=has_idx,
+        METADATA_ROW_STRIDE=metadata_row_stride,
+        B=B,
     )
     return out

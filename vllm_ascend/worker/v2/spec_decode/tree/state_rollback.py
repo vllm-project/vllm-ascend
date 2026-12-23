@@ -610,6 +610,14 @@ def compute_tree_verify_plan(
     )
 
 
+@dataclass
+class GDNTreeStep:
+    """Intermediate results shared only by GDN cache groups of one batch."""
+
+    spec_setups: dict[int, dict] = field(default_factory=dict)
+    visit_orders: dict[tuple[torch.device, int, int], tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class SharedGDNTreeMetadata:
     """Logical metadata for complete uniform verification rows, before physical page binding.
@@ -628,12 +636,8 @@ class SharedGDNTreeMetadata:
     # Which rows carry a live draft tree (``num_nodes > 0``); linear rows keep
     # the chain convention and must not feed the RecoverSSM commit kernels.
     row_mask: torch.Tensor | None = field(default=None, repr=False, compare=False)
-    # Monotonic creation stamp: every cache group's builder refreshes the
-    # same tree each step, so they use this stamp to dedupe the shared
-    # visit-order computation down to one kernel launch (followers copy).
-    seq: int = field(default=0, compare=False)
+    step: GDNTreeStep = field(default_factory=GDNTreeStep, repr=False, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
-    _creation_seq = 0
 
     @classmethod
     def create(
@@ -653,7 +657,6 @@ class SharedGDNTreeMetadata:
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
-        cls._creation_seq += 1
         rows = parents.shape[0]
         if depths.shape != parents.shape:
             raise ValueError("TreeLayout depths must have the same shape as parents.")
@@ -691,7 +694,6 @@ class SharedGDNTreeMetadata:
                 request_id=request_id,
                 page_batch=page_batch,
                 row_mask=num_nodes > 0 if with_row_mask else None,
-                seq=cls._creation_seq,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
@@ -703,7 +705,6 @@ class SharedGDNTreeMetadata:
             conv_width=conv_width,
             request_id=request_id,
             row_mask=num_nodes > 0 if with_row_mask else None,
-            seq=cls._creation_seq,
             init_state_columns=init_state_columns,
             conv_window_rows=compute_tree_conv_rows(
                 parents,

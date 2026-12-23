@@ -32,10 +32,10 @@ bonus token is not an additional recurrent record. Pass that count as
 
 from __future__ import annotations
 
-import os
-
 import torch
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.mamba.gdn_tree_qkv import TREE_QK_NORM_EPS
 
 
 def verify_block_v(dv: int) -> int:
@@ -47,14 +47,8 @@ def verify_block_v(dv: int) -> int:
     return bv
 
 
-# Branch-point snapshots: a slot with >=2 live children stores its
-# post-recurrence state at first visit; later jumps reload it.  Overflow
-# keeps -1 (walk); RECOVERSSM_SNAPSHOT=0 disables snapshots.
-RECOVERSSM_SNAPSHOT = os.getenv("RECOVERSSM_SNAPSHOT", "1") not in ("0", "false", "")
-
-
-# Compact branch-point capacity per tree row (the snapshot pool's B); large
-# enough to cover production trees, with overflow falling back to walks.
+# A slot with multiple children keeps a post-recurrence snapshot. Branches
+# beyond this per-row cap fall back to an ancestor walk.
 SNAPSHOT_BRANCHES = 8
 
 
@@ -63,21 +57,41 @@ def tree_snapshot_branches() -> int:
     return SNAPSHOT_BRANCHES
 
 
-# One snapshot pool per (device, geometry), pre-sized to the builder's row
-# capacity (graph-stable like the replay cache).  Each launch fully consumes
-# what it writes, so all GDN layers share one pool.
-_TREE_SNAPSHOT_STATE: dict = {}
+class TreeRecoverWorkspace:
+    """Graph-stable buffers for one runner, device and local checkpoint layout.
+
+    GDN layers run serially on the model stream. A verify launch consumes its
+    own scratch and snapshots, but every layer's records must survive until
+    the single commit launch after sampling.
+    """
+
+    def __init__(self, rows: int, slots: int, hv: int, dv: int, dk: int, device: torch.device):
+        self.snapshots = torch.empty((rows, SNAPSHOT_BRANCHES, hv, dv, dk), dtype=torch.float32, device=device)
+        self.chain = torch.empty((rows, hv, dv // verify_block_v(dv), slots), dtype=torch.int32, device=device)
+        self._replay_shape = (rows, hv, slots, dv + dk + 1)
+        self.replays: dict[str, torch.Tensor] = {}
+
+    def reserve_layers(self, layer_names: list[str]) -> None:
+        for name in layer_names:
+            if name not in self.replays:
+                self.replays[name] = self.snapshots.new_empty(self._replay_shape)
 
 
-def get_tree_snapshot_state(rows: int, hv: int, dv: int, dk: int, device: torch.device) -> torch.Tensor:
-    """Return the shared ``[rows, B, HV, V, K]`` FP32 snapshot pool view."""
-    branches = tree_snapshot_branches()
-    key = (device.index, branches, hv, dv, dk)
-    buffer = _TREE_SNAPSHOT_STATE.get(key)
-    if buffer is None or buffer.shape[0] < rows:
-        buffer = torch.zeros((rows, branches, hv, dv, dk), dtype=torch.float32, device=device)
-        _TREE_SNAPSHOT_STATE[key] = buffer
-    return buffer[:rows]
+class TreeRecoverPool:
+    """Reserve once before capture. Never resize buffers referenced by a graph."""
+
+    def __init__(self) -> None:
+        self._workspaces: dict[tuple, TreeRecoverWorkspace] = {}
+
+    def reserve(
+        self, layer_names: list[str], rows: int, slots: int, shape: tuple[int, int, int], device: torch.device
+    ) -> TreeRecoverWorkspace:
+        key = (device, rows, slots, *shape)
+        if key not in self._workspaces:
+            self._workspaces[key] = TreeRecoverWorkspace(rows, slots, *shape, device)
+        workspace = self._workspaces[key]
+        workspace.reserve_layers(layer_names)
+        return workspace
 
 
 @triton.jit
@@ -132,6 +146,7 @@ def _tree_recover_verify_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
+    NORM_EPS: tl.constexpr,
     HAS_ORDER: tl.constexpr,
     HAS_SNAP: tl.constexpr,
 ):
@@ -347,8 +362,8 @@ def _tree_recover_verify_kernel(
         if USE_QK_L2NORM:
             # Round to the input (BF16) dtype like l2norm_fwd: FP32 values
             # here change sibling logits and lower tree acceptance.
-            q = (q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6)).to(q_ptr.dtype.element_ty).to(tl.float32)
-            k = (k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)).to(k_ptr.dtype.element_ty).to(tl.float32)
+            q = (q * tl.rsqrt(tl.sum(q * q, axis=0) + NORM_EPS)).to(q_ptr.dtype.element_ty).to(tl.float32)
+            k = (k * tl.rsqrt(tl.sum(k * k, axis=0) + NORM_EPS)).to(k_ptr.dtype.element_ty).to(tl.float32)
         # Consume the fused gating outputs (FP32 g, BF16 beta) exactly as
         # the baseline does; in-kernel softplus/sigmoid rounds differently.
         decay = tl.exp(
@@ -451,7 +466,7 @@ def _tree_recover_commit_kernel(
     """Compose records on the accepted path and write every layer's page.
 
     One launch folds all GDN layers: the checkpoint pages and replay records
-    live in per-layer buffers owned by the KV cache and the attention layers,
+    live in per-layer buffers owned by the KV cache and the model runner,
     so their base addresses (and the padded checkpoint block strides) are
     gathered per layer from int64 tables instead of requiring a stacked copy.
     Explicit one-dimensional indexing keeps request rows outermost across
@@ -679,6 +694,7 @@ def tree_recoverssm_verify(
         BK=triton.next_power_of_2(dk),
         BV=block_v,
         USE_QK_L2NORM=use_qk_l2norm_in_kernel,
+        NORM_EPS=TREE_QK_NORM_EPS,
         HAS_ORDER=has_order,
         HAS_SNAP=has_snap,
         num_warps=4,
@@ -690,7 +706,7 @@ def _int64_address_table(tensors: list[torch.Tensor], stride0: bool = False) -> 
     """Pack per-layer base addresses (or block strides) into an int64 table.
 
     The checkpoint pages and replay records live in per-layer buffers owned by
-    the KV cache and the attention layers respectively, so a single commit
+    the KV cache and the runner respectively, so a single commit
     launch gathers their addresses from these tables instead of stacking them
     (which would copy every layer's state every step).
     """
@@ -699,6 +715,47 @@ def _int64_address_table(tensors: list[torch.Tensor], stride0: bool = False) -> 
     device = tensors[0].device
     values = [t.stride(0) if stride0 else t.data_ptr() for t in tensors]
     return torch.tensor(values, dtype=torch.int64, device=device)
+
+
+class TreeCommitAddressCache:
+    """Keep the last commit's device tables while all source addresses remain valid."""
+
+    def __init__(self) -> None:
+        self._key: tuple | None = None
+        self._tables: dict[str, torch.Tensor] = {}
+
+    def get(
+        self,
+        layer_names: list[str],
+        checkpoints: list[torch.Tensor],
+        replays: list[torch.Tensor],
+        group_indices: list[int],
+        group_tables: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> dict[str, torch.Tensor]:
+        # Views can change size across graph batches without changing addresses.
+        # Reading device, pointer and strides only inspects host metadata.
+        key = (
+            tuple(layer_names),
+            tuple(group_indices),
+            tuple((t.device, t.data_ptr(), t.stride()) for t in checkpoints),
+            tuple((t.device, t.data_ptr(), t.stride()) for t in replays),
+            tuple((t.device, t.data_ptr(), t.stride()) for group in group_tables for t in group),
+        )
+        if key != self._key:
+            # Expand shared group metadata only when rebuilding the device tables.
+            pages = [group_tables[i][0] for i in group_indices]
+            roots = [group_tables[i][1] for i in group_indices]
+            masks = [group_tables[i][2] for i in group_indices]
+            self._tables = {
+                "state_base_addrs": _int64_address_table(checkpoints),
+                "state_block_strides": _int64_address_table(checkpoints, stride0=True),
+                "replay_base_addrs": _int64_address_table(replays),
+                "state_page_base_addrs": _int64_address_table(pages),
+                "root_index_base_addrs": _int64_address_table(roots),
+                "tree_row_base_addrs": _int64_address_table(masks),
+            }
+            self._key = key
+        return self._tables
 
 
 def tree_recoverssm_commit(
@@ -805,10 +862,6 @@ def tree_recoverssm_commit(
 #   loads in static loops and touches memory only O(S) times;
 # * slots unreachable from the root (second roots in padded tables) are
 #   appended at the tail, where the verify kernel's live mask ignores them.
-# Single read shared by producer (builder) and consumer (verify), so
-# the two can never disagree; "0" falls back to slot order.
-
-RECOVERSSM_VISIT_ORDER = os.getenv("RECOVERSSM_VISIT_ORDER", "1") not in ("0", "false", "")
 
 
 @triton.jit

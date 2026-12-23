@@ -58,6 +58,9 @@ examples and links together.
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
 | [mamba/graph_state.py](mamba/graph_state.py) | `attention/gdn_attn_builder.py` | [graph_state.md](docs/graph_state.md) |
 | [spec_decode/entropy_verify.py](spec_decode/entropy_verify.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [entropy_verify.md](docs/entropy_verify.md) |
+| [spec_decode/tree/input_prep.py](spec_decode/tree/input_prep.py) | `worker/v2/tree_spec_manager.py` | [Input preparation and masks](docs/mega_tree_operator_references.md#input-preparation-and-masks) |
+| [spec_decode/tree/mega_tree.py](spec_decode/tree/mega_tree.py) | `worker/v2/spec_decode/tree/speculator.py` | [DFlash2 tree construction](docs/mega_tree_operator_references.md#dflash2-tree-construction) |
+| [spec_decode/tree/tree_commit.py](spec_decode/tree/tree_commit.py) | `worker/v2/tree_spec_manager.py` | [Acceptance and compaction](docs/mega_tree_operator_references.md#acceptance-and-compaction) |
 
 ## Shared runner support
 
@@ -160,6 +163,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [lora_shrink.py](lora_shrink.py) | [LoRA BGMV and SGMV Shrink](docs/lora_shrink.md) |
 | [mamba/causal_conv1d.py](mamba/causal_conv1d.py) | Model state/attention |
 | [mamba/compact_conv_state.py](mamba/compact_conv_state.py) | [RecoverSSM convolution compaction](docs/compact_conv_state.md) |
+| [mamba/gdn_tree_qkv.py](mamba/gdn_tree_qkv.py) | [Tree QKV preparation](docs/mega_tree_operator_references.md#tree-qkv-preparation) |
 | [mamba/lightning_attn.py](mamba/lightning_attn.py) | Model state/attention |
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
@@ -201,6 +205,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [sparse_index_remap.py](sparse_index_remap.py) | Model/attention primitive or shared utility |
 | [spec_decode/dflash2_grouped_conv.py](spec_decode/dflash2_grouped_conv.py) | [Causal grouped convolution for Qwen DFlash2](docs/dflash2_grouped_conv.md) |
 | [spec_decode/dspark_swa_indices.py](spec_decode/dspark_swa_indices.py) | Model attention indices |
+| [spec_decode/tree/recover_ssm.py](spec_decode/tree/recover_ssm.py) | [RecoverSSM verification and commit](docs/mega_tree_operator_references.md#recoverssm-verification-and-commit) |
+| [spec_decode/tree/tree_conv.py](spec_decode/tree/tree_conv.py) | [GDN convolution and state indices](docs/mega_tree_operator_references.md#gdn-convolution-and-state-indices) |
 | [step5/fused_add_rms_norm.py](step5/fused_add_rms_norm.py) | Fused optional FP32 residual add, RMSNorm, and BF16 output cast. [Operator documentation](docs/fused_add_rms_norm_cast.md) |
 | [step5/fused_qknorm_rope.py](step5/fused_qknorm_rope.py) | Step5 fused QK RMSNorm + NeoX RoPE with V passthrough. [Operator documentation](docs/step5_fused_qknorm_rope.md) |
 | [step5/gated_scale.py](step5/gated_scale.py) | Step5 head-wise attention gate: sigmoid + broadcast multiply fused on the caller's offset-0 gate base. [Operator documentation](docs/step5_gated_scale.md) |

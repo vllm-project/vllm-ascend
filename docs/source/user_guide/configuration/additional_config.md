@@ -73,6 +73,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `tree_spec_config`                  | dict | Omitted | Enables [DFlash2 MegaTree](#dflash2-megatree) with a per-request draft node budget. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -587,8 +588,14 @@ draft model on Model Runner V2. It scores transitions across 64 candidates at
 each of the 15 draft steps and uses a best-first search to fill the tree on
 device.
 
-To enable MegaTree, set `num_speculative_tokens` to 15 in the `dflash`
-speculative configuration and add the following to `additional_config`.
+Use a draft checkpoint with contiguous rank-256 BF16 codebooks. Keep the
+pipeline and context parallel sizes at 1. Install a build of
+`flash_attn_npu_3` that provides `fa3_custom_mask`. MegaTree checks for this
+at startup because each node must attend only to the prefix and its ancestors.
+
+Set `method` to `"dflash"` and `num_speculative_tokens` to 15 in the
+speculative configuration. The following example sets the per-request
+budget in `additional_config`.
 
 ```json
 {
@@ -603,15 +610,17 @@ must be an object with an integer `budget` from 1 through 128. The optional
 `candidate_size` defaults to 64 and must be 64. A null value, an empty object,
 or an `enabled` field raises a configuration error.
 
-Enable RecoverSSM with `use_replayssm=True` offline or `--use-replayssm` on
-the CLI. With `tree_spec_config`, this enables tree RecoverSSM and requires
-synchronous scheduling. Omit `tree_spec_config` for chain RecoverSSM.
-
 The budget counts non-root nodes per request. With budget 32, the target
 verifies up to 33 rows per request and the draft runs 16 query rows.
 Asynchronous scheduling reserves space for every proposed tree node.
 
-MegaTree uses greedy verification and a draft checkpoint with contiguous
-rank-256 BF16 codebooks. Keep the pipeline and context parallel sizes at 1.
-Install a build of `flash_attn_npu_3` that provides `fa3_custom_mask`. MegaTree
-checks this at startup because target verification must hide sibling branches.
+MegaTree supports greedy decoding (`temperature=0`) and temperature sampling.
+For a positive temperature, set `top_k` to 0 or -1, `top_p` to 1 and `min_p`
+to 0. The verifier follows the branch matching each target token. Output
+logprobs, logit processors, structured outputs and sampling penalties are
+unsupported.
+
+Tree RecoverSSM requires synchronous scheduling and deterministic state
+rounding. On the CLI, use `--use-replayssm --no-async-scheduling`. Offline,
+pass `use_replayssm=True, async_scheduling=False` to `LLM`. Omit
+`tree_spec_config` to use chain RecoverSSM with the same switch.

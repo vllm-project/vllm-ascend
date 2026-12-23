@@ -9,11 +9,18 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
+from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
+from vllm_ascend.ops.triton.mamba.gdn_tree_qkv import prepare_tree_qkv
 from vllm_ascend.ops.triton.spec_decode.tree import tree_conv
-from vllm_ascend.ops.triton.spec_decode.tree.input_prep import fill_tree_attention_mask_triton
-from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_tree_from_sorted_child_scores
+from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
+    fill_tree_attention_mask_triton,
+    prepare_tree_decode_inputs,
+    prepare_tree_spec_pos_seq_lens,
+)
+from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree, build_tree_from_sorted_child_scores
+from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import update_tree_acceptance_history_, verify_tree_greedy
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import (
     GDNTreePageBatch,
     GDNTreePagePointers,
@@ -21,6 +28,13 @@ from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import (
 )
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
 from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
+
+
+def _i32(values):
+    return torch.tensor(values, dtype=torch.int32, device="npu")
+
+
+# Input preparation and attention masks
 
 
 @pytest.mark.parametrize(("width", "causal"), [(3, False), (5, False), (67, True)])
@@ -39,6 +53,79 @@ def test_mask_with_prefix_and_truncated_siblings(width, causal):
             expected[row, 0, :, : root + 1] = 0
             expected[row, 0, 1:, root + 1 : root + width] = ~visibility[: width - 1, : width - 1]
     torch.testing.assert_close(mask.cpu(), expected)
+
+
+@pytest.mark.parametrize("sampled", [0, 1])
+def test_decode_inputs_with_reordered_requests_and_short_logits(sampled):
+    mapping = torch.tensor([2, 0], dtype=torch.int64, device="npu")
+    positions = torch.full((10,), -1, dtype=torch.int64, device="npu")
+    kv_positions = torch.full_like(positions, -1)
+    seq_lens = _i32([-1] * 4)
+    inputs = _i32([-1] * 10)
+    drafts = _i32([[10, 11, 12, 13, 14], [-1] * 5, [30, 31, 32, 33, 34]])
+    # Row 2 has two pairs of siblings. Row 0 only requests its last two logits.
+    depths = _i32([[1, 1, 2, 2, 3], [-1] * 5, [1, 1, 2, 2, 3]])
+    expanded, local, logits = prepare_tree_decode_inputs(
+        mapping,
+        _i32([0, 5, 7]),
+        _i32([0, 5, 8]),
+        _i32([3, 0, 9]),
+        _i32([3, 0, 8]),
+        _i32([7, 8, 9]),
+        drafts,
+        depths,
+        positions,
+        kv_positions,
+        seq_lens,
+        inputs,
+        total_num_logits=7,
+        num_new_sampled_tokens=sampled,
+        block_t=4,
+    )
+    assert positions.cpu().tolist() == [9, 10, 10, 11, 11, 3, 4, 4, -1, -1]
+    assert kv_positions.cpu().tolist() == [9, 10, 11, 12, 13, 3, 4, 5, -1, -1]
+    assert seq_lens.cpu().tolist() == [14, 6, 0, 0]
+    assert expanded.cpu().tolist() == [2] * 5 + [0] * 2
+    assert local.cpu().tolist() == [0, 1, 2, 3, 4, 0, 1]
+    assert logits.cpu().tolist() == [0, 1, 2, 3, 4, 6, 7]
+    first = [9, 30, 31, 32, 33] if sampled else [30, 31, 32, 33, 34]
+    second = [7, 10] if sampled else [10, 11]
+    assert inputs.cpu().tolist() == first + [-1] + second + [-1, -1]
+
+
+def test_mixed_prefill_tree_positions_and_graph_padding():
+    pos = torch.full((9,), -1, dtype=torch.int64, device="npu")
+    kv = torch.full_like(pos, -1)
+    lengths = _i32([-1] * 5)
+    prepare_tree_spec_pos_seq_lens(
+        torch.tensor([1, 2, 0], dtype=torch.int64, device="npu"),
+        _i32([0, 3, 7, 8]),
+        torch.tensor([True, False, False], dtype=torch.bool, device="npu"),
+        _i32([2, 5, 10]),
+        _i32([[1, 2, 3], [1, 1, 1], [1, 1, 2]]),
+        pos,
+        kv,
+        lengths,
+    )
+    # Linear prompt, branching decode, root-only decode, then untouched padding.
+    assert pos.cpu().tolist() == [5, 6, 7, 10, 11, 11, 12, 2, -1]
+    assert kv.cpu().tolist() == [5, 6, 7, 10, 11, 12, 13, 2, -1]
+    assert lengths.cpu().tolist() == [8, 14, 3, 0, 0]
+
+
+# DFlash2 tree construction
+
+
+def _empty_layout(rows, budget):
+    return TreeLayout(
+        tokens=torch.empty((rows, budget), dtype=torch.int32, device="npu"),
+        depths=torch.empty((rows, budget), dtype=torch.int32, device="npu"),
+        parents=torch.empty((rows, budget), dtype=torch.int32, device="npu"),
+        num_nodes=torch.empty(rows, dtype=torch.int32, device="npu"),
+        visibility=torch.empty((rows, budget, budget), dtype=torch.bool, device="npu"),
+        first_child=torch.empty((rows, budget + 1), dtype=torch.int32, device="npu"),
+        next_sibling=torch.empty((rows, budget + 1), dtype=torch.int32, device="npu"),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -87,19 +174,17 @@ def _reference_tree(ids, scores, slots, budget, child_count):
     return tokens, depths, parents, visibility, first, sibling
 
 
+def _assert_tree_row(layout, row, expected):
+    fields = (layout.tokens, layout.depths, layout.parents, layout.visibility, layout.first_child, layout.next_sibling)
+    for actual, reference in zip(fields, expected, strict=True):
+        torch.testing.assert_close(actual[row].cpu(), torch.as_tensor(reference, dtype=actual.dtype), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("budget", range(1, 129))
 def test_best_first_tree_matches_heap_reference(budget, sorted_candidates):
     ids, scores, slots, device_ids, device_scores, device_slots = sorted_candidates
     child_count = 32 if budget <= 32 else 64
-    layout = TreeLayout(
-        tokens=torch.empty((1, budget), dtype=torch.int32, device="npu"),
-        depths=torch.empty((1, budget), dtype=torch.int32, device="npu"),
-        parents=torch.empty((1, budget), dtype=torch.int32, device="npu"),
-        num_nodes=torch.empty(1, dtype=torch.int32, device="npu"),
-        visibility=torch.empty((1, budget, budget), dtype=torch.bool, device="npu"),
-        first_child=torch.empty((1, budget + 1), dtype=torch.int32, device="npu"),
-        next_sibling=torch.empty((1, budget + 1), dtype=torch.int32, device="npu"),
-    )
+    layout = _empty_layout(1, budget)
     result = build_tree_from_sorted_child_scores(
         device_ids,
         device_scores[..., :child_count].contiguous(),
@@ -108,13 +193,44 @@ def test_best_first_tree_matches_heap_reference(budget, sorted_candidates):
     )
 
     expected = _reference_tree(ids, scores, slots, budget, child_count)
-    for actual, reference in zip(
-        (result.tokens, result.depths, result.parents, result.visibility, result.first_child, result.next_sibling),
-        expected,
-    ):
-        reference = torch.as_tensor(reference, dtype=actual.dtype)
-        torch.testing.assert_close(actual[0].cpu(), reference, rtol=0, atol=0)
+    _assert_tree_row(result, 0, expected)
     assert result.num_nodes.cpu().tolist() == [budget]
+
+
+@pytest.mark.parametrize("budget", [7, 33])
+def test_dflash2_transition_scores_and_expansion(budget):
+    batch, depth, candidates, rank, vocab = 2, 15, 64, 256, 256
+    rng = torch.Generator().manual_seed(23324)
+    ids = torch.stack([torch.randperm(vocab, generator=rng)[:candidates] for _ in range(batch * depth)])
+    ids = ids.int().view(batch, depth, candidates)
+    roots = torch.tensor([5, 143], dtype=torch.int32)
+    unary = torch.randn(batch, depth, candidates, generator=rng) * 2.0
+
+    # Small dyadic factors make the dot products exact before BF16 rounding.
+    def factors(*shape):
+        return (torch.randint(-2, 3, shape, generator=rng) / 4).bfloat16()
+
+    pred = factors(vocab, rank)
+    succ = factors(vocab, rank)
+    hidden = factors(batch, depth, rank)
+    layout = build_dflash2_tree(
+        ids.npu(), unary.npu(), hidden.npu(), roots.npu(), pred.npu(), succ.npu(), _empty_layout(batch, budget)
+    )
+    for row in range(batch):
+        # Independently gather the root or previous level's candidates. Score
+        # every edge on CPU, then expand the full sorted rows with a heap.
+        parent_ids = torch.cat([roots[row].expand(1, candidates), ids[row, :-1]])
+        left = pred[parent_ids.long()].float() * hidden[row, :, None, :].float()
+        right = succ[ids[row].long()].float()
+        correction = torch.einsum("dpr,dcr->dpc", left, right).bfloat16().float()
+        scores = (unary[row, :, None, :] + correction).log_softmax(-1)
+        values, slots = scores.sort(descending=True)
+        expected = _reference_tree(ids[row].tolist(), values.tolist(), slots.tolist(), budget, candidates)
+        _assert_tree_row(layout, row, expected)
+    assert layout.num_nodes.cpu().tolist() == [budget] * batch
+
+
+# GDN convolution and page indices
 
 
 @pytest.mark.parametrize("width", [2, 3, 4, 5])
@@ -236,6 +352,32 @@ def test_refresh_gdn_tree_pages_matches_copy_and_gather(slots):
         torch.testing.assert_close(init, pages.gather(1, columns), rtol=0, atol=0)
 
 
+# GDN QKV preparation and recurrent verification
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 17, 33])
+def test_prepare_tree_qkv_matches_fla_with_strided_rows(tokens):
+    nk, nv, dk, dv = 2, 4, 64, 32
+    width = 2 * nk * dk + nv * dv
+    generator = torch.Generator().manual_seed(23324)
+    host = torch.randn(tokens, width + 8, generator=generator).bfloat16()
+    if tokens:
+        host[0, :dk] = 0
+        host[0, nk * dk : nk * dk + dk] = 2**-16
+    mixed = host.npu()[:, :width]
+    q, k, v = prepare_tree_qkv(mixed, nk, nv, dk, dv)
+    assert q.shape == k.shape == (1, tokens, nk, dk)
+    assert v.shape == (1, tokens, nv, dv)
+    assert q.dtype == k.dtype == v.dtype == torch.bfloat16
+    if not tokens:
+        return
+    q_src, k_src, v_src = mixed.split([nk * dk, nk * dk, nv * dv], dim=-1)
+    for actual, src in ((q, q_src), (k, k_src)):
+        expected = l2norm_fwd(src.contiguous().view_as(actual))
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(v, v_src.contiguous().view_as(v), atol=0, rtol=0)
+
+
 def _reference_recurrence(query, key, value, gate, beta, initial, parents, scale):
     states, outputs = [], []
     for node, parent in enumerate(parents):
@@ -302,6 +444,41 @@ def test_gdn_verification_reads_each_nodes_parent_page(budget):
     actual_states = state.cpu()
     torch.testing.assert_close(actual_states[1:].flip(0), expected_states, rtol=0, atol=0)
     torch.testing.assert_close(actual_states[0], torch.full_like(initial, -1), rtol=0, atol=0)
+
+
+# Accepted paths and cache compaction
+
+
+def test_tree_path_with_truncated_sibling_and_inactive_row():
+    sampled = torch.empty((3, 3), dtype=torch.int64, device="npu")
+    paths = torch.empty((3, 2), dtype=torch.int32, device="npu")
+    counts = _i32([-1] * 3)
+    last = torch.empty_like(counts)
+    # Root children are 2 then 1. In row 1, node 2 was truncated before verification.
+    verify_tree_greedy(
+        _i32([[10, 20, 30]] * 3),
+        _i32([[2, 3, -1, -1]] * 3),
+        _i32([[-1, -1, 1, -1]] * 3),
+        _i32([10, 30, 0, 40, 20, 99]),
+        _i32([0, 4, 6, 6]),
+        _i32([3, 1, 0]),
+        sampled,
+        paths,
+        counts,
+        last,
+        _i32([1, 1, 0]),
+    )
+    assert sampled.cpu().tolist() == [[10, 30, 40], [20, -1, -1], [-1, -1, -1]]
+    assert paths.cpu().tolist() == [[1, 3], [-1, -1], [-1, -1]]
+    assert counts.cpu().tolist() == [3, 1, 0]
+    assert last.cpu().tolist() == [3, 0, 0]
+
+    history = _i32([[7, 7]] * 3)
+    previous_counts = _i32([7, 7, 7])
+    update_tree_acceptance_history_(history, previous_counts, _i32([2, 0, -1]), paths, counts, _i32([1, 0, 0]))
+    assert previous_counts.cpu().tolist() == [0, 7, 3]
+    assert history[2].cpu().tolist() == [1, 3]
+    assert history[1].cpu().tolist() == [7, 7]
 
 
 @pytest.mark.parametrize(("budget", "kernel_block_size"), [(3, 8), (16, 8), (32, 4), (128, 8)])
