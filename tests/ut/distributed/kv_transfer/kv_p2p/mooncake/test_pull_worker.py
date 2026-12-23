@@ -1895,6 +1895,38 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
     torch.testing.assert_close(local_raw, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("local_stride", [1024, 4096])
+@pytest.mark.parametrize("remote_stride", [1024, 4096])
+def test_pull_shared_draft_blocks_preserve_owner_bytes(local_stride: int, remote_stride: int) -> None:
+    """Replay READs against two owners with disjoint block IDs in one backing."""
+    size = 1024
+    local = bytearray([255]) * (6 * local_stride)
+    producer = bytearray([127]) * (6 * remote_stride)
+    expected = local.copy()
+    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    thread = make_thread(
+        kv_cache_specs=[spec], kv_caches_base_addr=[[0]], block_strides=[[local_stride]], block_lens=[[size]]
+    )
+    remote = make_pp_metadata(block_strides=[[remote_stride]], block_lens=[[size]], tp_base_addrs={0: [[0]]})
+    for owner, (local_ids, remote_ids) in enumerate([([1, 2], [3, 4]), ([3, 4], [1, 2])]):
+        for page, (local_id, remote_id) in enumerate(zip(local_ids, remote_ids)):
+            data = bytes([2 * owner + page]) * size
+            producer[remote_id * remote_stride : remote_id * remote_stride + size] = data
+            expected[local_id * local_stride : local_id * local_stride + size] = data
+        src: list[npt.NDArray[np.uint64]] = []
+        dst: list[npt.NDArray[np.uint64]] = []
+        lengths: list[npt.NDArray[np.uint64]] = []
+        thread._append_spec_transfer_addresses(
+            0, 0, 0, 1, 1, 1, {(0, 0): [("request", local_ids, remote_ids)]}, remote, src, dst, lengths
+        )
+        # Mooncake READ takes local destinations first and remote sources second.
+        writes, reads, sizes = _flatten_chunks(src, dst, lengths)
+        assert sizes == ([2 * size] if local_stride == remote_stride == size else [size, size])
+        for write, read, length in zip(writes, reads, sizes, strict=True):
+            local[write : write + length] = producer[read : read + length]
+    assert local == expected
+
+
 def test_whole_block_mla_address_generation_uses_independent_stride() -> None:
     spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     thread = make_thread(
