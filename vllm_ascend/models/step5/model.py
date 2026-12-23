@@ -459,6 +459,9 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             num_speculative_tokens=num_speculative_tokens,
             static_forward_context=compilation_config.static_forward_context,
         )
+        # Both upstream layers bind strided tensors directly. This flag is Ascend-specific.
+        self.sparse_summary_cache.supports_block_outermost_views = True  # type: ignore[assignment]
+        self.csa_tail_ring.supports_block_outermost_views = True  # type: ignore[assignment]
         self.impl.csa_ring = self.csa_tail_ring
 
     def get_attn_backend(self) -> type[AscendStep5DSABackend]:

@@ -1510,7 +1510,7 @@ def _supports_blnhc_views(
     groups: Sequence["KVCacheGroup"],
     attn_layers: Mapping[str, AttentionLayerBase],
 ) -> bool:
-    """Require strided-page support from every K/V owner, including draft layers."""
+    """Require every cache consumer, including draft layers, to opt into strided pages."""
     if (
         getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
         or get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is not None
@@ -1536,15 +1536,17 @@ def _supports_blnhc_views(
             if layer is None:
                 return False
             backend = layer.get_attn_backend()
-            supports_views = getattr(backend, "supports_block_outermost_views", None)
-            if _is_single_tensor_attention(spec):
-                # Upstream auxiliary layers bind the native strided tensor directly.
-                if supports_views is False or hasattr(backend, "get_runtime_shapes_and_dtypes"):
+            # Native single tensors are consumed by the layer, split K/V by the backend.
+            single_tensor = _is_single_tensor_attention(spec)
+            consumer = layer if single_tensor else backend
+            if getattr(consumer, "supports_block_outermost_views", False) is not True:
+                return False
+            if single_tensor:
+                if hasattr(backend, "get_runtime_shapes_and_dtypes"):
                     return False
                 continue
             if (
-                supports_views is not True
-                or not hasattr(backend, "get_runtime_shapes_and_dtypes")
+                not hasattr(backend, "get_runtime_shapes_and_dtypes")
                 or spec.head_size_v <= 0
                 or spec.dtype not in (torch.float16, torch.bfloat16)
                 or spec.tokens_per_state != 1
