@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gather and dequantize INT8/MXFP8 PLE rows from registered host memory."""
 
+import os
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -69,6 +71,33 @@ def _lookup_quantized(
             tl.store(output + row * EMBEDDING_WIDTH + col, 0, mask=col < EMBEDDING_WIDTH)
 
 
+@triton.jit
+def _q4_ple_rows(ptrs, scales, ids, output, start, end, CHUNK: tl.constexpr, M: tl.constexpr):
+    # Issue independent host reads before decoding any of the rows.
+    cols = tl.arange(0, 128)
+    groups = tl.arange(0, 4)
+    first = tl.program_id(0) * M
+    bits = ()
+    exps = ()
+    for j in tl.static_range(M):
+        index = tl.load(ids + first + j).to(tl.int64)
+        owned = (index >= start) & (index < end)
+        local = tl.where(owned, index - start, 0)
+        base = tl.load(ptrs + local // CHUNK).to(tl.pointer_type(tl.uint8))
+        raw = tl.load(base + (local % CHUNK) * 128 + cols, owned & (cols < 128), 0)
+        exp = tl.load(scales + local * 4 + groups, owned & (groups < 4), 127)
+        bits += (raw,)
+        exps += (exp,)
+    for j in tl.static_range(M):
+        v = bits[j].to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        e = exps[j].to(tl.int32)
+        scale = (e << 23).to(tl.float32, bitcast=True)
+        scale = tl.where(e == 0, 5.877471754111438e-39, scale)
+        scale = tl.where(e == 255, float("nan"), scale)
+        result = (v.reshape(4, 32) * scale[:, None]).reshape(128)
+        tl.store(output + (first + j) * 128 + cols, result)
+
+
 def lookup_quantized(code_chunk_ptrs, scales, embedding_ids, output, shard_start, shard_end, chunk_rows, *, is_mxfp8):
     """Write selected group-32 host rows into a separate contiguous BF16 output.
 
@@ -115,6 +144,15 @@ def lookup_quantized(code_chunk_ptrs, scales, embedding_ids, output, shard_start
     # Preserve the existing host-lookup setup: lazily cache core counts and UB size.
     # These properties do not select the fixed tile size in this kernel.
     init_device_properties_triton()
+    tile = os.getenv("Q4_LOOKUP_ROWS")
+    if (tile in ("2", "4") and is_mxfp8 and width == 128
+            and embedding_ids.shape in ((8192, 16), (8191, 16))):
+        m = int(tile)
+        _q4_ple_rows[(embedding_ids.numel() // m,)](
+            code_chunk_ptrs, scales, embedding_ids.contiguous(), output, shard_start,
+            shard_end, chunk_rows, m, num_warps=1,
+        )
+        return
     _lookup_quantized[(embedding_ids.numel(),)](
         code_chunk_ptrs,
         scales,
