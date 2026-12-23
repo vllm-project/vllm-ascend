@@ -9,20 +9,14 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, RSWAManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    MambaSpec,
     get_reusable_prefix_length,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import (
-    RSWASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
@@ -126,9 +120,7 @@ class BaseKVPoolScheduler(ABC):
         self.swa_group_ids: set[int] = set()
         if kv_cache_groups is not None:
             for group_id in self.cacheable_group_ids:
-                layout = get_group_layout(kv_cache_groups[group_id])
-                specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
-                if any(isinstance(spec, (SlidingWindowSpec, RSWASpec)) for spec in specs):
+                if issubclass(kv_cache_groups[group_id].manager_cls, (SlidingWindowManager, RSWAManager)):
                     self.swa_group_ids.add(group_id)
         self.grouped_block_size = infer_group_block_sizes(
             vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
@@ -266,17 +258,14 @@ class BaseKVPoolScheduler(ABC):
 
         num_mamba_speculative_blocks_by_group: dict[int, int] = {}
         for group_id, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
-            kv_cache_spec = get_group_layout(kv_cache_group)
-            if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-                kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
-            if not isinstance(kv_cache_spec, MambaSpec):
+            if not isinstance(params := kv_cache_group.manager_config.params, MambaManager.Params):
                 continue
-            if getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
+            if not params.enable_prefix_caching:
                 raise NotImplementedError(
                     "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
                 )
             if self.use_hybrid:
-                num_mamba_speculative_blocks_by_group[group_id] = kv_cache_spec.num_speculative_blocks
+                num_mamba_speculative_blocks_by_group[group_id] = params.num_speculative_blocks
         return num_mamba_speculative_blocks_by_group
 
     def _lookup_reuse_limit(self, request: Request) -> int | None:
