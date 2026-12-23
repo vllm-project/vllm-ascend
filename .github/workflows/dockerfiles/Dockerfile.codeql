@@ -35,4 +35,9 @@ RUN set -eux; \
     "$dest/codeql/codeql" version; \
     rm -f "$tarball"
 
+# The image build workflow generates a Python overlay-base database from the
+# branch and copies it into the build context as .codeql-overlay-base. The PR
+# codeql job copies it into RUNNER_TEMP and enables manual overlay analysis.
+COPY .codeql-overlay-base /opt/codeql-overlay-base
+
 CMD ["/bin/bash"]
