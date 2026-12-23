@@ -1581,11 +1581,11 @@ These are supplied deployment references. Environment readiness does not establi
 
 === "950DT Products"
 
-    Use MF package versions compatible with 950DT Products. On the MetaService host and Prefill nodes, prepare `runtime_env.sh` as shown in the A3 tab and select a Python environment with the matching packages installed. Standalone-provider files and startup steps apply only to A3. Use the prepared model environment on all P/D nodes; load the MF runtime environment and set the node configuration path on each Prefill node in [Section 5.3.6](#536-start-the-engines-and-proxy).
+    Use MF packages compatible with 950DT Products. Prepare `runtime_env.sh` as shown in the A3 tab on the MetaService host and all eight P/D nodes. Select a Python environment with the matching packages. Skip the A3 standalone providers.
 
 #### 5.3.2 Prepare the Memcache Configuration Files {: #532-prepare-the-memcache-configuration-files}
 
-This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies the host DRAM capacity contributed to the cache pool by one Memcache LocalService instance, not NPU memory or total cluster capacity. Size it for the available memory on your machine, reserving resources for the model, operating system, and other processes. See the [Memcache configuration documentation](https://gitcode.com/Ascend/memcache) for adjustments. A3 standalone providers use this default, while engine clients retain `dram.size=0GB` to avoid duplicate allocations. 950DT Products node configurations use `1GB`.
+On A3, each standalone provider contributes `1GB` of host DRAM and engine clients set `dram.size=0GB`. On 950DT Products, the example allocates `40GB` per LocalService instance. Check aggregate host memory use across instances and leave room for the model, OS and other processes. See the [Memcache configuration documentation](https://gitcode.com/Ascend/memcache).
 
 === "A3 series"
 
@@ -1626,11 +1626,38 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Prepare `nodes/<NODE_NAME>/mmc-local.conf` on each of the four Prefill nodes, setting DRAM capacity as described in this section. At startup, set `MMC_LOCAL_CONFIG_PATH` to the absolute path of the local node configuration file, as shown in [Section 5.3.6](#536-start-the-engines-and-proxy). Decode does not instantiate a Memcache connector in this configuration.
+    Create `mmc-local.conf` on P0–P3 and D0–D3. Replace `<META_SERVICE_IP>` with the same address on every node. Set `<LOCAL_SSD_DIR>` to a dedicated writable directory on each node. Adjust the DRAM and SSD budgets before startup.
 
-    Set the MetaService address, transport protocol, and other fields to match the deployment environment.
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:25100
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:26100
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 40GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path =
+    ubsio.mem.size_in_gb = 10
+    ubsio.standalone.device_count = 8
+    ubsio.standalone.force_new_disk = false
+    ubsio.underfs.file_system_type = local
+    ubsio.underfs.root_path = <LOCAL_SSD_DIR>/
+    ubsio.underfs.eviction.policy = lru
+    ```
 
-    Create the MetaService `mmc-meta.conf` using the A3 tab as a reference. Set addresses and ports for your environment and keep them consistent across all node configurations.
+    The reference sets `ubsio.standalone.force_new_disk=true` for fresh storage. Leave it disabled when reusing storage. Verify the target directory is empty and dedicated to this deployment before enabling it.
+
+    Create `mmc-meta.conf` on the MetaService host. Keep the service and configuration store endpoints consistent with all eight local files.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:25100
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:26100
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:28199
+    ock.mmc.log_level = info
+    ock.mmc.evict_threshold_high = 70
+    ock.mmc.evict_threshold_low = 60
+    ```
 
 #### 5.3.3 Start MetaService {: #533-start-metaservice}
 
@@ -1991,15 +2018,15 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    The 950DT Products pooled Prefill template uses `MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`, setting `use_layerwise=true` for Memcache. Decode uses `MultiConnector` with only `MooncakeConnectorV2`: external-cache lookup and layerwise transfer run on Prefill, while Decode receives KV directly from Prefill. The Prefill template inherits `MMC_LOCAL_CONFIG_PATH` from the launch environment, preserving the node configuration path set in [Section 5.3.2](#532-prepare-the-memcache-configuration-files).
+    Both roles use `MultiConnector` with `MooncakeConnectorV2` for direct PD transfer and `AscendStoreConnector` for Memcache. Set `use_layerwise=false` on both roles. Prefill uses `kv_producer` and Decode uses `kv_consumer`. Both templates require a readable `MMC_LOCAL_CONFIG_PATH`.
 
     See [Section 5.3.7](#537-verify-the-pool-and-model-service) for configuration and cache verification after startup.
 
     !!! note "Lookup Identifier Assignments"
 
-        The 950DT Products pooled launch commands use DP1 / PP4 / PCP8 / DCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology and maximum length `1048576` on both roles. All four PP4 Prefill nodes use `LOOKUP_RPC_PORT=0` for their local pool IPC endpoints. Decode has no pool lookup identifier because its connector list contains only Mooncake. Lookup identifiers are not PP ranks or Memcache registration ranks.
+        Set `LOOKUP_RPC_PORT=0` on P0–P3 and D0–D3 for local pool IPC. This identifier is independent of the PP rank, DP rank and Memcache registration rank.
 
-    The 950DT Products pooled templates enable DSpark. Fill in the local directory of a draft checkpoint compatible with the target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates), including eager Prefill and MegaMoE. The pooled scripts use `HCCL_BUFFSIZE=800` and `VLLM_SSM_CONV_STATE_LAYOUT=SD` on both roles. The templates include the `kimi_k3` reasoning and tool-call parsers.
+    Use the [1M templates](#521-create-the-engine-templates) as the baseline for parallelism, FP8 caches and DSpark. Keep the same draft checkpoint on both roles, with draft TP `1` on Prefill and `8` on Decode. Set `HCCL_BUFFSIZE` to `2000` on Prefill and `800` on Decode. Set `VLLM_SSM_CONV_STATE_LAYOUT=SD` on Prefill only.
 
     Set `MODEL_PATH` to the local directory of the target checkpoint and `DRAFT_MODEL_PATH` to the compatible DSpark draft directory. Use the same paths on every node.
 
@@ -2042,13 +2069,14 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=800
+        export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -2082,7 +2110,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
+            --cp-kv-cache-interleave-size 128 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -2090,8 +2118,8 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --enable-expert-parallel \
             --max-num-seqs 64 \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 24576 \
-            --gpu-memory-utilization 0.90 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
             --quantization ascend \
@@ -2103,7 +2131,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
@@ -2118,6 +2146,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                             "kv_port": "'"$KV_PORT"'",
                             "kv_connector_extra_config": {
                                 "prefill": {
+                                    "pp_layer_partition": "24,24,24,21",
                                     "pp_size": 4,
                                     "pcp_size": 8,
                                     "dcp_size": 8,
@@ -2138,7 +2167,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                             "kv_role": "kv_producer",
                             "kv_connector_extra_config": {
                                 "backend": "memcache",
-                                "use_layerwise": true,
+                                "use_layerwise": false,
                                 "lookup_rpc_port": "'"$LOOKUP_RPC_PORT"'"
                             }
                         }
@@ -2197,13 +2226,14 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
         export HCCL_BUFFSIZE=800
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -2215,7 +2245,9 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        LOOKUP_RPC_PORT=0
+        : "${MMC_LOCAL_CONFIG_PATH:?Load the node-specific pool environment before starting vLLM}"
+        test -r "$MMC_LOCAL_CONFIG_PATH"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
         vllm serve "$MODEL_PATH" \
@@ -2231,7 +2263,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --prefill-context-parallel-size 1 \
             --pipeline-parallel-size 1 \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
+            --cp-kv-cache-interleave-size 512 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -2267,6 +2299,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                             "kv_port": "'"$KV_PORT"'",
                             "kv_connector_extra_config": {
                                 "prefill": {
+                                    "pp_layer_partition": "24,24,24,21",
                                     "pp_size": 4,
                                     "pcp_size": 8,
                                     "dcp_size": 8,
@@ -2280,6 +2313,15 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
                                     "dcp_size": 8,
                                     "tp_size": 8
                                 }
+                            }
+                        },
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": "kv_consumer",
+                            "kv_connector_extra_config": {
+                                "backend": "memcache",
+                                "use_layerwise": false,
+                                "lookup_rpc_port": "'"$LOOKUP_RPC_PORT"'"
                             }
                         }
                     ]
@@ -2363,16 +2405,16 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Start MetaService as described in [Section 5.3.3](#533-start-metaservice). On each Prefill node, source the `runtime_env.sh` prepared in [Section 5.3.1](#531-prepare-the-mf-components) to load the MemFabric/Memcache libraries. Set the absolute path of the local configuration prepared in [Section 5.3.2](#532-prepare-the-memcache-configuration-files) in the actual launch shell:
+    Start [MetaService](#533-start-metaservice). In each P/D launch shell, load the MF runtime and select the [local configuration](#532-prepare-the-memcache-configuration-files):
 
     ```bash
     source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
     export MMC_LOCAL_CONFIG_PATH='<ABSOLUTE_NODE_CONFIG_PATH>/mmc-local.conf'
     ```
 
-    In the same Prefill shell, start the pooled Prefill template directly with Bash. On each Decode node, use the prepared model environment and the matching Python launcher. Follow [Section 5.1.2](#512-start-the-engines-and-proxy) for the launch arguments and Proxy command. Prefill child processes inherit `MMC_LOCAL_CONFIG_PATH`; verify any existing setting before reusing it.
+    In the same shells, run the pooled Prefill script with Bash on P0–P3 and the Decode Python launcher on D0–D3. Use the arguments and Proxy command from [Section 5.1.2](#512-start-the-engines-and-proxy).
 
-    Keep maximum length `1048576` on both roles. The pool lookup identifier is `0` on P0–P3; Decode does not use `AscendStoreConnector` or a pool lookup identifier. P1–P3 use `--headless`; register only P0 and the four Decode APIs with the Proxy.
+    Keep `--max-model-len 1048576` on both roles. P1–P3 use `--headless`. Register only P0 and the four Decode APIs with the Proxy.
 
 #### 5.3.7 Verify the Pool and Model Service {: #537-verify-the-pool-and-model-service}
 
@@ -2397,7 +2439,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
 === "950DT Products"
 
-    Do not apply the A3 standalone-provider checks to 950DT Products. Inspect MetaService and Prefill engine/worker logs for the effective `MMC_LOCAL_CONFIG_PATH`, the matching node configuration adjusted to available capacity (reference value: `1GB`), cache initialization, and observed registered capacity. Confirm `AscendStoreConnector` with `backend=memcache` and `use_layerwise=true` on Prefill, and only `MooncakeConnectorV2` in the Decode connector list. Do not infer registration from node count alone. With synthetic acceptance disabled, validate request outputs and external-cache reuse through the Proxy, recording accuracy and performance separately.
+    Check MetaService and P/D worker logs for registration, effective DRAM capacity and local SSD initialization. Verify the local configuration path and both connectors on each role, including `backend=memcache`, `use_layerwise=false` and `lookup_rpc_port=0`. With synthetic acceptance disabled, repeat a request through the Proxy and check external cache hit metrics and output correctness. Registration alone does not prove cache reuse.
 
 ### 5.4 High-Throughput PD Configuration {: #54-high-throughput-decode}
 
