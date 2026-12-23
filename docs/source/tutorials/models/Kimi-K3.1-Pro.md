@@ -470,7 +470,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -1257,7 +1257,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -1625,6 +1625,14 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
     `world_size=256` is the LocalService communication capacity, not the number of standalone providers to start. The reference starts one provider on each of the 12 P/D nodes. Its 12 DRAM segments of 1 GiB each total 12 GiB.
 
 === "950DT Products"
+
+    On each P/D host, create a dedicated directory on the local SSD. For example, if the SSD is mounted at `/data/local_ssd`, create `/data/local_ssd/kimi` and add the following option before the image name in the [Section 4.1 Docker command](#41-docker-image-installation) when creating the container:
+
+    ```bash
+    --mount type=bind,src=/data/local_ssd/kimi,dst=/mnt/kimi-ssd
+    ```
+
+    For this example, set `ubsio.underfs.root_path = /mnt/kimi-ssd/` in the container. Verify that the engine user can write to the mounted directory.
 
     Create `mmc-local.conf` on P0–P3 and D0–D3. Replace `<META_SERVICE_IP>` with the same address on every node. Set `<LOCAL_SSD_DIR>` to a dedicated writable directory on each node. Adjust the DRAM and SSD budgets before startup.
 
@@ -2032,7 +2040,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
