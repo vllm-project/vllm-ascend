@@ -54,3 +54,29 @@ class TestProxyRequestBody(unittest.IsolatedAsyncioTestCase):
                     {"type": "http.disconnect"},
                 )
                 self.assertIsNone(await asyncio.wait_for(proxy.with_cancellation(handler)(request=request), 1))
+
+    async def test_disconnect_after_upload_cancels_handler(self):
+        for proxy in (standard, layerwise):
+            with self.subTest(proxy=proxy.__name__):
+                await self._check_post_upload_disconnect(proxy)
+
+    async def _check_post_upload_disconnect(self, proxy):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        messages: asyncio.Queue[Message] = asyncio.Queue()
+        messages.put_nowait({"type": "http.request", "body": b"{}"})
+        request = Request({"type": "http"}, messages.get)
+
+        async def handler(request):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        task = asyncio.create_task(proxy.with_cancellation(handler)(request=request))
+        await asyncio.wait_for(started.wait(), 1)
+        messages.put_nowait({"type": "http.disconnect"})
+        self.assertIsNone(await asyncio.wait_for(task, 1))
+        await asyncio.wait_for(cancelled.wait(), 1)
