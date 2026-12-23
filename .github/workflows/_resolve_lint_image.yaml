@@ -9,7 +9,7 @@ on:
 
 jobs:
   resolve:
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     outputs:
       image: ${{ steps.image.outputs.image }}
     steps:
@@ -17,6 +17,7 @@ jobs:
         id: image
         env:
           LINT_REF: ${{ github.base_ref || github.ref_name }}
+          LINT_IMAGE_REGISTRY: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}
         shell: bash
         run: |
           [[ "$LINT_REF" =~ ^releases/v[0-9][0-9A-Za-z._-]*$ ]] || {
@@ -24,4 +25,4 @@ jobs:
             exit 1
           }
           tag="lint-${LINT_REF//\//-}"
-          echo "image=swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:$tag" >> "$GITHUB_OUTPUT"
+          echo "image=${LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:$tag" >> "$GITHUB_OUTPUT"
