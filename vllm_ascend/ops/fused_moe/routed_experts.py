@@ -39,6 +39,7 @@ from vllm_ascend.ascend_forward_context import (
     use_cann_megamoe,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.eplb.expert_copy import is_stacked_nz
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -66,11 +67,6 @@ from vllm_ascend.utils import (
     npu_stream_switch,
     transpose_expert_weight_last_two_dims,
 )
-
-# Standard BF16/FP16 FRACTAL_NZ uses 16 rows and
-# 32 bytes / 2 bytes per element = 16 columns.
-_NZ_16BIT_BLOCK_ROWS = 16
-_NZ_16BIT_BLOCK_COLS = 16
 
 
 @lru_cache(maxsize=1)
@@ -467,16 +463,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             # NZ tiles the last two dimensions. EPLB allocates and groups receive
             # buffers from these views, so keep each expert's matrix shape intact.
             # HIXL uses the logical byte count per slot, which excludes padding.
-            if (
-                weight.ndim == 3
-                and weight.dtype in (torch.bfloat16, torch.float16)
-                and weight.device.type == "npu"
-                and weight.is_contiguous()
-                and weight.storage_offset() == 0
-                and weight.shape[-2] % _NZ_16BIT_BLOCK_ROWS == 0
-                and weight.shape[-1] % _NZ_16BIT_BLOCK_COLS == 0
-                and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ
-            ):
+            if is_stacked_nz(weight):
                 flattened_weights.append(weight)
                 continue
             try:

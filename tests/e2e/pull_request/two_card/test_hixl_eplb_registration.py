@@ -19,6 +19,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu
 from torch.multiprocessing.spawn import ProcessExitedException
+from vllm.distributed.eplb import rebalance_execute
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.executor.multiproc_executor import WorkerProc
@@ -80,11 +81,14 @@ def _migrate(communicator, buffers, rank: int) -> None:
 
 def _stacked_nz_worker(rank: int, port: int, dtype: torch.dtype) -> None:
     torch.npu.set_device(rank)
+    # Install the Ascend writeback adapter in each spawned worker.
+    import vllm_ascend.patch.platform.patch_eplb  # noqa: F401
+
     torch_npu.npu.config.allow_internal_format = True
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=300)
     )
-    slots, src, dst = 9, 7, 8
+    slots = 9
     # Vary both the expert and the position within each matrix using values exact in both dtypes.
     reference = (torch.arange(2 * slots * 32 * 64).reshape(2, slots, 32, 64) % 251).to(dtype)
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
@@ -94,22 +98,27 @@ def _stacked_nz_worker(rank: int, port: int, dtype: torch.dtype) -> None:
     layer.w13_weight = torch_npu.npu_format_cast(reference[rank].npu(), ACL_FORMAT_FRACTAL_NZ)
     assert torch_npu.get_npu_format(layer.w13_weight) == ACL_FORMAT_FRACTAL_NZ
     weights = list(layer.get_expert_weights())
-    buffers = [torch.empty_like(w) for w in weights]
-    assert buffers[0][dst].shape == reference[rank, dst].shape
+    # A whole-stack copy from the zero-offset slot would overwrite retained experts with the sentinel.
+    buffers = [torch.empty_like(w).fill_(-1) for w in weights]
+    assert buffers[0].shape == reference[rank].shape
+    assert torch_npu.get_npu_format(buffers[0]) == ACL_FORMAT_FRACTAL_NZ
     communicator = eplb_communicator.AscendHixlEplbCommunicator(dist.group.WORLD, [weights], buffers)
     session = eplb_communicator._HixlSession(dist.group.WORLD)
     torch.npu.synchronize()
     session.initialize({"model": communicator})
     try:
-        peer = 1 - rank
         communicator.set_stream(None)
-        communicator.set_transfer_context(np.arange(2 * slots), layer_idx=0)
-        communicator.add_recv([buffers[0][dst]], src_rank=peer, expert_id=peer * slots + src)
-        communicator.execute()
-        weights[0][dst].copy_(buffers[0][dst])
+        # Exchange slots 0 and 8 with the peer in reverse order, retaining slots 1 through 7.
+        old = np.arange(2 * slots).reshape(2, slots)
+        new = old.copy()
+        new[:, [0, -1]] = old[::-1, [-1, 0]]
+        metadata = rebalance_execute.move_to_buffer(
+            slots, old.ravel(), new.ravel(), weights, buffers, None, rank, communicator
+        )
+        rebalance_execute.move_from_buffer(weights, buffers, metadata, new.ravel(), rank)
         actual = torch_npu.npu_format_cast(layer.w13_weight, ACL_FORMAT_FRACTAL_ND).cpu()
         expected = reference[rank].clone()
-        expected[dst].copy_(reference[peer, src])
+        expected[[0, -1]] = reference[1 - rank, [-1, 0]]
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
         session.close()
@@ -118,6 +127,8 @@ def _stacked_nz_worker(rank: int, port: int, dtype: torch.dtype) -> None:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_hixl_stacked_nz_expert_writeback(monkeypatch, dtype):
+    if not hasattr(rebalance_execute, "copy_rows"):
+        pytest.skip("requires vLLM EPLB copy_rows")
     if torch.npu.device_count() < 2:
         pytest.skip("requires two NPU devices")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
