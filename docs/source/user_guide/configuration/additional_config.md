@@ -96,8 +96,10 @@ MC2 requires an MoE model with expert parallelism enabled (`--enable-expert-para
 
 - Standard MC2 is not used without expert parallelism or with an effective EP group of 1; the runtime falls back to ALLGATHER or ALLTOALL based on the hardware policy, token capacity, and expert count.
 - `mc2_comm_alg="hierarchy"` requires at most 512 experts, including EPLB redundant experts, and `enable_fused_mc2=0`. Other devices reject `hierarchy` or `fullmesh_v2` at startup.
-- Fused MC2 mode `1` selects `dispatch_ffn_combine` only on Atlas A2 and Atlas A3, and only when the EP group size is at most 32. Modes `2` and `3` select CANN MegaMoe; they require the `cann_ops_transformer` package, an effective EP group size from 2 to 64, and an eligible MoE model. Mode `3` fuses shared experts only when their weights are replicated (`enable_shared_expert_dp=true` or TP=1); otherwise the shared expert runs separately. Latent-MoE models such as Kimi K3 are rejected at startup.
+- Fused MC2 mode `1` selects `dispatch_ffn_combine` only on Atlas A2 and Atlas A3, and only when the EP group size is at most 32. Modes `2` and `3` select CANN MegaMoe; they require the `cann_ops_transformer` package, an effective EP group size from 2 to 64, and an eligible MoE model. Mode `3` fuses shared experts only when their weights are replicated (`enable_shared_expert_dp=true` or TP=1); otherwise the shared expert runs separately. Mode `3` rejects latent-MoE models such as Kimi K3 at startup.
 - On Atlas A2 and Atlas A3, CANN MegaMoe supports the INT8 W8A8 and W4A8 routed-expert paths. On 950PR&950DT Products, it supports the MXFP W8A8, W4A8, and W4A4 paths and does not support unquantized MoE experts. On A2 PD-mixed serving without a KV connector, mode `2` also applies the token bound described in `enable_fused_mc2` above.
+
+### Configuration option details
 
 The details of each configuration option are as follows:
 
