@@ -4,6 +4,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from vllm_ascend.platform import _warn_if_mtp_draft_layers_unused
 
 
@@ -21,119 +23,108 @@ def _warned_messages(logger_mock):
     return [call.args[0] % call.args[1:] for call in logger_mock.warning_once.call_args_list]
 
 
-def test_mtp_draft_layers_without_speculative_config_are_reported():
-    hf_config = SimpleNamespace(model_type="glm5_next", num_nextn_predict_layers=1)
+# One row per startup situation: the fragments the single warning must contain,
+# and the ones it must not. A row without expected fragments logs nothing.
+_CASES = (
+    pytest.param(
+        _vllm_config(SimpleNamespace(model_type="glm5_next", num_nextn_predict_layers=1)),
+        ("--speculative-config", "1 MTP draft layer(s)", "num_nextn_predict_layers", "glm5_next"),
+        (),
+        id="mtp-draft-layers-without-speculative-config-are-reported",
+    ),
+    pytest.param(
+        _vllm_config(
+            SimpleNamespace(model_type="glm5_next", num_nextn_predict_layers=1),
+            speculative_config=SimpleNamespace(method="mtp"),
+        ),
+        (),
+        (),
+        id="speculative-config-suppresses-the-report",
+    ),
+    pytest.param(
+        _vllm_config(SimpleNamespace(model_type="qwen3_dense")),
+        (),
+        (),
+        id="model-without-a-declared-field-is-not-reported",
+    ),
+    pytest.param(
+        _vllm_config(SimpleNamespace(model_type="qwen3_dense", num_nextn_predict_layers=0)),
+        (),
+        (),
+        id="model-without-mtp-draft-layers-is-not-reported",
+    ),
+    pytest.param(
+        _vllm_config(
+            SimpleNamespace(model_type="deepseek_v4_vision"),
+            hf_text_config=SimpleNamespace(model_type="deepseek_v4", num_nextn_predict_layers=1),
+        ),
+        ("deepseek_v4_vision",),
+        (),
+        id="multimodal-text-config-draft-layers-are-reported",
+    ),
+    # Qwen4Exp declares its draft layers in mtp_num_hidden_layers only.
+    pytest.param(
+        _vllm_config(
+            SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", mtp_num_hidden_layers=1),
+        ),
+        ("1 MTP draft layer(s)", "mtp_num_hidden_layers", "qwen4_exp"),
+        ("num_nextn_predict_layers",),
+        id="qwen4-exp-mtp-num-hidden-layers-are-reported",
+    ),
+    # Qwen3.5 declares the count at the top level, which wins over the text config.
+    pytest.param(
+        _vllm_config(
+            SimpleNamespace(model_type="qwen3_5_moe", mtp_num_hidden_layers=1),
+            hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text", mtp_num_hidden_layers=2),
+        ),
+        ("1 MTP draft layer(s)", "mtp_num_hidden_layers", "qwen3_5_moe"),
+        (),
+        id="qwen3-5-top-level-count-is-reported",
+    ),
+    # A model config that only populates hf_text_config is named by it.
+    pytest.param(
+        _vllm_config(
+            None,
+            hf_text_config=SimpleNamespace(model_type="glm5_next_text", num_nextn_predict_layers=1),
+        ),
+        ("glm5_next_text",),
+        ("unknown",),
+        id="text-config-only-model-type-is-reported",
+    ),
+    pytest.param(
+        _vllm_config(None, model_config=False),
+        (),
+        (),
+        id="missing-model-config-is-not-reported",
+    ),
+    # The model adapters own the count; the warning does not add one of its own.
+    pytest.param(
+        _vllm_config(
+            SimpleNamespace(model_type="qwen4_exp", num_nextn_predict_layers=3),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", mtp_num_hidden_layers=0),
+        ),
+        (),
+        (),
+        id="count-the-adapters-read-as-zero-is-not-reported",
+    ),
+)
+
+
+@pytest.mark.parametrize(("vllm_config", "expected", "unexpected"), _CASES)
+def test_warn_if_mtp_draft_layers_unused(vllm_config, expected, unexpected):
     logger_mock = MagicMock()
 
     with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config))
+        _warn_if_mtp_draft_layers_unused(vllm_config)
 
-    assert len(logger_mock.warning_once.call_args_list) == 1
-    message = _warned_messages(logger_mock)[0]
-    assert "--speculative-config" in message
-    assert "1 MTP draft layer(s)" in message
-    assert "num_nextn_predict_layers" in message
-    assert "glm5_next" in message
-
-
-def test_speculative_config_suppresses_the_report():
-    hf_config = SimpleNamespace(model_type="glm5_next", num_nextn_predict_layers=1)
-    logger_mock = MagicMock()
-
-    with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, speculative_config=SimpleNamespace(method="mtp")))
-
-    logger_mock.warning_once.assert_not_called()
-
-
-def test_model_without_mtp_draft_layers_is_not_reported():
-    logger_mock = MagicMock()
-
-    for hf_config in (
-        SimpleNamespace(model_type="qwen3_dense"),
-        SimpleNamespace(model_type="qwen3_dense", num_nextn_predict_layers=0),
-    ):
-        with patch("vllm_ascend.platform.logger", logger_mock):
-            _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config))
-
-    logger_mock.warning_once.assert_not_called()
-
-
-def test_multimodal_text_config_draft_layers_are_reported():
-    hf_config = SimpleNamespace(model_type="deepseek_v4_vision")
-    hf_text_config = SimpleNamespace(model_type="deepseek_v4", num_nextn_predict_layers=1)
-    logger_mock = MagicMock()
-
-    with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, hf_text_config=hf_text_config))
-
-    assert len(logger_mock.warning_once.call_args_list) == 1
-    assert "deepseek_v4_vision" in _warned_messages(logger_mock)[0]
-
-
-def test_qwen4_exp_mtp_num_hidden_layers_are_reported():
-    """Qwen4Exp declares its draft layers in ``mtp_num_hidden_layers`` only."""
-    hf_config = SimpleNamespace(model_type="qwen4_exp")
-    hf_text_config = SimpleNamespace(model_type="qwen4_exp_text", mtp_num_hidden_layers=1)
-    logger_mock = MagicMock()
-
-    with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, hf_text_config=hf_text_config))
-
-    assert len(logger_mock.warning_once.call_args_list) == 1
-    message = _warned_messages(logger_mock)[0]
-    assert "1 MTP draft layer(s)" in message
-    assert "mtp_num_hidden_layers" in message
-    assert "num_nextn_predict_layers" not in message
-    assert "qwen4_exp" in message
-
-
-def test_text_config_only_model_type_is_reported():
-    """A model config that only populates ``hf_text_config`` is named by it."""
-    hf_text_config = SimpleNamespace(model_type="glm5_next_text", num_nextn_predict_layers=1)
-    logger_mock = MagicMock()
-
-    with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(None, hf_text_config=hf_text_config))
-
-    assert len(logger_mock.warning_once.call_args_list) == 1
-    message = _warned_messages(logger_mock)[0]
-    assert "glm5_next_text" in message
-    assert "unknown" not in message
-
-
-def test_missing_model_config_is_not_reported():
-    logger_mock = MagicMock()
-
-    with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(None, model_config=False))
-
-    logger_mock.warning_once.assert_not_called()
-
-
-def test_count_the_adapters_read_as_zero_is_not_reported():
-    """The model adapters own the count; the warning does not add one of its own."""
-    hf_config = SimpleNamespace(model_type="qwen4_exp", num_nextn_predict_layers=3)
-    hf_text_config = SimpleNamespace(model_type="qwen4_exp_text", mtp_num_hidden_layers=0)
-    logger_mock = MagicMock()
-
-    with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, hf_text_config=hf_text_config))
-
-    logger_mock.warning_once.assert_not_called()
-
-
-def test_qwen3_5_top_level_count_is_reported():
-    """Qwen3.5 declares the count at the top level, which wins over the text config."""
-    hf_config = SimpleNamespace(model_type="qwen3_5_moe", mtp_num_hidden_layers=1)
-    hf_text_config = SimpleNamespace(model_type="qwen3_5_moe_text", mtp_num_hidden_layers=2)
-    logger_mock = MagicMock()
-
-    with patch("vllm_ascend.platform.logger", logger_mock):
-        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, hf_text_config=hf_text_config))
-
-    assert len(logger_mock.warning_once.call_args_list) == 1
-    message = _warned_messages(logger_mock)[0]
-    assert "1 MTP draft layer(s)" in message
-    assert "mtp_num_hidden_layers" in message
-    assert "qwen3_5_moe" in message
+    messages = _warned_messages(logger_mock)
+    if not expected:
+        assert messages == []
+        return
+    assert len(messages) == 1
+    message = messages[0]
+    for fragment in expected:
+        assert fragment in message
+    for fragment in unexpected:
+        assert fragment not in message
