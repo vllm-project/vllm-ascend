@@ -201,7 +201,10 @@ on every run.
 - `.../vllm-ascend-ci:codeql-releases-v*` for release branches.
 
 Each branch pins the CodeQL bundle version compatible with its
-`github/codeql-action` version.
+`github/codeql-action` version. The image is based on Ubuntu 24.04 and must
+ship Git 2.38 or newer: because the repository has the
+`csrc/third_party/catlass` submodule, older Git disables CodeQL overlay
+analysis and forces every PR scan to build a full database.
 
 Upgrading main does not change release-branch images.
 
