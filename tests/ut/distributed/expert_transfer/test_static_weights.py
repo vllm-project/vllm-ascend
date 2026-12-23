@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend import cpu_binding
 from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer import (
     expert_offload_manager,
@@ -29,6 +30,7 @@ from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import (
 )
 from vllm_ascend.distributed.expert_transfer.memfabric import MAX_COPY_BYTES, STAGING_NAMES, copy_records
 from vllm_ascend.distributed.expert_transfer.vmm import VMMExpertStorage
+from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.ops.fused_moe import routed_experts
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a4 import w4a4_mxfp4 as w4a4
@@ -260,7 +262,7 @@ def staging(monkeypatch, native_runtime):
     monkeypatch.setattr(memfabric, "open", reader, raising=False)
     yield policy, stage, reader
     assert not native_runtime.allocations
-    policy.close()
+    policy.close_host_offload()
 
 
 @pytest.mark.parametrize("failure", ["ordinary", "capacity", "weight_dtype", "scale_dtype"])
@@ -310,7 +312,7 @@ def test_memfabric_reuses_staging_and_keeps_aliases_alive(staging, native_runtim
     assert all(t.data.eq(17).all() for t in store.prepared.values())
     assert native_runtime.calls.count((2, 24)) == len(STAGING_NAMES)  # One D2H per weight.
     reader.assert_called_once()
-    policy.close()
+    policy.close_host_offload()
     api.uninitialize.assert_not_called()
     del store
     assert not pool._buffers and api.free.call_count == len(STAGING_NAMES) + 1
@@ -357,6 +359,11 @@ def test_int32_sparse_copy_boundary():
 @pytest.fixture
 def static_moe(monkeypatch):
     monkeypatch.setattr("vllm.compilation.backends.model_tag", "backbone")
+    monkeypatch.setattr(
+        routed_experts,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=SimpleNamespace(runner_type="generate")),
+    )
     return SimpleNamespace(
         is_act_and_mul=True,
         hidden_dim=256,
@@ -389,11 +396,6 @@ def test_static_loader_to_native_method(monkeypatch, native_runtime, vmm_runtime
     for module in (context, expert_offload_method, mxfp):
         monkeypatch.setattr(module, "_EXTRA_CTX", extra)
     monkeypatch.setattr(routed_experts, "get_ascend_config", lambda: cfg)
-    monkeypatch.setattr(
-        routed_experts,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(model_config=SimpleNamespace(runner_type="generate")),
-    )
     monkeypatch.setattr(torch.Tensor, "npu", lambda self, **kwargs: self.clone(), raising=False)
     npu = native_runtime.npu
     npu.Event = Mock
@@ -414,9 +416,9 @@ def test_static_loader_to_native_method(monkeypatch, native_runtime, vmm_runtime
     scheme.use_expert_weight_list = False
     scheme.group_size = 32
     scheme.apply = lambda **kwargs: kwargs
-    monkeypatch.setattr(mxfp, "use_cann_megamoe", lambda _: mega)
-    monkeypatch.setattr(mxfp, "get_current_vllm_config", lambda: None)
-    monkeypatch.setattr(mxfp, "fp4_packed_nz", lambda: SimpleNamespace(cast=lambda x: x.clone()))
+    for module in (mxfp, static_policy):
+        monkeypatch.setattr(module, "use_cann_megamoe", lambda _: mega)
+        monkeypatch.setattr(module, "get_current_vllm_config", lambda: None)
     native = AscendFusedMoEMethod(scheme, moe)
     quant_config = SimpleNamespace(online_quantization_config=None, get_quant_method=Mock(return_value=native))
     local = {i: j for j, i in enumerate((7, 1, 9, 3, 5, 11))}
@@ -437,15 +439,17 @@ def test_static_loader_to_native_method(monkeypatch, native_runtime, vmm_runtime
     native.maybe_roundup_sizes = lambda h, i, *args: (h, i)
     monkeypatch.setattr(routed_experts.RoutedExperts, "weight_loader", load)
     runner = SimpleNamespace(ascend_config=cfg, device="cpu", model_memory_usage=2000)
-    with offload.loading(runner):
+    with track_host_offload_owners() as owners:
         layer = runner.model = routed_experts.AscendRoutedExperts(
             "experts", torch.uint8, moe, quant_config, expert_map_manager=ep
         )
         assert moe.num_local_experts == layer.local_num_experts == 6
+        assert "_get_quant_method" not in vars(layer)
         method = layer.quant_method
         assert type(method) is expert_offload_method.ExpertOffloadMoEMethod
         assert method.quant_method is scheme
-        policy = offload.loading_policy()
+        policy = layer._expert_offload_binding.static_policy
+        assert owners == [policy]
         assert layer.w13_weight.shape[0] == 2
         assert policy._staging_modules[0].w13_weight.shape[0] == 4
         for index, name in enumerate(STAGING_NAMES):
@@ -462,15 +466,16 @@ def test_static_loader_to_native_method(monkeypatch, native_runtime, vmm_runtime
         with pytest.raises(RuntimeError, match="reloaded"):
             resident.weight_loader(resident, 99, "w13_weight", "w1", 7)
         assert torch.equal(resident, before)
-    assert offload.loading_policy() is None
+    monkeypatch.setattr(cpu_binding, "_PINNED_HOST_MEMORY_REGISTERED", False)
     offload.initialize(runner)
+    assert cpu_binding.pinned_host_memory_registered()
     binding = layer._expert_offload_binding
     assert binding.manager is offload.get_manager(layer) and runner.model_memory_usage == 2064
     assert not binding.host_store.tensors
     assert all(buf.num_experts == 4 and buf.first_local_expert == 2 for buf in binding.host_store.prepared.values())
     ids, weights, x = torch.tensor([[7, 3]]), torch.tensor([[0.6, 0.4]]), torch.ones(1, 4)
-    binding.prefetch()
     call = method.apply(layer, x, weights, ids)
+    assert binding in binding.pool.owners
     view = call["layer"]
     assert call["topk_ids"] is ids and call["topk_weights"] is weights
     assert view.ascend_expert_map is layer.ascend_expert_map and extra.moe_comm_method is comm
@@ -495,36 +500,48 @@ def test_static_loader_to_native_method(monkeypatch, native_runtime, vmm_runtime
     binding.manager.shutdown()
 
 
-def test_static_bf16_replaces_registered_custom_op(static_moe):
-    cfg = static_config()
-    layer = torch.nn.Module()
-    layer.layer_name, layer.moe_config = "experts", static_moe
-    layer.hidden_size, layer.params_dtype, layer.weight_loader = static_moe.hidden_dim, torch.bfloat16, Mock()
-    layer._map_global_expert_id_to_local_expert_id = lambda i: i if i < 6 else -1
-    native = object.__new__(routed_experts.AscendUnquantizedFusedMoEMethod)
-    torch.nn.Module.__init__(native)
-    native.moe = static_moe
-    with offload.loading(SimpleNamespace(ascend_config=cfg)):
-        with offload.expert_offload_weights(layer, cfg, static_moe):
-            layer.quant_method = native
-            native.create_weights(
-                layer, static_moe.num_local_experts, 256, 256, layer.params_dtype, weight_loader=layer.weight_loader
-            )
+@pytest.fixture
+def build_bf16(monkeypatch, static_moe):
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as bf16
+
+    monkeypatch.setattr(bf16.UnquantizedFusedMoEMethod, "dispatch_forward", Mock())
+    monkeypatch.setattr(bf16, "select_unquantized_moe_backend", lambda **kw: (None, None))
+    monkeypatch.setattr(bf16.UnquantizedFusedMoEMethod, "maybe_roundup_sizes", lambda self, h, i, *a: (h, i))
+    ep = Mock(local_num_experts=6, expert_map=None, expert_mask=None, routing_tables=None)
+    ep.map_global_to_local = lambda i: i if i < 6 else -1
+
+    def build(cfg):
+        monkeypatch.setattr(routed_experts, "get_ascend_config", lambda: cfg)
+        return routed_experts.AscendRoutedExperts("experts", torch.bfloat16, static_moe, None, expert_map_manager=ep)
+
+    return build
+
+
+def test_static_bf16_replaces_registered_custom_op(build_bf16):
+    with track_host_offload_owners():
+        layer = build_bf16(static_config())
+        assert "_get_quant_method" not in vars(layer) and "_replace_quant_method" not in vars(layer)
+        assert layer.moe_config.num_local_experts == layer.local_num_experts == 6
         assert isinstance(layer.quant_method, expert_offload_method.ExpertOffloadMoEMethod)
-        assert layer.quant_method.quant_method is native
+        assert isinstance(layer.quant_method.quant_method, routed_experts.AscendUnquantizedFusedMoEMethod)
         assert layer.w13_weight.shape == (2, 512, 256)
-        assert offload.loading_policy()._staging_modules[0].w13_weight.shape == (4, 512, 256)
+        assert layer._expert_offload_binding.static_policy._staging_modules[0].w13_weight.shape == (4, 512, 256)
 
 
-def test_static_allocation_failure_restores_count_and_releases_pool(static_moe):
+def test_static_allocation_failure_restores_count_and_releases_pool(monkeypatch, static_moe, build_bf16):
     cfg = static_config(host_allocator="memfabric", transfer_backend="memfabric", memfabric_pool_size_gb=64)
-    with pytest.raises(RuntimeError, match="allocation failed"), offload.loading(SimpleNamespace(ascend_config=cfg)):
-        pool = offload.loading_policy().memfabric
-        assert pool.capacity == 64 << 30
-        api = pool.pool = Mock()
-        with offload.expert_offload_weights(None, cfg, static_moe):
-            assert static_moe.num_local_experts == 2
-            raise RuntimeError("allocation failed")
+    create = Mock(side_effect=MemoryError("allocation failed"))
+    monkeypatch.setattr(routed_experts.UnquantizedFusedMoEMethod, "create_weights", create)
+    with track_host_offload_owners() as owners:
+        policy = static_policy.StaticExpertPolicy.for_current_load(cfg)
+        assert policy.memfabric.capacity == 64 << 30
+        api = policy.memfabric.pool = Mock()
+        with pytest.raises(MemoryError):
+            build_bf16(cfg)
+        assert owners == [policy] and create.call_args.kwargs["num_experts"] == 2
+        assert "_get_quant_method" not in vars(create.call_args.kwargs["layer"])
+        owners[0].close_host_offload()
     assert static_moe.num_local_experts == 6
-    assert offload.loading_policy() is None
+    with pytest.raises(RuntimeError, match="V2 model loading context"):
+        static_policy.StaticExpertPolicy.for_current_load(cfg)
     api.uninitialize.assert_called_once()

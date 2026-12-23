@@ -382,11 +382,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             k += 1
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
 
-        if self.use_expert_weight_list and getattr(layer, "_stacked_moe_weights", False) is True:
-            # The offload pool assembles one expert-major NZ tensor per role.
-            layer.w13_weight.data = fp4_packed_nz().cast(layer.w13_weight.data)
-            layer.w2_weight.data = fp4_packed_nz().cast(layer.w2_weight.data)
-        elif self.use_expert_weight_list:
+        if self.use_expert_weight_list:
             is_situ = self._is_situ(layer)
             # One definition behind both the cast and what get_eplb_weight_views
             # reports, so the two cannot drift apart.

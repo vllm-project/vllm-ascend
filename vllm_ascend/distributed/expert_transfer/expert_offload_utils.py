@@ -6,7 +6,6 @@ import os
 import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -15,47 +14,15 @@ from vllm.logger import logger
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
-    from vllm_ascend.distributed.expert_transfer.static_policy import StaticExpertPolicy
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
 EXPERTS_PER_HOST_CHUNK = 32
 
-_loading_policy: ContextVar[StaticExpertPolicy | None] = ContextVar("loading_static_experts", default=None)
-
-
-def static_enabled(config):
-    options = getattr(config, "expert_offload_config", None)
-    return options is not None and options.enabled is True and options.residency_policy == "static"
-
 
 def _enabled(config):
     return getattr(getattr(config, "expert_offload_config", None), "enabled", False) is True
-
-
-def loading_policy():
-    """Visible only during model construction. Each layer keeps its own policy reference."""
-    return _loading_policy.get()
-
-
-@contextmanager
-def loading(runner):
-    config = getattr(runner, "ascend_config", None)
-    if not static_enabled(config):
-        yield
-        return
-    from .static_policy import StaticExpertPolicy
-
-    policy = StaticExpertPolicy(config)
-    token = _loading_policy.set(policy)
-    try:
-        yield
-    except BaseException:
-        policy.close()
-        raise
-    finally:
-        _loading_policy.reset(token)
 
 
 def registered_view(address: int, size: int, release: Callable[[], None]) -> torch.Tensor:
@@ -165,7 +132,7 @@ class ExpertWeightView:
 
 
 @contextmanager
-def expert_offload_weights(layer, ascend_config, moe_config=None):
+def expert_offload_weights(layer, ascend_config):
     """Select the placement before constructing the routed weights."""
     if not _enabled(ascend_config):
         yield
@@ -177,20 +144,30 @@ def expert_offload_weights(layer, ascend_config, moe_config=None):
         yield
         return
 
-    from .expert_offload_manager import LayerOffloadBinding
-    from .expert_offload_method import ExpertOffloadMoEMethod
-
     options = ascend_config.expert_offload_config
     policy = None
     if options.residency_policy == "static":
-        policy = loading_policy()
-        if policy is None or moe_config is None:
-            raise RuntimeError("static expert offload requires the V2 model loading context and MoE config")
-        with policy.resident_rows(moe_config):
-            yield
+        from .static_policy import StaticExpertPolicy
+
+        policy = StaticExpertPolicy.for_current_load(ascend_config)
+    with policy.resident_rows(layer) if policy is not None else torch.device("cpu"):
+        yield
+
+    if policy is not None and layer.quant_config is None:
+        # Ascend installs its BF16 method immediately after this context exits.
+        def replace(quant_method):
+            del layer._replace_quant_method
+            layer._replace_quant_method(quant_method)
+            _bind_weights(layer, options, policy)
+
+        layer._replace_quant_method = replace
     else:
-        with torch.device("cpu"):
-            yield
+        _bind_weights(layer, options, policy)
+
+
+def _bind_weights(layer, options, policy):
+    from .expert_offload_manager import LayerOffloadBinding
+    from .expert_offload_method import ExpertOffloadMoEMethod
 
     native = layer.quant_method
     method = ExpertOffloadMoEMethod(native, layer.moe_config, options)

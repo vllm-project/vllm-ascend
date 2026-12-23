@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 
 import torch
+from vllm.config import get_current_vllm_config
 
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
+from vllm_ascend.models.host_offload import _ACTIVE_HOST_OFFLOAD_OWNERS, register_host_offload_owner
 from vllm_ascend.quantization.quant_type import QuantType
 
 from .expert_offload_config import validate_expert_offload_layer
@@ -84,7 +87,6 @@ class StaticLayerBinding:
         staging = torch.nn.Module()
         # W4A4 uses moe_config.swiglu_limit to select the same fused layout on both sides.
         staging.moe_config = moe_config
-        layer._stacked_moe_weights = staging._stacked_moe_weights = policy.mega_mode
         with torch.device("cpu"):
             native.create_weights(
                 layer=staging,
@@ -117,12 +119,16 @@ class StaticLayerBinding:
         self.host_store = HostExpertStore(layer, WEIGHT_NAMES[self.quant_type])
         for key, value in adapter.metadata.items():
             setattr(staging, key, value)
-        self.native.process_weights_after_loading(layer)
-        if policy.mega_mode and not self.native.quant_method.use_expert_weight_list:
-            raise ValueError("static CANN MegaMoE is unavailable for this EP configuration")
+        prepare = self.native.process_weights_after_loading
+        if policy.mega_mode:
+            if not use_cann_megamoe(get_current_vllm_config()):
+                raise ValueError("static CANN MegaMoE is unavailable for this EP configuration")
+            adapter.quant_scheme.use_expert_weight_list = True
+            prepare = adapter.prepare_mega_weights
+        prepare(layer)
         for param in staging.parameters():
             param.data = param.data.npu(non_blocking=False)
-        self.native.process_weights_after_loading(staging)
+        prepare(staging)
         if self.quant_type == QuantType.W4A8 and any(
             getattr(staging, key, None) is not None for key in ("w13_scale_bias", "w2_scale_bias")
         ):
@@ -148,25 +154,20 @@ class StaticLayerBinding:
             raise RuntimeError("static expert pool is unavailable")
         return self.manager.full_pool
 
-    def prefetch(self):
+    def prepare(self, layer, topk_ids, topk_weights):
         from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 
+        # Batch prefetch runs before the forward context exists. Check even on a hit.
         if _EXTRA_CTX.capturing or torch.npu.is_current_stream_capturing():
             raise RuntimeError("static expert offload requires eager execution")
         fused = _EXTRA_CTX.moe_comm_type == MoECommType.FUSED_MC2
         if fused != self.static_policy.mega_mode or (fused and not _EXTRA_CTX.use_mega_moe):
             raise RuntimeError("MoE communication method does not match the static weight layout")
-        self.pool.load_layer(self)
-
-    def prepare(self, layer, topk_ids, topk_weights):
-        from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
         pool = self.pool
-        if self not in pool.owners:
-            self.prefetch()
+        tensors, _ = pool.load_layer(self)
         slot = pool.owners.index(self)
         torch.npu.current_stream(self.device).wait_event(self.static_policy.slot_states[slot].copy_done)
-        tensors = self.weights[slot]
         if self.static_policy.mega_mode:
             # CANN takes a singleton sequence containing the full expert-major tensor.
             tensors = {**tensors, **{name + "_list": [value] for name, value in tensors.items()}}
@@ -194,19 +195,39 @@ class StaticExpertPolicy:
         self.slot_states = []
         self.acl_submit = submit_acl
 
+    @classmethod
+    def for_current_load(cls, ascend_config) -> StaticExpertPolicy:
+        """Share one policy across layers in the V2 runner's host-offload scope."""
+        owners = _ACTIVE_HOST_OFFLOAD_OWNERS.get()
+        if owners is None:
+            raise RuntimeError("static expert offload requires the V2 model loading context")
+        for owner in owners:
+            if isinstance(owner, cls):
+                return owner
+        policy = cls(ascend_config)
+        register_host_offload_owner(policy)
+        return policy
+
     @contextmanager
-    def resident_rows(self, moe_config):
-        # RoutedExperts gets its EP map and logical count from ExpertMapManager.
-        # Its first create_weights call takes the row count from this layer's config.
-        count = moe_config.num_local_experts
-        validate_expert_offload_layer(self.options, count, moe_config.experts_per_token)
-        if moe_config.has_bias or getattr(moe_config, "deepgemm_mega_moe", False):
-            raise ValueError("static expert offload requires unbiased GMM or CANN MegaMoE")
-        try:
+    def resident_rows(self, layer):
+        # RoutedExperts resolves the method between EP map setup and create_weights.
+        resolve = layer._get_quant_method
+
+        def select(*args, **kwargs):
+            moe_config = layer.moe_config
+            count = moe_config.num_local_experts
+            validate_expert_offload_layer(self.options, count, moe_config.experts_per_token)
+            if moe_config.has_bias or getattr(moe_config, "deepgemm_mega_moe", False):
+                raise ValueError("static expert offload requires unbiased GMM or CANN MegaMoE")
+            stack.callback(setattr, moe_config, "num_local_experts", count)
             moe_config.num_local_experts = self.options.num_device_experts
+            return resolve(*args, **kwargs)
+
+        with ExitStack() as stack:
+            layer._get_quant_method = select
+            # nn.Module.__delattr__ needs the registries created by super().__init__.
+            stack.callback(vars(layer).pop, "_get_quant_method", None)
             yield
-        finally:
-            moe_config.num_local_experts = count
 
     def bind_layer(self):
         binding = StaticLayerBinding(self, len(self.bindings))
@@ -265,11 +286,12 @@ class StaticExpertPolicy:
             upload.synchronize()
             raise
 
-    def close(self):
+    def close_host_offload(self) -> None:
         self._staging_modules.clear()
         self._verify_scratch = None
         self._reuse = None
         for binding in self.bindings:
+            binding._staging_params.clear()
             binding.plans.clear()
             binding.weights = ()
             if hasattr(binding, "host_store"):
