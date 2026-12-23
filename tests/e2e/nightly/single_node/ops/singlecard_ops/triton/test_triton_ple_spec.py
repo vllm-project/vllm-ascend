@@ -87,3 +87,30 @@ def test_spec_matches_upstream(dtype, channels, kernel_size, dilation, spec_quer
     assert state_exact
     assert torch.equal(inputs, original_inputs)
     assert torch.equal(weights, original_weights)
+
+
+@pytest.mark.parametrize("width", [4, 8])
+def test_spec_empty_slot_preserves_history_after_long_acceptance(width):
+    # A base-only request must roll back and append one token. The padded
+    # request has a valid state index but must leave its entire window intact.
+    channels = 256
+    inputs = torch.full((1, channels), -1.0, device="npu", dtype=torch.bfloat16)
+    state = torch.arange(width + 1, device="npu", dtype=torch.int32).to(inputs.dtype)
+    state = state.view(1, -1, 1).expand(3, -1, channels).contiguous()
+    expected = state.clone()
+    expected[1, 0] = state[1, width]
+    expected[1, 1] = inputs[0]
+
+    ple_conv_spec(
+        inputs=inputs,
+        residual=torch.zeros_like(inputs),
+        conv_state=state,
+        conv_weights=inputs.new_ones((channels, 3)),
+        state_indices=torch.tensor([1, 2], device="npu", dtype=torch.int32),
+        outer_residual=None,
+        dilation=1,
+        query_start_loc=torch.tensor([0, 1, 1], device="npu", dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([width, width], device="npu", dtype=torch.int32),
+        spec_query_len=width,
+    )
+    assert torch.equal(state, expected)

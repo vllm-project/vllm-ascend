@@ -421,6 +421,9 @@ def _ple_conv_spec_writeback_kernel(
     q_start = tl.load(qsl_ptr + r)
     q_end = tl.load(qsl_ptr + r + 1)
     qlen = (q_end - q_start).to(tl.int32)
+    if qlen <= 0:
+        # Graph padding can retain a valid slot. Only live queries advance history.
+        return
     num_acc = tl.load(num_acc_ptr + r)
     # Use the same rollback window as the output kernel.
     slot_off = tl.minimum(tl.maximum(num_acc - 1, 0), SPEC_QUERY_LEN - 1).to(tl.int32)
