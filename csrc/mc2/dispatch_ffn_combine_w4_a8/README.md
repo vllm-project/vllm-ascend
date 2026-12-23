@@ -26,9 +26,17 @@ Casting INT32 directly changes the physical block size.
 
 Call `dispatch_ffn_combine` as usual. Host tiling identifies the layout
 from both logical shapes and the weight list length. Stacked experts use
-rank 3 for the original zN layout and rank 4 for panels. Per-expert lists
-omit E. A leading singleton on a legacy gate/up tensor is distinct from
-the even number of gate/up panels. The model loader uses stacked experts.
+rank 3 for the original zN layout and rank 4 for panels. The model loader
+uses stacked experts.
+
+The operator treats a one-item weight list as stacked. With one local
+expert, keep the leading `E=1` dimension on both W13 (gate and up) and
+W2 (down). For example, with `H=1024` and `I=1280`, the panel shapes are
+`[1, 10, 256, 128]` and `[1, 4, 256, 160]`, respectively.
+
+Omit `E` only when passing multiple per-expert tensors in each list.
+A leading singleton on a legacy gate/up tensor is distinct from the
+even number of gate/up panels.
 
 The two-rank A3 regression test covers both weight forms, the 64/65-row
 boundary, a partial K tile, malformed layouts and bitwise output parity.
