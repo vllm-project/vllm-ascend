@@ -709,6 +709,23 @@ def test_memfabric_worker_configures_direct_engine(monkeypatch, extra, protocol,
         engine.get_transfer_engine.assert_called_once_with("192.0.2.1")
 
 
+def test_memfabric_worker_configures_dual_role_kv_both(monkeypatch):
+    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
+    worker.kv_transfer_config = NS(
+        kv_connector_extra_config={"memfabric_transfer_protocol": "device_urma"},
+        is_kv_producer=True,
+        is_kv_consumer=True,
+    )
+    worker.side_channel_host = "192.0.2.1"
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 1)
+    with patch.object(transport, "global_memfabric_te") as engine:
+        assert worker._get_transfer_engine(None) is engine.get_transfer_engine.return_value
+        engine.configure.assert_called_once_with(
+            role="Both", device_id=1, transfer_protocol="device_urma", store_server_role="Prefill"
+        )
+        engine.get_transfer_engine.assert_called_once_with("192.0.2.1")
+
+
 def test_hisparse_pd_registers_full_host_pool_once_and_preserves_indexer():
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker._host_pool_regions = {1000: 1000}

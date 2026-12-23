@@ -18,9 +18,11 @@ class _MemFabricTransport(MooncakeBaseConnectorWorker):
     def _get_transfer_engine(self, device_name: str | None) -> MemfabricBackend:
         extra = self.kv_transfer_config.kv_connector_extra_config or {}
         protocol = extra.get("memfabric_transfer_protocol", "device_urma")
-        if self.kv_transfer_config.is_kv_producer and self.kv_transfer_config.is_kv_consumer:
+        is_producer = bool(getattr(self.kv_transfer_config, "is_kv_producer", False))
+        is_consumer = bool(getattr(self.kv_transfer_config, "is_kv_consumer", False))
+        if is_producer and is_consumer:
             role = MEMFABRIC_ROLE_BOTH
-        elif self.kv_transfer_config.is_kv_consumer:
+        elif is_consumer:
             role = MEMFABRIC_ROLE_DECODE
         else:
             role = MEMFABRIC_ROLE_PREFILL
