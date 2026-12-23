@@ -231,7 +231,7 @@ def _hisparse_page_geometry(kv_cache_config: KVCacheConfig, dcp_size: int, trans
         if not group.enable_kv_transfer:
             continue
         group_layers = []
-        for name, spec in sorted(get_group_layer_layouts(group).items()):
+        for name, spec in sorted(group.kv_cache_specs.items()):
             group_layers.append(
                 (
                     name,

@@ -52,7 +52,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
     The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8-mtp` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
 
-    | Hardware | 0-day Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM-Ascend version |
+    | Hardware | 0-day Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM Ascend version |
     | --- | --- | --- | --- | --- | --- | --- |
     | A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
     | A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
@@ -119,7 +119,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
 The A2/A3 `/etc/hccn.conf` mount is optional if running only colocated deployment.
 
-Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM-Ascend can be imported:
+Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM Ascend can be imported:
 
 ```bash
 python -c "import vllm, vllm_ascend; print('vllm and vllm-ascend are ready')"
@@ -359,7 +359,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63000-63099
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
     export VLLM_USE_V2_MODEL_RUNNER=1
@@ -418,7 +417,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63100-63199
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
     export VLLM_USE_V2_MODEL_RUNNER=1
