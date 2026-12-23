@@ -18,7 +18,6 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
-from vllm.device_allocator import alloc_conf, cumem
 
 from tests.ut.base import PytestBase
 from vllm_ascend.device_allocator import camem as camem_module
@@ -280,32 +279,6 @@ class TestCaMem(PytestBase):
         mock_create_and_map.assert_called_once_with(handle)
         assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
-
-    def test_pool_config_reader(self, monkeypatch):
-        monkeypatch.setattr(camem_module, "current_platform", SimpleNamespace(device_type="npu"))
-        original = alloc_conf.current_alloc_conf
-        monkeypatch.setattr(cumem, "current_alloc_conf", original)
-        monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:False")
-        CaMemAllocator()
-        assert cumem.current_alloc_conf is original
-
-        monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-        CaMemAllocator()
-        CaMemAllocator()  # Reinitialization must be safe.
-        assert cumem.current_alloc_conf() == ""
-        assert alloc_conf.current_alloc_conf is original
-
-        monkeypatch.setattr(camem_module, "current_platform", SimpleNamespace(device_type="cuda"))
-        assert cumem.current_alloc_conf() == original()
-
-    def test_pool_reader_preserves_third_party_patch(self, monkeypatch):
-        monkeypatch.setattr(camem_module, "current_platform", SimpleNamespace(device_type="npu"))
-        monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-        other_reader = Mock(return_value="custom")
-        monkeypatch.setattr(cumem, "current_alloc_conf", other_reader)
-        with pytest.raises(RuntimeError, match="custom CuMem config reader"):
-            CaMemAllocator()
-        assert cumem.current_alloc_conf is other_reader
 
     def test_use_memory_pool_context_manager(self):
         allocator = CaMemAllocator.get_instance()

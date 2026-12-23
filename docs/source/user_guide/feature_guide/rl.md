@@ -118,9 +118,8 @@ restored and ACL graphs must be recaptured during wake-up. The former top-level
 To use expandable segments with sleep mode, set either
 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` or
 `PYTORCH_ALLOC_CONF=expandable_segments:True`. Set only one of these variables.
-The default NPU pool can use expandable segments. Sleep-mode pools use their
-own allocator so that vLLM can release and remap their memory. Entering or
-leaving a sleep-mode pool preserves the live allocator settings.
+The default NPU pool can use expandable segments while sleep-mode pools
+continue to use their own allocator.
 
 ### Weight transfer
 

@@ -23,9 +23,9 @@ from contextlib import contextmanager
 
 import torch
 from acl.rt import memcpy  # type: ignore # noqa: F401
-from vllm.device_allocator import AllocationData, HandleType, alloc_conf, cumem  # noqa: F401
+from vllm.device_allocator import AllocationData, HandleType  # noqa: F401
+from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import logger
-from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
 
 camem_available = False
@@ -61,12 +61,7 @@ ACL_MEMCPY_DEVICE_TO_HOST = 2
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
 
-def _pool_alloc_conf() -> str:
-    # torch_npu already skips expandable segments for pluggable pools.
-    return "" if current_platform.device_type == "npu" else alloc_conf.current_alloc_conf()
-
-
-class CaMemAllocator(cumem.CuMemAllocator):
+class CaMemAllocator(CuMemAllocator):
     """
     A singleton class that manages a memory pool for CANN tensors.
     The memory in this pool can be offloaded or discarded when the
@@ -115,17 +110,6 @@ class CaMemAllocator(cumem.CuMemAllocator):
             instance.release_pools()
         except Exception:
             logger.exception("CaMemAllocator singleton shutdown failed")
-
-    def __init__(self):
-        super().__init__()
-        # CuMem can replay stale startup settings before the NPU pool hook.
-        # Adapt only its local reader, without importing worker patches.
-        if current_platform.device_type == "npu" and alloc_conf.expandable_segments_enabled_from_env():
-            if cumem.current_alloc_conf is _pool_alloc_conf:
-                return
-            if cumem.current_alloc_conf is not alloc_conf.current_alloc_conf:
-                raise RuntimeError("CaMem cannot replace an existing custom CuMem config reader")
-            cumem.current_alloc_conf = _pool_alloc_conf
 
     @staticmethod
     def _create_and_map(allocation_handle: HandleType) -> None:
@@ -185,6 +169,51 @@ class CaMemAllocator(cumem.CuMemAllocator):
         # avoids rtMemcpy errors observed when releasing the mappings too early.
         torch.npu.synchronize()
         super().sleep(offload_tags, discardable)
+
+    @contextmanager
+    def use_memory_pool(self, tag: str | None = None):
+        """
+        A context manager to use the memory pool.
+        All memory allocation created inside the context will be allocated
+        in the memory pool, and has the specified tag.
+        :param tag: The tag of the memory allocation. If None, the default tag
+            will be used.
+        """
+        if tag is None:
+            tag = CaMemAllocator.default_tag
+
+        assert isinstance(tag, str)
+
+        old_tag = self.current_tag
+        self.current_tag = tag
+        try:
+            if tag != old_tag:
+                # Older pools of this tag are never reused, so trim them.
+                for pool, _ in self.allocator_and_pools.get(tag, []):
+                    self._trim(pool)
+            with self._use_memory_pool_with_allocator() as data:
+                # start to hit another PyTorch bug in PyTorch 2.6,
+                # possibly because of gc-related issue w.r.t. the allocator and
+                # the memory pool.
+                # to avoid the issue, we keep a reference of the data.
+                # see https://github.com/pytorch/pytorch/issues/146431 .
+                self.allocator_and_pools.setdefault(tag, []).append(data)
+                yield
+                # Pluggable allocators do not release free blocks on
+                # empty_cache(); trim the pool explicitly.
+                self._trim(data[0])
+        finally:
+            # PyTorch's bug, calling torch.cuda.empty_cache() will error
+            # when using pluggable allocator, see
+            # https://github.com/pytorch/pytorch/issues/145168 .
+            # if we have some memory allocated and then freed,
+            # the memory will not be released.
+            # right now it is fine, because we only use this allocator
+            # during weight loading and kv cache creation, where we only
+            # allocate memory.
+            # TODO: we need to find a way to release the memory,
+            # i.e. calling torch.cuda.empty_cache()
+            self.current_tag = old_tag
 
     def cudagraph_pool(self):
         raise NotImplementedError("CaMemAllocator.cudagraph_pool is not supported on Ascend.")
