@@ -99,11 +99,10 @@ features:
 
 hardware_notes:
   ascend_950dt:
-    title: Set the 950DT communication environment on every worker
+    title: 950DT communication settings
     body: >-
-      Run `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in the launch
-      shell before starting any Prefill or Decode worker. Docker inherits
-      this value from the host. Use the same image and draft on all hosts.
+      All 950DT PD presets set `ASCEND_LOCAL_COMM_RES` to `{"version":"1.3"}`
+      for both Prefill and Decode. Use the same image and draft on all hosts.
     link:
       label: Ascend setup and pool prerequisites
       href: '#kimi-k31-pro-on-ascend'
@@ -138,7 +137,7 @@ presets:
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
-      ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       VLLM_RPC_TIMEOUT: '3600000'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
       VLLM_ENGINE_READY_TIMEOUT_S: '7200'
@@ -319,8 +318,7 @@ presets:
       `--shm-size=1g` limit applies separately to shared memory.
       The runtime must support fine-grained TP and multi-port external DP.
 
-      Set `ASCEND_LOCAL_COMM_RES` to `{"version":"1.3"}` before launching
-      each worker. Prefill uses a 128-token interleave. Decode disables prefix caching,
+      Prefill uses a 128-token interleave. Decode disables prefix caching,
       uses KV port 31364 and captures a graph at size 50. Each rank serves
       up to ten sequences and 256 batched tokens.
       The 1M limit counts both input and output tokens.
@@ -636,7 +634,7 @@ presets:
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
-      ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       VLLM_RPC_TIMEOUT: '3600000'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
       HCCL_EXEC_TIMEOUT: '2040'
@@ -786,8 +784,7 @@ presets:
       before the other DP ranks. Decode uses API port 8001 and DP RPC port
       12321, with a TP8 DSpark draft, a 512-token KV interleave and FULL_DECODE_ONLY graph mode.
       Both roles use three speculative tokens, FP8 attention/indexer caches
-      and ReplaySSM. Set `ASCEND_LOCAL_COMM_RES` to `{"version":"1.3"}` on
-      every host before startup.
+      and ReplaySSM.
 
       Append `--workers 1` to the generated Ascend Router command before starting it.
       Set `ROUTER_HOST` to the router host's IP reachable by clients and
@@ -1169,8 +1166,6 @@ guide_sections:
     The direct commands resolve both checkpoints through ModelScope. To use
     local copies, mount them at identical paths on every node and update both
     the serve path and the draft `model` in `--speculative-config`.
-    On 950DT, run `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in the
-    shell launching each worker, including before `docker run`.
     A3 high-throughput PD and all 950DT presets allow local media under `/`. Before exposing the API,
     remove `--allowed-local-media-path /` or restrict it to a trusted directory.
 
@@ -1193,8 +1188,80 @@ guide_sections:
     use the [Section 5.4 launcher](https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2969-L3147).
     The generated commands use automatic engine IDs unless the preset
     assigns an ID to each Prefill instance.
-    The direct PD presets use the proxy's default of four workers unless you
-    append `--workers 1` to the generated command. The pooled presets set it explicitly.
+
+    #### Ascend Router for direct PD
+
+    After all API endpoints are ready, run **one** of the commands below in
+    Bash on the router host inside the Ascend container. Set the node IPs
+    using the same one-based variable names as the cluster environment
+    (`PREFILL_NODE_1` is P0 and `DECODE_NODE_1` is D0). The router listens
+    on `ROUTER_PORT` or port `30000` if unset.
+
+    These commands use `--workers 1` as in the tutorial. If you copy a direct
+    PD command from the **Ascend Router** tab instead, append `--workers 1`
+    to override the default of four workers. Pooled PD already sets this flag.
+
+    **A3 · Basic and 1M long-context PD (Sections 5.1 and 5.2)**
+
+    ```bash
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 --port "${ROUTER_PORT:-30000}" --workers 1 \
+        --prefiller-hosts "${PREFILL_NODE_1:?}" --prefiller-ports 29088 \
+        --decoder-hosts "${DECODE_NODE_1:?}" "${DECODE_NODE_2:?}" "${DECODE_NODE_3:?}" "${DECODE_NODE_4:?}" \
+        --decoder-ports 29000 29000 29000 29000
+    ```
+
+    **950DT · Basic and 1M long-context PD (Sections 5.1 and 5.2)**
+
+    ```bash
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 --port "${ROUTER_PORT:-30000}" --workers 1 \
+        --prefiller-hosts "${PREFILL_NODE_1:?}" --prefiller-ports 8000 \
+        --decoder-hosts "${DECODE_NODE_1:?}" "${DECODE_NODE_2:?}" "${DECODE_NODE_3:?}" "${DECODE_NODE_4:?}" \
+        --decoder-ports 8001 8001 8001 8001
+    ```
+
+    **A3 · High-throughput PD (Section 5.4)**
+
+    Register both Prefill instances (P0 and P4) and all 128 Decode endpoints.
+
+    ```bash
+    decoder_hosts=()
+    decoder_ports=()
+    for ip in "${DECODE_NODE_1:?}" "${DECODE_NODE_2:?}" "${DECODE_NODE_3:?}" "${DECODE_NODE_4:?}" \
+              "${DECODE_NODE_5:?}" "${DECODE_NODE_6:?}" "${DECODE_NODE_7:?}" "${DECODE_NODE_8:?}"; do
+        for port in {29000..29015}; do
+            decoder_hosts+=("$ip")
+            decoder_ports+=("$port")
+        done
+    done
+
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 --port "${ROUTER_PORT:-30000}" --workers 1 \
+        --prefiller-hosts "${PREFILL_NODE_1:?}" "${PREFILL_NODE_5:?}" --prefiller-ports 29088 29088 \
+        --decoder-hosts "${decoder_hosts[@]}" --decoder-ports "${decoder_ports[@]}"
+    ```
+
+    **950DT · High-throughput PD (Section 5.4)**
+
+    Register P0 and all 64 Decode endpoints.
+
+    ```bash
+    decoder_hosts=()
+    decoder_ports=()
+    for ip in "${DECODE_NODE_1:?}" "${DECODE_NODE_2:?}" "${DECODE_NODE_3:?}" "${DECODE_NODE_4:?}" \
+              "${DECODE_NODE_5:?}" "${DECODE_NODE_6:?}" "${DECODE_NODE_7:?}" "${DECODE_NODE_8:?}"; do
+        for port in {18564..18571}; do
+            decoder_hosts+=("$ip")
+            decoder_ports+=("$port")
+        done
+    done
+
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 --port "${ROUTER_PORT:-30000}" --workers 1 \
+        --prefiller-hosts "${PREFILL_NODE_1:?}" --prefiller-ports 8000 \
+        --decoder-hosts "${decoder_hosts[@]}" --decoder-ports "${decoder_ports[@]}"
+    ```
 
     #### MemCache presets
 
