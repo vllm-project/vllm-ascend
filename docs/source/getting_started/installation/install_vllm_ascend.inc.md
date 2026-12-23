@@ -33,11 +33,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
 
 ???+ note "Dependency warnings between vLLM and PyTorch/TorchNPU"
 
-    vLLM's package metadata pins `torch`, `torchaudio`, and `torchvision` to the versions used by the upstream vLLM release. On Ascend, TorchNPU is bound to a specific PyTorch version and may lag behind the PyTorch version required by upstream vLLM.
-
-    Installing `vllm-ascend` installs the PyTorch and TorchNPU versions validated for this release (`{{ release_pytorch_version }}` and `{{ release_torch_npu_version }}`). When that PyTorch version differs from the one pinned by vLLM, pip reports a dependency conflict such as `vllm ... requires torch==..., but you have torch ...`; the same can happen for `torchaudio` or `torchvision`. This warning is expected.
-
-    Do not upgrade or downgrade PyTorch on its own to satisfy vLLM's metadata, because TorchNPU only works with its matching PyTorch version. Keep the validated version set listed under "Validated hardware and software stack" and the "Release compatibility matrix", and see the FAQ entry on installing a custom TorchNPU version if you need a different TorchNPU release.
+    vLLM pins `torch`/`torchaudio`/`torchvision` to its upstream release, while TorchNPU requires a specific matching PyTorch version, so pip may report expected dependency conflicts; keep the validated PyTorch/TorchNPU pair and do not change PyTorch alone.
 
 === "pip installation"
 
