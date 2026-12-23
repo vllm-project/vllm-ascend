@@ -178,7 +178,7 @@ def test_rebind_gdn_group_matches_full_build(
             ascend_gdn_attn_builder, "_build_actual_seq_lengths", side_effect=AssertionError("Must reuse lengths")
         ),
     ):
-        updates = [] if builder_cls is KimiKDAHostMetadataBuilder else None
+        updates: list | None = [] if builder_cls is KimiKDAHostMetadataBuilder else None
         actual = builders[1].update_block_table(source, other_table, common.slot_mapping, graph_state_updates=updates)
         if updates is not None:
             builders[0].graph_state_updater.apply(updates)
@@ -589,7 +589,7 @@ def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state(builder_cls
     conv_indices = captured.spec_decode_metadata.spec_causal_conv1d.cache_indices
     table = batch.block_table_tensor + 100
     if queued:
-        updates = []
+        updates: list = []
         builders[1].update_block_table(source, table, graph_state_updates=updates, conv_index_updates=[])
         if not source.num_prefills:
             assert conv_indices[0] == replay.block_table_tensor[0, 0] + 100
