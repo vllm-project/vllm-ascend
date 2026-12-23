@@ -191,7 +191,7 @@ def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zer
     assert manager.new_block_ids == ([blocks[0].block_id] if ascend and zeroing else [])
     assert manager.allocate_new_blocks("request", 2, 2) == []
     assert not spec.prefix_cacheable and not spec.uses_slot_mapping
-    manager.free("request")
+    pool.free_blocks(manager.pop_blocks_for_free("request"))
     assert pool.get_num_free_blocks() == len(old_ids)
 
 

@@ -35,6 +35,7 @@ import torch
 from torch import nn
 from vllm import envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA, FusedMoEWithLoRA
@@ -199,6 +200,42 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
+def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
+    """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
+    num_tokens = topk_ids.shape[0]
+    slots = getattr(lora_context, "gathered_lora_indices", None)
+    if lora_context.dp_size > 1 and (
+        slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None
+    ):
+        raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
+    if slots is None:
+        slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+        if slots.numel() < num_tokens:
+            slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
+    elif slots.numel() != num_tokens:
+        raise ValueError("AllGather EP LoRA requires one adapter slot per gathered token.")
+
+    # A shorter replay only overwrites the live prefix of the captured slot
+    # buffer. The runner's mask is local; cross-DP slots are padded before gather.
+    if lora_context.dp_size == 1 and is_forward_context_available():
+        padding = get_forward_context().is_padding
+        if padding is not None and padding.shape == slots.shape:
+            slots = slots.masked_fill(padding, -1)
+
+    # Match the contiguous active_expert_range used by AllGather dispatch.
+    count = lora_context.local_num_experts
+    experts = topk_ids.reshape(-1) - lora_context.ep_rank * count
+    expanded = expanded_row_idx.reshape(-1)
+    # Sort remote and dropped routes last without changing the graph shape.
+    local = (expanded >= 0) & (experts >= 0) & (experts < count)
+    order = torch.where(local, expanded, expanded.numel())
+    perm = torch.argsort(order.to(torch.float32))
+    active = local[perm]
+    expert_ids = torch.where(active, experts[perm].long(), 0)
+    adapter_slots = torch.where(active, slots[perm // lora_context.top_k], -1)
+    return expert_ids, adapter_slots
+
+
 def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids):
     """Recover per-permuted-row (expert_id, lora_slot) for the dispatched rows.
 
@@ -210,6 +247,9 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
     input shape (value-independent), so this stays graph-capturable -- no
     ``.item()``/data-dependent host sync.
     """
+    if getattr(lora_context, "use_ep", False):
+        return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
+
     top_k = lora_context.top_k
     expanded = torch.abs(expanded_row_idx).to(torch.float32)
     inv_perm = torch.argsort(expanded)
@@ -321,6 +361,8 @@ class AscendMoELoRAContext(MoELoRAContext):
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None
+    ep_rank: int = 0
+    dp_size: int = 1
 
 
 class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
@@ -395,7 +437,10 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         # Keep the LoRA weight tensors and Punica wrapper shared with the upstream
         # context. dataclasses.asdict() would deep-copy them.
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
-        return AscendMoELoRAContext(**upstream_fields, use_ep=self.use_ep)
+        parallel = self.moe_config.moe_parallel_config
+        return AscendMoELoRAContext(
+            **upstream_fields, use_ep=parallel.use_ep, ep_rank=parallel.ep_rank, dp_size=parallel.dp_size
+        )
 
     # ------------------------------------------------------------------
     # Mapping

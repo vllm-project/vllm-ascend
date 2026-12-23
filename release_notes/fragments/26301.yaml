@@ -1,0 +1,4 @@
+pr: 26301
+entries:
+  - category: feature
+    text: Added initial support for Inkling 2 Mini text generation on Ascend. Original NVFP4 and MXFP8 expert weights are expanded to BF16 at load time. ModelSlim W8A8 dynamic checkpoints are also supported.
