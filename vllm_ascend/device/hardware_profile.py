@@ -190,6 +190,18 @@ class HardwareCapability(Enum):
     MOE_DISPATCH_EXTRA_ARGS = auto()
     # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
     MHC_DELIVERED = auto()
+    # Route BF16 lightning indexer through CANN cann_ops_transformer
+    # (lightning_indexer / lightning_indexer_metadata) instead of PTA npu_lightning_indexer.
+    LIGHTNING_INDEXER_DELIVERED = auto()
+    # Route BF16 sparse flash attention through CANN
+    # cann_ops_transformer.sparse_flash_attention instead of the in-tree custom op.
+    SPARSE_FLASH_ATTENTION_DELIVERED = auto()
+    # Route quantized-KV sparse flash attention through CANN
+    # cann_ops_transformer.kv_quant_sparse_flash_attention.
+    KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED = auto()
+    # Stop torch_npu op early start at worker device init. A6 (Qwen3.5) hangs
+    # during profile/forward synchronization when early start is left on.
+    DISABLE_OP_EARLY_START = auto()
     # Pass shared-expert, expert-scale, quant-mode, and output-dtype metadata to MoE dispatch.
     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
     # Route DeepSeek-V4 vision and hash rows through the fused
@@ -647,6 +659,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+                    HardwareCapability.DISABLE_OP_EARLY_START,
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
@@ -656,8 +669,11 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
+                    HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED,
+                    HardwareCapability.LIGHTNING_INDEXER_DELIVERED,
                     HardwareCapability.MHC_DELIVERED,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
+                    HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,
                     HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED,

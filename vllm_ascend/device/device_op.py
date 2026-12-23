@@ -49,6 +49,12 @@ _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 
+@lru_cache(maxsize=1)
+def cann_transformer_ops():
+    """Delivered CANN ops-transformer wrappers, imported lazily."""
+    return import_module("cann_ops_transformer.ops")
+
+
 if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
@@ -748,7 +754,7 @@ class BaseDeviceAdaptor:
                 ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
                 if q_pe is not None:
                     q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+            sparse_attn_kwargs = dict(
                 query=ql_nope,
                 key=kv,
                 value=kv,
@@ -766,6 +772,12 @@ class BaseDeviceAdaptor:
                 attention_mode=2,
                 return_softmax_lse=return_lse,
             )
+            sparse_flash_attention = (
+                cann_transformer_ops().sparse_flash_attention
+                if get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED)
+                else torch.ops._C_ascend.npu_sparse_flash_attention
+            )
+            result = sparse_flash_attention(**sparse_attn_kwargs)
             if pad_query_groups:
                 output, softmax_max, softmax_sum = result
                 output = (
@@ -837,9 +849,14 @@ class BaseDeviceAdaptor:
         use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
         if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
             # Kimi requires the LSE path to trim trailing invalid candidates.
-            return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-                **kwargs, return_softmax_lse=use_kimi_path or return_lse
+            kv_quant_sparse_flash_attention = (
+                cann_transformer_ops().kv_quant_sparse_flash_attention
+                if get_current_hardware_profile().supports(
+                    HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED
+                )
+                else torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
             )
+            return kv_quant_sparse_flash_attention(**kwargs, return_softmax_lse=use_kimi_path or return_lse)
         return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
 
     # ===== SWA / Compressor KV Scatter =====
@@ -1411,6 +1428,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_lightning_indexer_ops():
+        ops = import_module("cann_ops_transformer.ops")
+        return (
+            ops.quant_lightning_indexer,
+            ops.quant_lightning_indexer_metadata,
+            ops.lightning_indexer,
+            ops.lightning_indexer_metadata,
+        )
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
@@ -2093,6 +2121,52 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
+
+        if (
+            not enable_sparse_li_c4
+            and not enable_sparse_li_c8
+            and get_current_hardware_profile().supports(HardwareCapability.LIGHTNING_INDEXER_DELIVERED)
+        ):
+            # A6 has no PTA ``npu_lightning_indexer`` op-plugin configuration
+            # (EZ1009); route the BF16 indexer through the delivered CANN ops.
+            query = q_li if q_li_shape_ori is None else q_li.view(q_li_shape_ori)
+            key = kv_cache[indexer_cache_idx]
+            weights = weights.float()
+            cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
+            lengths = actual_seq_lengths_key.to(torch.int32)
+            _, _, li_op, li_metadata_op = A5DeviceAdaptor._load_cann_lightning_indexer_ops()
+            metadata = li_metadata_op(
+                query.shape[1],
+                key.shape[2],
+                query.shape[-1],
+                topk,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=lengths,
+                batch_size=lengths.numel(),
+                max_seqlen_q=-1,
+                max_seqlen_k=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+            )
+            indices, _ = li_op(
+                query,
+                key,
+                weights,
+                topk,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=lengths,
+                block_table=attn_metadata.block_table,
+                metadata=metadata,
+                max_seqlen_q=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+                return_value=0,
+            )
+            return indices
 
         if enable_sparse_li_c4:
             assert len(kv_cache) == 2
