@@ -290,8 +290,13 @@ def test_idle_prefill_rank_joins_cache_write_then_history_gathers(monkeypatch, d
     impl._forward_decode = lambda *_: torch.ones(1, 1)
     impl.o_proj = lambda x, **kwargs: (x,)
     calls = []
+
+    def mock_dcp_all_gather(kv, dim):
+        calls.append(("gather", kv.size(0)))
+        return torch.cat([kv, kv], dim=dim)
+
     impl.exec_kv_prefill = lambda kv, *args, **kwargs: calls.append(("write", kv.tolist()))
-    impl._dcp_all_gather = lambda kv, dim: calls.append(("gather", kv.size(0))) or torch.cat([kv, kv])
+    impl._dcp_all_gather = mock_dcp_all_gather
     monkeypatch.setattr(mla_v1, "_EXTRA_CTX", SimpleNamespace(num_tokens=decode + 1))
     monkeypatch.setattr(mla_v1.DeviceOperator, "kv_cache_load", Mock())
     for name in ("wait_for_kv_layer_from_connector", "notify_kv_cache_written", "maybe_save_kv_layer_to_connector"):
