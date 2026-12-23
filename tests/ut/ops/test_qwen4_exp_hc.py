@@ -245,6 +245,55 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
     assert len(masked.launches) == int(not expect_pair)
 
 
+@pytest.mark.parametrize(
+    "rows,hidden,channels,case,expected",
+    [
+        (4094, 2048, 4, "default", "pair"),
+        (4096, 2048, 4, "default", "dense"),
+        (4097, 2048, 4, "default", "pair"),
+        (4098, 2048, 4, "no_injection", "dense"),
+        (8192, 2048, 4, "default", "dense"),
+        (4096, 2048, 4, "short_block", "masked"),
+        (4096, 2048, 4, "other_device", "pair"),
+        (4096, 2048, 4, "strided", "pair"),
+        (4096, 2048, 4, "fp16", "pair"),
+        (4096, 2048, 4, "fp32_weights", "pair"),
+        (4096, 2048, 4, "fp16_block", "pair"),
+        (4096, 1024, 4, "default", "pair"),
+        (4096, 2048, 2, "default", "pair"),
+    ],
+)
+def test_final_combine_dense_dispatch(monkeypatch, rows, hidden, channels, case, expected):
+    def supports(capability):
+        assert capability == HardwareCapability.QWEN4EXP_HC_COMBINE_DENSE
+        return case != "other_device"
+
+    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: SimpleNamespace(supports=supports))
+    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: True)
+    kernels = {key: _KernelRecorder() for key in ("masked", "pair", "dense")}
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernels["masked"])
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", kernels["pair"])
+    monkeypatch.setattr(hc, "_hc_combine_final_a5_dense_kernel", kernels["dense"])
+    width = channels * hidden
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    residual = torch.empty(rows, width + int(case == "strided"), dtype=dtype, device="meta")[:, :width]
+    block = torch.empty(
+        rows - int(case == "short_block"), hidden, dtype=torch.float16 if case == "fp16_block" else dtype, device="meta"
+    )
+    injection = None
+    if case != "no_injection":
+        injection = torch.empty(rows, channels, dtype=torch.float32 if case == "fp32_weights" else dtype, device="meta")
+    output = hc._hc_combine_final(residual, block, injection, channels)
+    assert output.shape == residual.shape and output.dtype == dtype
+    assert sum(len(k.launches) for k in kernels.values()) == 1
+    ((grid, args, kwargs),) = kernels[expected].launches
+    if expected == "dense":
+        assert grid == (rows // 2,)
+        assert args[2] is (residual if injection is None else injection)
+        assert kwargs["HAS_INJECTION"] == (injection is not None)
+        assert kwargs["enable_fp_fusion"] is False
+
+
 def test_empty_final_combine_skips_launch(monkeypatch):
     kernel = _KernelRecorder()
     monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)

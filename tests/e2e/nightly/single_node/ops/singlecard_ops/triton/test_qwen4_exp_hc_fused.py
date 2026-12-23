@@ -141,6 +141,21 @@ def test_combine_uses_final_weights(tokens, with_injection):
     torch.testing.assert_close(combine_final(x, block, injection, 4), expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("with_injection", [False, True])
+@torch.inference_mode()
+def test_dense_final_combine_matches_fp32_reference(with_injection):
+    rows, channels, hidden = 4096, 4, 2048
+    residual = torch.randn(rows, channels * hidden, device="npu", dtype=torch.bfloat16)
+    block = torch.randn(rows, hidden, device="npu", dtype=residual.dtype)
+    injection = torch.randn(rows, channels, device="npu", dtype=residual.dtype) if with_injection else None
+    contribution = block.float().unsqueeze(1)
+    if injection is not None:
+        contribution = contribution * injection.float().unsqueeze(-1)
+    expected = residual.float().view(rows, channels, hidden) + contribution
+    actual = combine_final(residual, block, injection, channels)
+    torch.testing.assert_close(actual, expected.flatten(1).to(residual.dtype), atol=0, rtol=0)
+
+
 def test_shared_hc_norm_uses_upstream_implementation():
     module = make_hc(True, hc_per_branch_norm=False)
     module.prepare_textgr_weights()

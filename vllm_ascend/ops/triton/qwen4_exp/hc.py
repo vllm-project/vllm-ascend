@@ -612,6 +612,35 @@ def _hc_combine_final_rowpair_kernel(
                 )
 
 
+@triton.jit
+def _hc_combine_final_a5_dense_kernel(
+    residual_ptr,
+    block_output_ptr,
+    injection_ptr,
+    output_ptr,
+    HIDDEN_SIZE: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+) -> None:
+    first_row = tl.program_id(0).to(tl.int64) * 2
+    offsets = tl.arange(0, HIDDEN_SIZE)
+    streams = tl.arange(0, HC_COUNT)
+    for lane in tl.static_range(2):
+        row = first_row + lane
+        block = tl.load(block_output_ptr + row * HIDDEN_SIZE + offsets).to(tl.float32)
+        index = row * (HC_COUNT * HIDDEN_SIZE) + streams[:, None] * HIDDEN_SIZE + offsets[None, :]
+        residual = tl.load(residual_ptr + index).to(tl.float32)
+        if HAS_INJECTION:
+            weight = tl.load(injection_ptr + row * HC_COUNT + streams).to(tl.float32)
+            result = residual + block[None, :] * weight[:, None]
+        else:
+            result = residual + block[None, :]
+        tl.store(output_ptr + index, result)
+
+
+_HC_COMBINE_DENSE_MIN_ROWS = 4096
+
+
 def _hc_combine_final_rowpair(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -624,6 +653,31 @@ def _hc_combine_final_rowpair(
     if group_dim == 0:
         return residual.new_empty(residual.shape)
     output = residual.new_empty(residual.shape)
+    if (
+        rows >= _HC_COMBINE_DENSE_MIN_ROWS
+        and rows % 2 == 0
+        and group_dim == 2048
+        and hc_count == 4
+        and residual.dtype == torch.bfloat16
+        and block_output.dtype == torch.bfloat16
+        and (injection is None or injection.dtype == torch.bfloat16)
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and (injection is None or injection.is_contiguous())
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_DENSE)
+    ):
+        # Full rows and even batches need no tail masks or dynamic strides.
+        _hc_combine_final_a5_dense_kernel[(rows // 2,)](
+            residual,
+            block_output,
+            residual if injection is None else injection,
+            output,
+            HIDDEN_SIZE=group_dim,
+            HC_COUNT=hc_count,
+            HAS_INJECTION=injection is not None,
+            enable_fp_fusion=False,
+        )
+        return output
     if rows:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
