@@ -18,13 +18,6 @@
 name: Schedule Test Coverage
 
 on:
-  pull_request:
-    types:
-      - opened
-      - reopened
-    branches:
-      - 'main'
-      - 'releases/v*'
   workflow_dispatch:
     inputs:
       vllm_ascend_ref:
@@ -58,7 +51,7 @@ permissions:
 
 jobs:
   select-full-tests:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     # resolve_latest_release_branch.py queries the GitHub search API for PRs,
     # which needs issues: read.
     permissions:
