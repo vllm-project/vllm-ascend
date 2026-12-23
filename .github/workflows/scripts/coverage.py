@@ -101,6 +101,13 @@ for pattern_str, runner_config in sorted(_rm.items()):
     if "default" not in runner_config:
         rm_errors.append(f"Pattern {pattern_str!r}: missing 'default' key")
         continue
+    also = runner_config.get("also")
+    if also is not None and not (
+        (isinstance(also, str) and also)
+        or (isinstance(also, list) and also and all(isinstance(item, str) and item for item in also))
+    ):
+        rm_errors.append(f"Pattern {pattern_str!r}: invalid 'also' value")
+        continue
     matched = [p for p in all_expanded_files if pat.search(p)]
     if not matched:
         rm_errors.append(f"Pattern {pattern_str!r}: matches 0 tests (unused)")
@@ -116,14 +123,15 @@ actual_runner_keys: set[str] = set()
 for p in all_expanded_files:
     for pat_str, rc in _rm.items():
         if re.compile(pat_str).search(p):
-            for rk in rc.values():
+            for key, rk in rc.items():
+                if key == "also":
+                    if isinstance(rk, str) and rk:
+                        actual_runner_keys.add(rk)
+                    elif isinstance(rk, list):
+                        actual_runner_keys.update(item for item in rk if isinstance(item, str) and item)
+                    continue
                 actual_runner_keys.add(rk)
             break
-
-# Selected two_card/ops files are also copied onto the A5 single-card
-# partition by select_tests.py. That partition is not a runner_mapping target.
-if ops_files and "a5-1" in _part:
-    actual_runner_keys.add("a5-1")
 
 for key in sorted(actual_runner_keys - _part.keys()):
     part_errors.append(f"Referenced partition {key!r}: missing configuration")

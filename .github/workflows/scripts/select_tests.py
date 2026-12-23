@@ -128,7 +128,6 @@ _A3_560T_LABEL_MAP = {
 # Operator tests stay on the generic A3 2-card pool. They do not need the
 # 560T machines used by accuracy runs, and a full-suite run must not move them.
 _A3_OPS_PARTITION = "a3-2-ops"
-_A5_OPS_PARTITION = "a5-1"
 _OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 # Used only if the operator partition is given more than one group. The
 # configured count is 1, so scheduling does not split these files. The run
@@ -138,6 +137,20 @@ _OPS_ESTIMATED_SECONDS = 45.0
 # Populated by _load_runner_mapping(). Ordered list of
 # (regex, {variant: logical partition key}).
 _RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey]]] = []
+# Same order as ``_RUNNER_MAPPING``. Each entry lists extra partitions that
+# receive a copy of the matched files after the global dedup pass.
+_RUNNER_ALSO: list[tuple[re.Pattern, tuple[PartitionKey, ...]]] = []
+
+
+def _parse_also_partitions(pattern_str: str, raw_also: object) -> tuple[PartitionKey, ...]:
+    """Normalize the optional ``also`` field of one runner_mapping entry."""
+    if raw_also is None:
+        return ()
+    if isinstance(raw_also, str) and raw_also:
+        return (raw_also,)
+    if isinstance(raw_also, list) and raw_also and all(isinstance(item, str) and item for item in raw_also):
+        return tuple(raw_also)
+    raise ValueError(f"runner_mapping pattern {pattern_str!r} has an invalid 'also' value")
 
 
 def _load_runner_mapping(meta: dict) -> None:
@@ -149,18 +162,28 @@ def _load_runner_mapping(meta: dict) -> None:
           <regex_pattern>:
             default: <partition_key>
             "310p": <partition_key>   # optional override for 310P files
+            also: <partition_key>     # optional extra partition; string or list
 
     Patterns are sorted longest first so more specific patterns match first.
+    ``also`` is applied after skip filtering and dedup so the extra group
+    keeps the same targets without being collapsed by the global dedup pass.
     """
-    global _RUNNER_MAPPING
+    global _RUNNER_MAPPING, _RUNNER_ALSO
     _RUNNER_MAPPING = []
+    _RUNNER_ALSO = []
     raw = list((meta.get("runner_mapping", {}) or {}).items())
     raw.sort(key=lambda x: -len(x[0]))
     for pattern_str, runner_config in raw:
+        if not isinstance(runner_config, dict):
+            raise ValueError(f"runner_mapping pattern {pattern_str!r} must be a mapping")
         runners: dict[str, PartitionKey] = {}
         for key, val in runner_config.items():
+            if key == "also":
+                continue
             runners[key] = str(val)
-        _RUNNER_MAPPING.append((re.compile(pattern_str), runners))
+        pattern = re.compile(pattern_str)
+        _RUNNER_MAPPING.append((pattern, runners))
+        _RUNNER_ALSO.append((pattern, _parse_also_partitions(pattern_str, runner_config.get("also"))))
 
 
 def _resolve_partition(file_path: str) -> PartitionKey | None:
@@ -383,34 +406,35 @@ def _route_explicit_test_target(
     )
 
 
-def _is_ops_target(target: str) -> bool:
-    path = _as_posix_path(_pytest_node_file_path(target)).rstrip("/")
-    prefix = _OPS_TEST_PREFIX.rstrip("/")
-    return path == prefix or path.startswith(_OPS_TEST_PREFIX)
+def _also_partitions_for(target: str) -> tuple[PartitionKey, ...]:
+    """Return the extra partitions declared by the first matching mapping rule."""
+    route_path = _as_posix_path(_pytest_node_file_path(target))
+    for pattern, also in _RUNNER_ALSO:
+        if pattern.search(route_path):
+            return also
+    return ()
 
 
-def _mirror_ops_tests_to_a5(groups: dict[PartitionKey, list[str]]) -> None:
-    """Also schedule selected ``two_card/ops`` tests on the A5 single-card runner.
+def _apply_also_partitions(groups: dict[PartitionKey, list[str]]) -> None:
+    """Copy selected tests onto every ``also`` partition from runner_mapping.
 
-    The directory route still sends these files to ``a3-2-ops``. This copy is
-    applied after skip filtering and dedup so the A5 group keeps the same
-    targets without being collapsed by the global dedup pass.
+    The primary route still sends each file to its ``default`` partition.
+    This copy runs after skip filtering and dedup so the extra groups keep
+    the same targets without being collapsed by the global dedup pass.
     """
-    mirrored: list[str] = []
-    seen: set[str] = set()
+    extras: dict[PartitionKey, list[str]] = defaultdict(list)
+    seen: dict[PartitionKey, set[str]] = defaultdict(set)
     for tests in groups.values():
         for target in tests:
-            if not _is_ops_target(target):
-                continue
             normalized = _as_posix_path(target)
-            if normalized in seen:
-                continue
-            mirrored.append(target)
-            seen.add(normalized)
-    if not mirrored:
-        return
-    existing = {_as_posix_path(target) for target in groups.get(_A5_OPS_PARTITION, [])}
-    groups[_A5_OPS_PARTITION].extend(target for target in mirrored if _as_posix_path(target) not in existing)
+            for partition in _also_partitions_for(target):
+                if normalized in seen[partition]:
+                    continue
+                extras[partition].append(target)
+                seen[partition].add(normalized)
+    for partition, targets in extras.items():
+        existing = {_as_posix_path(target) for target in groups.get(partition, [])}
+        groups[partition].extend(target for target in targets if _as_posix_path(target) not in existing)
 
 
 def _dedup_groups(groups: dict[PartitionKey, list[str]]) -> None:
@@ -531,6 +555,7 @@ def _validate_runner_config(
         raise ValueError("Partition configuration references unknown runner label(s): " + ", ".join(unknown_labels))
 
     referenced_partitions = {partition_key for _, variants in _RUNNER_MAPPING for partition_key in variants.values()}
+    referenced_partitions.update(partition_key for _, also in _RUNNER_ALSO for partition_key in also)
     unknown_partitions = sorted(referenced_partitions - partition_config.keys())
     if unknown_partitions:
         raise ValueError(
@@ -1011,8 +1036,8 @@ def main():
             parser.error(str(exc))
     else:
         # An override already places every non-CPU test on one runner.
-        # Mirroring again would run the same operator files twice there.
-        _mirror_ops_tests_to_a5(all_groups)
+        # Copying onto ``also`` partitions again would run those files twice.
+        _apply_also_partitions(all_groups)
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
 

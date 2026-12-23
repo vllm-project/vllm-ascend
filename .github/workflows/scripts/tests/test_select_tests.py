@@ -104,3 +104,14 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
 
     other = _selection_groups(["--explicit-e2e-tests", "tests/e2e/pull_request/one_card/test_linear_quantization.py"])
     assert all(group["partition_name"] != "a5-1" for group in other)
+
+    overridden = _selection_groups(
+        [
+            "--explicit-e2e-tests",
+            "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py",
+            "--runner-label-override",
+            "linux-a5-1",
+        ]
+    )
+    assert sum(group["tests"].split().count(ops_target) for group in overridden) == 1
+    assert len(overridden) == 1
