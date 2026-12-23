@@ -29,7 +29,7 @@ class TestMRv2Mtp310(TestBase):
         speculator = object.__new__(AscendMTPSpeculator310)
         speculator.device = torch.device("cpu")
         speculator.max_num_reqs = 2
-        speculator.max_model_len = 512
+        speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=512))
         speculator.advance_draft_positions = True
         speculator.block_tables = SimpleNamespace(
             num_kv_cache_groups=1,
