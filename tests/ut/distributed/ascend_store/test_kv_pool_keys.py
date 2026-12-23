@@ -193,13 +193,18 @@ def test_concurrent_template_discovery_is_idempotent():
 
 
 @pytest.mark.parametrize("backend_class", [MemcacheBackend, MooncakeBackend])
-def test_typed_format_switch_constructs_codec_only_for_compact_v1(backend_class):
-    compact = SimpleNamespace(additional_config={"kv_pool_key_format": _COMPACT_FORMAT})
-    legacy = SimpleNamespace(additional_config={"kv_pool_key_format": "legacy"})
+def test_extra_config_format_switch_constructs_codec_only_for_compact_v1(backend_class):
+    def config(extra_config):
+        return SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra_config))
+
+    compact = config({"kv_pool_key_format": _COMPACT_FORMAT})
+    legacy = config({"kv_pool_key_format": "legacy"})
 
     assert isinstance(backend_class.bind_key_codec(compact), KVPoolKeyCodec)
     assert backend_class.bind_key_codec(legacy) is None
-    assert backend_class.bind_key_codec(SimpleNamespace(additional_config={})) is None
+    assert backend_class.bind_key_codec(config({})) is None
+    with pytest.raises(ValueError, match="kv_pool_key_format"):
+        backend_class.bind_key_codec(config({"kv_pool_key_format": "compact"}))
 
 
 def _backend_with_codec() -> MemcacheBackend:

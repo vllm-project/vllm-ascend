@@ -19,6 +19,7 @@ import regex as re
 _BLOCK_HASH = re.compile(r"(?<=@)[0-9a-f]{64}(?=@|$)")
 _PARTIAL_KEY_MARKER = "@partial@"
 _KEY_FORMAT_CONFIG = "kv_pool_key_format"
+_LEGACY_FORMAT = "legacy"
 _COMPACT_FORMAT = "compact-template-sha256-128"
 _SHARD_ID_BYTES = 16
 # Domain separation for the neutral KV pool compact-key wire format. This is
@@ -51,8 +52,17 @@ class KVPoolKeyCodec:
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> KVPoolKeyCodec | None:
-        additional_config: Mapping[str, Any] = getattr(vllm_config, "additional_config", None) or {}
-        return cls() if additional_config.get(_KEY_FORMAT_CONFIG) == _COMPACT_FORMAT else None
+        transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        extra_config: Mapping[str, Any] = getattr(transfer_config, "kv_connector_extra_config", None) or {}
+        key_format = extra_config.get(_KEY_FORMAT_CONFIG, _LEGACY_FORMAT)
+        if key_format == _LEGACY_FORMAT:
+            return None
+        if key_format == _COMPACT_FORMAT:
+            return cls()
+        raise ValueError(
+            f"Invalid {_KEY_FORMAT_CONFIG} {key_format!r} in kv_connector_extra_config: "
+            f"expected {_LEGACY_FORMAT!r} or {_COMPACT_FORMAT!r}"
+        )
 
     def _shard_id(self, shard: tuple[str, str]) -> bytes:
         try:
