@@ -82,11 +82,7 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         nonlocal forward_started
         forward_started = True
         forward_fn(CUDAGraphMode.NONE)
-        # collect() can run inside an active stream capture (for example when
-        # npugraph_ex captures the operator dump); a device synchronize there
-        # is rejected with 107027. The capture's own teardown synchronizes.
-        if not torch.npu.is_current_stream_capturing():
-            torch.npu.synchronize()
+        torch.npu.synchronize()
 
     compile_static_kernel(collect, config=options)
     if not forward_started:
