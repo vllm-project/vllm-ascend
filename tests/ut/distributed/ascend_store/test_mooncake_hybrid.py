@@ -775,14 +775,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient"),
             patch.object(mooncake_backend.MooncakeBackend, "create_scheduler_client"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-                side_effect=lambda spec: (
-                    scheduler_tests._SparseSWAHitManager
-                    if getattr(spec, "sliding_window", None) is not None
-                    else scheduler_tests._PrefixHitManager
-                ),
-            ),
         ):
             scheduler = create_kv_pool_scheduler(
                 config, kv_cache_config=make_resolved_cache_config(config, group_config), use_layerwise=True

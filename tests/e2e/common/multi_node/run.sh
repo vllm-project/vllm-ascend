@@ -17,6 +17,11 @@ NC="\033[0m" # No Color
 MULTI_NODE_TEST_PATH="${MULTI_NODE_TEST_PATH:-tests/e2e/common/multi_node/test_multi_node.py}"
 
 # Configuration
+# Never read or write the pip HTTP cache. It lives on the shared /root/.cache
+# volume, where a stale index page cached by another lane hides newly published
+# nightly pins. Pod-wide for the whole script, including build-isolation
+# subprocesses, and pip will not create /root/.cache/pip.
+export PIP_NO_CACHE_DIR=1
 export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
 # cann and atb environment setup

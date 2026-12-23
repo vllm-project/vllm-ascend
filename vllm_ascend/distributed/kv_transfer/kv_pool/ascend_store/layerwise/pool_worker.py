@@ -1265,15 +1265,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if request.transfer.block_ids_by_group_np is not None:
             blocks = request.transfer.block_ids_by_group_np
         pages = []
-        for spec, groups, manager in self.cache_coordinator.attention_groups:
-            if manager is not SlidingWindowManager:
+        for lookup in self.cache_coordinator.attention_groups:
+            if lookup.manager_cls is not SlidingWindowManager:
                 continue
-            window = sliding_window_pages(end, spec.num_retained_tokens, spec.block_size)
-            for group in groups:
+            retained_tokens = SlidingWindowManager.sliding_window_reach(lookup.manager_config)
+            window = sliding_window_pages(end, retained_tokens, lookup.block_size)
+            for group in lookup.group_ids:
                 if group not in self._reused_layers_by_group:
                     continue
                 ids = blocks[group]
-                pages.append((group, spec.block_size, ids, window))
+                pages.append((group, lookup.block_size, ids, window))
         return pages
 
     @staticmethod
