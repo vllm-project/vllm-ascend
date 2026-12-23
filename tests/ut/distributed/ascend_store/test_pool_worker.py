@@ -2353,6 +2353,26 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 self.assertEqual(stats.data["load_get_keys"], 1)
                 self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
 
+    def test_shared_bulk_get_waits_once_before_first_copy(self):
+        worker = make_worker(self, kv_role="kv_both", extra_config={"load_async": False})
+        hit = SimpleNamespace(load_spec=SimpleNamespace(can_load=True))
+        miss = SimpleNamespace(load_spec=SimpleNamespace(can_load=False))
+        skip = SimpleNamespace(load_spec=None)
+        for layerwise, requests, expect_wait in (
+            (False, [skip, miss, hit, hit], True),
+            (False, [skip, miss], False),
+            (False, [], False),
+            (True, [hit], False),
+        ):
+            with self.subTest(layerwise=layerwise, requests=requests):
+                operations = MagicMock()
+                worker.shared_pool = SimpleNamespace(layerwise=layerwise, start_load=operations.start_load)
+                metadata = SimpleNamespace(requests=requests)
+                with patch.object(torch.npu, "current_stream", return_value=operations):
+                    worker.start_load_kv(metadata)
+                expected = [call.synchronize()] if expect_wait else []
+                self.assertEqual(operations.method_calls, [*expected, call.start_load(metadata)])
+
     def test_start_load_kv_sync_uses_only_locally_projected_groups(self):
         worker = make_worker(self, extra_config={"load_async": False})
         worker.grouped_block_size = [16, 16]

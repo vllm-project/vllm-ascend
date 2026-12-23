@@ -189,6 +189,8 @@ def test_shared_stateful_restore_uses_the_scheduled_checkpoint(monkeypatch):
                 copy_modes(pool.io, layout.objects((page - 1) * 16, 1, digest), True, False)
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.shared_pool = pool
+        worker.kv_role = pool.worker.vllm_config.kv_transfer_config.kv_role
+        worker.load_async = False
         with _serve_lookup(monkeypatch, scheduler, worker):
             hit, _ = scheduler.get_num_new_matched_tokens(request, 0)
             meta = _first_prefill(scheduler, request, hit, 64 - hit, [[1, 2, 3, 4], [0, 2, 0, 2]])

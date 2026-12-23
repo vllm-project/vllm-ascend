@@ -1649,6 +1649,12 @@ class KVPoolWorker(BaseKVPoolWorker):
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
         if self.shared_pool is not None:
+            # Bulk reads bypass the regular GET path. Wait once per batch so
+            # queued block zeroing cannot overwrite data restored by the store.
+            if not self.shared_pool.layerwise and any(
+                req.load_spec is not None and req.load_spec.can_load for req in metadata.requests
+            ):
+                self._wait_for_block_zeroing_before_get()
             self.shared_pool.start_load(metadata)
             return
         self.current_layer = 0
