@@ -28,3 +28,48 @@ time fraction f, local speedup s and added preparation fraction h, the
 projected speedup is 1 / (1 - f + f/s + h). Stop if even the zero-cost
 upper bound misses the goal or CANN already exploits the overlap. Preserve
 per-row causality, residuals and softmax in any subsequent prototype.
+
+## Reproduce
+
+From the repository root with PyTorch installed, run:
+
+```bash
+python benchmarks/qwen4_verify_kv_reuse.py --queries 4 --context 2048 --batch 1
+```
+
+Each row selects four groups per sampled 128-token page, reserving the
+last page for residuals. The generator samples up to 128 pages and uses
+the current QSA ratio of four. In the example all three cases have M=240
+and 15 selected pages. U is 60, 150 and 240 respectively. Pairwise Jaccard
+values follow ascending active row pairs. Empty unions produce JSON null.
+
+On an A3 host with the plugin and CANN operators installed, add `--npu`.
+The eager BF16 adapter uses six query heads, one KV head, dimension 256,
+NHD pages, seed 42 and default complete-group sorting. It reuses Q/K/V
+across cases. Three rotating trials each include five warmups followed by
+`--iterations` calls (default 50). Each JSON line reports one trial mean
+in milliseconds including preparation and metadata. Use `--case partial`
+(or `identical`, `disjoint`) to isolate a profiler trace. No device index
+export occurs in the benchmark. Use the profiler for isolated GBSA time.
+
+Sweep queries 1/2/4/6/8, batch 1/8/32 and contexts 2048/8192/32768/65536.
+Record revisions, launch command, device, CANN and torch_npu versions,
+individual trials and dispersion. Compare end-to-end TPOT p50/p95,
+throughput, acceptance and first greedy divergence separately on real
+workloads before considering a dispatch change.
+
+## Analyze a sampled target layer
+
+Call `analyze` outside graph capture and timing. It copies tensors to the
+host. Pass prepared indices [heads, rows, width], counts [heads, rows],
+per-row visible lengths, original request query boundaries, token-to-request
+mapping, explicit valid-row mask and request-level kernel page table.
+Use the row-layout preparation result for visibility when packed GBSA
+returns request lengths. Supply the actual ratio, page size and head
+dimension. Preserve only anonymized summaries. Log layer and sort setting
+alongside them. Never combine group identities across calls.
+
+Byte estimates cover complete groups. With `int8=True` the analyzer counts
+one FP32 dynamic K scale per token and head separately. Static V and P
+scales are independent of selections. This is accounting only. The benchmark
+executes BF16 exclusively. No serving feature is enabled or needs rollback.

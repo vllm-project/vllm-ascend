@@ -386,3 +386,42 @@ def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len(gbsa_ops):
     metadata.assert_called_once()
     torch.testing.assert_close(metadata.call_args.kwargs["cu_seqlens_q"], torch.arange(9))
     torch.testing.assert_close(metadata.call_args.kwargs["seqused_kv"], lengths)
+
+
+def test_verify_overlap_from_adapter(gbsa_ops):
+    from benchmarks.qwen4_verify_kv_reuse import analyze, synthetic
+
+    compact, visible, table, owners, starts = synthetic("partial", 4, 2048, 2)
+    query = torch.zeros(8, 4, 128, dtype=torch.bfloat16)
+    cache = torch.empty(32, 128, 2, 128, dtype=query.dtype)
+    gbsa.qsa_gbsa_attention(
+        query,
+        cache,
+        cache,
+        compact,
+        table,
+        owners,
+        visible - 1,
+        torch.tensor([2048, 2048], dtype=torch.int32),
+        torch.empty_like(query),
+        query_start_loc=starts,
+        max_query_len=4,
+    )
+    _, attention = gbsa_ops
+    args, kwargs = attention.call_args
+    assert kwargs["is_consistent_topk"] is False
+    assert kwargs["residual_block_mode"] == 1
+    result = analyze(
+        args[3],
+        args[4],
+        visible,
+        kwargs["cu_seqlens_q"],
+        owners,
+        torch.ones(8, dtype=torch.bool),
+        kwargs["block_table"],
+        ratio=4,
+        page_size=128,
+        head_dim=128,
+    )
+    assert len(result["records"]) == 4
+    assert result["potential"] == 0.375

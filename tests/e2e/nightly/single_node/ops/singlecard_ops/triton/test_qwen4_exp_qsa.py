@@ -552,6 +552,68 @@ def test_qwen4_exp_gbsa_npugraph_replays_updated_input() -> None:
     _assert_gbsa_close(captured_output, expected_replay)
 
 
+@torch.inference_mode()
+def test_verify_partial_overlap_graph_replay():
+    """Keep independent selections and implicit tails across a page boundary."""
+    torch.manual_seed(42)
+    query = torch.randn(3, 4, 128, dtype=torch.bfloat16, device="npu")
+    keys = torch.randn(2, 128, 2, 128, dtype=query.dtype, device="npu")
+    values = torch.randn_like(keys)
+    table = torch.tensor([[1, 0]], dtype=torch.int32, device="npu")
+    owners = torch.zeros(3, dtype=torch.int32, device="npu")
+    positions = torch.arange(128, 131, device="npu")
+    lengths = torch.tensor([131], dtype=torch.int32, device="npu")
+    starts = torch.tensor([0, 3], dtype=torch.int64, device="npu")
+    compact = torch.full((3, 515), -1, dtype=torch.int32, device="npu")
+    compact[:2, :2] = torch.tensor([[1, 3], [2, 3]], dtype=torch.int32, device="npu")
+    for i in range(3):
+        compact[i, 512 : 513 + i] = torch.arange(128, 129 + i, dtype=torch.int32, device="npu")
+    output = torch.empty_like(query)
+
+    def call():
+        return qsa_gbsa_attention(
+            query,
+            keys,
+            values,
+            compact,
+            table,
+            owners,
+            positions,
+            lengths,
+            output,
+            query_start_loc=starts,
+            max_query_len=3,
+        )
+
+    call()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+        captured = call()
+
+    original = values.clone()
+    first = output[0].clone()
+    for group in (2, 0, 2):
+        compact[1, 0] = group
+        values.copy_(original)
+        if group == 0:
+            values[1, :4].fill_(32)
+            values[0, 2].fill_(32)
+        graph.replay()
+        torch.npu.synchronize()
+        expected = []
+        for i, groups in enumerate(([1, 3], [group, 3], [])):
+            tokens = [t for g in groups for t in range(4 * g, 4 * g + 4)] + list(range(128, 129 + i))
+            physical = torch.tensor([(1 - t // 128) * 128 + t % 128 for t in tokens], device="npu")
+            k = keys.flatten(0, 1)[physical].float().repeat_interleave(2, dim=1)
+            v = values.flatten(0, 1)[physical].float().repeat_interleave(2, dim=1)
+            scores = torch.einsum("hd,shd->hs", query[i].float(), k) / math.sqrt(128)
+            expected.append(torch.einsum("hs,shd->hd", scores.softmax(-1), v))
+        _assert_gbsa_close(captured, torch.stack(expected))
+        if group == 0:
+            torch.testing.assert_close(captured[0], first, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @torch.inference_mode()
 def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(packed: bool) -> None:
