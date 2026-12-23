@@ -23,8 +23,7 @@ from contextlib import contextmanager
 
 import torch
 from acl.rt import memcpy  # type: ignore # noqa: F401
-from vllm.device_allocator import AllocationData, HandleType, alloc_conf  # noqa: F401
-from vllm.device_allocator.cumem import CuMemAllocator
+from vllm.device_allocator import AllocationData, HandleType, alloc_conf, cumem  # noqa: F401
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
@@ -62,7 +61,12 @@ ACL_MEMCPY_DEVICE_TO_HOST = 2
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
 
-class CaMemAllocator(CuMemAllocator):
+def _pool_alloc_conf() -> str:
+    # torch_npu already skips expandable segments for pluggable pools.
+    return "" if current_platform.device_type == "npu" else alloc_conf.current_alloc_conf()
+
+
+class CaMemAllocator(cumem.CuMemAllocator):
     """
     A singleton class that manages a memory pool for CANN tensors.
     The memory in this pool can be offloaded or discarded when the
@@ -114,12 +118,14 @@ class CaMemAllocator(CuMemAllocator):
 
     def __init__(self):
         super().__init__()
-        # CuMem reads the environment before calling our NPU pool hook.
-        # Standalone CaMem users may never construct an NPUWorker.
+        # CuMem can replay stale startup settings before the NPU pool hook.
+        # Adapt only its local reader, without importing worker patches.
         if current_platform.device_type == "npu" and alloc_conf.expandable_segments_enabled_from_env():
-            from vllm_ascend.patch.worker.patch_cumem import install
-
-            install()
+            if cumem.current_alloc_conf is _pool_alloc_conf:
+                return
+            if cumem.current_alloc_conf is not alloc_conf.current_alloc_conf:
+                raise RuntimeError("CaMem cannot replace an existing custom CuMem config reader")
+            cumem.current_alloc_conf = _pool_alloc_conf
 
     @staticmethod
     def _create_and_map(allocation_handle: HandleType) -> None:

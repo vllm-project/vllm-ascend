@@ -28,11 +28,11 @@
 
 # What's Patched and how it works:
 # --------------------------------
-# * worker/patch_cumem.py (installed on demand by CaMemAllocator):
+# * vllm_ascend/device_allocator/camem.py (CaMemAllocator initialization):
 #   Target: vllm.device_allocator.cumem.current_alloc_conf
 #   Why: The CUDA fallback may overwrite live NPU settings before the pool hook.
-#   How: Skip CuMem's global toggle on NPU when the fallback enables it.
-#        torch_npu routes pluggable pools independently of the default pool.
+#   How: Skip CuMem's global toggle on NPU only when its fallback enables it.
+#        Standalone pools do not require worker initialization.
 #   Related PR: https://github.com/vllm-project/vllm-ascend/pull/26419
 #   Future plan: Remove when both supported vLLM versions delegate the toggle
 #                to the backend or skip it for NPU pluggable pools.

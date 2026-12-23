@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 import pytest
 import torch
@@ -109,14 +110,22 @@ def _check_expandable_pool_config():
 
     torch.npu.set_device(0)
     allocator = _allocator()
-    # The live settings deliberately differ from the startup environment.
-    torch.npu.memory._set_allocator_settings("expandable_segments:True,max_non_split_rounding_mb:96")
+    assert "vllm_ascend.patch.worker" not in sys.modules
 
     def check_settings(rounding_mb):
         settings = torch.npu.memory._snapshot()["allocator_settings"]
         assert settings["expandable_segments"]
         assert settings["max_non_split_rounding_size"] == rounding_mb * (1 << 20)
 
+    check_settings(64)
+    default = torch.empty(4 << 20, device="npu", dtype=torch.uint8)
+    assert any(
+        s["is_expandable"] and s["address"] <= default.data_ptr() < s["address"] + s["total_size"]
+        for s in torch.npu.memory_snapshot()
+    )
+
+    # The live settings deliberately differ from the startup environment.
+    torch.npu.memory._set_allocator_settings("max_non_split_rounding_mb:96")
     with allocator.use_memory_pool("runtime"):
         check_settings(96)
         tensor = torch.full((1 << 20,), 13, device="npu", dtype=torch.uint8)

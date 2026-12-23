@@ -281,29 +281,30 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
 
-    def test_pool_reader_installation(self, monkeypatch):
-        from vllm_ascend.patch.worker import patch_cumem
-
-        assert CaMemAllocator.use_memory_pool is cumem.CuMemAllocator.use_memory_pool
+    def test_pool_config_reader(self, monkeypatch):
+        monkeypatch.setattr(camem_module, "current_platform", SimpleNamespace(device_type="npu"))
         original = alloc_conf.current_alloc_conf
         monkeypatch.setattr(cumem, "current_alloc_conf", original)
-        monkeypatch.setattr(patch_cumem, "current_platform", SimpleNamespace(device_type="npu"))
-        patch_cumem.install()
-        patch_cumem.install()
+        monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:False")
+        CaMemAllocator()
+        assert cumem.current_alloc_conf is original
+
+        monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+        CaMemAllocator()
+        CaMemAllocator()  # Reinitialization must be safe.
         assert cumem.current_alloc_conf() == ""
         assert alloc_conf.current_alloc_conf is original
 
-        monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-        monkeypatch.setattr(patch_cumem, "current_platform", SimpleNamespace(device_type="cuda"))
+        monkeypatch.setattr(camem_module, "current_platform", SimpleNamespace(device_type="cuda"))
         assert cumem.current_alloc_conf() == original()
 
     def test_pool_reader_preserves_third_party_patch(self, monkeypatch):
-        from vllm_ascend.patch.worker import patch_cumem
-
+        monkeypatch.setattr(camem_module, "current_platform", SimpleNamespace(device_type="npu"))
+        monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
         other_reader = Mock(return_value="custom")
         monkeypatch.setattr(cumem, "current_alloc_conf", other_reader)
         with pytest.raises(RuntimeError, match="custom CuMem config reader"):
-            patch_cumem.install()
+            CaMemAllocator()
         assert cumem.current_alloc_conf is other_reader
 
     def test_use_memory_pool_context_manager(self):
