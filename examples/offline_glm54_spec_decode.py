@@ -30,7 +30,7 @@ def check_engine_draft(spec, method):
     print(f"Resolved method={actual}, draft={architectures[0]}")
 
 
-def report_acceptance(metrics, require_acceptance=True):
+def report_acceptance(metrics, require_acceptance=True, steps=None):
     counts = {}
     for name in ("num_drafts", "num_draft_tokens", "num_accepted_tokens"):
         values = [m.value for m in metrics if m.name == f"vllm:spec_decode_{name}"]
@@ -41,6 +41,14 @@ def report_acceptance(metrics, require_acceptance=True):
     drafts, proposed, accepted = counts.values()
     if drafts <= 0 or proposed < drafts or not 0 <= accepted <= proposed:
         raise RuntimeError("Invalid speculation counters")
+    if steps is not None and proposed > drafts * steps:
+        raise RuntimeError("Draft token count exceeds the configured proposal budget")
+    positions = [m.values for m in metrics if m.name == "vllm:spec_decode_num_accepted_tokens_per_pos"]
+    if positions:
+        by_step = [sum(values) for values in zip(*positions, strict=True)]
+        if sum(by_step) != accepted or any(b > a for a, b in zip([drafts] + by_step, by_step)):
+            raise RuntimeError("Inconsistent accepted draft prefix counters")
+        print(f"Accepted tokens by position = {by_step}")
     if require_acceptance and accepted == 0:
         raise RuntimeError("No accepted tokens recorded")
     length = 1 + accepted / drafts
@@ -52,6 +60,8 @@ def generate(args, draft):
     from vllm import LLM, SamplingParams
 
     spec = {"method": args.method, "model": draft, "num_speculative_tokens": args.tokens} if draft else None
+    if draft and args.method == "dflash":
+        spec["draft_tensor_parallel_size"] = args.tp
     if args.probabilistic:
         spec.update(draft_sample_method="probabilistic", rejection_sample_method="block", kv_cache_dtype="auto")
     llm = LLM(
@@ -85,7 +95,7 @@ def generate(args, draft):
     else:
         outputs = llm.generate(prompts, SamplingParams(temperature=0, max_tokens=64))
     if draft:
-        report_acceptance(llm.get_metrics(), require_acceptance=not args.probabilistic)
+        report_acceptance(llm.get_metrics(), require_acceptance=not args.probabilistic, steps=args.tokens)
     sequences = [list(output.outputs[0].token_ids) for output in outputs]
     if len(sequences) != 2 or not all(sequences):
         raise RuntimeError("Expected two non-empty generations")

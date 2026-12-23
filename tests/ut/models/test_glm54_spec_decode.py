@@ -8,7 +8,14 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from vllm_ascend.models.glm54_spec_decode import ImageAuxCapture, split_draft_groups, validate_ascend_draft
+from vllm_ascend.models.glm54_spec_decode import (
+    ImageAuxCapture,
+    check_dflash2_runtime,
+    expand_dflash2_weights,
+    shard_dflash2_config,
+    split_draft_groups,
+    validate_ascend_draft,
+)
 
 BOUNDARIES = (82, 88, 94, 100, 106)
 LAYOUT = SimpleNamespace(coda_start=82, effective_layers=106)
@@ -339,3 +346,95 @@ def test_acceptance_includes_bonus_and_sums_counters():
     metrics[-1].value = 36
     with pytest.raises(RuntimeError, match="Invalid"):
         report(metrics)
+
+
+@pytest.mark.parametrize(("tp", "copies"), [(8, 2), (16, 4)])
+def test_dflash2_load_time_sharding(tp, copies):
+    cfg = config()
+    cfg.parallel_config.tensor_parallel_size = tp
+    model = cfg.speculative_config.draft_model_config
+    hf = model.hf_config
+    hf.head_dim = 64
+    hf.num_hidden_layers = 5
+    model.hf_text_config = hf
+    validate_ascend_draft(cfg, LAYOUT)
+    local, factor = shard_dflash2_config(cfg, tp)
+    assert factor == copies
+    expanded = local.speculative_config.draft_model_config.hf_config
+    assert expanded.num_key_value_heads == 3 * tp
+    assert hf.num_key_value_heads == 12
+    assert local.speculative_config.draft_model_config.hf_text_config is expanded
+    assert shard_dflash2_config(local, tp)[1] == 1
+    # Tiny projections preserve the real head layout and all five layers.
+    expanded.hidden_size = 2
+    weight = torch.arange(12).bfloat16().repeat_interleave(64).view(-1, 1).expand(-1, 2)
+    weights = {f"layers.{i}.self_attn.{p}_proj.weight": weight for i in range(5) for p in ("k", "v")}
+    weights["fc.weight"] = torch.ones(2, 10)
+    loaded = dict(expand_dflash2_weights(weights.items(), copies, expanded))
+    assert loaded["fc.weight"] is weights["fc.weight"]
+    for key in weights:
+        if key == "fc.weight":
+            continue
+        heads = loaded[key].view(tp, 3, 64, 2)[:, :, 0, 0]
+        assignments = heads.repeat_interleave(96 // tp // 3, dim=1)
+        torch.testing.assert_close(assignments.flatten(), torch.arange(96).div(8, rounding_mode="floor").bfloat16())
+    with pytest.raises(ValueError, match="Missing"):
+        list(expand_dflash2_weights([], copies, expanded))
+    with pytest.raises(ValueError, match="BF16"):
+        list(expand_dflash2_weights([("layers.0.self_attn.k_proj.weight", weight.float())], copies, expanded))
+
+
+def test_dflash2_block_cache_bindings():
+    cfg = config()
+    cfg.speculative_config.draft_sample_method = "probabilistic"
+    names = [f"draft.{i}" for i in range(5)]
+    attn = SimpleNamespace(num_kv_heads=3, head_dim=64)
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_hidden_layers=5),
+        get_draft_kv_cache_layer_names=lambda: names,
+        model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)] * 5),
+    )
+    cache = SimpleNamespace(values=torch.full((2, 7, 32), -torch.inf), row_mapping=None)
+    runner = SimpleNamespace(
+        vllm_config=cfg,
+        model=model,
+        draft_kv_cache_group_ids=[3],
+        _context_slot_mappings=torch.zeros(1, 8, dtype=torch.int32),
+        _layer_group_idx=[0] * 5,
+        draft_logits=cache,
+        max_num_reqs=2,
+        num_speculative_steps=7,
+        vocab_size=32,
+        use_fp64_gumbel=False,
+    )
+    pages = {3: {name: SimpleNamespace(num_kv_heads=3, head_size=64) for name in names}}
+    check_dflash2_runtime(runner, pages)
+    cache.row_mapping = torch.tensor([1, 0])
+    with pytest.raises(ValueError, match="replicated"):
+        check_dflash2_runtime(runner, pages)
+    cache.row_mapping = None
+    cache.values = cache.values.half()
+    with pytest.raises(ValueError, match="FP32"):
+        check_dflash2_runtime(runner, pages)
+    cfg.speculative_config.draft_sample_method = "greedy"
+    runner.draft_logits = None
+    check_dflash2_runtime(runner, pages)
+    pages[3][names[-1]].num_kv_heads = 12
+    with pytest.raises(ValueError, match="KV layout"):
+        check_dflash2_runtime(runner, pages)
+
+
+def test_block_acceptance_prefix():
+    script = Path(__file__).resolve().parents[3] / "examples/offline_glm54_spec_decode.py"
+    report = runpy.run_path(str(script))["report_acceptance"]
+    metrics = [
+        SimpleNamespace(name=f"vllm:spec_decode_num_{k}", value=v)
+        for k, v in [("drafts", 3), ("draft_tokens", 21), ("accepted_tokens", 6)]
+    ]
+    metrics.append(SimpleNamespace(name="vllm:spec_decode_num_accepted_tokens_per_pos", values=[3, 2, 1, 0, 0, 0, 0]))
+    assert report(metrics, steps=7) == 3
+    with pytest.raises(RuntimeError, match="budget"):
+        report(metrics, steps=6)
+    metrics[-1].values = [3, 1, 2, 0, 0, 0, 0]
+    with pytest.raises(RuntimeError, match="prefix"):
+        report(metrics, steps=7)

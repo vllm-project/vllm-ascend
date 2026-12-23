@@ -49,20 +49,30 @@ The candidate selector requires an unquantized LM head. Start with local eager e
 PP=PCP=DCP=1 and sufficient HBM. HiSparse and KV transfer are excluded.
 The example uses text prompts and compares greedy outputs, without testing multimodal generation.
 
-The target has 64 query heads. The draft has 96 query heads and 12 KV heads.
-TP1, TP2 and TP4 can partition both directly. For TP8 or TP16, prepare a **new** draft
-directory from the single-file BF16 checkpoint with separate K and V projections.
-Replication preserves each query head's KV assignment while increasing draft projection
-storage and cache use. TP8 expands 12 KV heads to 24 and TP16 expands them to 48.
-Use a fresh output directory. Leave the original checkpoint intact.
+The target has 64 query heads. For the original BF16 DFlash2 weights (96 query
+heads, 12 KV heads, head dimension 64), the loader now repeats whole K and V heads
+before the normal TP weight loader slices them. The checkpoint stays unchanged.
+The five attention layers each use three local KV heads on TP8 and TP16. Each
+layer requires 768 bytes per cached token per rank for unpadded BF16 K and V.
+The sliding window is 2,048 tokens. Cache allocation also depends on block size
+and retention policy.
+
+| Draft TP | Query heads per rank | Physical KV heads | Copies per original KV head |
+| --- | --- | --- | --- |
+| 8 | 12 | 24 | 2 |
+| 16 | 6 | 48 | 4 |
+
+Use the original draft with either TP degree. The host loader materializes
+the repeated projections before partitioning. To prepare them once offline,
+`prepare_dflash2.py` remains available for single-file checkpoints with
+separate BF16 K/V projections. Already expanded heads bypass runtime expansion.
 
 ```bash
-python /pr/examples/glm54_spec_decode/prepare_dflash2.py /weights/dflash2 /work/dflash2-tp16 --tp 16
-python /pr/examples/offline_glm54_spec_decode.py \
-    --target /weights/GLM-5.4-OPD-MXFP8 --draft /work/dflash2-tp16 --tp 16
+python /pr/examples/offline_glm54_spec_decode.py --target /weights/GLM-5.4 --draft /weights/dflash2 --tp 8
+python /pr/examples/offline_glm54_spec_decode.py --target /weights/GLM-5.4 --draft /weights/dflash2 --tp 16
 ```
 
-The second command first starts a baseline engine in a separate process and checks for
+Each command first starts a baseline engine in a separate process and checks for
 nonempty outputs. After it exits, the speculative run requests seven proposals per step
 and checks for nonzero draft and accepted token counts and exact greedy token equality.
 This is a smoke test. Verify the baseline independently against a reference model before
@@ -70,7 +80,14 @@ interpreting parity as evidence of model accuracy.
 
 ### Probabilistic DFlash2 smoke test
 
-Add `--probabilistic` to the offline command for the OPD-MXFP8 verifier.
+Add `--probabilistic` to either command for the OPD-MXFP8 verifier.
+The original GLM-5.4 MXFP8 files on ModelScope matched all 282 published
+Hugging Face weight hashes at revision `e123c583`. Recheck converted weights.
+The runtime checks that every draft layer maps to its local KV layout and that
+the verifier receives replicated FP32 proposal logits. Do not enable entropy
+verification with block verification. For a kernel-only check on NPU, run
+`pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rejection_sample_v2.py -k glm54_dflash2`
+from the PR checkout in a compatible environment.
 The script checks seven proposals, the checkpoint's top-16 selector and block
 verification. It uses chat prompts with temperature 1.0, top-p 0.95 and maximum
 reasoning effort. Prefix caching is disabled. Acceptance length includes the

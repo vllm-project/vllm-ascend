@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """DFlash2 and DSpark compatibility for the GLM-5.4 deployment image."""
 
+from copy import copy
+
 try:
     from vllm.models.glm_loop.common.spec_decode import validate_glm_loop_draft
 except ModuleNotFoundError as exc:
@@ -42,6 +44,74 @@ def _validate_image_draft(method, draft, end, width, *, glm_mla=False):
         raise ValueError(f"GLM-5.4 needs auxiliary boundaries in [0, {end}]")
     if tuple(sorted(set(ids))) != ids:
         raise ValueError("GLM-5.4 auxiliary boundaries must be strictly increasing")
+
+
+def _kv_copies(draft, tp):
+    # With 96 queries, TP8 owns 12 queries and TP16 owns 6. Repeat each
+    # original KV head 2 or 4 times, leaving exactly three KV heads per rank.
+    if (
+        tp in (8, 16)
+        and draft.num_attention_heads == 96
+        and draft.num_key_value_heads == 12
+        and getattr(draft, "head_dim", None) == 64
+        and getattr(draft, "architectures", []) == ["DFlash2DraftModel"]
+        and not getattr(draft, "quantization_config", None)
+        and (getattr(draft, "dflash_config", None) or {}).get("attention_mode") != "mla"
+    ):
+        return tp // 4
+    return 1
+
+
+def shard_dflash2_config(config, tp):
+    """Give the draft constructor its physical head count without changing the checkpoint config."""
+    spec = config.speculative_config
+    draft = spec.draft_model_config.hf_config
+    copies = _kv_copies(draft, tp)
+    if copies == 1:
+        return config, copies
+    if getattr(spec.draft_model_config, "quantization", None):
+        raise ValueError("GLM-5.4 KV expansion requires an unquantized draft")
+    local = copy(config)
+    local.speculative_config = copy(spec)
+    model = copy(spec.draft_model_config)
+    local.speculative_config.draft_model_config = model
+    model.hf_config = copy(draft)
+    model.hf_config.num_key_value_heads = draft.num_key_value_heads * copies
+    if getattr(model, "hf_text_config", None) is draft:
+        model.hf_text_config = model.hf_config
+    return local, copies
+
+
+def expand_dflash2_weights(weights, copies, config):
+    """Expand K/V before the normal QKV loader and context writer split by TP."""
+    import torch
+
+    dim = config.head_dim
+    heads = config.num_key_value_heads // copies
+    expected = {
+        f"layers.{layer}.self_attn.{proj}_proj.weight"
+        for layer in range(config.num_hidden_layers)
+        for proj in ("k", "v")
+    }
+    for name, weight in weights:
+        if ".self_attn.qkv_proj." in name:
+            raise ValueError("GLM-5.4 requires separate K/V draft projections")
+        if ".self_attn.k_proj." in name or ".self_attn.v_proj." in name:
+            shape = (heads * dim, config.hidden_size) if name.endswith(".weight") else (heads * dim,)
+            if (
+                weight.dtype != torch.bfloat16
+                or tuple(weight.shape) != shape
+                or not name.endswith((".weight", ".bias"))
+            ):
+                raise ValueError(f"Expected a BF16 draft projection of shape {shape} for {name}")
+            if name.endswith(".weight"):
+                if name not in expected:
+                    raise ValueError(f"Unexpected or duplicate draft projection {name}")
+                expected.remove(name)
+            weight = weight.unflatten(0, (heads, dim)).repeat_interleave(copies, dim=0).flatten(0, 1)
+        yield name, weight
+    if expected:
+        raise ValueError(f"Missing draft projections: {sorted(expected)}")
 
 
 def validate_ascend_draft(vllm_config, layout):
@@ -106,9 +176,46 @@ def validate_ascend_draft(vllm_config, layout):
         return
     # The Qwen3 attention layer shards KV heads, or replicates whole heads.
     # The 12-KV-head GLM draft cannot use the usual target-only TP8/16.
-    kv = draft.num_key_value_heads
+    kv = draft.num_key_value_heads * (_kv_copies(draft, tp) if method == "dflash" else 1)
     if draft.num_attention_heads % tp or (kv % tp and tp % kv):
         raise ValueError(f"Draft head layout ({draft.num_attention_heads} Q, {kv} KV) is incompatible with TP={tp}")
+
+
+def check_dflash2_runtime(runner, layouts):
+    """Check the actual bindings after attention setup, before writing the first block."""
+    import torch
+
+    spec = runner.vllm_config.speculative_config
+    draft = runner.model.config
+    names = runner.model.get_draft_kv_cache_layer_names()
+    if len(names) != draft.num_hidden_layers or len(set(names)) != len(names):
+        raise ValueError("GLM-5.4 DFlash2 requires one KV owner per draft layer")
+    groups = runner.draft_kv_cache_group_ids
+    if runner._context_slot_mappings.shape[0] != len(groups):
+        raise ValueError("Missing draft KV slot mappings")
+    indices = runner._layer_group_idx
+    if indices is None or len(indices) != len(names) or any(i < 0 or i >= len(groups) for i in indices):
+        raise ValueError("Invalid layer to KV group mapping")
+    for i, name in enumerate(names):
+        group = groups[indices[i]]
+        page = layouts[group].get(name)
+        layer = runner.model.model.layers[i].self_attn
+        if page is None or page.num_kv_heads != layer.num_kv_heads or page.head_size != layer.head_dim:
+            raise ValueError(f"GLM-5.4 draft KV layout mismatch for {name}")
+    if spec.draft_sample_method != "probabilistic":
+        return
+    cache = runner.draft_logits
+    if cache is None or getattr(cache, "row_mapping", None) is not None:
+        raise ValueError("GLM-5.4 probabilistic verification requires replicated draft logits")
+    scores = cache if isinstance(cache, torch.Tensor) else cache.values
+    if scores.dtype != torch.float32 or scores.shape != (
+        runner.max_num_reqs,
+        runner.num_speculative_steps,
+        runner.vocab_size,
+    ):
+        raise ValueError("Expected FP32 draft logits indexed by request, step and vocabulary")
+    if runner.use_fp64_gumbel:
+        raise ValueError("NPU DFlash2 sampling requires FP32 Gumbel noise")
 
 
 def split_draft_groups(names, configs):
