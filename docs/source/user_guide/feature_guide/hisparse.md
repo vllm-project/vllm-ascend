@@ -1,12 +1,12 @@
 # HiSparse on Ascend
 
-This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse MLA KV rows and refills only the missing rows selected by attention to reduce the NPU cache capacity needed for long contexts, and describes how to configure, verify, and tune it for sparse RoPE MLA/SFA models served by Model Runner V2 on A2/A3 and 950PR&950DT Products.
+This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse MLA KV rows and refills only the missing rows selected by attention to reduce the NPU cache capacity needed for long contexts, and describes how to configure, verify, and tune it for sparse RoPE MLA/SFA models served by Model Runner V2 on A3 and 950PR&950DT Products.
 
 ## Feature Introduction
 
 HiSparse keeps a Host mirror of sparse MLA KV rows and refills only the missing
 rows selected by attention. This reduces the NPU cache capacity needed for long
-contexts. The experimental Ascend backend supports A2/A3 through the arch22
+contexts. The experimental Ascend backend supports A3 through the arch22
 resolver and 950PR&950DT Products through the SIMT resolver. 950PR&950DT Products require a SIMT-capable CANN 9.2
 toolchain; build the custom operators for the target architecture.
 
@@ -23,10 +23,10 @@ together before evicting Hot rows.
 ### Usage Scenarios
 
 Use HiSparse with Model Runner V2 for sparse RoPE MLA/SFA models serving long
-contexts. A2/A3 support INT8 C8 KV: Main KV stores INT8 values, BF16 RoPE and
+contexts. A3 supports INT8 C8 KV: Main KV stores INT8 values, BF16 RoPE and
 FP32 scales; Indexer KV stores INT8 values with FP16 scales. 950PR&950DT Products retain BF16 KV
 and native C8 (E4M3FN values with FP32 scales), with independent Main and
-Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
+Indexer KV dtype selection. The A3 extension does not add a BF16 HiSparse
 serving path or change the existing non-HiSparse BF16 path.
 
 On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you can
@@ -38,8 +38,8 @@ across requests.
 
 | Category | Constraint |
 | --- | --- |
-| Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
-| Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
+| Hardware and software | A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
+| Cache formats | A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
@@ -70,7 +70,7 @@ For native C8 on 950PR&950DT Products, replace the two dtype options with:
 --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
 ```
 
-For A2/A3 INT8 C8, use a compatible INT8 KV model and replace the two dtype
+For A3 INT8 C8, use a compatible INT8 KV model and replace the two dtype
 options with:
 
 ```bash

@@ -132,6 +132,9 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
         runtime.region_stride = hot_size
     else:
         runtime.hot_buffer_stride = hot_size
+        runtime.rows_per_unit = 1
+        runtime.residency_hot = runtime.hot
+        runtime.residency_host_cache = runtime.host_cache
     runtime.index_group = SimpleNamespace(
         device_global_indices=tags,
         lru_slots=lru,

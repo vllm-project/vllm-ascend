@@ -86,7 +86,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "tools/**",
         "!tools/tests/**",
         "CMakeLists.txt",
-        ".github/workflows/scripts/test_selector.py",
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
@@ -110,7 +109,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
-        ".github/workflows/scripts/test_selector.py",
     ),
     "ci_pipeline_logic": (
         ".github/workflows/pr_test.yaml",
@@ -315,7 +313,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:

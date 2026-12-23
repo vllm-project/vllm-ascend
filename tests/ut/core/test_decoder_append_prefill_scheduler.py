@@ -48,6 +48,9 @@ class Output(SimpleNamespace):
 class TestRequest(SimpleNamespace):
     __test__ = False
     __hash__: ClassVar[Any] = object.__hash__
+    prefill_remaining_token_num: int | None = None
+    prefill_progress_report_interval: int = 0
+    has_failed_kv_load: bool = False
 
     def is_finished(self):
         return self.status.is_finished(self.status)
@@ -79,6 +82,7 @@ def scheduler_dependencies(monkeypatch):
             kv_cache_config=kwargs["kv_cache_config"],
             group_block_sizes=(16,),
             enable_partial_hash_hits=False,
+            num_recyclable_hit_blocks=Mock(return_value=0),
         ),
     )
     monkeypatch.setattr(sched_base_mod, "EventPublisherFactory", SimpleNamespace(create=lambda *args: Mock()))
@@ -142,6 +146,7 @@ def make_scheduler(cls):
             scheduler_reserve_full_isl=False,
             cache_aware_admission_window=0,
             cache_aware_admission_threshold=0.5,
+            enable_prefill_progress=False,
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks=128,
@@ -501,7 +506,6 @@ def test_combined_mixed_batch_preserves_recompute_padding_in_either_order(combin
 @pytest.fixture
 def platform_runtime(monkeypatch):
     monkeypatch.setattr(platform, "logger", Mock())
-    monkeypatch.setattr(platform, "_validate_kv_load_failure_policy", lambda config: None)
     monkeypatch.setattr(platform, "refresh_block_size", Mock())
     monkeypatch.setattr(platform, "_downgrade_swa_bounded_replay", Mock())
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
@@ -681,7 +685,7 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(combined, evict_before_
 @pytest.mark.parametrize("recompute", [False, True])
 def test_append_prefill_selects_decoder_scheduler(platform_runtime, async_enabled, recompute):
     config, ascend_config = make_platform_config(async_enabled=async_enabled, recompute=recompute)
-    platform_runtime._check_ascend_config(config, ascend_config)
+    platform_runtime._configure_scheduler(config, ascend_config)
     platform_runtime._setup_worker_and_scheduler(config, ascend_config)
     name = "DecoderAppendPrefillRecomputeScheduler" if recompute else "DecoderAppendPrefillScheduler"
     if async_enabled:
@@ -692,7 +696,7 @@ def test_append_prefill_selects_decoder_scheduler(platform_runtime, async_enable
 def test_append_prefill_rejects_prefiller(platform_runtime):
     config, ascend_config = make_platform_config(role="kv_producer")
     with pytest.raises(ValueError, match="Decoder append-prefill is only supported on PD-disaggregated D nodes"):
-        platform_runtime._check_ascend_config(config, ascend_config)
+        platform_runtime._configure_scheduler(config, ascend_config)
 
 
 @pytest.mark.parametrize(

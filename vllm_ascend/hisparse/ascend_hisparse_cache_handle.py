@@ -82,7 +82,8 @@ class AscendHiSparseCacheHandle:
                 and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
             )
         else:
-            active = cache.prefetch_decode_group or not group.followers
+            prefetch = cache.prefetch_decode_group if vllm_version_is("0.35.0") else cache.forward.prefetch_decode_group
+            active = prefetch or not group.followers
         group.use_c8_overlap = active
         return active
 
@@ -112,22 +113,35 @@ class AscendHiSparseCacheHandle:
         assert host is not None
         rows, topk = logical_topk.shape
         group = runtime.index_group
-        shared_rows = runtime._step_rows(rows)
+        if vllm_version_is("0.35.0"):
+            shared_rows = runtime._step_rows(rows)
+            first_request = 0
+        else:
+            shared_rows = runtime._step_rows(rows, cache.forward.token_offset)
+            first_request = cache.forward.request_offset
         shared = group.shared_topk
         physical = shared.physical_topk_indices[shared_rows]
         plan_width = topk + HOST_PLAN_BITMAP_WORDS
         plan = ops.workspace.first_refs[: rows * plan_width].view(rows, plan_width)
         host_block_table = get_host_block_table(cache)
         assert host_block_table is not None
+        hot_block_table = runtime.hot_block_table
+        request_state_indices = runtime.request_state_indices
+        if first_request:
+            # Request IDs are local to this microbatch, while the tables cover the whole step.
+            assert request_state_indices is not None
+            hot_block_table = hot_block_table[first_request:]
+            request_state_indices = request_state_indices[first_request:]
+            host_block_table = host_block_table[first_request:]
         ops.hisparse_resolve_residency(
             runtime.host_cache,
             runtime.hot.cache,
-            runtime.hot_block_table,
+            hot_block_table,
             logical_topk,
             shared.device_topk_rows[shared_rows],
             group.device_global_indices,
             group.lru_slots,
-            runtime.request_state_indices,
+            request_state_indices,
             get_hot_stride(runtime),
             runtime.max_union_rows,
             group.swap_stats,
@@ -158,6 +172,9 @@ class AscendHiSparseCacheHandle:
         with group.copy_stream:
             for follower in group.followers:
                 follower._swap_rows(shared_rows)
+                if not vllm_version_is("0.35.0"):
+                    follower._mark_staged(group.copy_stream)
+                    continue
                 if follower._layer_ready_event is None:
                     follower._layer_ready_event = torch.Event()
                 follower._layer_ready_event.record(group.copy_stream)
