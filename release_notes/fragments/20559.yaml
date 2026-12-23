@@ -1,0 +1,4 @@
+pr: 20559
+entries:
+  - category: bugfix
+    text: Fixed native CPU KV cache offloading for hybrid Attention/GDN models with interleaved kernel blocks, overlapping shared cache pools, and synchronous Mamba state loads.
