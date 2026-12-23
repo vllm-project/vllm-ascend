@@ -16,8 +16,8 @@ class TestQwen3NormRope(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(qwen, "HAS_TRITON", True))
         stack.enter_context(patch.object(qwen, "envs", SimpleNamespace(VLLM_BATCH_INVARIANT=False)))
-        config = stack.enter_context(patch.object(qwen, "get_ascend_config")).return_value
-        self.config = config.ascend_compilation_config
+        self.get_config = stack.enter_context(patch.object(qwen, "get_ascend_config"))
+        self.config = self.get_config.return_value.ascend_compilation_config
         self.config.fuse_qknorm_rope = True
         self.profile = stack.enter_context(patch.object(qwen, "get_current_hardware_profile")).return_value
         self.profile.device_adaptor_family = qwen.DeviceAdaptorFamily.STANDARD
@@ -58,20 +58,41 @@ class TestQwen3NormRope(unittest.TestCase):
             self.attn.rotary_emb.forward = lambda pos, q, k: (q, k)
             torch.testing.assert_close(self.attn(self.positions, self.qkv), self.qkv)
 
-    def test_incompatible_inputs_fall_back(self):
+    def test_unsupported_layer_settings(self):
         attn = self.attn
         for obj, name, value in (
             (attn.rotary_emb, "is_neox_style", False),
             (attn.rotary_emb, "rotary_dim", 64),
             (attn.rotary_emb, "use_mtp", True),
-            (attn.rotary_emb, "cos_sin_cache", attn.rotary_emb.cos_sin_cache.float()),
-            (attn.k_norm, "variance_epsilon", 1e-5),
-            (attn.q_norm, "bias_loaded", True),
-            (attn.k_norm, "weight", attn.k_norm.weight.float()),
+            (attn, "num_heads", 17),
+            (attn, "num_kv_heads", 9),
             (self.config, "fuse_qknorm_rope", False),
             (self.profile, "device_adaptor_family", qwen.DeviceAdaptorFamily.FP8_OPTIMIZED),
             (qwen.envs, "VLLM_BATCH_INVARIANT", True),
             (qwen, "HAS_TRITON", False),
+        ):
+            with self.subTest(field=name), patch.object(obj, name, value):
+                self.assertFalse(qwen._supports_qk_norm_rope(attn))
+
+    def test_tracing_does_not_cache_layer_support(self):
+        with patch.object(torch.compiler, "is_compiling", return_value=True):
+            self.assertTrue(qwen._can_fuse_qk_norm_rope(self.attn, self.positions, self.qkv))
+        self.get_config.reset_mock()
+        self.config.fuse_qknorm_rope = False
+        for _ in range(2):
+            self.assertFalse(qwen._can_fuse_qk_norm_rope(self.attn, self.positions, self.qkv))
+        self.get_config.assert_called_once()
+
+    def test_cached_support_rechecks_inputs_and_loaded_weights(self):
+        attn = self.attn
+        self.assertFalse(qwen._can_fuse_qk_norm_rope(attn, self.positions, self.qkv.float()))
+        self.assertTrue(qwen._can_fuse_qk_norm_rope(attn, self.positions, self.qkv))
+        for obj, name, value in (
+            (attn.rotary_emb, "cos_sin_cache", attn.rotary_emb.cos_sin_cache.float()),
+            (attn.k_norm, "variance_epsilon", 1e-5),
+            (attn.q_norm, "bias_loaded", True),
+            (attn.k_norm, "weight", attn.k_norm.weight.float()),
+            (attn.k_norm, "weight", attn.k_norm.weight[:64]),
             (self, "positions", torch.arange(6)[::2]),
             (self, "positions", self.positions[None, :]),
             (self, "qkv", self.qkv.float()),
@@ -79,3 +100,5 @@ class TestQwen3NormRope(unittest.TestCase):
         ):
             with self.subTest(field=name), patch.object(obj, name, value):
                 self.assertFalse(qwen._can_fuse_qk_norm_rope(attn, self.positions, self.qkv))
+        self.assertTrue(qwen._can_fuse_qk_norm_rope(attn, self.positions, self.qkv))
+        self.get_config.assert_called_once()

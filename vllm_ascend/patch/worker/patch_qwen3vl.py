@@ -33,26 +33,38 @@ def tensor_parallel_wrap(func):
     return wrap
 
 
-def _can_fuse_qk_norm_rope(attn, positions: torch.Tensor, qkv: torch.Tensor) -> bool:
-    """Only bypass the standard BF16 RMSNorm and full-width NeoX rotary implementations."""
+def _supports_qk_norm_rope(attn: Qwen3Attention) -> bool:
+    """Check the layer geometry and worker settings fixed at model construction."""
     rope = attn.rotary_emb
-    if (
-        not HAS_TRITON
-        or type(attn) is not Qwen3Attention
-        or type(rope) is not AscendRotaryEmbedding
-        or not rope.is_neox_style
-        or rope.use_mtp
-        or attn.head_dim != 128
-        or rope.rotary_dim != attn.head_dim
-        or not (0 < attn.num_heads <= 16 and 0 < attn.num_kv_heads <= 8)
-        or envs.VLLM_BATCH_INVARIANT
-        or get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD
-        or not get_ascend_config().ascend_compilation_config.fuse_qknorm_rope
-    ):
+    return (
+        HAS_TRITON
+        and type(rope) is AscendRotaryEmbedding
+        and rope.is_neox_style
+        and not rope.use_mtp
+        and attn.head_dim == 128
+        and rope.rotary_dim == attn.head_dim
+        and 0 < attn.num_heads <= 16
+        and 0 < attn.num_kv_heads <= 8
+        and not envs.VLLM_BATCH_INVARIANT
+        and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.STANDARD
+        and get_ascend_config().ascend_compilation_config.fuse_qknorm_rope
+    )
+
+
+def _can_fuse_qk_norm_rope(attn, positions: torch.Tensor, qkv: torch.Tensor) -> bool:
+    if type(attn) is not Qwen3Attention:
+        return False
+    supported = getattr(attn, "_ascend_qk_norm_rope_supported", None)
+    if supported is None:
+        supported = _supports_qk_norm_rope(attn)
+        # Avoid mutating the module while Dynamo traces the forward pass.
+        if not torch.compiler.is_compiling():
+            attn._ascend_qk_norm_rope_supported = supported
+    if not supported:
         return False
 
-    # The Triton kernel uses packed row offsets, one epsilon and a shared position vector.
-    cache = rope.cos_sin_cache
+    # Input layout and loaded weights (including optional bias) can change independently.
+    cache = attn.rotary_emb.cos_sin_cache
     if (
         qkv.ndim != 2
         or qkv.shape[1] != attn.q_size + 2 * attn.kv_size
@@ -71,13 +83,14 @@ def _can_fuse_qk_norm_rope(attn, positions: torch.Tensor, qkv: torch.Tensor) -> 
     ):
         return False
     for norm in (attn.q_norm, attn.k_norm):
+        if type(norm) is not AscendRMSNorm or norm.bias_loaded:
+            return False
+        weight = norm.weight
         if (
-            type(norm) is not AscendRMSNorm
-            or norm.bias_loaded
-            or norm.weight.shape != (attn.head_dim,)
-            or norm.weight.dtype != qkv.dtype
-            or norm.weight.device != qkv.device
-            or not norm.weight.is_contiguous()
+            weight.shape != (attn.head_dim,)
+            or weight.dtype != qkv.dtype
+            or weight.device != qkv.device
+            or not weight.is_contiguous()
         ):
             return False
     return attn.q_norm.variance_epsilon == attn.k_norm.variance_epsilon
