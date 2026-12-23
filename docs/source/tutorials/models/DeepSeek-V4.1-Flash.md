@@ -294,7 +294,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --trust-remote-code \
         --no-swa-bounded-replay \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_enable_eplb":false}' \
         --additional-config '{
             "multistream_overlap_shared_expert": true,
             "combine_quant_mode": 4
@@ -343,7 +343,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --quantization ascend \
         --block-size 128 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_enable_eplb":false}' \
         --async-scheduling \
         --no-swa-bounded-replay \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
@@ -426,7 +426,8 @@ part of the same `vllm serve` command.
     "method":"dspark",
     "num_speculative_tokens":5,
     "enable_adaptive_verification":true,
-    "enforce_eager":false
+    "enforce_eager":false,
+    "draft_enable_eplb":false
 }' \
 ```
 
@@ -731,7 +732,7 @@ that includes that change to get the optimization with the same serving flags.
         --renderer-num-workers 4 \
         --no-swa-bounded-replay \
         --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_enable_eplb":false}' \
         --additional-config '{
             "multistream_engram_overlap": false,
             "combine_quant_mode": 4,
@@ -835,7 +836,7 @@ that includes that change to get the optimization with the same serving flags.
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true,"draft_enable_eplb":false}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
@@ -1255,7 +1256,7 @@ that includes that change to get the optimization with the same serving flags.
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","draft_enable_eplb":false}' \
         --trust-remote-code \
         --block-size 128 \
         --tokenizer-mode deepseek_v41 \
@@ -1357,7 +1358,7 @@ that includes that change to get the optimization with the same serving flags.
         --safetensors-load-strategy lazy \
         --gpu-memory-utilization 0.95 \
         --quantization ascend \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","draft_enable_eplb":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
             "kv_connector":"MooncakeConnectorV2",
@@ -1648,7 +1649,7 @@ that includes that change to get the optimization with the same serving flags.
         --max-model-len 1048576 \
         --max-num-batched-tokens 4096 \
         --max-num-seqs 16 \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","draft_enable_eplb":false}' \
         --trust-remote-code \
         --block-size 128 \
         --tokenizer-mode deepseek_v41 \
@@ -1755,7 +1756,7 @@ that includes that change to get the optimization with the same serving flags.
         --gpu-memory-utilization 0.97 \
         --kv-cache-memory-bytes 4600000000 \
         --quantization ascend \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true,"draft_enable_eplb":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
             "kv_connector":"MooncakeConnectorV2",
@@ -2101,7 +2102,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --no-swa-bounded-replay \
         --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_enable_eplb":false}' \
         --additional-config '{
             "multistream_engram_overlap": false,
             "combine_quant_mode": 4,
@@ -2216,7 +2217,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true,"draft_enable_eplb":false}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
@@ -2530,7 +2531,8 @@ Select the tab for the target hardware.
         --max-num-seqs 16 \
         --speculative-config '{
             "num_speculative_tokens": 5,
-            "method": "dspark"
+            "method": "dspark",
+            "draft_enable_eplb": false
         }' \
         --trust-remote-code \
         --block-size 128 \
@@ -2662,7 +2664,8 @@ Select the tab for the target hardware.
         --quantization ascend \
         --speculative-config '{
             "num_speculative_tokens": 5,
-            "method": "dspark"
+            "method": "dspark",
+            "draft_enable_eplb": false
         }' \
         --compilation-config '{
             "cudagraph_mode": "FULL_DECODE_ONLY"
@@ -2931,7 +2934,7 @@ Select the tab for the target hardware.
         --max-model-len 1048576 \
         --max-num-batched-tokens 4096 \
         --max-num-seqs 16 \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","draft_enable_eplb":false}' \
         --trust-remote-code \
         --block-size 128 \
         --tokenizer-mode deepseek_v41 \
@@ -3045,7 +3048,7 @@ Select the tab for the target hardware.
         --gpu-memory-utilization 0.97 \
         --kv-cache-memory-bytes 4600000000 \
         --quantization ascend \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true,"draft_enable_eplb":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
             "kv_connector":"MultiConnector",
@@ -3351,7 +3354,7 @@ to enable local prefix reuse for serving.
       --safetensors-load-strategy lazy \
       --gpu-memory-utilization 0.9 \
       --quantization ascend \
-      --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+      --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true,"draft_enable_eplb":false}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --additional-config '{
