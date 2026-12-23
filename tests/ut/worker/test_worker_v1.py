@@ -1682,13 +1682,13 @@ class TestNPUWorker(TestBase):
 
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch("vllm_ascend.worker.worker.plan_layerwise_cache_reuse", return_value=None),
             patch("vllm_ascend.worker.worker.apply_kvpp_kv_cache_plan", side_effect=fake_apply),
             patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized", side_effect=fake_ensure),
             patch("vllm_ascend.worker.v2.kv_connector.maybe_wrap_c8_v_scale_connector"),
         ):
             worker = NPUWorker()
             worker._kvpp_cache_allocation_plan = kvpp_plan
-            worker._layerwise_reuse_layout = None
             worker.model_runner = MagicMock()
             worker.model_runner.initialize_kv_cache.side_effect = fake_init_kv_cache
             worker.vllm_config = MagicMock()
@@ -1724,12 +1724,12 @@ class TestNPUWorker(TestBase):
         )
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch("vllm_ascend.worker.worker.plan_layerwise_cache_reuse", return_value=reuse_layout),
             patch("vllm_ascend.worker.worker.apply_layerwise_kv_cache_plan", return_value=raw_config),
             patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized") as mock_transfer,
         ):
             worker = NPUWorker()
             worker._kvpp_cache_allocation_plan = SimpleNamespace(kvpp_rank=0)
-            worker._layerwise_reuse_layout = reuse_layout
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.speculative_config = None

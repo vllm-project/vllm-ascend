@@ -227,7 +227,7 @@ def make_attention_cache_case(packed, *, mla_cache_layout: str | None = None):
             qk_rope_head_dim=dims[1],
             cache_sparse_sfa_c8=packed,
             mla_cache_layout=mla_cache_layout,
-            contiguous_cache_components=(mla_cache_layout == "token_interleaved") if dense_mla else None,
+            contiguous_cache_components=mla_cache_layout != "token_interleaved",
         )
         layer = MLAAttention.__new__(MLAAttention)
         torch.nn.Module.__init__(layer)
