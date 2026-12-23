@@ -90,6 +90,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Quantize a bare-BF16 dspark draft fc to MX FP8 at load time on 950DT.
+    # "1": enable, "0"/unset: keep BF16. See vllm_ascend/models/dspark_fc_mxfp8.py.
+    "VLLM_ASCEND_DFLASH_FC_MXFP8": lambda: _bool_env("VLLM_ASCEND_DFLASH_FC_MXFP8", False),
 }
 
 # end-env-vars-definition
