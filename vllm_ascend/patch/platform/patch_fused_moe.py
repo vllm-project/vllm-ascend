@@ -29,14 +29,13 @@
 import sys
 from collections.abc import Callable
 from functools import cache
-from inspect import Parameter, signature
+from inspect import signature
 from types import MethodType
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
 import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
-from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
@@ -44,6 +43,9 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMo
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
+
+if TYPE_CHECKING:
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 
 _EPLB_ROUTER_ADAPTED = "_vllm_ascend_eplb_router_adapted"
 
@@ -66,7 +68,7 @@ def _compose_routed_experts_cls(routed_experts_cls: type, oot_cls: type) -> type
 
 
 def _adapt_routed_experts_cls(routed_experts_cls: Any | None) -> Any | None:
-    if routed_experts_cls is None or not isinstance(routed_experts_cls, type):
+    if not isinstance(routed_experts_cls, type):
         return routed_experts_cls
 
     # Respect an explicit class's own OOT registration before composing it with
@@ -75,92 +77,20 @@ def _adapt_routed_experts_cls(routed_experts_cls: Any | None) -> Any | None:
         return routed_experts_cls
 
     oot_cls = maybe_get_oot_by_class(RoutedExperts)
-    if oot_cls is RoutedExperts or issubclass(routed_experts_cls, oot_cls) or issubclass(oot_cls, routed_experts_cls):
+    if oot_cls is RoutedExperts or issubclass(routed_experts_cls, oot_cls):
         return routed_experts_cls
+    if issubclass(oot_cls, routed_experts_cls):
+        return oot_cls
 
     return _compose_routed_experts_cls(routed_experts_cls, oot_cls)
 
 
-def _get_loaded_ascend_routed_experts_cls() -> type | None:
-    # Avoid importing vllm_ascend.ops in non-worker processes; if an Ascend
-    # RoutedExperts class is active, its defining module is already loaded.
+def _get_loaded_ascend_routed_experts_cls() -> type["AscendRoutedExperts"] | None:
+    # Look up via sys.modules so this helper never introduces a new eager
+    # import of AscendRoutedExperts when the module is not already loaded.
     mod = sys.modules.get("vllm_ascend.ops.fused_moe.routed_experts")
-    ascend_cls = getattr(mod, "AscendRoutedExperts", None) if mod is not None else None
-    return ascend_cls if isinstance(ascend_cls, type) else None
-
-
-def _accepts_n_shared_experts_kwarg(routed_experts_cls: type) -> bool:
-    for base in routed_experts_cls.__mro__:
-        init = base.__dict__.get("__init__")
-        if init is None:
-            continue
-        try:
-            params = signature(init).parameters
-        except (TypeError, ValueError):
-            return False
-        param = params.get("n_shared_experts")
-        if param is not None:
-            return param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
-        if not any(p.kind == Parameter.VAR_KEYWORD for p in params.values()):
-            return False
-    return False
-
-
-def _uses_expert_substitution(
-    num_experts: int,
-    top_k: int,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> bool:
-    make_sub = getattr(_fused_moe_layer, "make_expert_substitution", None)
-    if make_sub is None:
-        return False
-
-    vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is None:
-        return False
-
-    try:
-        bound = signature(_original_FusedMoE).bind_partial(num_experts, top_k, *args, **kwargs)
-    except TypeError:
-        return False
-
-    prefix = bound.arguments.get("prefix", "")
-    hidden_size = bound.arguments.get("hidden_size")
-    params_dtype = bound.arguments.get("params_dtype")
-    if not isinstance(prefix, str) or not isinstance(hidden_size, int):
-        return False
-
-    try:
-        return make_sub(vllm_config.model_config, prefix, num_experts, hidden_size, params_dtype) is not None
-    except Exception:
-        return False
-
-
-def _should_forward_n_shared_experts(
-    routed_experts_cls: Any | None,
-    *,
-    num_experts: int,
-    top_k: int,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> bool:
-    if routed_experts_cls in (None, RoutedExperts) and _uses_expert_substitution(num_experts, top_k, args, kwargs):
-        return False
-
-    target_cls = RoutedExperts if routed_experts_cls is None else routed_experts_cls
-    if not isinstance(target_cls, type):
-        return False
-
-    effective_cls = maybe_get_oot_by_class(target_cls)
-    if not isinstance(effective_cls, type):
-        return False
-
-    ascend_cls = _get_loaded_ascend_routed_experts_cls()
-    if ascend_cls is None or not issubclass(effective_cls, ascend_cls):
-        return False
-
-    return _accepts_n_shared_experts_kwarg(effective_cls)
+    ascend_cls = getattr(mod, "AscendRoutedExperts", None)
+    return cast("type[AscendRoutedExperts]", ascend_cls) if isinstance(ascend_cls, type) else None
 
 
 def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
@@ -263,15 +193,6 @@ def _ascend_FusedMoE(
             eplb_state=AscendEplbLayerState() if enable_eplb else None,
         )
     routed_experts_cls = _adapt_routed_experts_cls(routed_experts_cls)
-    routed_experts_args = dict(routed_experts_args) if routed_experts_args is not None else {}
-    if n_shared_experts is not None and _should_forward_n_shared_experts(
-        routed_experts_cls,
-        num_experts=num_experts,
-        top_k=top_k,
-        args=args,
-        kwargs=kwargs,
-    ):
-        routed_experts_args["n_shared_experts"] = n_shared_experts
     runner = _original_FusedMoE(
         *args,
         num_experts=num_experts,
@@ -296,6 +217,11 @@ def _ascend_FusedMoE(
         routed_experts_args=routed_experts_args,
         **kwargs,
     )
+    if n_shared_experts is not None:
+        ascend_cls = _get_loaded_ascend_routed_experts_cls()
+        routed_experts = getattr(runner, "routed_experts", None)
+        if ascend_cls is not None and isinstance(routed_experts, ascend_cls):
+            routed_experts.n_shared_experts = n_shared_experts
     _adapt_eplb_router(runner.router, enable_eplb)
     if enable_eplb:
         from vllm_ascend.ops.triton.eplb import _EPLB_MAP_KERNEL
