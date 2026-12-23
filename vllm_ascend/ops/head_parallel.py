@@ -8,6 +8,8 @@ import torch
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, init_model_parallel_group
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.model_executor.utils import set_weight_attrs
 
 
@@ -32,8 +34,20 @@ def get_head_parallel_size(parallel_config) -> int:
 
 
 def get_head_parallel_rank() -> int:
+    return _head_parallel_rank(get_tp_group(), get_pcp_group())
+
+
+def _head_parallel_rank(tp_group, pcp_group) -> int:
+    if pcp_group is None:
+        return tp_group.rank_in_group
     # Mooncake worker IDs use the same TP-major, PCP-minor order.
-    return get_tp_group().rank_in_group * get_pcp_group().world_size + get_pcp_group().rank_in_group
+    return tp_group.rank_in_group * pcp_group.world_size + pcp_group.rank_in_group
+
+
+def load_head_shard(param, loaded_weight, rank: int, *, dim: int = 0) -> None:
+    shard_size = param.size(dim)
+    shard = loaded_weight.narrow(dim, rank * shard_size, shard_size)
+    default_weight_loader(param, shard.view_as(param))
 
 
 def get_head_sharded_state_shape(vllm_config, upstream_get_shape):
@@ -48,17 +62,17 @@ def get_head_sharded_state_shape(vllm_config, upstream_get_shape):
 
 class HeadParallelColumnLinear(ColumnParallelLinear):
     def __init__(self, input_size: int, output_size: int, *, tp_group=None, **kwargs) -> None:
-        if tp_group is None:
-            self.tp_group = get_tp_group()
-            self.pcp_group = get_pcp_group()
-            rank = get_head_parallel_rank()
-            size = self.tp_group.world_size * self.pcp_group.world_size
-        else:
-            self.tp_group = tp_group
-            self.pcp_group = None
-            rank = tp_group.rank_in_group
-            size = tp_group.world_size
-        super().__init__(input_size, output_size, tp_rank=rank, tp_size=size, **kwargs)
+        # An explicit projection group defines its own sharding and collectives.
+        self.pcp_group = get_pcp_group() if tp_group is None else None
+        self.tp_group = get_tp_group() if tp_group is None else tp_group
+        pcp_size = self.pcp_group.world_size if self.pcp_group is not None else 1
+        super().__init__(
+            input_size,
+            output_size,
+            tp_rank=_head_parallel_rank(self.tp_group, self.pcp_group),
+            tp_size=self.tp_group.world_size * pcp_size,
+            **kwargs,
+        )
 
     def forward(self, input_):
         bias = self.bias if not self.skip_bias_add else None
@@ -87,7 +101,9 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
         self.shard_ids = tuple(range(len(output_sizes)))
         if padding_size:
             parallel_size = (
-                tp_group.world_size if tp_group is not None else get_tp_group().world_size * get_pcp_group().world_size
+                tp_group.world_size
+                if tp_group is not None
+                else (get_tp_group().world_size * get_pcp_group().world_size)
             )
             self.output_sizes.append(padding_size * parallel_size)
         # Keep the merged checkpoint loaders, but allocate with explicit ranks.
@@ -102,19 +118,88 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
                 set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True})
 
 
+class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
+    """Replicate selected checkpoint shards across the effective projection group.
+
+    With ``replicate_small_block_scales``, match upstream Kimi by loading rank 0's
+    scale slice when there are fewer output scale blocks than projection ranks.
+    """
+
+    tp_rank: int
+
+    def __init__(
+        self,
+        input_size: int,
+        output_sizes: list[int],
+        *,
+        replicated_shard_ids: tuple[int, ...],
+        tp_size: int,
+        replicate_small_block_scales: bool = False,
+        **kwargs,
+    ) -> None:
+        self.replicated_shard_ids = frozenset(replicated_shard_ids)
+        self.replicate_small_block_scales = replicate_small_block_scales
+        output_sizes = output_sizes.copy()
+        for shard_id in self.replicated_shard_ids:
+            output_sizes[shard_id] *= tp_size
+        super().__init__(input_size, output_sizes, **kwargs)
+        if tp_size != self.tp_size:
+            raise ValueError(f"Replicated shard TP size {tp_size} does not match projection group size {self.tp_size}")
+
+    def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
+        self._load_replicated_shard(super().weight_loader, param, loaded_weight, loaded_shard_id)
+
+    def weight_loader_v2(self, param, loaded_weight, loaded_shard_id=None):
+        self._load_replicated_shard(super().weight_loader_v2, param, loaded_weight, loaded_shard_id)
+
+    def _load_replicated_shard(self, loader, param, loaded_weight, shard_id) -> None:
+        replicate_block_scale = (
+            self.replicate_small_block_scales
+            and isinstance(param, BlockQuantScaleParameter)
+            and loaded_weight.shape[param.output_dim] < self.tp_size
+        )
+        if shard_id not in self.replicated_shard_ids and not replicate_block_scale:
+            loader(param, loaded_weight, shard_id)
+            return
+
+        # Read the shared checkpoint slice into the current rank's parameter.
+        rank = self.tp_rank
+        param_rank = getattr(param, "tp_rank", None)
+        self.tp_rank = 0
+        if param_rank is not None:
+            param.tp_rank = 0
+        try:
+            loader(param, loaded_weight, shard_id)
+        finally:
+            self.tp_rank = rank
+            if param_rank is not None:
+                param.tp_rank = param_rank
+
+
+class HeadParallelReplicatedMergedColumnLinear(ReplicatedMergedColumnLinear, HeadParallelMergedColumnLinear):
+    """Allocate replicated and sharded outputs with the effective projection group."""
+
+
 class HeadParallelRowLinear(RowParallelLinear):
     def __init__(
-        self, input_size: int, output_size: int, *, head_parallel_group: GroupCoordinator | None = None, **kwargs
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        tp_group=None,
+        head_parallel_group: GroupCoordinator | None = None,
+        **kwargs,
     ) -> None:
-        self.pcp_group = get_pcp_group()
-        self.tp_group = get_tp_group()
-        size = self.tp_group.world_size * self.pcp_group.world_size
+        self.pcp_group = get_pcp_group() if tp_group is None else None
+        self.tp_group = get_tp_group() if tp_group is None else tp_group
+        pcp_size = self.pcp_group.world_size if self.pcp_group is not None else 1
+        size = self.tp_group.world_size * pcp_size
         # The release RowParallelLinear has no explicit rank/size arguments.
         super().__init__(divide(input_size, size), output_size, disable_tp=True, **kwargs)
         self.input_size = input_size
         self.disable_tp = False
         self.tp_size = size
-        self.tp_rank = get_head_parallel_rank()
+        self.tp_rank = _head_parallel_rank(self.tp_group, self.pcp_group)
         self.update_param_tp_status()
         self.head_parallel_group = head_parallel_group
 
@@ -129,6 +214,7 @@ class HeadParallelRowLinear(RowParallelLinear):
         scatter_idx: torch.Tensor | None,
         scatter_mask: torch.Tensor | None,
         input_is_scatter_ordered: bool,
+        pcp_output_indices: torch.Tensor | slice | None = None,
     ) -> torch.Tensor:
         if input_is_scatter_ordered or scatter_idx is not None:
             group = self.head_parallel_group
@@ -152,21 +238,36 @@ class HeadParallelRowLinear(RowParallelLinear):
                 )
             return group.reduce_scatter(output, dim=0)
 
-        # Sequence parallelism defers only TP reduction to the decoder.
-        if self.pcp_group.world_size > 1:
-            output = self.pcp_group.all_reduce(output)
+        # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
+        # It does not reduce over PCP, so always combine those shards here.
+        if self.pcp_group is not None and self.pcp_group.world_size > 1:
+            if pcp_output_indices is not None:
+                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+            else:
+                output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
-            output = self.tp_group.all_reduce(output)
+            if self.pcp_group is None and pcp_output_indices is not None:
+                output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+            else:
+                output = self.tp_group.all_reduce(output)
         return output
 
-    def forward(self, input_, scatter_idx=None, scatter_mask=None, input_is_scatter_ordered: bool = False):
+    def forward(
+        self,
+        input_,
+        scatter_idx=None,
+        scatter_mask=None,
+        input_is_scatter_ordered: bool = False,
+        *,
+        pcp_output_indices=None,
+    ):
         if not self.input_is_parallel:
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         if input_is_scatter_ordered and scatter_idx is not None:
             raise ValueError("Pre-scattered head-parallel input must not provide scatter metadata")
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
-        output = self._reduce_output(output, scatter_idx, scatter_mask, input_is_scatter_ordered)
+        output = self._reduce_output(output, scatter_idx, scatter_mask, input_is_scatter_ordered, pcp_output_indices)
         if not self.return_bias:
             return output
         return output, self.bias if self.skip_bias_add else None
