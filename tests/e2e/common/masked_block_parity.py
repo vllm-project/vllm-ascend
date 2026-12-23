@@ -4,10 +4,15 @@
 """Shared masked-block parity assertions for the PR and nightly suites."""
 
 from collections.abc import Callable
+from contextlib import ExitStack
+from unittest.mock import patch
 
 import torch
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
+from vllm.triton_utils import triton
 
-from vllm_ascend.ops.triton.spec_decode.resample import resample
+from vllm_ascend.ops.triton.spec_decode.resample import _RESAMPLE_KERNEL, resample
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 
@@ -19,6 +24,7 @@ def assert_resample_parity(
     make_cu_num_logits: Callable[[list[int]], torch.Tensor],
     expanded_mapping: Callable[[list[int]], torch.Tensor],
     position_tensor: Callable[[int], torch.Tensor],
+    warmup: bool = False,
 ) -> None:
     """Skipping fully masked -inf blocks must match the full scan across mixed branches and non-aligned vocab."""
     vocab_size = 4 * 1024 + 37
@@ -76,6 +82,7 @@ def assert_resample_parity(
     cumulative_log_p = (
         torch.full((total_logits,), -0.25, dtype=torch.float32, device=device) if use_block_verification else None
     )
+    mapping = expanded_mapping(lengths)
 
     def run_once(skip: bool):
         sampled = torch.full((num_reqs, 3), -777, dtype=torch.int64, device=device)
@@ -89,7 +96,7 @@ def assert_resample_parity(
             draft_logits,
             draft_lse,
             make_cu_num_logits(lengths),
-            expanded_mapping(lengths),
+            mapping,
             draft_sampled,
             temperature,
             seed,
@@ -102,8 +109,39 @@ def assert_resample_parity(
         torch.npu.synchronize()
         return sampled, num_sampled
 
-    ref_sampled, ref_num_sampled = run_once(False)
-    skip_sampled, skip_num_sampled = run_once(True)
+    cache_misses = []
+
+    def record_cache_miss(**kwargs):
+        if kwargs["fn"].name == "_resample_kernel":
+            cache_misses.append(kwargs["repr"])
+        return False
+
+    with ExitStack() as stack:
+        if warmup:
+            draft_metadata = (
+                TritonWarmupTensor(
+                    draft_logits.dtype, shape=tuple(draft_logits.shape), strides=tuple(draft_logits.stride())
+                )
+                if draft_logits is not None
+                else None
+            )
+            registry = JitWarmupRegistry(None)
+            with registry.activate():
+                _RESAMPLE_KERNEL.register_warmup(
+                    vocab_size=vocab_size,
+                    logits_dtype=target_logits.dtype,
+                    draft_logits=draft_metadata,
+                    token_dtype=draft_sampled.dtype,
+                    mapping_dtype=mapping.dtype,
+                    use_block_verification=use_block_verification,
+                )
+            registry.warmup()
+            stack.enter_context(patch.object(triton.knobs.runtime, "jit_cache_hook", record_cache_miss))
+        ref_sampled, ref_num_sampled = run_once(False)
+        skip_sampled, skip_num_sampled = run_once(True)
+
+    if warmup:
+        assert not cache_misses, cache_misses
 
     assert torch.equal(skip_num_sampled, ref_num_sampled)
     assert torch.equal(skip_sampled, ref_sampled)
