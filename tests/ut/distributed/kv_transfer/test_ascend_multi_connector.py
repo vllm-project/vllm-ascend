@@ -351,6 +351,33 @@ def test_pcp_uses_only_the_exact_hisparse_store_pair(order):
         assert connector.get_hisparse_child() is source
 
 
+@pytest.mark.parametrize("case", ["single-hisparse", "hisparse-subclass", "hisparse-with-other"])
+def test_pcp_allows_single_hisparse_multi_connector_child(case):
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    class HiSparseSubclass(HiSparseConnector):
+        pass
+
+    config = _hisparse_store_multi_config()
+    config.kv_transfer_config.kv_connector_extra_config["connectors"] = [
+        {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
+    ]
+    source = (
+        HiSparseSubclass.__new__(HiSparseSubclass)
+        if case == "hisparse-subclass"
+        else HiSparseConnector.__new__(HiSparseConnector)
+    )
+    children = [source, object()] if case == "hisparse-with-other" else [source]
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+
+    if case == "single-hisparse":
+        assert connector.get_hisparse_child() is source
+    else:
+        with pytest.raises(ValueError, match="HiSparse PCP requires the exact"):
+            connector.get_hisparse_child()
+
+
 def test_load_ready_observer_does_not_advance_child_attention_hooks():
     observer = MagicMock()
     child = SimpleNamespace(wait_for_layer_load_ready=observer, wait_for_layer_load=MagicMock())

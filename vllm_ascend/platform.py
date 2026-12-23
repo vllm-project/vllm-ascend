@@ -660,8 +660,10 @@ class NPUPlatform(Platform):
                 vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
                 vllm_config.kv_transfer_config._engine_id_patched = True
 
+            from vllm_ascend.hisparse.config import reconcile_hisparse_auto_host_mem_config
             from vllm_ascend.models import configure_kv_transfer
 
+            reconcile_hisparse_auto_host_mem_config(vllm_config)
             configure_kv_transfer(vllm_config)
 
         # Capture the pool identity after quantization detection and before worker startup.

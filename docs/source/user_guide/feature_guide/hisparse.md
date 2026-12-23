@@ -67,6 +67,7 @@ set `PP=1`, `PCP=1` and `DCP=1` there. Choose the **Prefill** settings below.
 
 - Enable eager Host mirroring. With `PCP > 1`, each worker has a private Host pool.
 - Do not enable `additional_config.sparse_kv_offload_config.enabled` with HiSparse.
+- **Auto host memory (`auto_total_host_mem_gib`)**: `hisparse_config.auto_total_host_mem_gib` automatically configures `HiSparseConnector` and, when prefix caching is enabled, `OffloadingConnector` for the Indexer cache so both pools cover the same token count. It cannot be combined with `AscendStoreConnector`, `MooncakeConnectorStoreV1`, `UCMConnector`, `PCP > 1` with prefix caching, A3 HDK 25.5.1 MemFabric host mapping, or GLM5-Next FP8 LI (`indexer_kv_dtype="fp8"`).
 
 Concurrent MemFabric Host pool initialization can exhaust contiguous physical
 pages even when the host has enough free memory. If `offload.initialize()`
@@ -196,6 +197,22 @@ Omit `transfer_backend` from the HiSparse child to use native ACL registration
 for a private pool.
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
+
+#### Automatic host memory budget
+
+On 950PR&950DT Products or HDK 26.1+ (native ACL host-memory mapping) with a
+vLLM build that supports `auto_total_host_mem_gib` (not the pinned `v0.35.0`
+release), you can use `hisparse_config.auto_total_host_mem_gib` to enable
+HiSparse together with automatic Indexer offloading under prefix caching,
+splitting the per-rank host memory budget between `HiSparseConnector` and
+`OffloadingConnector`:
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
+  --block-size 128 \
+  --kv-cache-dtype bfloat16 \
+  --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true,"auto_total_host_mem_gib":64}}'
+```
 
 #### Experimental direct Mooncake Store transfers over HIXL
 
@@ -446,6 +463,7 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | Parameter | Description |
 | --- | --- |
 | `hisparse_config` | Enables Core HiSparse for the supported sparse Attention backend. |
+| `hisparse_config.auto_total_host_mem_gib` | Total host memory budget in GiB for automatic HiSparse configuration (`HiSparseConnector` + `OffloadingConnector` for Indexer under prefix caching). Use explicit `--kv-transfer-config` instead on A3 HDK 25.5.1 (which needs `"transfer_backend":"memfabric"`) or when combining with `AscendStoreConnector`. |
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
