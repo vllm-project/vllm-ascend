@@ -625,10 +625,11 @@ def _hc_combine_final_a5_dense_kernel(
     first_row = tl.program_id(0).to(tl.int64) * 2
     offsets = tl.arange(0, HIDDEN_SIZE)
     streams = tl.arange(0, HC_COUNT)
+    base_index = streams[:, None] * HIDDEN_SIZE + offsets[None, :]
     for lane in tl.static_range(2):
         row = first_row + lane
         block = tl.load(block_output_ptr + row * HIDDEN_SIZE + offsets).to(tl.float32)
-        index = row * (HC_COUNT * HIDDEN_SIZE) + streams[:, None] * HIDDEN_SIZE + offsets[None, :]
+        index = row * (HC_COUNT * HIDDEN_SIZE) + base_index
         residual = tl.load(residual_ptr + index).to(tl.float32)
         if HAS_INJECTION:
             weight = tl.load(injection_ptr + row * HC_COUNT + streams).to(tl.float32)
