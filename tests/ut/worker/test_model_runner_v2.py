@@ -94,6 +94,7 @@ def _make_runner(*args, **kwargs):
     runner._debugger_started = False
     runner.attn_groups = []
     runner._target_uses_flashmla = False
+    runner._target_uses_vision_dsa = False
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -3697,34 +3698,37 @@ def test_supports_v2_triton_warmup():
 
 
 @pytest.mark.parametrize(
-    ("backend", "vision_layers", "computed", "prefill_lens", "eligible", "decode_mask"),
+    ("backend", "mm_prefix", "computed", "scheduled", "prefill_lens", "eligible", "decode_mask"),
     [
-        pytest.param(AscendDSASWABackend, 2, [384], [385], False, [False], id="in-image-1tok-apc"),
-        pytest.param(AscendDSASWABackend, 2, [384, 128], [385, 129], False, [False, True], id="mixed-1tok"),
-        pytest.param(AscendDSASWABackend, 2, [385], [386], True, [True], id="post-image-1tok-text-ext"),
-        pytest.param(AscendDSASWABackend, 2, [385], [385], True, [False], id="post-image-decode"),
-        pytest.param(AscendAttentionBackend, 2, [384], [385], True, [True], id="non-dsa-mm-prefix-unchanged"),
-        pytest.param(DeepseekV41SWABackend, 2, [384], [385], True, [True], id="dsv41-vision-unchanged"),
-        pytest.param(AscendDSASWABackend, 0, [384], [385], True, [True], id="text-only-dsa-unchanged"),
+        pytest.param(AscendDSASWABackend, True, [384], [1], [385], False, [False], id="in-image-1tok-apc"),
+        pytest.param(AscendDSASWABackend, True, [384, 128], [1, 1], [385, 129], False, [False, True], id="mixed-1tok"),
+        pytest.param(AscendDSASWABackend, True, [384, 0], [1, 4], [385, 4], False, [False, False], id="mixed-prefill"),
+        pytest.param(AscendDSASWABackend, True, [385], [1], [386], True, [True], id="post-image-1tok-text-ext"),
+        pytest.param(AscendDSASWABackend, True, [385], [1], [385], True, [False], id="post-image-decode"),
+        pytest.param(AscendAttentionBackend, True, [384], [1], [385], True, [True], id="non-dsa-mm-prefix-unchanged"),
+        pytest.param(DeepseekV41SWABackend, True, [384], [1], [385], True, [True], id="dsv41-vision-unchanged"),
+        pytest.param(AscendDSASWABackend, False, [384], [1], [385], True, [True], id="mm-prefix-disabled-dsa"),
     ],
 )
 def test_gather_batch_disables_decode_graph_for_active_mm_prefix_span(
-    backend, vision_layers, computed, prefill_lens, eligible, decode_mask
+    backend, mm_prefix, computed, scheduled, prefill_lens, eligible, decode_mask
 ):
     runner = _make_runner()
-    runner.model_config.hf_config = SimpleNamespace(vision_n_layers=vision_layers, vision_max_n_token=384)
+    runner.model_config.is_mm_prefix_lm = mm_prefix
+    runner.model_config.hf_config = SimpleNamespace(vision_max_n_token=384)
     runner.attn_groups = [[SimpleNamespace(backend=backend, layer_names=("target.0",))]]
     runner._target_uses_vision_dsa = runner._has_target_vision_dsa_attention()
     runner.model_state = SimpleNamespace(mm_prefix_ranges={"req-0": [(39, 384)]})
-    batch_state = _make_batch_state(computed, [1] * len(computed), prefill_lens)
+    batch_state = _make_batch_state(computed, scheduled, prefill_lens)
     assert batch_state.prefill_runs_as_decode_np is not None
     original_mask = batch_state.prefill_runs_as_decode_np.copy()
-    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch_state, 1)):
+    upstream_uniform = 1 if batch_state.decode_graph_eligible else None
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch_state, upstream_uniform)):
         gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
 
     assert gathered.decode_graph_eligible is eligible
     assert uniform == (1 if eligible else None)
     np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, decode_mask)
     np.testing.assert_array_equal(batch_state.prefill_runs_as_decode_np, original_mask)
-    if eligible:
+    if eligible == batch_state.decode_graph_eligible and np.array_equal(decode_mask, original_mask):
         assert gathered is batch_state

@@ -75,7 +75,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend, overlapping_mm_prefix_ranges
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -179,24 +179,16 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
 
 def _active_mm_prefix_span_mask(
     batch_state: BatchReqState,
+    tail_mask: npt.NDArray[np.bool_],
     mm_prefix_ranges: Mapping[str, list[tuple[int, int]]],
 ) -> npt.NDArray[np.bool_] | None:
-    """Return a mask of prefilling requests overlapping an image prefix-LM span."""
+    """Return a mask of 1-token prompt-tail requests overlapping an image span."""
     mask: npt.NDArray[np.bool_] | None = None
-    for i, req_id in enumerate(batch_state.req_ids):
-        if not batch_state.is_prefilling_np[i]:
-            continue
-        ranges = mm_prefix_ranges.get(req_id)
-        if not ranges:
+    for i, is_tail in enumerate(tail_mask.tolist()):
+        if not is_tail:
             continue
         pos_start = int(batch_state.num_computed_prefill_tokens_np[i])
-        num_new = int(batch_state.num_scheduled_tokens[i])
-        if batch_state.num_draft_tokens_np is not None:
-            num_new -= int(batch_state.num_draft_tokens_np[i])
-        if num_new <= 0:
-            continue
-        pos_end = pos_start + num_new - 1
-        if any(pos_start <= span_end and pos_end >= span_start for span_start, span_end in ranges):
+        if overlapping_mm_prefix_ranges(mm_prefix_ranges.get(batch_state.req_ids[i]), pos_start):
             if mask is None:
                 mask = np.zeros(len(batch_state.req_ids), dtype=np.bool_)
             mask[i] = True
@@ -208,6 +200,8 @@ class NPUModelRunner(GPUModelRunner):
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
+
+    _target_uses_vision_dsa: bool = False
 
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
@@ -562,9 +556,10 @@ class NPUModelRunner(GPUModelRunner):
     def _has_target_vision_dsa_attention(self) -> bool:
         # Only DeepSeek-V4 Vision on AscendDSABackend builds dynamic
         # vision_swa_indices; other mm_prefix_lm models keep decode graph dispatch.
-        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        model_config = getattr(self, "model_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
         if not (
-            int(getattr(hf_config, "vision_n_layers", 0) or 0) > 0
+            getattr(model_config, "is_mm_prefix_lm", False) is True
             and int(getattr(hf_config, "vision_max_n_token", 0) or 0) > 0
         ):
             return False
@@ -1051,24 +1046,22 @@ class NPUModelRunner(GPUModelRunner):
                     batch_state.decode_graph_eligible,
                 )
         if (
-            getattr(self, "_target_uses_vision_dsa", False)
+            self._target_uses_vision_dsa
             and batch_state is not None
-            and batch_state.has_prefill
-            and batch_state.decode_graph_eligible
+            and (tail_mask := batch_state.prefill_runs_as_decode_np) is not None
+            and tail_mask.any()
+            and (mm_prefix_ranges := getattr(self.model_state, "mm_prefix_ranges", None))
         ):
-            mm_prefix_ranges = getattr(getattr(self, "model_state", None), "mm_prefix_ranges", None)
-            if mm_prefix_ranges:
-                active_mm_mask = _active_mm_prefix_span_mask(batch_state, mm_prefix_ranges)
-                if active_mm_mask is not None:
-                    # Decode ACL graphs are captured without dynamic vision SWA
-                    # indices; opt out of the decode graph and clear the decode
-                    # override only for requests overlapping an image span.
-                    tail_mask = batch_state.prefill_runs_as_decode_np
-                    batch_state = batch_state._replace(
-                        decode_graph_eligible=False,
-                        prefill_runs_as_decode_np=None if tail_mask is None else tail_mask & ~active_mm_mask,
-                    )
-                    uniform_token_count = None
+            active_mm_mask = _active_mm_prefix_span_mask(batch_state, tail_mask, mm_prefix_ranges)
+            if active_mm_mask is not None:
+                # Decode ACL graphs are captured without dynamic vision SWA
+                # indices; opt out of the decode graph and clear the decode
+                # override only for requests overlapping an image span.
+                batch_state = batch_state._replace(
+                    decode_graph_eligible=False,
+                    prefill_runs_as_decode_np=tail_mask & ~active_mm_mask,
+                )
+                uniform_token_count = None
         # The PD consumer recomputes the last prompt token as decode. A one-token
         # prompt has no computed prefix, so the upstream tail mask misses it.
         # Mark it before FlashMLA orders the batch so decode-only fused WoA/WoB can handle it.

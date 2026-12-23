@@ -758,6 +758,11 @@ class AscendModelState(DefaultModelState):
             and isinstance(slot_mappings, torch.Tensor)
             else None
         )
+        num_computed_tokens_cpu = None
+        if req_doc_ranges:
+            num_computed_tokens_np = getattr(input_batch, "num_computed_tokens_np", None)
+            if num_computed_tokens_np is not None:
+                num_computed_tokens_cpu = torch.from_numpy(num_computed_tokens_np[:num_actual_reqs])
         self.attn_metadata = build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -780,6 +785,7 @@ class AscendModelState(DefaultModelState):
             parallel_config=self.vllm_config.parallel_config,
             # extra attributes for ascend npus.
             seq_lens_np=input_batch.seq_lens_np,
+            num_computed_tokens_cpu=num_computed_tokens_cpu,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             pcp_context=pcp_context,

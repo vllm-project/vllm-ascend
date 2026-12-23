@@ -74,9 +74,6 @@ class AscendDeepseekV4ForConditionalGeneration(
         super().__init__()
         model_config = vllm_config.model_config
         config = model_config.hf_config
-        if getattr(config, "vision_n_layers", 0) > 0:
-            config.mm_prefix_clamp_sliding_window = self.mm_prefix_clamp_sliding_window
-            config.mm_prefix_span_leading_pad_modulus = self.mm_prefix_span_leading_pad_modulus
         self.config = config
         self.multimodal_config = model_config.multimodal_config
         assert self.multimodal_config is not None

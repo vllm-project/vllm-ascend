@@ -4903,24 +4903,51 @@ def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypat
     attn_groups = [[_metadata_test_group(["layer.0"], builder)]]
     kv_cache_config = _empty_kv_cache_config()
 
-    def run(req_ids: list[str], *, for_capture: bool = False, is_dummy: bool = False):
+    def run(
+        req_ids: list[str],
+        computed: list[int],
+        *,
+        num_actual_reqs: int | None = None,
+        for_capture: bool = False,
+        is_dummy: bool = False,
+    ):
         n = len(req_ids)
-        batch = replace(AscendInputBatch.make_dummy(n, n * 12, buffers), req_ids=req_ids, is_dummy=is_dummy)
+        actual = n if num_actual_reqs is None else num_actual_reqs
+        base = AscendInputBatch.make_dummy(n, n * 8, buffers)
+        computed_np = np.array(computed, dtype=np.int32)
+        seq_lens_np = computed_np + base.num_scheduled_tokens
+        batch = replace(
+            base,
+            req_ids=req_ids,
+            num_reqs=actual,
+            num_reqs_after_padding=n,
+            num_computed_tokens_np=computed_np,
+            seq_lens=torch.from_numpy(seq_lens_np),
+            seq_lens_np=seq_lens_np,
+            is_dummy=is_dummy,
+        )
+        cg_mode = CUDAGraphMode.FULL if (for_capture or actual < n) else CUDAGraphMode.NONE
         state.prepare_attn(
             batch,
-            CUDAGraphMode.FULL if for_capture else CUDAGraphMode.NONE,
+            cg_mode,
             (torch.zeros((n, 1), dtype=torch.int32),),
-            torch.zeros((1, n * 12), dtype=torch.int32),
+            torch.zeros((1, n * 8), dtype=torch.int32),
             attn_groups,
             kv_cache_config,
             for_capture=for_capture,
         )
         assert builder.common_attn_metadata is not None
-        return builder.common_attn_metadata.mm_req_doc_ranges
+        return builder.common_attn_metadata.mm_req_doc_ranges, builder.common_attn_metadata.num_computed_tokens_cpu
 
-    assert run(["text-req", "img-req"]) == {1: [(4, 9)]}
-    assert run(["text-req"]) is None
-    assert run(["text-req", "img-req"], for_capture=True) is None
-    assert run(["text-req", "img-req"], is_dummy=True) is None
+    ranges, computed_cpu = run(["text-req", "img-req"], [3, 7])
+    assert ranges == {1: [(4, 9)]}
+    assert computed_cpu is not None and torch.equal(computed_cpu, torch.tensor([3, 7], dtype=torch.int32))
+    padded_ranges, padded_computed = run(["text-req", "img-req", "pad-req"], [3, 7, 99], num_actual_reqs=2)
+    assert padded_ranges == {1: [(4, 9)]}
+    assert padded_computed is not None and torch.equal(padded_computed, torch.tensor([3, 7], dtype=torch.int32))
+    assert run(["text-req", "img-req"], [3, 7], num_actual_reqs=1) == (None, None)
+    assert run(["text-req"], [5]) == (None, None)
+    assert run(["text-req", "img-req"], [3, 7], for_capture=True) == (None, None)
+    assert run(["text-req", "img-req"], [3, 7], is_dummy=True) == (None, None)
     state.remove_request("img-req")
-    assert run(["img-req"]) is None
+    assert run(["img-req"], [7]) == (None, None)

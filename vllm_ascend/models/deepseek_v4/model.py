@@ -147,19 +147,10 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
         # Keep SlidingWindowManager retention aligned with the widest valid span
         # so an interior prefix-cache hit never turns earlier image blocks into
         # null blocks.
-        model_config = getattr(vllm_config, "model_config", None)
-        hf_config = getattr(model_config, "hf_config", None)
-        mm_config = getattr(model_config, "multimodal_config", None)
-        vision_enabled = (
-            getattr(model_config, "is_mm_prefix_lm", False) is True
-            and int(getattr(hf_config, "vision_n_layers", 0) or 0) > 0
-            and mm_config is not None
-            and not getattr(mm_config, "language_model_only", False)
-            and mm_config.get_limit_per_prompt("image") > 0
-        )
-        if not vision_enabled:
+        model_config = vllm_config.model_config
+        if not model_config.is_mm_prefix_lm:
             return self.window_size
-        return max(self.window_size, int(getattr(hf_config, "vision_max_n_token", 0) or 0))
+        return max(self.window_size, int(getattr(model_config.hf_config, "vision_max_n_token", 0) or 0))
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)

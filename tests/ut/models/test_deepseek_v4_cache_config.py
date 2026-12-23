@@ -468,43 +468,33 @@ def test_kimi_k3_like_groups_are_not_classified_as_deepseek_v4():
     assert is_deepseek_v4_groups([group]) is False
 
 
-def _swa_layer_config(*, mm_prefix=True, layers=2, max_tokens=384, has_mm=True, image_limit=2, lm_only=False):
+def _swa_layer_config(*, mm_prefix=True, max_tokens=384):
     swa_cache = object.__new__(AscendDeepseekV4SWACache)
     swa_cache.head_dim = 512
     swa_cache.window_size = 128
     swa_cache.dtype = torch.bfloat16
     swa_cache.block_size = 128
     swa_cache.cache_config = SimpleNamespace(cache_dtype="auto")
-    mm_config = (
-        SimpleNamespace(language_model_only=lm_only, get_limit_per_prompt=lambda m: image_limit if m == "image" else 0)
-        if has_mm
-        else None
-    )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
             is_mm_prefix_lm=mm_prefix,
-            hf_config=SimpleNamespace(vision_n_layers=layers, vision_max_n_token=max_tokens),
-            multimodal_config=mm_config,
+            hf_config=SimpleNamespace(vision_max_n_token=max_tokens),
         )
     )
     return swa_cache.get_kv_cache_config(vllm_config)
 
 
 @pytest.mark.parametrize(
-    ("overrides", "expected"),
+    ("mm_prefix", "max_tokens", "expected"),
     [
-        pytest.param({}, 384, id="vision-enabled"),
-        pytest.param({"max_tokens": 64}, 128, id="vision-span-smaller-than-window"),
-        pytest.param({"mm_prefix": False, "has_mm": False}, 128, id="text-only-causal-lm"),
-        pytest.param({"has_mm": False}, 128, id="missing-multimodal-config"),
-        pytest.param({"mm_prefix": False}, 128, id="non-mm-prefix-lm"),
-        pytest.param({"layers": 0}, 128, id="zero-vision-layers"),
-        pytest.param({"image_limit": 0}, 128, id="image-limit-zero"),
-        pytest.param({"lm_only": True}, 128, id="language-model-only"),
+        pytest.param(True, 384, 384, id="vision-enabled"),
+        pytest.param(True, 64, 128, id="vision-span-smaller-than-window"),
+        pytest.param(True, 0, 128, id="zero-vision-max-tokens"),
+        pytest.param(False, 384, 128, id="mm-prefix-disabled"),
     ],
 )
-def test_deepseek_v4_swa_cache_retention_window_gating(overrides, expected):
-    layer_cfg = _swa_layer_config(**overrides)
+def test_deepseek_v4_swa_cache_retention_window_gating(mm_prefix, max_tokens, expected):
+    layer_cfg = _swa_layer_config(mm_prefix=mm_prefix, max_tokens=max_tokens)
     assert layer_cfg.manager_cls is SlidingWindowManager
     assert layer_cfg.spec.sliding_window == expected
     assert layer_cfg.manager_config.params.sliding_window == expected
@@ -524,7 +514,7 @@ def test_deepseek_v4_swa_cache_retention_window_gating(overrides, expected):
 def test_deepseek_v4_vision_swa_manager_retains_image_blocks_on_interior_apc_hit(
     vision_enabled, hit_length, expected_null_mask
 ):
-    layer_cfg = _swa_layer_config(mm_prefix=vision_enabled, layers=2 if vision_enabled else 0, has_mm=vision_enabled)
+    layer_cfg = _swa_layer_config(mm_prefix=vision_enabled)
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=128)
     group = KVCacheGroup.from_layers({"layer.0.swa_cache": layer_cfg})
     manager = SlidingWindowManager(
