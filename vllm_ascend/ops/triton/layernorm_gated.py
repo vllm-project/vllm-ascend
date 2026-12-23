@@ -159,14 +159,17 @@ def layer_norm_fwd_npu(
     assert out.stride(-1) == 1
     mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    if M == 0:
+        return out, mean, rstd
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError(f"layer_norm_fwd_npu: Feature dim too large, got {group_size}, max supported is {BLOCK_N}.")
 
-    # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity
-    BLOCK_M = 64  # Tune this based on your NPU's register/shared memory
+    # Cap per-tensor FP32 tile footprint to <= 16 KiB (32 KiB at BLOCK_N=8192)
+    # so large group sizes (e.g. Mamba-2 / EKA-1) stay within Ascend 910B UB.
+    BLOCK_M = min(64, max(1, 4096 // BLOCK_N))
 
     # Now grid is (num blocks over M, num groups)
     grid = (triton.cdiv(M, BLOCK_M), ngroups)

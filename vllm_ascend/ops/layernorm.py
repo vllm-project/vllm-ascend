@@ -20,6 +20,11 @@ from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 
+try:
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import Mixer2RMSNormGated
+except ImportError:
+    Mixer2RMSNormGated = None  # type: ignore[assignment,misc]
+
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -254,6 +259,61 @@ class AscendRMSNormGated(RMSNormGated):
             self.activation,
             out,
         )
+
+
+def _mixer2_rms_norm_gated_forward_oot(
+    self: Mixer2RMSNormGated,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    """Use Ascend's fused gated RMSNorm for local Mamba-2 groups on NPU."""
+    if (
+        not self.use_rms_norm
+        or (self.n_groups % self.tp_size) != 0
+        or x.device.type != "npu"
+        # Kernel loads FP32 x and z tiles (8 bytes/elem); >8192 exceeds 192 KiB UB.
+        or self.group_size > 8192
+    ):
+        return self.forward_native(x, gate)
+    return LayerNormFn.apply(
+        x,
+        self.weight,
+        None,
+        gate,
+        self.variance_epsilon,
+        self.group_size,
+        False,
+        True,
+        "swish",
+        None,
+    )
+
+
+if Mixer2RMSNormGated is not None:
+
+    class AscendMixer2RMSNormGated(Mixer2RMSNormGated):
+        def forward_oot(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            return _mixer2_rms_norm_gated_forward_oot(self, x, gate)
+else:
+    AscendMixer2RMSNormGated = None  # type: ignore[assignment,misc]
+
+
+def get_ascend_eka_mixer2_rms_norm_gated_cls() -> type | None:
+    """Return the Ascend OOT subclass for EkaMixer2RMSNormGated when vLLM provides it."""
+    if not hasattr(get_ascend_eka_mixer2_rms_norm_gated_cls, "_cached_cls"):
+        try:
+            from vllm.model_executor.models.eka_v1 import EkaMixer2RMSNormGated
+        except ImportError:
+            cached_cls = None
+        else:
+
+            class AscendEkaMixer2RMSNormGated(EkaMixer2RMSNormGated):
+                def forward_oot(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+                    return _mixer2_rms_norm_gated_forward_oot(self, x, gate)
+
+            cached_cls = AscendEkaMixer2RMSNormGated
+        get_ascend_eka_mixer2_rms_norm_gated_cls._cached_cls = cached_cls  # type: ignore[attr-defined]
+    return get_ascend_eka_mixer2_rms_norm_gated_cls._cached_cls  # type: ignore[attr-defined]
 
 
 def __getattr__(name: str):
