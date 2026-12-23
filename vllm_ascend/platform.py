@@ -215,6 +215,10 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def is_uva_available(cls) -> bool:
+        return "pinned_mem_register:True" in os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
+
+    @classmethod
     def get_moe_backends(cls) -> dict[str, type[Any]]:
         from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
 
