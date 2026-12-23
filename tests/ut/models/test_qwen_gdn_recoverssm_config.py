@@ -11,6 +11,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CacheConfig
+
+from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
 
 helpers = runpy.run_path(str(Path(__file__).parents[3] / "vllm_ascend/models/qwen_gdn_recoverssm.py"))
 
@@ -134,9 +137,6 @@ def test_speculative_methods_share_recoverssm_validation():
 @pytest.mark.parametrize("use_tree", [False, True])
 @pytest.mark.parametrize("use_replayssm", [False, True])
 def test_gdn_recoverssm_switch_selects_chain_or_tree(monkeypatch, use_tree, use_replayssm):
-    from vllm.config import CacheConfig
-
-    from vllm_ascend.ascend_config import gdn_tree_recoverssm_enabled
     from vllm_ascend.patch.platform import patch_replayssm_config
 
     config = make_config()

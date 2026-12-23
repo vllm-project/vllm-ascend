@@ -428,10 +428,7 @@ def test_patch_swaps_upstream_selector_walk_kernel():
     assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
 
 
-@pytest.mark.parametrize("use_replayssm", [False, True])
-def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
-    monkeypatch, tmp_path, use_replayssm
-):
+def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):
     """Registered Ascend DFlash2 model resolves DFlash2SpeculatorConfig and routes to AscendDFlash2Speculator."""
     from vllm import ModelRegistry
     from vllm import envs as vllm_envs
@@ -491,7 +488,7 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
     cfg = SimpleNamespace(
         speculative_config=speculative,
         watermark_config=object(),
-        cache_config=SimpleNamespace(use_replayssm=use_replayssm),
+        cache_config=SimpleNamespace(use_replayssm=False),
     )
     with pytest.raises(ValueError, match="Watermarking with probabilistic speculative decoding"):
         _validate_speculative_watermarking(cfg)
@@ -505,6 +502,25 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         assert init_speculator(cfg, torch.device("cpu")) is d2.return_value
         d2.assert_called_once_with(cfg, torch.device("cpu"))
         d1.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "use_replayssm, expected",
+    [(False, "AscendDFlash2TreeSpeculator"), (True, "AscendGdnSsmTreeSpeculator")],
+)
+def test_dflash2_tree_speculator_routing(use_replayssm, expected):
+    config = SimpleNamespace(
+        additional_config={"tree_spec_config": {"budget": 32}},
+        cache_config=SimpleNamespace(use_replayssm=use_replayssm),
+        speculative_config=SimpleNamespace(
+            enforce_eager=False,
+            speculator_config=SimpleNamespace(
+                speculator_class="vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator",
+            ),
+        ),
+    )
+    with patch(f"vllm_ascend.worker.v2.spec_decode.tree.speculator.{expected}") as factory:
+        assert init_speculator(config, torch.device("cpu")) is factory.return_value
 
 
 @pytest.mark.parametrize(

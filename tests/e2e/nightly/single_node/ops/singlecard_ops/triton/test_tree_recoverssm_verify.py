@@ -24,8 +24,8 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
     _int64_address_table,
     build_tree_visit_order,
@@ -151,8 +151,7 @@ def test_recoverssm_records_match_reference_and_checkpoint_stays_read_only():
     num_pages = 26
     pool = torch.full((num_pages, hv, dv, dk), _SENTINEL, dtype=torch.float32, device=device)
     checkpoint = {
-        page: torch.arange(hv * dv * dk, dtype=torch.float32).view(hv, dv, dk) / 128.0 + page
-        for page in (20, 21)
+        page: torch.arange(hv * dv * dk, dtype=torch.float32).view(hv, dv, dk) / 128.0 + page for page in (20, 21)
     }
     for page, state in checkpoint.items():
         pool[page].copy_(state)
@@ -337,16 +336,14 @@ def test_recoverssm_parent_grouped_visit_order_matches_reference():
     # slot4 is a second child of slot0 and slot5 a child of slot2, so the
     # parent-grouped order [0, 1, 2, 4, 3, 5] is a non-identity permutation.
     parent_slots = torch.tensor([[-1, 0, 0, 1, 0, 2]], dtype=torch.int32, device=device)
-    key = (parent_slots + 1).to(torch.float32) * slots + torch.arange(
-        slots, device=device, dtype=torch.float32
-    )
+    key = (parent_slots + 1).to(torch.float32) * slots + torch.arange(slots, device=device, dtype=torch.float32)
     visit_order = torch.argsort(key, dim=1).to(torch.int32)
     assert visit_order.cpu().tolist() == [[0, 1, 2, 4, 3, 5]]
 
     q = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
     k = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
     v = torch.randn(tokens, hv, dv, device=device).to(torch.bfloat16)
-    g = (-torch.rand(tokens, hv, device=device).float() * 0.4)
+    g = -torch.rand(tokens, hv, device=device).float() * 0.4
     beta = torch.rand(tokens, hv, device=device).to(torch.bfloat16)
 
     ref_out, ref_records = _reference_records(
@@ -391,18 +388,32 @@ def test_recoverssm_parent_grouped_visit_order_matches_reference():
 
     with pytest.raises(ValueError):
         tree_recoverssm_verify(
-            g, beta, q, k, v, checkpoint_state=pool,
+            g,
+            beta,
+            q,
+            k,
+            v,
+            checkpoint_state=pool,
             replay_cache=torch.zeros((rows, hv, slots, dv + dk + 1), dtype=torch.float32, device=device),
-            query_start_loc=query_start_loc, root_state_indices=roots,
-            parent_slots=parent_slots, visit_order=visit_order[:, :4],
+            query_start_loc=query_start_loc,
+            root_state_indices=roots,
+            parent_slots=parent_slots,
+            visit_order=visit_order[:, :4],
             chain_scratch=cs,
         )
     with pytest.raises(ValueError):
         tree_recoverssm_verify(
-            g, beta, q, k, v, checkpoint_state=pool,
+            g,
+            beta,
+            q,
+            k,
+            v,
+            checkpoint_state=pool,
             replay_cache=torch.zeros((rows, hv, slots, dv + dk + 1), dtype=torch.float32, device=device),
-            query_start_loc=query_start_loc, root_state_indices=roots,
-            parent_slots=parent_slots, visit_order=visit_order.to(torch.float32),
+            query_start_loc=query_start_loc,
+            root_state_indices=roots,
+            parent_slots=parent_slots,
+            visit_order=visit_order.to(torch.float32),
             chain_scratch=cs,
         )
 
@@ -466,12 +477,8 @@ def test_recoverssm_chain_dfs_visit_order_matches_reference():
     torch.manual_seed(20261129)
     for _ in range(8):
         slots = int(torch.randint(2, 33, (1,)).item())
-        parents = [-1] + [
-            int(torch.randint(-1, slot, (1,)).item()) for slot in range(1, slots)
-        ]
-        got = build_tree_visit_order(
-            torch.tensor([parents], dtype=torch.int32, device=device)
-        )
+        parents = [-1] + [int(torch.randint(-1, slot, (1,)).item()) for slot in range(1, slots)]
+        got = build_tree_visit_order(torch.tensor([parents], dtype=torch.int32, device=device))
         assert got[0].cpu().tolist() == _host_preorder(parents), parents
 
     # The order is a permutation the verify kernel consumes like any other:
@@ -533,7 +540,10 @@ def test_recoverssm_chain_dfs_visit_order_matches_reference():
 def _make_builder(use_replayssm, device):
     config = SimpleNamespace(
         additional_config={"tree_spec_config": {"budget": _TREE_WIDTH - 1}},
-        cache_config=SimpleNamespace(mamba_cache_mode="none", use_replayssm=use_replayssm),
+        # The platform validator preserves tree replay and disables upstream linear replay.
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=False, use_replayssm=False, _ascend_tree_recoverssm=use_replayssm
+        ),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
             max_cudagraph_capture_size=3 * _TREE_WIDTH,
@@ -553,6 +563,9 @@ def _make_builder(use_replayssm, device):
             use_eagle_block_drop=lambda: False,
         ),
         num_speculative_tokens=_DRAFT_DEPTH,
+        num_spec_tokens_for_verification=_DRAFT_DEPTH,
+        num_scheduled_spec_tokens=_DRAFT_DEPTH,
+        use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         use_v2_model_runner=True,
     )
@@ -563,9 +576,8 @@ def _make_builder(use_replayssm, device):
         shapes=(conv_shape, (1, _HEAD_DIM, _HEAD_DIM)),
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        num_speculative_blocks=_TREE_WIDTH - 1,
     )
-    builder = AscendGDNAttentionMetadataBuilder(cache_spec, ["gdn"], config, device)
+    builder = AscendGdnTreeMetadataBuilder(cache_spec, ["gdn"], config, device)
 
     # Provide the persistent buffers normally initialized by the full model runner.
     model_state = AscendTreeMambaHybridModelState.__new__(AscendTreeMambaHybridModelState)
@@ -645,10 +657,7 @@ def test_recoverssm_flag_routes_metadata_and_keeps_baseline_plan():
     assert spec_on.tree_recoverssm is True
     assert spec_on.tree_state_pages is not None
     assert spec_on.tree_state_pages.shape == (3, width)
-    assert (
-        spec_on.tree_state_pages.data_ptr()
-        == builder_on.tree_recover_buffers.state_pages.data_ptr()
-    )
+    assert spec_on.tree_state_pages.data_ptr() == builder_on.tree_recover_buffers.state_pages.data_ptr()
     # Local slot ids: root -1, parents from the (zero) tree topology.
     assert spec_on.tree_parent_slots[:2].cpu().tolist() == [[-1, 0, 0, 0]] * 2
     # Padded graph row keeps the safe no-op table.
@@ -656,10 +665,7 @@ def test_recoverssm_flag_routes_metadata_and_keeps_baseline_plan():
     # The chain-first visitation order rides the same stable buffer: the
     # zero tree's DFS order is identity, padded rows keep identity.
     assert spec_on.tree_visit_order is not None
-    assert (
-        spec_on.tree_visit_order.data_ptr()
-        == builder_on.tree_recover_buffers.visit_order.data_ptr()
-    )
+    assert spec_on.tree_visit_order.data_ptr() == builder_on.tree_recover_buffers.visit_order.data_ptr()
     assert spec_on.tree_visit_order.cpu().tolist() == [[0, 1, 2, 3]] * 3
     assert spec_on.tree_row_mask.cpu().tolist() == [True, True, False]
     assert spec_on.tree_query_start_loc is metadata.spec_query_start_loc
@@ -734,106 +740,63 @@ def test_recoverssm_branch_snapshots_bitwise_match_walks():
         [-1, 0, 0, 1, 1, 3, 3, 4],
         [-1, 0, 1, 2, 3, 4, 5, 6],  # pure chain: zero branch points
     ]
-    table = torch.tensor(fixed, dtype=torch.int32, device=device)
-    branch_dev = torch.empty_like(table)
-    orders = build_tree_visit_order(table, branch_idx=branch_dev, branches_cap=cap)
-    torch.npu.synchronize()
-    assert branch_dev.cpu().tolist() == [_host_branch_table(row, cap) for row in fixed]
 
-    rows, slots = len(fixed), len(fixed[0])
-    tokens = rows * slots
-    hk = hv = 2
-    dk, dv = 16, 32
-    scale = dk**-0.5
-    pool = torch.randn(rows + 4, hv, dv, dk, device=device)
-    roots = torch.arange(rows, dtype=torch.int32, device=device)
-    query_start_loc = torch.arange(0, tokens + 1, slots, dtype=torch.int32, device=device)
-    parent_slots = table
-    v_tiles = (dv + verify_block_v(dv) - 1) // verify_block_v(dv)
-    chain_scratch = torch.zeros((rows, hv, v_tiles, slots), dtype=torch.int32, device=device)
-    snapshot = get_tree_snapshot_state(rows, hv, dv, dk, device)
+    def check_snapshots(parents):
+        rows, slots = len(parents), len(parents[0])
+        tokens = rows * slots
+        table = torch.tensor(parents, dtype=torch.int32, device=device)
+        branch_idx = torch.empty_like(table)
+        orders = build_tree_visit_order(table, branch_idx=branch_idx, branches_cap=cap)
+        assert branch_idx.cpu().tolist() == [_host_branch_table(row, cap) for row in parents]
+
+        heads, dk, dv = 2, 16, 32
+        pool = torch.randn(rows + 4, heads, dv, dk, device=device)
+        roots = torch.arange(rows, dtype=torch.int32, device=device)
+        query_start_loc = torch.arange(0, tokens + 1, slots, dtype=torch.int32, device=device)
+        scratch = torch.zeros((rows, heads, dv // verify_block_v(dv), slots), dtype=torch.int32, device=device)
+        snapshots = get_tree_snapshot_state(rows, heads, dv, dk, device)
+        q = torch.randn(tokens, heads, dk, device=device).to(torch.bfloat16)
+        k = torch.randn_like(q)
+        v = torch.randn(tokens, heads, dv, device=device).to(torch.bfloat16)
+        g = -torch.rand(tokens, heads, device=device) * 0.4
+        beta = torch.rand(tokens, heads, device=device).to(torch.bfloat16)
+
+        def run(snap):
+            replay = torch.zeros((rows, heads, slots, dv + dk + 1), dtype=torch.float32, device=device)
+            out = tree_recoverssm_verify(
+                g,
+                beta,
+                q,
+                k,
+                v,
+                checkpoint_state=pool,
+                replay_cache=replay,
+                query_start_loc=query_start_loc,
+                root_state_indices=roots,
+                parent_slots=table,
+                use_qk_l2norm_in_kernel=False,
+                visit_order=orders,
+                chain_scratch=scratch,
+                branch_index=branch_idx if snap else None,
+                snapshot_state=snapshots if snap else None,
+            )
+            return out, replay
+
+        ref_out, ref_replay = run(False)
+        snap_out, snap_replay = run(True)
+        assert torch.equal(snap_out, ref_out), parents
+        assert torch.equal(snap_replay, ref_replay), parents
 
     torch.manual_seed(20261202)
-    q = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
-    k = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
-    v = torch.randn(tokens, hv, dv, device=device).to(torch.bfloat16)
-    g = -torch.rand(tokens, hv, device=device).float() * 0.4
-    beta = torch.rand(tokens, hv, device=device).to(torch.bfloat16)
-
-    def run(snap):
-        replay = torch.zeros((rows, hv, slots, dv + dk + 1), dtype=torch.float32, device=device)
-        out = tree_recoverssm_verify(
-            g, beta, q, k, v,
-            checkpoint_state=pool,
-            replay_cache=replay,
-            query_start_loc=query_start_loc,
-            root_state_indices=roots,
-            parent_slots=parent_slots,
-            scale=scale,
-            use_qk_l2norm_in_kernel=False,
-            visit_order=orders,
-            chain_scratch=chain_scratch,
-            branch_index=branch_dev if snap else None,
-            snapshot_state=snapshot if snap else None,
-        )
-        torch.npu.synchronize()
-        return out, replay
-
-    ref_out, ref_replay = run(False)
-    snap_out, snap_replay = run(True)
-    assert torch.equal(snap_out, ref_out)
-    assert torch.equal(snap_replay, ref_replay)
-
-    # Random forests: parents strictly below the slot id, dead slots and
-    # second roots sprinkled in — the device branch table must match the
-    # host reference and the snap arm must stay bitwise on each shape.
+    check_snapshots(fixed)
+    # Include disconnected tails and second roots as well as the connected tree.
     torch.manual_seed(20261203)
     for _ in range(6):
-        r = int(torch.randint(1, 5, (1,)).item())
-        s = int(torch.randint(3, 17, (1,)).item())
-        tabs = []
-        for _row in range(r):
-            tabs.append([-1] + [int(torch.randint(-1, slot, (1,)).item()) for slot in range(1, s)])
-        t = torch.tensor(tabs, dtype=torch.int32, device=device)
-        b = torch.empty_like(t)
-        o = build_tree_visit_order(t, branch_idx=b, branches_cap=cap)
-        torch.npu.synchronize()
-        assert b.cpu().tolist() == [_host_branch_table(row, cap) for row in tabs]
-        tok = r * s
-        q = torch.randn(tok, hk, dk, device=device).to(torch.bfloat16)
-        k = torch.randn(tok, hk, dk, device=device).to(torch.bfloat16)
-        v = torch.randn(tok, hv, dv, device=device).to(torch.bfloat16)
-        g = -torch.rand(tok, hv, device=device).float() * 0.4
-        beta = torch.rand(tok, hv, device=device).to(torch.bfloat16)
-        qsl = torch.arange(0, tok + 1, s, dtype=torch.int32, device=device)
-        rt = torch.arange(r, dtype=torch.int32, device=device)
-        pl = torch.randn(r + 4, hv, dv, dk, device=device)
-        cs = torch.zeros((r, hv, v_tiles, s), dtype=torch.int32, device=device)
-        sn = get_tree_snapshot_state(r, hv, dv, dk, device)
-
-        def run_case(snap):
-            rep = torch.zeros((r, hv, s, dv + dk + 1), dtype=torch.float32, device=device)
-            out = tree_recoverssm_verify(
-                g, beta, q, k, v,
-                checkpoint_state=pl,
-                replay_cache=rep,
-                query_start_loc=qsl,
-                root_state_indices=rt,
-                parent_slots=t,
-                scale=scale,
-                use_qk_l2norm_in_kernel=False,
-                visit_order=o,
-                chain_scratch=cs,
-                branch_index=b if snap else None,
-                snapshot_state=sn if snap else None,
-            )
-            torch.npu.synchronize()
-            return out, rep
-
-        o0, r0 = run_case(False)
-        o1, r1 = run_case(True)
-        assert torch.equal(o1, o0), tabs
-        assert torch.equal(r1, r0), tabs
+        rows = int(torch.randint(1, 5, (1,)).item())
+        slots = int(torch.randint(3, 17, (1,)).item())
+        check_snapshots(
+            [[-1] + [int(torch.randint(-1, slot, (1,)).item()) for slot in range(1, slots)] for _ in range(rows)]
+        )
 
 
 @pytest.mark.e2e_coverage(
@@ -901,7 +864,11 @@ def test_recoverssm_ragged_rows_skip_dead_tail_records():
     def run(form):
         replay = torch.full((rows, hv, slots, dv + dk + 1), 7.0, dtype=torch.float32, device=device)
         out = tree_recoverssm_verify(
-            g, beta, q, k, v,
+            g,
+            beta,
+            q,
+            k,
+            v,
             checkpoint_state=pool,
             replay_cache=replay,
             query_start_loc=qsl_partial,

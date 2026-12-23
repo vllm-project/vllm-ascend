@@ -9,14 +9,14 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMambaSpec
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
-from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
+from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
 
 _DRAFT_DEPTH = 15
 _PATH_BUFFER_WIDTH = 16  # Power-of-two backing width for the fused commit kernel.
@@ -113,6 +113,8 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         ),
         num_speculative_tokens=_DRAFT_DEPTH,
         num_spec_tokens_for_verification=_DRAFT_DEPTH,
+        num_scheduled_spec_tokens=_DRAFT_DEPTH,
+        use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         use_v2_model_runner=True,
     )
@@ -125,7 +127,7 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
         num_speculative_blocks=width - 1,
     )
-    builder = AscendGDNAttentionMetadataBuilder(cache_spec, ["gdn"], config, device)
+    builder = AscendGdnTreeMetadataBuilder(cache_spec, ["gdn"], config, device)
 
     # Provide the persistent buffers normally initialized by the full model runner.
     model_state = AscendTreeMambaHybridModelState.__new__(AscendTreeMambaHybridModelState)

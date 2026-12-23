@@ -30,6 +30,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
 )
+from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeHostMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -55,9 +56,9 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):
-    builder = AscendGDNHostMetadataBuilder.__new__(AscendGDNHostMetadataBuilder)
-    cache_fields = {"mamba_cache_mode": "none"} if vllm_version_is("0.34.0") else {"enable_prefix_caching": False}
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(**cache_fields))
+    builder = AscendGdnTreeHostMetadataBuilder.__new__(AscendGdnTreeHostMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=False))
+    builder.tree_recoverssm = False
     builder.kv_cache_spec = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
     builder.num_speculative_blocks = 2
     builder.spec_tree_slots = 3
@@ -99,6 +100,14 @@ def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch)
     torch.testing.assert_close(metadata.num_accepted_tokens, accepted)
     torch.testing.assert_close(spec.conv_window_rows, tree.conv_window_rows)
     assert spec.spec_causal_conv1d.cache_indices is metadata.spec_state_indices_tensor
+
+    # A refreshed descriptor must read the current mode when selecting pages.
+    builder.vllm_config.cache_config.enable_prefix_caching = True
+    aligned_pages = torch.tensor([[3, 5, 13, 17]], dtype=torch.int32)
+    refreshed = builder.try_refresh_tree_group(aligned_pages, torch.tensor([32], dtype=torch.int32), tree, accepted)
+    assert refreshed is metadata
+    torch.testing.assert_close(refreshed.spec_state_indices_tensor, aligned_pages[:, 1:])
+    torch.testing.assert_close(spec.init_state_indices, torch.tensor([[5, 5, 13]], dtype=torch.int32))
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
