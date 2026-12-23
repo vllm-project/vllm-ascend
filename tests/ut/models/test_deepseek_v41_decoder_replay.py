@@ -358,6 +358,43 @@ def _forward_replay_model(model):
     )
 
 
+@pytest.mark.parametrize("tokens,prepared,reuse", [(8192, True, True), (8191, True, False), (8192, False, False)])
+def test_plain_engram_prefill_output_storage(monkeypatch, tokens, prepared, reuse):
+    model, _ = _make_replay_model(monkeypatch, 1, 0, (), False)
+    model.decoder_replay_layers = None
+    model.engram_rotated = False
+    gated = torch.full((tokens, 1, 1), 3.0, dtype=torch.bfloat16)
+
+    def gate(hidden, rows, mask, rotation):
+        return gated
+
+    if prepared:
+        gate.prefill_gate_weight = torch.empty(1)
+
+    class CheckLayer:
+        layer_idx = 0
+        engram = staticmethod(gate)
+
+        def __call__(self, positions, hidden, mix, *args, **kwargs):
+            assert (hidden.data_ptr() == gated.data_ptr()) == reuse
+            return hidden, mix
+
+        @staticmethod
+        def hc_collapse(hidden, mix):
+            return hidden[:, 0]
+
+    model.layers = [CheckLayer()]
+    result = model.forward(
+        torch.arange(tokens),
+        torch.arange(tokens),
+        None,
+        inputs_embeds=torch.ones(tokens, 1, dtype=torch.bfloat16),
+        engram_lookups={0: torch.zeros(tokens, 1)},
+        engram_mask=torch.ones(tokens, dtype=torch.bool),
+    )
+    torch.testing.assert_close(result, gated[:, 0])
+
+
 def test_replay_checks_auxiliary_output_count(monkeypatch):
     model, _ = _make_replay_model(monkeypatch, 1, 0, (0,), False)
     model.decoder_replay_layers.run_layers = lambda hidden, mix, positions, input_ids: (hidden, mix)

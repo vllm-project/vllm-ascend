@@ -16,7 +16,7 @@ from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 
 from .common import engram_gate
 
-_PREFILL_GATE_MIN_TOKENS = 8192
+PREFILL_GATE_MIN_TOKENS = 8192
 
 
 @torch.library.custom_op("vllm_ascend::dsv41_hbm_engram_gate", mutates_args=())
@@ -108,7 +108,7 @@ class AscendEngram(nn.Module):
                 if (
                     hasattr(self, "prefill_gate_weight")
                     and not isinstance(rows, tuple)
-                    and hidden_states.shape[0] >= _PREFILL_GATE_MIN_TOKENS
+                    and hidden_states.shape[0] >= PREFILL_GATE_MIN_TOKENS
                     and hidden_states.dtype == kv.dtype == torch.bfloat16
                     and hidden_states.is_contiguous()
                     and kv.is_contiguous()
