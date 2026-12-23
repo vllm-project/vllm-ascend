@@ -861,6 +861,8 @@ class AscendConfig:
     # Plain MC2 (enable_fused_mc2=1): the same value is passed as
     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
     mega_moe_max_tokens: int = 0
+    # Fuse mHC Post, Pre and RMSNorm at eligible DeepSeek V4.1 boundaries on A2/A3.
+    mega_mHC_A2A3: bool = False
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )

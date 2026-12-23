@@ -494,7 +494,15 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj
     ("hc_mult", "hidden_size", "sinkhorn_iters", "enabled"),
     [(4, 5120, 1, True), (2, 5120, 1, False), (4, 4096, 1, False), (4, 5120, 0, False)],
 )
-def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult, hidden_size, sinkhorn_iters, enabled):
+@pytest.mark.parametrize("fusion_enabled", [None, False, True])
+def test_v41_hc_post_pre_norm_requires_supported_checkpoint(
+    monkeypatch, hc_mult, hidden_size, sinkhorn_iters, enabled, fusion_enabled
+):
+    from vllm_ascend.ascend_config import AscendConfig
+
+    options = {} if fusion_enabled is None else {"mega_mHC_A2A3": fusion_enabled}
+    ascend_config = AscendConfig(**options)
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: ascend_config)
     config = SimpleNamespace(
         hc_mult=hc_mult,
         hidden_size=hidden_size,
@@ -519,8 +527,9 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
 
     layer = DeepseekV41DecoderLayer(runtime, "model.layers.0", config=config)
 
-    assert layer.hc_post_pre_norm_op is (op if enabled else None)
-    assert resolve.call_count == int(enabled)
+    should_resolve = enabled and fusion_enabled is True
+    assert layer.hc_post_pre_norm_op is (op if should_resolve else None)
+    assert resolve.call_count == int(should_resolve)
 
 
 @pytest.mark.parametrize("use_sequence_parallel", [False, True])

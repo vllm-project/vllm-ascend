@@ -264,12 +264,15 @@ class BaseDeviceAdaptor:
 
     @classmethod
     def init_dsv41_mhc(cls, layer, config, vllm_config, is_draft_layer):
+        from vllm_ascend.ascend_config import get_ascend_config
+
         layer.hc_post_pre_norm_op = None
         if (
             (not is_draft_layer or layer._supports_draft_hc_post_pre_norm)
             and config.hc_mult == cls._HC_POST_PRE_NORM_HC_MULT
             and config.hidden_size == cls._HC_POST_PRE_NORM_HIDDEN_SIZE
             and config.hc_sinkhorn_iters >= 1
+            and get_ascend_config().mega_mHC_A2A3
         ):
             layer.hc_post_pre_norm_op = cls.get_hc_post_pre_norm_op()
 
