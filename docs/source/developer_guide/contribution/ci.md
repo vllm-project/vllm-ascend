@@ -139,6 +139,7 @@ Workflows with a native cron trigger:
 
 | Workflow | Additional triggers |
 | --- | --- |
+| `schedule_codeql_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
