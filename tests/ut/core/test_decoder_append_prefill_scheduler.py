@@ -50,6 +50,7 @@ class TestRequest(SimpleNamespace):
     __hash__: ClassVar[Any] = object.__hash__
     prefill_remaining_token_num: int | None = None
     prefill_progress_report_interval: int = 0
+    has_failed_kv_load: bool = False
 
     def is_finished(self):
         return self.status.is_finished(self.status)
