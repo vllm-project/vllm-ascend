@@ -255,6 +255,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [4, 16]
+    scheduler.pages_per_block = {}
     scheduler.cacheable_group_ids = [0, 1]
     req_meta = metadata.ReqMeta(
         "tail",
@@ -283,6 +284,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
+    scheduler.pages_per_block = {}
     scheduler.cacheable_group_ids = [0, 1]
     req_meta = metadata.ReqMeta(
         "tail",
@@ -310,6 +312,7 @@ def finishing_tail():
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
+    scheduler.pages_per_block = {}
     scheduler.cacheable_group_ids = [0, 1]
     scheduler.num_mamba_speculative_blocks_by_group = {1: 1}
     scheduler._request_trackers = {"tail": SimpleNamespace(prefill_end_tokens=65, num_prompt_tokens=65)}
@@ -323,6 +326,30 @@ def finishing_tail():
         block_hashes=[bytes([i]) for i in range(16)],
     )
     return scheduler, request
+
+
+def test_pcp_checkpoint_saves_each_packed_subpage_once(finishing_tail):
+    scheduler, request = finishing_tail
+    scheduler.enable_partial_hash_hits = False
+    scheduler.grouped_block_size = sizes = [4, 16]
+    scheduler.pages_per_block = {0: 3}
+    blocks = [1, 3, 5, 2]
+    scheduler.register_finished_partial_tail(request, (blocks, [50]), [(1, 50, 44)])
+    req = scheduler._finished_partial_tail_metas["tail"]
+    keys = [metadata.KeyMetadata("model", 0, 0, 0, i) for i in range(2)]
+    db = metadata.ChunkedTokenDatabase(keys, sizes, None, 4, pages_per_block=scheduler.pages_per_block)
+    # Each Indexer block holds three 4-byte pages followed by 4 bytes of padding.
+    db.set_group_buffers({0: [1000], 1: [2000]}, {0: [12], 1: [16]}, {0: [16], 1: [16]})
+    chunks = db.process_token_key_strings_with_block_ids(40, request.block_hashes, blocks[-2:])
+    values = [db.prepare_value(start, end, [], block_id=bid) for start, end, _, _, bid in chunks]
+    assert values == [([1080], [4], 5), ([1084], [4], 5), ([1088], [4], 5), ([1032], [4], 2)]
+
+    # The checkpoint spans pages 8 to 10 across the same two blocks.
+    for rank, addresses in enumerate(([[1088], [1036], [2800]], [[1032]])):
+        store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
+        send = KVCacheStoreSendingThread(store, db, sizes, tp_rank=0, pcp_rank=rank, pcp_size=2)
+        assert send._store_boundary_puts(req)
+        assert store.put.call_args.args[1] == addresses
 
 
 @pytest.mark.parametrize("partial_hits", [False, True])

@@ -897,8 +897,6 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
 class KVPoolScheduler(BaseKVPoolScheduler):
     """Scheduler for whole-block KV pool transfers."""
 
-    host_group_id: int | None = None
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -907,10 +905,6 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
-        if kv_cache_config is not None and has_hisparse_cache_layout(kv_cache_config):
-            self.host_group_id = next(
-                (i for i, group in enumerate(kv_cache_config.kv_cache_groups) if group.host_resident), None
-            )
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids
         )
@@ -1016,13 +1010,15 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 continue
             block_size = self.grouped_block_size[group_id]
             group_blocks = req_meta.block_ids_by_group[group_id]
-            for block_idx in range(start // block_size, cdiv(proof_end, block_size)):
+            pages = self.pages_per_block.get(group_id, 1)
+            for page_idx in range(start // block_size, cdiv(proof_end, block_size)):
+                block_idx = page_idx // pages
                 if block_idx >= len(group_blocks):
                     break
                 block_id = group_blocks[block_idx]
                 if block_id == NULL_BLOCK_ID:
                     continue
-                num_tokens = min((block_idx + 1) * block_size, proof_end)
+                num_tokens = min((page_idx + 1) * block_size, proof_end)
                 puts.append(BoundaryPut(group_id, block_id, num_tokens))
         return puts
 

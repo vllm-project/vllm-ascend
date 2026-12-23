@@ -216,7 +216,7 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
 
 
 @pytest.mark.parametrize("precomputed_index", [False, True])
-@pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk"])
+@pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk", "hisparse"])
 def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_mode, precomputed_index) -> None:
     pcp = pcp_mode != "none"
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: pcp_mode in ("row_map", "skip_topk"))
@@ -269,6 +269,10 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_m
     indexer.raw_key_cache = SimpleNamespace(prefix=side_prefix)
     layer.indexer = indexer
     layer.impl = Mock()
+    if pcp_mode == "hisparse":
+        layer.hisparse_cache = Mock()
+        run_hisparse = Mock()
+        monkeypatch.setattr("vllm_ascend.models.qwen4_exp.hisparse.run_qsa_hisparse", run_hisparse)
 
     projected_q = torch.arange(16, dtype=torch.float32).reshape(2, 8)
     projected_k = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -306,6 +310,10 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_m
     assert indexer.call_args.kwargs["projected_index_key"] is index_key
     layer._project_qkv_gate.assert_called_once_with(qkv, positions, gate_out=gate)
     torch.testing.assert_close(gate, projected_gate.view_as(gate))
+    if pcp_mode == "hisparse":
+        gather.assert_not_called()
+        torch.testing.assert_close(run_hisparse.call_args.args[5], projected_k.view(2, 1, 4))
+        return
     layer.impl.do_kv_cache_update.assert_called_once()
     update_args = layer.impl.do_kv_cache_update.call_args.args
     expected_key = projected_k.view(2, 1, 4)

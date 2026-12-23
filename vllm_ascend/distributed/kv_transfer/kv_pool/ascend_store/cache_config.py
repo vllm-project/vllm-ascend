@@ -12,7 +12,7 @@ from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheGroupRole, MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.utils import vllm_version_is
 
@@ -40,6 +40,7 @@ class PoolCachePolicy:
     """Shared transfer settings and block layout for the pool scheduler and worker."""
 
     capacity_only = False
+    host_group_id: int | None = None
 
     def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
         transfer = vllm_config.kv_transfer_config
@@ -67,6 +68,24 @@ class PoolCachePolicy:
         groups = kv_cache_config.kv_cache_groups
         self.original_block_size = infer_group_block_sizes(block_size, groups)
         self.grouped_block_size = infer_group_block_sizes(block_size, groups, dcp_size=dcp_size)
+        self.pages_per_block: dict[int, int] = {}
+        self.hisparse_gqa = False
+        if hisparse:
+            self.host_group_id = next((i for i, group in enumerate(groups) if group.host_resident), None)
+        if self.host_group_id is not None and not self.use_layerwise:
+            # Core distinguishes GQA from MLA by the Host source, not the Indexer spec.
+            host = groups[self.host_group_id]
+            self.hisparse_gqa = any(not isinstance(spec, MLAAttentionSpec) for spec in host.kv_cache_specs.values())
+            if self.hisparse_gqa:
+                # Keep physical blocks intact, but address compressed Indexer pages at Host granularity.
+                page_size = self.grouped_block_size[self.host_group_id]
+                for i, group in enumerate(groups):
+                    if group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+                        continue
+                    pages, tail = divmod(self.grouped_block_size[i], page_size)
+                    if pages > 1 and not tail and all(s.tokens_per_state > 1 for s in group.kv_cache_specs.values()):
+                        self.pages_per_block[i] = pages
+                        self.grouped_block_size[i] = page_size
         self.cacheable_group_ids = infer_cacheable_group_ids(groups)
         if prefix_groups is not None:
             self.cacheable_group_ids = prefix_groups

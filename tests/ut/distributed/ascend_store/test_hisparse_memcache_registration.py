@@ -11,11 +11,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayout,
     KVCacheTensor,
+    MLAAttentionSpec,
     SparseCacheRole,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
@@ -1032,20 +1034,49 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
     assert key(groups) != original
 
 
-def test_pcp_sharding_uses_cacheable_groups():
+@pytest.mark.parametrize("source, pages", [(AttentionSpec, 9), (MLAAttentionSpec, 1)])
+def test_packed_indexer_pool_pages_follow_source_layout(source, pages):
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+
+    dims = dict(num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    host = source(block_size=128, cache_role=SparseCacheRole.SPARSE, **dims)
+    indexer = MLAAttentionSpec(block_size=1152, tokens_per_state=4, cache_role=SparseCacheRole.INDEXER, **dims)
+    groups = [
+        KVCacheGroupSpec(["idx"], indexer, role=KVCacheGroupRole.HISPARSE_INDEXER),
+        KVCacheGroupSpec(["source"], host, host_resident=True),
+    ]
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.use_layerwise = False
+    worker._init_cache_blocks(KVCacheConfig(2, [], groups, hash_block_size=128), 128, 1, hisparse=True)
+    assert worker.grouped_block_size == [1152 // pages, 128]
+    assert worker.pages_per_block.get(0, 1) == pages
+    assert groups[0].block_size == 1152
+
+
+def test_pcp_sharding_uses_cacheable_groups(monkeypatch):
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.pcp_size, worker.tp_size = 2, 4
+    worker.group_uses_align_state = [False, False, True, False]
+    monkeypatch.setattr(worker, "get_group_tp_size", [1, 2, 4, 4].__getitem__)
+    worker.hisparse_gqa = False
     source_role = KVCacheGroupRole.DEFAULT
     worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             SimpleNamespace(role=source_role, host_resident=True),
             SimpleNamespace(role=KVCacheGroupRole.HISPARSE_INDEXER, host_resident=False),
-            SimpleNamespace(role=KVCacheGroupRole.DEFAULT, host_resident=False),
+            SimpleNamespace(role=KVCacheGroupRole.DEFAULT, host_resident=False, manager_cls=None),
+            SimpleNamespace(role=KVCacheGroupRole.DEFAULT, host_resident=False, manager_cls=FullAttentionManager),
         ],
     )
     worker.cacheable_group_ids = [1, 0]
-    with patch.object(worker, "get_group_tp_size", side_effect={0: 1, 1: 2}.__getitem__):
-        assert set(worker._hisparse_pcp_group_sharding()) == {(0, 1), (1, 2)}
+    assert worker._hisparse_pcp_group_sharding() == ((1, 2), (0, 1))
     worker.cacheable_group_ids = [2]
+    with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
+        worker._hisparse_pcp_group_sharding()
+
+    worker.hisparse_gqa = True
+    worker.cacheable_group_ids = [2, 3]
+    assert worker._hisparse_pcp_group_sharding() == ((2, 4), (3, 4))
+    worker.group_uses_align_state[2] = False
     with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
         worker._hisparse_pcp_group_sharding()

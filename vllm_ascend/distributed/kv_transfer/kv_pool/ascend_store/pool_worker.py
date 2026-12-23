@@ -27,7 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
     is_mamba_prefix_caching_group,
     maybe_convert_block_hash,
 )
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
@@ -366,7 +366,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         groups = []
         for group_id in self.cacheable_group_ids:
             group = self.kv_cache_config.kv_cache_groups[group_id]
-            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+            # GQA can also carry aligned recurrent state and dense draft KV.
+            source_or_indexer = group.host_resident or group.role == KVCacheGroupRole.HISPARSE_INDEXER
+            hybrid_group = self.hisparse_gqa and (
+                self.group_uses_align_state[group_id] or group.manager_cls is FullAttentionManager
+            )
+            if not (source_or_indexer or hybrid_group):
                 raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
             groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
@@ -424,7 +429,11 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             )
 
         self.token_database = ChunkedTokenDatabase(
-            self.metadata, self.grouped_block_size, partitions, hash_block_size=self.hash_block_size
+            self.metadata,
+            self.grouped_block_size,
+            partitions,
+            hash_block_size=self.hash_block_size,
+            pages_per_block=self.pages_per_block,
         )
         self.cache_coordinator = None if self.capacity_only else self._build_cache_coordinator()
         self.token_database.cache_coordinator = self.cache_coordinator
