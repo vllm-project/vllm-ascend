@@ -67,6 +67,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -114,6 +115,7 @@ from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import maybe_widen_mamba_spec
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -179,7 +181,9 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
         configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
-        if isinstance(spec, AttentionSpec):
+        if isinstance(spec, MambaSpec):
+            spec = maybe_widen_mamba_spec(spec, configs, layer_name, vllm_config)
+        elif isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
             configs[layer_name] = config
@@ -284,6 +288,9 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    tree_visibility: torch.Tensor | None = None,
+    seq_lens_host_exact: bool = False,
+    refresh_tree_group: Callable[[int, torch.Tensor], Any] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -397,6 +404,12 @@ def build_attn_metadata(
         if not attn_groups[i]:
             continue
         block_table = block_tables[i]
+        if refresh_tree_group is not None and common_metadata_callback is None:
+            cached = refresh_tree_group(i, block_table)
+            if cached is not None:
+                for layer_name in attn_groups[i][0].layer_names:
+                    attn_metadata[layer_name] = cached
+                continue
         slot_mapping = group_slot_mappings[i]
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
@@ -444,6 +457,9 @@ def build_attn_metadata(
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
+            tree_visibility=tree_visibility,
+            for_cudagraph_capture=for_cudagraph_capture,
+            seq_lens_host_exact=seq_lens_host_exact,
             **common_attn_metadata_extra_kwargs,
         )
         if not vllm_version_is("0.35.0"):
@@ -1173,6 +1189,10 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                    # Tree verification uses FA3 with a custom mask.
+                    # That ABI requires contiguous K/V on Ascend 910B;
+                    # interleaving K and V within each page violates it.
+                    and not tree_spec_enabled(vllm_config)
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue

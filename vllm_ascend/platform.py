@@ -33,10 +33,15 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
+from vllm_ascend.attention.backend_selector import _resolve_tree_fa3_backend, _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
     prepare_producer_dcp_pool_identity,
+)
+from vllm_ascend.attention.tree_attention.common_tree import (
+    enforce_tree_scheduler,
+    ensure_tree_capture_sizes,
+    widen_decode_query_len_for_tree,
 )
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -336,6 +341,8 @@ class NPUPlatform(Platform):
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = _select_attn_backend_cls(attn_selector_config)
+        backend = _resolve_tree_fa3_backend(backend, attn_selector_config)
+
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls
         # (vllm/platforms/rocm.py:594). Ascend selects its backend with a lookup
@@ -453,6 +460,8 @@ class NPUPlatform(Platform):
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
+        # Tree capture widening lives with the tree shape (common_tree).
+        ensure_tree_capture_sizes(vllm_config)
 
         if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
             compilation_config = vllm_config.compilation_config
@@ -1199,6 +1208,7 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
+    enforce_tree_scheduler(vllm_config)
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
@@ -1870,6 +1880,8 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     decode_query_len = 1
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config and speculative_config.num_speculative_tokens:
-        decode_query_len += speculative_config.num_speculative_tokens
+        # Platform defaults precede AscendConfig initialization. Shape resolution
+        # reads this VllmConfig directly, so capture and runtime use one rule.
+        decode_query_len = widen_decode_query_len_for_tree(vllm_config, 1 + speculative_config.num_speculative_tokens)
 
     return min(max_num_seqs * decode_query_len, 512)

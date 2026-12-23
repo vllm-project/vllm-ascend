@@ -18,7 +18,7 @@
 #
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
 import torch
@@ -28,6 +28,11 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
 
 if not vllm_version_is("0.35.0"):
     from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
@@ -55,6 +60,8 @@ class AscendInputBuffers(InputBuffers):
         max_num_tokens: int,
         device: torch.device,
         use_upstream_inputs: bool = False,
+        *,
+        tree_enabled: bool = False,
     ):
         super().__init__(
             max_num_reqs,
@@ -88,6 +95,8 @@ class AscendInputBuffers(InputBuffers):
         # Logical (request count, token count), scoped to PIECEWISE dummy execution.
         # None keeps the default layout for other dummy/capture paths.
         self.dummy_batch_shape: tuple[int, int] | None = None
+        # Siblings share RoPE positions but keep separate KV slots.
+        self.kv_cache_positions = torch.empty_like(self.positions) if tree_enabled else None
 
 
 @dataclass
@@ -99,9 +108,15 @@ class AscendInputBatch(InputBatch):
     # InputBatch gained max_query_len default field,
     # requiring the child's first field to also have a default.
     seq_lens_np: np.ndarray = None  # type: ignore[assignment, no-redef]
+    tree_layout: "TreeLayout | None" = None
+    kv_cache_positions: torch.Tensor | None = None
+    tree_acceptance: "TreeAcceptance | None" = None
+    tree_target_graph_desc: "BatchExecutionDescriptor | None" = None
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    # Set when the host mirror of device sequence lengths is exact.
+    seq_lens_host_exact: bool = False
 
     @classmethod
     def make_dummy(

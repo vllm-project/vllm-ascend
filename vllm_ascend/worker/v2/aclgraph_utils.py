@@ -128,6 +128,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 if metadata is not None:
                     metadata.finish()
 
+    def _init_candidates(self) -> None:
+        super()._init_candidates()
+        # Tree capture remapping lives with the tree spec manager.
+        from vllm_ascend.worker.v2.tree_spec_manager import remap_graph_capture_candidates
+
+        remap_graph_capture_candidates(self)
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens

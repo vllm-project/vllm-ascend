@@ -32,6 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -918,6 +919,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    tree_spec_config: TreeSpecConfig | None = None
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2366,6 +2368,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "scheduler_config",
         "sparse_kv_offload_config",
         "eplb_config",
+        "tree_spec_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -2416,6 +2419,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
         eplb_config=eplb_config,
+        tree_spec_config=get_tree_spec_config(vllm_config),
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
@@ -2435,6 +2439,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
+    if new_config.tree_spec_config is not None:
+        new_config.tree_spec_config.validate_runtime(vllm_config)
     if _is_ascend_config_initialized(new_config):
         _ASCEND_CONFIG = new_config
         _INIT_VLLM_CONFIG = vllm_config

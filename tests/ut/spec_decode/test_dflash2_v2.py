@@ -49,10 +49,24 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     _selector_walk_kernel_ascend,
 )
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
+from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
 
 def _loader_config(**fields):
     return make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
+
+
+@pytest.mark.parametrize("block_size_kwargs", [{}, {"kernel_block_sizes": [128]}])
+def test_tree_speculator_passes_kernel_block_sizes_to_parent(block_size_kwargs):
+    speculator = AscendDFlash2TreeSpeculator.__new__(AscendDFlash2TreeSpeculator)
+    target_args = tuple(object() for _ in range(5))
+    with patch.object(AscendDFlashSpeculator, "set_attn", autospec=True) as set_attn:
+        speculator.set_attn(*target_args, **block_size_kwargs)
+
+    set_attn.assert_called_once_with(
+        speculator, *target_args, kernel_block_sizes=block_size_kwargs.get("kernel_block_sizes")
+    )
+    assert speculator.supports_decode_metadata_update is False
 
 
 @pytest.mark.parametrize(
@@ -471,7 +485,11 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
 
     speculative.draft_sample_method = "probabilistic"
     speculative.prefill_context_kv_only = False
-    cfg = SimpleNamespace(speculative_config=speculative, watermark_config=object())
+    cfg = SimpleNamespace(
+        speculative_config=speculative,
+        watermark_config=object(),
+        cache_config=SimpleNamespace(use_replayssm=False),
+    )
     with pytest.raises(ValueError, match="Watermarking with probabilistic speculative decoding"):
         _validate_speculative_watermarking(cfg)
 
@@ -484,6 +502,25 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         assert init_speculator(cfg, torch.device("cpu")) is d2.return_value
         d2.assert_called_once_with(cfg, torch.device("cpu"))
         d1.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "use_replayssm, expected",
+    [(False, "AscendDFlash2TreeSpeculator"), (True, "AscendGdnSsmTreeSpeculator")],
+)
+def test_dflash2_tree_speculator_routing(use_replayssm, expected):
+    config = SimpleNamespace(
+        additional_config={"tree_spec_config": {"budget": 32}},
+        cache_config=SimpleNamespace(use_replayssm=use_replayssm),
+        speculative_config=SimpleNamespace(
+            enforce_eager=False,
+            speculator_config=SimpleNamespace(
+                speculator_class="vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator",
+            ),
+        ),
+    )
+    with patch(f"vllm_ascend.worker.v2.spec_decode.tree.speculator.{expected}") as factory:
+        assert init_speculator(config, torch.device("cpu")) is factory.return_value
 
 
 @pytest.mark.parametrize(

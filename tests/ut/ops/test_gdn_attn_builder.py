@@ -30,6 +30,8 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
 )
+from vllm_ascend.attention.tree_attention import gdn_tree
+from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeHostMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -52,6 +54,89 @@ from vllm_ascend.ops.triton.fla.utils import (
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_tree_snapshot_preallocation_uses_local_checkpoint_geometry(monkeypatch, tp_size):
+    layer = SimpleNamespace(
+        tp_size=tp_size,
+        num_k_heads=4,
+        num_v_heads=8,
+        head_k_dim=16,
+        head_v_dim=32,
+        conv_kernel_size=4,
+        num_spec=15,
+    )
+    shapes = AscendGatedDeltaNetAttention.get_state_shape(layer)
+    builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
+    builder.kv_cache_spec = MambaSpec(block_size=16, shapes=shapes, dtypes=(torch.bfloat16, torch.float32))
+    builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=3))
+    builder.decode_cudagraph_max_bs = 48
+    builder.tree_recoverssm = True
+    allocate = Mock()
+    monkeypatch.setattr(gdn_tree, "get_tree_snapshot_state", allocate)
+    monkeypatch.setattr(gdn_tree, "RECOVERSSM_SNAPSHOT", True)
+    builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=16)
+    allocate.assert_called_once_with(3, 8 // tp_size, 32, 16, torch.device("cpu"))
+
+    monkeypatch.setattr(gdn_tree, "RECOVERSSM_SNAPSHOT", False)
+    builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=16)
+    allocate.assert_called_once()
+
+
+def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):
+    builder = AscendGdnTreeHostMetadataBuilder.__new__(AscendGdnTreeHostMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=False))
+    builder.tree_recoverssm = False
+    builder.kv_cache_spec = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
+    builder.num_speculative_blocks = 2
+    builder.spec_tree_slots = 3
+    builder.spec_conv_width = 2
+    builder._using_full_tree_inputs = True
+    builder._full_tree_request_id = "request"
+    monkeypatch.setattr(builder, "_finalize_metadata", lambda metadata: metadata)
+    pages = torch.tensor([[7, 11, 19]], dtype=torch.int32)
+    tree = SimpleNamespace(
+        request_id="request",
+        rows=1,
+        slots=3,
+        conv_width=2,
+        conv_window_rows=torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.int32),
+        conv_prefix_src=torch.tensor([0], dtype=torch.int32),
+        _written_graph_inputs=set(),
+        page_batch=None,
+        bind_init_state_indices=lambda table: table[:, [0, 0, 1]],
+    )
+    accepted = torch.tensor([2], dtype=torch.int32)
+    builder.num_accepted_tokens = torch.zeros_like(accepted)
+    spec = SimpleNamespace(
+        conv_window_rows=torch.zeros_like(tree.conv_window_rows),
+        conv_prefix_src=torch.zeros_like(tree.conv_prefix_src),
+        spec_causal_conv1d=SimpleNamespace(cache_indices=None),
+        init_state_indices=torch.zeros_like(pages),
+    )
+    builder._full_tree_metadata = SimpleNamespace(
+        num_accepted_tokens=builder.num_accepted_tokens,
+        spec_state_indices_tensor=torch.zeros_like(pages),
+        spec_decode_metadata=spec,
+    )
+
+    metadata = builder.try_refresh_tree_group(pages, torch.tensor([32], dtype=torch.int32), tree, accepted)
+
+    assert metadata is builder._full_tree_metadata
+    torch.testing.assert_close(metadata.spec_state_indices_tensor, pages)
+    torch.testing.assert_close(spec.init_state_indices, torch.tensor([[7, 7, 11]], dtype=torch.int32))
+    torch.testing.assert_close(metadata.num_accepted_tokens, accepted)
+    torch.testing.assert_close(spec.conv_window_rows, tree.conv_window_rows)
+    assert spec.spec_causal_conv1d.cache_indices is metadata.spec_state_indices_tensor
+
+    # A refreshed descriptor must read the current mode when selecting pages.
+    builder.vllm_config.cache_config.enable_prefix_caching = True
+    aligned_pages = torch.tensor([[3, 5, 13, 17]], dtype=torch.int32)
+    refreshed = builder.try_refresh_tree_group(aligned_pages, torch.tensor([32], dtype=torch.int32), tree, accepted)
+    assert refreshed is metadata
+    torch.testing.assert_close(refreshed.spec_state_indices_tensor, aligned_pages[:, 1:])
+    torch.testing.assert_close(spec.init_state_indices, torch.tensor([[5, 5, 13]], dtype=torch.int32))
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])

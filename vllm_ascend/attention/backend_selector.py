@@ -9,6 +9,7 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     FlashAttentionNpu3Model,
@@ -169,6 +170,34 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
+
+
+def _resolve_tree_fa3_backend(backend: str, selector) -> str:
+    """Require the mask-aware FA3 pair for both MegaTree decoder loaders."""
+    # Model configuration imports platforms during initialization.
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
+
+    config = get_current_vllm_config_or_none()
+    if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
+        return backend
+    if util.find_spec("flash_attn_npu_3") is None:
+        raise ValueError("MegaTree requires flash_attn_npu_3 with fa3_custom_mask")
+    dense_backends = (
+        "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+        "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
+    )
+    if (
+        backend not in dense_backends
+        or not get_current_hardware_profile().supports(HardwareCapability.FLASH_ATTN_NPU_3)
+        or selector.use_pcp
+        or not _validate_fa3_common_constraints(config, selector)
+        or not _validate_fa3_global_constraints(config, allow_local_draft=False)
+    ):
+        raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
+    if not callable(getattr(import_module("flash_attn_npu_3"), "fa3_custom_mask", None)):
+        raise ValueError("MegaTree requires a flash_attn_npu_3 build that provides fa3_custom_mask")
+    return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
