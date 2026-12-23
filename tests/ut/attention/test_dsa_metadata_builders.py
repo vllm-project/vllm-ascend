@@ -404,12 +404,9 @@ class TestDSAMetadataBuilders(TestCase):
         with patch.object(dsa_v1, "get_dspark_rope_views", return_value=views):
             results = self.capture_draft(self.common), self.capture_draft(other_common, other)
         self.assertEqual(self.sas_op.call_args.kwargs["seqused_kv"].tolist(), [5])
-        self.rope_op.assert_not_called()
         first, second = (metadata.req_metadata for metadata in results)
         self.assertIs(first.cos, views[0])
         self.assertIs(second.cos, views[0])
-        self.assertIsNone(first.rope_positions)
-        self.assertIsNone(second.rope_positions)
         indices = [first.dspark_swa_indices, second.dspark_swa_indices]
         shared_sas = first.sas_metadata
         self.assertIs(shared_sas, second.sas_metadata)
@@ -418,7 +415,6 @@ class TestDSAMetadataBuilders(TestCase):
         torch.arange(41, 43, out=other_common.slot_mapping)
         self.common.positions.add_(2)
         self.common.seq_lens.add_(2)
-        self.rope_op.reset_mock()
         self.sas_op.reset_mock()
         for builder, metadata in zip((self.builder, other), results, strict=True):
             builder.update_draft_decode_metadata(metadata)

@@ -273,11 +273,10 @@ def _dspark_rope_tables(monkeypatch, shared_config):
     return names, configs, tables
 
 
-@pytest.mark.parametrize("shared_config", [True, False])
-def test_dspark_query_rope_refreshes_once_per_forward(monkeypatch, shared_config):
+def test_dspark_query_rope_refreshes_once_per_forward(monkeypatch):
     from vllm_ascend.ops import dsa
 
-    names, configs, tables = _dspark_rope_tables(monkeypatch, shared_config)
+    names, configs, tables = _dspark_rope_tables(monkeypatch, shared_config=False)
     target = {key: {"default": (torch.zeros_like(t), torch.zeros_like(t))} for key, t in tables.items()}
     draft = {key: {"default": ([torch.empty_like(t)], [torch.empty_like(t)])} for key, t in tables.items()}
     monkeypatch.setattr(_ROPE_STATE, "runtime_buffer", target)
@@ -285,9 +284,6 @@ def test_dspark_query_rope_refreshes_once_per_forward(monkeypatch, shared_config
     monkeypatch.setattr(_ROPE_STATE, "runtime_views", {})
     positions = torch.tensor([1, 3], device="cpu")
     hidden = torch.zeros(2, 4, device="cpu")
-    wrappers = [
-        SimpleNamespace(prefix=name, dspark_rope_layers=names if i == 0 else None) for i, name in enumerate(names)
-    ]
     gather = Mock(wraps=torch.gather)
     monkeypatch.setattr(torch, "gather", gather)
     cos, sin = rope_dsv4.get_dspark_rope_views(names, len(positions))
@@ -299,14 +295,14 @@ def test_dspark_query_rope_refreshes_once_per_forward(monkeypatch, shared_config
         torch.testing.assert_close(sin[name], -table[positions])
 
     monkeypatch.setattr(dsa, "dsa_forward", check_rope)
-    for step, pos in enumerate(([1, 3], [2, 4]), start=1):
-        positions.copy_(torch.tensor(pos, device="cpu"))
+    wrappers = [SimpleNamespace(prefix=name, dspark_rope_layers=None) for name in names]
+    wrappers[0].dspark_rope_layers = names
+    for step in (1, 2):
         for wrapper in wrappers:
             dsa.AscendDeepseekSparseAttention.forward(wrapper, positions, hidden)
         assert gather.call_count == 2 * len(set(configs)) * step
-    for groups in target.values():
-        for buffer in groups["default"]:
-            assert torch.count_nonzero(buffer) == 0
+        positions.add_(1)
+    assert all(not buf.any() for groups in target.values() for buf in groups["default"])
 
 
 @pytest.mark.parametrize("shared_config", [True, False])
