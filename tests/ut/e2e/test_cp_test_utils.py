@@ -1,13 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.common.cp_test_utils import (
-    MooncakeReadTracker,
+    CPTopologyProbe,
     _CPSchedulingStats,
     _CPWorkload,
     check_cp_accuracy,
+    check_cp_prefix_cache,
     check_cp_scheduling_and_cache,
+    check_cp_spec_decode,
+    check_cp_topology,
+    cp_workload_runner_kwargs,
+    expected_cp_groups,
+    get_cp_counter,
+)
+from tests.e2e.common.mooncake_pd import (
+    MooncakePDCluster,
+    _MooncakeReadTracker,
+    check_mooncake_pd_transfer,
+    start_mooncake_pd,
 )
 from tests.ut.base import TestBase
 
@@ -33,6 +48,71 @@ class TestCPTestUtils(TestBase):
         runner.model.get_tokenizer.return_value.encode.side_effect = encode
         runner.model.get_metrics.return_value = {}
         return runner
+
+    def test_topology_groups_and_probe_deduplicate_layer_wrappers(self):
+        self.assertEqual(
+            [g["dcp"] for g in expected_cp_groups(2, 2, 2)],
+            [[0, 2], [1, 3], [0, 2], [1, 3]],
+        )
+        self.assertEqual(
+            [g["dcp"] for g in expected_cp_groups(2, 2, 4)],
+            [[0, 1, 2, 3]] * 4,
+        )
+        self.assertEqual(
+            [g["dcp"] for g in expected_cp_groups(4, 1, 2)],
+            [[0, 1], [0, 1], [2, 3], [2, 3]],
+        )
+
+        shared_impl = SimpleNamespace(dcp_group=SimpleNamespace(ranks=[0, 2]), dcp_q_replicate_enabled=False)
+        other_impl = SimpleNamespace(dcp_group=SimpleNamespace(ranks=[0, 2]))
+        probe = CPTopologyProbe()
+        probe.model_runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                compilation_config=SimpleNamespace(
+                    static_forward_context={
+                        "layer.0": SimpleNamespace(impl=shared_impl),
+                        "layer.0.attn": SimpleNamespace(impl=shared_impl),
+                        "layer.1.attn": SimpleNamespace(impl=other_impl),
+                    }
+                ),
+                parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128),
+            )
+        )
+        self.assertEqual(probe.get_attention_impls(), [shared_impl, other_impl])
+        self.assertEqual(probe.get_attention_impls(required_attr="dcp_q_replicate_enabled"), [shared_impl])
+
+        # Both MLA layers must participate, even when one loses its group.
+        probe._dcp_impl_attr = "dcp_q_replicate_enabled"
+        other_impl.dcp_q_replicate_enabled = False
+        with patch.multiple(
+            "vllm.distributed",
+            get_tp_group=lambda: SimpleNamespace(ranks=[0, 1]),
+            get_pcp_group=lambda: SimpleNamespace(ranks=[0, 2]),
+            get_dcp_group=lambda: SimpleNamespace(ranks=[0, 2]),
+        ):
+            self.assertEqual(probe.get_cp_topology()["dcp"], [0, 2])
+            del other_impl.dcp_group
+            with self.assertRaisesRegex(AssertionError, "dcp_group"):
+                probe.get_cp_topology()
+
+        runner = Mock()
+        runner.model.collective_rpc.return_value = [
+            {**groups, "interleave": 128} for groups in expected_cp_groups(2, 2, 2)
+        ]
+        check_cp_topology(runner, tp_size=2, pcp_size=2, dcp_size=2, interleave=128)
+        runner.model.collective_rpc.return_value[1]["dcp"] = [0, 1]
+        with self.assertRaisesRegex(AssertionError, "CP topology mismatch"):
+            check_cp_topology(runner, tp_size=2, pcp_size=2, dcp_size=2, interleave=128)
+
+    def test_counter_sums_same_name_across_engines(self):
+        runner = Mock()
+        hits = "vllm:prefix_cache_hits"
+        runner.model.get_metrics.return_value = [
+            Counter(hits, {"engine": "0"}, 256),
+            Counter(hits, {"engine": "1"}, 128),
+            Counter("vllm:prefix_cache_queries", {}, 512),
+        ]
+        self.assertEqual(get_cp_counter(runner, hits), 384)
 
     def test_prefix_uses_completion_ids_without_shortening_generation(self):
         runner = Mock()
@@ -69,6 +149,56 @@ class TestCPTestUtils(TestBase):
                 generate.return_value = outputs
                 check_cp_accuracy(runner, prompts=prompts, max_tokens=16, expected=goldens)
 
+    def test_spec_decode_and_prefix_cache_enforce_draft_and_virtual_block_deltas(self):
+        runner = Mock()
+        runner.generate_greedy_logprobs.return_value = [([1], " ok", None)]
+
+        def metrics(drafts, accepted):
+            return [
+                Counter("vllm:spec_decode_num_drafts", {}, drafts),
+                Vector("vllm:spec_decode_num_accepted_tokens_per_pos", {}, accepted),
+            ]
+
+        def check_rates(before, after):
+            runner.model.get_metrics.side_effect = [before, after]
+            check_cp_spec_decode(
+                runner,
+                prompts=["P"],
+                max_tokens=8,
+                expected=[["P ok"]],
+                num_speculative_tokens=2,
+                min_acceptance_rates=[0.52, 0.20],
+                acceptance_tolerance=0.03,
+            )
+
+        check_rates([Counter("vllm:spec_decode_num_drafts", {}, 0)], metrics(10, [5, 2]))
+        with self.assertRaisesRegex(AssertionError, "below minimum"):
+            check_rates([], metrics(10, [4, 2]))
+        # Prior requests must neither hide a failed position nor dilute a passing one.
+        with self.assertRaisesRegex(AssertionError, "position 1 .*below minimum"):
+            check_rates(metrics(100, [100, 50]), metrics(110, [105, 50]))
+        check_rates(metrics(100, [0, 0]), metrics(110, [5, 2]))
+
+        runner.model.get_metrics.side_effect = None
+        runner.model.get_metrics.return_value = [Counter("vllm:spec_decode_num_drafts", {}, 10)]
+        with self.assertRaisesRegex(AssertionError, "No speculative drafts"):
+            check_cp_spec_decode(runner, prompts=["P"], max_tokens=8, expected=[["P ok"]], num_speculative_tokens=2)
+
+        # Prompt of exact block length (256) leaves 1 token for compute (0 hits); 257 hits 256 tokens.
+        runner.generate_greedy_logprobs.return_value = [([1], " a", None), ([2], " b", None)]
+        runner.model.get_tokenizer.return_value.encode.side_effect = lambda p: [1] * int(p)
+        runner.model.get_metrics.side_effect = [
+            [Counter("vllm:prefix_cache_hits", {}, 100)],
+            [Counter("vllm:prefix_cache_hits", {}, 356)],
+        ]
+        check_cp_prefix_cache(
+            runner,
+            prompts=["256", "257"],
+            max_tokens=8,
+            expected=[["256 a", "257 b"]],
+            virtual_block_size=256,
+        )
+
     def test_mixed_step_and_padded_decode_are_independent(self):
         stats = _CPSchedulingStats(max_short=64, long_tokens=2085)
 
@@ -84,7 +214,12 @@ class TestCPTestUtils(TestBase):
         self.assertTrue(stats.mixed)
         self.assertTrue(stats.padded_decode)
 
-    def test_speculative_padding_requires_three_full_decode_queries(self):
+    def test_speculative_padding_and_runner_kwargs_scale_with_decode_query_len(self):
+        kwargs = cp_workload_runner_kwargs("FULL_AND_PIECEWISE", decode_query_len=4)
+        self.assertEqual(kwargs["compilation_config"]["cudagraph_capture_sizes"], [4, 8, 16, 256, 512])
+        runner = self._workload_runner()
+        self.assertEqual(_CPWorkload(runner, 512, decode_query_len=4).sampling.max_tokens, 32)
+
         stats = _CPSchedulingStats(max_short=64, long_tokens=2085, decode_query_len=4)
         for tokens, is_decode, expected in [(3, True, False), (12, False, False), (12, True, True)]:
             with self.subTest(tokens=tokens, is_decode=is_decode):
@@ -132,21 +267,42 @@ class TestCPTestUtils(TestBase):
             return [SimpleNamespace(prompt_token_ids=ids, num_cached_tokens=cached, outputs=[output])]
 
         runner.model.generate.side_effect = generate
-        reference = workload._generate(workload.long)
-        workload.check_cache_reuse(reference, use_pool=False)
+        workload.check_cache_reuse(use_pool=False)
         self.assertCountEqual(observed, [(2049, 0), (2049, 2048), (2050, 0), (2050, 2048)])
 
         cache.clear()
         corrupt_tail = True
-        reference = workload._generate(workload.long)
         with self.assertRaisesRegex(AssertionError, "APC mismatch at 2050"):
-            workload.check_cache_reuse(reference, use_pool=False)
+            workload.check_cache_reuse(use_pool=False)
+
+    @patch("tests.e2e.common.mooncake_pd._mooncake_server")
+    def test_pd_ports_follow_worker_counts_after_a_gap(self, launch):
+        # Skip busy port 26771. P needs one worker and D needs two, plus one scheduler each.
+        with (
+            patch("tests.e2e.common.mooncake_pd.get_available_port", side_effect=[26770, *range(26772, 26779)]),
+            start_mooncake_pd(
+                model="test",
+                prefill={"tp_size": 1, "pcp_size": 1, "dcp_size": 1},
+                decode={"tp_size": 2, "pcp_size": 1, "dcp_size": 2},
+                model_args=["--enable-prefix-caching"],
+                interleave=128,
+            ) as cluster,
+        ):
+            self.assertEqual(cluster.p_url, "http://127.0.0.1:26777")
+            self.assertEqual(cluster.d_url, "http://127.0.0.1:26778")
+            commands, reads = launch.call_args.args
+            self.assertIs(cluster.reads, reads)
+            self.assertEqual((reads.tp_size, reads.dcp_size, reads.interleave), (2, 2, 128))
+            for cmd, role, port in zip(commands, ("kv_producer", "kv_consumer"), (26772, 26774), strict=True):
+                config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+                self.assertEqual((config["kv_role"], config["kv_port"]), (role, port))
+                self.assertIn("--enable-prefix-caching", cmd)
 
     def test_pd_transfer_distinguishes_remote_kv_from_local_hits_and_recomputation(self):
-        reads = MooncakeReadTracker(dcp_size=2, interleave=128)
+        reads = _MooncakeReadTracker(dcp_size=2, interleave=128)
 
-        def read(req, rank, size=4096):
-            reads.record(
+        def read(req, rank, size=4096, tracker=reads):
+            tracker.record(
                 f"KV cache transfer for requests ['{req}-0-1234abcd'] took 0.33 ms "
                 f"(27 ranges, {size} bytes). local_ip 127.0.0.1 local_device_id {rank} remote_session_id peer"
             )
@@ -174,6 +330,75 @@ class TestCPTestUtils(TestBase):
         with self.assertRaises(AssertionError):
             reads.check_transfer("cmpl-cold", direct, cold, 421, warm=True, timeout=0)
 
+        # Multi-TP groups (e.g. TP4 DCP2) require every TP rank owning the shard to pull.
+        tp4_reads = _MooncakeReadTracker(dcp_size=2, interleave=128, tp_size=4)
+        read("cmpl-tp4", 0, tracker=tp4_reads)
+        with self.assertRaisesRegex(AssertionError, "Missing Mooncake READ"):
+            tp4_reads.check_transfer("cmpl-tp4", direct, counts(0, 4, 422), 5, warm=False, timeout=0)
+        read("cmpl-tp4", 2, tracker=tp4_reads)
+        tp4_reads.check_transfer("cmpl-tp4", direct, counts(0, 4, 422), 5, warm=False, timeout=0)
+
         reads.record("KV cache transfer for requests ['cmpl-other-0'] changed format")
         with self.assertRaisesRegex(AssertionError, "changed format"):
             reads.check_transfer("cmpl-other", direct, cold, 421, warm=False, timeout=0)
+
+    @patch("tests.e2e.common.mooncake_pd.requests.post")
+    @patch("tests.e2e.common.mooncake_pd.requests.get")
+    def test_check_mooncake_pd_transfer_verifies_end_to_end_http_and_metrics_flow(self, mock_get, mock_post):
+        reads = _MooncakeReadTracker(dcp_size=2, interleave=128)
+        for req, ranks in [("cmpl-cold0", (0,)), ("cmpl-cold1", (0, 1)), ("cmpl-warm1", (0, 1))]:
+            for rank in ranks:
+                reads.record(
+                    f"KV cache transfer for requests ['{req}-0'] took 0.2 ms "
+                    f"(4 ranges, 4096 bytes). local_ip 127.0.0.1 local_device_id {rank} remote_session_id peer"
+                )
+
+        def prom(local, remote, compute):
+            text = (
+                f'vllm:prompt_tokens_by_source_total{{source="local_cache_hit"}} {local}.0\n'
+                f'vllm:prompt_tokens_by_source_total{{source="external_kv_transfer"}} {remote}.0\n'
+                f'vllm:prompt_tokens_by_source_total{{source="local_compute"}} {compute}.0\n'
+            )
+            return SimpleNamespace(ok=True, status_code=200, text=text, raise_for_status=lambda: None)
+
+        def reply(payload):
+            return SimpleNamespace(ok=True, status_code=200, text="", json=lambda: payload)
+
+        p_gets = iter([prom(0, 0, 426), prom(384, 0, 463)])
+        d_gets = iter([prom(0, 0, 10), prom(0, 0, 30), prom(0, 4, 31), prom(0, 424, 32), prom(256, 588, 33)])
+        mock_get.side_effect = lambda url, **_: next(p_gets if url.startswith("http://p/") else d_gets)
+
+        params = {"do_remote_prefill": True, "remote_block_ids": [[1, 2]]}
+        post_payloads = iter(
+            [
+                {"choices": [{"text": " Paris"}]},
+                {"choices": [{"text": " r0"}], "usage": {"completion_tokens": 16}},
+                {"choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
+                {"usage": {"prompt_tokens": 5}, "kv_transfer_params": params},
+                {"id": "cmpl-cold0", "choices": [{"text": " r0"}], "usage": {"completion_tokens": 16}},
+                {"usage": {"prompt_tokens": 421}, "kv_transfer_params": params},
+                {"id": "cmpl-cold1", "choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
+                {"usage": {"prompt_tokens": 421}, "kv_transfer_params": params},
+                {"id": "cmpl-warm1", "choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
+            ]
+        )
+        salts = []
+
+        def fake_post(url, *, json, timeout):
+            if "kv_transfer_params" not in json:
+                salts.append(json.get("cache_salt"))
+            elif url.startswith("http://d/"):
+                self.assertEqual(json["kv_transfer_params"], params)
+                self.assertNotIn("cache_salt", json)
+            return reply(next(post_payloads))
+
+        mock_post.side_effect = fake_post
+        cluster = MooncakePDCluster("test", "http://p", "http://d", reads)
+        check_mooncake_pd_transfer(
+            cluster,
+            golden_prompts=["France:"],
+            expected=["France: Paris"],
+            transfer_prompts=["short", "long"],
+            max_tokens=16,
+        )
+        self.assertEqual(salts, ["golden", "reference", "reference"])

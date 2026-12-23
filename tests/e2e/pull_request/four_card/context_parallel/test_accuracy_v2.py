@@ -28,11 +28,9 @@ from unittest.mock import patch
 import pytest
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
-from vllm.v1.metrics.reader import Counter, Vector
 
-from tests.e2e.common.cp_test_utils import check_cp_accuracy
+from tests.e2e.common.cp_test_utils import check_cp_accuracy, check_cp_spec_decode
 from tests.e2e.conftest import DPVllmRunner, VllmRunner, wait_until_npu_memory_free
-from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
 from tests.e2e.pull_request.utils import run_pd_disaggregation
 
 MAX_NUM_SEQS = 4
@@ -117,27 +115,24 @@ class InferenceCase:
 def _run_accuracy_case(case: AccuracyCase) -> None:
     runner_cls = DPVllmRunner if case.runner_kwargs.get("data_parallel_size", 1) > 1 else VllmRunner
     with runner_cls(case.model, **case.runner_kwargs) as runner:
-        check_cp_accuracy(
-            runner,
-            prompts=case.prompts,
-            max_tokens=case.max_tokens,
-            expected=case.expected_outputs,
-            output_prefix_tokens=case.output_prefix_tokens,
-        )
-        if case.minimum_acceptance_rates is not None:
-            metrics = runner.model.get_metrics()
-
-    if case.minimum_acceptance_rates is not None:
-        acceptance_rates = calculate_acceptance_per_pos(
-            metrics, case.runner_kwargs["speculative_config"]["num_speculative_tokens"], Counter, Vector
-        )
-        print(f"Case: {case.name}, Acceptance rates per draft position: {acceptance_rates}", flush=True)
-        assert len(acceptance_rates) == len(case.minimum_acceptance_rates), (
-            f"Expected {len(case.minimum_acceptance_rates)} acceptance rates, got {len(acceptance_rates)}"
-        )
-        for position, (actual, minimum) in enumerate(zip(acceptance_rates, case.minimum_acceptance_rates, strict=True)):
-            assert actual >= minimum or minimum - actual < ACCEPTANCE_RATE_TOLERANCE, (
-                f"Acceptance rate at draft position {position} is {actual}, below minimum {minimum}"
+        if case.minimum_acceptance_rates is None:
+            check_cp_accuracy(
+                runner,
+                prompts=case.prompts,
+                max_tokens=case.max_tokens,
+                expected=case.expected_outputs,
+                output_prefix_tokens=case.output_prefix_tokens,
+            )
+        else:
+            check_cp_spec_decode(
+                runner,
+                prompts=case.prompts,
+                max_tokens=case.max_tokens,
+                expected=case.expected_outputs,
+                num_speculative_tokens=case.runner_kwargs["speculative_config"]["num_speculative_tokens"],
+                output_prefix_tokens=case.output_prefix_tokens,
+                min_acceptance_rates=case.minimum_acceptance_rates,
+                acceptance_tolerance=ACCEPTANCE_RATE_TOLERANCE,
             )
 
 
