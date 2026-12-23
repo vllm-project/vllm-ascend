@@ -124,9 +124,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     # buildkitd node.
     FLASH_ATTN_BUILD_JOBS=4 FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
         "flash-attn-npu==${FLASH_ATTN_NPU_VERSION}" && \
-    python3 -m pip install --no-index \
-        --find-links https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/flashinfer-ascend-a5/ \
-        "flashinfer-ascend-a5==${FLASHINFER_ASCEND_VERSION}" && \
+    python3 -m pip install "flashinfer-ascend-a5==${FLASHINFER_ASCEND_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
     python3 -m pip cache purge
