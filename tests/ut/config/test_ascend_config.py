@@ -813,24 +813,29 @@ class TestAscendConfig(TestBase):
             f"expected a production warning, got {warnings}",
         )
 
+    def test_invalid_options_rejected_at_construction(self):
+        for options, message in (
+            ({"mega_moe_max_tokens": -1}, "mega_moe_max_tokens must be a non-negative integer"),
+            ({"enable_fused_mc2": 4}, "enable_fused_mc2 must be one of"),
+            (
+                {"mlapo_keep_prefill_weights": True, "enable_mlapo": False},
+                "mlapo_keep_prefill_weights=True requires enable_mlapo=True",
+            ),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **options)
+
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_validates_mega_moe_max_tokens(self, mock_fix_incompatible_config):
-        # NOTE: pydantic coerces numeric strings (e.g. "65536") to int, and 0 is
-        # now a valid value (let the MegaMoe operator auto-compute), so only
-        # negative values are invalid.
-        invalid_values = [-1]
+    def test_mlapo_keep_prefill_weights_requires_mla_model(self, _check_config):
+        config = VllmConfig()
+        config.additional_config = {"mlapo_keep_prefill_weights": True}
+        config.model_config = self._make_model_config(is_deepseek_mla=False)
+        with self.assertRaisesRegex(ValueError, "only supported for MLA models"):
+            init_ascend_config(config)
 
-        for invalid_value in invalid_values:
-            clear_ascend_config()
-            test_vllm_config = VllmConfig()
-            test_vllm_config.additional_config = {"mega_moe_max_tokens": invalid_value}
-
-            with (
-                self.subTest(invalid_value=invalid_value),
-                self.assertRaisesRegex(ValueError, "mega_moe_max_tokens must be"),
-            ):
-                init_ascend_config(test_vllm_config)
+        config.model_config = self._make_model_config(is_deepseek_mla=True)
+        self.assertTrue(init_ascend_config(config).mlapo_keep_prefill_weights)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
