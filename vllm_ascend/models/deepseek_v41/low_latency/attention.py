@@ -246,7 +246,7 @@ def maybe_build_draft_swa_inputs(builder: Any, common: Any, req: Any, **kwargs) 
     """Fused 5-row DSpark SWA metadata + RoPE + plan + Markov RNG/meta preparation."""
     if (
         not builder._uses_a5_packed_cache
-        or not builder._device_metadata_in_graph
+        or not getattr(builder, "_draft_full_graph", False)
         or builder._window_size != 128
         or builder._dspark_num_query_per_req != 5
         or decode_rows(req) != 5
