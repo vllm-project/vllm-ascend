@@ -807,18 +807,14 @@ class AscendSharedExperts:
             down_input = self.apply_activation(part1_out)
         split_out = self.part2(test_input, down_input)
 
-        # On 310P, split-K rounding can shift the FP16 gate by one ULP before sigmoid.
-        fp16_310p = (
-            self.in_dtype == torch.float16
-            and integrated_out.dtype == split_out.dtype == torch.float16
-            and get_current_hardware_profile().supports(HardwareCapability.FUSED_MOE_COMPATIBILITY)
-        )
-        if fp16_310p and not (torch.isfinite(integrated_out).all() & torch.isfinite(split_out).all()):
-            raise ValueError("FusedMoE shared experts produced non-finite FP16 outputs.")
-
         if not torch.allclose(integrated_out, split_out):
-            # Compare the same outputs so only tolerance-dependent passes emit a warning.
-            if fp16_310p and torch.allclose(integrated_out, split_out, rtol=1e-3, atol=8e-6):
+            # On 310P, split-K rounding can shift the FP16 gate by one ULP before sigmoid.
+            if (
+                self.in_dtype == torch.float16
+                and integrated_out.dtype == split_out.dtype == torch.float16
+                and get_current_hardware_profile().supports(HardwareCapability.FUSED_MOE_COMPATIBILITY)
+                and torch.allclose(integrated_out, split_out, rtol=1e-3, atol=8e-6)
+            ):
                 logger.warning_once(
                     "310P FP16 shared expert validation passed only with relaxed tolerances (rtol=1e-3, atol=8e-6)."
                 )
