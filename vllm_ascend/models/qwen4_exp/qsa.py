@@ -1677,7 +1677,18 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         metadata.qsa_request_plan = None
         metadata.qsa_qli_decode = for_capture
         if pcp_context is None and (for_capture or full_graph_mode):
-            if for_capture:
+            spec = getattr(self.vllm_config, "speculative_config", None)
+            if (
+                getattr(spec, "enable_adaptive_verification", False)
+                and spec.method == "dflash"
+                and self.vllm_config.attention_config.hisparse_config is None
+                and not getattr(self.kv_cache_spec, "is_draft", False)
+            ):
+                # DFlash verifies one base token plus the admitted draft prefix.
+                # The last device offset can be below the graph's row capacity.
+                metadata.qsa_av_query_bound = spec.num_speculative_tokens + 1
+                metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
+            elif for_capture:
                 metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
             else:
                 n = common_attn_metadata.num_reqs
