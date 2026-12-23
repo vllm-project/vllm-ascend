@@ -7,6 +7,7 @@ import ctypes
 import gc
 import json
 import logging
+import sys
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,7 @@ from vllm.model_executor.model_loader import weight_utils
 from vllm.models.deepseek_v41.common import engram as upstream_engram
 
 from vllm_ascend.models.deepseek_v41.engram import embedding as embedding_mod
+from vllm_ascend.models.deepseek_v41.engram import layer as layer_mod
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.common import engram_gate, load_engram_rotation_block
 from vllm_ascend.models.deepseek_v41.engram.hash_state import DEAD_ID, AscendNgramHashState
@@ -440,6 +442,62 @@ def test_preparation_overlap_supports_dp_tp_and_checks_runtime(monkeypatch, enab
         model_module, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode[mode])
     )
     assert model_module.DeepseekV41Model._can_overlap_engram_preparation(model) is expected
+
+
+@pytest.fixture
+def plain_gate(monkeypatch):
+    gate = layer_mod.AscendEngram.__new__(layer_mod.AscendEngram)
+    torch.nn.Module.__init__(gate)
+    gate.dim, gate.hc_mult, gate.eps = 5120, 4, 1e-6
+    gate.embed_tokens = SimpleNamespace(storage_dtype=torch.float8_e4m3fn, cpu_offload=False)
+    gate.q_weight = gate.k_weight = torch.ones(1)
+    gate.wkv = torch.nn.Identity()
+    monkeypatch.setattr(layer_mod, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: True))
+    monkeypatch.setitem(sys.modules, "tile_kernels.engram", SimpleNamespace(fused_weight=torch.mul))
+    return gate
+
+
+def test_prefill_gate_weight_reload(plain_gate):
+    plain_gate.prepare_prefill_gate()
+    assert "prefill_gate_weight" not in plain_gate.state_dict()
+    torch.testing.assert_close(plain_gate.prefill_gate_weight, torch.ones(1))
+    plain_gate.q_weight = torch.zeros(1)
+    plain_gate.prepare_prefill_gate()
+    torch.testing.assert_close(plain_gate.prefill_gate_weight, torch.zeros(1))
+
+
+def test_prefill_gate_without_fp8_table(plain_gate):
+    plain_gate.embed_tokens.storage_dtype = torch.int8
+    plain_gate.prepare_prefill_gate()
+    assert not hasattr(plain_gate, "prefill_gate_weight")
+
+
+def test_prefill_gate_optional_dependency(plain_gate, monkeypatch):
+    monkeypatch.setitem(sys.modules, "tile_kernels.engram", None)
+    plain_gate.prepare_prefill_gate()
+    assert not hasattr(plain_gate, "prefill_gate_weight")
+
+
+@pytest.mark.parametrize("tokens,offload,use_tile", [(8191, False, False), (8192, True, False), (8192, False, True)])
+def test_plain_prefill_gate_mask(plain_gate, monkeypatch, tokens, offload, use_tile):
+    plain_gate.embed_tokens.cpu_offload = offload
+    plain_gate.prepare_prefill_gate()
+    tile, triton = Mock(), Mock()
+    monkeypatch.setattr(layer_mod, "hbm_engram_gate", tile)
+    monkeypatch.setattr(layer_mod, "fused_engram_gate", triton)
+    hidden = Mock(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(tokens, 4, 5120))
+    hidden.is_contiguous.return_value = True
+    rows = torch.zeros(tokens, 1, dtype=torch.bfloat16)
+    mask = torch.arange(tokens) % 3 != 0
+    result = plain_gate(hidden, rows, mask, None)
+    if use_tile:
+        assert result is tile.return_value
+        torch.testing.assert_close(tile.call_args.args[3], ~mask)
+        triton.assert_not_called()
+    else:
+        assert result is triton.return_value
+        assert triton.call_args.args[4] is mask
+        tile.assert_not_called()
 
 
 def test_bf16_gate_without_rotation():

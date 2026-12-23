@@ -1744,12 +1744,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     validate()
 
     def process_weights_after_loading(self) -> None:
-        """Publish row-sharded Engram tables into the DeepEP buffer."""
+        """Prepare Engram gates and publish row-sharded tables into the DeepEP buffer."""
         if self._engram_edp_buffer is not None or not self.has_engram:
             return
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)
         row_tables = tuple(table for table in tables if getattr(table, "edp_row_sharded", False))
         if not row_tables:
+            if not self.use_sequence_parallel and not self.engram_rotated:
+                for layer_id in self.local_engram_layer_ids:
+                    self.layers[layer_id].engram.prepare_prefill_gate()
             return
         if len(row_tables) != len(tables):
             raise RuntimeError("all local Engram layers must use the same EDP row-sharding mode")
