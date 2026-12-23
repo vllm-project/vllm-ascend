@@ -10,6 +10,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 
+from vllm_ascend.utils import vllm_version_is
+
 _ORIGINAL_GET_NUM_BLOCKS_TO_ALLOCATE = SingleTypeKVCacheManager.get_num_blocks_to_allocate
 
 
@@ -25,7 +27,7 @@ def get_num_blocks_to_allocate(
     prefill_end: int = 0,
 ) -> int:
     """Reserve capacity using only held blocks that this request can recycle."""
-    if self.defers_hit(new_computed_blocks):
+    if not vllm_version_is("0.35.0") and self.defers_hit(new_computed_blocks):
         return self.block_pool.num_gpu_blocks + 1
     cap = self.max_admission_blocks_per_request
     remaining_admission_blocks = None
@@ -44,9 +46,15 @@ def get_num_blocks_to_allocate(
                 num_recyclable_blocks += block.ref_cnt == 1
             remaining_admission_blocks = max(0, cap - num_recyclable_blocks)
         else:
-            # First-time admission has no held table. Apply the cap after the
-            # uncapped estimate so long hits still reserve capacity.
-            remaining_admission_blocks = cap
+            if vllm_version_is("0.35.0"):
+                # First-time admission has no held table. Shift the cap past the
+                # skipped prefix so long local/remote hits still reserve capacity.
+                num_skipped_blocks = self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+                num_tokens = min(num_tokens, (num_skipped_blocks + cap) * self.block_size)
+            else:
+                # First-time admission has no held table. Apply the cap after the
+                # uncapped estimate so long hits still reserve capacity.
+                remaining_admission_blocks = cap
 
         apply_admission_cap = False
 
