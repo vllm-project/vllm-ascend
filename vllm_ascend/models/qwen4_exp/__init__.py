@@ -4,6 +4,8 @@
 
 from importlib import import_module
 
+GDN_HEAD_SHARDED_CONFIGS = ("qwen4_exp", "qwen4_exp_text")
+
 __all__ = [
     "AscendQwen4ExpForCausalLM",
     "AscendQwen4ExpForConditionalGeneration",

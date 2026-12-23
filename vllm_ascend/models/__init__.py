@@ -9,6 +9,13 @@ _KV_TRANSFER_ADAPTERS = {
 }
 
 
+def uses_gdn_head_sharding(model_type: str | None) -> bool:
+    """Qwen4 outer and text configs use the same cross-PCP GDN checkpoint layout."""
+    from .qwen4_exp import GDN_HEAD_SHARDED_CONFIGS
+
+    return model_type in GDN_HEAD_SHARDED_CONFIGS
+
+
 def configure_kv_transfer(config) -> None:
     """Select a model-specific producer through the standard connector factory."""
     if getattr(getattr(config, "kv_transfer_config", None), "kv_role", None) != "kv_producer":

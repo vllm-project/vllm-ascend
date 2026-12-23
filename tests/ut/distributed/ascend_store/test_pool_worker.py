@@ -2391,6 +2391,67 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         keys, addrs, sizes = worker.m_store.get.call_args.args
         self.assertEqual((len(keys), addrs, sizes), (1, [[1160]], [[160]]))
 
+    @patch.object(KVCacheStoreRecvingThread, "start", autospec=True)
+    def test_consumer_get_uses_actual_prefill_pp_ownership(self, start_thread):
+        start_thread.side_effect = lambda thread: thread.ready_event.set()
+        plans = (
+            ([48], [[0, 1, 2, 3, 4, 5, 6]]),
+            ([24, 24], [[0, 1, 2], [3, 4, 5, 6]]),
+            ([12, 12, 12, 12], [[0], [1, 2], [3], [4, 5, 6]]),
+            ([12, 13, 13, 10], [[0], [1, 2, 3], [4, 5], [6]]),
+        )
+        lengths = [16, 32, 48, 64, 80, 96, 112]
+        bases = [1000 + 100 * index for index in range(len(lengths))]
+        expected_addresses = [base + 2 * size for base, size in zip(bases, lengths)]
+        for (partitions, stage_entries), tp_rank, failed, load_async in product(
+            plans, (0, 1), (False, True), (False, True)
+        ):
+            with self.subTest(partitions=partitions, tp_rank=tp_rank, failed=failed, load_async=load_async):
+                worker = make_worker(
+                    self,
+                    kv_role="kv_consumer",
+                    tp_rank=tp_rank,
+                    tp_size=2,
+                    num_kv_heads=2,
+                    extra_config={"backend": "memcache", "load_async": load_async},
+                )
+                worker.token_database.partitions = partitions
+                worker.token_database.set_group_buffers(
+                    {0: bases},
+                    {0: lengths},
+                    group_layer_cache_entry_offsets={0: [0, 1, 3, 4, 6, 7]},
+                    group_physical_layer_indices={0: [3, 12, 24, 36, 39]},
+                )
+                result = [0] * len(partitions)
+                if failed:
+                    result[-1] = 1
+                worker.m_store.get = MagicMock(return_value=result)
+                request = ReqMeta(
+                    req_id="pp-get",
+                    token_len_chunk=16,
+                    block_ids=[2],
+                    block_hashes=["h0"],
+                    load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
+                )
+                metadata = AscendConnectorMetadata(set())
+                metadata.add_request(request)
+
+                if load_async:
+                    worker._start_kv_transfer_threads()
+                    self.assertIsNone(worker.kv_recv_thread.worker)
+                worker.start_load_kv(metadata)
+                if load_async:
+                    receiver = worker.kv_recv_thread
+                    receiver._handle_request(receiver.request_queue.get_nowait())
+
+                keys, addresses, sizes = worker.m_store.get.call_args.args
+                self.assertEqual(len(keys), len(partitions))
+                for stage, entries in enumerate(stage_entries):
+                    index = next(i for i, key in enumerate(keys) if f"@pp_rank:{stage}@" in key)
+                    self.assertEqual(addresses[index], [expected_addresses[i] for i in entries])
+                    self.assertEqual(sizes[index], [lengths[i] for i in entries])
+                self.assertEqual(worker.get_block_ids_with_load_errors(), {2} if failed else set())
+
     def test_sync_load_failure_is_reported_by_worker(self):
         for ret in ([1], None):
             with self.subTest(ret=ret):
@@ -3127,8 +3188,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         worker.configure_dspark_prefix_cache(DSparkPrefixKeys("checkpoint", pp_size=1, tp_size=1))
                     expected_groups = [0, 2] if paired else [0, 1, 2]
                     expected_keys = [f"llama-7b@{group}@h0@0" for group in expected_groups]
-                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [101] * len(
-                        keys
+                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: (
+                        [101] * len(keys)
                     )
                     info = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
                     worker.m_store.batch_get_key_info.side_effect = lambda keys, info=info, **kwargs: [info] * len(keys)
@@ -3141,8 +3202,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]],
                         expected_keys,
                     )
-                    for call in worker.m_store.batch_alloc.call_args_list:
-                        self.assertEqual(call.args[3], ["r1"] * len(call.args[0]))
+                    for allocation in worker.m_store.batch_alloc.call_args_list:
+                        self.assertEqual(allocation.args[3], ["r1"] * len(allocation.args[0]))
                     self.assertEqual(
                         [blocks.tolist() for blocks in save.transfer.block_ids_by_group_np], [[7], [8], [9]]
                     )
