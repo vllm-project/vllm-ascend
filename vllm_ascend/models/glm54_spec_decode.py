@@ -2,6 +2,7 @@
 """DFlash2 and DSpark compatibility for the GLM-5.4 deployment image."""
 
 from copy import copy
+from math import lcm
 
 try:
     from vllm.models.glm_loop.common.spec_decode import validate_glm_loop_draft
@@ -49,13 +50,47 @@ def _validate_image_draft(method, draft, end, width, *, glm_mla=False):
             if ids and ids != converted:
                 raise ValueError("Draft auxiliary layer IDs disagree")
             ids = ids or converted
-    if not ids or any(type(i) is not int or not 0 <= i <= end for i in ids):
+    if not ids:
+        raise ValueError(f"GLM-5.4 needs auxiliary boundaries in [0, {end}]")
+    validate_capture_layers(ids, end)
+
+
+def validate_capture_layers(layers, end):
+    """Validate before the runner can silently reorder the draft FC inputs."""
+    ids = tuple(layers)
+    if any(type(i) is not int or not 0 <= i <= end for i in ids):
         raise ValueError(f"GLM-5.4 needs auxiliary boundaries in [0, {end}]")
     if tuple(sorted(set(ids))) != ids:
         raise ValueError("GLM-5.4 auxiliary boundaries must be strictly increasing")
+    return ids
+
+
+def check_target_layout(text, layout):
+    """Accept physical configs and configs already expanded by the core."""
+    prelude = getattr(text, "loop_prelude_layers", None)
+    coda = getattr(text, "loop_coda_layers", None)
+    if prelude is None or coda is None:
+        return
+    physical = prelude + text.loop_layers + coda
+    expanded = physical + (text.loop_cycles - 1) * text.loop_layers
+    recorded = getattr(text, "loop_physical_num_hidden_layers", None)
+    if (recorded is not None and recorded != physical) or layout.effective_layers != expanded:
+        raise ValueError("Inconsistent GLM-5.4 physical and expanded layer counts")
+    if text.num_hidden_layers not in ((physical,) if recorded is None else (physical, expanded)):
+        raise ValueError("Invalid GLM-5.4 expanded layer marker")
 
 
 def _kv_copies(draft, tp):
+    if (
+        getattr(draft, "architectures", []) == ["Qwen3DSparkModel"]
+        and tp in (8, 16)
+        and not getattr(draft, "quantization_config", None)
+        and getattr(draft, "head_dim", None)
+    ):
+        q, kv = draft.num_attention_heads, draft.num_key_value_heads
+        if q > 0 and kv > 0 and not q % tp and not q % kv and tp % kv:
+            return lcm(kv, tp) // kv
+
     # With 96 queries, TP8 owns 12 queries and TP16 owns 6. Repeat each
     # original KV head 2 or 4 times, leaving exactly three KV heads per rank.
     if (
@@ -93,6 +128,19 @@ def shard_dflash2_config(config, tp):
     return local, copies
 
 
+def _split_qkv(weights, config, heads):
+    for name, weight in weights:
+        if ".self_attn.qkv_proj." not in name:
+            yield name, weight
+            continue
+        rows = heads * config.head_dim
+        sizes = (config.num_attention_heads * config.head_dim, rows, rows)
+        if weight.shape[0] != sum(sizes) or not name.endswith((".weight", ".bias")):
+            raise ValueError(f"Invalid packed draft QKV projection {name}")
+        for key, part in zip("qkv", weight.split(sizes), strict=True):
+            yield name.replace(".qkv_proj.", f".{key}_proj."), part
+
+
 def expand_dflash2_weights(weights, copies, config):
     """Expand K/V before the normal QKV loader and context writer split by TP."""
     import torch
@@ -104,9 +152,7 @@ def expand_dflash2_weights(weights, copies, config):
         for layer in range(config.num_hidden_layers)
         for proj in ("k", "v")
     }
-    for name, weight in weights:
-        if ".self_attn.qkv_proj." in name:
-            raise ValueError("GLM-5.4 requires separate K/V draft projections")
+    for name, weight in _split_qkv(weights, config, heads):
         if ".self_attn.k_proj." in name or ".self_attn.v_proj." in name:
             shape = (heads * dim, config.hidden_size) if name.endswith(".weight") else (heads * dim,)
             if (
@@ -129,6 +175,7 @@ def validate_ascend_draft(vllm_config, layout):
     spec = vllm_config.speculative_config
     if spec is None or getattr(spec, "method", None) == "mtp":
         return
+    check_target_layout(vllm_config.model_config.hf_text_config, layout)
     method = getattr(spec, "method", None)
     draft = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
     parallel = vllm_config.parallel_config
@@ -165,7 +212,8 @@ def validate_ascend_draft(vllm_config, layout):
     for source in (getattr(draft, "aux_hidden_state", None), override):
         if source not in (None, "residual"):
             raise ValueError(f"Unsupported GLM Loop aux_hidden_state={source!r}")
-    if getattr(draft, "use_aux_hidden_state", None) is False:
+    options = getattr(draft, "dflash_config", None) or {}
+    if options.get("use_aux_hidden_state", getattr(draft, "use_aux_hidden_state", True)) is False:
         raise ValueError("GLM Loop drafts require auxiliary hidden states")
     tp = getattr(spec, "draft_tensor_parallel_size", None) or parallel.tensor_parallel_size
     if glm_mla:
@@ -185,15 +233,15 @@ def validate_ascend_draft(vllm_config, layout):
         if draft.num_attention_heads % tp:
             raise ValueError(f"GLM MLA DSpark query heads must be divisible by TP={tp}")
         return
-    if DFlashKVLayout is not None and method == "dflash":
+    if DFlashKVLayout is not None:
         layout = DFlashKVLayout(draft.num_attention_heads, draft.num_key_value_heads, tp)
         if layout.projection_heads != draft.num_key_value_heads and (
             getattr(spec.draft_model_config, "quantization", None) or getattr(draft, "quantization_config", None)
         ):
             raise ValueError("Uneven DFlash KV partitioning requires unquantized draft projections")
         return
-    # Older images only expand the known GLM-5.4 BF16 draft geometry.
-    kv = draft.num_key_value_heads * (_kv_copies(draft, tp) if method == "dflash" else 1)
+    # Older images need whole-head replication before the native TP loader.
+    kv = draft.num_key_value_heads * _kv_copies(draft, tp)
     if draft.num_attention_heads % tp or (kv % tp and tp % kv):
         raise ValueError(f"Draft head layout ({draft.num_attention_heads} Q, {kv} KV) is incompatible with TP={tp}")
 

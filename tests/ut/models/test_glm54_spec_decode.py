@@ -445,11 +445,14 @@ def test_block_acceptance_prefix():
 
 
 @pytest.mark.parametrize("tp", [8, 16])
-def test_dflash2_native_loader_keeps_original_kv(tp, monkeypatch):
+@pytest.mark.parametrize(("method", "arch"), [("dflash", "DFlash2DraftModel"), ("dspark", "Qwen3DSparkModel")])
+def test_native_loader_keeps_original_kv(tp, method, arch, monkeypatch):
     cfg = config()
     cfg.parallel_config.tensor_parallel_size = tp
     draft = cfg.speculative_config.draft_model_config
     draft.hf_config.head_dim = 64
+    cfg.speculative_config.method = method
+    draft.hf_config.architectures = [arch]
     if glm_spec.DFlashKVLayout is None:
         # Model an upgraded core while testing on the pinned release.
         def layout(q, kv, degree):
@@ -463,4 +466,73 @@ def test_dflash2_native_loader_keeps_original_kv(tp, monkeypatch):
     assert draft.hf_config.num_key_value_heads == 12
     draft.quantization = "fp8"
     with pytest.raises(ValueError, match="unquantized"):
+        validate_ascend_draft(cfg, LAYOUT)
+
+
+@pytest.mark.parametrize("tp", [8, 16])
+@pytest.mark.parametrize("packed", [False, True])
+def test_dspark_legacy_shards_only_attention(tp, packed, monkeypatch):
+    monkeypatch.setattr(glm_spec, "DFlashKVLayout", None)
+    cfg = config()
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.speculative_config.method = "dspark"
+    draft = cfg.speculative_config.draft_model_config.hf_config
+    draft.architectures = ["Qwen3DSparkModel"]
+    draft.dflash_config = {}
+    draft.num_attention_heads = 48
+    draft.num_hidden_layers = 1
+    draft.head_dim = 4
+    validate_ascend_draft(cfg, LAYOUT)
+    local, copies = shard_dflash2_config(cfg, tp)
+    expanded = local.speculative_config.draft_model_config.hf_config
+    assert copies == tp // 4
+    assert expanded.num_key_value_heads == 3 * tp
+    assert draft.num_key_value_heads == 12
+    assert shard_dflash2_config(local, tp)[1] == 1
+    prefix = "layers.0.self_attn."
+    weights = {"markov_head.markov_w1.weight": torch.ones(4, 2), "confidence_head.proj.bias": torch.ones(1)}
+    for suffix, shape in (("weight", (6144,)), ("bias", ())):
+        heads = torch.arange(72, dtype=torch.bfloat16).repeat_interleave(4)
+        data = heads.view(-1, *([1] * len(shape))).expand(-1, *shape)
+        if packed:
+            weights[f"{prefix}qkv_proj.{suffix}"] = data
+        else:
+            for key, part in zip("qkv", data.split([192, 48, 48]), strict=True):
+                weights[f"{prefix}{key}_proj.{suffix}"] = part
+    loaded = dict(expand_dflash2_weights(weights.items(), copies, expanded))
+    for name in ("markov_head.markov_w1.weight", "confidence_head.proj.bias"):
+        assert loaded[name] is weights[name]
+    for key, start in (("q", 0), ("k", 48), ("v", 60)):
+        for suffix in ("weight", "bias"):
+            heads = loaded[f"{prefix}{key}_proj.{suffix}"].reshape(tp, -1, 4, *(() if suffix == "bias" else (6144,)))
+            ids = heads.flatten(2)[:, :, 0].repeat_interleave(48 // tp // heads.size(1), 1)
+            expected = torch.arange(48) // (1 if key == "q" else 4) + start
+            torch.testing.assert_close(ids.flatten(), expected.bfloat16())
+
+
+@pytest.mark.parametrize("layers", [(), (1, 26, 54, 82, 106), BOUNDARIES])
+def test_image_capture_order(layers):
+    assert glm_spec.validate_capture_layers(layers, 106) == layers
+
+
+@pytest.mark.parametrize("layers", [(0, 107), (1, 1), (82, 54), (False,)])
+def test_image_bad_capture_order(layers):
+    with pytest.raises(ValueError, match="boundaries"):
+        glm_spec.validate_capture_layers(layers, 106)
+
+
+def test_glm_core_expanded_layout():
+    cfg = config()
+    text = cfg.model_config.hf_text_config
+    text.loop_prelude_layers, text.loop_layers, text.loop_cycles, text.loop_coda_layers = 26, 28, 2, 24
+    text.num_hidden_layers = 78
+    validate_ascend_draft(cfg, LAYOUT)
+    text.num_hidden_layers = 106
+    with pytest.raises(ValueError, match="marker"):
+        validate_ascend_draft(cfg, LAYOUT)
+    text.loop_physical_num_hidden_layers = 78
+    validate_ascend_draft(cfg, LAYOUT)
+    assert text.num_hidden_layers == 106
+    text.loop_physical_num_hidden_layers = 106
+    with pytest.raises(ValueError, match="layer counts"):
         validate_ascend_draft(cfg, LAYOUT)

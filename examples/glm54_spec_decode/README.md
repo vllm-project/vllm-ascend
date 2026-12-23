@@ -98,6 +98,22 @@ This two-prompt smoke test uses Ascend attention and local eager execution.
 The published GB300 benchmark uses a different runtime, parallel layout, cache
 format and workload. Compare results only under matched conditions.
 
+## Core compatibility
+
+Keep the image's Ascend model registration and config hooks when testing an
+updated core. Upstream CUDA and ROCm decoders cannot run the NPU target.
+The image adapter checks the physical layer marker on expanded configs
+(78 physical layers and 106 execution slots for GLM-5.4). It accepts a
+physical config before expansion or an already expanded one with the marker.
+The image patch is specific to the pinned plugin revision. Test a newer
+core with a matching Ascend plugin before deployment.
+
+Qwen3 DSpark and DFlash2 use the upstream rank-local loader if available.
+On the pinned core the adapter expands BF16 K/V projections for compatible
+TP8 and TP16 layouts, preserving Q, Markov and confidence weights. The
+legacy adapter also splits packed QKV tensors before expansion. GLM MLA
+DSpark retains its separate latent cache and projection loader.
+
 ## DSpark
 
 Supply a separate checkpoint trained for the same GLM-5.4 verifier. The image
