@@ -19,10 +19,10 @@ import numpy.typing as npt
 import torch
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
-from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
 
+from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_request, send_planner_request
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
 _PLANNER_THREAD_ENV = {

@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
-from vllm_ascend.ascend_config import StairConfig
 
+from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.stair import (
     PlacementImbalance,
