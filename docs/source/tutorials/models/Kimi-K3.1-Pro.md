@@ -456,7 +456,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     The basic configuration uses `--max-model-len 140000` on both roles. For 1M context, use the templates in [Section 5.2](#52-long-context). The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable ReplaySSM (`--use-replayssm`), Model Runner V2, and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode and `HCCL_EXEC_TIMEOUT=3600`.
 
-    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `24576`, a sequence limit of `64`, and `--num-gpu-blocks-override 246`, with `enable_shared_expert_dp=true` and `enable_fused_mc2=2` (MegaMoE). Prefill also sets DCP8 and `VLLM_SSM_CONV_STATE_LAYOUT=SD`. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
+    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `24576`, and a sequence limit of `64`, with `enable_shared_expert_dp=true` and `enable_fused_mc2=2` (MegaMoE). Prefill also sets DCP8 and `VLLM_SSM_CONV_STATE_LAYOUT=SD`. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
 
     The current TP1 configuration does not meet the TP > 1 requirement for shared-expert DP, so `enable_shared_expert_dp=true` does not imply that this path is active; check startup logs for the matching version. All 950DT Products templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
 
@@ -552,7 +552,6 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --max-model-len 140000 \
             --max-num-batched-tokens 24576 \
             --gpu-memory-utilization 0.90 \
-            --num-gpu-blocks-override 246 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
             --quantization ascend \
@@ -949,7 +948,6 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | `--block-size` / `--cp-kv-cache-interleave-size` | `1536 / 1536` | `1536 / 1536` |
     | `--max-model-len` | `140000` | `140000` |
     | `--max-num-batched-tokens` | `24576` | `768` |
-    | `--num-gpu-blocks-override` | `246` | Not explicitly set |
     | `--use-replayssm` | Enabled | Enabled |
     | `VLLM_SSM_CONV_STATE_LAYOUT` | `SD` | Not explicitly set |
     | `enable_fused_mc2` | `2` (MegaMoE) | Not explicitly set |
@@ -1337,7 +1335,6 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
             --max-model-len 1048576 \
             --max-num-batched-tokens 24576 \
             --gpu-memory-utilization 0.90 \
-            --num-gpu-blocks-override 246 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
             --quantization ascend \
@@ -2087,7 +2084,6 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --max-model-len 1048576 \
             --max-num-batched-tokens 24576 \
             --gpu-memory-utilization 0.90 \
-            --num-gpu-blocks-override 246 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
             --quantization ascend \
@@ -2681,7 +2677,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
 
     === "Prefill"
 
-        For the high-throughput deployment in Section 5.4, use the complete Prefill script below and save it as `run_ep64_prefill.sh` on P0–P3. The script uses the same Prefill parallelism and 1M context length as the 950DT example in [Section 5.2.1](#521-create-the-engine-templates). It sets `--max-num-batched-tokens 12288`, omits `--num-gpu-blocks-override`, and sets the connector's `decode` topology to DP64 / TP1 / DCP1. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
+        For the high-throughput deployment in Section 5.4, use the complete Prefill script below and save it as `run_ep64_prefill.sh` on P0–P3. The script uses the same Prefill parallelism and 1M context length as the 950DT example in [Section 5.2.1](#521-create-the-engine-templates). It sets `--max-num-batched-tokens 12288` and sets the connector's `decode` topology to DP64 / TP1 / DCP1. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
 
         ```bash
         #!/usr/bin/env bash
