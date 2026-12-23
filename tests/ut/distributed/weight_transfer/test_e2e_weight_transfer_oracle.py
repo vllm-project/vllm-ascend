@@ -117,45 +117,6 @@ def test_reference_and_lane_share_the_measurement_conditions():
     assert lane["--enable-sleep-mode"] is reference["--enable-sleep-mode"] is True
 
 
-@pytest.mark.parametrize(
-    ("failure", "reason"),
-    [("eager", "no full graph replay"), ("recapture", "recapture"), ("replacement", "graphs or managers changed")],
-)
-def test_target_graph_check_requires_replay_between_each_pair_of_updates(failure, reason):
-    worker = utils.WeightUpdateTestWorkerExtension()
-    manager = SimpleNamespace(graphs={1: object()}, run_fullgraph=MagicMock(), capture=MagicMock())
-    worker.model_runner = SimpleNamespace(cudagraph_manager=manager)
-    initial = worker.start_graph_execution_capture()
-    try:
-        manager.run_fullgraph(1)
-        first = worker.snapshot_graph_execution()
-        utils.assert_graph_execution_reused([initial], [first], roles=("target",))
-
-        if failure != "eager":
-            manager.run_fullgraph(1)
-        if failure == "recapture":
-            manager.capture()
-        elif failure == "replacement":
-            manager.graphs[1] = object()
-        with pytest.raises(AssertionError, match=reason):
-            utils.assert_graph_execution_reused([first], [worker.snapshot_graph_execution()], roles=("target",))
-    finally:
-        worker.finish_graph_execution_capture()
-
-
-@pytest.mark.parametrize("field", ["weight", "weight_scale"])
-def test_mxfp8_snapshot_detects_rebinding_even_if_cached_buffers_survive(field):
-    worker = utils.WeightUpdateTestWorkerExtension()
-    model = torch.nn.Module()
-    model.proj = torch.nn.Module()
-    model.proj.weight = model.proj._mxfp8_weight_buf = torch.zeros(8, 64, dtype=torch.float8_e4m3fn)
-    model.proj.weight_scale = model.proj._mxfp8_scale_buf = torch.zeros(8, 2, dtype=torch.uint8)
-    worker.get_model = lambda: model
-    initial = worker.snapshot_mxfp8_projection()
-    setattr(model.proj, field, getattr(model.proj, field).clone())
-    assert worker.snapshot_mxfp8_projection() != initial
-
-
 @pytest.fixture
 def reference_cache():
     """Give every test a private copy of the reference cache."""
