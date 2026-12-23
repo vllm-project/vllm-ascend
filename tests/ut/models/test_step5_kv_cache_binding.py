@@ -9,20 +9,17 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.models.step5.common.csa_tail_ring import (  # type: ignore[import-not-found]
-    Step5CSATailRing,
-    Step5CSATailRingBackend,
-)
-from vllm.models.step5.common.sparse_summary_cache import (  # type: ignore[import-not-found]
-    Step5SparseSummaryBackend,
-    Step5SparseSummaryCacheLayer,
-)
+from vllm.models.step5.common.csa_tail_ring import Step5CSATailRing  # type: ignore[import-not-found]
+from vllm.models.step5.common.sparse_summary_cache import Step5SparseSummaryCacheLayer  # type: ignore[import-not-found]
+from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
 from vllm.v1.kv_cache_interface import KVQuantMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
 import vllm_ascend.worker.worker as worker_mod
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend as FA1Backend
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -56,8 +53,8 @@ SUMMARY0 = f"{L0}.sparse_summary_cache"
 SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
-class _UnverifiedBackend(AscendFlashAttentionBackend):
-    supports_block_outermost_views = False
+class _UnverifiedBackend(AscendAttentionBackend):
+    pass
 
 
 def _specs(*, block_size: int = BLOCK):
@@ -108,19 +105,17 @@ def _specs(*, block_size: int = BLOCK):
 
 
 def _attn_layers(*, swa_backend=AscendFlashAttentionBackend):
-    def native_layer(backend):
-        return SimpleNamespace(get_attn_backend=lambda: backend, supports_block_outermost_views=True)
-
-    return {
-        SUMMARY0: native_layer(Step5SparseSummaryBackend),
-        SUMMARY2: native_layer(Step5SparseSummaryBackend),
-        RING0: native_layer(Step5CSATailRingBackend),
-        RING2: native_layer(Step5CSATailRingBackend),
+    layers: dict = {
         L0: SimpleNamespace(get_attn_backend=lambda: AscendStep5DSABackend),
         L2: SimpleNamespace(get_attn_backend=lambda: AscendStep5DSABackend),
         L1: SimpleNamespace(get_attn_backend=lambda: swa_backend),
         L3: SimpleNamespace(get_attn_backend=lambda: swa_backend),
     }
+    for main, summary, ring in ((L0, SUMMARY0, RING0), (L2, SUMMARY2, RING2)):
+        layers[main].impl = SimpleNamespace(summary_cache=None)
+        Step5SparseSummaryCacheLayer(prefix=summary, target_impl=layers[main].impl, static_forward_context=layers)
+        Step5CSATailRing(prefix=ring, main_layer_name=main, num_speculative_tokens=3, static_forward_context=layers)
+    return layers
 
 
 def _vllm_config(*, layout: KVCacheLayout = KVCacheLayout.BLNHC, kv_transfer_config=None, additional_config=None):
@@ -160,10 +155,11 @@ def _plan_and_allocate(
     layout: KVCacheLayout = KVCacheLayout.BLNHC,
     kv_transfer=None,
     swa_backend=AscendFlashAttentionBackend,
+    specs=None,
 ):
     vllm_config = _vllm_config(layout=layout, kv_transfer_config=kv_transfer)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs()))
+    groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs() if specs is None else specs))
     config = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=num_blocks)
 
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
@@ -190,8 +186,12 @@ def _plan_and_allocate(
         ),
     ],
 )
-def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeypatch, kv_transfer) -> None:
-    config, caches = _plan_and_allocate(monkeypatch, num_blocks=3, layout=KVCacheLayout.BLNHC, kv_transfer=kv_transfer)
+@pytest.mark.parametrize("swa_backend", [AscendAttentionBackend, AscendFlashAttentionBackend], ids=["gqa", "fa3"])
+def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeypatch, kv_transfer, swa_backend) -> None:
+    backends = {layer.get_attn_backend() for layer in _attn_layers(swa_backend=swa_backend).values()}
+    assert swa_backend.supported_kv_cache_layouts() is None
+    assert get_supported_kv_cache_layouts(backends) == [KVCacheLayout.BLNHC]
+    config, caches = _plan_and_allocate(monkeypatch, kv_transfer=kv_transfer, swa_backend=swa_backend)
     block_stride = config.kv_cache_tensors[0].block_stride
     assert block_stride % GBSA_ALIGNMENT == 0
     assert block_stride % RING_ALIGNMENT == 0
@@ -255,26 +255,10 @@ def test_step5_blnhc_views_bind_to_upstream_ring_and_summary_layers(monkeypatch)
     config, caches = _plan_and_allocate(monkeypatch, num_blocks=3, layout=KVCacheLayout.BLNHC)
     block_stride = config.kv_cache_tensors[0].block_stride
 
-    target_impl = SimpleNamespace(summary_cache=None)
-    forward_context: dict = {
-        L0: SimpleNamespace(kv_cache=None),
-        L2: SimpleNamespace(kv_cache=None),
-        L1: SimpleNamespace(kv_cache=None),
-        L3: SimpleNamespace(kv_cache=None),
-    }
-    ring_layer = Step5CSATailRing(
-        prefix=RING0, main_layer_name=L0, num_speculative_tokens=3, static_forward_context=forward_context
-    )
-    ring_layer_2 = Step5CSATailRing(
-        prefix=RING2, main_layer_name=L2, num_speculative_tokens=3, static_forward_context=forward_context
-    )
-    summary_layer = Step5SparseSummaryCacheLayer(
-        prefix=SUMMARY0, target_impl=target_impl, static_forward_context=forward_context
-    )
-    summary_layer_2 = Step5SparseSummaryCacheLayer(
-        prefix=SUMMARY2, target_impl=SimpleNamespace(summary_cache=None), static_forward_context=forward_context
-    )
-
+    forward_context = _attn_layers()
+    ring_layer, ring_layer_2 = forward_context[RING0], forward_context[RING2]
+    summary_layer, summary_layer_2 = forward_context[SUMMARY0], forward_context[SUMMARY2]
+    target_impl = forward_context[L0].impl
     bind_kv_cache_to_layers(caches, forward_context)
 
     assert forward_context[L0].kv_cache == caches[L0]
@@ -328,7 +312,8 @@ def test_block_outermost_eligibility_rejects_unverified_layouts_backends_and_spl
     assert not attn_utils_v2.can_use_unified_kv_cache(layerwise_config, groups, layout=KVCacheLayout.BLNHC)
 
 
-def test_worker_budget_and_blnhc_allocator_share_eligibility_gate(monkeypatch) -> None:
+@pytest.mark.parametrize("swa_backend", [AscendAttentionBackend, AscendFlashAttentionBackend], ids=["gqa", "fa3"])
+def test_worker_budget_and_blnhc_allocator_share_eligibility_gate(monkeypatch, swa_backend) -> None:
     vllm_config = _vllm_config(layout=KVCacheLayout.BLNHC)
     builder = AscendKVCacheConfigBuilder()
     specs = _specs()
@@ -347,7 +332,7 @@ def test_worker_budget_and_blnhc_allocator_share_eligibility_gate(monkeypatch) -
 
     monkeypatch.setattr(attn_utils_v2, "build_qwen4_kv_cache_layout", Mock(side_effect=AssertionError("QSA probe")))
     # Verified BLNHC backends preserve the full shared-backing budget.
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: _attn_layers())
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: _attn_layers(swa_backend=swa_backend))
     assert worker._scale_kv_cache_memory_for_multi_group(100_000) == 100_000
 
     # Unverified backend fails the shared gate, so worker scales the budget down
@@ -422,9 +407,9 @@ def test_step5_unverified_backend_falls_back_to_separate_pages(monkeypatch):
 
 @pytest.mark.parametrize(
     ("owner", "backend"),
-    [(L0, AscendQSABackend), (RING0, QSAIndexerBackend), (SUMMARY0, Step5SparseSummaryBackend)],
+    [(L0, AscendQSABackend), (RING0, QSAIndexerBackend), (SUMMARY0, QSAIndexerBackend)],
 )
-def test_blnhc_requires_explicit_support_without_probing_qsa(monkeypatch, owner, backend):
+def test_blnhc_rejects_incompatible_owners_without_probing_qsa(monkeypatch, owner, backend):
     config = _vllm_config()
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(_specs()))
@@ -435,6 +420,34 @@ def test_blnhc_requires_explicit_support_without_probing_qsa(monkeypatch, owner,
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     attn_groups = attn_utils_v2._get_cache_attention_groups(plan, layers, {}, [BLOCK] * len(groups))
     assert not attn_utils_v2._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLNHC, attn_groups, layers)
+
+
+def test_blnhc_uses_padded_flash_attention_views(monkeypatch):
+    specs = _specs()
+    for name in (L1, L3):
+        specs[name] = FA1Backend.customize_spec(specs[name])
+    config, caches = _plan_and_allocate(monkeypatch, swa_backend=FA1Backend, specs=specs)
+    key, value = caches[L1]
+    assert key.shape == value.shape == (config.num_blocks, BLOCK, NUM_KV_HEADS, 256)
+    assert key.stride(0) * key.element_size() == config.kv_cache_tensors[0].block_stride
+    assert key.untyped_storage().data_ptr() == caches[L0][0].untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize("backend", [AscendAttentionBackend, FA1Backend], ids=["gqa", "fa1"])
+def test_dense_attention_keeps_default_layout_and_accepts_explicit_blnhc(monkeypatch, backend):
+    # No DSA or auxiliary layers on this worker.
+    config = _vllm_config()
+    config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(model_type="other")
+    spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs({L0: spec, L1: spec}))
+    layers = {name: SimpleNamespace(get_attn_backend=lambda: backend) for name in (L0, L1)}
+    default = get_supported_kv_cache_layouts([backend])[0]
+    assert default is KVCacheLayout.LBNHC
+    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=default, attn_layers=layers)
+    assert attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLNHC, attn_layers=layers)
+
+    monkeypatch.setattr(attn_utils_v2, "requires_contiguous_pa_kv_cache", lambda *_: True)
+    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLNHC, attn_layers=layers)
 
 
 def test_blnhc_requires_nonempty_groups_without_kernel_block_splits():

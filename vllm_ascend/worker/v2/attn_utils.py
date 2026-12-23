@@ -1694,20 +1694,22 @@ def can_use_unified_kv_cache(
             if layer is None:
                 return False
             backend = layer.get_attn_backend()
-            # Native tensors bind directly to the layer. Backends consume split K/V.
-            uses_backend = not _uses_native_single_tensor_view(spec)
-            if hasattr(backend, "get_runtime_shapes_and_dtypes") != uses_backend:
-                return False
-            consumer = backend if uses_backend else layer
-            if getattr(consumer, "supports_block_outermost_views", False) is not True:
-                return False
-            if not uses_backend:
+            get_shapes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
+            if _uses_native_single_tensor_view(spec):
+                if get_shapes is not None or not callable(getattr(layer, "bind_kv_cache", None)):
+                    return False
                 continue
-            # Budgeting must reject a kernel block split before attention groups exist.
+            if get_shapes is None or _uses_contiguous_cache_components(backend, spec):
+                return False
+            if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                return False
             try:
                 if select_common_block_size(spec.block_size, [backend], [spec], [[name]]) != spec.block_size:
                     return False
-            except ValueError:
+                # Check the same view contract as allocation before budgeting
+                # the shared pool. Its block count is not known yet.
+                get_shapes(spec, 1, layout=resolved_layout, kernel_block_size=spec.block_size)
+            except (NotImplementedError, ValueError):
                 return False
     return True
 

@@ -69,10 +69,6 @@ from vllm_ascend.ops.triton.step5.summary_update import (
 
 class AscendStep5DSABackend(AttentionBackend):
     accept_output_buffer: bool = True
-    # Ascend's budget and allocation checks require every consumer to opt in.
-    # GBSA and npu_scatter_pa_kv_cache accept K/V views whose block stride
-    # spans other layers' pages in the shared BLNHC allocation.
-    supports_block_outermost_views: ClassVar[bool] = True
 
     @staticmethod
     def get_name() -> str:
@@ -107,7 +103,7 @@ class AscendStep5DSABackend(AttentionBackend):
         # block, so the layer dim must sit inside the block dim.
         return (KVCacheLayout.BLNHC,)
 
-    # DSA and FA3 consume the same page-internal NHD K/V components.
+    # DSA, GQA and FA3 consume the same page-internal NHD K/V components.
     get_runtime_shapes_and_dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes
 
     @classmethod

@@ -13,3 +13,8 @@ entries:
       pipeline parallelism and MTP, allowing compatible layers to share KV
       cache storage during Prefill.
     model: Step-5-Preview
+  - category: feature
+    text: >-
+      With `VLLM_KV_CACHE_LAYOUT=BLNHC`, compatible GQA and CANN FlashAttn
+      layers can share a KV cache pool on Ascend 950. Their default layout
+      remains unchanged.

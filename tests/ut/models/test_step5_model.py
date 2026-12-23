@@ -295,8 +295,6 @@ def test_dsa_attention_registers_layer_and_builds_components(dsa_env):
     assert attn.csa_tail_ring.main_layer_name == attn.layer_name
     assert attn.impl is dsa_env["impl_obj"]
     assert attn.impl.csa_ring is attn.csa_tail_ring
-    assert attn.sparse_summary_cache.supports_block_outermost_views is True
-    assert attn.csa_tail_ring.supports_block_outermost_views is True
     spec = attn.sparse_summary_cache.get_kv_cache_config(vllm_config).spec
     assert isinstance(spec, AttentionSpec)
     summary = torch.empty(1, spec.num_kv_heads, spec.num_states, spec.head_size, dtype=spec.dtype)
