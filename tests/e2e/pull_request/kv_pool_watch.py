@@ -770,11 +770,13 @@ def run_pool_ab(
     reset_control_local: bool = False,
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
+    throughput_ratio: float = AB_THROUGHPUT_LIMIT,
     gate: bool = True,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = True,
 ) -> PoolABReport:
+    """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``."""
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
     blocked = _preflight_probe()
@@ -873,9 +875,7 @@ def run_pool_ab(
             flush=True,
         )
     perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
+        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_ratio
     )
     if token_diff:
         _report_token_diff(a_result, b_result)

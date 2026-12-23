@@ -105,9 +105,14 @@ class DeepseekV41Indexer(nn.Module):
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
         ):
-            from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
-
-            self.fused_prologue_qw = indexer_prologue_qw
+            try:
+                from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+            except ImportError:
+                _logger.warning(
+                    "ops.indexer_prologue_qw_vllm is unavailable; falling back to the standard indexer projections."
+                )
+            else:
+                self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
             self.wk = nn.Linear(
                 config.head_dim,

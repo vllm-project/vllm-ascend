@@ -83,6 +83,38 @@ setup_vllm_cache_root() {
   echo "Using Torch extensions directory: ${TORCH_EXTENSIONS_DIR}"
 }
 
+ensure_a5_cannbot_ops() {
+  if [ "${npu_type}" != "a5" ] || [ "${mode}" != "with-device" ]; then
+    return
+  fi
+  if python -c "import ops.mixed_quant_sparse_flash_mla_metadata" >/dev/null 2>&1; then
+    echo "CannBot DSL ops already available"
+    return
+  fi
+  echo "Installing CannBot DSL ops for A5"
+  PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
+    python -m pip install "cannbotdsl===0.8.2" "cannbot-arena-net-ops===0.3.0"
+  if ! python -c "import ops.mixed_quant_sparse_flash_mla_metadata" >/dev/null 2>&1; then
+    echo "::error::CannBot DSL ops installation did not provide ops.mixed_quant_sparse_flash_mla_metadata"
+    exit 1
+  fi
+}
+
+ensure_container_dockerenv_marker() {
+  if [ "${npu_type}" = "cpu" ]; then
+    return
+  fi
+  if [ -e /.dockerenv ]; then
+    echo "Container marker /.dockerenv already exists"
+    return
+  fi
+  # HIXL/DCMI detects containers by forking a shell for `docker`/`systemd-detect-virt`
+  # when /.dockerenv is missing; on the A5 pod that probe hangs in wait4 and blocks
+  # adxl initialization for tens of minutes (vllm-ascend#27342).
+  echo "Creating /.dockerenv so HIXL/DCMI skips the fork-based container probe"
+  touch /.dockerenv || true
+}
+
 terminate_process_group() {
   local process_group="$1"
   if ! kill -0 -- "-${process_group}" 2>/dev/null; then
@@ -346,6 +378,8 @@ print_timing_json() {
 
 print_test_info
 setup_vllm_cache_root
+ensure_container_dockerenv_marker
+ensure_a5_cannbot_ops
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
 # across the visible NPUs and run one pytest process per card. Coverage runs
