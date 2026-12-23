@@ -39,7 +39,7 @@ from tests.e2e.common.spec_decode import (
     make_chat_warmup_fn,
     select_acceptance_case,
 )
-from tools.aisbench import run_aisbench_cases
+from tools.aisbench import maybe_download_from_modelscope, run_aisbench_cases
 from tools.profiling.capture import ProfileSpec, ServeManifest, profile_root
 
 logging.basicConfig(
@@ -158,6 +158,7 @@ def _run_chat_completion_ext(
     completion_server: ProxyServer,
     tokenize_server: ProxyServer,
     first_server_cmd: list[str],
+    request_model: str,
 ) -> None:
     from tools.send_request import resolve_prompt, send_v1_chat_completions
 
@@ -187,7 +188,7 @@ api_keyword_args list length ({len(api_args_list)}) must match prompts length ({
             exp.setdefault("prompt_tokens", actual_prompt_tokens)
         send_v1_chat_completions(
             prompt,
-            model=config.model,
+            model=request_model,
             server=completion_server,
             request_args=api_args,
             expected=exp,
@@ -199,6 +200,7 @@ def _run_aisbench_group_ext(
     config: ExternalDPConfig,
     cases: list[dict[str, Any]],
     task_name: str,
+    request_model: str,
 ) -> list[Any]:
     """Run a subset of AISBench cases through the external DP proxy."""
     if not cases:
@@ -207,8 +209,16 @@ def _run_aisbench_group_ext(
         task_name,
         status_fn=lambda: format_http_status("proxy", proxy_server_health_url(config)),
     ):
+        if request_model != config.model:
+            # AISBench sends the served name but loads the tokenizer from the checkpoint.
+            cases = [case.copy() for case in cases]
+            model_path = None
+            for case in cases:
+                if not case.get("model_path") and case.get("case_type") != "curl_cmd":
+                    model_path = model_path or maybe_download_from_modelscope(config.model)
+                    case["model_path"] = model_path
         return run_aisbench_cases(
-            model=config.model,
+            model=request_model,
             port=config.routing.proxy_port,
             aisbench_cases=cases,
             host_ip=config.routing.proxy_host,
@@ -221,6 +231,7 @@ def _run_benchmarks_with_acceptance_window_ext(
     all_commands: list,
     completion_server: ProxyServer,
     metrics_servers: list[ProxyServer],
+    request_model: str,
 ) -> None:
     """Sample draft counters around one accuracy benchmark and validate every position."""
     from tools.spec_decode_metrics import capture_baseline, measure_acceptance_rate, validate_acceptance_rates
@@ -240,7 +251,7 @@ def _run_benchmarks_with_acceptance_window_ext(
         tolerance,
     )
 
-    warmup_fn = make_chat_warmup_fn(completion_server.url_for("v1", "chat", "completions"), config.model)
+    warmup_fn = make_chat_warmup_fn(completion_server.url_for("v1", "chat", "completions"), request_model)
 
     def write_results(results: list[Any]) -> None:
         write_benchmark_results_json(
@@ -264,7 +275,7 @@ def _run_benchmarks_with_acceptance_window_ext(
             logger.error("Failed to capture spec decode baseline: %s", e)
 
         try:
-            results = _run_aisbench_group_ext(config, cases, "Running AISBench")
+            results = _run_aisbench_group_ext(config, cases, "Running AISBench", request_model)
         except Exception as e:
             errors.append(e)
             logger.error("AISBench run failed: %s", e)
@@ -285,12 +296,12 @@ def _run_benchmarks_with_acceptance_window_ext(
 
     if baseline_val is None:
         logger.warning("acceptance_rate.baseline not set in config, skipping validation")
-        write_results(_run_aisbench_group_ext(config, cases, "Running AISBench"))
+        write_results(_run_aisbench_group_ext(config, cases, "Running AISBench", request_model))
         return
 
     def run_group(start_index: int, group: list[dict[str, Any]], task_name: str) -> None:
         try:
-            group_results = _run_aisbench_group_ext(config, group, task_name)
+            group_results = _run_aisbench_group_ext(config, group, task_name, request_model)
         except Exception as e:
             errors.append(e)
             logger.error("Benchmark group starting at %d failed: %s", start_index, e)
@@ -373,16 +384,19 @@ def test_external_dp() -> None:
 
                 all_commands = build_all_server_commands(config, ranks)
                 first_server_cmd = _get_first_server_cmd(config, ranks, all_commands)
+                request_model = extract_flag_value(first_server_cmd, "--served-model-name") or config.model
                 completion_server, tokenize_server, metrics_servers = _build_external_dp_servers(config, ranks)
 
                 if "chat_completion" in config.test_content:
                     logger.info("Running chat_completion tests")
-                    _run_chat_completion_ext(config, completion_server, tokenize_server, first_server_cmd)
+                    _run_chat_completion_ext(
+                        config, completion_server, tokenize_server, first_server_cmd, request_model
+                    )
 
                 target = f"http://{config.routing.proxy_host}:{config.routing.proxy_port}"
                 logger.info(
                     "Running AISBench cases: model=%s target=%s cases=[%s]",
-                    config.model,
+                    request_model,
                     target,
                     _format_benchmark_cases(config),
                 )
@@ -393,9 +407,10 @@ def test_external_dp() -> None:
                         all_commands=all_commands,
                         completion_server=completion_server,
                         metrics_servers=metrics_servers,
+                        request_model=request_model,
                     )
                 else:
-                    results = _run_aisbench_group_ext(config, config.benchmark_cases, "Running AISBench")
+                    results = _run_aisbench_group_ext(config, config.benchmark_cases, "Running AISBench", request_model)
                     logger.info("AISBench completed: results=%d", len(results or []))
                     write_benchmark_results_json(
                         config=config,

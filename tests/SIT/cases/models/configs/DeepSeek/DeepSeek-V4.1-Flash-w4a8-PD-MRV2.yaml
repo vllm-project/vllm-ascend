@@ -3,6 +3,7 @@ model: "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8"
 num_nodes: 2
 npu_per_node: 16
 dp_load_balancing: external
+data_parallel_multi_port: true
 
 recipe:
   hf_id: deepseek-ai/DeepSeek-V4.1-Flash
@@ -46,7 +47,6 @@ env_common: &env_common
   VLLM_USE_V2_MODEL_RUNNER: "1"
   VLLM_USE_FASTOKENS: "1"
   VLLM_USE_RUST_FRONTEND: "0"
-  SERVER_PORT: "${PORT}"
   ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
   VLLM_ENGINE_READY_TIMEOUT_S: "36000"
   HCCL_EXEC_TIMEOUT: "3600"
@@ -78,14 +78,16 @@ templates:
       - --host
       - "0.0.0.0"
       - --port
-      - $SERVER_PORT
+      - ${PORT_START}
       - --served-model-name
       - "dsv41"
-      - ${MODEL}
       - --data-parallel-size
       - ${DP_SIZE}
-      - --data-parallel-rank
-      - ${DP_RANK}
+      - --data-parallel-size-local
+      - ${DP_SIZE_LOCAL}
+      - --data-parallel-start-rank
+      - ${DP_RANK_START}
+      - --data-parallel-multi-port-external-lb
       - --data-parallel-address
       - ${DP_ADDRESS}
       - --data-parallel-rpc-port
@@ -141,14 +143,16 @@ templates:
       - --host
       - "0.0.0.0"
       - --port
-      - $SERVER_PORT
+      - ${PORT_START}
       - --served-model-name
       - "dsv41"
-      - ${MODEL}
       - --data-parallel-size
       - ${DP_SIZE}
-      - --data-parallel-rank
-      - ${DP_RANK}
+      - --data-parallel-size-local
+      - ${DP_SIZE_LOCAL}
+      - --data-parallel-start-rank
+      - ${DP_RANK_START}
+      - --data-parallel-multi-port-external-lb
       - --data-parallel-address
       - ${DP_ADDRESS}
       - --data-parallel-rpc-port
@@ -193,8 +197,9 @@ templates:
       - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30100", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 2, "pp_size": 1, "pcp_size": 4, "dcp_size": 1}, "decode": {"dp_size": 8, "tp_size": 2, "pp_size": 1, "pcp_size": 1, "dcp_size": 1}}}'
       - --engram-config
       - '{"cpu_offload": true, "dp_shared_memory": true}'
+      # TP2 needs full shared-expert weights on each rank for MegaMoE fusion.
       - --additional-config
-      - '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, "enable_cpu_binding": true, "weight_nz_mode": 2, "recompute_scheduler_enable": true, "enable_fused_mc2": 3}'
+      - '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, "enable_cpu_binding": true, "weight_nz_mode": 2, "recompute_scheduler_enable": true, "enable_fused_mc2": 3, "enable_shared_expert_dp": true}'
 
 benchmarks:
   acc-gpqa:
