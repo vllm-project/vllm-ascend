@@ -1018,6 +1018,15 @@ def test_decode_capacity_rejects_invalid_topology_before_creating_children(inval
     init.assert_not_called()
 
 
+def test_decode_capacity_requires_transfer_config():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
+        validate_hisparse_decode_store,
+    )
+
+    with pytest.raises(ValueError, match="kv_transfer_config"):
+        validate_hisparse_decode_store(SimpleNamespace(kv_transfer_config=None))
+
+
 def test_decode_capacity_uses_pull_without_store_views():
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 

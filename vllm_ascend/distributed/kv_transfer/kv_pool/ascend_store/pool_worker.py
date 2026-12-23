@@ -126,10 +126,11 @@ def supports_eager_pool_init(kv_role: str) -> bool:
         return False
     if version >= Version("26.1.0"):
         return True
-    assert kv_role != "kv_consumer", (
-        "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
-        "Remove AscendStoreConnector from the decode node or upgrade HDK."
-    )
+    if kv_role == "kv_consumer":
+        raise RuntimeError(
+            "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
+            "Remove AscendStoreConnector from the decode node or upgrade HDK."
+        )
     return False
 
 

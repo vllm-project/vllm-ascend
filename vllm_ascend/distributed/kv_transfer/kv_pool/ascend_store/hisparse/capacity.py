@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 def validate_hisparse_decode_store(config: "VllmConfig") -> None:
     """Validate the parent before MultiConnector replaces it with child configs."""
     transfer = config.kv_transfer_config
-    assert transfer is not None
+    if transfer is None:
+        raise ValueError("HiSparse Decode capacity requires kv_transfer_config")
     children = transfer.kv_connector_extra_config["connectors"]
     expected = ["HiSparseConnector", "MooncakeConnectorV2", "AscendStoreConnector"]
     if [child.get("kv_connector") for child in children] != expected:
