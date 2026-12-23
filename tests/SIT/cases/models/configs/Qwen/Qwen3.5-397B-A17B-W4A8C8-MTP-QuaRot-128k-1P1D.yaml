@@ -33,9 +33,6 @@ config:
 env_common: &env_common
   # --- flashinfer custom operators (both roles) ---
   FLASHINFER_NPU_JIT_DISABLE: "1"
-  FLASHINFER_VENDOR_PATHS: >-
-    /usr/local/python3.12.13/lib/python3.12/site-packages/flashinfer/data/op_packages/8ee2f922e4c27965b18d692aa34b5771202bda58b13fb81df31e747924008da9/packages/vendors/flashinfer_quant_flash_attn_int8_metad  ta:/usr/local/python3.12.13/lib/python3.12/site-packages/flashinfer/data/op_packages/dc54c9a0472413173f7cb33ced9a424d8459d5a558be052434ed3e29c8070a41/packages/vendors/flashinfer_quant_flash_attn_int8
-  ASCEND_CUSTOM_OPP_PATH: "$FLASHINFER_VENDOR_PATHS"
   # --- process / runtime ---
   VLLM_WORKER_MULTIPROC_METHOD: "spawn"
   VLLM_USE_MODELSCOPE: "false"
