@@ -1403,6 +1403,23 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.set_xfer_handshake_metadata_from_workers(metadata)
 
 
+def _dp_rank_for_port(parallel_config) -> int:
+    """Return the DP shard index used to derive the side-channel base port.
+
+    Non-MoE DP ranks call ``reconfigure_for_independent_dp_rank()``, which
+    zeroes ``data_parallel_rank``. ``data_parallel_index`` is assigned before
+    that reset and still reflects the original DP rank, matching what
+    ``mooncake_connector.py`` (V1) already uses for the same purpose.
+
+    Falling back to ``data_parallel_rank`` keeps the engine side working,
+    where ``data_parallel_index`` is initialized from it.
+    """
+    dp_index = getattr(parallel_config, "data_parallel_index", None)
+    if dp_index is not None:
+        return dp_index
+    return getattr(parallel_config, "data_parallel_rank", 0) or 0
+
+
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
@@ -1430,7 +1447,7 @@ class MooncakeConnectorScheduler:
         # Handshake base port
         self.side_channel_port = (
             vllm_config.kv_transfer_config.kv_port
-            + vllm_config.parallel_config.data_parallel_rank
+            + _dp_rank_for_port(vllm_config.parallel_config)
             * vllm_config.parallel_config.tensor_parallel_size
             * vllm_config.parallel_config.pipeline_parallel_size
             * vllm_config.parallel_config.prefill_context_parallel_size
@@ -1721,23 +1738,6 @@ class MooncakeConnectorScheduler:
                 "host": rank_metadata.local_ip,
                 "engine_id": rank_metadata.engine_id,
             }
-
-
-def _dp_rank_for_port(parallel_config) -> int:
-    """Return the DP shard index used to derive the side-channel base port.
-
-    Non-MoE DP ranks call ``reconfigure_for_independent_dp_rank()``, which
-    zeroes ``data_parallel_rank``. ``data_parallel_index`` is assigned before
-    that reset and still reflects the original DP rank, matching what
-    ``mooncake_connector.py`` (V1) already uses for the same purpose.
-
-    Falling back to ``data_parallel_rank`` keeps the engine side working,
-    where ``data_parallel_index`` is initialized from it.
-    """
-    dp_index = getattr(parallel_config, "data_parallel_index", None)
-    if dp_index is not None:
-        return dp_index
-    return getattr(parallel_config, "data_parallel_rank", 0) or 0
 
 
 class MooncakeConnectorWorker:

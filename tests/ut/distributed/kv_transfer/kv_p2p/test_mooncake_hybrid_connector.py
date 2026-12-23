@@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
     MooncakeConnectorWorker,
+    _dp_rank_for_port,
     _reconstruct_shared_pages,
 )
 
@@ -360,6 +361,7 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
                 decode_context_parallel_size=1,
                 pipeline_parallel_size=1,
                 data_parallel_rank=dp_rank,
+                data_parallel_index=dp_rank,
                 data_parallel_size=dp_size,
                 data_parallel_rank_local=dp_rank,
                 data_parallel_size_local=dp_size,
@@ -1266,39 +1268,47 @@ class TestDpRankForPort(unittest.TestCase):
 
     @staticmethod
     def _pc(**kwargs):
-        from types import SimpleNamespace
-
         base = {
             "data_parallel_rank": 0,
             "data_parallel_rank_local": None,
             "data_parallel_index": 0,
         }
         base.update(kwargs)
-        return SimpleNamespace(**base)
+        return types.SimpleNamespace(**base)
+
+    @staticmethod
+    def _scheduler_config(kv_port: int, data_parallel_index: int):
+        return types.SimpleNamespace(
+            parallel_config=types.SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                data_parallel_size=1,
+                data_parallel_rank=0,
+                data_parallel_index=data_parallel_index,
+            ),
+            kv_transfer_config=types.SimpleNamespace(kv_port=kv_port),
+            model_config=types.SimpleNamespace(
+                is_deepseek_mla=False,
+                hf_config=types.SimpleNamespace(),
+                hf_text_config=types.SimpleNamespace(num_key_value_heads=8),
+            ),
+            cache_config=types.SimpleNamespace(block_size=128),
+            scheduler_config=types.SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        )
 
     def test_uses_index_not_rank_after_dense_reset(self):
         """Non-MoE ranks have data_parallel_rank=0 but keep data_parallel_index."""
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
-            _dp_rank_for_port,
-        )
-
         pc = self._pc(data_parallel_rank=0, data_parallel_index=3)
         self.assertEqual(_dp_rank_for_port(pc), 3)
 
     def test_falls_back_to_rank_when_index_missing(self):
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
-            _dp_rank_for_port,
-        )
-
         pc = self._pc(data_parallel_rank=2, data_parallel_index=None)
         self.assertEqual(_dp_rank_for_port(pc), 2)
 
     def test_non_moe_dp2_gets_distinct_handshake_ports(self):
         """TP1 x DP2 non-MoE: each rank must land on its own port."""
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
-            _dp_rank_for_port,
-        )
-
         kv_port = 30000
         tp = pp = pcp = 1
         ports = set()
@@ -1308,3 +1318,25 @@ class TestDpRankForPort(unittest.TestCase):
             side = kv_port + _dp_rank_for_port(pc) * tp * pp * pcp
             ports.add(side)  # device_index == 0 when tp_rank == pp_rank == pcp_rank == 0
         self.assertEqual(ports, {30000, 30001})
+
+    def test_scheduler_uses_index_after_dense_reset(self):
+        """Scheduler runs in EngineCore, which is where the reset happens."""
+        with (
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.get_ip",
+                return_value="127.0.0.1",
+            ),
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.init_ascend_config",
+            ),
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.get_ascend_config",
+                return_value=types.SimpleNamespace(),
+            ),
+        ):
+            scheduler = MooncakeConnectorScheduler(
+                self._scheduler_config(kv_port=30000, data_parallel_index=3),
+                "prefill",
+                types.SimpleNamespace(kv_cache_groups=[]),
+            )
+        self.assertEqual(scheduler.side_channel_port, 30003)
