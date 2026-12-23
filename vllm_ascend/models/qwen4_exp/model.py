@@ -116,6 +116,8 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
+# TODO(qwen4_exp): Remove this wrapper and the upstream_model.VocabParallelEmbedding
+# binding once all supported vLLM versions pass the embed_tokens prefix in Qwen4Exp.
 def _build_token_embedding(*args, **kwargs) -> VocabParallelEmbedding:
     # Older Qwen4Exp constructors omit the prefix used to select the embedding shard.
     kwargs.setdefault("prefix", "embed_tokens")
