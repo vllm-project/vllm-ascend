@@ -335,7 +335,7 @@ vllm serve "$MODEL_PATH" \
 
 Keep this terminal running. After passing the health check in Section 5.6, proceed to Section 6.3.
 
-Tool calling requires a vLLM build that provides the `dots` tool parser, which converts Dots3 Note's native XML tool-call format into OpenAI-compatible `tool_calls`. The `dots` parser is not available in the vLLM 0.22.1 release used for the validation in this document, so the baseline startup commands omit it. On a vLLM and vLLM-Ascend build that includes the `dots` parser, such as vLLM v0.35.0, add `--enable-auto-tool-choice --tool-call-parser dots` to the startup command when requests use `tools`. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
+Tool calling requires a vLLM build that provides the `dots` tool parser, which converts Dots3 Note's native XML tool-call format into OpenAI-compatible `tool_calls`. The `dots` parser is not available in the vLLM 0.22.1 release used for the validation in this document, so the baseline startup commands omit it. On a vLLM and vLLM-Ascend build that includes the `dots` parser, such as vLLM v0.35.0, add `--enable-auto-tool-choice --tool-call-parser dots` to the startup command when requests use `tools`. See the vLLM tool calling documentation (<https://docs.vllm.ai/en/latest/features/tool_calling/>) for a request example.
 
 ### 5.5 Parameter Description
 

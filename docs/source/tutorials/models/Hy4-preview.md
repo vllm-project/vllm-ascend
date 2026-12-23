@@ -156,7 +156,7 @@ vllm serve /path/to/Hy4-preview-w8a8 \
   --additional-config '{"enable_mlapo": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true}}'
 ```
 
-The baseline command above does not enable tool calling or a reasoning parser. The `hy_v4` tool and reasoning parsers are not registered in vLLM v0.23.0, which is the base version of the `quay.io/ascend/vllm-ascend:hy4-a3` image. On a vLLM and vLLM-Ascend build that provides both `hy_v4` parsers, such as vLLM v0.35.0, add `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` to the startup command when requests use `tools` or need structured reasoning output. In multi-node deployment, keep these flags on the API-serving node. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
+The baseline command above does not enable tool calling or a reasoning parser. The `hy_v4` tool and reasoning parsers are not registered in vLLM v0.23.0, which is the base version of the `quay.io/ascend/vllm-ascend:hy4-a3` image. On a vLLM and vLLM-Ascend build that provides both `hy_v4` parsers, such as vLLM v0.35.0, add `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` to the startup command when requests use `tools` or need structured reasoning output. In multi-node deployment, keep these flags on the API-serving node. See the vLLM tool calling documentation (<https://docs.vllm.ai/en/latest/features/tool_calling/>) for a request example.
 
 ### 5.2 Multi-Node Co-Located Deployment
 
@@ -304,7 +304,7 @@ The response has the following field-level expectations:
 - The baseline commands above do not enable a reasoning parser. On a vLLM build that provides and enables `--reasoning-parser hy_v4`, `choices[0].message.reasoning` contains the reasoning text and `choices[0].message.content` contains only the final answer (for example, `I am Hunyuan, a large model developed by Tencent.`) without reasoning text or channel markers; without that parser, the raw reasoning text and channel markers may remain in `content`.
 - The exact reasoning and answer wording depends on the model and request; `usage` reports the prompt, completion, and total token counts.
 
-The baseline startup commands do not enable tool calling or a reasoning parser; see Section 5.1 for the version-gated `hy_v4` flags to add when requests use `tools` or need structured reasoning output. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
+The baseline startup commands do not enable tool calling or a reasoning parser; see Section 5.1 for the version-gated `hy_v4` flags to add when requests use `tools` or need structured reasoning output. See the vLLM tool calling documentation (<https://docs.vllm.ai/en/latest/features/tool_calling/>) for a request example.
 
 ## 7 Accuracy Evaluation
 

@@ -438,7 +438,7 @@ Check that `choices[0].message.content` answers the image question and is consis
 
 ### 6.3 Tool Calling
 
-The startup commands already enable tool calling with `--enable-auto-tool-choice --tool-call-parser hy_v4`. The paired `--reasoning-parser hy_v4` flag separates Hy4 reasoning from the final answer. For PD deployment, keep the same parser flags on the Prefill and Decode roles. Add these flags only when requests use `tools` or need structured reasoning output. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
+The startup commands already enable tool calling with `--enable-auto-tool-choice --tool-call-parser hy_v4`. The paired `--reasoning-parser hy_v4` flag separates Hy4 reasoning from the final answer. For PD deployment, keep the same parser flags on the Prefill and Decode roles. Add these flags only when requests use `tools` or need structured reasoning output. See the vLLM tool calling documentation (<https://docs.vllm.ai/en/latest/features/tool_calling/>) for a request example.
 
 ## 7 Accuracy Evaluation
 
