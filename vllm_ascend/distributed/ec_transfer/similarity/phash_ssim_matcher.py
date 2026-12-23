@@ -10,7 +10,6 @@ from typing import Any
 
 import torch
 from vllm.logger import logger
-from vllm.multimodal.inputs import MultiModalKwargsItem
 
 from vllm_ascend.distributed.ec_transfer.cache_matcher import (
     CacheMatcher,
@@ -31,6 +30,7 @@ from .similarity_index import (
     SimilarityIndex,
     sort_similarity_scores,
 )
+from .similarity_layout import SimilarityLayout
 
 
 class PhashSSIMCacheMatcher(CacheMatcher):
@@ -42,7 +42,7 @@ class PhashSSIMCacheMatcher(CacheMatcher):
         config: SimilarityCacheConfig,
         *,
         store: MemcacheResizedTensorStore,
-        merge_size: int,
+        layout: SimilarityLayout,
         index: SimilarityIndex | None = None,
     ) -> None:
         if not config.enabled:
@@ -50,7 +50,7 @@ class PhashSSIMCacheMatcher(CacheMatcher):
 
         self._backend = backend
         self._config = config
-        self._merge_size = merge_size
+        self._layout = layout
         self._similarity_compute_executor = ThreadPoolExecutor(
             max_workers=MAX_SIMILARITY_COMPUTE_WORKERS,
             thread_name_prefix="ec-similarity-compute",
@@ -116,9 +116,8 @@ class PhashSSIMCacheMatcher(CacheMatcher):
         current_feature: Any,
         phash_matched_mm_hashes: list[str],
     ) -> str | None:
-        current_resized_tensor = extract_resized_tensor(current_feature)
-        current_image_grid = extract_image_grid(current_feature)
-        if current_resized_tensor is None or current_image_grid is None:
+        extracted = self._layout.extract(current_feature)
+        if extracted is None:
             logger.debug(
                 "EC similarity match skipped: current=%s reason=query_data_unavailable",
                 mm_hash,
@@ -128,8 +127,8 @@ class PhashSSIMCacheMatcher(CacheMatcher):
         ssim_score_list = self._get_ssim_score_list(
             mm_hash,
             [key for key in phash_matched_mm_hashes if self._tensor_store.get_mm_hash_from_resized_key(key) != mm_hash],
-            current_image_grid,
-            current_resized_tensor,
+            extracted.grid,
+            extracted.resized,
         )
 
         if not ssim_score_list:
@@ -255,22 +254,21 @@ class PhashSSIMCacheMatcher(CacheMatcher):
         mm_hash: str,
         feature: Any,
     ) -> tuple[str, int, str] | None:
-        resized_tensor = extract_resized_tensor(feature)
-        grid = extract_image_grid(feature)
-        if resized_tensor is None or grid is None:
+        extracted = self._layout.extract(feature)
+        if extracted is None:
             logger.debug(
                 "EC pHash prewarm skipped: current=%s reason=no_resized_or_grid",
                 mm_hash,
             )
             return None
-        image_phash = compute_phash(resized_tensor, grid, merge_size=self._merge_size)
+        image_phash = compute_phash(extracted.resized, extracted.grid, self._layout)
         if image_phash is None:
             return None
         resized_key = self._tensor_store.get_resized_key(
             mm_hash,
-            grid,
-            resized_tensor.shape,
-            resized_tensor.dtype,
+            extracted.grid,
+            extracted.resized.shape,
+            extracted.resized.dtype,
         )
         return mm_hash, image_phash, resized_key
 
@@ -280,16 +278,15 @@ class PhashSSIMCacheMatcher(CacheMatcher):
         current_feature: Any,
     ) -> None:
         image_phash = self.get_cached_phash(mm_hash)
-        resized_tensor = extract_resized_tensor(current_feature)
-        grid = extract_image_grid(current_feature)
-        if resized_tensor is None or grid is None:
+        extracted = self._layout.extract(current_feature)
+        if extracted is None:
             logger.debug(
                 "EC missed resized tensor skipped: current=%s reason=no_resized_or_grid",
                 mm_hash,
             )
             return
         if image_phash is None:
-            image_phash = compute_phash(resized_tensor, grid, merge_size=self._merge_size)
+            image_phash = compute_phash(extracted.resized, extracted.grid, self._layout)
             if image_phash is None:
                 logger.debug(
                     "EC missed resized tensor skipped: current=%s reason=phash_unavailable",
@@ -298,11 +295,11 @@ class PhashSSIMCacheMatcher(CacheMatcher):
                 return
         resized_key = self._tensor_store.get_resized_key(
             mm_hash,
-            grid,
-            resized_tensor.shape,
-            resized_tensor.dtype,
+            extracted.grid,
+            extracted.resized.shape,
+            extracted.resized.dtype,
         )
-        if not self._tensor_store.put(resized_key, resized_tensor):
+        if not self._tensor_store.put(resized_key, extracted.resized):
             logger.warning("EC missed resized tensor put failed: mm_hash=%s", mm_hash)
             return
         self._index.batch_register_phashes([(mm_hash, image_phash, resized_key)])
@@ -392,21 +389,3 @@ class PhashSSIMCacheMatcher(CacheMatcher):
     @staticmethod
     def _sort_ssim_similar_items(scores: dict[str, float]) -> OrderedDict[str, float]:
         return sort_similarity_scores(scores)
-
-
-def extract_resized_tensor(item: MultiModalKwargsItem) -> torch.Tensor | None:
-    for field_name in ("pixel_values", "pixel_values_videos"):
-        if field_name in item:
-            data = item[field_name].data
-            if isinstance(data, torch.Tensor):
-                return data
-    return None
-
-
-def extract_image_grid(item: MultiModalKwargsItem) -> tuple[int, ...] | None:
-    for field_name in ("image_grid_thw", "video_grid_thw"):
-        if field_name in item:
-            data = item[field_name].data
-            if isinstance(data, torch.Tensor) and data.numel() >= 3:
-                return tuple(int(x) for x in data.flatten()[:3].tolist())
-    return None

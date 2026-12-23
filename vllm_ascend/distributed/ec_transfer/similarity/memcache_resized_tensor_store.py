@@ -30,6 +30,7 @@ from .similarity_cache_config import (
     MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     PARALLEL_SIMILARITY_COMPUTE_THRESHOLD,
 )
+from .similarity_layout import SimilarityLayout
 from .ssim import (
     build_patch_gray_plane,
     ssim_score,
@@ -66,9 +67,11 @@ class MemcacheResizedTensorStore(CacheStore):
     def __init__(
         self,
         backend: MemcacheBackend,
-        merge_size: int,
+        layout: SimilarityLayout,
         model_id: str,
         recv_buffer_size: int = DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE,
+        *,
+        data_range: float | None = None,
     ) -> None:
         if isinstance(recv_buffer_size, bool) or not isinstance(recv_buffer_size, int):
             raise ValueError("recv_buffer_size must be an integer")
@@ -84,7 +87,8 @@ class MemcacheResizedTensorStore(CacheStore):
         self._recv_buffer_size = recv_buffer_size
         self._recv_buffer: torch.Tensor | None = None
         self._recv_buffer_registered = False
-        self._merge_size = merge_size
+        self._layout = layout
+        self._data_range = layout.data_range if data_range is None else float(data_range)
         self._put_lock = Lock()
         self._similarity_compute_executor = ThreadPoolExecutor(
             max_workers=MAX_SIMILARITY_COMPUTE_WORKERS,
@@ -406,7 +410,7 @@ class MemcacheResizedTensorStore(CacheStore):
         current_gray_plane = build_patch_gray_plane(
             current_resized_tensor,
             current_grid,
-            merge_size=self._merge_size,
+            layout=self._layout,
         )
         if current_gray_plane is None:
             return []
@@ -461,11 +465,11 @@ class MemcacheResizedTensorStore(CacheStore):
         candidate_gray = build_patch_gray_plane(
             candidate_tensor,
             candidate_grid,
-            merge_size=self._merge_size,
+            layout=self._layout,
         )
         if candidate_gray is None:
             return None
-        score = ssim_score(current_gray_plane, candidate_gray)
+        score = ssim_score(current_gray_plane, candidate_gray, data_range=self._data_range)
         if score is None:
             return None
         return score, candidate_mm_hash
