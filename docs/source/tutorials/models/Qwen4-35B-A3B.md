@@ -328,6 +328,12 @@ The response should list the configured model name. After startup, use [Section 
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
+!!! tip "Set a 1M-token context limit on A3 series and 950DT products"
+
+    For long requests, replace `--max-model-len 135168` (A3) or `--max-model-len 143360` (950DT) with `--max-model-len 1000000` in both the Prefill and Decode commands. The same change applies to the [KV cache pool examples](#53-pd-separation-with-kv-cache-pool).
+
+    The limit includes the prompt and generated tokens. For example, to generate up to 1,024 tokens, keep the formatted prompt within 998,976 tokens. Check that both roles have enough KV cache for the target length before increasing concurrency.
+
 === "A2 series"
 
     | Parameter | Prefill | Decode |
