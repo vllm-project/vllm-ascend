@@ -318,50 +318,6 @@ def _contiguous_page_ranges(
     return local[low], remote[low], (stops - starts).astype(np.uint64)
 
 
-def _token_major_attention(spec, metadata, index: int) -> bool:
-    """Recognize separate, contiguous NHD planes at a HiSparse boundary."""
-    shapes = metadata.block_shapes[index]
-    return (
-        isinstance(spec, FullAttentionSpec)
-        and not isinstance(spec, MLAAttentionSpec)
-        and spec.num_kv_heads > 1
-        and len(shapes) == 2
-        and all(len(shape) == 3 and shape[1] == spec.num_kv_heads for shape in shapes)
-    )
-
-
-def _attention_plane_writes(requests, spec, source, source_index, source_bases, destination, dest_index, dest_bases):
-    """Reuse the component/head contract for separate NPU K/V destinations."""
-    addresses = _WriteAddresses()
-    if len(source_bases) != 2 or len(dest_bases) != 2:
-        raise ValueError("HiSparse full attention requires separate K/V planes")
-    for plane, (src, dst) in enumerate(zip(source_bases, dest_bases, strict=True)):
-        shape = source.block_shapes[source_index][plane]
-        source_nhd = bool(getattr(source, "nhd_layers", ())) and source.layer_names[source_index] in source.nhd_layers
-        tokens, heads, width = shape if source_nhd else (shape[1], shape[0], shape[2])
-        expected = (tokens, heads, width)
-        size = tokens * heads * width * spec.dtype.itemsize
-        if (
-            heads != spec.num_kv_heads
-            or destination.block_shapes[dest_index][plane] != expected
-            or source.block_lens[source_index][plane] != size
-            or destination.block_lens[dest_index][plane] != size
-            or source.block_strides[source_index][plane] < size
-            or destination.block_strides[dest_index][plane] < size
-        ):
-            raise ValueError("HiSparse full-attention plane geometry differs between endpoints")
-        component = _MLAComponent(
-            _BlockRegion(src, source.block_strides[source_index][plane]), size // tokens, 0, heads
-        )
-        region = _BlockRegion(dst, destination.block_strides[dest_index][plane])
-        for request in requests:
-            if source_nhd:
-                addresses.append_page_writes(request, tokens, component.region, region, (size // tokens,))
-            else:
-                addresses.append_component_major_mla_page_writes(request, tokens, [component], size // tokens, region)
-    return addresses
-
-
 class _HiSparsePullThread(MooncakePullRecvingThread):
     def _check_host_page_sizes(
         self,
@@ -436,32 +392,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]]
             if group.host_resident:
                 host_layers[pair] = entries
-            elif _token_major_attention(spec, self, local_index):
-                tokens = self.block_shapes[local_index][0][0]
-                requests = [
-                    LayerTransferRequest(
-                        request_id,
-                        as_uint64_transfer_array(remote_ids),
-                        as_uint64_transfer_array(local_ids),
-                        0,
-                        len(local_ids) * tokens,
-                    )
-                    for request_id, local_ids, remote_ids in entries
-                ]
-                addresses = _attention_plane_writes(
-                    requests,
-                    spec,
-                    remote_metadata,
-                    remote_index,
-                    peer.kv_caches_base_addr[remote_index],
-                    self,
-                    local_index,
-                    self.kv_caches_base_addr[local_index],
-                )
-                # READ takes local destinations before remote sources.
-                src_list.append(as_uint64_transfer_array(addresses.dst_addrs))
-                dst_list.append(as_uint64_transfer_array(addresses.src_addrs))
-                length_list.append(as_uint64_transfer_array(addresses.lengths))
             elif _is_compressed_indexer(spec) and self.block_size_scales[local_index][0] > 1:
                 size = remote_metadata.block_lens[remote_index][0]
                 base = self.kv_caches_base_addr[local_index][0]
@@ -638,31 +568,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
 
 
 class _QSAHiSparsePullThread(_HiSparsePullThread):
-    def _get_layer_remote_tp_rank_groups(
-        self,
-        local_layer_index,
-        remote_layer_index,
-        spec,
-        remote_metadata,
-        remote_pcp_size,
-        remote_tp_size,
-        remote_dcp_size,
-    ):
-        if _token_major_attention(spec, self, local_layer_index):
-            # This adapter admits matching TP and PCP=DCP=1 before grouping.
-            if remote_tp_size != self.tp_size or remote_pcp_size != 1 or remote_dcp_size != 1:
-                raise ValueError("HiSparse token-major attention requires matching TP and PCP=DCP=1")
-            return [[self.tp_rank]]
-        return super()._get_layer_remote_tp_rank_groups(
-            local_layer_index,
-            remote_layer_index,
-            spec,
-            remote_metadata,
-            remote_pcp_size,
-            remote_tp_size,
-            remote_dcp_size,
-        )
-
     @override
     def _submit_transfer_group(self, remote_engine_id, remote_metadata, requests, selection_index_offset=0):
         # Check all PP stages before Mooncake truncates the two page lists
@@ -808,20 +713,11 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             and not isinstance(spec, MLAAttentionSpec)
             and spec.num_kv_heads > 1
             and len(shape) == 3
-            and (
-                # Host retains its allocator's HND logical view over token-major bytes.
-                # Its dedicated Host protocol must not inherit the NPU layout preference.
-                (
-                    cache.device.type == "cpu"
-                    and shape[0] == spec.num_kv_heads
-                    and cache[0].transpose(0, 1).is_contiguous()
-                )
-                or (
-                    kv_cache_layout in ("BLNHC", "LBNHC", "NHD")
-                    and shape[1] == spec.num_kv_heads
-                    and cache[0].is_contiguous()
-                )
-            )
+            # Host retains its allocator's HND logical view over token-major bytes.
+            # Ordinary NPU pages use Mooncake's shared NHD registration path.
+            and cache.device.type == "cpu"
+            and shape[0] == spec.num_kv_heads
+            and cache[0].transpose(0, 1).is_contiguous()
         ):
             if cache.stride(0) < cache[0].numel():
                 raise ValueError("HiSparse attention pages must not overlap")
@@ -987,23 +883,6 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
 
-    def _compute_transfer_partition(self, layer_name, remote, rank):
-        pp = remote.metadata_by_pp_rank[rank[0]]
-        index = pp.layer_name_to_index.get(layer_name)
-        spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
-        if index is not None and pp.hisparse_host_layers and _token_major_attention(spec, pp, index):
-            if (
-                remote.tp_size != self.tp_size
-                or remote.pcp_size != 1
-                or self.pcp_size != 1
-                or remote.dcp_size != 1
-                or self.dcp_size != 1
-            ):
-                raise ValueError("HiSparse token-major attention requires matching TP and PCP=DCP=1")
-            worker = pp.metadata_by_pcp_rank[rank[1]].metadata_by_tp_rank[rank[2]]
-            return (0, 0, spec.num_kv_heads) if rank[2] == self.tp_rank and index in worker.layer_indices else None
-        return super()._compute_transfer_partition(layer_name, remote, rank)
-
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
@@ -1028,23 +907,6 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         spec: AttentionSpec,
     ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
         host_layer = batch.layer_name in pp.hisparse_host_layers
-        if pp.hisparse_host_layers and not host_layer and _token_major_attention(spec, pp, remote_index):
-            local = self.transfer_metadata
-            addresses = _attention_plane_writes(
-                batch.requests,
-                spec,
-                local,
-                local_index,
-                local.kv_caches_base_addr[local_index],
-                pp,
-                remote_index,
-                worker.kv_caches_base_addr[remote_index],
-            )
-            return (
-                as_uint64_transfer_array(addresses.src_addrs),
-                as_uint64_transfer_array(addresses.dst_addrs),
-                as_uint64_transfer_array(addresses.lengths),
-            )
         packed_indexer = not host_layer and _is_compressed_indexer(spec) and pp.block_size_scales[remote_index][0] > 1
         if not pp.hisparse_host_layers or (
             not host_layer and not packed_indexer and not isinstance(spec, AscendSFAIndexerCacheSpec)

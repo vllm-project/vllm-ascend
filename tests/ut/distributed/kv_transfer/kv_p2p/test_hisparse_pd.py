@@ -198,16 +198,13 @@ def test_hisparse_registers_token_major_attention_planes(heads):
 
 @pytest.mark.parametrize("heads", [2, 4])
 @pytest.mark.parametrize("mode", ["pull", "push"])
-@pytest.mark.parametrize("nhd", [False, True])
-def test_hisparse_token_major_attention_bytes(heads, mode, nhd):
+def test_hisparse_token_major_attention_bytes(heads, mode):
     tokens, width = 4, 8
     spec = make_full_spec(tokens, heads)
     source = [
-        torch.arange(4 * heads * tokens * width, dtype=spec.dtype).reshape(4, heads, tokens, width) + n * 1000
+        torch.arange(4 * heads * tokens * width, dtype=spec.dtype).reshape(4, tokens, heads, width) + n * 1000
         for n in range(2)
     ]
-    if nhd:
-        source = [plane.transpose(1, 2).contiguous() for plane in source]
     backing = [torch.full((8, tokens, heads, width), -1, dtype=spec.dtype) for _ in range(2)]
     target = [plane[::2] for plane in backing]
     source_meta = make_transfer_metadata(
@@ -219,7 +216,7 @@ def test_hisparse_token_major_attention_bytes(heads, mode, nhd):
         block_strides=[[plane.stride(0) * plane.element_size() for plane in source]],
         base_addrs=[[plane.data_ptr() for plane in source]],
     )
-    source_meta = replace(source_meta, nhd_layers=("attention",) if nhd else ())
+    source_meta = replace(source_meta, nhd_layers=("attention",))
     dest_meta = make_pp_metadata(
         layer_names=["attention"],
         layer_block_sizes=[tokens],
@@ -228,26 +225,30 @@ def test_hisparse_token_major_attention_bytes(heads, mode, nhd):
         block_lens=[[plane[0].nbytes for plane in target]],
         block_strides=[[plane.stride(0) * plane.element_size() for plane in target]],
     )
-    dest_meta = replace(dest_meta, hisparse_host_layers=("host-source",))
+    dest_meta = replace(dest_meta, hisparse_host_layers=("host-source",), nhd_layers=("attention",))
     if mode == "push":
         worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
         worker.transfer_metadata = source_meta
+        worker._layer_indices = {"attention": 0}
+        worker.nhd_layers = ("attention",)
         worker.layer_name_to_spec_index = {"attention": 0}
         worker.kv_cache_specs = [spec]
         worker.tp_size = worker.pcp_size = worker.dcp_size = 1
-        worker.tp_rank = 0
+        worker.tp_rank = worker.pcp_rank = worker.dcp_rank = 0
         assert worker._compute_transfer_partition(
             "attention", make_metadata_groups(pp_metadata=dest_meta), (0, 0, 0)
         ) == (0, 0, heads)
-        batch = NS(layer_name="attention", requests=[_push_request((2, 0), (1, 3), 1, 7)])
+        batch = NS(layer_name="attention", partition=(0, 0, heads), requests=[_push_request((2, 0), (1, 3), 0, 8)])
         src, dst, lengths = worker._build_attention_transfer_arrays(
             batch, 0, 0, dest_meta, NS(kv_caches_base_addr=[[plane.data_ptr() for plane in target]]), spec
         )
-        row_ranges = [(1, 4), (0, 3)]
+        row_ranges = [(0, 4), (0, 4)]
     else:
         thread = make_thread(thread_cls=_QSAHiSparsePullThread)
         thread.tp_size, thread.tp_rank = 1, 0
         thread.kv_cache_specs = [spec]
+        thread.layer_names = ["attention"]
+        thread.nhd_layers = ("attention",)
         thread.kv_cache_config.kv_cache_groups[0].host_resident = False
         thread.block_shapes = dest_meta.block_shapes
         thread.block_lens = dest_meta.block_lens
@@ -275,9 +276,7 @@ def test_hisparse_token_major_attention_bytes(heads, mode, nhd):
     for original, actual in zip(source, backing, strict=True):
         expected = torch.full_like(actual, -1)
         for src_id, dst_id, (start, stop) in zip((2, 0), (1, 3), row_ranges, strict=True):
-            expected[2 * dst_id, start:stop] = (
-                original[src_id, start:stop] if nhd else original[src_id, :, start:stop].transpose(0, 1)
-            )
+            expected[2 * dst_id, start:stop] = original[src_id, start:stop]
         assert torch.equal(actual, expected)
 
 
