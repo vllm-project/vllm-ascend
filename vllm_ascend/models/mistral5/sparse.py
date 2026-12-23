@@ -197,7 +197,7 @@ def sparse_mqa(layer, indexer, x, q, k, v):
         (cache,) = layer.kv_cache
         block = cache.size(1)
         slots = meta.slot_mapping[:n]
-        if not meta.num_prefills:
+        if not meta.num_prefills and meta.num_decodes == n:
             cu_q = torch.arange(1, n + 1, device=q.device, dtype=torch.int32)
             lens = meta.seq_lens_gpu[:n].clamp_min(1)
         else:

@@ -108,8 +108,6 @@ class NanoGDP(MistralGDPAttention):
             raise ValueError("Nano GDP expects one token per decode request")
         if not metadata.num_actual_tokens:
             return torch.zeros_like(hidden_states)
-        offsets = metadata.non_spec_query_start_loc
-        slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1].long()
         num_tokens = metadata.num_actual_tokens
         if qkv_gate_input is not None:
             qkv_gate_input = qkv_gate_input[:num_tokens]
@@ -117,6 +115,79 @@ class NanoGDP(MistralGDPAttention):
 
         conv_cache, weight = self._conv_state_and_weight()
         state_cache = self.kv_cache[1]
+        # Each verification slot holds a complete history, so we don't need
+        # the extra rollback columns reserved by the upstream convolution.
+        conv_cache = conv_cache[..., : weight.size(1) - 1]
+        caches = conv_cache, state_cache, weight
+        if not metadata.num_spec_decodes:
+            output = self._regular(metadata, caches, positions, mixed, decay, beta)
+        elif not (num_decodes or metadata.num_prefills):
+            output = self._verify(metadata, caches, mixed, decay, beta)
+        else:
+            spec, regular = metadata.spec_token_indx.long(), metadata.non_spec_token_indx.long()
+            verified = self._verify(metadata, caches, mixed[spec], decay[spec], beta[spec])
+            normal = self._regular(metadata, caches, positions[regular], mixed[regular], decay[regular], beta[regular])
+            output = verified.new_zeros(num_tokens, self.local_v_heads, self.head_v_dim)
+            output.index_copy_(0, spec, verified)
+            output.index_copy_(0, regular, normal)
+        output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
+        padding = hidden_states.size(0) - num_tokens
+        if padding:
+            output = torch.nn.functional.pad(output, (0, 0, 0, padding))
+        return output
+
+    def _verify(self, metadata, caches, mixed, decay, beta):
+        conv_cache, state_cache, weight = caches
+        slots = metadata.spec_state_indices_tensor
+        rows, width = slots.shape
+        starts = metadata.spec_query_start_loc[: rows + 1]
+        # The count includes the sampled token. Both caches must resume
+        # from the same column, including after a partial rejection.
+        accepted = metadata.num_accepted_tokens[:rows].long().clamp(1, width)
+        source = slots.gather(1, (accepted - 1)[:, None]).flatten().long().clamp_min(0)
+        history = conv_cache.index_select(0, source)
+        state = state_cache.index_select(0, source)
+        n = mixed.size(0)
+        if n != rows * width:
+            # A partial window can occur at the request's length limit.
+            indices = starts[:-1, None].long() + torch.arange(width, device=mixed.device)
+            valid = indices < starts[1:, None]
+            slots = slots.masked_fill(~valid, -1)
+            take = indices.flatten().clamp_max(n - 1)
+            mixed, decay, beta = (x.index_select(0, take) for x in (mixed, decay, beta))
+
+        inputs = torch.cat((history.transpose(1, 2), mixed.view(rows, width, -1)), dim=1)
+        windows = inputs.unfold(1, weight.size(1), 1)
+        filtered = torch.nn.functional.silu((windows.float() * weight.float()).sum(-1)).to(mixed.dtype)
+        q, k, v = self._split_qkv(filtered.flatten(0, 1))
+        outputs, snapshots = [], []
+        for i in range(width):
+            step = slice(i, None, width)
+            out, state = gdp_decode(q[step], k[step], v[step], decay[step], beta[step], state)
+            outputs.append(out)
+            snapshots.append(state)
+        dest = slots.flatten().long()
+        offsets = torch.arange(dest.numel() + 1, device=dest.device, dtype=torch.int32)
+        write_decode_states(
+            conv_cache,
+            state_cache,
+            windows[..., 1:].flatten(0, 1),
+            torch.stack(snapshots, 1).flatten(0, 1),
+            dest,
+            offsets,
+        )
+        output = torch.stack(outputs, 1).flatten(0, 1)
+        if n == rows * width:
+            return output
+        restored = output.new_zeros(n + 1, *output.shape[1:])
+        restored.index_copy_(0, indices.masked_fill(~valid, n).flatten(), output)
+        return restored[:n]
+
+    def _regular(self, metadata, caches, positions, mixed, decay, beta):
+        conv_cache, state_cache, weight = caches
+        num_decodes = metadata.num_decodes
+        offsets = metadata.non_spec_query_start_loc
+        slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1].long()
         history = conv_cache.index_select(0, slots)
         state = state_cache.index_select(0, slots)
         # Recycled slots can contain a previous request, even for one-token prompts.
@@ -128,7 +199,7 @@ class NanoGDP(MistralGDPAttention):
         boundaries = prefill.chunk.cu_seqlens_host if metadata.num_prefills else ()
         filtered = batch_causal_conv(mixed, history, weight, num_decodes, boundaries)
         q, k, v = self._split_qkv(filtered)
-        output = v.new_empty(num_tokens, self.local_v_heads, self.head_v_dim)
+        output = v.new_empty(mixed.size(0), self.local_v_heads, self.head_v_dim)
         if num_decodes:
             rows = slice(0, num_decodes)
             output[rows], state[rows] = gdp_decode(q[rows], k[rows], v[rows], decay[rows], beta[rows], state[rows])
@@ -153,10 +224,6 @@ class NanoGDP(MistralGDPAttention):
         else:
             conv_cache.index_copy_(0, slots, history)
             state_cache.index_copy_(0, slots, state)
-        output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
-        padding = hidden_states.size(0) - num_tokens
-        if padding:
-            output = torch.nn.functional.pad(output, (0, 0, 0, padding))
         return output
 
 
