@@ -61,15 +61,6 @@ templates:
       - --host
       - "0.0.0.0"
       - --port
-      - $SERVER_PORT
-      - --data-parallel-size
-      - ${DP_SIZE}
-      - --data-parallel-rank
-      - ${DP_RANK}
-      - --data-parallel-address
-      - ${DP_ADDRESS}
-      - --data-parallel-rpc-port
-      - ${DP_RPC_PORT}
       - --tensor-parallel-size
       - ${TP_SIZE}
       - --max-model-len
@@ -114,14 +105,6 @@ templates:
       - "0.0.0.0"
       - --port
       - $SERVER_PORT
-      - --data-parallel-size
-      - ${DP_SIZE}
-      - --data-parallel-rank
-      - ${DP_RANK}
-      - --data-parallel-address
-      - ${DP_ADDRESS}
-      - --data-parallel-rpc-port
-      - ${DP_RPC_PORT}
       - --tensor-parallel-size
       - ${TP_SIZE}
       - --max-model-len
@@ -181,5 +164,5 @@ benchmarks:
     max_out_len: 1024
     batch_size: 6
     request_rate: 0
-    baseline: 1
+    baseline: 227.94
     threshold: 0.97
