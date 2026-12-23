@@ -463,16 +463,9 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels
 
-    # Draft-tree speculative decode: swap the GDN core methods for the tree
-    # implementations.  gdn.py / gdn_attn_builder.py stay stock (byte-identical
-    # to origin/main); the tree code lives in tree_attention/gdn_tree.py and
-    # is installed here exactly like the stock grafts above.  The install is
-    # unconditional and the methods self-gate: get_attn_backend consults the
-    # tree spec config per call, _forward_core only takes the tree path for
-    # tree verification steps, and get_state_shape's geometry registration is
-    # passive, so a non-tree engine keeps stock behaviour end to end.
+    # Tree dispatch checks the config per call. Both paths use the stock
+    # TP-local GDN state shape installed above.
     from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeAttention
 
-    _GDN_PATCH_TARGET.get_state_shape = AscendGdnTreeAttention.get_state_shape
     _GDN_PATCH_TARGET.get_attn_backend = AscendGdnTreeAttention.get_attn_backend
     _GDN_PATCH_TARGET._forward_core = AscendGdnTreeAttention._forward_core

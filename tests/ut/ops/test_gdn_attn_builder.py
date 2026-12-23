@@ -30,6 +30,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
 )
+from vllm_ascend.attention.tree_attention import gdn_tree
 from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeHostMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
@@ -53,6 +54,34 @@ from vllm_ascend.ops.triton.fla.utils import (
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_tree_snapshot_preallocation_uses_local_checkpoint_geometry(monkeypatch, tp_size):
+    layer = SimpleNamespace(
+        tp_size=tp_size,
+        num_k_heads=4,
+        num_v_heads=8,
+        head_k_dim=16,
+        head_v_dim=32,
+        conv_kernel_size=4,
+        num_spec=15,
+    )
+    shapes = AscendGatedDeltaNetAttention.get_state_shape(layer)
+    builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
+    builder.kv_cache_spec = MambaSpec(block_size=16, shapes=shapes, dtypes=(torch.bfloat16, torch.float32))
+    builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=3))
+    builder.decode_cudagraph_max_bs = 48
+    builder.tree_recoverssm = True
+    allocate = Mock()
+    monkeypatch.setattr(gdn_tree, "get_tree_snapshot_state", allocate)
+    monkeypatch.setattr(gdn_tree, "RECOVERSSM_SNAPSHOT", True)
+    builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=16)
+    allocate.assert_called_once_with(3, 8 // tp_size, 32, 16, torch.device("cpu"))
+
+    monkeypatch.setattr(gdn_tree, "RECOVERSSM_SNAPSHOT", False)
+    builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=16)
+    allocate.assert_called_once()
 
 
 def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):

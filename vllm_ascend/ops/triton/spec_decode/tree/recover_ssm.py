@@ -169,11 +169,12 @@ def _tree_recover_verify_kernel(
     last_walk_state = tl.zeros([BV, BK], tl.float32)
     key_head = head // (num_value_heads // num_key_heads)
 
-    # The visit order places every live slot before unreachable padding. Avoid
-    # issuing record work for the inactive tail while retaining the live mask
-    # as a defensive invariant check.
+    # A scheduler-clipped row retains the full topology. Its DFS order may
+    # visit a clipped child before a live sibling, so only slot order has a
+    # contiguous live prefix. Zero-width graph padding needs no visits.
     active = end - start
-    for visit in range(0, active):
+    visits = tl.where(active > 0, MAX_S, 0) if HAS_ORDER else active
+    for visit in range(0, visits):
         if HAS_ORDER:
             # Parent-grouped visitation: children come after their parent and
             # siblings sit back to back, so the sibling state cache hits and
@@ -601,7 +602,11 @@ def tree_recoverssm_verify(
     snapshot_state: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Tree verification; checkpoint pages are read-only and records are per slot."""
+    """Verify packed rows using read-only checkpoints and per-slot records.
+
+    A visit order covers the full slot table in parent-before-child order.
+    Only slots below each row's query width write outputs and replay records.
+    """
     if q.ndim != 3 or k.shape != q.shape or v.ndim != 3:
         raise ValueError("q/k/v must be [T,HK,K], [T,HK,K], [T,HV,V]")
     tokens, hk, dk = q.shape
@@ -690,7 +695,7 @@ def tree_recoverssm_verify(
         BK=triton.next_power_of_2(dk), BV=block_v,
         USE_QK_L2NORM=use_qk_l2norm_in_kernel,
         HAS_ORDER=has_order,
-            HAS_SNAP=has_snap,
+        HAS_SNAP=has_snap,
         num_warps=4,
     )
     return out
