@@ -15,11 +15,16 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import validate_uint64_tran
 MOONCAKE_RECEIVE_MAX_WORKERS = 32
 
 
-def invalidate_cached_metadata(cache, key, snapshot, lock) -> None:
-    """Discard a failed transfer's snapshot without evicting a newer lookup."""
+def invalidate_cached_metadata(cache, key, snapshot, lock, *companion_caches) -> bool:
+    """Discard a failed transfer's snapshot and companion layouts without evicting a newer lookup."""
     with lock:
         if cache.get(key) is snapshot:
             cache.pop(key, None)
+            for companion in companion_caches:
+                if companion is not None:
+                    companion.pop(key, None)
+            return True
+    return False
 
 
 def _resolve_batch_arrays_fn(engine: Any, method_name: str) -> Callable[..., int] | None:

@@ -445,3 +445,28 @@ class TestGlobalTE(unittest.TestCase):
                 fn(engine, "p:1", np.array([1, 2], dtype=np.int64), direct, direct)
             with self.assertRaisesRegex(ValueError, "equal lengths"):
                 fn(engine, "p:1", direct, direct[:1], direct)
+
+    def test_invalidate_cached_metadata_evicts_companions_only_for_matching_snapshot(self):
+        lock = threading.Lock()
+        snap_old = object()
+        snap_new = object()
+        meta = {"engine-p": snap_old}
+        endpoints = {"engine-p": ("10.0.0.1", 6000)}
+        groups = {"engine-p": {0: {}}}
+        pairs = {"engine-p": {0: []}}
+
+        # Mismatched snapshot must not evict a newer entry.
+        self.assertFalse(
+            self.mte.invalidate_cached_metadata(meta, "engine-p", snap_new, lock, endpoints, groups, pairs)
+        )
+        self.assertIs(meta["engine-p"], snap_old)
+        self.assertIn("engine-p", endpoints)
+
+        # Matching snapshot atomically evicts primary + all companion caches.
+        self.assertTrue(
+            self.mte.invalidate_cached_metadata(meta, "engine-p", snap_old, lock, endpoints, groups, pairs)
+        )
+        self.assertNotIn("engine-p", meta)
+        self.assertNotIn("engine-p", endpoints)
+        self.assertNotIn("engine-p", groups)
+        self.assertNotIn("engine-p", pairs)

@@ -3843,3 +3843,111 @@ def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
                 p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
             )
     torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
+
+
+def test_transfer_failure_invalidates_stale_metadata_without_fault_tolerance() -> None:
+    """A failed Mooncake READ must evict stale metadata/layout caches even when fault tolerance is off."""
+    thread = make_thread()
+    remote_pp = make_pp_metadata(tp_base_addrs={0: [[5000]]})
+    stale_snapshot = make_metadata_groups(engine_id="engine-p", tp_size=1, pp_metadata=remote_pp)
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_endpoints = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_tp_rank_groups = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_layer_index_pairs = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_metadata["engine-p"] = stale_snapshot
+    thread.remote_endpoints["engine-p"] = ("10.0.0.1", 6000)
+    thread.remote_tp_rank_groups["engine-p"] = {0: {(0, 0): [[0]]}}
+    thread.remote_layer_index_pairs["engine-p"] = {0: [(0, 0)]}
+    thread.engine = MagicMock()
+    thread.engine.batch_transfer_sync_read.return_value = -1
+
+    with pytest.raises(RuntimeError, match="Mooncake KV transfer failed"):
+        thread._execute_tp_transfer_bucket(
+            remote_pp_rank=0,
+            remote_pcp_rank=0,
+            remote_tp_rank=0,
+            remote_pcp_size=1,
+            remote_tp_size=1,
+            remote_dcp_size=1,
+            remote_metadata=remote_pp,
+            transfer_entries_by_spec={0: {(0, 0): [("req-1", [1], [2])]}},
+            metadata_snapshot=stale_snapshot,
+        )
+
+    assert "engine-p" not in thread.remote_metadata
+    assert "engine-p" not in thread.remote_endpoints
+    assert "engine-p" not in thread.remote_tp_rank_groups
+    assert "engine-p" not in thread.remote_layer_index_pairs
+
+
+def test_transfer_failure_does_not_evict_newer_metadata_snapshot() -> None:
+    """An in-flight failed READ with an older snapshot must not evict a refreshed metadata entry."""
+    thread = make_thread()
+    old_pp = make_pp_metadata(tp_base_addrs={0: [[5000]]})
+    old_snapshot = make_metadata_groups(engine_id="engine-p", tp_size=1, pp_metadata=old_pp)
+    new_pp = make_pp_metadata(tp_base_addrs={0: [[9000]]})
+    new_snapshot = make_metadata_groups(engine_id="engine-p", tp_size=1, pp_metadata=new_pp)
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_endpoints = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_tp_rank_groups = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_layer_index_pairs = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_metadata["engine-p"] = new_snapshot
+    thread.remote_endpoints["engine-p"] = ("10.0.0.2", 6001)
+    thread.remote_tp_rank_groups["engine-p"] = {0: {(0, 0): [[0]]}}
+    thread.remote_layer_index_pairs["engine-p"] = {0: [(0, 0)]}
+    thread.engine = MagicMock()
+    thread.engine.batch_transfer_sync_read.return_value = -1
+
+    with pytest.raises(RuntimeError, match="Mooncake KV transfer failed"):
+        thread._execute_tp_transfer_bucket(
+            remote_pp_rank=0,
+            remote_pcp_rank=0,
+            remote_tp_rank=0,
+            remote_pcp_size=1,
+            remote_tp_size=1,
+            remote_dcp_size=1,
+            remote_metadata=old_pp,
+            transfer_entries_by_spec={0: {(0, 0): [("req-old", [1], [2])]}},
+            metadata_snapshot=old_snapshot,
+        )
+
+    assert thread.remote_metadata["engine-p"] is new_snapshot
+    assert thread.remote_endpoints["engine-p"] == ("10.0.0.2", 6001)
+    assert "engine-p" in thread.remote_tp_rank_groups
+    assert "engine-p" in thread.remote_layer_index_pairs
+
+
+def test_get_remote_metadata_refreshes_on_endpoint_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reusing an engine_id on a new (host, port) must trigger a fresh metadata handshake."""
+    thread = make_thread()
+    thread.encoder = msgspec.msgpack.Encoder()
+    thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_endpoints = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_tp_rank_groups = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_layer_index_pairs = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    meta_v1 = make_metadata_groups(engine_id="engine-p", pp_metadata=make_pp_metadata(tp_base_addrs={0: [[5000]]}))
+    meta_v2 = make_metadata_groups(engine_id="engine-p", pp_metadata=make_pp_metadata(tp_base_addrs={0: [[9000]]}))
+    context = MagicMock()
+    context.__enter__.return_value = MagicMock()
+    recv = MagicMock(side_effect=[msgspec.msgpack.encode(meta_v1), msgspec.msgpack.encode(meta_v2)])
+    thread._build_remote_transfer_layout = MagicMock(  # type: ignore[method-assign]
+        return_value=({0: {(0, 0): [[0]]}}, {0: [(0, 0)]})
+    )
+    monkeypatch.setattr(pull_worker, "zmq_ctx", MagicMock(return_value=context))
+    monkeypatch.setattr(pull_worker, "ensure_zmq_send", MagicMock())
+    monkeypatch.setattr(pull_worker, "ensure_zmq_recv", recv)
+
+    first = thread._get_remote_metadata("engine-p", "10.0.0.1", 6000)
+    again = thread._get_remote_metadata("engine-p", "10.0.0.1", 6000)
+    assert first is again
+    assert recv.call_count == 1
+    assert thread.remote_endpoints["engine-p"] == ("10.0.0.1", 6000)
+
+    # Same engine_id restarts on a new endpoint -> must refresh automatically.
+    refreshed = thread._get_remote_metadata("engine-p", "10.0.0.2", 6001)
+    assert refreshed is not first
+    assert recv.call_count == 2
+    assert thread.remote_endpoints["engine-p"] == ("10.0.0.2", 6001)
