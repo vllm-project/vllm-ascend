@@ -34,7 +34,9 @@ from vllm.v1.request import Request
 
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
+    DEFAULT_POOL_BACKEND,
     get_backend_class,
+    normalize_backend_name,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     validate_standalone_memcache_worker_config,
@@ -209,7 +211,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
-        self.backend_name = extra_config.get("backend", "mooncake").lower()
+        self.backend_name = normalize_backend_name(extra_config.get("backend", DEFAULT_POOL_BACKEND))
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
             if self.use_layerwise or self.kv_role != "kv_both":
@@ -225,9 +227,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if hisparse_config is None or not hisparse_config.eager_host_mirror:
                 incompatibilities.append("requires eager_host_mirror=true for all whole-block saves")
             try:
+                # The name is already canonical and registered; keep the guard
+                # so a future lenient read cannot turn this into an AttributeError.
                 pool_backend_class = get_backend_class(self.backend_name)
                 if pool_backend_class is None:
-                    raise ValueError(f"unknown pool backend {self.backend_name!r}")
+                    raise ValueError(f"Unknown KV pool backend {self.backend_name!r}")
                 pool_backend_class.validate_hisparse_colocated_config()
             except (ValueError, OSError, NotImplementedError) as error:
                 incompatibilities.append(str(error))
