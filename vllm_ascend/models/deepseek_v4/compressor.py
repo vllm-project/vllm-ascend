@@ -27,6 +27,7 @@ import typing
 from dataclasses import dataclass
 
 import torch
+import torch_npu
 from torch import nn
 
 # DeepseekV4Config is provided by Transformers on both supported versions.
@@ -40,6 +41,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.deepseek_v4_compressor import get_or_build_projected_owners
 from vllm_ascend.ops.linear import AscendReplicatedLinear
@@ -246,6 +248,48 @@ class Compressor(nn.Module):
                 owners=owners,
             )
             return compressed_kv, slot_mapping
+        rope_sin = compress_sin.view(-1, compress_sin.shape[-1])
+        rope_cos = compress_cos.view(-1, compress_cos.shape[-1])
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            import cann_ops_transformer  # noqa: F401
+
+            compressed_kv = torch.ops.cann_ops_transformer.compressor(
+                hidden_states,
+                self.wkv.weight,
+                self.wgate.weight,
+                state_cache.squeeze(-2),
+                self.ape,
+                self.compress_ratio,
+                state_block_table=state_metadata.block_table,
+                cu_seqlens=compressor_metadata.query_start_loc,
+                seqused=None,
+                start_pos=compressor_metadata.start_pos,
+                coff=2 if self.overlap else 1,
+                cache_mode=1,
+            )
+            if compressed_kv.numel() > 0:
+                norm_weight = self.norm.weight
+                if norm_weight.dtype != torch.float32 and norm_weight.dtype != compressed_kv.dtype:
+                    norm_weight = norm_weight.to(compressed_kv.dtype)
+                compressed_kv, _ = torch_npu.npu_rms_norm(compressed_kv, norm_weight, self.norm_eps)
+                if self.rope_head_dim > 0:
+                    rows = compressed_kv.shape[0]
+                    head_dim = compressed_kv.shape[-1]
+                    DeviceOperator.apply_partial_rotary_inplace(
+                        compressed_kv,
+                        rope_cos.reshape(rows, 1, 1, self.rope_head_dim),
+                        rope_sin.reshape(rows, 1, 1, self.rope_head_dim),
+                        start=head_dim - self.rope_head_dim,
+                        end=head_dim,
+                    )
+            # On delivered A6 compressor, dummy decode metadata can map compressed
+            # positions to reserved null block 0; mask them to -1 for KV scatter.
+            if slot_mapping.ndim == 1:
+                in_null_block = (slot_mapping >= 0) & (slot_mapping < compressor_metadata.storage_block_size)
+                slot_mapping = slot_mapping.masked_fill(in_null_block, -1)
+            else:
+                slot_mapping = torch.where(slot_mapping[:, :1] == 0, -1, slot_mapping)
+            return compressed_kv, slot_mapping
         compressed_kv = torch.ops._C_ascend.compressor(
             hidden_states,
             self.wkv.weight,
@@ -253,8 +297,8 @@ class Compressor(nn.Module):
             state_cache.squeeze(-2),
             self.ape,
             self.norm.weight,
-            compress_sin.view(-1, compress_sin.shape[-1]),
-            compress_cos.view(-1, compress_cos.shape[-1]),
+            rope_sin,
+            rope_cos,
             state_block_table=state_metadata.block_table,
             cu_seqlens=compressor_metadata.query_start_loc,
             seqused=None,

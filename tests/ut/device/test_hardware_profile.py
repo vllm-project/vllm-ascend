@@ -174,6 +174,7 @@ _EXPECTED_CAPABILITIES = {
         {
             HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
             HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+            HardwareCapability.COMPRESSOR_DELIVERED,
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
             HardwareCapability.DSV4_COMPRESSED_CACHE,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
@@ -181,6 +182,10 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.INDEXER_QUANT_CACHE,
+            HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED,
+            HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED,
+            HardwareCapability.MHC_DELIVERED,
+            HardwareCapability.MOE_GATING_TOP_K_HASH_PTA,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,

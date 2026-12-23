@@ -705,12 +705,12 @@ class AscendDSAPCPImpl(AscendDSAImpl):
         # cos/sin/slot_mapping are built at the restored batch length -- padded
         # for FULL graphs, actual tokens otherwise -- so they already match the
         # kv rows and need no trimming here.
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            kv.unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            kv,
             req_metadata.cos[layer_name],
             req_metadata.sin[layer_name],
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
         get_dsa_attn_kv_plan(self.vllm_config).dsa_kv_compress_scatter(
             swa_kv_cache,
