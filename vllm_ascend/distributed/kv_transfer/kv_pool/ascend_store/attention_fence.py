@@ -19,8 +19,16 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import torch
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    has_shared_kv_sources,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 _lock = threading.RLock()
 _attention_load_gate: AttentionLoadGate | None = None
@@ -103,23 +111,9 @@ def attention_transfer_window():
     yield
 
 
-def clear_attention_load_gate() -> None:
-    """Clear any residual global load gate when a step does not use prefetch gating."""
-    global _attention_load_gate
-    with _lock:
-        _attention_load_gate = None
-
-
-def uses_attention_prefetch_gate(
-    *,
-    use_layerwise: bool,
-    shared_pool_enabled: bool,
-    has_shared_kv: bool,
-) -> bool:
-    """Return whether a layerwise AscendStore session gates future-layer loads.
-
-    Shared-pool transfers run through ``SharedPoolTransfer`` instead of
-    ``LayerwiseKVPoolWorker``, and shared-KV-source models prefetch by
-    source-layer segments without per-layer attention gates.
-    """
-    return bool(use_layerwise and not shared_pool_enabled and not has_shared_kv)
+def uses_attention_prefetch_gate(vllm_config: VllmConfig, *, use_layerwise: bool) -> bool:
+    """Return True when layerwise AscendStore uses per-layer attention load gates."""
+    if not use_layerwise:
+        return False
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    return "store_tp_size" not in extra_config and not has_shared_kv_sources(vllm_config)

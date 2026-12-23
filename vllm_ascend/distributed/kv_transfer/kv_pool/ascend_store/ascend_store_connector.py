@@ -240,15 +240,13 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.backend_class = get_backend_class(self.backend_name) if self.use_layerwise else None
         self.layerwise_data_plane = self.backend_class.layerwise_data_plane if self.backend_class is not None else None
         self.use_block_key_layerwise = self.use_layerwise and self.layerwise_data_plane == "block_key"
-        has_shared_kv = (
-            has_shared_kv_sources(vllm_config) if self.use_layerwise and not self.shared_pool_enabled else False
-        )
         self.supports_attention_prefetch_gate = uses_attention_prefetch_gate(
+            vllm_config,
             use_layerwise=self.use_layerwise,
-            shared_pool_enabled=self.shared_pool_enabled,
-            has_shared_kv=has_shared_kv,
         )
-        self.supports_composite_kv_loads = self.use_layerwise and not self.shared_pool_enabled and has_shared_kv
+        self.supports_composite_kv_loads = (
+            self.use_layerwise and not self.shared_pool_enabled and has_shared_kv_sources(vllm_config)
+        )
         self.supports_composite_kv_saves = self.supports_composite_kv_loads
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
 
