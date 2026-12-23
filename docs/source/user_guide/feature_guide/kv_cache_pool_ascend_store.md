@@ -1557,7 +1557,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `sc_stream_socket_num` | int | 0 | No | >= 0 | Stream Cache stream socket count. Keep at 0 when KV Pool does not use Stream Cache. |
 | `remote_h2d_device_ids` | str | empty | No | Comma-separated device IDs, e.g., `"0,1,2,3,4,5,6,7"` | Non-empty enables worker-side Remote H2D. Using multiple available NPU device IDs is recommended. |
 | `remote_h2d_link_type` | str | ROCE | No | ROCE / HCCS (case-sensitive) | Link type. `ROCE` maps to client `P2P_TRANSFER`; `HCCS` maps to client `HIXL` (covers buffer-pool, HIXL RoCE direct, and FabricMem sub-modes). For `HCCS`, the client process must also export `DS_RH2D_LINK_TYPE=HCCS` before starting vLLM (the backend does not export it automatically); `ROCE` is the datasystem default and needs no env var. |
-| `remote_h2d_hccs_buffer_pool` | str | 4:8 | No | `<count>:<size>` | HIXL buffer-pool parameter, only used when `link_type=HCCS`. Ignored under HIXL RoCE direct mode (`HCCL_INTRA_ROCE_ENABLE=1`). |
+| `remote_h2d_hccs_buffer_pool` | str | `0:0` | No | `<count>:<size>` | HIXL buffer pool for `remote_h2d_link_type=HCCS`. Use two positive integers to enable it or `0:0` to disable it. The client setting `DS_RH2D_HCCS_BUFFER_POOL` must match this value. |
 
 </details>
 
@@ -1585,6 +1585,8 @@ sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
 | `DATASYSTEM_CLIENT_LOG_DIR` | str | ~/.datasystem/logs | No | Directory path | Directory for Yuanrong client SDK logs (base name normally `ds_client`). Must be set before starting vLLM; use a directory separate from the worker logs. |
 | `DS_ENABLE_EXCLUSIVE_CONNECTION` | int | 0 | No | 0 / 1 | Passed to Yuanrong `HeteroClient.enable_exclusive_connection`. Use `1` to enable the exclusive connection mode when required by your deployment. |
 | `DS_ENABLE_REMOTE_H2D` | int | 0 | No | 0 / 1 | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `1` only after the Remote H2D requirements are met. |
+| `DS_RH2D_LINK_TYPE` | str | ROCE | For HCCS | ROCE / HCCS | Must match the Worker's `--remote_h2d_link_type`. |
+| `DS_RH2D_HCCS_BUFFER_POOL` | str | `0:0` | When the Worker sets the buffer pool | `<count>:<size>` | Set this to the Worker's `--remote_h2d_hccs_buffer_pool` value before starting vLLM Ascend. |
 
 </details>
 
@@ -1666,9 +1668,15 @@ dscli start -w \
   --remote_h2d_hccs_buffer_pool "4:8"
 ```
 
+On each node, set `DS_RH2D_HCCS_BUFFER_POOL` to the exact value of the Worker's `--remote_h2d_hccs_buffer_pool`, even when `HCCL_INTRA_ROCE_ENABLE=1`. For the Worker example above, run these commands in the same shell before starting vLLM Ascend.
+
+```bash
+export DS_RH2D_LINK_TYPE=HCCS
+export DS_RH2D_HCCS_BUFFER_POOL="4:8"
+```
+
 - To spread large Worker memory allocations across NUMA nodes, you can specify `--interleave <nodes>` before `-w`. This optional flag uses `numactl` to allocate pages in round-robin order across the selected NUMA nodes. Omit it if the host or container does not support or permit NUMA memory policies.
 - Make sure the NPU driver, firmware, and CANN toolkit required by Yuanrong Remote H2D are installed and visible to the worker process. In containers, mount the Ascend driver path, `npu-smi`, `hccn_tool`, `/etc/hccn.conf`, `/etc/ascend_install.info`, and the required `/dev/davinci*` devices.
-- When the worker uses `--remote_h2d_link_type "HCCS"`, the client process must also export `DS_RH2D_LINK_TYPE=HCCS` before starting vLLM (the backend does not export it automatically); `ROCE` is the datasystem default and needs no env var.
 - Verify the NPU and RoCE environment before enabling the client flag:
 
 ```bash
