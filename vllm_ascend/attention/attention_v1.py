@@ -22,7 +22,8 @@ from typing import Any
 import torch
 import torch_npu
 import vllm.envs as envs_vllm
-from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
+import vllm.v1.kv_cache_interface as _vllm_kvi
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -47,6 +48,12 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.fia_single_query import (
+    MAX_TND_FIA_BATCH,
+    is_all_single_query,
+    prepare_fia_layout,
+    prepare_graph_fia_layout,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -61,10 +68,23 @@ from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
     register_task,
 )
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
-from vllm_ascend.utils import is_qfa_int8_kv_quant
+from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
+
+
+# Accept both Ascend's bridged FullAttentionSpec and upstream's legacy class
+# when present, without matching sliding-window, cross-attention, or subclasses.
+def _resolve_full_attention_spec_types(kvi_module: Any) -> tuple[type, ...]:
+    native_full_spec = getattr(kvi_module, "FullAttentionSpec", None)
+    if isinstance(native_full_spec, type) and native_full_spec is not FullAttentionSpec:
+        return (FullAttentionSpec, native_full_spec)
+    return (FullAttentionSpec,)
+
+
+_FULL_ATTENTION_SPEC_TYPES: tuple[type, ...] = _resolve_full_attention_spec_types(_vllm_kvi)
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -290,6 +310,10 @@ class AscendMetadata:
     # Per-step scratch for the QFA INT8 backend, the same
     # step-cache pattern as qfa_metadata_cache.
     qfa_int8_step_cache: dict = field(default_factory=dict)
+    fia_max_expand_width: int = 0
+    fia_num_real_reqs: int | None = None
+    fia_single_query: tuple[Any, list[int], list[int], torch.Tensor] | None = None
+    fia_single_query_graph: tuple[list[int], list[int], torch.Tensor] | None = None
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
@@ -342,6 +366,47 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         scheduler_config = vllm_config.scheduler_config
         self.chunked_prefill_enabled = scheduler_config.enable_chunked_prefill
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
+        is_excluded_builder = (
+            self.model_config.runner_type in ("draft", "pooling")
+            or getattr(kv_cache_spec, "is_draft", False) is True
+            or any(name.startswith("mtp.") for name in (layer_names or ()))
+        )
+        is_full_attention_spec = type(kv_cache_spec) in _FULL_ATTENTION_SPEC_TYPES
+        kv_cache_dtype = getattr(kv_cache_spec, "dtype", None)
+        is_quantized_kv_cache = (
+            (
+                vllm_config.quant_config is not None
+                and getattr(vllm_config.quant_config, "enable_c8_quant", False) is True
+            )
+            or is_c8_mxfp_kv_quant(vllm_config)
+            or is_qfa_int8_kv_quant(vllm_config)
+            or (kv_cache_dtype is not None and kv_cache_dtype not in (torch.float16, torch.bfloat16, torch.float32))
+        )
+        parallel_drafting = self.speculative_config is not None and (
+            getattr(
+                getattr(self.speculative_config, "speculator_config", None),
+                "parallel_drafting",
+                getattr(self.speculative_config, "parallel_drafting", False),
+            )
+            is True
+        )
+        self.enable_single_query_spec_verify = (
+            type(self) is AscendAttentionMetadataBuilder
+            and self.pcp_size == 1
+            and getattr(self.vllm_config.parallel_config, "decode_context_parallel_size", 1) == 1
+            and self.speculative_config is not None
+            and self.decode_threshold > 1
+            and not parallel_drafting
+            and is_full_attention_spec
+            and not is_excluded_builder
+            and not is_quantized_kv_cache
+            and self.compilation_config.cudagraph_mode != CUDAGraphMode.FULL
+            and (
+                envs_vllm.VLLM_BATCH_INVARIANT
+                or get_current_hardware_profile().supports(HardwareCapability.SINGLE_QUERY_SPEC_VERIFY_FIA)
+            )
+        )
+        self._fia_index_cache: dict[Any, tuple[torch.Tensor, Any]] = {}
 
     @classmethod
     def get_cudagraph_support(
@@ -368,6 +433,8 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
+        *,
+        full_graph_mode: bool | None = None,
     ) -> AscendMetadata:
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
@@ -446,6 +513,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # seq_lens tensor (not seq_lens_list) as actual_seq_kvlen during graph
         # capture, and _get_fia_params derives the PrefillCacheHit batch size from
         # seq_lens.shape[0], so the tensor has to carry the dummy request too.
+        num_real_reqs = len(seq_lens_list)
         num_reqs_fia = len(actual_seq_lengths_q)
         if len(seq_lens_list) < num_reqs_fia:
             padding_len = num_reqs_fia - len(seq_lens_list)
@@ -480,6 +548,34 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             causal=causal,
             model_runner_type=self.model_config.runner_type,
         )
+        if (
+            self.enable_single_query_spec_verify
+            and common_attn_metadata.causal
+            and not common_attn_metadata.pcp_partitioned
+            and block_table is not None
+        ):
+            if attn_state != AscendAttentionState.PrefillNoCache:
+                attn_metadata.fia_max_expand_width = self.decode_threshold
+                attn_metadata.fia_num_real_reqs = num_real_reqs
+            cudagraph_mode = self.compilation_config.cudagraph_mode
+            if (
+                full_graph_mode is not False
+                and cudagraph_mode is not None
+                and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+                and num_prefills == 0
+                and attn_state != AscendAttentionState.PrefillNoCache
+                and (common_attn_metadata.max_query_len or 1) <= self.decode_threshold
+                and 0 < common_attn_metadata.num_input_tokens <= MAX_TND_FIA_BATCH
+            ):
+                attn_metadata.fia_single_query_graph = prepare_graph_fia_layout(
+                    actual_seq_lengths_q,
+                    seq_lens_list,
+                    block_table,
+                    num_actual_tokens,
+                    common_attn_metadata.num_input_tokens,
+                    getattr(self, "_fia_index_cache", None),
+                    num_real_reqs=num_real_reqs,
+                )
         if common_attn_metadata.pcp_partitioned:
             self._finalize_pcp_metadata(attn_metadata, common_attn_metadata.slot_mapping)
         return attn_metadata
@@ -538,9 +634,23 @@ class FIAParamProvider:
     is_draft_model: bool = False
     is_non_pa: bool = False
     diffusion_causal: bool | None = None
+    single_query_fia: bool = False
+    # Retain the expanded capture input while UpdatableGraph holds weak_ref_tensors.
+    capture_block_table: torch.Tensor | None = field(default=None, compare=False, repr=False)
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
+        if self.single_query_fia:
+            assert metadata.fia_single_query_graph is not None, "FIA replay phase differs from capture"
+            q_ends, kv_lens, block_table = metadata.fia_single_query_graph
+            assert self.capture_block_table is not None and block_table.shape == self.capture_block_table.shape
+            return {
+                "actual_seq_lengths": q_ends,
+                "actual_seq_lengths_kv": kv_lens,
+                "block_table": block_table,
+                "atten_mask": None,
+                "sparse_mode": 0,
+            }
 
         # Padding can add a request, so bind the current block table with the sequence lengths.
         params = {
@@ -662,6 +772,38 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+        self._is_draft_layer: bool = False
+        self._fia_index_cache: dict[Any, tuple[torch.Tensor, Any]] = {}
+
+    def _allow_single_query_fia(self, attn_metadata: AscendMetadata, layer: Any = None) -> bool:
+        raw_layer_name = getattr(layer, "layer_name", None) if layer is not None else self._layer_name
+        layer_name = raw_layer_name if isinstance(raw_layer_name, str) else ""
+        is_excluded = (
+            _EXTRA_CTX.is_draft_model is True
+            or getattr(self, "_is_draft_layer", False) is True
+            or getattr(attn_metadata, "model_runner_type", "") in ("draft", "pooling")
+            or (layer is not None and getattr(layer, "is_draft_layer", False) is True)
+            or layer_name.startswith("mtp.")
+        )
+        return (
+            getattr(attn_metadata, "causal", True) is True
+            and not getattr(attn_metadata, "pcp_partitioned", False)
+            and not isinstance(getattr(attn_metadata, "diffusion_causal", None), torch.Tensor)
+            and getattr(self, "sliding_window", None) is None
+            and getattr(self, "sinks", None) is None
+            and getattr(self, "enable_c8_quant", False) is not True
+            and getattr(self, "kv_cache_dtype", torch.bfloat16) in (torch.float16, torch.bfloat16, torch.float32)
+            and not is_excluded
+        )
+
+    def _single_query_fia_enabled(
+        self,
+        attn_metadata: AscendMetadata,
+        block_table: torch.Tensor | None,
+    ) -> bool:
+        expand_width = getattr(attn_metadata, "fia_max_expand_width", 0)
+        has_expand_width = isinstance(expand_width, int) and not isinstance(expand_width, bool) and expand_width > 1
+        return block_table is not None and has_expand_width and self._allow_single_query_fia(attn_metadata)
 
     @property
     def use_bnsd_kv_cache(self) -> bool:
@@ -690,15 +832,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 self._non_causal_swa_attn_mask = AttentionMaskBuilder(device).get_splitfuse_attn_mask()
             radius = self.sliding_window - 1
             return self._non_causal_swa_attn_mask, 4, radius, radius
-        # Graph capture must keep the mask + sparse_mode=3 (right-aligned
-        # causal): FULL-graph capture dummies are always DecodeOnly with one
-        # query token per request (AscendInputBatch.make_dummy), but the
-        # captured graphs also replay multi-token batches (speculative-decode
+        # Default graph capture keeps the mask + sparse_mode=3 (right-aligned
+        # causal): FULL-graph capture dummies are DecodeOnly with one query
+        # token per request (AscendInputBatch.make_dummy), while captured
+        # graphs may replay multi-token batches (speculative-decode
         # verification, adaptive verification, chunked prefill). FIA graph
-        # replay cannot rebind atten_mask/sparse_mode (FIAParamProvider only
-        # updates lengths/block tables), so capture-time parameters must stay
-        # valid for every replay shape. The mask is only skipped on the eager
-        # path, where the metadata describes the real batch.
+        # replay only rebinds atten_mask/sparse_mode=0 in full_graph_fia when
+        # fia_single_query_graph unfolds every replay token into unit-width
+        # queries (<= MAX_TND_FIA_BATCH); all other captured graphs keep these
+        # capture-time mask parameters.
         # FIA counts preceding keys. The causal window also includes the current token.
         pre_tokens = self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX
         return (
@@ -725,6 +867,22 @@ class AscendAttentionBackendImpl(AttentionImpl):
         input_layout = "TND"
         attn_mask, sparse_mode, pre_tokens, next_tokens = self._get_fia_mask_params(attn_metadata, query.device)
         output_view = output[: attn_metadata.num_actual_tokens]
+        cudagraph_mode = getattr(getattr(self, "vllm_config", None), "compilation_config", None)
+        decode_cg_mode = (
+            cudagraph_mode.cudagraph_mode.decode_mode()
+            if cudagraph_mode is not None and getattr(cudagraph_mode, "cudagraph_mode", None) is not None
+            else None
+        )
+        single_query_fia = (
+            decode_cg_mode == CUDAGraphMode.FULL
+            and getattr(attn_metadata, "fia_single_query_graph", None) is not None
+            and block_table is not None
+            and self._allow_single_query_fia(attn_metadata, layer)
+        )
+        if single_query_fia:
+            actual_seq_lengths_q, actual_seq_lengths_kv, block_table = attn_metadata.fia_single_query_graph
+            attn_mask = None
+            sparse_mode = 0
 
         extra_args = {}
         if self.enable_c8_quant and layer is not None:
@@ -815,6 +973,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 _EXTRA_CTX.is_draft_model,
                 is_non_pa=block_table is None,
                 diffusion_causal=attn_metadata.causal if is_diffusion else None,
+                single_query_fia=single_query_fia,
+                capture_block_table=block_table if single_query_fia else None,
             ),
         )
         return output, num_tokens
@@ -1111,6 +1271,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 # decode to be processed separately, regardless of the device
                 # generation or attention state. Outside batch-invariant mode,
                 # preserve the existing A5 behavior for performance optimization.
+                single_query_enabled = self._single_query_fia_enabled(attn_metadata, block_table)
                 if (
                     (
                         envs_vllm.VLLM_BATCH_INVARIANT
@@ -1118,6 +1279,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                             get_current_hardware_profile().supports(HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT)
                             and attn_metadata.attn_state == AscendAttentionState.ChunkedPrefill
                         )
+                        or single_query_enabled
                     )
                     and attn_metadata.num_decodes > 0
                     and attn_metadata.num_prefills > 0
@@ -1132,19 +1294,33 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 # max_query_len == 1 guarantees every request has a single
                 # query token; multi-token batches labeled DecodeOnly
                 # (spec-decode draft/verify) keep the mask, cf. #17948.
+                if single_query_enabled:
+                    q_ends, kv_lengths, fia_table = prepare_fia_layout(
+                        attn_metadata,
+                        attn_metadata.actual_seq_lengths_q,
+                        actual_seq_lengths_kv,
+                        block_table,
+                        getattr(self, "_fia_index_cache", None),
+                    )
+                else:
+                    q_ends, kv_lengths, fia_table = (
+                        attn_metadata.actual_seq_lengths_q,
+                        actual_seq_lengths_kv,
+                        block_table,
+                    )
                 is_decode = (
                     attn_metadata.attn_state == AscendAttentionState.DecodeOnly and attn_metadata.max_query_len == 1
-                )
+                ) or (single_query_enabled and is_all_single_query(q_ends, num_tokens))
                 attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(
                     query=query,
                     key=key,
                     value=value,
                     atten_mask=None if is_decode else attn_metadata.attn_mask,
-                    block_table=block_table,
+                    block_table=fia_table,
                     input_layout="TND",
                     block_size=block_size,
-                    actual_seq_lengths=attn_metadata.actual_seq_lengths_q,
-                    actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    actual_seq_lengths=q_ends,
+                    actual_seq_lengths_kv=kv_lengths,
                     num_key_value_heads=self.num_kv_heads,
                     num_heads=self.num_heads,
                     head_size=self.head_size,
@@ -1186,23 +1362,40 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         # decode part
         if num_decode_tokens > 0:
-            # Only skip the explicit mask when every decode request carries
+            single_query_enabled = self._single_query_fia_enabled(attn_metadata, block_table)
+            if single_query_enabled:
+                q_ends, kv_lengths, fia_table = prepare_fia_layout(
+                    attn_metadata,
+                    actual_seq_qlen[:num_decodes],
+                    seq_lens_list[:num_decodes],
+                    block_table[:num_decodes],
+                    getattr(self, "_fia_index_cache", None),
+                )
+            else:
+                q_ends, kv_lengths, fia_table = (
+                    actual_seq_qlen[:num_decodes],
+                    seq_lens_list[:num_decodes],
+                    block_table[:num_decodes],
+                )
+            # Only skip the explicit mask when every decode entry carries
             # exactly one query token: split_decodes_and_prefills classifies
             # short extends (query_len <= decode_threshold) and speculative
-            # verification blocks as decodes too, and those multi-token
+            # verification blocks as decodes too, and unexpanded multi-token
             # queries still need the causal mask (issue #16889, cf. #17948).
-            decode_skips_mask = num_decode_tokens == num_decodes
+            decode_skips_mask = (num_decode_tokens == num_decodes) or (
+                single_query_enabled and is_all_single_query(q_ends, num_decode_tokens)
+            )
             decode_out, _ = DeviceOperator.npu_fused_infer_attention_score(
                 query=query[:num_decode_tokens],
                 key=key,
                 value=value,
                 atten_mask=None if decode_skips_mask else attn_metadata.attn_mask,
-                block_table=block_table[:num_decodes],
+                block_table=fia_table,
                 input_layout="TND",
                 block_size=block_size,
                 # cumulative offset from 0; leading num_decodes entries used as-is
-                actual_seq_lengths=actual_seq_qlen[:num_decodes],
-                actual_seq_lengths_kv=seq_lens_list[:num_decodes],
+                actual_seq_lengths=q_ends,
+                actual_seq_lengths_kv=kv_lengths,
                 num_key_value_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
                 head_size=self.head_size,
@@ -1461,6 +1654,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         """
         assert output is not None, "Output tensor must be provided."
         self._layer_name = layer.layer_name
+        self._is_draft_layer = getattr(layer, "is_draft_layer", False) is True or (
+            isinstance(layer.layer_name, str) and layer.layer_name.startswith("mtp.")
+        )
 
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("fused output quantization is not yet supported for AscendAttentionBackendImpl")
@@ -1536,6 +1732,9 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
         self._layer_name = layer.layer_name
+        self._is_draft_layer = getattr(layer, "is_draft_layer", False) is True or (
+            isinstance(layer.layer_name, str) and layer.layer_name.startswith("mtp.")
+        )
 
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("fused output quantization is not yet supported for AscendC8AttentionBackendImpl")

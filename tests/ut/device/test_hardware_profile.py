@@ -122,6 +122,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DEEPGEMM_MEGA_MOE,
             HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
+            HardwareCapability.SINGLE_QUERY_SPEC_VERIFY_FIA,
             HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
             HardwareCapability.FLASH_ATTN_NPU_3,
             HardwareCapability.CLUSTER_CPU_TOPOLOGY,
