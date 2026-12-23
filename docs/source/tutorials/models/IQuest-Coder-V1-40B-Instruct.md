@@ -113,6 +113,8 @@ Safety of the mapping: the safetensors key layout of `IQuestCoderForCausalLM` is
 
 ## 6 Functional Verification
 
+### 6.1 Online
+
 Once your server is started, you can query the model with a simple prompt:
 
 ```bash
@@ -127,6 +129,29 @@ curl http://localhost:8000/v1/completions \
 ```
 
 A valid Python implementation in the response indicates that the model is deployed correctly.
+
+### 6.2 Offline
+
+The same architecture mapping applies to the offline `LLM` class — pass the identical arguments used by `vllm serve` in Section 5:
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="IQuestLab/IQuest-Coder-V1-40B-Instruct",
+    tensor_parallel_size=2,
+    max_model_len=8192,
+    gpu_memory_utilization=0.85,
+    enforce_eager=True,
+    trust_remote_code=True,
+    hf_overrides={"architectures": ["LlamaForCausalLM"]},
+)
+prompt = "def quicksort(arr):\n"
+out = llm.generate([prompt], SamplingParams(temperature=0, max_tokens=128))
+print(out[0].outputs[0].text)
+```
+
+Without `hf_overrides` the offline path fails at architecture resolution exactly like `vllm serve` (see Section 10).
 
 ## 7 Accuracy Evaluation
 
