@@ -84,8 +84,13 @@ ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PRE
 need_et_files = (e2e_files | npu_ut_files) - ops_files
 existing_et_keys = set(_et.keys())
 missing_et = sorted(need_et_files - existing_et_keys)
-# CPU UT should NOT have estimated_times
-cpu_ut_leaked = sorted(cpu_ut_files & existing_et_keys)
+# CPU UT estimates are optional: only heavy outliers ( measured median > 4s,
+# see update_estimated_times.py ) are listed, the rest fall back to the default.
+# Report the listed count for visibility, never fail on it.
+cpu_ut_listed = sorted(cpu_ut_files & existing_et_keys)
+# A key that no longer matches a test file silently falls back to the default
+# estimate, which skews the partition balance; surface it as an error.
+stale_et = sorted(k for k in existing_et_keys if not Path(pytest_node_file_path(k)).exists())
 
 # ============================================================
 # 3. Correctness of runner_mapping
@@ -190,17 +195,17 @@ e2e_need = e2e_files - ops_files
 print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
 print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
 print(f"    Operator tests (one runner): {len(ops_files)} exempt from the estimate requirement")
-print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
+print(f"    CPU UT (optional, heavy outliers only): {len(cpu_ut_listed)}/{len(cpu_ut_files)} listed")
 if missing_et:
     for p in missing_et:
         print(f"    ✗ MISSING: {p}")
 else:
     print("    ✓ All required E2E and NPU UT estimates are present")
-if cpu_ut_leaked:
-    for p in cpu_ut_leaked:
-        print(f"    ✗ LEAKED (CPU UT should not have et): {p}")
+if stale_et:
+    for p in stale_et:
+        print(f"    ✗ STALE: {p}")
 else:
-    print("    ✓ No CPU UT entries in estimated_times")
+    print("    ✓ All estimated_times keys point at existing test files")
 
 print("\n[3] runner_mapping validation:")
 if rm_errors:
@@ -252,8 +257,9 @@ errors = [
         for p in missing_et
     ),
     *(
-        f"{p}: CPU UT must not have an estimated time. Fix: remove the entry from {ESTIMATED_TIMES}."
-        for p in cpu_ut_leaked
+        f"{p}: listed in {ESTIMATED_TIMES} but the path does not exist. "
+        f"Fix: update or remove the entry in {ESTIMATED_TIMES}."
+        for p in stale_et
     ),
     *(f"runner_mapping in {TEST_CONFIG}: {err}. Fix: update the pattern in {TEST_CONFIG}." for err in rm_errors),
     *(f"partition in {TEST_CONFIG}: {err}. Fix: update the partition key in {TEST_CONFIG}." for err in part_errors),

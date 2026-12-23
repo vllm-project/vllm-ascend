@@ -293,7 +293,11 @@ run_pytest_batch() {
     set +e
     if [ "${npu_type}" = "cpu" ]; then
       # -rs: quiet mode otherwise hides which tests were skipped and why.
-      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -q -rs --color=yes "${batch_targets[@]}"
+      # --junitxml records the duration of every test case, which is the only
+      # per-file timing the CPU branch produces (the batch entry written below
+      # covers the whole partition). The report lands in the log directory, so
+      # the "Upload selected test logs" step collects it with no extra config.
+      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -q -rs --color=yes --junitxml="${pytest_log_dir}/${test_index}-cpu-ut-junit.xml" "${batch_targets[@]}"
     else
       run_logged_command "${log_file}" pytest -sv --color=yes "${batch_targets[@]}"
     fi

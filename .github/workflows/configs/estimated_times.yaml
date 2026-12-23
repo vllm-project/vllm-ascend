@@ -1,14 +1,24 @@
 # Per-file estimated execution time in seconds.
 # Used for load-balanced partitioning by select_tests.py.
 # Updated periodically by the schedule_e2e_test workflow.
-# Unlisted tests default to 600s (10 minutes). File-level only:
-# bucketing and precision testing both work on files, so
-# ``::nodeid`` (method-level) entries are not supported.
+# File-level only: bucketing and precision testing both work on
+# files, so ``::nodeid`` (method-level) entries are not supported.
+#
+# The mapping below is split into two blocks:
+#   ST  -- NPU-backed tests (``tests/e2e/``). Every file is listed; a file
+#          added before the next refresh falls back to 600s.
+#   UT  -- CPU tests (``tests/ut/``). Listed only when they are heavy
+#          outliers: the default for unlisted files is 2s, and a file is
+#          written only when its measured median exceeds 4s. Entries that
+#          drop to/below 4s are removed on the next refresh.
 #
 # Kept separate from test_config.yaml so estimated-time-only PRs
 # do not trigger the full CI suite.
 
 estimated_times:
+  # ------------------------------------------------------------------
+  # ST: NPU-backed tests (``tests/e2e/``) - every file is listed.
+  # ------------------------------------------------------------------
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_glm5next_adaptive_graph.py: 60
@@ -84,7 +94,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_cpu_offloading.py: 250
   tests/e2e/pull_request/one_card/test_ec_cpu_offload.py: 280
   tests/e2e/pull_request/one_card/test_cpu_weight_offload.py: 600
-  tests/e2e/pull_request/one_card/test_decoder_replay.py: 60
   tests/e2e/pull_request/one_card/test_routing_ids_graph_refresh.py: 40
   tests/e2e/pull_request/one_card/test_fla_lazy_imports.py: 100
   tests/e2e/pull_request/one_card/test_gdn_block_packed_states.py: 90
@@ -94,7 +103,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_trace_replay.py: 30
   tests/e2e/pull_request/one_card/test_guided_decoding.py: 270
   tests/e2e/pull_request/one_card/test_minicpm.py: 210
-  tests/e2e/pull_request/one_card/test_minimax_m3_sparse_attn.py: 440
   tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py: 170
   tests/e2e/pull_request/one_card/test_multi_instance.py: 180
   tests/e2e/pull_request/one_card/test_multistream_overlap_shared_expert.py: 270
@@ -166,7 +174,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_hccl.py: 650
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_qwen_hccl.py: 900
-  # Collection only while the module-level DeepSeek HCCL skip remains in place.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_deepseek_hccl.py: 20
   tests/e2e/pull_request/two_card/test_xlite.py: 840
   tests/e2e/pull_request/two_card/_310p/test_dense_model_310p.py: 230
@@ -176,7 +183,6 @@ estimated_times:
   tests/e2e/pull_request/four_card/_310p/test_moe_model_310p.py: 400
   tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py: 1410
   tests/e2e/pull_request/four_card/context_parallel/test_deepseek_v4.py: 810
-  tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
   tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py: 1630
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen35_pp_mtp.py: 340
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py: 990
@@ -194,7 +200,6 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_deepseek_v4.py: 930
   tests/e2e/pull_request/four_card/test_pipeline_parallel.py: 320
   tests/e2e/pull_request/four_card/test_qwen3_5.py: 450
-  tests/e2e/pull_request/four_card/lora/test_qwen35_27b_multi_lora_mtp_eager.py: 1200
   tests/e2e/pull_request/four_card/test_qwen3_next.py: 390
   tests/e2e/pull_request/four_card/test_qwen3_next_w8a8.py: 240
   tests/e2e/pull_request/four_card/test_graph_mode.py: 480
@@ -210,7 +215,6 @@ estimated_times:
   tests/e2e/pull_request/four_card/model_runner_v2/test_kimi_k3.py: 820
   tests/e2e/pull_request/four_card/test_glm5_3_flash.py: 990
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py: 430
-  # Two independent PD server starts, including graph capture.
   tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py: 900
   tests/e2e/pull_request/one_card/test_attention_v1_precision.py: 200
   tests/e2e/pull_request/one_card/test_mla_precision.py: 130
@@ -219,7 +223,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_gdn_layerwise_kv.py: 70
   tests/e2e/pull_request/two_card/test_activation.py: 40
   tests/e2e/pull_request/two_card/test_eplb_placement_export.py: 50
-  tests/e2e/pull_request/two_card/test_kimi_kda_fused_norm_gate.py: 80
   tests/e2e/pull_request/one_card/test_linear_quantization.py: 50
   tests/e2e/pull_request/one_card/test_gumbel_sampling.py: 200
   tests/e2e/pull_request/one_card/test_thinking_budget.py: 60
@@ -266,3 +269,76 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/two_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/four_card/fault_tolerance/test_fault_tolerance_e2e.py: 900
+
+  # ------------------------------------------------------------------
+  # UT: CPU tests (``tests/ut/``) — files with measured time > 4s are
+  # listed explicitly; faster files use the 2s default in select_tests.py.
+  # ------------------------------------------------------------------
+  tests/ut/core/test_mamba_split_scheduler.py: 60
+  tests/ut/config/test_ascend_config.py: 50
+  tests/ut/attention/test_flashmla_prolog_v3_cpu.py: 30
+  tests/ut/distributed/ascend_store/test_mooncake_dcp.py: 10
+  tests/ut/attention/test_dsa_v41_cp.py: 10
+  tests/ut/attention/test_sfa_v1.py: 10
+  tests/ut/distributed/ascend_store/test_pool_scheduler.py: 10
+  tests/ut/distributed/kv_transfer/kv_p2p/mooncake_sfa/test_dsa_pd_mooncake_bank_preparation.py: 30
+  tests/ut/core/test_dyntra_lb_scheduler.py: 20
+  tests/ut/distributed/ascend_store/test_request_lifecycle.py: 170
+  tests/ut/distributed/kv_transfer/kv_p2p/test_mooncake_dcp_layout_cpu.py: 70
+  tests/ut/attention/test_mla_layerwise_load_cpu.py: 30
+  tests/ut/distributed/expert_transfer/test_graph.py: 40
+  tests/ut/distributed/kv_transfer/kv_pool/kv_offload/native/test_shared_mmap_pinning.py: 20
+  tests/ut/model_executor/warmup/test_kernel_warmup.py: 10
+  tests/ut/distributed/kv_transfer/kv_p2p/mooncake_sfa/test_dsa_pd_mooncake_registry.py: 10
+  tests/ut/core/test_scheduler_connector_block_state.py: 20
+  tests/ut/model_loader/rfork/test_restored_lifecycle.py: 40
+  tests/ut/models/minimax_m3/test_msa_m3.py: 20
+  tests/ut/distributed/expert_transfer/test_prefill_resident.py: 10
+  tests/ut/models/test_engram_local_vmm_lifecycle.py: 40
+  tests/ut/examples/disaggregated_prefill_v1/test_load_balance_proxy_layerwise_server.py: 100
+  tests/ut/models/test_kimi_k3_pp_sp.py: 100
+  tests/ut/ops/test_gdn_layerwise_kv.py: 50
+  tests/ut/ops/test_qsa_model_dispatch.py: 10
+  tests/ut/ops/test_triton_layout.py: 50
+  tests/ut/quantization/methods/w8a8/test_fp8_block.py: 10
+  tests/ut/lora/test_lora.py: 310
+  tests/ut/attention/test_mla_v1.py: 30
+  tests/ut/attention/test_minimax_fa3.py: 20
+  tests/ut/core/test_decoder_append_prefill_scheduler.py: 30
+  tests/ut/attention/test_flashmla_dcp.py: 30
+  tests/ut/attention/test_sfa_nope_prolog_cpu.py: 30
+  tests/ut/distributed/ascend_store/test_pool_worker.py: 20
+  tests/ut/core/test_hisparse_admission.py: 10
+  tests/ut/distributed/kv_transfer/kv_p2p/mooncake/test_push_scheduler.py: 10
+  tests/ut/core/test_scheduler_encoder_inputs.py: 60
+  tests/ut/models/qwen4_exp/test_qsa_dcp.py: 70
+  tests/ut/attention/test_step5_fa3.py: 20
+  tests/ut/model_loader/rfork/test_rfork_loader.py: 40
+  tests/ut/distributed/kv_transfer/kv_p2p/mooncake/test_push_worker.py: 10
+  tests/ut/models/test_deepseek_v41_replay_distributed.py: 80
+  tests/ut/models/test_engram_shared_pool.py: 40
+  tests/ut/examples/disaggregated_prefill_v1/test_decoder_append_prefill_proxy.py: 20
+  tests/ut/model_loader/rfork/test_transfer_backend.py: 10
+  tests/ut/model_executor/test_routed_experts_capture.py: 60
+  tests/ut/models/test_hy_v4_flash_flashmla.py: 10
+  tests/ut/examples/disaggregated_prefill_v1/test_load_balance_proxy_layerwise_server_example.py: 30
+  tests/ut/ops/fused_moe/test_deepgemm_mega_moe.py: 10
+  tests/ut/ops/test_fused_gdn_prepare.py: 10
+  tests/ut/ops/test_hc_combine_rowpair_cpu.py: 30
+  tests/ut/patch/worker/test_patch_dspark_eplb.py: 60
+  tests/ut/examples/disaggregated_prefill_v1/test_load_balance_proxy_server.py: 110
+  tests/ut/platform/test_platform.py: 20
+  tests/ut/patch/platform/test_patch_balance_schedule.py: 10
+  tests/ut/spec_decode/test_speculators_vwn_eagle3.py: 10
+  tests/ut/worker/test_paired_sfa_kv_cache.py: 10
+  tests/ut/worker/test_spec_pp_cpu_counts.py: 20
+  tests/ut/worker/v2/test_speculator.py: 10
+  tests/ut/spec_decode/test_dflash_model_loading.py: 50
+  tests/ut/attention/test_cache_store.py: 10
+  tests/ut/core/test_recompute_scheduler.py: 10
+  tests/ut/distributed/ascend_store/test_mooncake_offload.py: 10
+  tests/ut/distributed/test_similarity_index.py: 190
+  tests/ut/models/test_deepseek_v41_hyper_connection.py: 10
+  tests/ut/models/test_deepseek_v4_dspark_eplb.py: 10
+  tests/ut/models/test_kimi_projection_compile_cpu.py: 10
+  tests/ut/models/test_mistral_large4.py: 50

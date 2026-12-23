@@ -177,14 +177,25 @@ jobs:
           # silently ignores run-id and only looks in its own run.
           github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: coverage-report*
-          merge-multiple: true
+          # Keep per-artifact directories: the merged report is preferred, the
+          # per-partition reports remain as fallback for older runs that did
+          # not upload coverage-report-merged.
+          merge-multiple: false
           run-id: ${{ steps.resolve-run.outputs.run_id }}
           path: ./coverage-report
 
       - name: Locate coverage comment
         if: ${{ steps.resolve-run.outputs.run_id != '' }}
         run: |
-          f=$(find ./coverage-report -type f -name coverage_comment.md | head -1)
+          # Prefer the merged per-version report produced by the
+          # coverage-summary job in _selected_tests.yaml; fall back to any
+          # single partition's report from runs without the merged artifact.
+          f=""
+          if [ -f ./coverage-report/coverage-report-merged/coverage_comment.md ]; then
+            f=./coverage-report/coverage-report-merged/coverage_comment.md
+          else
+            f=$(find ./coverage-report -type f -name coverage_comment.md | head -1)
+          fi
           if [ -z "$f" ]; then
             echo "::warning::coverage_comment.md not found in downloaded artifacts"
             exit 0

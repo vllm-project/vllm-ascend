@@ -133,6 +133,14 @@ _OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 # configured count is 1, so scheduling does not split these files. The run
 # script places one pytest process on each card of that runner.
 _OPS_ESTIMATED_SECONDS = 45.0
+# Default per-file estimate for ST files (``tests/e2e/``) without an entry in
+# estimated_times.yaml. Every ST file is expected to be listed, so this only
+# guards files selected before a refresh adds them.
+_ST_DEFAULT_ESTIMATED_SECONDS = 600.0
+# Default per-file estimate for CPU UT files (``tests/ut/``) without an entry.
+# Files whose measured time exceeds 4s are listed explicitly in
+# ``estimated_times.yaml``; everything faster falls back to this default.
+_CPU_UT_DEFAULT_ESTIMATED_SECONDS = 2.0
 
 # Populated by _load_runner_mapping(). Ordered list of
 # (regex, {variant: logical partition key}).
@@ -408,9 +416,11 @@ def _dedup_groups(groups: dict[PartitionKey, list[str]]) -> None:
 def _load_estimated_times(path: Path) -> dict[str, float]:
     """Load per-file estimated times from ``estimated_times.yaml``.
 
-    Tests not listed default to 600s when used by _partition_tests.
-    A missing file is treated as an empty mapping so unit tests that
-    pass a temporary ``--config`` without a sibling times file still work.
+    Tests not listed fall back to _ST_DEFAULT_ESTIMATED_SECONDS for ST files
+    and _CPU_UT_DEFAULT_ESTIMATED_SECONDS for CPU UT files when used by
+    _partition_tests. A missing file is treated as an empty mapping so unit
+    tests that pass a temporary ``--config`` without a sibling times file
+    still work.
     """
     if not path.is_file():
         return {}
@@ -577,13 +587,14 @@ def _apply_runner_label_override(
 def _lookup_estimated_time(
     test_name: str,
     estimated_times: dict[str, float],
-    default: float = 600.0,
+    default: float = _ST_DEFAULT_ESTIMATED_SECONDS,
 ) -> float:
     """Look up the estimated time for *test_name*, falling back to defaults.
 
     Strip any ``::nodeid`` suffix and look up the file-level estimate first.
     If no estimate exists, use the shorter operator fallback for files under
-    ``two_card/ops`` and *default* for all other files.
+    ``two_card/ops``, the CPU UT default for ``tests/ut`` files, and *default*
+    (the ST fallback) for everything else.
     """
     base = _pytest_node_file_path(test_name)
     val = estimated_times.get(base)
@@ -591,6 +602,8 @@ def _lookup_estimated_time(
         return val
     if _as_posix_path(base).startswith(_OPS_TEST_PREFIX):
         return _OPS_ESTIMATED_SECONDS
+    if _is_ut_path(_as_posix_path(base)):
+        return _CPU_UT_DEFAULT_ESTIMATED_SECONDS
     return default
 
 
