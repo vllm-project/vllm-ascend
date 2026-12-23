@@ -204,6 +204,8 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4"
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -240,6 +242,8 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp"
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host 0.0.0.0 \
       --port 8000 \
       --data-parallel-size 1 \
@@ -318,6 +322,8 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     # Ensure the model path matches the directory recorded during download
     MODEL_PATH="<LOCAL_MODEL_PATH>"
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host 0.0.0.0 \
       --port 8000 \
       --data-parallel-size 1 \
@@ -348,6 +354,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--max-num-batched-tokens` is the maximum number of tokens processed in one scheduler step. A larger value can improve prefill efficiency but consumes more activation memory.
 - `--gpu-memory-utilization` controls how much HBM vLLM can use to calculate KV cache capacity. A higher value increases KV cache size but can trigger OOM if runtime memory is higher than the profile run.
 - `--enable-prefix-caching` enables prefix caching. For Qwen3.5, short prefixes may not be cached when the hybrid KV cache manager adjusts the block size to a large value.
+- `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses. All launch commands in this guide include both options.
 - `--quantization ascend` enables Ascend quantization for the quantized weights used above. Remove this option when deploying the BF16 model.
 - `--speculative-config` enables Qwen3.5 MTP speculative decoding. Reduce `num_speculative_tokens` or remove this option if the workload is sensitive to first-token latency or if MTP is unstable in your environment.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
@@ -379,6 +386,8 @@ export GLOO_SOCKET_IFNAME=$nic_name
 
 # Ensure the model path matches the directory recorded during download
 vllm serve Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host 0.0.0.0 \
   --port 8000 \
   --data-parallel-size 2 \
@@ -427,6 +436,8 @@ node0_ip="xxxx"
 
 # Ensure the model path matches the directory recorded during download
 vllm serve Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host 0.0.0.0 \
   --port 8000 \
   --headless \
@@ -533,6 +544,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 1 \
@@ -640,6 +653,8 @@ export ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 2 \
@@ -823,6 +838,8 @@ export VLLM_USE_RUST_FRONTEND=0
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 1 \
@@ -946,6 +963,8 @@ export VLLM_USE_RUST_FRONTEND=0
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 8 \
@@ -1098,6 +1117,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 1 \
@@ -1207,6 +1228,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 4 \
@@ -1416,6 +1439,8 @@ for p, vs in matched.items():
 print(':'.join(v[0] for v in matched.values()))")
 echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30050 \
   --data-parallel-size 1 \
@@ -1532,6 +1557,8 @@ print(':'.join(v[0] for v in matched.values()))")
 echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 
 vllm serve "${MODEL_PATH}" \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
   --host "${local_ip}" \
   --port 30060 \
   --data-parallel-size 4 \
@@ -1762,6 +1789,8 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host "${local_ip}" \
       --port 30060 \
       --data-parallel-size 1 \
@@ -1869,6 +1898,8 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
     vllm serve "${MODEL_PATH}" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_coder \
       --host "${local_ip}" \
       --port 30050 \
       --data-parallel-size 4 \
@@ -2242,7 +2273,7 @@ Expected result: the HTTP status is 200 and the JSON response contains nonempty,
 
 ### 6.1 Function Calling
 
-To enable tool calling, append the following options to the `vllm serve` command. For PD deployment, add them to both the Prefill and Decode commands and restart both services.
+Every launch command in this guide includes `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder`, including both the Prefill and Decode commands in PD deployments. Add `--reasoning-parser qwen3` as well if you want to separate reasoning from the final answer.
 
 ```bash
 --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3
