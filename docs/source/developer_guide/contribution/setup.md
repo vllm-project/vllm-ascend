@@ -153,21 +153,34 @@ cd /vllm-workspace/vllm-ascend/
 python3 -m pip install -r requirements-dev.txt
 ```
 
-??? note "Mirrors that speed up downloads in mainland China"
+??? note "Retry a failed pip download or use a mirror in mainland China"
 
-    The following mirrors are optional.
+    If a PyPI mirror returns HTTP 403 or stalls while downloading a wheel, retry with a different index for this command only. For example, if you can reach PyPI:
 
     ```bash
-    # APT and PyPI inside the container.
-    sed -i 's|ports.ubuntu.com|mirrors.huaweicloud.com|g' /etc/apt/sources.list
-    pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
-
-    # PyTorch CPU wheels and the Ascend PyPI repository, for a TorchNPU development build or an x86 machine.
-    export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cpu/ https://repo.huaweicloud.com/ascend/repos/pypi"
-
-    # PyPI mirror for the NPU images.
-    pip config set global.index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
+    python3 -m pip install -r requirements-dev.txt \
+        --index-url https://pypi.org/simple \
+        --extra-index-url https://download.pytorch.org/whl/cpu/ \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
     ```
+
+    Keep the extra indexes for CPU and Ascend wheels. To use a mirror, replace `https://pypi.org/simple` with one of the following URLs:
+
+    - Huawei Cloud: `https://mirrors.huaweicloud.com/repository/pypi/simple/`
+    - Alibaba Cloud: `https://mirrors.aliyun.com/pypi/simple/`
+    - Tsinghua University: `https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple`
+
+    ```bash
+    # Optional APT mirror inside the Ubuntu container.
+    sed -i 's|ports.ubuntu.com|mirrors.huaweicloud.com|g' /etc/apt/sources.list
+    ```
+
+??? note "Triton downloads in nightly NPU images"
+
+    Before removing any packages, run `python3 -m pip show triton-ascend triton` and compare the Triton Ascend version with `requirements.txt` in your checkout. If it matches and Triton works, leave both packages installed. Uninstalling them can force pip to download the large Triton wheel again.
+
+    If reinstalling community Triton overwrote Triton Ascend files, follow the [installation guide](../../getting_started/installation.md#installation-software-environment) to reinstall both packages with the version pinned by your checkout. Avoid `--no-deps` on a clean install because it skips required dependencies.
 
 Go to [Write and run tests](./testing.md) for the test commands.
 
