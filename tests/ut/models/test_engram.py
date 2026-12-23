@@ -792,24 +792,36 @@ def _update_active(monkeypatch) -> None:
 def test_host_offloaded_engram_skips_layerwise_reload(monkeypatch):
     from vllm.model_executor.model_loader.reload import layerwise
 
-    from vllm_ascend.patch.worker import patch_offload_reload  # noqa: F401
+    from vllm_ascend.distributed.weight_transfer import reload
 
     table = _loader_embedding()
     table._skip_layerwise_reload = True
     weight = table.weight
     weight.weight_loader = table._weight_loader
-    layerwise.record_metadata_for_reloading(table)
-    layerwise.initialize_layerwise_reload(table)
+    model = torch.nn.Module()
+    model.table = table
+    model.linear = torch.nn.Linear(2, 2, bias=False)
+    linear_weight = model.linear.weight
+    layerwise.record_metadata_for_reloading(model)
+    table.process_weights_after_loading()
+    assert layerwise.get_layerwise_info(table).restore_metadata == ({}, {})
+    monkeypatch.setattr(reload, "direct_reload_enabled", lambda: False)
+    view = reload.layerwise_reload_model(model)
+    layerwise.initialize_layerwise_reload(view)
 
+    assert model.linear.weight.device.type == "meta"
     assert table.weight is weight
     assert table.weight.device.type == "cpu"
     assert table.weight.weight_loader == table._weight_loader
     _update_active(monkeypatch)
     payload = _loader_payload()
     table.weight.weight_loader(table.weight, payload)
-    layerwise.finalize_layerwise_processing(table, None)
+    layerwise.finalize_layerwise_processing(view, None)
+    assert model.linear.weight is linear_weight
     assert table.weight is weight
     torch.testing.assert_close(table.weight, _loader_slice(payload))
+    monkeypatch.setattr(reload, "direct_reload_enabled", lambda: True)
+    assert reload.layerwise_reload_model(model) is model
 
 
 def test_weight_loader_installs_the_transferred_rows(monkeypatch):
