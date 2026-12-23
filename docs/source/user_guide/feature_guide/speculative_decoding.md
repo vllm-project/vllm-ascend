@@ -969,9 +969,16 @@ with exactly two children, `MooncakeConnectorV2` for P/D transfer and
 `AscendStoreConnector` with `backend="memcache"` for pooling. Give both children
 the same role as their parent (`kv_producer` on Prefill, `kv_consumer` on Decode).
 
-Keep the default synchronous, whole-block transfers. Leave `store_tp_size` unset
-and keep `use_layerwise`, `load_async` and `save_decode_cache` disabled.
-Only Prefill looks up and saves prefixes. Leave `enable_lookup` at its role default.
+Enable prefix caching on Prefill and Decode. Only Prefill queries and writes
+the pool. Decode receives committed state directly from Prefill via Mooncake.
+Disabling prefix caching on Decode requires separate support for a
+capacity-only AscendStore consumer.
+
+Use synchronous loads and leave `store_tp_size` unset. Keep `enable_lookup` at
+its role default and `save_decode_cache` disabled. For layerwise pooling, set
+`use_layerwise=true` only on the Prefill AscendStore child. Keep it disabled
+on Decode and on both Mooncake children.
+
 For GDN layers, the pool stores the convolution state and checkpoint.
 Replay records stay local. To verify an external hit, repeat a prefix after
 evicting it locally and check the [MemCache backend](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)

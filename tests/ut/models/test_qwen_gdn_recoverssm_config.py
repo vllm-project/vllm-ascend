@@ -165,6 +165,7 @@ def test_qwen4_memcache_pd_requires_prefill_only_pooling(role, architecture, mod
     from vllm.config import KVTransferConfig
 
     config = make_config()
+    config.cache_config.enable_prefix_caching = True
     config.model_config.hf_config = NS(architectures=[architecture])
     config.model_config.hf_text_config.model_type = model_type
     children = [
@@ -179,9 +180,16 @@ def test_qwen4_memcache_pd_requires_prefill_only_pooling(role, architecture, mod
     validate(config)
 
     store = transfer.kv_connector_extra_config["connectors"][1]
+    config.cache_config.enable_prefix_caching = False
     if role == "kv_producer":
+        with pytest.raises(ValueError, match="prefix caching"):
+            validate(config)
+        config.cache_config.enable_prefix_caching = True
+        store["kv_connector_extra_config"]["use_layerwise"] = True
+        validate(config)
         store["kv_connector_extra_config"]["backend"] = "mooncake"
     else:
+        validate(config)  # Decode contributes storage without local or external prefix lookup.
         store["kv_connector_extra_config"]["save_decode_cache"] = True
     with pytest.raises(ValueError, match="MemCache"):
         validate(config)

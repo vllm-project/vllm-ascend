@@ -65,6 +65,7 @@ def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
 def _validate_qwen4_memcache_pd(transfer: "KVTransferConfig") -> None:
     """Only Prefill reads and writes the pool. Decode receives committed state via Mooncake."""
     role = transfer.kv_role
+    is_prefill = role == "kv_producer"
     children = transfer.kv_connector_extra_config.get("connectors")
     required = {"MooncakeConnectorV2", "AscendStoreConnector"}
     if transfer.kv_connector_module_path or role not in ("kv_producer", "kv_consumer"):
@@ -82,12 +83,13 @@ def _validate_qwen4_memcache_pd(transfer: "KVTransferConfig") -> None:
                 "Qwen4 RecoverSSM MemCache PD requires one MooncakeConnectorV2 and one AscendStoreConnector"
             )
         extra = child.get("kv_connector_extra_config", {})
-        if not isinstance(extra, dict) or extra.get("use_layerwise", False):
-            raise ValueError("Qwen4 RecoverSSM MemCache PD requires whole-block transfers on both connectors")
+        if not isinstance(extra, dict):
+            raise ValueError("Qwen4 RecoverSSM MemCache PD requires connector options to be dictionaries")
+        if extra.get("use_layerwise", False) and not (is_prefill and name == "AscendStoreConnector"):
+            raise ValueError("Qwen4 RecoverSSM MemCache PD supports layerwise transfers only for Prefill storage")
         options[name] = extra
 
     store = options["AscendStoreConnector"]
-    is_prefill = role == "kv_producer"
     if store.get("backend") != "memcache" or "store_tp_size" in store or store.get("load_async", False):
         raise ValueError("Qwen4 RecoverSSM requires synchronous MemCache pooling without store_tp_size")
     if store.get("save_decode_cache", False) or store.get("enable_lookup", is_prefill) is not is_prefill:
@@ -120,6 +122,8 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
         raise ValueError("Qwen GDN RecoverSSM requires PP=PCP=DCP=1")
     transfer = config.kv_transfer_config
     if transfer is not None and transfer.kv_connector == "MultiConnector" and is_qwen4_exp_gdn_model(config):
+        if transfer.kv_role == "kv_producer" and not cache.enable_prefix_caching:
+            raise ValueError("Qwen4 RecoverSSM MemCache PD requires prefix caching on Prefill")
         _validate_qwen4_memcache_pd(transfer)
     elif transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
         raise ValueError("Qwen GDN RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")

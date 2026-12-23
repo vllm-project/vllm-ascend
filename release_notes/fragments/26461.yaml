@@ -6,4 +6,6 @@ entries:
       prefix pooling on Prefill and Mooncake P/D transfer. Enable
       `--use-replayssm` on both roles, combine `MooncakeConnectorV2` and
       `AscendStoreConnector` with `backend=memcache` under `MultiConnector`,
-      and keep PP, PCP and DCP at 1.
+      and keep PP, PCP and DCP at 1. Prefill supports layerwise storage.
+      The MTP compressed index now uses the block size selected by the
+      cache planner.
