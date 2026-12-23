@@ -128,8 +128,6 @@
     | [Qwen4-35B-A3B](../../tutorials/models/Qwen4-35B-A3B.md) | 🔵 | 950DT Products | ❌ | ✅ | ❌ | ❌ | ✅ | 🟡 | 🟡 | ❌ | ❌ | ✅ | 🟡 | 🟡 | ✅ | / | ❌ | 🟡 | 🟡 | 🟡 | 3 | ❌ | ❌ | ❌ | 🟡 | 🟡 | ❌ | ✅ | ✅ | 🟡 | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡 | ❌ | ❌ | ❌ | ❌ |
     | [Step-5-Preview](../../tutorials/models/Step-5-Preview.md) | ✅ | 950DT Products | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | 🟡 | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ❌ | 3 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 
-    **Hy4-Flash on 950DT:** The single-node service and the Decode role support DFly 5 (five draft tokens per step). Prefill-decode disaggregation remains experimental (🔵). See Section 2 of the [Hy4-Flash tutorial](../../tutorials/models/HY4-Flash.md) for feature combinations.
-
 === "A2/A3"
 
     !!! note
