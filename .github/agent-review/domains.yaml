@@ -69,6 +69,23 @@ domains:
       - "vllm_ascend/_310p/**"
       - "vllm_ascend/attention/**"
       - "vllm_ascend/compilation/**"
+  - name: kv-cache
+    description: KV cache specs, allocation and layout contracts, transfer connectors, and backing-memory tests
+    paths:
+      - "vllm_ascend/core/kv_cache_*.py"
+      - "vllm_ascend/core/single_type_kv_cache_manager.py"
+      - "vllm_ascend/worker/v2/kv_connector.py"
+      - "vllm_ascend/distributed/kv_transfer/**"
+      - "vllm_ascend/models/*/cache_config.py"
+      - "vllm_ascend/models/*/kv_cache.py"
+      - "vllm_ascend/patch/*/*kv_cache*.py"
+      - "tests/ut/core/test_*kv_cache*.py"
+      - "tests/ut/distributed/kv_transfer/**"
+      - "tests/ut/distributed/ascend_store/**"
+      - "tests/ut/models/test_*kv_cache*.py"
+      - "tests/ut/patch/*/*kv_cache*.py"
+      - "tests/ut/worker/test_*kv_cache*.py"
+      - "tests/ut/worker/test_*kv_connector*.py"
   - name: speculative-decoding
     description: draft dispatch, target verification, and speculative state and parallelism
     paths:
