@@ -1,0 +1,9 @@
+pr: 27938
+entries:
+  - category: performance
+    hardware: [A5]
+    text: >-
+      FP8 NoPE sparse attention prefill on Ascend 950 can now accumulate two
+      KV tiles before writing back the result. In single-card operator tests
+      with BF16 queries and a top-k capacity of 2,051, latency fell by
+      0.3–0.4% for 16 heads and rose by 0.2–0.9% for 32 and 64 heads.
