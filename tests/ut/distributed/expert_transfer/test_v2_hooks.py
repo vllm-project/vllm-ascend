@@ -22,6 +22,7 @@ from vllm_ascend.ops.fused_moe import routed_experts
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +58,10 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
 
         def execute_model(self, scheduler_output, **kwargs):
             self.gather_batch_req_state(scheduler_output, kwargs["dummy_run"])
+            if vllm_version_is("0.35.0"):
+                assert "num_dummy_reqs" not in kwargs
+            else:
+                assert "num_dummy_reqs" in kwargs
             events.append(("parent_execute", kwargs["dummy_run"], kwargs["is_profile"]))
             return "result"
 
@@ -101,7 +106,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "nullcontext": nullcontext,
             "lmhead_tp_enable": lambda: False,
             "is_pd_decode_recompute_scheduler_enabled": lambda _vc: False,
-            "vllm_version_is": lambda version: version == "0.35.0",
+            "vllm_version_is": vllm_version_is,
         },
     )
     runner = runner_class()

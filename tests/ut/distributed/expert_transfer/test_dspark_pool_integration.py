@@ -17,6 +17,7 @@ from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExp
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as router_module
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("enabled", [False, "false", "true"])
@@ -333,6 +334,10 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
 
         def execute_model(self, scheduler_output, **kwargs):
             self.gather_batch_req_state(scheduler_output, kwargs["dummy_run"])
+            if vllm_version_is("0.35.0"):
+                assert "num_dummy_reqs" not in kwargs
+            else:
+                assert "num_dummy_reqs" in kwargs
             assert not pool.active
             raise RuntimeError("parent failure after reset")
 
@@ -350,7 +355,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             # This isolated runner owns no delayed-D2H buffers.
             "d2h_retire": lambda *args: None,
-            "vllm_version_is": lambda version: version == "0.35.0",
+            "vllm_version_is": vllm_version_is,
         },
     )
     runner = runner_class()
