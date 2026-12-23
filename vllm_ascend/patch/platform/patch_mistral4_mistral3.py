@@ -34,8 +34,7 @@ have to be installed with the platform patches rather than with the worker
 patches.
 """
 
-import re
-
+import regex as re
 import vllm.model_executor.models.mistral3 as mistral3
 from mistral_common.tokens.tokenizers.tekken import SpecialTokenPolicy
 from transformers.models.pixtral import PixtralProcessor
