@@ -148,8 +148,9 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
 
+    @patch("vllm_ascend.ops.qwen_mxfp4.torch_npu.npu_dynamic_mx_quant")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
-    def test_qwen_c4_reuses_dispatch_scales(self, mock_config):
+    def test_qwen_c4_empty_expert_skips_quantization_and_reuses_scales(self, mock_config, quantize):
         mock_config.return_value = create_mock_vllm_config()
         scheme = Qwen4ModelSlimMXFP4MoE()
         self.assertFalse(scheme.supports_fused_activation(MoEActivation.SILU))
@@ -157,6 +158,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         empty = torch.empty(0, self.hidden_size, dtype=torch.bfloat16)
         packed, scales = scheme._quant_hidden_states(empty)
         dispatched, dispatch_scales = scheme._quant_hidden_states(packed, scales)
+        quantize.assert_not_called()
         self.assertIs(dispatched, packed)
         self.assertIs(dispatch_scales, scales)
 
