@@ -10,6 +10,7 @@ also runs well below DMA bandwidth, so this module hands every row pair to one
 C++ batch memcpy instead.
 """
 
+import functools
 from collections.abc import Sequence
 from typing import Any
 
@@ -19,8 +20,14 @@ import torch
 _D2D = 2
 
 
+@functools.cache
 def _batch_memcpy_op() -> Any:
-    """Return the D2D batch memcpy op, or None when the extension is absent."""
+    """Return the D2D batch memcpy op, or None when the extension is absent.
+
+    Resolved on first use rather than at import: ``vllm_ascend_C`` is loaded
+    lazily by ``enable_custom_op()``, so an import-time lookup would cache
+    ``None`` and silently disable the batch path.
+    """
     try:
         return torch.ops._C_ascend.swap_blocks_batch
     except AttributeError:
@@ -111,10 +118,13 @@ def copy_rows_swap_blocks(
     swap_blocks_batch = _batch_memcpy_op()
     if swap_blocks_batch is None:
         return False
+    # Pointer and size tables must live on the host: the C++ batch memcpy
+    # reads them from the CPU, so never let an ambient default device move
+    # them onto the accelerator.
     swap_blocks_batch(
-        torch.tensor(src_ptrs, dtype=torch.int64),
-        torch.tensor(dst_ptrs, dtype=torch.int64),
-        torch.tensor(sizes, dtype=torch.int64),
+        torch.tensor(src_ptrs, dtype=torch.int64, device="cpu"),
+        torch.tensor(dst_ptrs, dtype=torch.int64, device="cpu"),
+        torch.tensor(sizes, dtype=torch.int64, device="cpu"),
         _D2D,
     )
     return True

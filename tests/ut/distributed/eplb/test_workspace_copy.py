@@ -61,6 +61,16 @@ class CopyRowsSwapBlocksTest(unittest.TestCase):
         # Each row is eight float32.
         self.assertEqual(sizes.tolist(), [32, 32, 32, 32])
 
+    def test_metadata_tensors_stay_on_cpu_under_a_default_device(self):
+        dst, src = _views(1, 2)
+
+        # An ambient default device must not leak into the host-side tables.
+        with torch.device("meta"):
+            self.assertTrue(self._copy(dst, src, [0], [1]))
+
+        for metadata in self.op.call_args.args[:3]:
+            self.assertEqual(metadata.device.type, "cpu")
+
     def test_aliased_rows_are_skipped(self):
         dst, _ = _views(1, 3)
 
