@@ -1,0 +1,8 @@
+pr: 27002
+entries:
+  - category: feature
+    text: >-
+      Added support for `hisparse_config.auto_total_host_mem_gib` with prefix
+      caching on Ascend NPUs, validating and reconciling the auto-configured
+      `HiSparseConnector` and `OffloadingConnector` connectors under a single
+      host memory budget.
