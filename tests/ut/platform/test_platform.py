@@ -159,6 +159,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
 
     worker.model_runner.initialize_kv_cache.side_effect = check_interleave_at_cache_initialization
     worker.cache_config = config.cache_config
+    worker._kvpp_cache_allocation_plan = None
     cache_config = SimpleNamespace(needs_kv_cache_zeroing=False, hash_block_size=384, cache_hit_alignment_tokens=384)
     with patch.object(worker_module, "ensure_kv_transfer_initialized"):
         worker.initialize_from_config(cache_config)

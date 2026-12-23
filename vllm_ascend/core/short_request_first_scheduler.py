@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
 import time
 from collections.abc import Callable, Iterable, Iterator
-from typing import TYPE_CHECKING, cast
+from itertools import count
+from typing import TYPE_CHECKING, Literal, cast
 
 from vllm.logger import logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -32,6 +34,52 @@ from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
+
+
+class _SJFRequestQueue(RequestQueue):
+    """Order short prefills by token count at enqueue, then arrival and insertion order."""
+
+    def __init__(self) -> None:
+        self._heap: list[tuple[int, float, int, Request]] = []
+        self._sequence = count(1)
+
+    def add_request(self, request: Request) -> None:
+        heapq.heappush(self._heap, (request.num_tokens, request.arrival_time, next(self._sequence), request))
+
+    def prepend_request(self, request: Request) -> None:
+        # The scheduler collects skipped requests with appendleft. Restore
+        # their order on exact ties, keeping size and arrival ahead of it.
+        heapq.heappush(self._heap, (request.num_tokens, request.arrival_time, -next(self._sequence), request))
+
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
+        for request in requests:
+            self.prepend_request(request)
+
+    def peek_request(self) -> Request:
+        return self._heap[0][-1]
+
+    def pop_request(self) -> Request:
+        return heapq.heappop(self._heap)[-1]
+
+    def remove_request(self, request: Request) -> None:
+        before = len(self)
+        self.remove_requests([request])
+        if len(self) == before:
+            raise ValueError("Request not found in SJF queue")
+
+    def remove_requests(self, requests: Iterable[Request]) -> None:
+        removed = {r.request_id for r in requests}
+        self._heap = [entry for entry in self._heap if entry[-1].request_id not in removed]
+        heapq.heapify(self._heap)
+
+    def __bool__(self) -> bool:
+        return bool(self._heap)
+
+    def __len__(self) -> int:
+        return len(self._heap)
+
+    def __iter__(self) -> Iterator[Request]:
+        return (entry[-1] for entry in sorted(self._heap))
 
 
 class ShortRequestFirstRequestQueue(RequestQueue):
@@ -52,13 +100,15 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         threshold: int,
         long_max_wait_ms: float,
         immediate_predicate: Callable[[Request], bool] | None = None,
+        *,
+        short_queue_policy: Literal["fcfs", "sjf"] = "fcfs",
     ) -> None:
         self.policy = policy
         self.threshold = threshold
         self.long_max_wait_ms = long_max_wait_ms
         self.immediate_predicate = immediate_predicate
         self._immediate_queue = create_request_queue(policy)
-        self._short_queue = create_request_queue(policy)
+        self._short_queue = _SJFRequestQueue() if short_queue_policy == "sjf" else create_request_queue(policy)
         self._long_queue = create_request_queue(policy)
         self._long_enqueue_at: dict[str, float] = {}
         self._prepend_counters = {"immediate": 0, "short": 0, "long": 0}
@@ -340,6 +390,7 @@ def install_short_request_first_waiting_queue(
     *,
     threshold: int,
     long_max_wait_ms: float,
+    short_queue_policy: Literal["fcfs", "sjf"] = "fcfs",
 ) -> ShortRequestFirstRequestQueue:
     """Install the SRF queue on a newly constructed FCFS scheduler."""
     policy = scheduler.policy
@@ -357,7 +408,14 @@ def install_short_request_first_waiting_queue(
         threshold=threshold,
         long_max_wait_ms=long_max_wait_ms,
         immediate_predicate=is_recovery_request,
+        short_queue_policy=short_queue_policy,
     )
+    if short_queue_policy == "sjf" and getattr(scheduler, "cache_aware_window", 0) > 0:
+        scheduler.cache_aware_window = 0
+        logger.warning(
+            "Disabling cache-aware admission for ShortRequestFirst SJF because repeated reordering "
+            "can reset long request wait times. Prefix caching is unchanged."
+        )
     scheduler.waiting = queue
     logger.info(
         "ShortRequestFirst waiting queue installed: threshold=%d, long_max_wait_ms=%.3f",
@@ -381,4 +439,5 @@ class ShortRequestFirstAsyncScheduler(AsyncScheduler):
                 self,
                 threshold=short_request_first_config.threshold,
                 long_max_wait_ms=short_request_first_config.long_max_wait_ms,
+                short_queue_policy=short_request_first_config.short_queue_policy,
             )

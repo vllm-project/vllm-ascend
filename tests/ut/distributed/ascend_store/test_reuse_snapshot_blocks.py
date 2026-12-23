@@ -64,7 +64,6 @@ def worker():
     w._reused_layers_by_group = {0: {1}}
     w._snapshot_keys = {}
     w._is_layerwise_save_owner = lambda group: True
-    w._global_group_alloc_size = lambda group: 4096
     w._compute_reachable_load_masks = lambda request, cached: None
     w._make_layerwise_full_key = lambda group, key: "full:" + key
     w.layerwise_keys = SimpleNamespace(make_full_key=lambda group, key, *ranks: "full:" + key)
@@ -75,6 +74,7 @@ def worker():
     w._save_disabled = threading.Event()
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
+    w._data_plane.group_object_layout = lambda group: (4096, 0)
     reset(w)
     return w
 

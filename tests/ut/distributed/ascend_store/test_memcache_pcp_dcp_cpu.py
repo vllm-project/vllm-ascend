@@ -17,7 +17,6 @@ import unittest
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -82,7 +81,7 @@ def _load_production():
         nodes: list[ast.stmt] = [
             node for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
         ]
-        if class_name == "MemcacheBackend":
+        if class_name in {"MemcacheBackend", "GvaDataPlane"}:
             wrapper = ast.parse(f"class {class_name}: pass").body[0]
             assert isinstance(wrapper, ast.ClassDef)
             wrapper.body = nodes
@@ -103,8 +102,8 @@ def _load_production():
     load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
-    load("pool_worker.py", {"_global_group_alloc_size"}, "BaseKVPoolWorker")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
+    load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
     load(
         "layerwise/pool_worker.py",
         {
@@ -213,7 +212,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     group_num_layers={0: 1},
                     token_database=database,
                 )
-                worker._global_group_alloc_size = partial(self.production["_global_group_alloc_size"], worker)
+                worker._data_plane = self.production["GvaDataPlane"](worker)
                 builder = self.production["_build_group_layer_builders"](worker)[0]
                 self.assertEqual(builder.page_size_bytes, shard_bytes)
                 key = keys.make_full_key(0, "hash", 0, stage, rank, rank)

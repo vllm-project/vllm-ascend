@@ -1,3 +1,4 @@
+import sys
 from importlib.util import find_spec as real_find_spec
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -52,6 +53,12 @@ class TestGraphFusionPassManagerConfig(TestBase):
         profile = MagicMock()
         profile.supports.side_effect = lambda capability: capability.name == "GRAPH_MM_REDUCE_SCATTER_FUSION"
         with (
+            # npugraph_ex (with torchair fallback) is a CANN-only dependency
+            # absent from CPU CI runners; base_pattern.py re-raises ImportError
+            # when both are missing. patch resolution below imports the MMRS
+            # pass module for real, so stub the dependency for the duration of
+            # this test (mirrors test_mm_reduce_scatter_fusion_pass.py).
+            patch.dict(sys.modules, {"npugraph_ex": MagicMock()}),
             patch(
                 "vllm_ascend.compilation.graph_fusion_pass_manager.get_current_hardware_profile",
                 return_value=profile,
@@ -123,6 +130,12 @@ class TestGraphFusionPassManagerConfig(TestBase):
                     },
                 }
                 with (
+                    # npugraph_ex (with torchair fallback) is a CANN-only dependency
+                    # absent from CPU CI runners; base_pattern.py re-raises ImportError
+                    # when both are missing. patch resolution below imports the MMRS
+                    # pass module for real, so stub the dependency for the duration of
+                    # this test (mirrors test_mm_reduce_scatter_fusion_pass.py).
+                    patch.dict(sys.modules, {"npugraph_ex": MagicMock()}),
                     patch(
                         "vllm_ascend.ascend_config.importlib.util.find_spec",
                         side_effect=fake_find_spec(package_available),

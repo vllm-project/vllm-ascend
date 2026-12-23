@@ -77,7 +77,7 @@ jobs:
         !contains(github.event.workflow_run.display_title, '[presmoke]') &&
         !contains(github.event.workflow_run.display_title, '(scheduled)') &&
         !contains(github.event.workflow_run.display_title, '(Daily)') }}
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     # Purely API-bound; a short timeout keeps a hung call from pinning a pool
     # machine. Re-running the gate job is asynchronous, so this never waits
     # for CI.
