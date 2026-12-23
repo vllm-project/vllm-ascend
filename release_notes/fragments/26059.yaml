@@ -1,0 +1,7 @@
+pr: 26059
+entries:
+  - category: performance
+    text: >-
+      For multi-image requests on DeepSeek V4.1 flash, users can set
+      `--mm-encoder-tp-mode data` with tensor parallelism to distribute
+      images across TP ranks and avoid redundant vision encoding.
