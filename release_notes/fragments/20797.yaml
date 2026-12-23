@@ -1,0 +1,8 @@
+pr: 20797
+entries:
+  - category: feature
+    text: >-
+      Added an optional fused add-and-argmax path for DSpArk greedy drafting
+      on Ascend with Model Runner V2. Enable it by setting
+      enable_dspark_fused_add_argmax to true in additional_config;
+      it defaults to false.
