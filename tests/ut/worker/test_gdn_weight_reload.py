@@ -18,8 +18,6 @@ from vllm_ascend.worker.worker import NPUWorker
 
 
 def _init_update_state(worker):
-    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
-    worker.speculative_config = None
     worker._weight_update_active = True
     worker._static_kernel_runtime_initialized = False
     worker._weight_update_is_draft = False
@@ -69,9 +67,7 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     getattr(worker, operation)()
 
     if operation == "reload_weights":
-        worker.model_runner.reload_weights.assert_called_once_with(
-            weights_iterator=None, weights_path=None, is_checkpoint_format=True
-        )
+        worker.model_runner.reload_weights.assert_called_once_with(None, None, True)
     else:
         worker.model_runner.get_model.assert_not_called()
         worker.weight_transfer_engine.finish_weight_update.assert_called_once_with()

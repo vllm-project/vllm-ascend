@@ -59,7 +59,6 @@ def runtime():
         ColumnParallelLinear=ColumnParallelLinear,
         RowParallelLinear=RowParallelLinear,
         LinearMethodBase=object,
-        skip_incomplete_mxfp8_layer=lambda layer, scheme: False,  # No disk reload in this isolated fixture.
         AscendLinearScheme=object,
         QuantType=SimpleNamespace(W8A8MXFP="mxfp8"),
         WeightFormat=SimpleNamespace(MXFP8="mxfp8"),

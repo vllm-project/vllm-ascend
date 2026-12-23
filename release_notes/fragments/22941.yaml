@@ -4,5 +4,3 @@ entries:
     text: >-
       Fixed incorrect inference results after reloading MXFP8 linear weights on Ascend 950.
       Unpacked HCCL transfers now accept FP8 weights without an unsupported dtype error.
-      If direct reload rejects an entry in `--sleep-preserve-parameter-names`, remove
-      the matching pattern and resend both the weight and its scale.

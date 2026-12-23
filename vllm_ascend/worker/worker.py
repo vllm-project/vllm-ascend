@@ -21,8 +21,8 @@ import copy
 import gc
 import logging
 import subprocess
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from threading import RLock
@@ -35,7 +35,7 @@ import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
-from vllm.config import CUDAGraphMode, ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
@@ -50,7 +50,6 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
 from vllm.logger import logger
-from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -125,11 +124,6 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.weight_reload import (
-    check_layerwise_checkpoint_reload,
-    require_repacked_mxfp8_weights,
-    validate_quantized_weight_reload,
-)
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -508,14 +502,15 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
-        # TODO: remove the WeightReloadValidator loop when the pinned vLLM includes
+        # TODO: remove this local preflight when the pinned vLLM includes
         # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
         # lifecycle). This vLLM does not call validate_weight_reload() from
         # start_reload()/_start_weight_update(), so the worker runs it here before
         # the engine starts the update.
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None:
-            validate_quantized_weight_reload(model, self.model_config, is_draft=is_draft)
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
@@ -1672,49 +1667,8 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
-    def _iter_disk_reload_models(self) -> Iterator[tuple[torch.nn.Module, ModelConfig]]:
-        """Yield models with preservation rules, fetching each model only when needed."""
-        spec = self.speculative_config
-        candidates: list[tuple[ModelConfig | None, Callable[[], torch.nn.Module | None]]] = [
-            (self.model_config, self.get_model)
-        ]
-        # A runner may reload an in-checkpoint draft with its own configuration.
-        if spec is not None and spec.draft_model_config is not self.model_config:
-            candidates.append((spec.draft_model_config, self.get_draft_model))
-
-        for config, get_model in candidates:
-            if config is None or not config.sleep_preserve_parameter_names:
-                continue
-            if (model := get_model()) is not None:
-                yield model, config
-
-    @contextmanager
-    def _guard_weight_reload(self, *, is_checkpoint_format: bool, from_iterator: bool) -> Iterator[None]:
-        """Check layerwise delivery for both checkpoint sources and scope direct exemptions to disk."""
-        with ExitStack() as stack:
-            if is_checkpoint_format:
-                stack.enter_context(check_layerwise_checkpoint_reload())
-                if from_iterator:
-                    validate_quantized_weight_reload(self.get_model(), self.model_config, is_draft=False)
-                else:
-                    for model, config in self._iter_disk_reload_models():
-                        stack.enter_context(require_repacked_mxfp8_weights(model, config))
-            yield
-
-    def reload_weights(
-        self,
-        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
-        weights_path: str | None = None,
-        is_checkpoint_format: bool = True,
-    ) -> None:
-        with self._guard_weight_reload(
-            is_checkpoint_format=is_checkpoint_format, from_iterator=weights_iterator is not None
-        ):
-            self.model_runner.reload_weights(
-                weights_iterator=weights_iterator,
-                weights_path=weights_path,
-                is_checkpoint_format=is_checkpoint_format,
-            )
+    def reload_weights(self, *args, **kwargs) -> None:
+        super().reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:
