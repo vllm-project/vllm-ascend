@@ -290,7 +290,7 @@ class TestStairBoundedPlanning(unittest.TestCase):
                             plan, _ = self._plan(current, sums, limit, cross_limit, counts)
                             for name in ("rank_expert_ids", "source_rank_ids", "source_slot_ids", "imbalance_ratios"):
                                 np.testing.assert_array_equal(getattr(plan, name), getattr(reference, name))
-                        score = self._ratios(reference)[0, 2]
+                        score = float(self._ratios(reference)[0, 2])
                         self.assertLessEqual(score, previous + 1.01e-9)
                         previous = score
 

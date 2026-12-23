@@ -234,8 +234,8 @@ class _Exchange(NamedTuple):
                 budget.record(src, dst)
 
         src, dst = self.src, self.dst
-        removed = current[src, self.retire_slot]
-        incoming = current[dst, self.return_slot]
+        removed = int(current[src, self.retire_slot])
+        incoming = int(current[dst, self.return_slot])
         put(src, self.retire_slot, dst, self.return_slot)
         if self.send_slot >= 0:
             put(dst, self.return_slot, src, self.send_slot)
