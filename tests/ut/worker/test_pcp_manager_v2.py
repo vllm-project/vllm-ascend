@@ -115,7 +115,7 @@ def test_pcp_balanced_prefill_layout(pcp, lengths):
     manager = AscendPCPManager(pcp, 0, torch.device("cpu"))
     manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
     counts = np.array(lengths, dtype=np.int32)
-    prefills = np.ones(len(lengths), dtype=np.bool_)
+    prefills: np.ndarray = np.ones(len(lengths), dtype=np.bool_)
     starts = np.cumsum([0, *lengths])
     peak = manager.get_num_tokens_for_dispatch(counts, prefills)
     with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
@@ -143,7 +143,12 @@ def test_pcp_balanced_prefill_layout(pcp, lengths):
 )
 def test_pcp_balanced_prefill_fallback(lengths, prefills, dcp):
     manager = AscendPCPManager(16, 0, torch.device("cpu"), dcp_world_size=dcp)
-    args = np.array(lengths), np.zeros(len(lengths), dtype=np.int32), np.array(prefills), np.cumsum([0, *lengths])
+    args: tuple[np.ndarray, ...] = (
+        np.array(lengths),
+        np.zeros(len(lengths), dtype=np.int32),
+        np.array(prefills),
+        np.cumsum([0, *lengths]),
+    )
     with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
         expected = manager._build_batch_layout(*args)
         manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
