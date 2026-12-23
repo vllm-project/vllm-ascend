@@ -198,13 +198,14 @@ page size without block-size scaling.
 
 #### Combining HiSparse with AscendStore
 
-When Prefill and Decode run in one instance, AscendStore can save and restore
-complete blocks of Host KV and NPU Indexer K across requests.
+AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
+manages the Host Source, Resident, and Hot buffers.
 
-Use the vLLM Core revision pinned by your vLLM Ascend build. Keep the attention
-options from the [basic example](#usage-example), enable prefix caching and
-pass the following JSON to `--kv-transfer-config`. Choose the backend in the
-`AscendStoreConnector` entry.
+##### MemCache
+
+Use the vLLM Core revision pinned by the matching vLLM Ascend build with
+Ascend HiSparse support. Keep the attention options above and pass the following
+JSON to `--kv-transfer-config`.
 
 ```json
 {
@@ -227,28 +228,47 @@ pass the following JSON to `--kv-transfer-config`. Choose the backend in the
 }
 ```
 
-See [AscendStore settings](#ascendstore-settings) for the shared options and
-[Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
-for verification.
-
-##### MemCache
-
-Keep `"backend": "memcache"` and set `protocol` to `host_tcp` in the
-[MemCache configuration](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+See [KV Cache Pool](kv_cache_pool_ascend_store.md) for MemCache setup and
+[AscendStore settings](#ascendstore-settings) for the required options.
+See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
+for the metrics to check after startup.
 
 ##### Experimental direct Mooncake Store transfers over HIXL
 
-Change `"backend": "memcache"` to `"backend": "mooncake"`. Follow the
-[Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
+Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
 to set `MOONCAKE_CONFIG_PATH` and use `protocol=ascend`. Disable SSD offload,
 SSD prefetch and sleep mode. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
 
-On Ascend 950, configure both endpoints for the scheduler and workers to avoid
-duplicate Host registration. If your configuration has a `store` section,
-set the protocol there.
+**1. Configure HIXL on Ascend 950.** Run this command before starting the
+scheduler and workers to enable both Device and Host endpoints.
 
 ```bash
 export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}'
+```
+
+**2. Configure HiSparse and Mooncake Store.** Keep the attention options from
+the [basic example](#usage-example), enable prefix caching and pass the
+following JSON to `--kv-transfer-config`.
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"host_pool_gib": 4}
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"backend": "mooncake", "load_async": true}
+      }
+    ]
+  }
+}
 ```
 
 Use an isolated DDR pool. A [timed-out PUT](https://github.com/kvcache-ai/Mooncake/issues/4491)
