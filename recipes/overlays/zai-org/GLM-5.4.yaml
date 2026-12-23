@@ -62,10 +62,10 @@ variants:
         install:
           pip: false
           docker:
-            note: For the experimental 950DT image, see the GLM-5.4 tutorial linked in the Guide.
+            note: Use the published GLM-5.4 image for 950DT.
 
   ascend_w8a8:
-    model_id: Eco-Tech/GLM-5.4-w8a8
+    model_id: Eco-Tech/GLM-5.4-w8a8c8
     hub: modelscope
     label: W8A8 (Ascend)
     description: Use the ModelScope W8A8 QuaRot checkpoint with INT8 KV and indexer caches.
@@ -78,7 +78,7 @@ variants:
     install:
       pip: false
       docker:
-        note: For the experimental A3 image, see the GLM-5.4 tutorial linked in the Guide.
+        note: Use the published GLM-5.4 image for A3.
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:glm5.4-a3
@@ -117,7 +117,6 @@ presets:
           If a compatible glm54-1m container is running, skip docker run and use docker exec -it glm54-1m bash.
           Keep any existing pool services running.
           Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
-          For the experimental 950DT image, replace only the IMAGE value as described in the Guide.
           Check the UB devices and mounts. Follow the Guide to initialize each container shell.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
@@ -430,7 +429,6 @@ presets:
           Keep any existing pool services running.
           Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
           Export LOCAL_MEDIA_DIR on the host before running Docker.
-          For the experimental A3 image, replace only the IMAGE value as described in the Guide.
           Follow the Guide to initialize each container shell.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
@@ -757,14 +755,12 @@ guide_sections:
     the pool services running and open a shell with
     `docker exec -it glm54-1m bash`. Initialize each shell as described below.
 
-    Use the GLM-5.4 build for your hardware. The ARM64 image tags are
-    `quay.io/ascend/vllm-ascend:glm5.4-a5` for 950DT and
-    `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3. A standard source
-    installation does not reproduce these builds. To use an experimental
-    image, select **950DT products** or **A3 series** in the
+    The **Container** command uses the published GLM-5.4 image from the
     [Docker installation instructions](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#41-docker-image-installation).
-    Replace only the `export IMAGE` line in **Container**. Keep the
-    generated container name, mounts and environment.
+    Use `quay.io/ascend/vllm-ascend:glm5.4-a5` for 950DT and
+    `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3. Keep the generated
+    container name, mounts and environment. A standard source installation
+    does not reproduce these builds.
 
     Use matching builds of vLLM and vLLM Ascend across all hosts. The
     reference configuration uses `memcache-hybrid` and `memfabric-hybrid`
@@ -795,7 +791,7 @@ guide_sections:
       unlimited hard memlock before starting Docker. HiSparse needs 60 GiB
       of host memory per Decode rank (480 GiB per host).
     - **A3 (4 × 16 NPUs).** Prefill and Decode use the W8A8 QuaRot model ID
-      [Eco-Tech/GLM-5.4-w8a8](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8).
+      [Eco-Tech/GLM-5.4-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8c8).
       Docker mounts `~/.cache/modelscope` at `/root/.cache/modelscope`.
       Before starting Docker, export `LOCAL_MEDIA_DIR` with the same absolute
       path on all four engine hosts. Mount the directory read-only and
