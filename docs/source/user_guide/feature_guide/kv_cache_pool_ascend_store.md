@@ -1568,8 +1568,6 @@ export PYTHONHASHSEED=0
 export DS_WORKER_ADDR="${WORKER_IP}:31501"
 export DATASYSTEM_CLIENT_LOG_DIR="/var/log/yuanrong/client"
 export YR_CONFIG_PATH="<config_dir>/yuanrong.json"
-export DS_ENABLE_EXCLUSIVE_CONNECTION=0
-export DS_ENABLE_REMOTE_H2D=0
 
 sudo mkdir -p "${DATASYSTEM_CLIENT_LOG_DIR}"
 sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
@@ -1583,8 +1581,6 @@ sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
 | `PYTHONHASHSEED` | int | 0 | Yes | Integer (consistent across all nodes) | Must be consistent across all nodes to guarantee uniform hash generation. |
 | `DS_WORKER_ADDR` | str | N/A | Yes | `<host>:<port>` | Datasystem Worker address, must match local `dscli start --worker_address` value. |
 | `DATASYSTEM_CLIENT_LOG_DIR` | str | ~/.datasystem/logs | No | Directory path | Directory for Yuanrong client SDK logs (base name normally `ds_client`). Must be set before starting vLLM; use a directory separate from the worker logs. |
-| `DS_ENABLE_EXCLUSIVE_CONNECTION` | int | 0 | No | 0 / 1 | Passed to Yuanrong `HeteroClient.enable_exclusive_connection`. Use `1` to enable the exclusive connection mode when required by your deployment. |
-| `DS_ENABLE_REMOTE_H2D` | int | 0 | No | 0 / 1 | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `1` only after the Remote H2D requirements are met. |
 | `DS_RH2D_LINK_TYPE` | str | ROCE | For HCCS | ROCE / HCCS | Must match the Worker's `--remote_h2d_link_type`. |
 | `DS_RH2D_HCCS_BUFFER_POOL` | str | `0:0` | When the Worker sets the buffer pool | `<count>:<size>` | Set this to the Worker's `--remote_h2d_hccs_buffer_pool` value before starting vLLM Ascend. |
 
@@ -1629,7 +1625,7 @@ Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 
 ##### Remote H2D Requirements and Verification
 
-Set `DS_ENABLE_REMOTE_H2D` to `1` (or `enable_remote_h2d` to `true` in `yuanrong.json`) only when Remote Host-to-Device transfer is enabled and verified in the Yuanrong Datasystem deployment:
+Set `enable_remote_h2d` to `true` in `yuanrong.json` only after you enable and verify Remote Host-to-Device transfer in Yuanrong Datasystem.
 
 - Reserve enough 2 MiB HugeTLB pages before starting the worker. For 40 GiB shared memory, reserve at least 20480 2 MiB huge pages.
 - Start each Datasystem worker with Remote H2D enabled. The worker start command must include `--remote_h2d_device_ids`, `--enable_huge_tlb true`, `--arena_per_tenant 1`, and `--enable_fallocate false`. Using multiple available NPU device IDs is recommended, for example `"0,1,2,3,4,5,6,7"` on an 8-NPU node.
@@ -1705,7 +1701,7 @@ hccn_tool -i <local_npu_id> -ip -g
 hccn_tool -i <local_npu_id> -ping -g address <remote_npu_ip>
 ```
 
-If these checks fail, keep `DS_ENABLE_REMOTE_H2D=0` and use the default Datasystem transfer path.
+If these checks fail, set `enable_remote_h2d` to `false` in `yuanrong.json` to use the default Datasystem transfer path.
 
 #### Step 5: Run AscendStoreConnector (Yuanrong Backend)
 
