@@ -76,10 +76,9 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128
 MLAPO_MAX_SUPPORTED_TOKENS = 1024
-# FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
-# MLA models keep the FIA-compatible component-major cache layout on A5.
-# N1 is the post-TP local head count, not the global model configuration.
-MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 16, 32, 64, 96))
+# CANN checks N1 for each non-quantized FlashMLA call, including the
+# local query and the gathered history query under DCP.
+MLA_FLASH_SUPPORTED_Q_HEADS = frozenset(range(1, 129))
 
 
 # Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
