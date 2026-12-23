@@ -35,8 +35,7 @@ Model Runner V2: configure `"method": "dflash"` and use a matching
 the [speculative decoding guide](../../user_guide/feature_guide/speculative_decoding.md)
 for details.
 
-All deployment examples on this page use Model Runner V2 with
-`VLLM_USE_V2_MODEL_RUNNER=1`. A3 PD deployments use TP1/PCP16 on Prefill.
+A3 PD deployments use TP1/PCP16 on Prefill.
 PD deployments on 950DT&950PR products and A2 series use TP1/PCP8 on Prefill. Decode uses PCP1.
 
 The [A3 series PD example](#glm53-flash-5-3-a3) uses Prefill Context
@@ -246,17 +245,14 @@ are not interchangeable.
 
     - Quantized model `GLM-5.3-Flash-w8a8-mxfp8` can be deployed on 1 950DT products (96GB × 8).
 
-    Run the following script to execute online inference. AIV selects the HCCL
-    collective expansion mode. The target model uses decode graphs and the MTP
-    draft runs in eager mode.
+    Run the following script to execute online inference. The target model
+    uses decode graphs and the MTP draft runs in eager mode.
 
     ```shell
     # Replace with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
-    export HCCL_OP_EXPANSION_MODE="AIV"
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -295,10 +291,8 @@ are not interchangeable.
     ```shell
     #!/bin/sh
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_BUFFSIZE=1024
     # Replace with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
@@ -370,9 +364,7 @@ Only the key parameters specific to this model/scenario are described below. `ma
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xx.xx.xx.1"
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -419,9 +411,7 @@ Only the key parameters specific to this model/scenario are described below. `ma
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xx.xx.xx.1"
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -609,14 +599,12 @@ For DP>1, the launcher executes the role script without filtering.
             # Replace with the checkpoint path recorded in Section 3.1.
             MODEL_PATH="<YOUR_MODEL_PATH>"
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export HCCL_IF_IP=$local_ip
             export GLOO_SOCKET_IFNAME=$nic_name
             export TP_SOCKET_IFNAME=$nic_name
             export HCCL_SOCKET_IFNAME=$nic_name
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
             export HCCL_BUFFSIZE=3072
-            export HCCL_OP_EXPANSION_MODE="AIV"
             export ASCEND_RT_VISIBLE_DEVICES="$1"
 
             vllm serve "$MODEL_PATH" \
@@ -674,14 +662,12 @@ For DP>1, the launcher executes the role script without filtering.
             # Replace with the checkpoint path recorded in Section 3.1.
             MODEL_PATH="<YOUR_MODEL_PATH>"
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export HCCL_IF_IP=$local_ip
             export GLOO_SOCKET_IFNAME=$nic_name
             export TP_SOCKET_IFNAME=$nic_name
             export HCCL_SOCKET_IFNAME=$nic_name
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
             export HCCL_BUFFSIZE=2048
-            export HCCL_OP_EXPANSION_MODE="AIV"
             export ASCEND_RT_VISIBLE_DEVICES="$1"
 
             vllm serve "$MODEL_PATH" \
@@ -872,8 +858,6 @@ For DP>1, the launcher executes the role script without filtering.
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_HOST_IP="$LOCAL_IP"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export PYTHONHASHSEED=0
@@ -957,8 +941,6 @@ For DP>1, the launcher executes the role script without filtering.
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_HOST_IP="$LOCAL_IP"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export PYTHONHASHSEED=0
@@ -1181,8 +1163,6 @@ For DP>1, the launcher executes the role script without filtering.
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000
@@ -1293,8 +1273,6 @@ For DP>1, the launcher executes the role script without filtering.
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000
@@ -1982,8 +1960,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000
@@ -2085,8 +2061,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000

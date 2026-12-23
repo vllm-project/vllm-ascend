@@ -178,9 +178,6 @@ are not interchangeable.
 | `--tool-call-parser glm47`, `--enable-auto-tool-choice` | Parse tool calls and allow automatic tool selection. Configure them on both API-serving roles in a PD deployment. |
 | `--reasoning-parser` | Separates reasoning from the final answer. Use the parser in the selected example (`glm47` or `glm45`); do not infer it from the tool-call parser name. |
 
-All serving examples below explicitly use Model Runner V2 with
-`VLLM_USE_V2_MODEL_RUNNER=1`.
-
 ### 5.1 Context Below 1M
 
 <a id="glm-950-preparation"></a>
@@ -215,14 +212,12 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     ```shell
 
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
     export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w4a4c8-mxfp4 \
       --host 0.0.0.0 \
@@ -272,10 +267,8 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     # MODEL_PATH=/root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.2-w8a8c8
 
     export HCCL_BUFFSIZE=200
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -389,7 +382,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export VLLM_USE_FASTOKENS=1
 
     export VLLM_DISABLE_COMPILE_CACHE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -476,7 +468,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export VLLM_USE_FASTOKENS=1
 
     export VLLM_DISABLE_COMPILE_CACHE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -556,7 +547,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xxxx"
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -569,7 +559,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -615,7 +604,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xxxx"
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -628,7 +616,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -683,7 +670,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xxx"
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -698,7 +684,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export ACL_OP_INIT_MODE=1
     export CPU_AFFINITY_CONF=1
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -749,7 +734,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # node1: dp_start_rank=1, node2: dp_start_rank=2, node3: dp_start_rank=3
     dp_start_rank=1
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -764,7 +748,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export ACL_OP_INIT_MODE=1
     export CPU_AFFINITY_CONF=1
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -855,7 +838,6 @@ change throughput, TTFT, and TPOT; remeasure them for your workload. See
 - `CPU_AFFINITY_CONF=1`: Enables CPU core affinity binding for worker processes.
 - `ACL_OP_INIT_MODE=1`: ACL operator initialization mode to speed up operator compilation.
 - `VLLM_RPC_TIMEOUT=360000` / `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000` / `HCCL_EXEC_TIMEOUT=3600` / `HCCL_CONNECT_TIMEOUT=120` / `VLLM_ENGINE_READY_TIMEOUT_S=1200`: Timeout settings for multi-node startup and model execution on the slower A2 platform. Increase them if the engine fails to become ready in time.
-- `VLLM_USE_V2_MODEL_RUNNER=1`: Selects Model Runner V2 for all serving examples on this page.
 
 **KV cache configuration:**
 
@@ -1008,7 +990,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1116,7 +1097,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1225,7 +1205,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1333,7 +1312,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1437,7 +1415,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_KV_CACHE_LAYOUT=HND
@@ -1539,7 +1516,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_KV_CACHE_LAYOUT=HND
@@ -1866,11 +1842,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -1971,11 +1945,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -2074,11 +2046,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -2159,11 +2129,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -2437,7 +2405,6 @@ layerwise setting and topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -2451,7 +2418,6 @@ layerwise setting and topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2551,7 +2517,6 @@ layerwise setting and topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -2565,7 +2530,6 @@ layerwise setting and topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2944,7 +2908,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_PP_LAYER_PARTITION="42,36"
 
@@ -3081,7 +3044,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_PP_LAYER_PARTITION="42,36"
 
@@ -3216,7 +3178,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -3356,7 +3317,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -3640,11 +3600,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -3768,11 +3726,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -3895,11 +3851,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -4005,11 +3959,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -4300,7 +4252,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -4314,7 +4265,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -4422,7 +4372,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -4436,7 +4385,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -4710,7 +4658,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_PP_LAYER_PARTITION="42,36"
@@ -4833,7 +4780,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_PP_LAYER_PARTITION="42,36"
@@ -4954,7 +4900,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5077,7 +5022,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5279,7 +5223,6 @@ Select the tab that matches your deployment hardware.
             export VLLM_PP_LAYER_PARTITION="42,36"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5404,7 +5347,6 @@ Select the tab that matches your deployment hardware.
             export VLLM_PP_LAYER_PARTITION="42,36"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5527,7 +5469,6 @@ Select the tab that matches your deployment hardware.
             export ASCEND_RT_VISIBLE_DEVICES="$1"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5655,7 +5596,6 @@ Select the tab that matches your deployment hardware.
             export ASCEND_RT_VISIBLE_DEVICES="$1"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5882,11 +5822,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -5982,11 +5920,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -6080,11 +6016,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -6168,11 +6102,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -6376,7 +6308,6 @@ Select the tab that matches your deployment hardware.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -6390,7 +6321,6 @@ Select the tab that matches your deployment hardware.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -6494,7 +6424,6 @@ Select the tab that matches your deployment hardware.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -6508,7 +6437,6 @@ Select the tab that matches your deployment hardware.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -6833,8 +6761,7 @@ and apply these changes to **both Prefill nodes**. Keep the Decode scripts uncha
 ### 9.3 TurboQuant KV Cache for GLM-5.2 and GLM-5.3
 
 Use a build of the selected vLLM Ascend version containing packed
-SFA TurboQuant support for Model Runner V2. Keep
-`VLLM_USE_V2_MODEL_RUNNER=1` when enabling this cache format.
+SFA TurboQuant support for Model Runner V2.
 Use `--dtype bfloat16` on A2/A3 and disable xLite graph mode.
 
 `--kv-cache-dtype turboquant_4bit_nc` replaces the int8 attention KV cache
