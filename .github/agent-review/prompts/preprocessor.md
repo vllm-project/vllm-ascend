@@ -44,21 +44,10 @@ code plus 300 lines of repetitive unit tests is still one compact change that
 does not need splitting. Avoid over-splitting — fewer, cohesive, balanced
 groups beat many fragmented reviewers that repeatedly read the same core files.
 
-**RL weight reloads.** Use the changed Python symbols and diff to spot
-reload changes outside the registered paths, including model and
-quantization code. Look for `reload_weights`, `restore_weights_for_rl_loading`,
-`validate_weight_reload` or changes to `process_weights_after_loading`
-and `refill_derived` that affect repeated loads. Include changes to
-`replace_parameter`, processed flags, preserved parameters or sleep
-backups reached on reload.
-Assign the relevant rules from `L2/rl/checklist.md` even for test-only
-changes. A shared path or a cold-start conversion alone is insufficient.
-
-For complex RL changes split under rule 4, group checks by the evidence
-they need. Keep reload hooks with their first readers and sleep state,
-transfer sessions with both ends of the protocol, and E2E cases with
-their sources, runners and references. Share changed paths across groups
-as needed. Keep compact changes together under rule 1.
+**RL weight reloads.** For changes outside registered RL paths,
+check whether modified loading or post-processing hooks affect
+repeated weight updates. If so, assign the relevant rules from
+`L2/rl/checklist.md`. Cold-start-only changes are out of scope.
 
 **Mandatory checklist pairing for speculative decoding and ReplaySSM.**
 For each path under review matching `speculative-decoding` or `replay-ssm`,
