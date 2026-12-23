@@ -8,7 +8,7 @@ test_cases:
     envs:
       # RemotePDServer slices this list across the PD instances in order:
       # instance 0 (prefill) -> NPU 0, instance 1 (decode) -> NPU 1.
-      ASCEND_RT_VISIBLE_DEVICES: "0,1"
+      ASCEND_RT_VISIBLE_DEVICES: "2,3"
       PREFILL_PORT: "DEFAULT_PORT"
       DECODE_PORT: "DEFAULT_PORT"
       PROXY_PORT: "DEFAULT_PORT"
