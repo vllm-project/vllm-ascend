@@ -190,37 +190,15 @@ require new tools. PRs validate both architectures without publishing.
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
 for pre-commit images and registry credentials.
 
-CodeQL container images are built per branch from
-`.github/workflows/dockerfiles/Dockerfile.codeql`. Each image pre-extracts
-the pinned bundle into `/opt/codeql-toolcache/CodeQL/<version>/x64` with a
-`.complete` marker; the PR `codeql` job links it into `RUNNER_TOOL_CACHE`
-so `tools: linked` uses the bundled CLI instead of extracting the archive
-on every run.
+PR scans use the CodeQL image for the target branch (`codeql-main` or
+`codeql-releases-v*`). They reuse the bundled CLI when its version matches
+`github/codeql-action`. Python scans also reuse the image's overlay-base
+database for incremental analysis. If the database is missing, Python runs
+a full scan.
 
-- `.../vllm-ascend-ci:codeql-main` for main.
-- `.../vllm-ascend-ci:codeql-releases-v*` for release branches.
-
-Each branch pins the CodeQL bundle version compatible with its
-`github/codeql-action` version. The image is based on Ubuntu 24.04 and must
-ship Git 2.38 or newer: because the repository has the
-`csrc/third_party/catlass` submodule, older Git disables CodeQL overlay
-analysis and forces every PR scan to build a full database.
-
-The main image is rebuilt daily by the scheduled **Image Build CodeQL**
-workflow. Non-PR builds triggered from main also build a Python overlay-base
-database from the checked-out branch and store the database and
-`base-database-oids.json` under `/opt/codeql-overlay-base`. The PR `codeql`
-job copies that snapshot into `$RUNNER_TEMP/codeql_databases` and sets
-`CODEQL_OVERLAY_DATABASE_MODE=overlay`, so only files changed since the image
-was built are re-extracted and cached query stages are reused. When an image
-has no overlay-base database the job falls back to a full analysis.
-
-Upgrading main does not change release-branch images.
-
-Run **Image Build CodeQL** manually (optionally with `release_branch`) to
-publish a new bundle version to Quay.
-
-Wait for the image to sync to SWR before merging the consumer workflow.
+To upgrade a branch, update the bundle version in `Dockerfile.codeql` and
+`pr_test.yaml`. Run **Image Build CodeQL** (set `release_branch` for a release)
+and wait for the image to sync from Quay to SWR before merging the workflow change.
 
 ### Authoring a workflow
 

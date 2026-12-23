@@ -372,10 +372,9 @@ jobs:
     # Shift-left CodeQL scanning in parallel with pre-commit (PR #26298).
     # Language detection runs inside prepare (0 extra codeql-detect job);
     # docs-only PRs skip this job entirely.
-    # Keep codeql-action's diff-informed analysis enabled so the PR scan only
-    # reports alerts on changed lines and can use overlay incremental analysis.
-    # codeql_gate.py still diffs the SARIF against open alerts on the base ref,
-    # so pre-existing findings in the repository do not block the PR.
+    # Keep diff-informed queries enabled to support incremental overlay analysis.
+    # codeql_gate.py compares raw SARIF findings with open alerts on the base
+    # branch by rule ID and file path, without filtering by changed lines.
     name: codeql (${{ matrix.language }})
     permissions:
       contents: read
@@ -407,8 +406,12 @@ jobs:
           ref: ${{ needs.prepare.outputs.head_sha }}
           persist-credentials: false
 
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Prepare CodeQL workspace
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Keep the database on the job container's filesystem, outside runner temp.
+          db=$(mktemp -d /tmp/codeql.XXXXXXXX)
+          echo "CODEQL_DB_DIR=$db" >> "$GITHUB_ENV"
 
       - name: Register prebuilt CodeQL toolcache
         env:
@@ -426,17 +429,21 @@ jobs:
           : > "${dst}.complete"
 
       - name: Register prebuilt overlay-base database
+        if: matrix.language == 'python'
         env:
           PREBUILT_OVERLAY_BASE: /opt/codeql-overlay-base
         run: |
           src="$PREBUILT_OVERLAY_BASE"
-          dst="$RUNNER_TEMP/codeql_databases"
           if [ ! -d "$src/python" ] || [ ! -f "$src/base-database-oids.json" ]; then
             echo "::notice::prebuilt overlay-base database not found at $src; running a full CodeQL scan"
             exit 0
           fi
-          mkdir -p "$dst"
-          cp -a "$src/." "$dst/"
+          start=$(date +%s)
+          cp -a "$src/." "${CODEQL_DB_DIR:?}/"
+          elapsed=$(( $(date +%s) - start ))
+          size=$(du -sh "$CODEQL_DB_DIR" | cut -f1)
+          files=$(find "$CODEQL_DB_DIR" -type f | wc -l)
+          echo "Copied Python overlay base in ${elapsed}s ($size, $files files)"
           echo "CODEQL_OVERLAY_DATABASE_MODE=overlay" >> "$GITHUB_ENV"
 
       - name: Initialize CodeQL
@@ -444,6 +451,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
+          db-location: ${{ env.CODEQL_DB_DIR }}
           tools: linked
           # Auto-detection can see host CPUs instead of the job pod's quota.
           threads: ${{ matrix.language == 'python' && 4 || 2 }}
@@ -457,28 +465,24 @@ jobs:
           upload-database: false
           threads: ${{ matrix.language == 'python' && 4 || 2 }}
 
-      - name: Checkout gate script from the base commit
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.base_sha }}
-          sparse-checkout: |
-            .github/workflows/scripts
-          sparse-checkout-cone-mode: false
-          path: base-scripts
-          persist-credentials: false
-
       - name: Fail on alerts introduced by this PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BASE_REF: ${{ needs.prepare.outputs.base_ref }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
         run: |
-          gate=base-scripts/.github/workflows/scripts/codeql_gate.py
-          if [ -f "$gate" ]; then
-            python3 "$gate" sarif-results
-          else
-            echo "::notice::No codeql_gate.py on the base commit; running the PR copy for this run."
-            python3 .github/workflows/scripts/codeql_gate.py sarif-results
+          # Fetch only the trusted gate, without a second checkout and its post-job hook.
+          gate=$(mktemp /tmp/codeql-gate.XXXXXXXX)
+          trap 'rm -f "$gate"' EXIT
+          status=$(curl -sS --retry 2 --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
+            -o "$gate" -w '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/codeql_gate.py?ref=${BASE_SHA:?}")
+          if [ "$status" != 200 ] || [ ! -s "$gate" ]; then
+            echo "::error::Could not load codeql_gate.py from $BASE_SHA (HTTP $status)"
+            exit 1
           fi
+          python3 -I "$gate" sarif-results
 
       - name: Upload CodeQL SARIF results
         if: ${{ always() }}
