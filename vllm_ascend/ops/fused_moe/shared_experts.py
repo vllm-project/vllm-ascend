@@ -799,57 +799,49 @@ class AscendSharedExperts:
             - 1
         )  # Random input for testing, scoped to [-1, 1]
 
+        integrated_out = self.layer(test_input)
+        part1_out = self.part1(test_input)
+        if self._select_mlp_path() is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
+            down_input = self._prepare_w8a8_mxfp_down_input(part1_out)
+        else:
+            down_input = self.apply_activation(part1_out)
+        split_out = self.part2(test_input, down_input)
+
         # On 310P, split-K rounding can shift the FP16 gate by one ULP before sigmoid.
-        check_fp16 = self.in_dtype == torch.float16 and get_current_hardware_profile().supports(
-            HardwareCapability.FUSED_MOE_COMPATIBILITY
+        fp16_310p = (
+            self.in_dtype == torch.float16
+            and integrated_out.dtype == split_out.dtype == torch.float16
+            and get_current_hardware_profile().supports(HardwareCapability.FUSED_MOE_COMPATIBILITY)
         )
-        # Ranks can retry independently only when the down projection skips reduction.
-        can_retry = (
-            check_fp16
-            and getattr(self.layer, "expert_gate", None) is not None
-            and getattr(self.layer.down_proj, "reduce_results", True) is False
-        )
-        max_retries = 16 if can_retry else 0
-        for attempt in range(max_retries + 1):
-            integrated_out = self.layer(test_input)
-            part1_out = self.part1(test_input)
-            if self._select_mlp_path() is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
-                down_input = self._prepare_w8a8_mxfp_down_input(part1_out)
-            else:
-                down_input = self.apply_activation(part1_out)
-            split_out = self.part2(test_input, down_input)
+        if fp16_310p and not (torch.isfinite(integrated_out).all() & torch.isfinite(split_out).all()):
+            raise ValueError("FusedMoE shared experts produced non-finite FP16 outputs.")
 
-            fp16_outputs = check_fp16 and integrated_out.dtype == split_out.dtype == torch.float16
-            if fp16_outputs and not (torch.isfinite(integrated_out).all() & torch.isfinite(split_out).all()):
-                raise ValueError("FusedMoE shared experts produced non-finite FP16 outputs.")
-            if torch.allclose(integrated_out, split_out):
-                if attempt:
-                    logger.warning_once("FP16 shared expert validation passed on strict retry with the same input.")
-                logger.info_once("Shared expert split computation validation passed.")
+        if not torch.allclose(integrated_out, split_out):
+            # Compare the same outputs so only tolerance-dependent passes emit a warning.
+            if fp16_310p and torch.allclose(integrated_out, split_out, rtol=1e-3, atol=8e-6):
+                logger.warning_once(
+                    "310P FP16 shared expert validation passed only with relaxed tolerances (rtol=1e-3, atol=8e-6)."
+                )
                 return
-
-            # Only small differences qualify for another attempt on the same input.
-            # Every successful attempt must pass the default allclose check above.
-            if not fp16_outputs or attempt == max_retries:
-                break
-            if not torch.allclose(integrated_out, split_out, rtol=1e-3, atol=8e-6):
-                break
-
-        diff = (integrated_out - split_out).abs()
-        logger.error(
-            "[fused_moe/layer] Shared expert split computation validation failed."
-            " The split-path computation does not match the integrated-path result."
-            " max_abs_diff=%s, integrated_sum=%s, integrated_norm=%s,"
-            " split_sum=%s, split_norm=%s, hidden_size=%s, dtype=%s.",
-            diff.max().item(),
-            integrated_out.sum().item(),
-            integrated_out.norm().item(),
-            split_out.sum().item(),
-            split_out.norm().item(),
-            self.shared_expert_input_size,
-            self.in_dtype,
+            diff = (integrated_out - split_out).abs()
+            logger.error(
+                "[fused_moe/layer] Shared expert split computation validation failed."
+                " The split-path computation does not match the integrated-path result."
+                " max_abs_diff=%s, integrated_sum=%s, integrated_norm=%s,"
+                " split_sum=%s, split_norm=%s, hidden_size=%s, dtype=%s.",
+                diff.max().item(),
+                integrated_out.sum().item(),
+                integrated_out.norm().item(),
+                split_out.sum().item(),
+                split_out.norm().item(),
+                self.shared_expert_input_size,
+                self.in_dtype,
+            )
+            raise ValueError("FusedMoE shared experts split computation does not match the integrated computation.")
+        logger.info_once(
+            "[fused_moe/layer] Shared expert split computation validation passed."
+            " Integrated and split-path results are consistent."
         )
-        raise ValueError("FusedMoE shared experts split computation does not match the integrated computation.")
 
     def part1(
         self,
