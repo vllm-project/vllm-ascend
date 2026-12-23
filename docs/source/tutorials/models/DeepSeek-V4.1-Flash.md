@@ -445,8 +445,8 @@ that includes that change to get the optimization with the same serving flags.
     DeepGEMM for linear layers and DeepSelect for sparse indexing. Set
     `OMP_NUM_THREADS=1` and `multistream_engram_overlap: false` on both nodes.
     Prefill uses `deep_gemm_mega_moe` and runs the target and draft models in
-    eager mode. For A4W4 routed experts, Decode uses `deep_gemm_mega_moe` on
-    Server and `deep_gemm_mega_moe_opt` on POD. Decode disables JIT warmup
+    eager mode. Decode defaults to `deep_gemm_mega_moe` for A4W4 routed
+    experts on both Server and POD. Decode disables JIT warmup
     and enables the recompute scheduler. The target model uses
     `FULL_DECODE_ONLY`. For MC2 combine communication,
     `combine_quant_mode: 4` selects MXFP (`float8_e4m3`) quantization.
@@ -644,9 +644,9 @@ that includes that change to get the optimization with the same serving flags.
 
     !!! note "NOTE — Decode node MoE backend"
 
-        - **Server** — In `--kernel-config`, set `moe_backend` to `deep_gemm_mega_moe`.
+        - **Server** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
           **Server does not support `deep_gemm_mega_moe_opt`.**
-        - **POD** — Keep `moe_backend` set to `deep_gemm_mega_moe_opt` as shown below.
+        - **POD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
 
     On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
@@ -698,7 +698,7 @@ that includes that change to get the optimization with the same serving flags.
         --attention-backend FLASHMLA_MEGA_ATTN_DSV41 \
         --linear-backend deep_gemm \
         --sparse-indexer-topk-backend deep_select \
-        --kernel-config '{"moe_backend":"deep_gemm_mega_moe_opt","enable_jit_warmup":false}' \
+        --kernel-config '{"moe_backend":"deep_gemm_mega_moe","enable_jit_warmup":false}' \
         --quantization deepseek_v4_fp8 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --tokenizer-mode deepseek_v41 \
@@ -2015,9 +2015,9 @@ Select the tab for the target hardware.
 
     !!! note "NOTE — Decode node MoE backend"
 
-        - **Server** — In `--kernel-config`, set `moe_backend` to `deep_gemm_mega_moe`.
+        - **Server** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
           **Server does not support `deep_gemm_mega_moe_opt`.**
-        - **POD** — Keep `moe_backend` set to `deep_gemm_mega_moe_opt` as shown below.
+        - **POD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
 
     On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
@@ -2074,7 +2074,7 @@ Select the tab for the target hardware.
         --attention-backend FLASHMLA_MEGA_ATTN_DSV41 \
         --linear-backend deep_gemm \
         --sparse-indexer-topk-backend deep_select \
-        --kernel-config '{"moe_backend":"deep_gemm_mega_moe_opt","enable_jit_warmup":false}' \
+        --kernel-config '{"moe_backend":"deep_gemm_mega_moe","enable_jit_warmup":false}' \
         --quantization deepseek_v4_fp8 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --tokenizer-mode deepseek_v41 \
