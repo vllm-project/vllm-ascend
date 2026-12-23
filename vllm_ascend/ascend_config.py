@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
+_BOOL_ADAPTER = TypeAdapter(bool)
 _MEGA_MOE_SUPPORTED = None
 
 
@@ -107,11 +108,21 @@ def is_mega_moe_supported() -> bool:
 
 
 def validate_additional_config_bool(value: Any, path: str) -> bool:
-    """Apply the same pydantic bool rules to values read before config init."""
+    """Apply the same Pydantic bool rules to switches read from additional_config."""
+    if isinstance(value, bool):
+        return value
     try:
-        return TypeAdapter(bool).validate_python(value)
+        return _BOOL_ADAPTER.validate_python(value)
     except ValueError as exc:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
+
+
+def is_flashcomm1_requested(vllm_config: VllmConfig) -> bool:
+    """Both the config switch and the environment can enable FlashComm1."""
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    return validate_additional_config_bool(
+        additional_config.get("enable_flashcomm1", False), "additional_config.enable_flashcomm1"
+    ) or os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
 
 
 @config(config=ConfigDict(frozen=True))
@@ -1064,10 +1075,7 @@ class AscendConfig:
             and vc.parallel_config.tensor_parallel_size > 1
         )
         # FlashComm remains the SP MoE switch on Ascend.
-        effective_flashcomm = validate_additional_config_bool(
-            (vc.additional_config or {}).get("enable_flashcomm1", False),
-            "additional_config.enable_flashcomm1",
-        ) or os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
+        effective_flashcomm = is_flashcomm1_requested(vc)
 
         # Dense Qwen3.5-family sequence parallelism: the same FlashComm switch
         # also drives SP for dense checkpoints (no MoE to shard).
@@ -1820,7 +1828,11 @@ class FinegrainedTPConfig:
                 and getattr(text_config, "shared_expert_intermediate_size", 0) <= 0
             ):
                 raise ValueError("shared_expert_tensor_parallel_size > 1 requires a model with shared experts.")
-            if (vc.additional_config or {}).get("enable_shared_expert_dp", False):
+            # At TP=1 the derived flag is always false, even when the user requested shared expert DP.
+            if validate_additional_config_bool(
+                (vc.additional_config or {}).get("enable_shared_expert_dp", False),
+                "additional_config.enable_shared_expert_dp",
+            ):
                 raise ValueError(
                     "Shared-expert fine-grained TP cannot replicate shared weights with enable_shared_expert_dp."
                 )
