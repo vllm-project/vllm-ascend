@@ -60,3 +60,7 @@ class CheckpointWorker(NPUWorker):
         super().__init__(vllm_config=vllm_config, **kwargs)
         if vllm_config.load_config.load_format == "dummy":
             vllm_config.load_config.load_format = _RESTORE_FORMAT
+        else:
+            from vllm_ascend.device_allocator.checkpoint_experts import select_expert_loader
+
+            select_expert_loader(vllm_config)

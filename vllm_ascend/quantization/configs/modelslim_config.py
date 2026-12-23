@@ -165,6 +165,9 @@ def _make_modelslim_moe_weight_loader(
     modelslim_moe_weight_loader.__annotations__ = getattr(unbound_loader, "__annotations__", {})
     modelslim_moe_weight_loader.__dict__.update(getattr(unbound_loader, "__dict__", {}))
 
+    # Let weight iterators inspect the same aliases as the loader without
+    # retaining the layer or guessing the checkpoint's quantization format.
+    modelslim_moe_weight_loader.__dict__["moe_loader_mapping"] = (unbound_loader, _map_modelslim_moe_weight_name)
     return MethodType(modelslim_moe_weight_loader, owner)
 
 

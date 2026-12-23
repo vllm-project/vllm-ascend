@@ -470,6 +470,96 @@ class TestCheckpointExecutor(TestCase):
         failed.assert_called_once()
         self.assertIsNone(executor._checkpoint._snapshot)
 
+    @patch.object(preload, "_DESCRIPTION_MIN_KEYS", 2)
+    def test_preload_sends_large_description_by_reference(self):
+        quant = SimpleNamespace(quant_description={"projection": "packed"})
+        original = quant.quant_description
+        original["extra"] = {"a": ["量化", None, 3, 2.5, True]}
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(is_moe=True),
+            parallel_config=SimpleNamespace(),
+            load_config=SimpleNamespace(load_format="auto", model_loader_extra_config={}),
+            quant_config=quant,
+        )
+
+        def start(worker_config):
+            gate = worker_config.load_config.model_loader_extra_config["wake_gate"]
+            self.assertIsNot(worker_config.quant_config, quant)
+            self.assertIs(quant.quant_description, original)
+            read, args = worker_config.quant_config.quant_description.__reduce__()
+            self.assertEqual(args, (Path(gate).parent / "quant.json.gz",))
+            for _ in range(2):
+                restored = read(*args)
+                self.assertIs(type(restored), dict)
+                self.assertEqual(list(restored.items()), list(original.items()))
+            preload.wait_for_wake(gate)
+            return worker_config
+
+        with patch.object(preload, "MultiprocExecutor", side_effect=start):
+            pool = preload.PreloadedPool(config)
+            launched = pool.wake()
+        self.assertIs(launched.quant_config, quant)
+        self.assertIs(config.quant_config, quant)
+        self.assertFalse(Path(launched.load_config.model_loader_extra_config["wake_gate"]).parent.exists())
+
+    @patch.object(preload, "_DESCRIPTION_MIN_KEYS", 2)
+    def test_preload_falls_back_to_original_description(self):
+        with TemporaryDirectory() as folder:
+            for value in ({"key": (1, 2)}, {3: "integer key"}, float("nan")):
+                with self.subTest(value=value):
+                    quant = SimpleNamespace(quant_description={"projection": "packed", "other": 1})
+                    quant.quant_description["extra"] = value
+                    config = SimpleNamespace(quant_config=quant)
+                    preload._prepare_description(config, folder)
+                    self.assertIs(config.quant_config, quant)
+
+        for desc in ({"tiny": 1}, {"first": 1, "second": 2}):
+            quant = SimpleNamespace(quant_description=desc)
+            config = SimpleNamespace(quant_config=quant)
+            with TemporaryDirectory() as folder, patch.object(preload.gzip, "open", side_effect=OSError) as write:
+                preload._prepare_description(config, folder)
+                self.assertEqual(write.called, len(desc) >= 2)
+                self.assertIs(config.quant_config, quant)
+
+    @patch.object(preload, "_DESCRIPTION_MIN_KEYS", 2)
+    def test_preload_cancellation_cleans_up_description(self):
+        quant = SimpleNamespace(quant_description={"projection": "packed", "other": 1})
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(is_moe=True),
+            parallel_config=SimpleNamespace(),
+            load_config=SimpleNamespace(load_format="safetensors", model_loader_extra_config={}),
+            quant_config=quant,
+        )
+        started = Event()
+
+        def start(worker_config):
+            started.set()
+            preload.wait_for_wake(worker_config.load_config.model_loader_extra_config["wake_gate"])
+
+        with patch.object(preload, "MultiprocExecutor", side_effect=start) as factory:
+            pool = preload.PreloadedPool(config)
+            try:
+                self.assertTrue(started.wait(5))
+                worker_config = factory.call_args.args[0]
+                folder = Path(worker_config.load_config.model_loader_extra_config["wake_gate"]).parent
+                self.assertTrue((folder / "quant.json.gz").is_file())
+            finally:
+                pool.cancel()
+        self.assertFalse(folder.exists())
+        self.assertIs(worker_config.quant_config, quant)
+
+    def test_preload_gate_does_not_depend_on_libc_trim(self):
+        with TemporaryDirectory() as folder:
+            gate = Path(folder) / "gate"
+            gate.write_bytes(b"1")
+            with patch.object(preload.ctypes, "CDLL", return_value=object()):
+                preload.wait_for_wake(str(gate))
+            with patch.object(preload.ctypes, "CDLL", side_effect=OSError):
+                preload.wait_for_wake(str(gate))
+                gate.write_bytes(b"")
+                with self.assertRaises(SystemExit):
+                    preload.wait_for_wake(str(gate))
+
     @patch.object(storage.envs, "VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     @patch.object(storage, "get_current_hardware_profile")
     def test_preload_waits_for_wake_or_shutdown(self, profile):
