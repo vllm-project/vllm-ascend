@@ -42,6 +42,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.outputs import AsyncModelRunnerOutput
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
@@ -193,6 +194,7 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
+    _return_prefill_output_from_execute_model: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -377,6 +379,10 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
+        self._return_prefill_output_from_execute_model = callable(
+            getattr(type(self.model_state), "finish_prefill_output", None)
+        )
+
         if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,
@@ -442,6 +448,12 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
         return output
+
+    def _finish_prefill_output(self) -> AsyncModelRunnerOutput:
+        finish_prefill_output = getattr(self.model_state, "finish_prefill_output", None)
+        if finish_prefill_output is None:
+            raise RuntimeError("A model state that returns prefill output must implement finish_prefill_output().")
+        return finish_prefill_output(self)
 
     def pool(self):
         output = super().pool()
@@ -886,7 +898,15 @@ class NPUModelRunner(GPUModelRunner):
                 # finalize after sample_tokens(), including non-last PP ranks.
                 self._finalize_dump_data()
 
-        return output
+        if output is not None:
+            return output
+        if (
+            self._return_prefill_output_from_execute_model
+            and not (dummy_run or is_profile)
+            and scheduler_output.total_num_scheduled_tokens > 0
+        ):
+            return self._finish_prefill_output()
+        return None
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
