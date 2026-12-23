@@ -110,7 +110,7 @@ Select the image for your target hardware.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
-      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /root/.cache:/root/.cache \
       -it $IMAGE bash
     ```
@@ -261,7 +261,7 @@ Verify that all host device and file paths exist before running Docker.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
-      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /etc/hccn.conf:/etc/hccn.conf:ro \
       -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
       -v /root/.cache:/root/.cache \
