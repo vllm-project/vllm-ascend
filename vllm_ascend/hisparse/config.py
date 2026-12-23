@@ -12,19 +12,8 @@ if TYPE_CHECKING:
 _ASCEND_UNSUPPORTED_EXTERNAL_STORE_CONNECTORS = (
     "MooncakeConnectorStoreV1",
     "UCMConnector",
+    "UCMConnectorV1",
 )
-
-
-def _has_kv_connector(kv_transfer_config, name: str) -> bool:
-    has_connector = getattr(kv_transfer_config, "has_connector", None)
-    if callable(has_connector):
-        return bool(has_connector(name))
-    if getattr(kv_transfer_config, "kv_connector", None) == name:
-        return True
-    if getattr(kv_transfer_config, "kv_connector", None) == "MultiConnector":
-        extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
-        return any(c.get("kv_connector") == name for c in extra.get("connectors", []))
-    return False
 
 
 def validate_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
@@ -39,22 +28,29 @@ def validate_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
     if kv_transfer_config is None:
         return
 
-    if _has_kv_connector(kv_transfer_config, "AscendStoreConnector"):
+    if kv_transfer_config.has_connector("AscendStoreConnector"):
         raise ValueError(
             "hisparse_config.auto_total_host_mem_gib cannot be combined with AscendStoreConnector; "
             "configure HiSparseConnector and AscendStoreConnector explicitly in MultiConnector."
         )
 
     for name in _ASCEND_UNSUPPORTED_EXTERNAL_STORE_CONNECTORS:
-        if _has_kv_connector(kv_transfer_config, name):
+        if kv_transfer_config.has_connector(name):
             raise ValueError(
                 f"hisparse_config.auto_total_host_mem_gib cannot be combined with {name}; "
                 f"HiSparseConnector is not supported with {name}."
             )
 
+    if kv_transfer_config.has_connector("AscendOffloadingConnector"):
+        raise ValueError(
+            "hisparse_config.auto_total_host_mem_gib cannot be combined with AscendOffloadingConnector; "
+            "remove it so auto_total_host_mem_gib manages OffloadingConnector automatically or configure "
+            "connectors explicitly."
+        )
+
     parallel_config = getattr(vllm_config, "parallel_config", None)
     pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
-    if pcp_size > 1 and _has_kv_connector(kv_transfer_config, "OffloadingConnector"):
+    if pcp_size > 1 and kv_transfer_config.has_connector("OffloadingConnector"):
         raise ValueError(
             "hisparse_config.auto_total_host_mem_gib with prefix caching (OffloadingConnector) "
             "is not supported when prefill_context_parallel_size > 1; "
@@ -63,9 +59,7 @@ def validate_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
 
 
 def reconcile_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
-    """Validate and order connectors built by ``hisparse_config.auto_total_host_mem_gib``."""
-    validate_hisparse_auto_host_mem_config(vllm_config)
-
+    """Order connectors built by ``hisparse_config.auto_total_host_mem_gib``."""
     attention_config = getattr(vllm_config, "attention_config", None)
     hisparse_config = getattr(attention_config, "hisparse_config", None)
     if getattr(hisparse_config, "auto_total_host_mem_gib", None) is None:
