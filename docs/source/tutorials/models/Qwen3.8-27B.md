@@ -956,6 +956,78 @@ Each hardware profile has its own tab below.
     - `engine_id` must be unique across all services in the same PD cluster. Each service must also use its own HTTP port and Mooncake KV port.
     - If multiple PD deployments run on the same host, stagger their HTTP and Mooncake KV ports.
 
+    **Layerwise Prefill KV offload (1P1D)**
+
+    For layerwise offload on a single host, use only P0 and D0 from the scripts above, with TP2 on each role.
+    Use the layerwise push proxy in step 5 instead of the standard Pull proxy.
+    Prefill writes each layer to Memcache and pushes it to Decode before reusing the device buffer.
+    Full-attention K/V and Gated DeltaNet convolution and recurrent states participate.
+    The independent first layer and MTP draft layer keep resident storage.
+
+    1. Start the A3 Memcache MetaService and export `MMC_LOCAL_CONFIG_PATH` in
+       the Prefill environment as described in the
+       [Prefill preparation guide](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md#prefill-nodes).
+    2. On both roles, keep `VLLM_KV_CACHE_LAYOUT=HND` and replace
+       `--no-enable-prefix-caching` with `--enable-prefix-caching`. This selects
+       aligned GDN state. Shared GDN buffers require zero prefill checkpoint blocks.
+       Keep Prefill eager and retain the same MTP configuration on both roles.
+    3. Replace the Prefill `--kv-transfer-config` argument with the following.
+       Set the engine ID on the outer connector so both children inherit it.
+
+        ```json
+        {
+          "kv_connector": "MultiConnector",
+          "kv_role": "kv_producer",
+          "kv_buffer_device": "npu",
+          "engine_id": "0",
+          "kv_port": 58010,
+          "kv_connector_extra_config": {
+            "connectors": [
+              {
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_producer",
+                "kv_buffer_device": "npu",
+                "kv_port": 58010,
+                "kv_connector_extra_config": {
+                  "use_layerwise": true,
+                  "prefill": {"dp_size": 1, "tp_size": 2},
+                  "decode": {"dp_size": 1, "tp_size": 2}
+                }
+              },
+              {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_producer",
+                "kv_connector_extra_config": {
+                  "backend": "memcache",
+                  "use_layerwise": true,
+                  "layerwise_num_shared_buffers": 3,
+                  "layerwise_independent_layers": [0]
+                }
+              }
+            ]
+          }
+        }
+        ```
+
+    4. In the Decode transfer configuration, keep `kv_connector` set to
+       `MooncakeConnectorV2` and add `"use_layerwise": true` alongside
+       `prefill` and `decode` in `kv_connector_extra_config`.
+    5. Once both roles are healthy, launch the layerwise push proxy from
+       `examples/disaggregated_prefill_v1/`. The proxy host must be reachable
+       from Decode for the metaserver callback.
+
+        ```bash
+        python load_balance_proxy_layerwise_server_example.py \
+            --host 127.0.0.1 --port 8199 \
+            --prefiller-hosts 127.0.0.1 --prefiller-ports 8081 \
+            --decoder-hosts 127.0.0.1 --decoder-ports 8088
+        ```
+
+    Send a request through the proxy. Check for the shared backing size on both
+    Prefill ranks, successful Memcache writes, and Decode external cache hits.
+    For a token-level comparison, use the same layerwise push deployment with
+    only the Mooncake child on Prefill as the reference.
+
 === "Atlas 800I A2"
 
     This example deploys **1P1D on one 8-NPU Atlas 800I A2 host**, with each service group using TP2 on 2 NPUs. On A2 (8 x 64GB per node), TP2 is the recommended group size: TP1 does not provide enough HBM headroom for the 262144-token context, and TP4 would leave only 2 NPUs for the whole PD cluster.
