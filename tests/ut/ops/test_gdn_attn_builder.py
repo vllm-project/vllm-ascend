@@ -3104,3 +3104,22 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+def test_stage_mixed_query_start_locs_matches_device_cumsum() -> None:
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder)
+    builder.spec_query_start_loc_cpu = torch.zeros(16, dtype=torch.int32)
+    builder.non_spec_query_start_loc_cpu = torch.zeros(16, dtype=torch.int32)
+    query_start_loc_cpu = torch.tensor([0, 2, 7, 10, 14], dtype=torch.int32)
+    spec_mask = torch.tensor([True, False, True, False], dtype=torch.bool)
+    query_lens = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+    non_spec_cpu = torch.cat((query_lens.new_zeros(1), query_lens[~spec_mask].cumsum(0))).to(torch.int32)
+
+    spec_loc, non_spec_loc = builder._stage_mixed_query_start_locs(
+        query_start_loc_cpu, spec_mask, 2, non_spec_cpu, torch.device("cpu")
+    )
+
+    assert torch.equal(spec_loc, torch.tensor([0, 2, 5], dtype=torch.int32))
+    assert torch.equal(non_spec_loc, torch.tensor([0, 5, 9], dtype=torch.int32))
+    assert spec_loc.dtype == torch.int32
+    assert non_spec_loc.dtype == torch.int32
