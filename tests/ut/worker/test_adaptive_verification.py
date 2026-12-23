@@ -469,3 +469,52 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
         descriptor = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=5, max_query_len=4)
         assert manager.refill_draft_budget(descriptor, SimpleNamespace(), 2, decode_graph_eligible=True) == 5
         assert manager._batch_budget[2] == 3
+
+
+def test_av_startup_reports_actual_target_and_draft_builders(monkeypatch):
+    log = Mock()
+    monkeypatch.setattr(patch_model_runner, "logger", log)
+    builder = Mock()
+    builder.get_cudagraph_support.return_value = AttentionCGSupport.UNIFORM_BATCH
+    builder.get_varlen_cudagraph_max_query_len.return_value = 8
+    target = _attn_group(AscendDSABackend, builder)
+    draft = _attn_group(AscendSFABackend, builder)
+    runner = SimpleNamespace(
+        attn_groups=[[target, draft, SimpleNamespace(metadata_builders=[])]],
+        req_states=SimpleNamespace(num_speculative_steps=7),
+        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        vllm_config=object(),
+    )
+    additional = (AttentionCGSupport.ALWAYS, None)
+    log.isEnabledFor.return_value = False
+    patch_model_runner._log_av_capabilities(runner, set(target.layer_names), additional)
+    builder.get_cudagraph_support.assert_not_called()
+    log.isEnabledFor.return_value = True
+    patch_model_runner._log_av_capabilities(runner, set(target.layer_names), additional)
+    summary, first, second = log.debug.call_args_list
+    assert summary.args[1:] == (8, additional)
+    assert first.args[1:] == ("target", "AscendDSABackend", "Mock", AttentionCGSupport.UNIFORM_BATCH, True, 8, 8)
+    assert second.args[1:3] == ("draft", "AscendSFABackend")
+
+
+@pytest.mark.parametrize("support,bound", [(AttentionCGSupport.NEVER, 8), (AttentionCGSupport.UNIFORM_BATCH, 4)])
+def test_av_rejects_insufficient_target_graph_even_with_capable_draft(support, bound):
+    target = _attn_group(AscendDSABackend, Mock())
+    draft = _attn_group(AscendSFABackend, Mock())
+    target.metadata_builders[0].get_cudagraph_support.return_value = support
+    target.metadata_builders[0].get_varlen_cudagraph_max_query_len.return_value = bound
+    draft.metadata_builders[0].get_cudagraph_support.return_value = AttentionCGSupport.ALWAYS
+    kwargs = _adaptive_manager_kwargs([draft, target], steps=7)
+    with pytest.raises(ValueError, match="AscendDSABackend allows"):
+        adaptive.maybe_create_adaptive_verification_manager(**kwargs, target_layer_names=set(target.layer_names))
+    draft.metadata_builders[0].get_cudagraph_support.assert_not_called()
+
+
+def test_av_rejects_unbounded_additional_group():
+    target = _attn_group(AscendDSABackend, Mock())
+    target.metadata_builders[0].get_cudagraph_support.return_value = AttentionCGSupport.ALWAYS
+    with pytest.raises(ValueError, match="AuxiliaryAttention allows none"):
+        adaptive.maybe_create_adaptive_verification_manager(
+            **_adaptive_manager_kwargs([target], steps=7),
+            additional_attn_cg_support=(AttentionCGSupport.UNIFORM_BATCH, "AuxiliaryAttention"),
+        )

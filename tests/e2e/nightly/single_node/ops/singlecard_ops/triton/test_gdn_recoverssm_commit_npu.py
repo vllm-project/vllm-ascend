@@ -20,6 +20,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     padded_layer,
     replay_commit,
     trace_launches,
+    verify,
 )
 from vllm_ascend.ops.triton.gdn import gdn_recoverssm_commit as gdn  # noqa: E402
 
@@ -221,3 +222,54 @@ def test_commit_configured_window_dispatch(
             assert args["UNROLL_COMMIT"] == a5
     check_accuracy(state, expected_state, record_property, "dispatch_commit")
     record_property("commit_kernel", selected)
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@torch.inference_mode()
+def test_adaptive_recoverssm_verify_commit_graph(npu, record_property, width):
+    """The next verify must read only the checkpoint committed by the preceding replay."""
+    layer, backing = packed_layer(npu, 4, 4, 8, 128, 128, width, torch.float32, False)
+    _, state, replay = layer.kv_cache
+    inputs = model_inputs(npu, width + 1, 4, 8, 128, 128)
+    table = state_address_table(state, replay)
+    pages = torch.tensor([1, 2], device=npu, dtype=torch.int32)
+    starts = torch.tensor([0, width, width + 1], device=npu, dtype=torch.int32)
+    counts = torch.ones_like(pages)
+    zeros = torch.zeros_like(pages)
+
+    def forward():
+        output = verify(inputs, layer, starts, pages, width)
+        gdn.gdn_recoverssm_commit(
+            state,
+            replay,
+            table,
+            pages,
+            counts,
+            pages,
+            zeros,
+            zeros,
+            spec_query_len=width,
+            align_mode=False,
+        )
+        return output
+
+    initial = backing.clone()
+    forward()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        result = forward()
+    backing.copy_(initial)
+    reference = state.cpu().clone()
+    for step, (first, commits) in enumerate(((width, [width, 1]), (1, [1, width - 1]), (width, [2, 1]))):
+        offsets = [0, first, width + 1]
+        starts.copy_(torch.tensor(offsets))
+        counts.copy_(torch.tensor(commits))
+        expected, histories, _ = cpu_reference(inputs, reference, offsets, [1, 2])
+        for row, count in enumerate(commits):
+            reference[row + 1].copy_(histories[row][count])
+        graph.replay()
+        torch.npu.synchronize()
+        check_accuracy(result, expected, record_property, f"adaptive_verify_{step}")
+        check_accuracy(state[1:3], reference[1:3], record_property, f"adaptive_commit_{step}")
+        torch.testing.assert_close(state.cpu()[[0, 3]], reference[[0, 3]], atol=0, rtol=0)

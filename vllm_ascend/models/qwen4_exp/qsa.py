@@ -1464,7 +1464,8 @@ def _adaptive_qsa_bound(config, cache_spec=None) -> int | None:
         or parallel.decode_context_parallel_size != 1
     ):
         return None
-    return spec.num_speculative_tokens + 1
+    steps = getattr(config, "num_spec_tokens_for_verification", spec.num_speculative_tokens)
+    return steps + 1 if steps else None
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
