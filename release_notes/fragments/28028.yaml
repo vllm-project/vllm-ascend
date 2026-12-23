@@ -1,0 +1,8 @@
+pr: 28028
+entries:
+  - category: bugfix
+    text: >-
+      With ShortRequestFirst and its default FCFS short queue, long requests now
+      keep their accumulated wait time when cache-aware admission reorders the
+      queue. Repeated prefix hits could previously keep a long request behind
+      new short requests even with a positive `long_max_wait_ms`.
