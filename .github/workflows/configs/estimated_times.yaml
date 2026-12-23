@@ -295,6 +295,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_dcp_pre_post.py: 50
   tests/e2e/pull_request/two_card/ops/triton/test_deepseek_v4_compressor_from_projected.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_deepseek_v4_compressor_lora.py: 45
+  tests/e2e/pull_request/two_card/ops/triton/test_dflash2_grouped_conv.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_dflash_candidate_sampler.py: 80
   tests/e2e/pull_request/two_card/ops/triton/test_dspark_expert_pool.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_dspark_swa_indices.py: 45
@@ -319,6 +320,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_glm5next_int8_kpool_cache.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_glm5next_output_writeback.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_glm5next_state_gather_npu.py: 30
+  tests/e2e/pull_request/two_card/ops/triton/test_glm_kda_indexed_norm.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hisparse.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hisparse_gather_compact.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hisparse_gather_plan.py: 45
@@ -326,10 +328,8 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_hisparse_representatives.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hy4_c8_sparse_attention.py: 70
   tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_build_reuse_indices.py: 45
-  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_compact_c8_rows.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_dual_rms_concat.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_gated_residual.py: 45
-  tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_paged_c8_attention.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_rounded_add_rms_norm.py: 45
   tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_gate.py: 60
   tests/e2e/pull_request/two_card/ops/triton/test_hy4_engram_hash.py: 45
