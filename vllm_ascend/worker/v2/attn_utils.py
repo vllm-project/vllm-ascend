@@ -129,6 +129,7 @@ from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_bu
 from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
+_STEP5_AUX_CACHE_SUFFIXES = (".csa_tail_ring", ".sparse_summary_cache")
 
 
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
@@ -852,7 +853,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     if parallel_config.decode_context_parallel_size != 1 or parallel_config.prefill_context_parallel_size != 1:
         return False
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if layout is not KVCacheLayout.BLNHC and not (layout.is_layer_compact and layout.is_block_compact):
+    if not (layout.is_layer_compact and layout.is_block_compact):
         return False
     return len({spec.page_size_bytes for spec in specs}) == 1 and all(
         spec.dtype in (torch.float16, torch.bfloat16)
@@ -1106,7 +1107,7 @@ def _allocate_kv_cache(
             continue
 
         # Single-tensor auxiliary states have no V plane to split on fallback.
-        if _uses_native_single_tensor_view(example_spec):
+        if example_layer_name.endswith(_STEP5_AUX_CACHE_SUFFIXES):
             for name in shared_names:
                 kv_cache_raw_tensors[name] = _allocate_int8_cache_tensor(
                     kv_cache_config.num_blocks * layer_kv_cache_spec[name].page_size_bytes, alignment, device
@@ -1422,7 +1423,7 @@ def create_kv_cache_runtime_views(
                 uses_contiguous = False
             elif (
                 isinstance(layer_spec, CircularBufferSpec)
-                or (layout is KVCacheLayout.BLNHC and _uses_native_single_tensor_view(layer_spec))
+                or (layout is KVCacheLayout.BLNHC and name.endswith(_STEP5_AUX_CACHE_SUFFIXES))
                 or is_hidden_state_cache_spec(layer_spec)
                 or getattr(backend, "uses_upstream_cache_view", False)
             ):
@@ -1431,10 +1432,7 @@ def create_kv_cache_runtime_views(
                 # upstream's [B, H, N, D] views directly. Narrow descriptor to
                 # this layer and keep layer_stride > 0 for compute_layout_strides.
                 layer_descriptor = replace(
-                    descriptor,
-                    layers=[name],
-                    offset=start,
-                    layer_stride=descriptor.layer_stride or descriptor.block_stride,
+                    descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
                 )
                 (caches[name],) = create_kv_cache_views(
                     backing,
@@ -1495,21 +1493,6 @@ def _resolve_cache_attention_groups(
         }
     attn_groups = _get_cache_attention_groups(kv_cache_config, attn_layers, shared_layers, kernel_block_sizes)
     return attn_layers, shared_layers, attn_groups
-
-
-def _uses_native_single_tensor_view(spec: KVCacheSpec) -> bool:
-    """Select the dense single-tensor view for a summary or circular state.
-
-    A zero V width means there is no separate V component. MLA and packed
-    pages can also have zero V width and require their own view logic.
-    """
-    return (
-        type(spec) in (FullAttentionSpec, CircularBufferSpec)
-        and spec.head_size_v == 0
-        and spec.num_head_slots is None
-        and spec.state_content_bytes is None
-        and spec.kv_quant_mode == KVQuantMode.NONE
-    )
 
 
 if not vllm_version_is("0.35.0"):
@@ -1616,7 +1599,7 @@ def _has_compatible_unified_cache_layout(
     kv_cache_groups: Sequence["KVCacheGroup"],
     layout: KVCacheLayout,
 ) -> bool:
-    if layout is not KVCacheLayout.BLNHC and not (layout.is_layer_compact and layout.is_block_compact):
+    if not (layout.is_layer_compact and layout.is_block_compact):
         return False
     return not any(
         getattr(spec, "store_on_host", False)
@@ -1632,28 +1615,25 @@ def can_use_unified_kv_cache(
     layout: KVCacheLayout | None = None,
     attn_groups: Sequence[AttentionGroup] | None = None,
 ) -> bool:
-    """Use the same layout and backend checks for budgeting and allocation."""
-    if not any(group.layer_names for group in kv_cache_groups):
+    """Return whether cache owners declare unified KV backing compatibility."""
+    names = [name for group in kv_cache_groups for name in group.layer_names]
+    if not names:
         return False
     resolved_layout = layout if layout is not None else vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
         return False
-
-    def supports(backend: Any, spec: KVCacheSpec) -> bool:
-        if resolved_layout is KVCacheLayout.BLNHC:
-            return _supports_kv_cache_runtime_views(backend, spec) or _uses_native_single_tensor_view(spec)
-        return getattr(backend, "supports_unified_kv_cache", False) is True
-
     if attn_groups is not None:
-        return bool(attn_groups) and all(supports(group.backend, group.kv_cache_spec) for group in attn_groups)
+        return bool(attn_groups) and all(
+            getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups
+        )
     # Without registered owners there is no backend declaration to trust.
     if getattr(vllm_config, "compilation_config", None) is None:
         return False
     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
     return all(
-        (layer := attn_layers.get(name)) is not None and supports(layer.get_attn_backend(), spec)
-        for group in kv_cache_groups
-        for name, spec in get_group_layer_layouts(group).items()
+        (layer := attn_layers.get(name)) is not None
+        and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
+        for name in names
     )
 
 
@@ -1665,6 +1645,11 @@ def _can_use_unified_kv_cache(
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+    if layout is KVCacheLayout.BLNHC:
+        # Only Step5 uses the unified allocator with interleaved layer pages.
+        return model_type in ("step5", "step5_vl", "step5_mtp") and not any(
+            getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()
+        )
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
         return can_use_unified_kv_cache(
             vllm_config,
@@ -2004,15 +1989,20 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            # Native single-tensor states carry their geometry in the spec.
-            if _uses_native_single_tensor_view(kv_cache_spec):
+            # In Step5, the per-request CSA tail ring (CircularBufferSpec) and the
+            # per-block FP8 sparse summary page (FullAttentionSpec) carry
+            # their geometry in the upstream spec fields; the typed page
+            # view is the generic compute_layer_kv_cache_shape_bytes +
+            # as_strided reshape, and the layers unpack it themselves in
+            # bind_kv_cache.
+            if layer_name.endswith(_STEP5_AUX_CACHE_SUFFIXES):
                 if not isinstance(raw_cache, torch.Tensor):
-                    raise ValueError(f"Single-tensor cache for {layer_name} must use one raw tensor.")
+                    raise ValueError(f"Step5 auxiliary cache for {layer_name} must use one raw tensor.")
                 page_bytes = kv_cache_spec.page_size_bytes
                 shape = compute_layer_kv_cache_shape_bytes(kv_cache_spec, kv_cache_config.num_blocks)
                 if math.prod(shape[1:]) > page_bytes:
                     raise ValueError(
-                        f"Single-tensor cache view for {layer_name} must "
+                        f"Step5 auxiliary cache view for {layer_name} must "
                         f"fit inside one {page_bytes}-byte physical page."
                     )
                 strides = [page_bytes, *torch.empty(shape[1:]).stride()]

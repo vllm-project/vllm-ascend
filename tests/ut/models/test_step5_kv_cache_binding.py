@@ -265,25 +265,16 @@ def test_step5_blnhc_views_bind_to_upstream_ring_and_summary_layers(monkeypatch)
     assert ring_layer_2.rows.storage_offset() - ring_layer.rows.storage_offset() == RING_PAGE // 2
 
 
-def test_blnhc_uses_negotiated_layout_without_probing_shapes(monkeypatch):
-    config = _vllm_config()
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs(_specs()))
-    layers = _attn_layers(swa_backend=AscendAttentionBackend)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(
-        AscendAttentionBackend, "get_runtime_shapes_and_dtypes", Mock(side_effect=AssertionError("shape probe"))
-    )
-    assert attn_utils_v2.can_use_unified_kv_cache(config, groups)
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLHNC)
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.LBNHC)
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, attn_groups=[])
-    del layers[L0]
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups)
+def test_step5_blnhc_keeps_host_cache_out_of_unified_allocation():
+    host = SimpleNamespace(layer_names=[L0], kv_cache_spec=SimpleNamespace(store_on_host=True))
+    plan = SimpleNamespace(kv_cache_groups=[host])
+    assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
 
 
-@pytest.mark.parametrize("swa_backend", [AscendAttentionBackend, AscendFlashAttentionBackend], ids=["gqa", "fa3"])
-def test_worker_budget_and_blnhc_allocator_share_eligibility_gate(monkeypatch, swa_backend) -> None:
-    vllm_config = _vllm_config(layout=KVCacheLayout.BLNHC)
+@pytest.mark.parametrize("model_type", ["step5", "step5_vl", "step5_mtp"])
+def test_step5_worker_preserves_shared_cache_budget(monkeypatch, model_type) -> None:
+    vllm_config = _vllm_config()
+    vllm_config.model_config.hf_text_config.model_type = model_type
     builder = AscendKVCacheConfigBuilder()
     specs = _specs()
     groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(specs))
@@ -299,12 +290,8 @@ def test_worker_budget_and_blnhc_allocator_share_eligibility_gate(monkeypatch, s
     monkeypatch.setattr(worker, "get_kv_cache_layer_configs", lambda: make_layer_cache_configs(specs))
     monkeypatch.setattr(worker_mod, "get_kv_cache_groups", lambda *_: groups)
 
-    # BLNHC runtime views preserve the full shared-backing budget.
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: _attn_layers(swa_backend=swa_backend))
     assert worker._scale_kv_cache_memory_for_multi_group(100_000) == 100_000
-
-    # Backends without runtime views keep the per-layer budget.
-    monkeypatch.delattr(swa_backend, "get_runtime_shapes_and_dtypes")
+    worker.model_runner.supports_standardized_shared_kv_backing = False
     assert worker._scale_kv_cache_memory_for_multi_group(100_000) < 100_000
 
 
@@ -334,8 +321,8 @@ def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
         assert torch.all(page == value)
 
 
-def test_backend_without_runtime_views_falls_back_to_separate_pages(monkeypatch):
-    monkeypatch.delattr(AscendAttentionBackend, "get_runtime_shapes_and_dtypes")
+def test_step5_auxiliary_views_on_separate_pages(monkeypatch):
+    monkeypatch.setattr(attn_utils_v2, "_can_use_unified_kv_cache", lambda *_: False)
     _, caches = _plan_and_allocate(monkeypatch, swa_backend=AscendAttentionBackend)
     if not attn_utils_v2.vllm_version_is("0.35.0"):
         assert isinstance(caches, attn_utils_v2._SplitKVCacheViews)
@@ -356,16 +343,21 @@ def test_blnhc_uses_padded_flash_attention_views(monkeypatch):
     assert key.untyped_storage().data_ptr() == caches[L0][0].untyped_storage().data_ptr()
 
 
-@pytest.mark.parametrize("backend", [AscendAttentionBackend, FA1Backend], ids=["gqa", "fa1"])
-def test_dense_attention_keeps_default_layout_and_accepts_explicit_blnhc(monkeypatch, backend):
-    # No DSA or auxiliary layers on this worker.
+@pytest.mark.parametrize(
+    "model_type, shared", [("step5", True), ("step5_vl", True), ("step5_mtp", True), ("other", False)]
+)
+def test_blnhc_dense_only_stage_shares_storage_only_for_step5(monkeypatch, model_type, shared):
+    # A PP stage may have only dense layers and still use the layout resolved by the other stages.
     config = _vllm_config()
-    config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(model_type="other")
+    config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
     spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs({L0: spec, L1: spec}))
-    layers = {name: SimpleNamespace(get_attn_backend=lambda: backend) for name in (L0, L1)}
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, make_layer_cache_configs({L0: spec, L1: spec}))
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend) for name in (L0, L1)}
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    default = get_supported_kv_cache_layouts([backend])[0]
-    assert default is KVCacheLayout.LBNHC
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=default)
-    assert attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLNHC)
+    assert get_supported_kv_cache_layouts([AscendAttentionBackend])[0] is KVCacheLayout.LBNHC
+    caches = attn_utils_v2.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK])
+    assert (caches[L0][0].untyped_storage().data_ptr() == caches[L1][0].untyped_storage().data_ptr()) is shared
