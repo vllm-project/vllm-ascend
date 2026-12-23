@@ -1,0 +1,7 @@
+pr: 27987
+entries:
+  - category: bugfix
+    text: >-
+      Incomplete MXFP8 updates could silently overwrite weights or scales.
+      Send both for each updated layer. If direct reload rejects a rule in
+      `--sleep-preserve-parameter-names`, remove the matching rule and resend the full update.
