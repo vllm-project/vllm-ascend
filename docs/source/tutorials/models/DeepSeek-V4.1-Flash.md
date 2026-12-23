@@ -835,7 +835,7 @@ that includes that change to get the optimization with the same serving flags.
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true,"draft_enable_eplb":false}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
@@ -2216,7 +2216,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true,"draft_enable_eplb":false}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
