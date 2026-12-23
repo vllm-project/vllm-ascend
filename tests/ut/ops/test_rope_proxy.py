@@ -260,10 +260,7 @@ def test_get_cos_and_sin_filters_configs_by_layer():
         ) = old_state
 
 
-@pytest.mark.parametrize("shared_config", [True, False])
-def test_dspark_context_rope_reuses_all_layer_configs(monkeypatch, shared_config):
-    from vllm_ascend.models.deepseek_v4 import dspark
-
+def _dspark_rope_tables(monkeypatch, shared_config):
     names = [f"mtp.{i}.self_attn.attn" for i in range(3)]
     configs = ["first", "first" if shared_config else "second", "first"]
     tables = {
@@ -273,6 +270,50 @@ def test_dspark_context_rope_reuses_all_layer_configs(monkeypatch, shared_config
     monkeypatch.setattr(_ROPE_STATE, "full_rope_cache", {key: (table, -table) for key, table in tables.items()})
     monkeypatch.setattr(_ROPE_STATE, "registry_summary", {key: {"default"} for key in tables})
     monkeypatch.setattr(_ROPE_STATE, "layer_info", {name: (key, ["default"]) for name, key in zip(names, configs)})
+    return names, configs, tables
+
+
+@pytest.mark.parametrize("shared_config", [True, False])
+def test_dspark_query_rope_refreshes_once_per_forward(monkeypatch, shared_config):
+    from vllm_ascend.ops import dsa
+
+    names, configs, tables = _dspark_rope_tables(monkeypatch, shared_config)
+    target = {key: {"default": (torch.zeros_like(t), torch.zeros_like(t))} for key, t in tables.items()}
+    draft = {key: {"default": ([torch.empty_like(t)], [torch.empty_like(t)])} for key, t in tables.items()}
+    monkeypatch.setattr(_ROPE_STATE, "runtime_buffer", target)
+    monkeypatch.setattr(_ROPE_STATE, "spec_runtime_buffer", draft)
+    monkeypatch.setattr(_ROPE_STATE, "runtime_views", {})
+    positions = torch.tensor([1, 3], device="cpu")
+    hidden = torch.zeros(2, 4, device="cpu")
+    wrappers = [
+        SimpleNamespace(prefix=name, dspark_rope_layers=names if i == 0 else None) for i, name in enumerate(names)
+    ]
+    gather = Mock(wraps=torch.gather)
+    monkeypatch.setattr(torch, "gather", gather)
+    cos, sin = rope_dsv4.get_dspark_rope_views(names, len(positions))
+    gather.assert_not_called()
+
+    def check_rope(hidden_states, output, name):
+        table = tables[_ROPE_STATE.layer_info[name][0]]
+        torch.testing.assert_close(cos[name], table[positions])
+        torch.testing.assert_close(sin[name], -table[positions])
+
+    monkeypatch.setattr(dsa, "dsa_forward", check_rope)
+    for step, pos in enumerate(([1, 3], [2, 4]), start=1):
+        positions.copy_(torch.tensor(pos, device="cpu"))
+        for wrapper in wrappers:
+            dsa.AscendDeepseekSparseAttention.forward(wrapper, positions, hidden)
+        assert gather.call_count == 2 * len(set(configs)) * step
+    for groups in target.values():
+        for buffer in groups["default"]:
+            assert torch.count_nonzero(buffer) == 0
+
+
+@pytest.mark.parametrize("shared_config", [True, False])
+def test_dspark_context_rope_reuses_all_layer_configs(monkeypatch, shared_config):
+    from vllm_ascend.models.deepseek_v4 import dspark
+
+    names, configs, tables = _dspark_rope_tables(monkeypatch, shared_config)
     positions = torch.tensor([1, 3], device="cpu")
     states = torch.zeros(2, 4, device="cpu")
     slots = [torch.tensor([i, i + 1], device="cpu") for i in range(3)]
@@ -305,6 +346,7 @@ def test_dspark_context_rope_reuses_all_layer_configs(monkeypatch, shared_config
         return kv
 
     model = SimpleNamespace(
+        _rope_layers=names,
         context_wkv_proj=Mock(return_value=stacked_kv),
         num_dspark_layers=len(layers),
         config=SimpleNamespace(head_dim=head_dim),

@@ -156,8 +156,14 @@ class DeepseekV4DSparkModel(nn.Module):
             }
         )
         self._oproj_buffer_pool = _init_draft_oproj_pool(self.layers, vllm_config)
+        self._rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
 
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
+        if not vllm_config.speculative_config.prefill_context_kv_only:
+            # One writer per query forward, including when the layers span multiple cache groups.
+            first_layer.self_attn.dsa_attn.dspark_rope_layers = self._rope_layers
+            for layer in self.layers.values():
+                layer.self_attn.dsa_attn.dsa_attn.uses_dspark_rope = True
         self.use_sequence_parallel_moe = first_layer.use_sequence_parallel_moe
 
         # Stack the WKV projections from all DSpark layers into one linear.
@@ -327,10 +333,9 @@ class DeepseekV4DSparkModel(nn.Module):
         if context_slot_mapping is None:
             return
 
-        rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
         rope = get_cos_and_sin_dsa(
             context_positions,
-            layer_names=rope_layers,
+            layer_names=self._rope_layers,
         )
         for layer_idx, (layer, kv) in enumerate(zip(self.layers.values(), all_kv.unbind(1), strict=True)):
             layer_context_slot_mapping = context_slot_mapping[layer_idx]

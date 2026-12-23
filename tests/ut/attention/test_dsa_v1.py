@@ -272,7 +272,7 @@ def _make_vllm_config(num_speculative_tokens: int | None = None) -> SimpleNamesp
                 speculator_config=SimpleNamespace(num_scheduled_spec_tokens=num_speculative_tokens),
             )
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}),
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
     )
 
@@ -304,11 +304,31 @@ def _make_builder(
             device=torch.device("cpu"),
         )
 
+    # Keep CPU fixtures on the PyTorch path even when Triton is installed.
+    builder._dspark_swa_indices_fast_path_eligible = MagicMock(return_value=False)
+
     # These caches are supplied by model_runner through build() in production.
     builder.common_ratio_to_sas_metadata = {}
     builder.seq_lens = torch.tensor([8, 6], dtype=torch.int32)
     builder.num_decodes = 2
     return builder
+
+
+def test_builder_binds_dspark_rope_for_the_full_capture_bucket():
+    config = _make_vllm_config()
+    context = config.compilation_config.static_forward_context
+    context["model.layers.0.self_attn.attn"] = SimpleNamespace(uses_dspark_rope=True)
+    builder = _make_builder(compressor_ratio=1, vllm_config=config)
+    context.clear()
+
+    req = SimpleNamespace(cos=None, sin=None, rope_positions=None)
+    common = SimpleNamespace(num_actual_tokens=2, num_input_tokens=4)
+    views = (torch.ones(4), torch.zeros(4))
+    with patch("vllm_ascend.attention.dsa_v1.get_dspark_rope_views", return_value=views) as bind:
+        builder._prepare_rope(common, req, can_use_rope_cache=True, full_graph_mode=True)
+    bind.assert_called_once_with(builder.layer_names, 4)
+    assert req.cos is views[0] and req.sin is views[1]
+    assert req.rope_positions is None
 
 
 @pytest.mark.parametrize(
@@ -507,6 +527,7 @@ def test_build_req_metadata_defers_device_work_to_fixed_buffers(
     common_attn_metadata = SimpleNamespace(
         num_reqs=2,
         num_input_tokens=3,
+        slot_mapping=torch.arange(3, dtype=torch.int32),
         positions=torch.arange(3),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -567,6 +588,7 @@ def test_full_graph_compressor_metadata_uses_capture_bucket_extent():
     common_attn_metadata = SimpleNamespace(
         num_reqs=4,
         num_input_tokens=4,
+        slot_mapping=torch.arange(4, dtype=torch.int32),
         positions=torch.arange(4),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -831,6 +853,7 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
     common = SimpleNamespace(
         num_reqs=1,
         num_input_tokens=5,
+        slot_mapping=torch.arange(5, dtype=torch.int32),
         positions=torch.arange(seq_len - 5, seq_len),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -911,6 +934,9 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
         num_reqs=1,
         num_actual_tokens=count,
         num_input_tokens=count,
+        slot_mapping=torch.tensor(
+            [4 * builder.storage_block_size + 7, -1, 8 * builder.storage_block_size], dtype=torch.int32
+        ),
         seq_lens=lengths,
         block_table_tensor=torch.tensor([[4, 8]], dtype=torch.int32),
         query_start_loc=torch.tensor([0, count], dtype=torch.int32),
@@ -930,8 +956,9 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
     )
     builder._build_sas_metadata = MagicMock()
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan") as plan:
-        builder.build(0, common, common_ratio_to_sas_metadata=shared, formatted_slot_mapping=expected)
+        metadata = builder.build(0, common, common_ratio_to_sas_metadata=shared, formatted_slot_mapping=expected)
     plan.assert_not_called()
+    assert metadata.req_metadata.raw_slot_mapping.data_ptr() == common.slot_mapping.data_ptr()
     assert builder.slot_mapping.data_ptr() == pointer
     torch.testing.assert_close(builder.slot_mapping[:count], expected, rtol=0, atol=0)
     expected.zero_()
@@ -949,6 +976,7 @@ def test_build_req_metadata_preserves_zero_max_sequence_lengths():
     common_attn_metadata = SimpleNamespace(
         num_reqs=2,
         num_input_tokens=0,
+        slot_mapping=torch.empty(0, dtype=torch.int32),
         positions=torch.empty(0, dtype=torch.int64),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -987,6 +1015,7 @@ def test_build_req_metadata_clears_graph_padding_rows():
     common_attn_metadata = SimpleNamespace(
         num_reqs=3,
         num_input_tokens=2,
+        slot_mapping=torch.arange(2, dtype=torch.int32),
         positions=torch.tensor([0, 1], dtype=torch.int64),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -1212,7 +1241,7 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
             torch.ops._C_ascend,
             "inplace_partial_rotary_mul",
             create=True,
-        ),
+        ) as inverse_rope,
         patch.object(
             impl,
             "_forward_attention",
@@ -1239,6 +1268,10 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
     assert torch.equal(call.args[1], hidden_states)
     assert call.args[3].attention is None
     assert call.args[3].swa is metadata
+    expected = metadata.req_metadata.cos[layer_name], metadata.req_metadata.sin[layer_name]
+    torch.testing.assert_close(inverse_rope.call_args.args[1], expected[0])
+    expected_sin = expected[1] if inverse_rope.call_args.kwargs["negate_sin"] else -expected[1]
+    torch.testing.assert_close(inverse_rope.call_args.args[2], expected_sin)
     assert call.args[4] is False
     assert call.kwargs == {"prepared_query": None}
 
@@ -3199,6 +3232,7 @@ def test_dspark_compressed_tq_metadata_keeps_full_context(use_tq, ratio, deferre
     common = SimpleNamespace(
         num_reqs=1,
         num_input_tokens=5,
+        slot_mapping=torch.arange(5, dtype=torch.int32),
         positions=torch.arange(256, 261),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -3280,6 +3314,7 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
     common = SimpleNamespace(
         num_reqs=len(cpu_lengths),
         num_input_tokens=builder.num_actual_tokens,
+        slot_mapping=torch.arange(builder.num_actual_tokens, dtype=torch.int32),
         positions=torch.arange(builder.num_actual_tokens),
         query_start_loc_cpu=torch.tensor([0] + cpu_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32),
         query_start_loc=torch.tensor([0] + device_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32),

@@ -113,6 +113,63 @@ class RopeDataProxy:
             return layer_result
 
 
+# DSpark produces all query tokens in one pass, using the first (one-based) draft slot.
+DSPARK_ROPE_DRAFT_INDEX = 1
+
+
+def _rope_config_keys(layer_names: str | Iterable[str]) -> set[str]:
+    names = [layer_names] if isinstance(layer_names, str) else list(layer_names)
+    requested_configs = set()
+    for layer_name in names:
+        info = _ROPE_STATE.layer_info.get(layer_name)
+        if info is None and layer_name.endswith(".swa_cache"):
+            info = _ROPE_STATE.layer_info.get(f"{layer_name.removesuffix('.swa_cache')}.attn")
+        if info is None:
+            raise KeyError(f"Layer {layer_name} not registered.")
+        requested_configs.add(info[0])
+    return requested_configs
+
+
+def _runtime_rope_views(
+    config_key: str, group_name: str, draft_index: int | None, num_tokens: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if draft_index is None:
+        target_buffers = _ROPE_STATE.runtime_buffer.get(config_key, {}).get(group_name)
+        if target_buffers is None:
+            return None
+        buf_cos, buf_sin = target_buffers
+    else:
+        spec_buffers = _ROPE_STATE.spec_runtime_buffer.get(config_key, {}).get(group_name)
+        if spec_buffers is None:
+            return None
+        buf_cos = spec_buffers[0][draft_index - 1]
+        buf_sin = spec_buffers[1][draft_index - 1]
+    view_key = (config_key, group_name, draft_index)
+    cached = _ROPE_STATE.runtime_views.get(view_key)
+    if cached is None or cached[0] is not buf_cos or cached[1] is not buf_sin:
+        cached = (buf_cos, buf_sin, {})
+        _ROPE_STATE.runtime_views[view_key] = cached
+    views_by_size = cached[2]
+    views = views_by_size.get(num_tokens)
+    if views is None:
+        # Target, draft, and multiple graph buckets can alternate row counts.
+        if len(views_by_size) == _ROPE_RUNTIME_VIEW_CACHE_SIZE:
+            del views_by_size[next(iter(views_by_size))]
+        views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
+        views_by_size[num_tokens] = views
+    return views
+
+
+def get_dspark_rope_views(layer_names: Iterable[str], num_tokens: int) -> tuple[RopeDataProxy, RopeDataProxy]:
+    """Bind SWA metadata to the draft rows that the first query layer fills."""
+    data = {}
+    for key in _rope_config_keys(layer_names):
+        views = _runtime_rope_views(key, "default", DSPARK_ROPE_DRAFT_INDEX, num_tokens)
+        assert views is not None, f"Missing DSpark RoPE buffers for {key}"
+        data[key] = {"default": views}
+    return RopeDataProxy(data, is_cos=True), RopeDataProxy(data, is_cos=False)
+
+
 def get_cos_and_sin_dsa(
     positions: torch.Tensor | dict[str, torch.Tensor],
     use_cache: bool = False,
@@ -124,17 +181,7 @@ def get_cos_and_sin_dsa(
     else:
         pos_map = positions
 
-    requested_configs: set[str] | None = None
-    if layer_names is not None:
-        names = [layer_names] if isinstance(layer_names, str) else list(layer_names)
-        requested_configs = set()
-        for layer_name in names:
-            info = _ROPE_STATE.layer_info.get(layer_name)
-            if info is None and layer_name.endswith(".swa_cache"):
-                info = _ROPE_STATE.layer_info.get(f"{layer_name.removesuffix('.swa_cache')}.attn")
-            if info is None:
-                raise KeyError(f"Layer {layer_name} not registered.")
-            requested_configs.add(info[0])
+    requested_configs = _rope_config_keys(layer_names) if layer_names is not None else None
 
     batch_result: dict[Any, Any] = {}
 
@@ -152,31 +199,10 @@ def get_cos_and_sin_dsa(
                 continue
 
             if use_cache:
-                if draft_index is None:
-                    target_buffers = _ROPE_STATE.runtime_buffer.get(config_key, {}).get(group_name)
-                    if target_buffers is None:
-                        continue
-                    buf_cos, buf_sin = target_buffers
-                else:
-                    spec_buffers = _ROPE_STATE.spec_runtime_buffer.get(config_key, {}).get(group_name)
-                    if spec_buffers is None:
-                        continue
-                    buf_cos = spec_buffers[0][draft_index - 1]
-                    buf_sin = spec_buffers[1][draft_index - 1]
                 num_tokens = pos_tensor.size(0)
-                view_key = (config_key, group_name, draft_index)
-                cached = _ROPE_STATE.runtime_views.get(view_key)
-                if cached is None or cached[0] is not buf_cos or cached[1] is not buf_sin:
-                    cached = (buf_cos, buf_sin, {})
-                    _ROPE_STATE.runtime_views[view_key] = cached
-                views_by_size = cached[2]
-                views = views_by_size.get(num_tokens)
+                views = _runtime_rope_views(config_key, group_name, draft_index, num_tokens)
                 if views is None:
-                    # Target, draft, and multiple graph buckets can alternate row counts.
-                    if len(views_by_size) == _ROPE_RUNTIME_VIEW_CACHE_SIZE:
-                        del views_by_size[next(iter(views_by_size))]
-                    views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
-                    views_by_size[num_tokens] = views
+                    continue
 
                 # This is semantically equivalent to the previous
                 # `full_rope_cos[pos_tensor] / full_rope_sin[pos_tensor]`

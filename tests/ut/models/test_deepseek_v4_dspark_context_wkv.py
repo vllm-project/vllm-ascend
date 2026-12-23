@@ -46,7 +46,12 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
         draft_impls.append(impl)
         cache = torch.nn.Module()
         cache.impl = impl
-        result.self_attn = SimpleNamespace(kv_norm=torch.nn.Identity(), dsa_attn=SimpleNamespace(dsa_attn=cache))
+        cache.uses_dspark_rope = False
+        result.self_attn = SimpleNamespace(
+            kv_norm=torch.nn.Identity(),
+            dsa_attn=SimpleNamespace(dsa_attn=cache, dspark_rope_layers=None),
+            rotary_emb=SimpleNamespace(layername=f"layer-{len(draft_impls)}"),
+        )
         return result
 
     monkeypatch.setattr(dspark_module, "DeepseekV4DecoderLayer", layer)
@@ -66,8 +71,12 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
             expected.update((draft_layer.self_attn.kv_norm, draft_layer.self_attn.dsa_attn.dsa_attn))
         assert set(model.context_kv_modules()) == expected
 
+    assert model._rope_layers == ["layer-1", "layer-2", "layer-3"]
     assert len(draft_impls) == 3
-    for impl in draft_impls:
+    for i, (layer, impl) in enumerate(zip(model.layers.values(), draft_impls, strict=True)):
+        wrapper = layer.self_attn.dsa_attn
+        assert wrapper.dspark_rope_layers == (model._rope_layers if not context_only and i == 0 else None)
+        assert wrapper.dsa_attn.uses_dspark_rope == (not context_only)
         if context_only:
             impl.reserve_oproj_buffers.assert_not_called()
             continue
@@ -151,6 +160,7 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
         num_dspark_layers=3,
         config=SimpleNamespace(head_dim=4),
         layers=layers,
+        _rope_layers=[attn.rotary_emb.layername for attn in attns],
     )
 
     def project_shared_kv(kv, positions, attn, rope=None):
