@@ -52,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFa
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     align_swa_blocks,
+    coalesce_adjacent_page_components,
     ensure_zmq_recv,
     ensure_zmq_send,
     get_spec_dcp_rank,
@@ -1335,6 +1336,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         local_head_offset = transfer_head_start - local_head_start
         remote_head_offset = transfer_head_start - remote_head_start
         num_transfer_heads = transfer_head_end - transfer_head_start
+        whole_heads = (
+            local_head_offset == 0
+            and remote_head_offset == 0
+            and num_transfer_heads == local_num_heads == remote_num_heads
+        )
         for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
             local_base_addrs = self.kv_caches_base_addr[local_layer_index]
             remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
@@ -1348,6 +1354,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             if remote_metadata.block_shapes[remote_layer_index][0][0] != remote_num_heads:
                 raise ValueError(f"Mooncake remote head count differs within local spec {spec_index}")
 
+            component_spans: list[tuple[int, int, int, int, int]] = []
             for cache_index, (local_base_addr, remote_base_addr) in enumerate(zip(local_base_addrs, remote_base_addrs)):
                 local_block_shape = self.block_shapes[local_layer_index][cache_index]
                 remote_block_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
@@ -1377,6 +1384,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         f"cache {cache_index}: local={local_head_len}, remote={remote_head_len}"
                     )
                 transfer_len = num_transfer_heads * local_head_len
+                if whole_heads:
+                    component_spans.append(
+                        (local_base_addr, remote_base_addr, local_block_stride, remote_block_stride, transfer_len)
+                    )
+                    continue
                 local_inner_offset = local_head_offset * local_head_len
                 remote_inner_offset = remote_head_offset * remote_head_len
                 coalesce = (
@@ -1399,6 +1411,29 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         address_components_cache=address_components_cache,
                         request_cache_key=(request_id, coalesce),
                     )
+            if whole_heads:
+                for (
+                    local_base_addr,
+                    remote_base_addr,
+                    local_block_stride,
+                    remote_block_stride,
+                    transfer_len,
+                ) in coalesce_adjacent_page_components(component_spans):
+                    coalesce = local_block_stride == remote_block_stride == transfer_len
+                    for request_id, _, _ in transfer_entries:
+                        self._append_block_transfer_addresses(
+                            block_transfer_ranges=get_block_transfer_ranges(request_id, coalesce),
+                            local_base_addr=local_base_addr,
+                            remote_base_addr=remote_base_addr,
+                            local_block_stride=local_block_stride,
+                            remote_block_stride=remote_block_stride,
+                            transfer_len=transfer_len,
+                            src_list=src_list,
+                            dst_list=dst_list,
+                            length_list=length_list,
+                            address_components_cache=address_components_cache,
+                            request_cache_key=(request_id, coalesce),
+                        )
 
         return None
 

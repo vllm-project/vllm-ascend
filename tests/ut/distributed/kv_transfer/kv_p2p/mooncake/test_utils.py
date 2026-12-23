@@ -13,6 +13,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     as_kv_cache_tensors,
+    coalesce_adjacent_page_components,
     collect_configured_register_regions,
     ensure_zmq_recv,
     ensure_zmq_send,
@@ -236,3 +237,55 @@ def test_zmq_retry_helpers_raise_after_limit(monkeypatch: pytest.MonkeyPatch) ->
         ensure_zmq_send(socket, b"request", "tcp://peer", max_retries=2)
     with pytest.raises(RuntimeError, match="Failed to receive"):
         ensure_zmq_recv(socket, "tcp://peer", max_retries=2)
+
+
+def test_coalesce_adjacent_page_components_merges_full_packed_pages_and_respects_boundaries() -> None:
+    assert coalesce_adjacent_page_components([]) == []
+    # Four byte-adjacent components [K | V | K_scale | V_scale] filling one 1088-byte page.
+    packed = [
+        (1000, 5000, 1088, 1088, 512),
+        (1512, 5512, 1088, 1088, 512),
+        (2024, 6024, 1088, 1088, 32),
+        (2056, 6056, 1088, 1088, 32),
+    ]
+    assert coalesce_adjacent_page_components(packed) == [(1000, 5000, 1088, 1088, 1088)]
+
+    # Partial adjacency: K and V are adjacent, K_scale sits in an independent contiguous bank.
+    mixed = [
+        (1000, 5000, 1024, 1024, 512),
+        (1512, 5512, 1024, 1024, 512),
+        (9000, 19000, 32, 32, 32),
+    ]
+    assert coalesce_adjacent_page_components(mixed) == [
+        (1000, 5000, 1024, 1024, 1024),
+        (9000, 19000, 32, 32, 32),
+    ]
+
+    # Gap on either peer prevents merging so out-of-band bytes are never overwritten.
+    gapped = [
+        (1000, 5000, 1088, 1088, 512),
+        (1528, 5528, 1088, 1088, 512),
+    ]
+    assert coalesce_adjacent_page_components(gapped) == gapped
+
+    # Different local vs. remote page strides still merge intra-page components when each peer's
+    # own component strides match; mismatched strides across components on the same peer do not.
+    differing_peer_strides = [
+        (1000, 5000, 1088, 2048, 512),
+        (1512, 5512, 1088, 2048, 512),
+    ]
+    assert coalesce_adjacent_page_components(differing_peer_strides) == [(1000, 5000, 1088, 2048, 1024)]
+    mismatched_component_strides = [
+        (1000, 5000, 1088, 2048, 512),
+        (1512, 5512, 1088, 1088, 512),
+    ]
+    assert coalesce_adjacent_page_components(mismatched_component_strides) == mismatched_component_strides
+
+    # Non-positive length or crossing page stride prevents merging.
+    overflow = [
+        (1000, 5000, 512, 512, 512),
+        (1512, 5512, 512, 512, 512),
+    ]
+    assert coalesce_adjacent_page_components(overflow) == overflow
+    zero_len = [(1000, 5000, 512, 512, 0), (1000, 5000, 512, 512, 512)]
+    assert coalesce_adjacent_page_components(zero_len) == zero_len
