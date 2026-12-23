@@ -59,7 +59,7 @@ Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vllm 
 
 > **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
 >
-> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
+> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vLLM ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vLLM to the version expected by each bisected commit.
 
 Use `--aop_enabled` to enable the AOP (Aspect-Oriented Programming) pipeline, which
 automatically captures test results, classifies failures (env vs. code), and triggers
