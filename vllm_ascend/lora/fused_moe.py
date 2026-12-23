@@ -47,6 +47,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.utils import vllm_version_is
 
 _MOE_LORA_INDEX_FIELDS = (
+    "gathered_lora_indices",
     "split_lora_indices",
     "permuted_lora_indices",
     "exchanged_lora_indices",
@@ -56,6 +57,14 @@ _MOE_LORA_INDEX_FIELDS = (
 def has_lora(lora_context) -> bool:
     """Return whether the current batch contains at least one LoRA token."""
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
+
+
+def local_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
+    """Fill missing rows with the inactive slot before sharding or gathering."""
+    indices = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+    if indices.numel() < num_tokens:
+        return torch.nn.functional.pad(indices, (0, num_tokens - indices.numel()), value=-1)
+    return indices
 
 
 def reset_lora_indices(lora_context) -> None:
@@ -77,8 +86,7 @@ def prepare_lora_indices(
 
     Caller must ensure ``lora_context`` is not ``None``.
     """
-    token_indices = lora_context.punica_wrapper.token_lora_indices
-    token_indices = token_indices[:num_tokens]
+    token_indices = local_token_slots(lora_context, num_tokens)
     if pad_size > 0:
         token_indices = torch.nn.functional.pad(token_indices, (0, pad_size), value=-1)
     if tp_size > 1:
@@ -200,6 +208,17 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
+def _allgather_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
+    slots = getattr(lora_context, "gathered_lora_indices", None)
+    if slots is None:
+        if getattr(lora_context, "dp_size", 1) > 1:
+            raise ValueError("Missing cross-DP LoRA slots for gathered tokens.")
+        return local_token_slots(lora_context, num_tokens)
+    if slots.numel() != num_tokens:
+        raise ValueError("AllGather MoE LoRA requires one adapter slot per gathered token.")
+    return slots
+
+
 def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
     """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
     num_tokens = topk_ids.shape[0]
@@ -251,16 +270,12 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
         return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
 
     top_k = lora_context.top_k
-    expanded = torch.abs(expanded_row_idx).to(torch.float32)
+    expanded = expanded_row_idx.reshape(-1).abs().to(torch.float32)
     inv_perm = torch.argsort(expanded)
     expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
 
-    # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
-    # (host-known constant). Clamping defensively to the last index is a no-op
-    # in normal operation but keeps the gather graph-safe.
     orig_token = inv_perm // top_k
-    token_lora_indices = lora_context.punica_wrapper.token_lora_indices
-    orig_token = orig_token.clamp_(max=token_lora_indices.numel() - 1)
+    token_lora_indices = _allgather_token_slots(lora_context, topk_ids.shape[0])
     lora_per_row = token_lora_indices[orig_token]
     return expert_per_row, lora_per_row
 
@@ -317,6 +332,7 @@ def moe_lora_apply_w13(lora_context, *, gate_up_out, hidden_states, lora_routing
     # experts on other ranks. Skip LoRA to avoid passing empty tensors
     # to add_lora_fused_moe (which can trigger NPU kernel crashes).
     if expert_per_row.numel() == 0:
+        reset_lora_indices(lora_context)
         return
     lora_context.punica_wrapper.add_lora_fused_moe(
         y=gate_up_out,
@@ -339,6 +355,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
     # EP rank may receive 0 dispatched tokens; skip LoRA to avoid NPU
     # kernel crashes with empty tensors.
     if expert_per_row.numel() == 0:
+        reset_lora_indices(lora_context)
         return
     lora_context.punica_wrapper.add_lora_fused_moe(
         y=down_out,
@@ -358,6 +375,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
 @dataclass(slots=True)
 class AscendMoELoRAContext(MoELoRAContext):
     use_ep: bool = False
+    gathered_lora_indices: torch.Tensor | None = None
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None

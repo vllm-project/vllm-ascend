@@ -37,7 +37,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.lora.fused_moe import prepare_lora_indices
+from vllm_ascend.lora.fused_moe import local_token_slots, prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
@@ -157,17 +157,21 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         self.replace_allreduce = replace_allreduce
 
         padded_hidden_states_shape = hidden_states.shape
+        rows = hidden_states.shape[0]
+        pad_size = 0 if self.replace_allreduce else max(0, self.tp_size - rows)
+        if self.lora_context is not None:
+            # With sequence parallelism the hidden rows are already sharded,
+            # while Punica still describes the batch before the TP split.
+            mapping_rows = rows * self.tp_size if self.replace_allreduce else rows
+            prepare_lora_indices(
+                self.lora_context,
+                num_tokens=mapping_rows,
+                pad_size=pad_size,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+            )
         if not self.replace_allreduce:
-            self.num_tokens, _ = hidden_states.shape
-            pad_size = self.tp_size - self.num_tokens  # Pad to TP size (cyclic)
-            if self.lora_context is not None:
-                prepare_lora_indices(
-                    self.lora_context,
-                    num_tokens=self.num_tokens,
-                    pad_size=pad_size,
-                    tp_size=self.tp_size,
-                    tp_rank=self.tp_rank,
-                )
+            self.num_tokens = rows
 
             if pad_size > 0:
                 hidden_states = _pad_tokens_with_cat(hidden_states, self.num_tokens + pad_size)
@@ -514,10 +518,28 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
-        if self._use_ep_sequence_parallel():
-            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
+        # EP requires cross-DP adapter coordination before it can consume remote slots.
+        cross_dp_lora = self.lora_context is not None and self.moe_config.dp_size > 1 and not self.lora_context.use_ep
+        # Slot zero must hold the same resident adapter on every expert owner.
+        # Multiple slots require translating rank-local indices before exchange.
+        if cross_dp_lora and self.lora_context.punica_wrapper.lora_config.max_loras != 1:
+            raise ValueError("Cross-DP AllGather MoE LoRA requires --max-loras 1 and a shared resident adapter.")
 
-        return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
+        sequence_parallel = self._use_ep_sequence_parallel()
+        if sequence_parallel:
+            output = self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
+        else:
+            output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
+
+        if cross_dp_lora:
+            rows = hidden_states.shape[0]
+            if sequence_parallel:
+                slots = local_token_slots(self.lora_context, rows * get_tensor_model_parallel_world_size())
+                slots = sequence_parallel_chunk(slots.reshape(-1, 1)).reshape(-1)
+            else:
+                slots = local_token_slots(self.lora_context, rows)
+            self.lora_context.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
+        return output
 
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
@@ -636,30 +658,33 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
         Hash-based routing consumes ``input_ids`` alongside the gathered router
         logits. Sequence-parallel inputs use the same EP gather-and-unpad path
-        as hidden states and router logits. Other inputs follow the DP-then-PCP
-        communication layout.
+        as hidden states and router logits. Other inputs follow the selected
+        flat EP or DP-then-PCP communication layout.
         """
+        return self._all_gather_token_metadata(input_ids, padding_value=0)
+
+    def _all_gather_token_metadata(self, values: torch.Tensor, *, padding_value: int) -> torch.Tensor:
         if self._use_ep_sequence_parallel():
-            return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_ids)
+            return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(values)
 
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
             pad_size = max_tokens_across_dp - self.num_tokens
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                values = nn.functional.pad(values, (0, pad_size), value=padding_value)
 
             group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
-            input_ids = group.all_gather(input_ids, 0)
+            values = group.all_gather(values, 0)
 
         if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
             pad_size = max_tokens_across_pcp - self.num_tokens_pcp
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                values = nn.functional.pad(values, (0, pad_size), value=padding_value)
 
-            input_ids = get_pcp_group().all_gather(input_ids, 0)
+            values = get_pcp_group().all_gather(values, 0)
 
-        return input_ids
+        return values
 
     def all_gather_eplb_mask(self, token_mask: torch.Tensor) -> torch.Tensor:
         # Match input-id row alignment with a supported collective dtype.
