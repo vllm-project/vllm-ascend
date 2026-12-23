@@ -356,6 +356,7 @@ def test_mamba_waiting_path_schedules_without_argument_mismatch(monkeypatch, div
     scheduler_output = scheduler.schedule()
 
     if divergent_hit:
+        assert scheduler.connector is not None
         scheduler.connector.get_num_new_matched_tokens.assert_called_once_with(request, block_size)
     assert scheduler_output.num_scheduled_tokens[request.request_id] == block_size
     assert request in scheduler.running
