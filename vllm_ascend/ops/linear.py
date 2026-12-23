@@ -33,6 +33,7 @@ from vllm.distributed import divide, get_tensor_model_parallel_rank
 from vllm.model_executor.layers.linear import (  # noqa
     WEIGHT_LOADER_V2_SUPPORTED,
     ColumnParallelLinear,
+    DCPGroupColumnParallelLinear,
     LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -628,7 +629,7 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
             super().weight_loader(param, loaded_weight)
 
 
-class AscendDCPGroupColumnParallelLinear(AscendColumnParallelLinear):
+class AscendDCPGroupColumnParallelLinear(AscendColumnParallelLinear, DCPGroupColumnParallelLinear):
     """Project group Q heads for every token, then select local heads for prefill."""
 
     def __init__(

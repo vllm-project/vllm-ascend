@@ -1039,3 +1039,11 @@ def test_kimi_mla_attention_kv_cache_is_assignable():
     attn.kv_cache = replacement
 
     assert inner.kv_cache is replacement
+
+
+def test_kimi_dsa_attention_satisfies_deepseek_mla_super_contract():
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2MLAAttention
+
+    mro = kimi_k3.AscendKimiDSAAttention.__mro__
+    assert issubclass(kimi_k3.AscendKimiDSAAttention, DeepseekV2MLAAttention)
+    assert mro[mro.index(DeepseekV2MLAAttention) + 1] is nn.Module

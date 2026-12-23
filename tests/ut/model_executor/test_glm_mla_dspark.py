@@ -11,12 +11,12 @@ import torch
 from torch import nn
 from vllm import ModelRegistry
 from vllm.model_executor.model_loader.utils import get_model_cls
+from vllm.model_executor.models import deepseek_v2
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
 from vllm_ascend.models import register_model
 from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM, Glm5DSparkMLAAttention, Glm5DSparkModel
 from vllm_ascend.patch.platform import patch_speculative_config
-from vllm_ascend.patch.worker import patch_deepseek_v2
 
 
 def test_registered_glm_draft_uses_glm_module(monkeypatch):
@@ -67,19 +67,26 @@ def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
     attention = object()
     model = Glm5DSparkMLAAttention.__new__(Glm5DSparkMLAAttention)
     nn.Module.__init__(model)
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
     for name in ("DeepSeekV2FusedQkvAProjLinear", "ColumnParallelLinear", "RowParallelLinear", "RMSNorm"):
-        monkeypatch.setattr(patch_deepseek_v2, name, lambda *args, **kwargs: nn.Identity())
-    monkeypatch.setattr(patch_deepseek_v2, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(patch_deepseek_v2, "get_rope", lambda *args, **kwargs: nn.Identity())
-    # Exercise the real patched constructor. Mock only device-dependent
+        monkeypatch.setattr(deepseek_v2, name, lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(deepseek_v2, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(deepseek_v2, "get_rope", lambda *args, **kwargs: nn.Identity())
+    # Exercise the real upstream constructor. Mock only device-dependent
     # components so an unsupported keyword cannot be hidden by the test.
     with patch.object(
-        patch_deepseek_v2, "MultiHeadLatentAttentionWrapper", return_value=SimpleNamespace(mla_attn=attention)
+        deepseek_v2, "MultiHeadLatentAttentionWrapper", return_value=SimpleNamespace(mla_attn=attention)
     ) as initialize:
         Glm5DSparkMLAAttention.__init__(
             model,
             vllm_config=SimpleNamespace(
-                cache_config=object(), parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+                cache_config=object(),
+                lora_config=None,
+                parallel_config=SimpleNamespace(
+                    dcp_q_replicate=False,
+                    decode_context_parallel_size=1,
+                    prefill_context_parallel_size=1,
+                ),
             ),
             config=config,
             prefix="draft.layers.0.self_attn",

@@ -22,7 +22,7 @@ from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 
 
 class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
-    """Reuse the patched dense MLA attention, not the Qwen GQA backbone."""
+    """Reuse the native dense MLA attention, not the Qwen GQA backbone."""
 
     def __init__(self, *, vllm_config: VllmConfig, config, prefix: str) -> None:
         super().__init__(

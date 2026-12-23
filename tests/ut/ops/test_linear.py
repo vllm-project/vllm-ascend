@@ -724,6 +724,29 @@ class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
                 torch.testing.assert_close(local_result, expected_local)
                 matmul.assert_called_once()
 
+    def test_oot_dispatch_initializes_upstream_named_dcp_linear(self):
+        from vllm.model_executor.custom_op import op_registry_oot
+        from vllm.model_executor.layers.linear import DCPGroupColumnParallelLinear
+
+        rank, dcp = 3, 2
+        with (
+            self._parallel_context(rank, dcp),
+            self._unquantized_gemm(),
+            patch.dict(
+                op_registry_oot,
+                {"DCPGroupColumnParallelLinear": AscendDCPGroupColumnParallelLinear},
+            ),
+        ):
+            layer = DCPGroupColumnParallelLinear(5, 24, prefix="model.layers.0.self_attn.q_b_proj")
+
+        self.assertIsInstance(layer, AscendDCPGroupColumnParallelLinear)
+        self.assertIsInstance(layer, DCPGroupColumnParallelLinear)
+        self.assertIsInstance(layer.quant_method, AscendUnquantizedLinearMethod)
+        self.assertIsInstance(layer.custom_op, DCPGroupColumnParallelOp)
+        self.assertTrue(layer.qrep_active)
+        self.assertEqual((layer.tp_rank, layer.tp_size), (rank // dcp, 4 // dcp))
+        self.assertIsNotNone(layer.weight)
+
 
 class TestPrequantizedInput(unittest.TestCase):
     def setUp(self):
