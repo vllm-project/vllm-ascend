@@ -11,22 +11,13 @@ from typing import Any
 
 import regex as re
 
-# Whitelist the two full-key grammars that reach supported KV pool SDKs.
-# Besides preventing unsupported key families from being rewritten, anchoring
-# the complete string ensures that DSpark's identity digest cannot be mistaken
-# for the block digest. Keep these patterns aligned with PoolKey.to_string(),
-# make_full_key(), and LayerwiseKeyBuilder._add_shard_coordinates().
-_ORDINARY_FULL_KEY = re.compile(
-    r"^.+@dcp:\d+@head_or_tp_rank:\d+@pp_rank:\d+@group:\d+"
-    r"@cache_role:[^@]+@cache_family:[^@]+@(?P<hash>[0-9a-f]{64})$"
-)
-_LAYERWISE_FULL_KEY = re.compile(
-    r"^.+?(?:@\d+)?(?:@pp\d+)?@(?P<hash>[0-9a-f]{64})@\d+"
-    r"(?:@layout:[^@]+)?"
-    r"(?:@pcp_size:\d+@pcp_rank:\d+)?"
-    r"(?:@dcp_size:\d+@dcp_rank:\d+)?$"
-)
-_SUPPORTED_KEY_PATTERNS = (_ORDINARY_FULL_KEY, _LAYERWISE_FULL_KEY)
+# Locate a canonical SHA-256 hex digest as a complete @-delimited field. The
+# surrounding template deliberately has no fixed grammar: future coordinates
+# belong to the prefix/suffix without requiring a codec change. Keeping the
+# field boundaries prevents a digest embedded in a namespace from being
+# mistaken for the block digest.
+_BLOCK_HASH = re.compile(r"(?<=@)[0-9a-f]{64}(?=@|$)")
+_PARTIAL_KEY_MARKER = "@partial@"
 _KEY_FORMAT_CONFIG = "kv_pool_key_format"
 _COMPACT_FORMAT = "compact-template-sha256-128"
 _SHARD_ID_BYTES = 16
@@ -85,15 +76,17 @@ class KVPoolKeyCodec:
             return shard_id
 
     def encode(self, key: str) -> str:
-        match = None
-        for pattern in _SUPPORTED_KEY_PATTERNS:
-            match = pattern.fullmatch(key)
-            if match is not None:
-                break
-        # Partial, DSpark, and unknown key families retain their original
-        # identity instead of being partially rewritten.
-        if match is None:
+        # Request-scoped partial objects are renamed to their full hash key
+        # only after the last write commits; never compact a hash-looking
+        # request ID as though it were the final block digest.
+        if _PARTIAL_KEY_MARKER in key:
             return key
-        shard = (key[: match.start("hash")], key[match.end("hash") :])
-        payload = self._shard_id(shard) + bytes.fromhex(match.group("hash"))
+        matches = list(_BLOCK_HASH.finditer(key))
+        # DSpark has separate identity and block digests. Any other ambiguous
+        # multi-digest format also remains untouched rather than guessing.
+        if len(matches) != 1:
+            return key
+        match = matches[0]
+        shard = (key[: match.start()], key[match.end() :])
+        payload = self._shard_id(shard) + bytes.fromhex(match.group())
         return "~" + base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")

@@ -133,18 +133,38 @@ def test_real_layerwise_generators_cover_final_parallel_layouts():
     assert len(writer._ids) == len(logical_keys)
 
 
-def test_partial_dspark_and_unknown_keys_pass_through():
+@pytest.mark.parametrize(
+    "logical_key,prefix,suffix",
+    [
+        (
+            "model@" + _DIGEST_HEX + "@0@future_coordinate:1",
+            "model@",
+            "@0@future_coordinate:1",
+        ),
+        (
+            "model@future_coordinate:1@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0"
+            "@cache_role:kv@cache_family:default@" + _DIGEST_HEX,
+            "model@future_coordinate:1@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@",
+            "",
+        ),
+    ],
+)
+def test_future_fields_use_the_hash_prefix_and_suffix_complement(logical_key, prefix, suffix):
+    assert KVPoolKeyCodec().encode(logical_key) == _expected_wire_key(prefix, suffix)
+
+
+def test_partial_ambiguous_and_noncanonical_keys_pass_through():
     builder = _layerwise_builder()
     dspark = DSparkPrefixKeys("ab" * 32, pp_size=1, tp_size=1).make_key(_DIGEST_HEX, tp_rank=0)
     keys = [
         builder.make_partial_key("model", "request", 0, 1, 16, 0, dcp_rank=0),
+        builder.make_partial_key("model", _DIGEST_HEX, 0, 1, 16, 0, dcp_rank=0),
         dspark,
         make_block_key("model", "request_lastblock", 0),
         make_block_key("model", "offload_v1:scope:128:0", 0),
         _ordinary_key(digest=_DIGEST_HEX.upper()),
         _ordinary_key(digest=_DIGEST_HEX[:32]),
-        "model@" + _DIGEST_HEX + "@0@future_coordinate:1",
-        "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@" + _DIGEST_HEX,
+        "model@unknown@0",
     ]
     codec = KVPoolKeyCodec()
 

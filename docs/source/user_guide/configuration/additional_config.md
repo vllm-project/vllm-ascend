@@ -397,10 +397,12 @@ participant that shares a pool:
 ```
 
 This option applies to MemCache, Mooncake, and Mooncake MemFabric backends
-constructed through the AscendStore scheduler and worker paths. The codec
-recognizes ordinary full-block keys and supported layerwise full keys after
-their final model, group, rank, PP, layout, PCP, and DCP fields have been
-written. This includes Mooncake plain, PP/KVPP, stacked-CP, and hybrid full-key
+constructed through the AscendStore scheduler and worker paths. In an ordinary
+or layerwise full-block key, the codec locates exactly one complete
+`@`-delimited 64-character lowercase hash field. Everything before and after
+that field forms the physical key template; individual model, group, rank, PP,
+layout, PCP, DCP, or future coordinate fields are not separately whitelisted.
+This includes Mooncake plain, PP/KVPP, stacked-CP, and hybrid full-key
 families. It derives a 16-byte shard fingerprint from a versioned,
 domain-separated SHA-256 hash of the complete physical key template. The wire
 key is `~` followed by unpadded Base64URL of that fingerprint and the full
@@ -408,12 +410,13 @@ key is `~` followed by unpadded Base64URL of that fingerprint and the full
 instances derive the same fingerprint without registration RPCs or a
 block-indexed logical-to-wire key cache.
 
-Partial keys, request-scoped tail and offload keys, DSpark dual-digest keys,
-noncanonical hashes, and key formats outside the established full-key grammars
-remain unchanged. A fingerprint collision observed by one codec instance fails
-instead of aliasing two templates. Detection is neither shared between codec
-instances nor pool-wide; deployments that require an explicit uniqueness
-guarantee rather than a 128-bit fingerprint should retain the legacy format.
+Partial keys (including hash-looking request IDs), request-scoped tail and
+offload keys, DSpark and other multi-digest keys, keys without a standalone
+digest field, and noncanonical hashes remain unchanged. A fingerprint collision
+observed by one codec instance fails instead of aliasing two templates.
+Detection is neither shared between codec instances nor pool-wide; deployments
+that require an explicit uniqueness guarantee rather than a 128-bit fingerprint
+should retain the legacy format.
 
 Switch every reader and writer together. Existing legacy objects do not match
 compact lookups, so enabling the option requires a cache warm-up and may
