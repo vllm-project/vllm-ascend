@@ -20,6 +20,8 @@ from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
+_ALLOC_CONF_KEYS = ("PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF")
+
 
 def _allocator():
     """Return the sleep-mode allocator in the engine-core process."""
@@ -119,10 +121,12 @@ def _check_expandable_pool_config():
     torch.npu.memory._set_allocator_settings("max_non_split_rounding_mb:96")
     with allocator.use_memory_pool("runtime"):
         tensor = torch.full((1 << 20,), 13, device="npu", dtype=torch.uint8)
-        assert _allocation_for_tensor(allocator, tensor)[1].tag == "runtime"
+        _, data = _allocation_for_tensor(allocator, tensor)
+        assert data.tag == "runtime"
         assert torch.npu.memory._snapshot()["allocator_settings"]["expandable_segments"]
 
     allocator.sleep(offload_tags=("runtime",))
+    assert data.is_asleep
     allocator.wake_up()
     assert (tensor == 13).all().item()
     settings = torch.npu.memory._snapshot()["allocator_settings"]
@@ -130,10 +134,10 @@ def _check_expandable_pool_config():
     assert settings["max_non_split_rounding_size"] == 96 << 20
 
 
-@pytest.mark.parametrize("key", ["PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"])
+@pytest.mark.parametrize("key", _ALLOC_CONF_KEYS)
 def test_expandable_pool_config(key, monkeypatch):
     # Start torch_npu with exactly one allocator variable in a fresh process.
-    for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"):
+    for name in _ALLOC_CONF_KEYS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(key, "expandable_segments:True,max_non_split_rounding_mb:64")
     run_in_spawned_process(_check_expandable_pool_config)
