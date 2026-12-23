@@ -1,4 +1,0 @@
-pr: 27489
-entries:
-  - category: bugfix
-    text: Reduced intermittent model startup failures on Ascend 310P when FP16 shared expert overlap is enabled.
