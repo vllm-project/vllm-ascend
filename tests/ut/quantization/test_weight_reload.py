@@ -12,20 +12,30 @@ import torch
 from vllm.config.load import LoadConfig
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout, track_loaded_params
-from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
+from vllm.model_executor.model_loader.reload.layerwise import (
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+    record_metadata_for_reloading,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from tests.ut.base import TestBase
+from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from tests.ut.worker.test_worker_v2 import WeightUpdateTestBase
 from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLWeightTransferEngine
 from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCWeightTransferEngine
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod, AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8 import fp8_block
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicFusedMoEMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
 )
-from vllm_ascend.quantization.weight_reload import require_repacked_mxfp8_weights, validate_quantized_weight_reload
+from vllm_ascend.quantization.weight_reload import (
+    check_layerwise_checkpoint_reload,
+    require_repacked_mxfp8_weights,
+    validate_quantized_weight_reload,
+)
 
 
 def _linear_model(*, bias=True):
@@ -421,3 +431,68 @@ class TestMXFP8WeightReload(WeightUpdateTestBase):
             torch.testing.assert_close(param.float(), expected.float())
         if ipc:
             self.assertEqual(engine._packed_importer.close.call_count, 3)
+
+
+class TestFP8WeightReload(TestBase):
+    @torch.no_grad()
+    def test_layerwise_reload_requires_original_block_fp8_fields(self):
+        config = create_mock_vllm_config()
+        mxfp8 = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        mxfp8.group_size = 32
+        mxfp8.dynamic_mx_quant_scale_alg = 0
+        with (
+            patch.object(fp8_block, "get_current_vllm_config", return_value=config),
+            patch.object(fp8_block, "AscendW8A8MXFP8DynamicLinearMethod", return_value=mxfp8),
+        ):
+            scheme = fp8_block.AscendFp8BlockLinearMethod((4, 32))
+
+        model = torch.nn.Module()
+        model.proj = torch.nn.Module()
+        layer = model.proj
+        layer.prefix = "proj"
+        layer.skip_weight_nz_conversion = True
+        layer.quant_method = AscendLinearMethod(scheme)
+        weight = torch.ones(8, 64).to(torch.float8_e4m3fn)
+        scale_inv = torch.ones(2, 2, dtype=torch.float32)
+        layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale_inv = torch.nn.Parameter(scale_inv, requires_grad=False)
+        record_metadata_for_reloading(model)
+
+        def reload(fields):
+            with check_layerwise_checkpoint_reload():
+                initialize_layerwise_reload(model)
+                for name, value in fields.items():
+                    param = getattr(layer, name)
+                    param.weight_loader(param, value)
+                finalize_layerwise_reload(model, config.model_config)
+
+        with patch.object(fp8_block, "_mx_quantize") as quantize:
+            quantize.return_value = (
+                weight.clone(),
+                torch.ones(8, 2, dtype=torch.uint8),
+            )
+            layer.quant_method.process_weights_after_loading(layer)
+            pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+            payload = {
+                "weight": torch.full_like(weight.float(), 2).to(weight.dtype),
+                "weight_scale_inv": torch.full_like(scale_inv, 3),
+            }
+            for omitted in payload:
+                with self.subTest(omitted=omitted):
+                    with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
+                        _validate(model, f"proj.{omitted}")
+                    with patch.object(fp8_block, "resolve_block_scales") as resolve:
+                        with self.assertRaisesRegex(ValueError, "missing MXFP8 parameters") as error:
+                            reload({k: v for k, v in payload.items() if k != omitted})
+                        resolve.assert_not_called()
+                    self.assertIn(repr(f"proj.{omitted}"), str(error.exception))
+                    self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+
+            # The runtime scale is derived locally and must never be requested from the checkpoint.
+            _validate(model, "proj.weight_scale")
+            quantize.return_value = (payload["weight"], torch.full((8, 2), 4, dtype=torch.uint8))
+            reload(payload)
+            torch.testing.assert_close(quantize.call_args.args[0], torch.full_like(weight, 6, dtype=scheme.model_dtype))
+            torch.testing.assert_close(layer.weight.float(), payload["weight"].t().float())
+            torch.testing.assert_close(layer.weight_scale, torch.full_like(layer.weight_scale, 4))
+            self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)

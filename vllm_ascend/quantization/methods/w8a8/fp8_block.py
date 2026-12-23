@@ -371,7 +371,8 @@ class AscendFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
             layer.weight.data = maybe_trans_nz(layer.weight.data)
             return
 
-        # The checkpoint's inverse block scale is replaced by the derived MXFP8 scale.
+        # Keep releasing weight_scale_inv on the MXFP8 requantization path until
+        # the delegated MXFP8 linear method adopts the standard reload guard.
         del layer.weight_scale_inv
         quantized, mx_scale = _mx_quantize(resolved, self.mxfp8_method.dynamic_mx_quant_scale_alg)
         # mx_scale_pairs: CANN 9.1 npu_dynamic_mx_quant packs two E8M0 scales
