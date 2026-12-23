@@ -41,6 +41,7 @@ coverage for the raw operator entry points.
 """
 
 import gc
+import math
 
 import pytest
 import torch
@@ -66,9 +67,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 #   3. _fwd_kv_reduce     : prefix-sum across blocks, updates kv_history
 #   4. _fwd_none_diag_kernel : non-diagonal attention using prefix KV
 #
-# IMPORTANT: The non-diagonal kernel applies decay as exp(-s * t_in_block).
-# The references below mirror that tiled kernel convention directly rather
-# than using an equivalent-looking recurrence with a different history state.
+# Incoming history is the KV state immediately before the first token of the block.
 
 BLOCK_SIZE = 256
 DIAG_BLOCK_SIZE = 32
@@ -210,9 +209,7 @@ def _naive_triton_lightning_attention(q, k, v, s, kv_history, block_size=BLOCK_S
     kv_history_updated = kv_pre
 
     # ---- Step 4: Non-diagonal blocks ----
-    # O[t] += Q[t] @ kv[block_idx] * exp(-s * t_local)
-    # Note: the triton kernel uses t_local (NOT t_local + 1),
-    # matching _fwd_none_diag_kernel's q_decay = exp(-s * (off_c*CBLOCK + c)).
+    # The first query is one step past the incoming KV state.
     for block_idx in range(num_blocks):
         blk_start = block_idx * block_size
         blk_end = min(blk_start + block_size, n)
@@ -222,7 +219,7 @@ def _naive_triton_lightning_attention(q, k, v, s, kv_history, block_size=BLOCK_S
             q_len = q_end - q_start
             q_block = q[:, :, blk_start + q_start : blk_start + q_end, :]
             q_pos = torch.arange(q_start, q_end, dtype=torch.float32, device=q.device)
-            q_decay = torch.exp(-decay_rate * q_pos.reshape(1, 1, q_len, 1))
+            q_decay = torch.exp(-decay_rate * (q_pos.reshape(1, 1, q_len, 1) + 1))
             nondiag = torch.matmul(q_block, kv[:, :, block_idx, :, :]) * q_decay
             out_slice = o[:, :, blk_start + q_start : blk_start + q_end, :] + nondiag
             o[:, :, blk_start + q_start : blk_start + q_end, :] = _round_like_kernel_store(out_slice, output_dtype)
@@ -338,6 +335,32 @@ def _get_tolerances(dtype):
 # ---------------------------------------------------------------------------
 # Tests for lightning_attention_npu_  (single d-chunk, exercises all 4 kernels)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_lightning_attention_prefill_history_decay():
+    """Both cached history and the last KV of a full block are one step old at the next query."""
+    init_device_properties_triton()
+    q = torch.zeros(1, 1, BLOCK_SIZE + 1, 64, device="npu", dtype=torch.float32)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    history = torch.zeros(1, 1, 64, 64, device="npu", dtype=torch.float32)
+    slope = torch.tensor([math.log(2)], device="npu", dtype=torch.float32)
+
+    # Read the cached unit on channel 0 and a fresh unit on channel 1.
+    history[0, 0, 0, 0] = 1
+    q[0, 0, 0, 0] = 1
+    k[0, 0, BLOCK_SIZE - 1, 1] = 1
+    v[0, 0, BLOCK_SIZE - 1, 1] = 1
+    q[0, 0, BLOCK_SIZE, 1] = 1
+
+    out, _ = lightning_attention_npu(q, k, v, slope, block_size=BLOCK_SIZE, kv_history=history)
+    expected = torch.zeros_like(q, device="cpu")
+    expected[0, 0, 0, 0] = 0.5
+    expected[0, 0, BLOCK_SIZE, 1] = 0.5
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-3, atol=1e-4)
 
 
 @pytest.mark.skipif(
