@@ -12,6 +12,7 @@ from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 from vllm_ascend.ops.triton.spec_decode.tree import tree_conv
+from vllm_ascend.ops.triton.spec_decode.tree.input_prep import fill_tree_attention_mask_triton
 from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_tree_from_sorted_child_scores
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import (
     GDNTreePageBatch,
@@ -20,6 +21,24 @@ from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import (
 )
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
 from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
+
+
+@pytest.mark.parametrize(("width", "causal"), [(3, False), (5, False), (67, True)])
+def test_mask_with_prefix_and_truncated_siblings(width, causal):
+    visibility = torch.eye(4, dtype=torch.bool)
+    visibility[2:, 0] = True
+    # Cross both a Q tile and a KV tile, with a different prefix per request.
+    roots = torch.tensor([2, 127], dtype=torch.int32)
+    mask = torch.empty((2, 1, width, 256), dtype=torch.int8, device="npu")
+    fill_tree_attention_mask_triton(mask, visibility.expand(2, -1, -1).npu(), roots.npu(), causal=causal)
+    expected = torch.ones_like(mask, device="cpu")
+    for row, root in enumerate(roots.tolist()):
+        if causal:
+            expected[row, 0] = torch.arange(256) > root + torch.arange(width)[:, None]
+        else:
+            expected[row, 0, :, : root + 1] = 0
+            expected[row, 0, 1:, root + 1 : root + width] = ~visibility[: width - 1, : width - 1]
+    torch.testing.assert_close(mask.cpu(), expected)
 
 
 @pytest.fixture(scope="module")
