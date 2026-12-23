@@ -1,0 +1,7 @@
+pr: 27887
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect outputs in AllGather MoE layers when top-1 router weights
+      are applied on input, where routing weights were previously applied twice.
+      No configuration change is required.
