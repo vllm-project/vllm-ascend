@@ -434,8 +434,13 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     assert torch.equal(cache, expected)
     reciprocal = owner.v_cache_scale_reciprocal
     before = reciprocal.clone()
-    # Unchanged scales are allowed while the shared KV pool is resident.
+    # Unchanged scales (including raw zero-absmax bytes normalized to 127)
+    # are allowed while the shared KV pool is resident.
+    assert int(channels[7]) == 127
+    scale[7] = 0
+    owner.process_weights_after_loading()
     refresh_mxfp_v_scales(context.values(), kv_resident=True)
+    assert int(scale[7]) == 127
     assert torch.equal(reciprocal, before)
     assert torch.equal(cache, expected)
 
@@ -445,6 +450,7 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     resident_snapshot = cache.clone()
     scale.add_(1)
     scale[0] = 0
+    owner.process_weights_after_loading()
     with pytest.raises(RuntimeError, match="Cannot change QSA MXFP V scales while the KV cache is resident"):
         refresh_mxfp_v_scales(context.values(), kv_resident=True)
     assert torch.equal(reciprocal, before)
@@ -462,8 +468,10 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
 
     # A weights-only wake must defer page writes until the KV pool is mapped.
     scale.zero_()
+    reciprocal.zero_()
     restore_mxfp_v_scales(context.values(), ["weights"])
     assert torch.equal(scale, updated)
+    assert reciprocal[0] == 1 and torch.equal(reciprocal[1:], before[1:] / 2)
     # An explicitly loaded all-zero calibration is valid, unlike discarded memory.
     scale.zero_()
     refresh_mxfp_v_scales(context.values(), kv_resident=False)

@@ -387,6 +387,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if _is_hisparse_enabled(vllm_config):
+            return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
         native_groups = kv_cache_groups

@@ -243,7 +243,7 @@ presets:
       PYTHONHASHSEED: '0'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_ASCEND_PLE_BACKEND: torch
-      VLLM_KV_CACHE_LAYOUT: BLHNC
+      VLLM_KV_CACHE_LAYOUT: LBHNC
       VLLM_LOGGING_LEVEL: INFO
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       ACL_OP_INIT_MODE: '1'
@@ -702,7 +702,7 @@ variants:
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
-      VLLM_KV_CACHE_LAYOUT: 'BLHNC'
+      VLLM_KV_CACHE_LAYOUT: 'LBHNC'
       VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_950dt:

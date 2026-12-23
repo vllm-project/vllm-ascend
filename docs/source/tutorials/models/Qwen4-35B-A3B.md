@@ -142,6 +142,8 @@ python -c "import cann_ops_transformer; from vllm_ascend.ops.gbsa import generic
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+The following examples use `VLLM_KV_CACHE_LAYOUT=LBHNC` with the unified QSA allocator. On older images that require `BLHNC`, keep the previous setting on both Prefill and Decode. For HiSparse Decode, leave `VLLM_KV_CACHE_LAYOUT` unset so the backend can select `BLNHC`.
+
 ### 5.1 Single-Node Online Deployment {: #51-single-node-online-deployment }
 
 Prefill and Decode run in the same service. Select the hardware tab below.
@@ -269,7 +271,7 @@ Before starting:
 
 === "950DT products"
 
-    This W4A8C8-MXFP deployment uses TP1 × DP1 on a single device (`2`), MXFP8 KV cache (`BLHNC`), a maximum context length of 131072 tokens, and up to 8 active sequences.
+    This W4A8C8-MXFP deployment uses TP1 × DP1 on a single device (`2`), MXFP8 KV cache (`LBHNC`), a maximum context length of 131072 tokens, and up to 8 active sequences.
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -277,7 +279,7 @@ Before starting:
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=2
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
     export OMP_NUM_THREADS=1
@@ -311,7 +313,7 @@ Before starting:
 
     **Key parameters:**
 
-    - TP1 × DP1 runs on a single 950DT device (`2`) with `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` (`--quantization ascend --kv-cache-dtype mxfp8 --dtype bfloat16`, `VLLM_KV_CACHE_LAYOUT=BLHNC`).
+    - TP1 × DP1 runs on a single 950DT device (`2`) with `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` (`--quantization ascend --kv-cache-dtype mxfp8 --dtype bfloat16`, `VLLM_KV_CACHE_LAYOUT=LBHNC`).
     - Enables `--tokenizer-mode qwen4`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`--engram-config '{"cpu_offload":true}'`), prefix caching, `FULL_DECODE_ONLY` graph capture, and three-token MTP.
 
 **Service Verification:**
@@ -369,7 +371,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -427,7 +429,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -499,7 +501,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 135168`, and `--max-num-batched-tokens 8192`.
     - Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
-    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, `--async-scheduling`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, `enable_flashcomm1`, `enable_cpu_binding`, `enable_shared_expert_dp`, `multistream_overlap_shared_expert`, and `fuse_norm_quant=false` (Decode also enables `recompute_scheduler_enable`, `enable_npugraph_ex`, and `enable_static_kernel=true` with `enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
+    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=LBHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, `--async-scheduling`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, `enable_flashcomm1`, `enable_cpu_binding`, `enable_shared_expert_dp`, `multistream_overlap_shared_expert`, and `fuse_norm_quant=false` (Decode also enables `recompute_scheduler_enable`, `enable_npugraph_ex`, and `enable_static_kernel=true` with `enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
     - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 === "A3 series"
@@ -519,7 +521,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     **Key parameters (W4A8C8):**
 
-    Set `VLLM_KV_CACHE_LAYOUT=BLHNC` on both sides so that Prefill and Decode use the same KV cache layout. With the A3 checkpoint, `--kv-cache-dtype auto` lets the runtime select the cache dtype. The 950DT example explicitly selects `mxfp8` for its MXFP checkpoint.
+    Set `VLLM_KV_CACHE_LAYOUT=LBHNC` on both sides so that Prefill and Decode use the same KV cache layout. With the A3 checkpoint, `--kv-cache-dtype auto` lets the runtime select the cache dtype. The 950DT example explicitly selects `mxfp8` for its MXFP checkpoint.
 
     **Shared environment:**
 
@@ -545,7 +547,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
     export GLOO_SOCKET_IFNAME="$nic_name" TP_SOCKET_IFNAME="$nic_name" HCCL_SOCKET_IFNAME="$nic_name"
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     ```
 
     **Prefill:**
@@ -683,7 +685,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     **Key parameters (W4A8C8):**
 
-    Use `VLLM_KV_CACHE_LAYOUT=BLHNC` and `--kv-cache-dtype mxfp8` on both sides so that the KV cache layout and dtype match during transfer. This example uses the checkpoint’s native context settings and a service limit of 143360 tokens.
+    Use `VLLM_KV_CACHE_LAYOUT=LBHNC` and `--kv-cache-dtype mxfp8` on both sides so that the KV cache layout and dtype match during transfer. This example uses the checkpoint’s native context settings and a service limit of 143360 tokens.
 
     Only Prefill caches shared prefixes locally in this example. Decode receives KV from Prefill through Mooncake and keeps its local prefix cache disabled. For uncached requests, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on Prefill.
 
@@ -715,7 +717,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export ASCEND_RT_VISIBLE_DEVICES=2
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export VLLM_HOST_IP="$local_ip"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=1
@@ -758,7 +760,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export ASCEND_RT_VISIBLE_DEVICES=3
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export VLLM_HOST_IP="$local_ip"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=1
@@ -942,7 +944,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -1004,7 +1006,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -1133,7 +1135,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
     export VLLM_ASCEND_PLE_BACKEND=torch
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export ACL_OP_INIT_MODE=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_HOST_IP="${local_ip}"
@@ -1202,7 +1204,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
     export VLLM_ASCEND_PLE_BACKEND=torch
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export VLLM_ASCEND_GDN_RECOVERSSM_BACKEND=ascendc
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
@@ -1351,7 +1353,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
@@ -1405,7 +1407,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
-    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"

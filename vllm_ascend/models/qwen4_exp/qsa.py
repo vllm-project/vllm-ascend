@@ -2527,7 +2527,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         validate_oscar_rotations(self)
         kv_format = layer_kv_format(self)
         if kv_format.is_mx:
-            self._refresh_mxfp_v_scale()
+            # Once bound, the worker validates residency before publishing a
+            # new reciprocal to captured graphs and refreshing scale pages.
+            state = getattr(self, "mxfp_v_scale", None)
+            if state is None or not state.is_bound:
+                self._refresh_mxfp_v_scale()
         elif kv_format is QSAKVCacheFormat.INT8_C8:
             self.fa_v.process_weights_after_loading()
 
