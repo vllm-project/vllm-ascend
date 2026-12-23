@@ -4,12 +4,12 @@ name: Recipes Preview Comment
 # Maintain links for both scheduled and App-dispatched previews.
 # Only recipe-labeled PRs get new links;
 # existing comments can be deactivated after the label or eligibility goes away.
-# Do not filter paths or base branches: those changes also require cleanup.
+# Do not filter paths: those changes also require cleanup.
 # Enable all comment entry points with the repository Actions variable
 # RECIPES_PREVIEW_ENABLED=true, shared with preview dispatch.
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, closed, edited]
+    types: [opened, synchronize, reopened, closed]
   workflow_run:
     workflows: [PR Create]
     types: [completed]

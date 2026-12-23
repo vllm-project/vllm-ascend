@@ -41,6 +41,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (  # isort: skip
 )
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEMxfpParams, MoEQuantParams
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 MXFP4_TEST_DTYPE = getattr(torch, "float4_e2m1fn_x2", torch.float16)
 
@@ -681,6 +682,42 @@ def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
     assert init_kwargs["quant_mode"] == -1
     assert init_kwargs["act_quant_type"] == MXFP4_TEST_DTYPE
     assert output.dynamic_scale is returned_scale
+
+
+@pytest.mark.parametrize(
+    ("tokens", "local_experts", "scale_alg", "expected_mode"),
+    [
+        (128, 8, DynamicMXQuantScaleAlg.MAX_EXPONENT, 9),
+        (127, 8, DynamicMXQuantScaleAlg.MAX_EXPONENT, -1),
+        (128, 4, DynamicMXQuantScaleAlg.MAX_EXPONENT, -1),
+        (128, 8, DynamicMXQuantScaleAlg.CEIL, -1),
+    ],
+)
+def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg, expected_mode):
+    dispatcher = TokenDispatcherWithAllGather(top_k=8, num_local_experts=local_experts)
+    states = torch.empty(4128, tokens, dtype=torch.bfloat16, device="meta").T
+    dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=states,
+        topk_weights=torch.empty(tokens, 8, device="meta"),
+        topk_ids=torch.empty(tokens, 8, dtype=torch.int32, device="meta"),
+        expert_map=torch.arange(8, device="meta") if local_experts < 8 else None,
+        quant_type=QuantType.W4A4MXFP,
+        act_quant_type=MXFP4_TEST_DTYPE,
+    )
+    module = "vllm_ascend.ops.fused_moe.token_dispatcher"
+    scales = torch.empty(0)
+    with (
+        patch(f"{module}.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=scale_alg),
+        patch(
+            f"{module}.DeviceOperator.npu_moe_init_routing",
+            return_value=(states, torch.empty(0), torch.empty(local_experts, dtype=torch.int32), scales),
+        ) as route,
+    ):
+        output = dispatcher.token_dispatch(dispatch_input)
+
+    assert route.call_args.kwargs["quant_mode"] == expected_mode
+    assert output.dynamic_scale is (scales if expected_mode == 9 else None)
 
 
 @pytest.mark.parametrize(
