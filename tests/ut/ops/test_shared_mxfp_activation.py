@@ -73,7 +73,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.fused_block = Mock(return_value=(self.quantized, "scale"))
         self.torch = SimpleNamespace(
             bfloat16="bf16",
-            float16="fp16",
             float8_e4m3fn="fp8",
             ops=SimpleNamespace(_C_ascend=SimpleNamespace(npu_swiglu_group_quant=self.fused)),
         )
