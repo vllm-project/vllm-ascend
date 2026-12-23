@@ -206,6 +206,15 @@ ship Git 2.38 or newer: because the repository has the
 `csrc/third_party/catlass` submodule, older Git disables CodeQL overlay
 analysis and forces every PR scan to build a full database.
 
+The main image is rebuilt daily by the scheduled **Image Build CodeQL**
+workflow. Non-PR builds triggered from main also build a Python overlay-base
+database from the checked-out branch and store the database and
+`base-database-oids.json` under `/opt/codeql-overlay-base`. The PR `codeql`
+job copies that snapshot into `$RUNNER_TEMP/codeql_databases` and sets
+`CODEQL_OVERLAY_DATABASE_MODE=overlay`, so only files changed since the image
+was built are re-extracted and cached query stages are reused. When an image
+has no overlay-base database the job falls back to a full analysis.
+
 Upgrading main does not change release-branch images.
 
 Run **Image Build CodeQL** manually (optionally with `release_branch`) to

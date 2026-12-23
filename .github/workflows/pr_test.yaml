@@ -393,7 +393,7 @@ jobs:
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
-    runs-on: linux-cpu-2
+    runs-on: ${{ matrix.language == 'python' && 'linux-cpu-4' || 'linux-cpu-2' }}
     container:
       image: ${{ needs.prepare.outputs.codeql_image }}
     timeout-minutes: 40
@@ -425,14 +425,28 @@ jobs:
           ln -s "$src" "$dst"
           : > "${dst}.complete"
 
+      - name: Register prebuilt overlay-base database
+        env:
+          PREBUILT_OVERLAY_BASE: /opt/codeql-overlay-base
+        run: |
+          src="$PREBUILT_OVERLAY_BASE"
+          dst="$RUNNER_TEMP/codeql_databases"
+          if [ ! -d "$src/python" ] || [ ! -f "$src/base-database-oids.json" ]; then
+            echo "::notice::prebuilt overlay-base database not found at $src; running a full CodeQL scan"
+            exit 0
+          fi
+          mkdir -p "$dst"
+          cp -a "$src/." "$dst/"
+          echo "CODEQL_OVERLAY_DATABASE_MODE=overlay" >> "$GITHUB_ENV"
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           tools: linked
-          ram: 3072
-          threads: 2
+          # Auto-detection can see host CPUs instead of the job pod's quota.
+          threads: ${{ matrix.language == 'python' && 4 || 2 }}
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@v4
@@ -441,8 +455,7 @@ jobs:
           output: sarif-results
           upload: never
           upload-database: false
-          ram: 3072
-          threads: 2
+          threads: ${{ matrix.language == 'python' && 4 || 2 }}
 
       - name: Checkout gate script from the base commit
         uses: actions/checkout@v7
