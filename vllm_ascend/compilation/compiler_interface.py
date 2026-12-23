@@ -120,7 +120,9 @@ def _configure_backend(
             "clone_input": False,
             "clone_output": False,
         }
-        if ascend_compilation_config.enable_static_kernel:
+        if ascend_compilation_config.enable_static_kernel and not getattr(
+            ascend_compilation_config, "static_kernel_compile_during_warmup", False
+        ):
             options["static_kernel_compile"] = True
             # Set sym_range to limit static kernel compilation to specified batch sizes.
             # PIECEWISE graphs capture and replay exactly at the cudagraph capture
@@ -151,7 +153,9 @@ def _configure_backend(
         config.debug.run_eagerly = True
         # Disable reinplace pass to avoid gelu fallback to CPU causing host-device copy error.
         config.debug.aclgraph.disable_reinplace_inplaceable_ops_pass = True
-        if ascend_compilation_config.enable_static_kernel:
+        if ascend_compilation_config.enable_static_kernel and not getattr(
+            ascend_compilation_config, "static_kernel_compile_during_warmup", False
+        ):
             config.experimental_config.aclgraph._aclnn_static_shape_kernel = True
             config.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range = (
                 _compute_decode_cudagraph_batch_sizes(vllm_config)
@@ -257,6 +261,8 @@ class AscendCompiler(CompilerInterface):
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
         }
+        if ascend_compilation_config.static_kernel_compile_during_warmup:
+            factors["static_kernel_compile_during_warmup"] = True
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
 
@@ -265,7 +271,11 @@ class AscendCompiler(CompilerInterface):
         self.cache_dir = cache_dir
         self.disable_cache = disable_cache
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
-        if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
+        if (
+            ascend_compilation_config.enable_npugraph_ex
+            and ascend_compilation_config.enable_static_kernel
+            and not ascend_compilation_config.static_kernel_compile_during_warmup
+        ):
             initialize_static_kernel_runtime(self.vllm_config)
 
     def compile(

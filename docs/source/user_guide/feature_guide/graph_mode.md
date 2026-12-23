@@ -191,6 +191,8 @@ Static kernel compilation builds operator binaries for fixed shapes at startup. 
 
 With npugraph_ex, `PIECEWISE` and `FULL_AND_PIECEWISE` compile static kernels for the graph capture sizes. When vLLM resolves prefill token sizes and decode request sizes separately, the compile set covers both. In the full-only graph modes, it covers decode batch sizes.
 
+For compiled PIECEWISE graphs, set `ascend_compilation_config.static_kernel_compile_during_warmup=true` to experiment with collecting static kernel operators across an entire eager model forward before recording graph pieces. The npugraph_ex FX backend remains enabled, but its per-piece static compilation is disabled. Each capture shape uses the existing graph warmup static kernel helper. This path requires the same runtime and topology support as capture-time static kernels below. Keep eager warmup enabled for every capture shape and disable graph memory profiling.
+
 !!! note
 
     Enabling static kernel triggers a compilation pass during the graph capture phase at service startup. This may add **several minutes to tens of minutes** to the startup time depending on the number of operators to compile and model complexity. Once completed, subsequent request processing is not affected.
