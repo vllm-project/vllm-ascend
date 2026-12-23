@@ -26,82 +26,26 @@ permissions:
 
 jobs:
   slashCommandDispatch:
-    if: github.event.comment.user.type == 'User'
-    # Adds emoji reactions to the triggering comment via the GITHUB_TOKEN.
+    if: >-
+      github.event.comment.user.type == 'User' &&
+      contains(github.event.comment.body, '/')
     permissions:
+      actions: write
+      contents: read
       issues: write
     runs-on: linux-amd64-cpu-1-hk
+    timeout-minutes: 5
     steps:
-      - name: Slash Command Dispatch
-        uses: peter-evans/slash-command-dispatch@v5
+      - name: Checkout command router
+        uses: actions/checkout@v7
         with:
-          token: ${{ secrets.PAT_TOKEN }}
-          reaction-token: ${{ secrets.GITHUB_TOKEN }}
-          config: >
-            [
-              {
-                "command": "e2e",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "rerun",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "run",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "cancel",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "nightly",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "presmoke",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "download",
-                "permission": "triage",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "cherry-pick",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "revert",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "weekly",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "wait-feedback",
-                "permission": "none",
-                "issue_type": "issue"
-              },
-              {
-                "command": "ignore-owner",
-                "permission": "none",
-                "issue_type": "pull-request"
-              },
-              {
-                "command": "ignore-owner-clear",
-                "permission": "none",
-                "issue_type": "pull-request"
-              }
-            ]
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts/command_router.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Route slash command
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          REACTION_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/workflows/scripts/command_router.py
