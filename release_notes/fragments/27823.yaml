@@ -1,5 +1,4 @@
-# TODO: rename this file and the pr field to the real PR number before opening the pull request.
-pr: 0
+pr: 27823
 entries:
   - category: feature
     text: >-
