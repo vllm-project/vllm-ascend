@@ -1,8 +1,5 @@
-# MiniMax-M3.1-Flash W4A8 128k PP PD separation (aligned with official run_prefill/run_decode scripts)
-# Prefill: 1 node, TP4 x PP4, engine "m31flash-p"
-# Decode:  2 nodes x 4 ranks, TP4 x PP1, DP8, engine "m31flash-d-dp<N>"
-test_name: "MiniMax-M3.1-Flash-W4A8-PP-128k-PD-3cases"
-model: "vllm-ascend/MiniMax-M3.1-Flash-W4A8"
+test_name: "MiniMax-M3.1-Flash-W4A8C8-PP-128k-PD"
+model: "Eco-Tech/MiniMax-M3.1-Flash-w4a8c8"
 num_nodes: 3
 npu_per_node: 16
 dp_load_balancing: external
@@ -45,7 +42,6 @@ config:
     dp_address: "${NODE_1_IP}"
 
 env_common: &env_common
-  # Standard PyTorch JIT cache setting; no source patch is required.
   TORCH_EXTENSIONS_DIR: "/tmp/minimax_m3_torch_extensions/node-${NODE_INDEX}/dp-${DP_RANK}"
   MAX_JOBS: "2"
   SERVER_PORT: "${PORT}"
@@ -53,19 +49,20 @@ env_common: &env_common
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   VLLM_USE_MODELSCOPE: true
   VLLM_USE_V2_MODEL_RUNNER: "1"
+  PYTHONHASHSEED: "0"
 
 env_prefill: &env_prefill
   <<: *env_common
   VLLM_PP_LAYER_PARTITION: "17,15,15,13"
   HCCL_IF_BASE_PORT: "51000"
-  HCCL_BUFFSIZE: "2048"
+  HCCL_BUFFSIZE: "512"
   HCCL_OP_EXPANSION_MODE: "AIV"
   ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
   VLLM_USE_FASTOKENS: "1"
 
 env_decode: &env_decode
   <<: *env_common
-  HCCL_BUFFSIZE: "1024"
+  HCCL_BUFFSIZE: "256"
   HCCL_OP_EXPANSION_MODE: "AIV"
   HCCL_IF_BASE_PORT: "50${DP_RANK}00"
   ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
@@ -91,6 +88,9 @@ templates:
       - "--distributed-executor-backend"
       - "mp"
       - "--enable-expert-parallel"
+      - "--enable-eplb"
+      - "--eplb-config"
+      - '{"num_redundant_experts":4,"window_size":200,"step_interval":200,"use_async":true}'
       - "--seed"
       - "1024"
       - "--max-model-len"
@@ -98,17 +98,17 @@ templates:
       - "--max-num-seqs"
       - "16"
       - "--max-num-batched-tokens"
-      - "32768"
+      - "16384"
       - "--max-num-scheduled-tokens"
-      - "32768"
+      - "16384"
       - "--long-prefill-token-threshold"
-      - "32768"
+      - "16384"
       - "--enable-chunked-prefill"
       - "--enable-prefix-caching"
       - "--trust-remote-code"
-      - "--hf-overrides"
-      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
-      - "--language-model-only"
+      - "--limit-mm-per-prompt"
+      - '{"image":8,"video":0}'
+      - "--enable-request-id-headers"
       - "--dtype"
       - "bfloat16"
       - "--quantization"
@@ -118,17 +118,25 @@ templates:
       - "--block-size"
       - "128"
       - "--kv-cache-dtype"
-      - "bfloat16"
+      - "int8"
+      - "--kv-cache-dtype-skip-layers"
+      - "0"
+      - "1"
+      - "2"
+      - "57"
+      - "58"
+      - "59"
+      - "--attention-config"
+      - '{"indexer_decode_cp":false}'
       - "--disable-hybrid-kv-cache-manager"
       - "--reasoning-parser"
       - "minimax_m3"
       - "--additional-config"
-      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"weight_nz_mode":1,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":3}'
+      - '{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3}'
       - "--speculative-config"
-      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}'
+      - '{"method":"dspark","num_speculative_tokens":7,"rejection_sample_method":"standard","enforce_eager":true,"kv_cache_dtype":"bfloat16"}'
       - "--kv-transfer-config"
-      - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"36000","engine_id":"m31flash-p","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
-
+      - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":24000,"engine_id":"m31flash-p-dp0","kv_buffer_device":"npu","kv_load_failure_policy":"fail","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
 
   - node_index: 1
     envs:
@@ -151,6 +159,9 @@ templates:
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--enable-expert-parallel"
+      - "--enable-eplb"
+      - "--eplb-config"
+      - '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}'
       - "--distributed-executor-backend"
       - "mp"
       - "--seed"
@@ -158,38 +169,51 @@ templates:
       - "--max-model-len"
       - "133000"
       - "--max-num-seqs"
-      - "128"
+      - "64"
       - "--max-num-batched-tokens"
-      - "2048"
+      - "1024"
       - "--enable-chunked-prefill"
       - "--enable-prefix-caching"
       - "--trust-remote-code"
-      - "--hf-overrides"
-      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
-      - "--language-model-only"
+      - "--limit-mm-per-prompt"
+      - '{"image":8,"video":0}'
+      - "--enable-request-id-headers"
       - "--dtype"
       - "bfloat16"
       - "--quantization"
       - "ascend"
       - "--gpu-memory-utilization"
-      - "0.92"
+      - "0.94"
       - "--block-size"
       - "128"
       - "--kv-cache-dtype"
-      - "bfloat16"
+      - "int8"
+      - "--kv-cache-dtype-skip-layers"
+      - "0"
+      - "1"
+      - "2"
+      - "57"
+      - "58"
+      - "59"
+      - "--attention-config"
+      - '{"indexer_decode_cp":true}'
+      - "--cp-kv-cache-interleave-size"
+      - "128"
+      - "--no-enable-batch-sharded-sampling"
       - "--disable-hybrid-kv-cache-manager"
       - "--reasoning-parser"
       - "minimax_m3"
       - "--compilation-config"
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}'
       - "--additional-config"
-      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"weight_nz_mode":1,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":3}'
+      - '{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3,"finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4}}'
       - "--speculative-config"
-      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}'
+      - '{"method":"dspark","num_speculative_tokens":7,"rejection_sample_method":"standard","enforce_eager":false,"kv_cache_dtype":"bfloat16"}'
       - "--kv-transfer-config"
-      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"36100","engine_id":"m31flash-d-dp${DP_RANK}","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":25000,"engine_id":"m31flash-d-dp${DP_RANK}","kv_load_failure_policy":"fail","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
 
 
+  # D2 uses the same standard Decode limits as D1.
   - node_index: 2
     envs:
       <<: *env_decode
@@ -211,6 +235,9 @@ templates:
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--enable-expert-parallel"
+      - "--enable-eplb"
+      - "--eplb-config"
+      - '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true}'
       - "--distributed-executor-backend"
       - "mp"
       - "--seed"
@@ -218,38 +245,50 @@ templates:
       - "--max-model-len"
       - "133000"
       - "--max-num-seqs"
-      - "128"
+      - "64"
       - "--max-num-batched-tokens"
-      - "2048"
+      - "1024"
       - "--enable-chunked-prefill"
       - "--enable-prefix-caching"
       - "--trust-remote-code"
-      - "--hf-overrides"
-      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
-      - "--language-model-only"
+      - "--limit-mm-per-prompt"
+      - '{"image":8,"video":0}'
+      - "--enable-request-id-headers"
       - "--dtype"
       - "bfloat16"
       - "--quantization"
       - "ascend"
       - "--gpu-memory-utilization"
-      - "0.92"
+      - "0.94"
       - "--block-size"
       - "128"
       - "--kv-cache-dtype"
-      - "bfloat16"
+      - "int8"
+      - "--kv-cache-dtype-skip-layers"
+      - "0"
+      - "1"
+      - "2"
+      - "57"
+      - "58"
+      - "59"
+      - "--attention-config"
+      - '{"indexer_decode_cp":true}'
+      - "--cp-kv-cache-interleave-size"
+      - "128"
+      - "--no-enable-batch-sharded-sampling"
       - "--disable-hybrid-kv-cache-manager"
       - "--reasoning-parser"
       - "minimax_m3"
       - "--compilation-config"
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}'
       - "--additional-config"
-      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"weight_nz_mode":1,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":3}'
+      - '{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3,"finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4}}'
       - "--speculative-config"
-      - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}'
+      - '{"method":"dspark","num_speculative_tokens":7,"rejection_sample_method":"standard","enforce_eager":false,"kv_cache_dtype":"bfloat16"}'
       - "--kv-transfer-config"
-      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"36100","engine_id":"m31flash-d-dp${DP_RANK}","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":26000,"engine_id":"m31flash-d-dp${DP_RANK}","kv_load_failure_policy":"fail","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}}'
 
-
+# Two warm-ups and three measurements share the standard service.
 benchmarks:
   prefix_90_warm_up:
     case_type: performance
