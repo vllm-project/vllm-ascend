@@ -1834,6 +1834,7 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
         prepare_weights.assert_not_called()
 
 
+@pytest.mark.parametrize("row_store", [True, False])
 @pytest.mark.parametrize(
     "cache_dtype,pcp_size,rank,num_decode_tokens,num_tokens",
     [
@@ -1846,7 +1847,9 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
         (torch.int8, 8, 0, 4, 7),  # Rank-zero decode with PCP8 padding.
     ],
 )
-def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens):
+def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(
+    cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens, row_store
+):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
@@ -1892,6 +1895,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
             return_value=output,
         ) as preprocess,
         patch("vllm_ascend.attention.sfa_v1.copy_pcp_kv_cache", return_value=packed) as read,
+        patch("vllm_ascend.attention.sfa_v1.DeviceOperator.try_scatter_cache", return_value=row_store) as scatter,
         patch("vllm_ascend.attention.sfa_v1.DeviceOperator.reshape_and_cache") as write,
     ):
         _run_fused_forward(impl, hidden, cache, slots.flatten(), metadata)
@@ -1905,6 +1909,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
     if not rows:
         read.assert_not_called()
         group.all_gather.assert_not_called()
+        scatter.assert_not_called()
         write.assert_not_called()
         return
     read.assert_called_once()
@@ -1913,6 +1918,18 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
     assert main_cache[0] is cache[0]
     torch.testing.assert_close(local_slots, slots[rank, num_decode_tokens:])
     group.all_gather.assert_called_once_with(packed, dim=0)
+    if c8:
+        scatter.assert_called_once()
+        dest, indices, updates = scatter.call_args.args
+        assert dest.data_ptr() == cache[0].data_ptr()
+        assert dest.dtype == torch.int8 and dest.shape == (cache_blocks * 8, width)
+        torch.testing.assert_close(indices, slots[:, num_decode_tokens:].reshape(-1, 1))
+        assert updates is gathered
+        if row_store:
+            write.assert_not_called()
+            return
+    else:
+        scatter.assert_not_called()
     write.assert_called_once()
     args = write.call_args.kwargs
     torch.testing.assert_close(args["slot_mapping"], slots[:, num_decode_tokens:].flatten())

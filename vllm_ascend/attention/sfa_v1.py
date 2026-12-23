@@ -1925,10 +1925,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         group = get_pcp_group()
         gathered = group.all_gather(packed, dim=0)
         if self.enable_sparse_sfa_c8:
-            # Preserve packed K, RoPE and scale bytes, including FP8 storage.
-            # The paired scatter writes the same payload to the same cache.
-            packed_kv = gathered.unsqueeze(1)
+            # K, RoPE and scales share one packed row, even with FP8 storage.
+            # Store it once instead of aliasing the key and value destinations.
             cache_bytes = main_cache[0].view(torch.int8)
+            if cache_bytes.is_contiguous() and DeviceOperator.try_scatter_cache(
+                cache_bytes.view(-1, gathered.shape[-1]), global_slots.view(-1, 1), gathered
+            ):
+                return
+            packed_kv = gathered.unsqueeze(1)
             key, value = packed_kv, packed_kv
             key_cache, value_cache = cache_bytes, cache_bytes
         else:

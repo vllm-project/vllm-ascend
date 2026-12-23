@@ -295,9 +295,14 @@ class BaseDeviceAdaptor:
         receive the original tensors; A5 adapts their layout for PA without
         copying the destination, truncating updates, or filtering slots.
         """
-        if cls._is_row_cache(var, indices, updates) and cls._scatter_cache(var, indices, updates):
+        if cls.try_scatter_cache(var, indices, updates):
             return
         torch_npu.npu_scatter_nd_update_(var, indices, updates)
+
+    @classmethod
+    def try_scatter_cache(cls, var: torch.Tensor, indices: torch.Tensor, updates: torch.Tensor) -> bool:
+        """Try the device row store, allowing callers to supply their own fallback."""
+        return cls._is_row_cache(var, indices, updates) and cls._scatter_cache(var, indices, updates)
 
     @staticmethod
     def _is_row_cache(var, indices, updates) -> bool:
