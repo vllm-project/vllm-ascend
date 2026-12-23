@@ -1138,6 +1138,8 @@ class AscendConfig:
             )
         if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
             self.enable_fused_mc2 = 0
+            self._megamoe_supported = False
+            self.megamoe_shared_expert_fusion = False
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
             )
