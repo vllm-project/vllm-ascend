@@ -273,9 +273,7 @@ class GlobalMemfabricTE:
                     f"ret_value={r_decode}; hostname={hostname!r} must be a numeric IPv4 "
                     "address reachable by the peer"
                 )
-            server_engine = (
-                decode_engine if self._store_server_role == MEMFABRIC_ROLE_DECODE else prefill_engine
-            )
+            server_engine = decode_engine if self._store_server_role == MEMFABRIC_ROLE_DECODE else prefill_engine
             advertised_rpc_port = server_engine.get_rpc_port()
             self._unique_id = f"{hostname}:{advertised_rpc_port}"
             logger.info(
