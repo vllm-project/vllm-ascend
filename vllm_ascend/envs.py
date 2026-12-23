@@ -90,6 +90,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # CANN runtime aclOpExecutor cache bound (CANN defaults to 10000).
+    # Recommended: 2048 for long-running dynamic-shape serving.
+    "ACLNN_CACHE_LIMIT": lambda: os.getenv("ACLNN_CACHE_LIMIT", None),
 }
 
 # end-env-vars-definition
