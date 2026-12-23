@@ -24,8 +24,8 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
-| `Qwen4-35B-A3B-w4a8-mtp` (quantized version, experimental) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mtp) |
 | `Qwen4-35B-A3B-w4a8` (quantized, experimental; MTP unquantized) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) |
+| `Qwen4-35B-A3B-w4a8-mtp` (quantized version, experimental) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mtp) |
 | `Qwen4-35B-A3B-w4a8-mxfp-mtp` (quantized version, experimental) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp) |
 | `Qwen4-35B-A3B-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
 | `Qwen4-35B-A3B-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |
@@ -51,7 +51,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
     Run Docker on the host. `IMAGE` selects the vLLM Ascend image (replace `{{ vllm_ascend_version }}` with the `v0.35.0rc1` or `nightly-main` tag when copying raw Markdown); `NAME` is the container name used by `docker exec`. Use matching vLLM, vLLM Ascend, CANN, and TorchNPU versions across all participating hosts.
 
-    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8-mtp` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
+    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
 
     | Hardware | 0-day Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM Ascend version |
     | --- | --- | --- | --- | --- | --- | --- |
