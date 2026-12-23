@@ -1259,3 +1259,52 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
 class TestMooncakeHybridConnectorLoadedGroups(unittest.TestCase):
     def test_loaded_group_ids_hook_is_version_gated(self):
         self.assertIn("get_loaded_kv_cache_group_ids", MooncakeConnector.__dict__)
+
+
+class TestDpRankForPort(unittest.TestCase):
+    """The side-channel port must not be derived from the zeroed DP rank."""
+
+    @staticmethod
+    def _pc(**kwargs):
+        from types import SimpleNamespace
+
+        base = {
+            "data_parallel_rank": 0,
+            "data_parallel_rank_local": None,
+            "data_parallel_index": 0,
+        }
+        base.update(kwargs)
+        return SimpleNamespace(**base)
+
+    def test_uses_index_not_rank_after_dense_reset(self):
+        """Non-MoE ranks have data_parallel_rank=0 but keep data_parallel_index."""
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
+            _dp_rank_for_port,
+        )
+
+        pc = self._pc(data_parallel_rank=0, data_parallel_index=3)
+        self.assertEqual(_dp_rank_for_port(pc), 3)
+
+    def test_falls_back_to_rank_when_index_missing(self):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
+            _dp_rank_for_port,
+        )
+
+        pc = self._pc(data_parallel_rank=2, data_parallel_index=None)
+        self.assertEqual(_dp_rank_for_port(pc), 2)
+
+    def test_non_moe_dp2_gets_distinct_handshake_ports(self):
+        """TP1 x DP2 non-MoE: each rank must land on its own port."""
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (
+            _dp_rank_for_port,
+        )
+
+        kv_port = 30000
+        tp = pp = pcp = 1
+        ports = set()
+        for dp_rank in range(2):
+            # reconfigure_for_independent_dp_rank() zeroes data_parallel_rank
+            pc = self._pc(data_parallel_rank=0, data_parallel_index=dp_rank)
+            side = kv_port + _dp_rank_for_port(pc) * tp * pp * pcp
+            ports.add(side)  # device_index == 0 when tp_rank == pp_rank == pcp_rank == 0
+        self.assertEqual(ports, {30000, 30001})
