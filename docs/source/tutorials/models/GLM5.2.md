@@ -3505,7 +3505,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     Decode uses shared-expert DP with TP2.
     `MultiConnector` combines layerwise `MooncakeConnectorV2` with
     `AscendStoreConnector`: Prefill uses layerwise pooling with four-layer
-    prefetch; Decode uses non-layerwise pooling.
+    prefetch and scheduler-side lookup. Decode uses non-layerwise pooling.
+    Synchronize the clocks on all four nodes before starting the services.
 
     ###### Prepare MemCache
 
@@ -3528,6 +3529,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     ock.mmc.local_service.dram.size = 0GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
+    ock.mmc.client.batch_option.chunk.size = 16MB
+    ock.mmc.client.aggregate.num = 2048
     ```
 
     Standalone pool `mmc-standalone.conf`:
@@ -3613,6 +3616,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
@@ -3681,6 +3685,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_connector_extra_config": {
                                     "backend": "memcache",
                                     "use_layerwise": true,
+                                    "use_scheduler_lookup": true,
                                     "layerwise_prefetch_layers": 4
                                 }
                             }
@@ -3739,6 +3744,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
@@ -3807,6 +3813,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_connector_extra_config": {
                                     "backend": "memcache",
                                     "use_layerwise": true,
+                                    "use_scheduler_lookup": true,
                                     "layerwise_prefetch_layers": 4
                                 }
                             }
@@ -3860,6 +3867,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
@@ -3968,6 +3976,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
