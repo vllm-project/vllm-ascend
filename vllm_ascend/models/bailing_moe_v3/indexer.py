@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ling weighted CSA on Ascend. Only the index keys are compressed."""
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -38,6 +39,7 @@ logger = init_logger(__name__)
 _MAX_DECODE_KEY_ELEMENTS = 64 * 1024 * 1024
 # At most 64 MiB of FP32 dots per prefill tile, except for the one-row minimum.
 _MAX_PREFILL_DOT_ELEMENTS = 16 * 1024 * 1024
+_MIN_LIGHTNING_PREFILL_ROWS = 128
 _FP32_EXPONENT_UNIT = 1 << 23
 
 
@@ -386,18 +388,19 @@ class AscendLingCSAIndexer(nn.Module):
         if pages * page_size <= self.topk_tokens // self.ratio:
             visible = metadata.positions[: q.shape[0]] + 1
             return csa_select_tokens(q.new_empty(q.shape[0], 0), visible, self.ratio, self.topk_tokens)
-        # A single eager prefill has one contiguous causal suffix. Keep the
-        # graph, short verification queries and mixed batches on the original path.
-        if (
+        # LightningIndexerV2 and its exact repair consume a contiguous causal
+        # suffix. An eager batch can supply one such slice per request.
+        use_lightning = (
             q.device.type == "npu"
             and get_ascend_device_type() == AscendDeviceType.A3
-            and starts == [0, q.shape[0]]
-            and table.shape[0] == 1
+            and len(starts) == table.shape[0] + 1
+            and starts[0] == 0
+            and starts[-1] == q.shape[0]
             and metadata.num_actual_tokens == q.shape[0]
             and metadata.query_start_loc is not None
             and metadata.pool_tail is not None
             and metadata.raw_seq_lens is not None
-            and q.shape[0] >= 128
+            and q.shape[0] >= _MIN_LIGHTNING_PREFILL_ROWS
             and q.shape[1:] == (32, 128)
             and q.dtype == cache.dtype == torch.bfloat16
             and cache.ndim == 4
@@ -405,10 +408,10 @@ class AscendLingCSAIndexer(nn.Module):
             and cache.shape[2:] == (1, 128)
             and self.topk_tokens == 2048
             and self.ratio == 4
-            and not attn_metadata.dspark_graph
             and hasattr(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata")
             and hasattr(torch.ops._C_ascend, "npu_lightning_indexer_v2")
-        ):
+        )
+        if use_lightning and table.shape[0] == 1:
             selected, _ = ling_csa_prefill(
                 q,
                 weights,
@@ -425,6 +428,25 @@ class AscendLingCSAIndexer(nn.Module):
         tile = max(1, min(128, _MAX_PREFILL_DOT_ELEMENTS // (self.indexer.n_heads * page_size * pages)))
         for req, (begin, end) in enumerate(zip(starts, starts[1:])):
             if end <= begin or begin < 0:
+                continue
+            if use_lightning and end - begin >= _MIN_LIGHTNING_PREFILL_ROWS:
+                request = slice(req, req + 1)
+                query = slice(begin, end)
+                request_metadata = replace(
+                    metadata,
+                    block_table=table[request],
+                    seq_lens=metadata.seq_lens[request],
+                    positions=metadata.positions[query],
+                    raw_seq_lens=metadata.raw_seq_lens[request],
+                    num_actual_tokens=end - begin,
+                    query_start_loc=metadata.query_start_loc[req : req + 2] - begin,
+                    pool_tail=metadata.pool_tail[request],
+                )
+                # Repair must keep the fallback's batch-wide page bound and
+                # tile shape. Mixed attention still expects full token IDs.
+                output[query], _ = ling_csa_prefill(
+                    q[query], weights[query], cache, request_metadata, pages, _MAX_PREFILL_DOT_ELEMENTS
+                )
                 continue
             ids = table[req, :pages].long().clamp(0, cache.shape[0] - 1)
             # The same keys are read by all query tiles of this request.

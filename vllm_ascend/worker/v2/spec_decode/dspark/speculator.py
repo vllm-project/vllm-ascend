@@ -441,7 +441,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         return hidden_states
 
     def _can_skip_draft_query(self, batch: InputBatch) -> bool:
-        """Only an unfinished, single-request Ling prefill can discard all proposals."""
+        """Skip eager draft queries when every scheduled chunk is still prefilling."""
+        if batch.num_reqs == 0 or batch.num_draft_tokens or not batch.has_prefill or batch.has_structured_output_reqs:
+            return False
+
         transfer = getattr(self.vllm_config, "kv_transfer_config", None)
         if (
             transfer is None
@@ -449,10 +452,13 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             or not transfer.has_connector("MooncakeConnectorV2")
             or self.attn_architecture != "MLA"
             or "LingV3ForCausalLMDSparkMLA" not in (self.draft_model_config.architectures or ())
-            or not self.vllm_config.model_config.enforce_eager
             or not self.speculative_config.enforce_eager
-            or self.max_num_reqs != 1
-            or self.dp_size != 1
+        ):
+            return False
+
+        # Keep proposal collectives and proposal-side state updates paired.
+        if (
+            self.dp_size != 1
             or self.vllm_config.parallel_config.pipeline_parallel_size != 1
             or self.replicated_pcp
             or self.use_dcp
@@ -463,16 +469,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             or lmhead_tp_enable()
         ):
             return False
-        # These CPU snapshots precede postprocess_sampled. Equality means
-        # the *last* chunk and must still run the full draft step.
-        return (
-            batch.num_reqs == 1
-            and batch.num_draft_tokens == 0
-            and batch.has_prefill
-            and not batch.has_structured_output_reqs
-            and 0 < batch.num_tokens == int(batch.num_scheduled_tokens[0])
-            and int(batch.num_computed_prefill_tokens_np[0]) == int(batch.num_computed_tokens_np[0])
-            and int(batch.num_computed_prefill_tokens_np[0]) + batch.num_tokens < int(batch.prefill_len_np[0])
+
+        # A final chunk or a decode row can consume proposals. The CPU snapshots
+        # describe the real batch before postprocess_sampled updates its progress.
+        scheduled = batch.num_scheduled_tokens
+        computed = batch.num_computed_prefill_tokens_np
+        return bool(
+            scheduled.sum() == batch.num_tokens
+            and np.all(
+                (scheduled > 0)
+                & (computed == batch.num_computed_tokens_np)
+                & (computed + scheduled < batch.prefill_len_np)
+            )
         )
 
     @contextmanager

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare Ling CSA prefill on A3 with the original per-head FP32 selector."""
 
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
@@ -148,6 +149,67 @@ def test_ling_csa_prefill_token_ids(monkeypatch, length, rows, page_size, paddin
     attn.grouped_prefill = True
     blocks = csa.AscendLingCSAIndexer._score(indexer, q, weights, cache, metadata, attn)
     torch.testing.assert_close(blocks.cpu(), expected.cpu()[:, ::RATIO] // RATIO, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires A3 LightningIndexerV2")
+@torch.inference_mode()
+def test_ling_csa_mixed_prefill_keeps_request_offsets_and_tie_order(monkeypatch):
+    torch.npu.set_device(0)
+    rng = torch.Generator().manual_seed(37)
+    page_size = 32
+    lengths = [7693, 4143, 3151]
+    widths = [257, 384, 3]
+    offsets = [0, *accumulate(widths)]
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    pages = (max(lengths) + RATIO * page_size - 1) // (RATIO * page_size)
+    cache = _random_e4m3((len(lengths) * pages + 1, page_size, 1, HEAD_DIM), rng)
+    table = (torch.randperm(len(lengths) * pages, generator=rng) + 1).reshape(len(lengths), pages).int().npu()
+    positions = torch.cat(
+        [torch.arange(length - width, length, device="npu") for length, width in zip(lengths, widths)]
+    )
+    q = _random_e4m3((offsets[-1], HEADS, HEAD_DIM), rng)
+    weights = torch.randn(q.shape[:2], generator=rng).npu() * HEADS**-0.5 * HEAD_DIM**-0.5
+    weights[widths[0] : widths[0] + widths[1]].zero_()
+    lengths_device = torch.tensor(lengths, dtype=torch.int32, device="npu")
+    metadata = AscendIndexerKPoolMetadata(
+        block_table=table,
+        slot_mapping=torch.full_like(positions, -1),
+        seq_lens=lengths_device // RATIO,
+        positions=positions,
+        block_size=page_size,
+        compress_ratio=RATIO,
+        raw_seq_lens=lengths_device,
+        num_actual_tokens=q.shape[0],
+        query_start_loc=starts.npu(),
+        pool_tail=lengths_device % RATIO,
+    )
+    attn = SimpleNamespace(
+        max_query_len=max(widths), indexer_max_seq_len=max(lengths), query_start_loc_cpu=starts, dspark_graph=False
+    )
+    indexer = SimpleNamespace(
+        ratio=RATIO,
+        head_dim=HEAD_DIM,
+        topk_tokens=BUDGET,
+        topk_output_width=BUDGET + RATIO - 1,
+        indexer=SimpleNamespace(n_heads=HEADS),
+    )
+    expected = []
+    for req, (begin, end) in enumerate(zip(offsets, offsets[1:])):
+        rows = slice(begin, end)
+        request = SimpleNamespace(block_table=table[req : req + 1], positions=positions[rows])
+        expected.append(_reference(q[rows], weights[rows], cache, request, pages))
+
+    prefill = csa.ling_csa_prefill
+    calls = []
+
+    def record_prefill(query, weights, cache, metadata, repair_pages, dot_budget):
+        calls.append((query.shape[0], metadata.query_start_loc.cpu().tolist(), repair_pages))
+        return prefill(query, weights, cache, metadata, repair_pages, dot_budget)
+
+    monkeypatch.setattr(csa, "ling_csa_prefill", record_prefill)
+    actual = csa.AscendLingCSAIndexer._score(indexer, q, weights, cache, metadata, attn)
+    assert calls == [(257, [0, 257], pages), (384, [0, 384], pages)]
+    torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires A3")
