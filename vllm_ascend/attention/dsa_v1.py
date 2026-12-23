@@ -905,8 +905,14 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
             self.sas_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
+        self.qli_metadata_buffer_size = max(
+            QLI_METADATA_BUFFER_SIZE,
+            get_sparse_flash_mla_plan_buffer_size(self.device)
+            if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED)
+            else QLI_METADATA_BUFFER_SIZE,
+        )
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            self.qli_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -1613,10 +1619,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             if not has_prefill:
                 assert self.spec_sas_metadata is not None
-                self.spec_sas_metadata[draft_index - 1][: self.sas_metadata_buffer_size].copy_(
-                    result[: self.sas_metadata_buffer_size]
-                )
-                return self.spec_sas_metadata[draft_index - 1]
+                spec_metadata = self.spec_sas_metadata[draft_index - 1]
+                spec_metadata[: result.numel()].copy_(result)
+                return spec_metadata
             return result
 
         if build_dspark_swa is not None:
@@ -1782,7 +1787,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             if key not in self._sas_variant_buffers:
                 self._sas_variant_buffers[key] = torch.empty_like(output)
             output = self._sas_variant_buffers[key]
-        output[: self.sas_metadata_buffer_size] = sas_metadata
+        output[: sas_metadata.numel()] = sas_metadata
         if use_specialized_metadata:
             metadata_cache[output_key] = output
         return output
@@ -2032,7 +2037,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 
         qli_metadata = metadata_cache.get("qli")
         if qli_metadata is None:
-            qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+            qli_metadata_kwargs = dict(
                 num_heads_q=self.model_config.hf_config.index_n_heads,  # 64
                 num_heads_k=1,
                 head_dim=self.model_config.hf_config.index_head_dim,  # 128
@@ -2050,9 +2055,19 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 cmp_ratio=4,
                 device=str(self.seqused_q.device),
             )
+            if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+                qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata_op(**qli_metadata_kwargs)
+            else:
+                qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**qli_metadata_kwargs)
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[:QLI_METADATA_BUFFER_SIZE] = qli_metadata
+        metadata_size = qli_metadata.numel()
+        if metadata_size > self.qli_metadata_buffer.numel():
+            raise ValueError(
+                f"QLI metadata exceeds persistent buffer capacity: size={metadata_size}, "
+                f"capacity={self.qli_metadata_buffer.numel()}"
+            )
+        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer

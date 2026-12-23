@@ -287,7 +287,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if text_bias is not None and text_bias.dtype != router_logits.dtype:
                 text_bias = text_bias.to(router_logits.dtype)
             expert_replica_routing_table = self._get_gating_map_table()
-            topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+            hash_kwargs = dict(
                 x=router_logits,
                 k=self.top_k,
                 bias=text_bias,
@@ -302,11 +302,21 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 renorm=0,
                 norm_type=2,
                 out_flag=False,
-                bias_vl=bias_vl,
-                image_sentinel_lo=self.image_sentinel_lo,
-                image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
-                expert_replica_routing_table=expert_replica_routing_table,
             )
+            if (
+                get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
+                and bias_vl is None
+                and expert_replica_routing_table is None
+            ):
+                topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(**hash_kwargs)
+            else:
+                topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+                    **hash_kwargs,
+                    bias_vl=bias_vl,
+                    image_sentinel_lo=self.image_sentinel_lo,
+                    image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
+                    expert_replica_routing_table=expert_replica_routing_table,
+                )
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
         if self.e_score_correction_bias is not None and self.e_score_correction_bias.dtype != router_logits.dtype:

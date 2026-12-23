@@ -195,6 +195,18 @@ class HardwareCapability(Enum):
     MC2_HIERARCHY_COMM = auto()
     # Pass TP group/rank metadata required by the newer MoE dispatch/combine ABI.
     MOE_DISPATCH_EXTRA_ARGS = auto()
+    # Route DeepSeek-V4 compressor through CANN cann_ops_transformer.compressor
+    # followed by RMSNorm and partial RoPE.
+    COMPRESSOR_DELIVERED = auto()
+    # Route FP8 indexer cache quant+scatter and QLI through CANN cann_ops_transformer.ops.
+    INDEXER_QUANT_CACHE_DELIVERED = auto()
+    # Route partial RoPE through CANN cann_ops_transformer.inplace_partial_rotary_mul
+    # with npu_rotary_mul fallback.
+    INPLACE_PARTIAL_ROTARY_MUL_DELIVERED = auto()
+    # Route text-only DeepSeek-V4 hash gating through PTA torch_npu.npu_moe_gating_top_k.
+    MOE_GATING_TOP_K_HASH_PTA = auto()
+    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
+    MHC_DELIVERED = auto()
     # Pass shared-expert, expert-scale, quant-mode, and output-dtype metadata to MoE dispatch.
     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
     # Route DeepSeek-V4 vision and hash rows through the fused
@@ -652,6 +664,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+                    HardwareCapability.COMPRESSOR_DELIVERED,
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
@@ -659,6 +672,10 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
+                    HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED,
+                    HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED,
+                    HardwareCapability.MHC_DELIVERED,
+                    HardwareCapability.MOE_GATING_TOP_K_HASH_PTA,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,

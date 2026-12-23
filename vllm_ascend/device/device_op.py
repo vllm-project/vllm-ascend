@@ -270,13 +270,45 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
+    def get_dsa_lightning_indexer_op():
+        """Return the delivered quant-lightning-indexer operator, if any."""
+        return None
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_op(**kwargs):
+        """Return metadata for the delivered QLI operator, if one is used."""
+        return None
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_partial_rotary_op():
+        try:
+            import_module("cann_ops_transformer")
+        except ImportError:
+            return None
+        return getattr(torch.ops.cann_ops_transformer, "inplace_partial_rotary_mul", None)
+
+    @staticmethod
     def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
         """Adapt rank and inverse-RoPE arguments without copying the destination."""
+        if x.numel() == 0:
+            return x
         work = x.unsqueeze(-2) if x.ndim == 2 else x
         work = work.unsqueeze(1) if work.ndim == 3 else work
-        supports_negate_sin = get_current_hardware_profile().supports(
-            HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN
-        )
+        profile = get_current_hardware_profile()
+        if profile.supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED):
+            sin = -sin if inverse else sin
+            same_dtype = work.dtype == cos.dtype == sin.dtype
+            if same_dtype and work.is_contiguous() and cos.is_contiguous() and sin.is_contiguous():
+                op = BaseDeviceAdaptor._load_cann_partial_rotary_op()
+                if op is not None:
+                    op(work, cos, sin, rotary_mode="interleave", partial_slice=[start, end])
+                    return x
+            rotary = work[..., start:end]
+            values, cos, sin = (rotary, cos, sin) if same_dtype else (rotary.float(), cos.float(), sin.float())
+            rotary.copy_(torch_npu.npu_rotary_mul(values, cos, sin, rotary_mode="interleave"))
+            return x
+        supports_negate_sin = profile.supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
         torch.ops._C_ascend.inplace_partial_rotary_mul(
             work,
             cos,
@@ -879,7 +911,7 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping, indexer_scale_cache=None):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
         Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
@@ -1413,6 +1445,21 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
+    def get_dsa_lightning_indexer_op():
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            return None
+        _, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return quant_li_op
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_op(**kwargs):
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            return None
+        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        kwargs.pop("device", None)
+        return metadata_op(**kwargs)
+
+    @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
         from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
@@ -1787,31 +1834,35 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
-        """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
-        On A5, the fused op handles kv quantization, k_cache scatter, and
-        scale_cache scatter internally. q is quantized separately for use
-        by lightning_indexer."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-
-        kv_out = kv
-        kv_scale_out = None
-        if kv is not None:
-            torch.ops._C_ascend.indexer_compress_epilog_v2(
-                indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-                x=kv,
-                slot_mapping=slot_mapping,
-                layout=2,
-            )
-
-        return q, q_scale, kv_out, kv_scale_out
+        """Quantize q (fp8) and scatter kv into indexer cache."""
+        q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q)
+        A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv,
+            indexer_k_cache,
+            indexer_full_cache,
+            slot_mapping,
+            indexer_scale_cache=indexer_scale_cache,
+        )
+        return q, q_scale, kv, None
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping, indexer_scale_cache=None):
         """Part1 of multi-stream indexer scatter.
-        A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
         Returns (kv, None) to signal Part3 is a no-op."""
         if kv is None:
             return None, None
+        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            from cann_ops_transformer.ops import indexer_quant_cache
+
+            indexer_quant_cache(
+                indexer_k_cache,
+                indexer_scale_cache,
+                kv.reshape(-1, kv.shape[-1]),
+                slot_mapping.reshape(-1),
+                quant_mode="fp8",
+                round_scale=False,
+            )
+            return kv, None
         torch.ops._C_ascend.indexer_compress_epilog_v2(
             indexer_compress_cache=indexer_full_cache.view(torch.uint8),
             x=kv,
@@ -1828,8 +1879,18 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        """Warmup profiling for indexer quant+scatter.
-        A5: fused indexer_compress_epilog_v2 with dummy cache tensor."""
+        """Warmup profiling for indexer quant+scatter."""
+        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
+            scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
+            A5DeviceAdaptor.indexer_quant_scatter_part1(
+                hidden_states,
+                key,
+                None,
+                torch.full_like(slot_mapping, -1),
+                indexer_scale_cache=scale,
+            )
+            return
         dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
         indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
         torch.ops._C_ascend.indexer_compress_epilog_v2(
