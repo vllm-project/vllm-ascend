@@ -63,6 +63,7 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MambaSpec,
 )
@@ -1417,7 +1418,7 @@ class NPUWorker(GPUWorker):
                 }
             if any(config.manager_cls is not FullAttentionManager for config in configs.values()):
                 raise ValueError("KVPP requires full-attention cache allocation.")
-            self._record_kvpp_allocation({name: config.spec for name, config in configs.items()})
+            self._record_kvpp_allocation(configs)
         if get_ascend_config().sparse_kv_offload_config.enabled:
             self.kv_cache_spec = {name: config.spec for name, config in configs.items()}
         return configs
@@ -1425,12 +1426,12 @@ class NPUWorker(GPUWorker):
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
 
-    def _record_kvpp_allocation(self, kv_cache_spec: dict[str, KVCacheSpec]) -> None:
+    def _record_kvpp_allocation(self, layer_configs: dict[str, KVCacheLayerConfig]) -> None:
         kvpp_rank = (
             get_pcp_group().rank_in_group * self.vllm_config.parallel_config.tensor_parallel_size
             + get_tp_group().rank_in_group
         )
-        self._kvpp_cache_allocation_plan = create_kvpp_cache_allocation_plan(self.vllm_config, kv_cache_spec, kvpp_rank)
+        self._kvpp_cache_allocation_plan = create_kvpp_cache_allocation_plan(self.vllm_config, layer_configs, kvpp_rank)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         """Return the sleep-mode pool for ``tag``, or a no-op context."""
