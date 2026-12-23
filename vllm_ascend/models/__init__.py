@@ -23,6 +23,13 @@ def configure_kv_transfer(config) -> None:
 def register_model():
     from vllm import ModelRegistry
 
+    # GLM Loop's config expansion and multimodal wrapper come from vLLM.
+    if "GlmLoopForCausalLM" in ModelRegistry.get_supported_archs():
+        from .glm_loop.config import register_glm_loop_config
+
+        register_glm_loop_config()
+        ModelRegistry.register_model("GlmLoopForCausalLM", "vllm_ascend.models.glm_loop.model:AscendGlmLoopForCausalLM")
+
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
         from .mistral5.config import register_mistral5_config
