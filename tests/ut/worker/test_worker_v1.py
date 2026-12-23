@@ -2109,11 +2109,30 @@ class TestKVPPWorkerBudget(TestBase):
 def test_configure_op_early_start_respects_ascend_config(monkeypatch):
     import pytest
 
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.utils import AscendDeviceType
     from vllm_ascend.worker import worker as worker_mod
 
     worker = worker_mod.NPUWorker.__new__(worker_mod.NPUWorker)
     set_early_start = MagicMock()
+    warn_once = MagicMock()
     monkeypatch.setattr(torch.npu, "set_op_early_start", set_early_start, raising=False)
+    monkeypatch.setattr(worker_mod.logger, "warning_once", warn_once)
+
+    # Non-A6 devices ignore explicit values without calling set_op_early_start or raising.
+    monkeypatch.setattr(worker_mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(worker_mod, "get_ascend_config", lambda: SimpleNamespace(enable_op_early_start=False))
+    worker._configure_op_early_start()
+    set_early_start.assert_not_called()
+    warn_once.assert_called_once()
+
+    # Non-A6 still ignores even when torch_npu lacks set_op_early_start.
+    monkeypatch.setattr(torch.npu, "set_op_early_start", None, raising=False)
+    worker._configure_op_early_start()
+
+    # A6 honors None / False / True and fails loudly when the API is missing.
+    monkeypatch.setattr(torch.npu, "set_op_early_start", set_early_start, raising=False)
+    monkeypatch.setattr(worker_mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
 
     # Default None leaves CANN/runtime default untouched.
     monkeypatch.setattr(worker_mod, "get_ascend_config", lambda: SimpleNamespace(enable_op_early_start=None))
@@ -2131,7 +2150,7 @@ def test_configure_op_early_start_respects_ascend_config(monkeypatch):
     worker._configure_op_early_start()
     set_early_start.assert_called_once_with(1)
 
-    # Explicit override fails loudly if torch_npu lacks set_op_early_start.
+    # Explicit override fails loudly on A6 if torch_npu lacks set_op_early_start.
     monkeypatch.setattr(torch.npu, "set_op_early_start", None, raising=False)
     with pytest.raises(RuntimeError, match="set_op_early_start is not available"):
         worker._configure_op_early_start()

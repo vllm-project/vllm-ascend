@@ -181,6 +181,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.INDEXER_QUANT_CACHE,
+            HardwareCapability.OP_EARLY_START,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,

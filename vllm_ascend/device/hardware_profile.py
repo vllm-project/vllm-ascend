@@ -244,6 +244,8 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Support toggling operator early start via ``torch.npu.set_op_early_start`` (Ascend 960 / A6).
+    OP_EARLY_START = auto()
 
 
 class WeightFormat(Enum):
@@ -659,6 +661,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
+                    HardwareCapability.OP_EARLY_START,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,

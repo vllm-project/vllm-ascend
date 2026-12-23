@@ -614,6 +614,11 @@ class NPUWorker(GPUWorker):
         enabled = get_ascend_config().enable_op_early_start
         if enabled is None:
             return
+        if not get_current_hardware_profile().supports(HardwareCapability.OP_EARLY_START):
+            logger.warning_once(
+                "additional_config.enable_op_early_start is only supported on Ascend 960 (A6); ignoring."
+            )
+            return
         set_early_start = getattr(torch.npu, "set_op_early_start", None)
         if set_early_start is None:
             raise RuntimeError(
