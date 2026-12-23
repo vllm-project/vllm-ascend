@@ -496,7 +496,7 @@ def try_forward_target_group(strategy: FusedDecodeLayerStrategy, model: Any, sta
 
     head_cos, head_sin = metadata.rope(head_attn.rotary_emb.layername, 6)
     idx_bt = getattr(getattr(metadata.indexer, "cache", None), "block_table", None)
-    allow_inline_c1 = head_impl.role.is_kv_source and head_ratio == 1 and not short_graph and idx_bt is not None and idx_bt.ndim == 2 and idx_bt.shape[1] <= 256
+    allow_inline_c1 = head_impl.role.is_kv_source and head_ratio == 1 and not short_graph and idx_bt is not None and idx_bt.ndim == 2 and idx_bt.shape[1] <= 8208
     group_layers, stage1_kinds, tail_boundary_moe, first_aux_off = [head_layer], [2], False, None
     for j in range(start_idx + 1, fusion_end):
         cand = model.layers[j]

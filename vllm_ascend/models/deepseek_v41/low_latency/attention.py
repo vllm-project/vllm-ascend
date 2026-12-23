@@ -171,7 +171,7 @@ def try_project_consumer(impl: Any, attn: Any, hidden: torch.Tensor, metadata: A
     weights = _prepare_index_weights(attn.indexer) if read.qli_metadata is not None and all(t is not None for t in tensors) else None
     if weights is None:
         return None
-    if read.block_table.shape[1] > 256:
+    if read.block_table.shape[1] > 8208:
         from dsv41_kernels.attention.long_consumer import project_indexed
         from vllm_ascend.attention.dsa_v41 import DeepseekV41PreparedIndexer
 
@@ -223,7 +223,7 @@ def publish_source_layer(layer: Any, hidden: torch.Tensor, metadata: Any, plan: 
         return True
 
     reindex_info = None
-    cp8 = not short_graph and 256 < read.block_table.shape[1] <= 1056 and (ratio == 2 or role.is_candidate_source) and not impl.use_deepselect_indexer
+    cp8 = not short_graph and 256 < read.block_table.shape[1] <= 8208 and (ratio == 2 or role.is_candidate_source) and not impl.use_deepselect_indexer
     if not cp8 and read.block_table.shape[1] <= 256 and ratio == 2 and read.max_cache_seq_len > 0 and read.qli_metadata is not None and shared is not None and shared.candidates is not None:
         reindex_info = (metadata.positions[:6], read.block_table, read.query_start_loc, read.cache_seq_lens, read.cmp_residual, shared.candidates[:6], shared.topk_indices[:6], shared.topk_lengths[:6])
     raw = run_source_cache_publish_checked(
