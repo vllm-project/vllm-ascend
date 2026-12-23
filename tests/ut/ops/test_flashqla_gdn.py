@@ -59,10 +59,8 @@ def _base_plan_kwargs(total_tokens: int = 2048, seq_lens: list[int] | None = Non
 @pytest.fixture(autouse=True)
 def _reset_flashqla_cache():
     flashqla_gdn._import_flashqla.cache_clear()
-    flashqla_gdn._LOGGED_FLASHQLA_ACTIVE = False
     yield
     flashqla_gdn._import_flashqla.cache_clear()
-    flashqla_gdn._LOGGED_FLASHQLA_ACTIVE = False
 
 
 def test_default_fla_mode_never_imports_flashqla(monkeypatch):
@@ -386,8 +384,6 @@ def _run_forward_core_scenario(
     has_spec_decode: bool = False,
 ):
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-
-    import vllm_ascend.attention.gdn as gdn_mod
     from vllm_ascend.attention.gdn_attn_builder import (
         GDNCausalConv1dMetadata,
         GDNDecodeMetadata,
@@ -395,6 +391,8 @@ def _run_forward_core_scenario(
         GDNSpecCausalConv1dMetadata,
         GDNSpecDecodeMetadata,
     )
+
+    import vllm_ascend.attention.gdn as gdn_mod
 
     monkeypatch.setenv("VLLM_ASCEND_GDN_PREFILL_BACKEND", mode)
     monkeypatch.setattr(flashqla_gdn, "_get_initialized_ascend_config", lambda: None)
@@ -693,3 +691,61 @@ def test_forward_core_mutual_exclusion_falls_back_to_upstream_bnsd(monkeypatch, 
         assert res.scatter.call_count == 1
         assert torch.all(res.ssm_state[2] == 5.0)
     assert torch.all(res.ssm_state[0] == 0.0)
+
+
+def test_flashqla_active_log_deduplicates_across_shapes_and_reasons():
+    """Active log uses a static logger.info_once string and emits once across shapes/strides/reasons."""
+    assert not hasattr(flashqla_gdn, "_LOGGED_FLASHQLA_ACTIVE")
+
+    fake_fq = SimpleNamespace(
+        execute_flashqla_prefill_packed=Mock(
+            side_effect=lambda mixed_qkv, g, beta, **kw: (
+                torch.zeros((1, mixed_qkv.shape[0], kw["num_v_heads"], kw["head_v_dim"]), dtype=mixed_qkv.dtype),
+                kw["initial_state"].clone(),
+            )
+        )
+    )
+    seen_keys: set[str] = set()
+    emitted_messages: list[str] = []
+    raw_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def _dedup_info_once(msg: str, *args: object, **kwargs: object) -> None:
+        raw_calls.append(((msg, *args), kwargs))
+        formatted = msg % args if args else msg
+        if formatted not in seen_keys:
+            seen_keys.add(formatted)
+            emitted_messages.append(formatted)
+
+    # Exercise three distinct shapes, strides (including non-contiguous view), and dispatch reasons
+    cases = [
+        (torch.empty((1536, 4096), dtype=torch.bfloat16), 8, 16, "auto_tp2"),
+        (torch.empty((2048, 4224), dtype=torch.bfloat16)[:, :4096], 8, 16, "forced_flashqla"),
+        (torch.empty((4096, 2048), dtype=torch.bfloat16), 4, 8, "auto_tp4"),
+    ]
+
+    with (
+        patch.object(flashqla_gdn, "_import_flashqla", return_value=fake_fq),
+        patch.object(flashqla_gdn.logger, "info_once", side_effect=_dedup_info_once),
+    ):
+        for mixed_qkv, num_k_heads, num_v_heads, reason in cases:
+            total_tokens = mixed_qkv.shape[0]
+            flashqla_gdn.flashqla_gdn_prefill_packed(
+                mixed_qkv=mixed_qkv,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=128,
+                head_v_dim=128,
+                g=torch.zeros((1, total_tokens, num_v_heads), dtype=torch.float32),
+                beta=torch.zeros((1, total_tokens, num_v_heads), dtype=torch.float32),
+                initial_state=torch.zeros((1, num_v_heads, 128, 128), dtype=torch.float32),
+                scale=1.0,
+                prebuilt_meta=_valid_chunk_meta(total_tokens),
+                decision=SimpleNamespace(backend="flashqla", reason=reason),
+            )
+
+    assert len(raw_calls) == 3
+    for call_args, call_kwargs in raw_calls:
+        assert len(call_args) == 1
+        assert call_kwargs == {}
+        assert isinstance(call_args[0], str)
+    assert emitted_messages == ["FlashQLA-NPU GDN prefill active (packed zero-copy)."]

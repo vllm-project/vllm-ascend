@@ -26,7 +26,6 @@ from vllm.logger import logger
 
 import vllm_ascend.envs as envs
 
-_LOGGED_FLASHQLA_ACTIVE = False
 _SUPPORTED_MODES = ("fla", "flashqla", "auto")
 
 
@@ -201,17 +200,9 @@ def flashqla_gdn_prefill_packed(
     """Execute FlashQLA-NPU prefill directly on native flat ``mixed_qkv`` (zero copy)."""
     fq = _import_flashqla()
     assert fq is not None
-    global _LOGGED_FLASHQLA_ACTIVE
-    if not _LOGGED_FLASHQLA_ACTIVE:
-        _LOGGED_FLASHQLA_ACTIVE = True
-        logger.info(
-            "FlashQLA-NPU GDN prefill active (packed zero-copy, reason=%s, mixed_qkv=%s stride=%s, Hk=%d, Hv=%d).",
-            getattr(decision, "reason", "flashqla"),
-            tuple(mixed_qkv.shape),
-            tuple(mixed_qkv.stride()),
-            num_k_heads,
-            num_v_heads,
-        )
+    # Use a static message so logger.info_once deduplicates strictly once
+    # across varying sequence lengths, strides, and dispatch reasons.
+    logger.info_once("FlashQLA-NPU GDN prefill active (packed zero-copy).")
     return fq.execute_flashqla_prefill_packed(
         mixed_qkv,
         g,
