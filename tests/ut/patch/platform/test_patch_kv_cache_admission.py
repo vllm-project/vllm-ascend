@@ -140,11 +140,11 @@ def test_shared_held_blocks_do_not_offset_admission_capacity(kind, sharing):
     assert _required(manager, tokens=target_tokens, computed=computed) == 0
 
     free_before = pool.get_num_free_blocks()
-    manager.free("request")
+    pool.free_blocks(reversed(manager.pop_blocks_for_free("request")))
     assert pool.get_num_free_blocks() == free_before + exclusive_blocks
     if sharing != "exclusive":
         assert all(block.ref_cnt == 1 for block in loaded_blocks)
-        manager.free("other")
+        pool.free_blocks(reversed(manager.pop_blocks_for_free("other")))
     assert pool.get_num_free_blocks() == num_pool_blocks - 1
 
 

@@ -36,7 +36,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
-    register_ascend_kv_cache_specs,
 )
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
@@ -44,7 +43,6 @@ from vllm_ascend.worker.v2 import attn_utils
 
 @pytest.fixture(autouse=True)
 def register_specs_and_small_blocks(monkeypatch):
-    register_ascend_kv_cache_specs()
     for backend in (AscendSFABackend, AscendSFAIndexerBackend, AscendAttentionBackend):
         sizes = backend.get_supported_kernel_block_sizes()
         monkeypatch.setattr(backend, "get_supported_kernel_block_sizes", lambda spec=None, sizes=sizes: [2, 4, *sizes])

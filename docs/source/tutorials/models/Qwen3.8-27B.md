@@ -361,8 +361,8 @@ Before starting the service:
 
     ```bash
     #!/bin/sh
-    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8c8) or a local directory path
+    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8c8
     export VLLM_USE_MODELSCOPE=True
     export TASK_QUEUE_ENABLE=1
     export HCCL_BUFFSIZE=512
@@ -377,6 +377,7 @@ Before starting the service:
         --port 8000 \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
+        --kv-cache-dtype int8 \
         --quantization ascend \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
@@ -714,7 +715,7 @@ unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8
+MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8
 
 unset HCCL_OP_EXPANSION_MODE
 export ASCEND_RT_VISIBLE_DEVICES=4,5
@@ -734,6 +735,7 @@ vllm serve "${MODEL_PATH}" \
     --served-model-name "qwen3.8" \
     --host 0.0.0.0 \
     --port 18081 \
+    --kv-cache-dtype int8 \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
     --max-model-len 262144 \
@@ -751,7 +753,7 @@ vllm serve "${MODEL_PATH}" \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV2",
+  "kv_connector": "MooncakeConnectorV1",
   "kv_buffer_device": "npu",
   "kv_role": "kv_producer",
   "kv_port": "58010",
@@ -785,7 +787,7 @@ unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"
+MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
 
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
@@ -804,11 +806,12 @@ export ASCEND_BUFFER_POOL="0:0"
 vllm serve "${MODEL_PATH}" \
     --served-model-name "qwen3.8" \
     --host 0.0.0.0 --port 18088 \
+    --kv-cache-dtype int8 \
     --data-parallel-size 1 \
     --tensor-parallel-size 2 \
     --max-model-len 262144 \
     --max-num-batched-tokens 512 \
-    --max-num-seqs 12 \
+    --max-num-seqs 32 \
     --gpu-memory-utilization 0.92 \
     --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
     --enable-prefix-caching \
@@ -821,7 +824,7 @@ vllm serve "${MODEL_PATH}" \
     --distributed-executor-backend mp \
     --no-disable-hybrid-kv-cache-manager \
     --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV2",
+  "kv_connector": "MooncakeConnectorV1",
   "kv_buffer_device": "npu",
   "kv_role": "kv_consumer",
   "kv_port": "58080",
@@ -868,7 +871,7 @@ Send client requests to `http://<HOST_IP>:8199`.
 - `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` is exported on both roles to enable the FlashComm communication optimization for TP2 groups. It is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables sequence parallelism for dense Qwen3-family checkpoints, which reduces tensor-parallel communication for this dense model.
 - `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set them).
 - Prefill uses `--max-num-batched-tokens 16384` with `--max-num-seqs 32`, unified with the other PD recipes in this tutorial. Both roles use the same `--max-model-len 262144`.
-- Decode uses `--max-num-seqs 12` with `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): each capture size is a multiple of `num_speculative_tokens + 1 = 5`. The A3 example uses `num_speculative_tokens = 3` with 4-multiples instead.
+- Decode uses `--max-num-seqs 32` with `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): each capture size is a multiple of `num_speculative_tokens + 1 = 5`. The A3 example uses `num_speculative_tokens = 3` with 4-multiples instead.
 - `HCCL_NPU_SOCKET_PORT_RANGE` pins the HCCL socket port range per role (`61400-61499` for Prefill and `61500-61599` for Decode) so that concurrent P and D launches on the same host do not contend for ports; adjust the ranges when running multiple PD deployments on one host.
 
 ### 5.3 Prefill-Decode Disaggregation (950PR&950DT Products) {: #53-prefill-decode-disaggregation-950pr950dt-products }

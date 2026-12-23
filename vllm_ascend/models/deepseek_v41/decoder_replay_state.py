@@ -256,6 +256,7 @@ class DecoderReplayState:
         return replace(
             context,
             global_batch=compact_batch,
+            segments_by_rank=None,  # The original slices no longer index the compact batch.
             # KPool pads each rank's keys to this width before all-gather.
             local_num_tokens=self.num_tokens,
             global_slot_mappings=context.global_slot_mappings.index_select(1, global_rows),
@@ -675,6 +676,8 @@ class DecoderReplayState:
                 common_v41_batch_metadata=batch_shared,
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
                 rope_views=rope,
+                # PCP replay starts after the last KV source layer.
+                build_compressor_metadata=self.replay_pcp_context is None,
                 smla_plan_ratios=self.layers.smla_plan_ratios,
             )
             build_tasks = builder.take_device_metadata_tasks()

@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import unittest
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
 from functools import partial
@@ -34,18 +35,17 @@ class _MambaSpec:
     dcp_sharded = False
 
 
-class _UniformSpecs:
-    def __init__(self, spec):
-        self.kv_cache_specs = {"layer": spec}
-
-
 @dataclass
 class _NativeKVCacheGroup:
     """Native group metadata retained when a PP stage has no local layers."""
 
-    kv_cache_specs: dict[str, object]
+    kv_cache_specs: Mapping[str, object]
     block_size: int
     dcp_sharded: bool
+
+    @property
+    def distinct_specs(self) -> tuple[object, ...]:
+        return tuple(self.kv_cache_specs.values())
 
 
 def _config_hash(config):
@@ -60,9 +60,11 @@ def _load_production():
         "np": np,
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
-        "UniformTypeKVCacheSpecs": _UniformSpecs,
         "KVCacheGroup": _NativeKVCacheGroup,
-        "kvi": SimpleNamespace(KVCacheGroup=_NativeKVCacheGroup),
+        "resolve_dcp_kv_block_size": lambda group, dcp_world_size: (
+            group.block_size * (dcp_world_size if group.dcp_sharded else 1)
+        ),
+        "vllm_version_is": lambda version: version == "0.35.0",
         "hashlib": hashlib,
         "json": json,
         "copy": copy,
@@ -88,10 +90,6 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
-    load(
-        str(_ROOT / "vllm_ascend/core/kv_cache_compat.py"),
-        {"get_group_layer_layouts", "get_group_layout"},
-    )
     load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
@@ -164,10 +162,14 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def groups(self, *, mamba=True):
         specs = [
-            SimpleNamespace(layer_names=["attention"], kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=True))
+            _NativeKVCacheGroup(
+                kv_cache_specs={"attention": SimpleNamespace(block_size=16, dcp_sharded=True)},
+                block_size=16,
+                dcp_sharded=True,
+            )
         ]
         if mamba:
-            specs.append(SimpleNamespace(layer_names=["state"], kv_cache_spec=_MambaSpec()))
+            specs.append(_NativeKVCacheGroup(kv_cache_specs={"state": _MambaSpec()}, block_size=32, dcp_sharded=False))
         return specs
 
     def bind(self, *, pcp=8, dcp=8, tp=1, pp=4, mamba=True, **kwargs):
@@ -300,8 +302,20 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def test_dcp_scales_only_sharded_groups_for_plain_and_uniform_layouts(self):
         groups = self.groups()
-        groups.append(SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False)))
-        groups.append(SimpleNamespace(kv_cache_spec=_UniformSpecs(_MambaSpec())))
+        groups.append(
+            _NativeKVCacheGroup(
+                kv_cache_specs={"unsharded": SimpleNamespace(block_size=16, dcp_sharded=False)},
+                block_size=16,
+                dcp_sharded=False,
+            )
+        )
+        groups.append(
+            _NativeKVCacheGroup(
+                kv_cache_specs={"layer.0": _MambaSpec(), "layer.1": _MambaSpec()},
+                block_size=32,
+                dcp_sharded=False,
+            )
+        )
         infer = self.production["infer_group_block_sizes"]
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
@@ -312,7 +326,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
     def test_state_round_trip_restores_the_core_checkpoint_column(self):
         state = _MambaSpec()
         state.block_size = 1536
-        group = SimpleNamespace(kv_cache_spec=state)
+        group = _NativeKVCacheGroup(kv_cache_specs={"state": state}, block_size=1536, dcp_sharded=False)
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
                 tokens = 1536 * dcp
@@ -364,7 +378,11 @@ class TestMemcachePCPDCP(unittest.TestCase):
         config = self.config()
         groups = self.groups()
         worker_groups = [
-            SimpleNamespace(layer_names=["stage.layer"], kv_cache_spec=_UniformSpecs(group.kv_cache_spec))
+            _NativeKVCacheGroup(
+                kv_cache_specs={"stage.layer": next(iter(group.kv_cache_specs.values()))},
+                block_size=group.block_size,
+                dcp_sharded=group.dcp_sharded,
+            )
             for group in groups
         ]
         sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
@@ -381,7 +399,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         scheduler.cache_config.mamba_block_size = None
         worker.cache_config.mamba_block_size = 32
         groups = self.groups(mamba=False)
-        attention = SimpleNamespace(kv_cache_specs={"attention": groups[0].kv_cache_spec})
+        attention = SimpleNamespace(kv_cache_specs=groups[0].kv_cache_specs)
         sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
         namespace = self.production["_cp_layout_namespace"]
         for global_groups in ((attention,), ()):
@@ -405,8 +423,8 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 spec = _MambaSpec()
                 spec.block_size = size
                 global_groups.append(SimpleNamespace(kv_cache_specs={f"state.{i}": spec}))
-                local_spec = _UniformSpecs(spec) if projected else spec
-                groups.append(SimpleNamespace(layer_names=[f"state.{i}"], kv_cache_spec=local_spec))
+                local_specs = {f"stage.state.{i}": spec} if projected else {f"state.{i}": spec}
+                groups.append(_NativeKVCacheGroup(kv_cache_specs=local_specs, block_size=size, dcp_sharded=False))
             sizes = infer_sizes(16, groups, dcp_size=8)
             kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=tuple(global_groups))
             return namespace(config, kv, sizes)

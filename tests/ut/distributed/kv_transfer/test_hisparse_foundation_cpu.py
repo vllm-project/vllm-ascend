@@ -1178,6 +1178,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
     )
     group = NS(
         shared_topk=shared,
+        stats_row_bytes=0,
         followers=[],
         copy_stream=stream,
         logical_topk_ready=None,
@@ -1187,22 +1188,20 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
     )
     workspace = hisparse_ops.ResolverWorkspace(1, k, k, torch.device("cpu"), overlap=True)
 
+    monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", Mock())
+    monkeypatch.setattr(hisparse_runtime, "HiSparseIndexGroup", lambda *args: group)
+    config = NS(device_buffer_size=k, max_union_rows=k, top_k=k, eager_host_mirror=False)
+
     def layer(index):
-        runtime = hisparse_runtime.HiSparseRuntime.__new__(hisparse_runtime.HiSparseRuntime)
-        runtime._reset_binding_state()
-        runtime.index_group = group
-        runtime.is_group_leader = index == 0
+        runtime = hisparse_runtime.HiSparseRuntime(
+            config, 1, C8_ROW_BYTES, torch.int8, "cpu", index_group=group if index else None
+        )
         runtime.hot = NS(
             cache=torch.zeros(1, k, C8_ROW_BYTES, dtype=torch.int8), block_size=k, attention_block_stride=k
         )
         runtime._host_cache = torch.full((k, C8_ROW_BYTES), index * 10, dtype=torch.int8)
         runtime._host_cache[1] += 1
         runtime.hot_block_table = page
-        runtime.max_union_rows = k
-        if vllm_version_is("0.35.0"):
-            runtime.region_stride = k
-        else:
-            runtime.hot_buffer_stride = k
         runtime.cache_ops = hisparse_ops.HiSparseNPUOps(NS(), workspace, attention_capacity=k)
         runtime.cache_ops.overlap_host_cache = runtime.host_cache.unsqueeze(1)
         runtime.cache_ops.hisparse_gather_compact = gather
@@ -1221,8 +1220,8 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         counts.fill_(1)
 
     resolver.c8.side_effect = resolve
-    group.leader = layer(0)
-    group.followers = [layer(1), layer(2)]
+    for index in range(3):
+        layer(index)
     cache = hisparse_runtime.HiSparseCacheHandle(group.leader)
     cache.view, cache.block_table = group.leader.hot, page
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
@@ -1237,14 +1236,18 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         assert resolver.c8.call_args.args[4] is table
         assert plan.shape == (1, k + 8) and plan[0, 0] == step
         assert stream.wait_stream.call_count == step + 1
-        first, second = group.followers
-        assert first._layer_ready_event is not second._layer_ready_event
-        for index, follower in enumerate(group.followers, 1):
+        events = [
+            follower._layer_ready_event if vllm_version_is("0.35.0") else follower._layer_ready_events[None]
+            for follower in group.followers
+        ]
+        assert len(events) == 2 and events[0] is not events[1]
+        for index, (follower, event) in enumerate(zip(group.followers, events, strict=True), 1):
             follower.wait_for_staged_swap()
-            assert follower._layer_ready_event.record.call_count == step + 1
-            compute.wait_event.assert_called_with(follower._layer_ready_event)
+            assert event.record.call_count == step + 1
+            compute.wait_event.assert_called_with(event)
             assert follower.hot.cache[0, 0, 0] == index * 10 + step
-            assert not follower._swap_staged
+            with pytest.raises(RuntimeError, match="not prefetched"):
+                follower.wait_for_staged_swap()
 
 
 def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
@@ -1283,7 +1286,10 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     leader = NS(is_group_leader=True, index_group=group, cache_ops=NS(overlap_host_cache=object()))
     group.leader = leader
     cache = hisparse_runtime.HiSparseCacheHandle(leader)
-    cache.prefetch_decode_group = True
+    if vllm_version_is("0.35.0"):
+        cache.prefetch_decode_group = True
+    else:
+        cache._forwards[None] = replace(cache.forward, prefetch_decode_group=True)
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     impl.ascend_hisparse_cache_handle = handle
     impl.hisparse_cache = cache

@@ -296,6 +296,19 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(second_key) == 0
     assert torch.count_nonzero(second_value) == 0
 
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheViews
+
+        assert isinstance(kv_caches, KVCacheViews)
+        assert kv_caches.kernel_block_sizes == (kernel_block_size,)
+        # All split layouts share the same memory and cleanup contract.
+        if cache_kind == "full" and not pa_enabled and not kv_transfer and block_size == kernel_block_size:
+            with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
+                _ = kv_caches.memory
+            kv_caches.clear()
+            assert not kv_caches
+            kv_caches.clear()
+
 
 def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):
     # This placement test uses miniature pages rather than a real kernel size.
