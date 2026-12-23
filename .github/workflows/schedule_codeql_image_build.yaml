@@ -11,23 +11,27 @@ on:
       - 'releases/v*'
     paths:
       - '.github/workflows/dockerfiles/Dockerfile.codeql'
-      - '.github/workflows/codeql_image_build.yaml'
+      - '.github/workflows/schedule_codeql_image_build.yaml'
   workflow_dispatch:
     inputs:
       release_branch:
         description: 'Run from main to rebuild a release (e.g. releases/v0.35.0). Leave blank to build the selected branch.'
         type: string
         required: false
+  schedule:
+    # Refresh the overlay base at 05:00 and 16:00 Beijing time (UTC+8).
+    - cron: '0 8,21 * * *'
   push:
     branches:
       - main
       - 'releases/v*'
     paths:
       - '.github/workflows/dockerfiles/Dockerfile.codeql'
-      - '.github/workflows/codeql_image_build.yaml'
+      - '.github/workflows/schedule_codeql_image_build.yaml'
 
 permissions:
   contents: read
+  security-events: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || github.ref }}
@@ -45,7 +49,7 @@ jobs:
       (github.event_name != 'create' && github.ref == 'refs/heads/main')
     name: vllm-ascend CodeQL image build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Resolve build branch and image tag
         id: image
@@ -75,6 +79,51 @@ jobs:
           # Leave ref empty for event-based builds, including PR merge commits.
           ref: ${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || '' }}
           persist-credentials: false
+
+      - name: Initialize overlay-base CodeQL database
+        if: >-
+          github.event_name != 'pull_request' &&
+          github.ref == 'refs/heads/main'
+        uses: github/codeql-action/init@v4
+        with:
+          languages: python
+          build-mode: none
+          tools: linked
+          ram: 8192
+          threads: 4
+
+      - name: Build overlay-base CodeQL database
+        if: >-
+          github.event_name != 'pull_request' &&
+          github.ref == 'refs/heads/main'
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:python
+          output: ${{ runner.temp }}/overlay-base-sarif
+          upload: never
+          upload-database: false
+          ram: 8192
+          threads: 4
+
+      - name: Stage overlay-base database in build context
+        if: >-
+          github.event_name != 'pull_request' &&
+          github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          mkdir -p .codeql-overlay-base
+          cp -a "${RUNNER_TEMP}/codeql_databases/." .codeql-overlay-base/
+          test -d .codeql-overlay-base/python
+          test -f .codeql-overlay-base/base-database-oids.json
+
+      - name: Create empty overlay-base build context directory
+        if: >-
+          github.event_name == 'pull_request' ||
+          github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          mkdir -p .codeql-overlay-base
+          touch .codeql-overlay-base/.keep
 
       - name: Log in to Quay
         if: github.event_name != 'pull_request'
