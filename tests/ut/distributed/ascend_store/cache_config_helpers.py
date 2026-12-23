@@ -9,6 +9,8 @@ from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, reso
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
+
 
 def make_resolved_cache_config(config, cache=None):
     cache = copy(cache)
@@ -49,3 +51,8 @@ def make_resolved_cache_config(config, cache=None):
     if "prefix_cache_retention_interval" not in vars(cache):
         cache.prefix_cache_retention_interval = config.cache_config.prefix_cache_retention_interval
     return cache
+
+
+def make_pool_profile(config, use_layerwise=False):
+    extra = config.kv_transfer_config.kv_connector_extra_config
+    return KVPoolProfile.from_config(extra, use_layerwise and "store_tp_size" not in extra)

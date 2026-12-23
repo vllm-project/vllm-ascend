@@ -14,7 +14,6 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-
 import types
 import unittest
 from itertools import product
@@ -25,8 +24,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_pool_profile
+
 # isort: off
 from zmq.error import ZMQError
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
@@ -60,7 +63,10 @@ class TestKVPoolWorkerConstruction(unittest.TestCase):
         config, cache = MagicMock(), MagicMock()
         for layerwise, name in ((False, "KVPoolWorker"), (True, "LayerwiseKVPoolWorker")):
             with self.subTest(layerwise=layerwise), patch.object(connector, name, autospec=True) as worker:
-                self.assertIs(connector.create_kv_pool_worker(config, layerwise, cache), worker.return_value)
+                self.assertIs(
+                    connector.create_kv_pool_worker(config, make_pool_profile(config, layerwise), cache),
+                    worker.return_value,
+                )
                 worker.assert_called_once_with(config, layerwise, cache)
 
     def test_layerwise_constructor_matches_base_signature(self):
@@ -73,7 +79,7 @@ class TestKVPoolWorkerConstruction(unittest.TestCase):
             patch.object(BaseKVPoolWorker, "__init__", autospec=True, return_value=None) as initialize,
             patch.object(LayerwiseKVPoolWorker, "_init_layerwise_config") as configure,
         ):
-            worker = LayerwiseKVPoolWorker(config, True, cache)
+            worker = LayerwiseKVPoolWorker(config, make_pool_profile(config, True), cache)
             initialize.assert_called_once_with(worker, config, True, cache)
             configure.assert_called_once_with()
 
@@ -531,7 +537,7 @@ class TestAscendStoreConnector(unittest.TestCase):
                 cache = types.SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)])
                 with patch(f"{module}.create_kv_pool_scheduler") as scheduler:
                     connector = AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
-                    scheduler.assert_called_once_with(config, False, cache)
+                    scheduler.assert_called_once_with(config, connector._pool_profile, cache)
                     self.assertIs(connector.connector_scheduler, scheduler.return_value)
 
     def test_pp_handshake_metadata_is_ignored(self):
@@ -1153,7 +1159,7 @@ def _scheduler_connector(backend="mooncake", use_layerwise=False):
 
     connector = AscendStoreConnector.__new__(AscendStoreConnector)
     connector._role = KVConnectorRole.SCHEDULER
-    connector.backend_name = backend
+    connector._pool_profile = KVPoolProfile.from_config({"backend": backend}, use_layerwise)
     connector.use_layerwise = use_layerwise
     scheduler = MagicMock()
     scheduler.load_specs = {"req-a": object()}

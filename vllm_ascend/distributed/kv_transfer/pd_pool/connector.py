@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyServer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import transfers_mtp_cache
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
     shared_pool_uses_layerwise,
@@ -45,12 +46,13 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         if type(handoff_ttl_s) not in (int, float) or not 5 <= handoff_ttl_s <= 3600:
             raise ValueError("Pool PD handoff_ttl_s must be between 5 and 3600 seconds")
         layerwise = shared_pool_uses_layerwise(vllm_config)
+        pool_profile = KVPoolProfile.from_config(extra, False)
         # Use the same MRV2 extension points as ordinary AscendStore. The
         # runner owns checkpoint src/dst selection and the actual state copy.
         self.requires_mamba_state_copy_after_layer_load = layerwise
         self.requires_mamba_state_copy_after_load = not layerwise
         if role == KVConnectorRole.SCHEDULER:
-            pool_scheduler = KVPoolScheduler(vllm_config, False, kv_cache_config)
+            pool_scheduler = KVPoolScheduler(vllm_config, pool_profile, kv_cache_config)
             groups = pool_scheduler.shared_groups
             assert groups is not None
             self.target_groups = tuple(groups["target_groups"])
@@ -69,7 +71,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
             )
         else:
-            pool = KVPoolWorker(vllm_config, False, kv_cache_config)
+            pool = KVPoolWorker(vllm_config, pool_profile, kv_cache_config)
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config
             self.worker = PoolPDWorker(
                 pool, background_receive=pool.kv_role == "kv_consumer" and extra.get("background_pd_receive", True)

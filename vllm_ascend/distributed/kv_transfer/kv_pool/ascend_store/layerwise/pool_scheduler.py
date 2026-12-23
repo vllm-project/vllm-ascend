@@ -13,9 +13,6 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
-    resolve_backend,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
@@ -41,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     get_block_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 
 
@@ -48,49 +46,40 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def __init__(
         self,
         vllm_config: VllmConfig,
-        use_layerwise: bool,
+        pool_profile: KVPoolProfile,
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        backend_name, self.layerwise_backend = resolve_backend(extra_config)
-        self.layerwise_data_plane = (
-            self.layerwise_backend.layerwise_data_plane if self.layerwise_backend is not None else None
-        )
-        if use_layerwise and self.layerwise_data_plane not in ("block_key", "gva"):
-            raise ValueError(
-                f"Backend {backend_name!r} does not support layerwise KV pooling: "
-                f"unsupported layerwise_data_plane={self.layerwise_data_plane!r}"
-            )
-        self.use_block_key_layerwise = use_layerwise and self.layerwise_data_plane == "block_key"
-        self.use_layerwise_transfer = use_layerwise and self.layerwise_data_plane == "gva"
         self.dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
-        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        super().__init__(vllm_config, pool_profile, kv_cache_config)
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self.kvpp_size = (
             KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
         )
         self.load_async = False
-        self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
-        self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        self.layerwise_offload = (
+            self._pool_profile.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        )
+        self.block_key_hybrid = self._pool_profile.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
-            self.layerwise_backend.bind_layerwise_keys(
+            self._pool_profile.backend_class.bind_layerwise_keys(
                 vllm_config=vllm_config,
                 kv_cache_config=kv_cache_config,
                 model_name=vllm_config.model_config.model.split("/")[-1],
                 use_hybrid=self.use_hybrid,
                 grouped_block_size=self.grouped_block_size,
             )
-            if self.layerwise_backend is not None and self.layerwise_data_plane is not None
+            if self._pool_profile.backend_class is not None and self._pool_profile.plane_kind is not None
             else None
         )
-        if self.use_block_key_layerwise and self.tp_mismatch:
+        if self._pool_profile.use_block_key_layerwise and self.tp_mismatch:
             raise ValueError("Mooncake layerwise does not yet support prefill/decode TP mismatch")
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         parallel_config = vllm_config.parallel_config
         self.use_scheduler_lookup = (
             extra_config.get("use_scheduler_lookup") is True
-            and self.use_layerwise_transfer
-            and backend_name == "memcache"
+            and self._pool_profile.use_layerwise_transfer
+            and self._pool_profile.backend_name == "memcache"
             and parallel_config.distributed_executor_backend == "mp"
         )
         self._read_lease_ids = count()
@@ -104,9 +93,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             )
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
-            self.use_layerwise
-            and self.backend_name != "memcache"
-            and not self.use_block_key_layerwise
+            self._pool_profile.use_layerwise
+            and not self._pool_profile.supports_gva_layerwise
+            and not self._pool_profile.use_block_key_layerwise
             and len(cacheable_block_sizes) != len(self.original_block_size)
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
@@ -277,7 +266,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
     ) -> AscendConnectorMetadata:
         metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
-        if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
+        if self._pool_profile.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
             # All ranks need the same keys, including ranks that share a writer.
             metadata.snapshot_batch_id = uuid4().hex
         if self.use_scheduler_lookup:
@@ -285,16 +274,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         return metadata
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
-        return super()._use_hybrid(vllm_config, kv_cache_groups) or (
-            self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
-        )
+        return self._pool_profile.uses_hybrid(super()._use_hybrid(vllm_config, kv_cache_groups), kv_cache_groups)
 
     def _lookup_external_hit_tokens(
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
-        if self.use_block_key_layerwise:
+        if self._pool_profile.use_block_key_layerwise:
             if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
                 return None
             # Layerwise KDA needs a checkpoint before the final prompt token.
@@ -307,10 +294,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 return None
             return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
 
-        if self.use_layerwise_transfer:
+        if self._pool_profile.use_layerwise_transfer:
             return StoreLookupResult(self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens))
 
-        raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
+        raise RuntimeError(f"Unsupported layerwise data plane: {self._pool_profile.plane_kind!r}")
 
     def _get_layerwise_hit_tokens(
         self,

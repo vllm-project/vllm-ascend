@@ -186,7 +186,9 @@ def test_private_state_lookup_queries_the_restorable_boundary(backend_name, prom
     ):
         scheduler_cls = LayerwiseKVPoolScheduler if layerwise else scheduler_tests.KVPoolScheduler
         scheduler = scheduler_cls(
-            config, use_layerwise=layerwise, kv_cache_config=scheduler_tests.make_resolved_cache_config(config)
+            config,
+            pool_profile=scheduler_tests.make_pool_profile(config, layerwise),
+            kv_cache_config=scheduler_tests.make_resolved_cache_config(config),
         )
         scheduler.cacheable_group_ids = [0]
         scheduler.original_block_size = [1536, 4]

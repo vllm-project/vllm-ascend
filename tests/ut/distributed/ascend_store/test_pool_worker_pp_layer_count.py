@@ -61,8 +61,9 @@ def _make_pp_layer_count_worker(pp_rank, pp_size=2, initial_num_layers=4, use_la
     # _init_layerwise_config skips non-cacheable groups; both attention
     # groups here are prefix-cacheable.
     worker.cacheable_group_ids = list(range(num_groups))
-    worker.use_layerwise_transfer = use_layerwise_transfer
-    worker.use_layerwise = False
+    worker._pool_profile = SimpleNamespace(
+        use_layerwise_transfer=use_layerwise_transfer, use_layerwise=False, use_block_key_layerwise=False
+    )
     worker._extra_config = {}
 
     worker._init_layerwise_config()
@@ -105,11 +106,10 @@ def _make_pp_layer_count_worker(pp_rank, pp_size=2, initial_num_layers=4, use_la
     worker.grouped_block_size = [16] * num_groups
     worker.hash_block_size = 16
     worker.cache_coordinator = None
-    worker.use_block_key_layerwise = False
     # The step entry points dispatch through the data plane; the GVA plane
     # owns the layerwise GVA protocol matching use_block_key_layerwise=False
     # above.
-    worker.layerwise_data_plane = "gva"
+    worker._pool_profile.plane_kind = "gva"
     worker._data_plane = make_data_plane(worker)
     worker.kv_send_thread = None
     worker.kv_recv_thread = None

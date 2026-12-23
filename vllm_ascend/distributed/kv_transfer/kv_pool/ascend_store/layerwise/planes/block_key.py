@@ -60,7 +60,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
     def _can_retain_running_prefix(worker: LayerwiseKVPoolWorker) -> bool:
         if not (
             worker.kv_role == "kv_producer"
-            and worker.backend_name == "mooncake"
+            and worker._pool_profile.backend_name == "mooncake"
             and worker.kv_cache_config is not None
             and worker.cacheable_group_ids
         ):

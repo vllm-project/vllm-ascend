@@ -8,6 +8,8 @@ external cache-spec types replaced. Copies below use real CPU buffers and the
 production transfer descriptors; they do not emulate a device kernel or SDK.
 """
 
+from __future__ import annotations
+
 import ast
 import ctypes
 import hashlib
@@ -199,8 +201,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     group_layer_cache_entry_offsets={0: [0, 2]},
                 )
                 worker = SimpleNamespace(
-                    use_block_key_layerwise=False,
-                    use_layerwise_transfer=True,
+                    _pool_profile=SimpleNamespace(use_block_key_layerwise=False, use_layerwise_transfer=True),
                     num_kv_cache_groups=1,
                     pp_size=4,
                     tp_size=1,

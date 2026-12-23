@@ -14,7 +14,6 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-
 import queue
 import threading
 import time
@@ -30,7 +29,7 @@ import numpy as np
 import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_pool_profile, make_resolved_cache_config
 
 # isort: split
 import torch
@@ -91,6 +90,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     StoreLookupResult,
     block_hash_to_str,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
+
+
+def _init_mock_store(worker, _parallel_config, _extra_config):
+    worker.m_store = MagicMock(strict_get_results=worker._pool_profile.backend_class.strict_get_results)
 
 
 class TestSharedPoolConnector(unittest.TestCase):
@@ -267,8 +271,7 @@ def make_worker(
     start_patch(test, f"{module}.get_pp_group", return_value=pp_group)
     for name, size, rank in (("get_pcp_group", pcp_size, pcp_rank), ("get_dcp_group", dcp_size, dcp_rank)):
         start_patch(test, f"{module}.{name}", return_value=SimpleNamespace(world_size=size, rank_in_group=rank))
-    importlib = start_patch(test, f"{module}.importlib")
-    importlib.import_module.return_value = MagicMock()
+    start_patch(test, f"{module}.BaseKVPoolWorker._init_backend", new=_init_mock_store)
 
     if use_layerwise:
         start_patch(
@@ -353,8 +356,12 @@ def make_worker(
             gathered[:] = [local_groups] * len(gathered)
 
         with patch.object(torch.distributed, "all_gather_object", side_effect=gather_groups):
-            return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
-    return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
+            return create_kv_pool_worker(
+                config, pool_profile=make_pool_profile(config, use_layerwise), kv_cache_config=kv_cache_config
+            )
+    return create_kv_pool_worker(
+        config, pool_profile=make_pool_profile(config, use_layerwise), kv_cache_config=kv_cache_config
+    )
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 4096])
@@ -367,7 +374,7 @@ def test_cache_coordinator_uses_kv_cache_config_retention_interval(retention_int
         kv_cache_groups=[object()], prefix_cache_retention_interval=retention_interval
     )
     worker.use_hybrid = True
-    worker.use_layerwise = False
+    worker._pool_profile = KVPoolProfile.from_config({}, False)
     worker.enable_partial_hash_hits = partial_hits
     worker.use_eagle = True
     worker.cache_transfer_granularity = 16
@@ -498,7 +505,9 @@ class TestPCPPoolWorker(unittest.TestCase):
                     prefix_cache_retention_interval=None,
                 )
                 worker = make_worker(self, kv_cache_config=cache, extra_config={"discard_partial_chunks": False})
-                scheduler = KVPoolScheduler(worker.vllm_config, False, worker.kv_cache_config)
+                scheduler = KVPoolScheduler(
+                    worker.vllm_config, make_pool_profile(worker.vllm_config, False), worker.kv_cache_config
+                )
                 self.assertEqual(scheduler.enable_partial_hash_hits, alignment == 4)
                 self.assertEqual(worker.enable_partial_hash_hits, scheduler.enable_partial_hash_hits)
 
@@ -524,7 +533,9 @@ class TestPCPPoolWorker(unittest.TestCase):
                     "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
                     "MooncakeBackend.create_scheduler_client"
                 ):
-                    scheduler = KVPoolScheduler(worker.vllm_config, False, worker.kv_cache_config)
+                    scheduler = KVPoolScheduler(
+                        worker.vllm_config, make_pool_profile(worker.vllm_config, False), worker.kv_cache_config
+                    )
                 for field in (
                     "grouped_block_size",
                     "cacheable_group_ids",
@@ -1218,7 +1229,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
 
     def test_block_key_put_starts_only_at_layer_save(self):
         worker = self.make_worker()
-        worker.use_block_key_layerwise = True
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "mooncake"}, True)
         worker.block_key_hybrid = True
         worker.next_layer_to_submit = 1
         worker.layer_save_tasks[0] = [SimpleNamespace(block_ranges=[], layer_id=0)]
@@ -1264,8 +1275,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
 
     def test_gva_submits_at_layer_save_and_records_readiness(self):
         worker = self.make_worker()
-        worker.use_layerwise_transfer = True
-        worker.use_block_key_layerwise = False
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         worker.block_key_hybrid = False
         worker.layer_save_tasks[0] = [SimpleNamespace(block_ranges=[], layer_id=0)]
         worker.layer_save_finished_events = [threading.Event(), threading.Event()]
@@ -1392,7 +1402,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
     def test_backpressure_bounds_send_without_draining_prefetch(self):
         worker = self.make_worker()
         send_queue = worker.kv_send_thread.request_queue
-        limit = worker.layerwise_backend.send_fence_backlog()
+        limit = worker._pool_profile.backend_class.send_fence_backlog()
         for _ in range(limit + 1):
             send_queue.put(object())
         worker.kv_recv_thread.request_queue.put(object())
@@ -1509,8 +1519,12 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertFalse(worker.layer_save_tasks[6])  # PCP0 registers only layers 0 through 5.
 
                     if (stage, rank) == (0, 1):
-                        with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
-                            scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
+                        with patch.object(
+                            worker._pool_profile.backend_class, "create_scheduler_client", return_value=store
+                        ):
+                            scheduler = create_kv_pool_scheduler(
+                                worker.vllm_config, make_pool_profile(worker.vllm_config, True), worker.kv_cache_config
+                            )
                         store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
                         hit_request = SimpleNamespace(
                             request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
@@ -1952,7 +1966,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         cls = LayerwiseKVPoolWorker
         worker = cls.__new__(cls)
         worker.pp_size = 1
-        worker.use_block_key_layerwise = False
+        worker._pool_profile = KVPoolProfile.from_config({}, False)
         worker._enable_early_tail_save = False
         worker.use_kvpp = False
         worker.current_layer = 0
@@ -2080,7 +2094,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker.num_kv_cache_groups = 2
         worker.cacheable_group_ids = [0, 1]
         worker.hf_config = SimpleNamespace(num_hidden_layers=4)
-        worker.use_layerwise_transfer = True
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         worker._extra_config = {"layerwise_num_shared_buffers": 2}
         main_spec = FullAttentionSpec(
             block_size=2,
@@ -2141,7 +2155,7 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         worker = make_worker(self, num_layers=32, num_kv_heads=8)
         self.assertEqual(worker.block_size, 16)
         self.assertEqual(worker.num_layers, 32)
-        self.assertFalse(worker.use_layerwise)
+        self.assertFalse(worker._pool_profile.use_layerwise)
         self.assertFalse(worker.use_mla)
         self.assertEqual(worker.tp_rank, 0)
 
@@ -2947,7 +2961,7 @@ class TestKVPoolWorkerGetFinishedAsync(unittest.TestCase):
 
     def test_get_finished_layerwise_send_thread(self):
         worker = self._make_worker(kv_role="kv_producer")
-        worker.use_layerwise = True
+        worker._pool_profile = KVPoolProfile.from_config({}, True)
 
         send_thread = MagicMock()
         send_thread.get_and_clear_finished_requests.return_value = set()
@@ -3030,7 +3044,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             # config, so without this the overridden groups would share the
             # legacy single-group key format and collide, which the store
             # never sees in production.
-            worker.layerwise_keys = worker.layerwise_backend.bind_layerwise_keys(
+            worker.layerwise_keys = worker._pool_profile.backend_class.bind_layerwise_keys(
                 vllm_config=worker.vllm_config,
                 kv_cache_config=worker.kv_cache_config,
                 model_name=worker.model_name,
@@ -3162,11 +3176,11 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         waiter = MagicMock()
 
         worker = self._make_worker()
-        worker.use_layerwise_transfer = False
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, False)
         self.assertFalse(worker.set_external_slot_release_waiter(waiter))
         self.assertIsNone(worker.external_slot_release_waiter)
 
-        worker.use_layerwise_transfer = True
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         self.assertTrue(worker.set_external_slot_release_waiter(waiter))
         self.assertIs(worker.external_slot_release_waiter, waiter)
 
@@ -3178,7 +3192,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         waiter = MagicMock()
 
         worker = self._make_worker()
-        worker.use_layerwise_transfer = True
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         worker.kv_recv_thread = MagicMock(spec=KVCacheStoreLayerRecvingThread)
         self.assertTrue(worker.set_external_slot_release_waiter(waiter))
         # A waiter registered after the receive thread started is handed
@@ -3235,7 +3249,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
     def test_empty_layerwise_step_reowns_task_lists(self):
         worker = self._make_worker()
-        worker.use_layerwise = True
+        worker._pool_profile = KVPoolProfile.from_config({}, True)
         worker.current_layer = worker.next_layer_to_submit = worker.num_layers
         worker.layerwise_retrievers = [object()]
         worker._attention_saved_layers = {0}
@@ -3281,7 +3295,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker.kv_send_thread = MagicMock(request_queue=queue.Queue())
         worker.kv_recv_thread = MagicMock()
         worker.prefetch_layer_map = {}
-        worker.use_block_key_layerwise = False
+        worker._pool_profile = KVPoolProfile.from_config({}, False)
         worker.block_key_hybrid = False
 
         def prepare(requests, *, store_masks):
@@ -5127,7 +5141,8 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         ):
             with self.subTest(backend=backend, role=role, load_async=load_async):
                 worker = self._make_strided_worker()
-                worker.backend_name = backend
+                worker._pool_profile = KVPoolProfile.from_config({"backend": backend}, False)
+                worker.m_store.strict_get_results = worker._pool_profile.backend_class.strict_get_results
                 worker.kv_role = role
                 worker.load_async = load_async
                 operations = MagicMock()
@@ -5704,15 +5719,13 @@ class TestLazyInitGate(unittest.TestCase):
             cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         )
         backend_cls = MagicMock()
-        fake_module = SimpleNamespace(Backend=backend_cls)
+        worker._pool_profile = SimpleNamespace(backend_class=backend_cls)
         driver = mock_open(read_data=f"Innerversion=99.0.0\nVersion={version}\n")
         if isinstance(version, Exception):
             driver.side_effect = version
         with (
             patch(self.PW + ".is_950", return_value=a5),
             patch(self.PW + ".open", driver, create=True),
-            patch(self.PW + ".backend_map", {"mooncake": {"path": "fake_backend", "name": "Backend"}}),
-            patch(self.PW + ".importlib", SimpleNamespace(import_module=lambda _path: fake_module)),
         ):
             worker._init_backend(parallel_config=object(), extra_config={})
         if a5:

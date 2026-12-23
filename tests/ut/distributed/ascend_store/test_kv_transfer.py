@@ -30,6 +30,8 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm.distributed.kv_events import BlockStored
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
+
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
@@ -2201,7 +2203,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             worker.kv_recv_thread = thread
             worker.kv_send_thread = None
             worker.load_async = True
-            worker.use_layerwise = False
+            worker._pool_profile = KVPoolProfile.from_config({}, False)
             worker.tp_rank = rank
             worker._invalid_block_ids_lock = threading.Lock()
             worker._failed_requests = set()

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import math
 import threading
 import time
@@ -39,9 +38,6 @@ from vllm.v1.worker.mamba_utils import get_mamba_groups
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
-    backend_map,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_group_cache_family,
@@ -97,6 +93,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
@@ -128,12 +125,13 @@ class BaseKVPoolWorker(ABC):
     def __init__(
         self,
         vllm_config: VllmConfig,
-        use_layerwise: bool,
+        pool_profile: KVPoolProfile,
         kv_cache_config: KVCacheConfig | None = None,
     ):
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self._pool_profile = pool_profile
         self.vllm_config = vllm_config
         self.use_recoverssm = getattr(vllm_config.cache_config, "use_kda_recoverssm", False) is True
         self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
@@ -154,7 +152,7 @@ class BaseKVPoolWorker(ABC):
         self.dp_rank = parallel_config.data_parallel_rank
 
         self._init_parallelism_info(model_config, parallel_config)
-        self._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
+        self._init_kv_transfer_config(vllm_config, extra_config, kv_cache_config)
         self._group_pp_ranks = self._collect_group_pp_ranks()
         self._init_key_head_config(model_config)
         self._init_metadata(model_config, vllm_config, extra_config)
@@ -237,9 +235,8 @@ class BaseKVPoolWorker(ABC):
             self.total_layers = None
         self.num_layers = model_config.get_num_layers(parallel_config)
 
-    def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
+    def _init_kv_transfer_config(self, vllm_config, extra_config, kv_cache_config) -> None:
         self._extra_config = extra_config
-        self.use_layerwise = use_layerwise
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.load_async = extra_config.get("load_async", False)
         self._save_disabled = threading.Event()
@@ -250,8 +247,6 @@ class BaseKVPoolWorker(ABC):
         self._retired_store_req_ids: set[str] = set()
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
-        self.backend = extra_config.get("backend", "mooncake")
-        self.backend_name = self.backend.lower()
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
@@ -271,7 +266,7 @@ class BaseKVPoolWorker(ABC):
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
         # Match the scheduler's whole-page protocol for layerwise and HiSparse.
         self.enable_partial_hash_hits = (
-            not use_layerwise
+            not self._pool_profile.use_layerwise
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -294,7 +289,7 @@ class BaseKVPoolWorker(ABC):
 
     def _collect_group_pp_ranks(self) -> tuple[tuple[int, ...], ...] | None:
         """Collect the PP ranks that own each projected global cache group."""
-        if self.kv_cache_config is None or self.pp_size <= 1 or self.use_layerwise:
+        if self.kv_cache_config is None or self.pp_size <= 1 or self._pool_profile.use_layerwise:
             return None
         local_groups = tuple(bool(group.layer_names) for group in self.kv_cache_config.kv_cache_groups)
         gathered: list[tuple[bool, ...]] = [()] * self.pp_size
@@ -357,7 +352,7 @@ class BaseKVPoolWorker(ABC):
                     "is not supported with sparse KV layouts (use_sparse=True). "
                     "Strided I/O requires uniform block_len across all cache entries."
                 )
-            if self.use_hybrid and not self.use_layerwise:
+            if self.use_hybrid and not self._pool_profile.use_layerwise:
                 raise NotImplementedError(
                     f"TP mismatch (local_tp={self.tp_size}, peer_tp={self.peer_tp_size}) "
                     "is not yet supported with hybrid KV cache layouts (e.g. DSV4). "
@@ -452,14 +447,7 @@ class BaseKVPoolWorker(ABC):
         self.token_database.cache_coordinator = self.cache_coordinator
 
     def _init_backend(self, parallel_config, extra_config) -> None:
-        backend = backend_map.get(self.backend.lower())
-        assert backend is not None
-        backend_path = backend.get("path")
-        backend_name = backend.get("name")
-        assert backend_path is not None and backend_name is not None
-        backend_module = importlib.import_module(backend_path)
-        real_backend = getattr(backend_module, backend_name)
-
+        assert self._pool_profile.backend_class is not None
         backend_kwargs = {}
         # Backends still decide whether their transport supports lazy initialization.
         is_a5 = is_950()
@@ -481,7 +469,7 @@ class BaseKVPoolWorker(ABC):
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
         backend_kwargs["extra_config"] = extra_config
-        self.m_store = real_backend(  # type: ignore[misc]
+        self.m_store = self._pool_profile.backend_class(  # type: ignore[misc]
             parallel_config,
             **backend_kwargs,
         )
@@ -590,7 +578,7 @@ class BaseKVPoolWorker(ABC):
         must use this layout and a fresh namespace when upgrading an old pool.
         Layerwise/partial transfers retain component-major segment metadata.
         """
-        if self.use_layerwise or len(caches) != 2:
+        if self._pool_profile.use_layerwise or len(caches) != 2:
             return None
         extra_config = getattr(self, "_extra_config", None)
         if not isinstance(extra_config, dict) or extra_config.get("discard_partial_chunks", True) is not True:
@@ -984,7 +972,7 @@ class BaseKVPoolWorker(ABC):
             self._failed_requests.clear()
         if self.kv_send_thread is not None:
             failed.update(self.kv_send_thread.get_and_clear_failed_requests())
-        if self.kv_recv_thread is not None and (not self.load_async or self.use_layerwise):
+        if self.kv_recv_thread is not None and (not self.load_async or self._pool_profile.use_layerwise):
             failed.update(self.kv_recv_thread.get_and_clear_failed_requests())
         return failed
 
@@ -1045,7 +1033,7 @@ class BaseKVPoolWorker(ABC):
         done_recving: set[str] = set()
         failed: set[str] = set()
         if self.kv_recv_thread is not None:
-            if self.load_async and not self.use_layerwise:
+            if self.load_async and not self._pool_profile.use_layerwise:
                 assert isinstance(self.kv_recv_thread, KVCacheStoreRecvingThread)
                 done_recving, failed = self.kv_recv_thread.get_and_clear_receive_results(
                     meta.loading_req_ids, meta.preempted_req_ids
@@ -1235,7 +1223,7 @@ class BaseKVPoolWorker(ABC):
         """The write-side ``head_or_tp_rank`` mapping of a cache group."""
         if group_id in self.sharded_mamba_group_ids:
             # Layerwise keys carry PCP coordinates in their own suffix.
-            return KeyHeadMode.TP_RANK if self.use_layerwise else KeyHeadMode.TP_PCP_IDX
+            return KeyHeadMode.TP_RANK if self._pool_profile.use_layerwise else KeyHeadMode.TP_PCP_IDX
         if self.group_uses_align_state[group_id]:
             return KeyHeadMode.TP_RANK
         if self.use_kvpp:
@@ -1587,10 +1575,10 @@ class KVPoolWorker(BaseKVPoolWorker):
     def __init__(
         self,
         vllm_config: VllmConfig,
-        use_layerwise: bool,
+        pool_profile: KVPoolProfile,
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
-        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        super().__init__(vllm_config, pool_profile, kv_cache_config)
         self._init_cache_layout()
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
@@ -1794,7 +1782,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
+            if (self.m_store.strict_get_results or self.enable_partial_hash_hits) and (
                 ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
             ):
                 self._record_failed_request(request)
@@ -2004,7 +1992,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             time.perf_counter() - load_get_start,
             len(keys_c),
         )
-        if self.backend_name == "memcache" and (ret is None or len(ret) != len(keys_c) or any(r != 0 for r in ret)):
+        if self.m_store.strict_get_results and (ret is None or len(ret) != len(keys_c) or any(r != 0 for r in ret)):
             return False
         if ret is not None and any(r != 0 for r in ret):
             missing_block_ids = record_failed_blocks(block_ids_c, ret)

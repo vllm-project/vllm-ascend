@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_pool_profile
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
@@ -53,7 +54,7 @@ def _scheduler(monkeypatch, state_spec, *, shared=False):
                 "stateful": True,
             },
         )
-    return KVPoolScheduler(config, False, make_resolved_cache_config(config, cache))
+    return KVPoolScheduler(config, make_pool_profile(config, False), make_resolved_cache_config(config, cache))
 
 
 @contextmanager
