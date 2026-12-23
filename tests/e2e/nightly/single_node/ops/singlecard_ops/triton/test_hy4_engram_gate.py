@@ -123,3 +123,19 @@ def test_gated_update_matches_reference(backend, tokens, inactive):
     assert (actual.float() - expected.float()).abs().max() <= 1
     if inactive:
         torch.testing.assert_close(actual[-1], hidden[-1], rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_engram_residual_int64_token_offsets():
+    """Regression: (token * CHANNELS + channel) * WIDTH must not overflow int32."""
+    # width=5120, channels=4 -> stride=20480; crosses 2^31 at token 104,858.
+    tokens, channels, width, heads = 104864, 4, 5120, 8
+    hidden = torch.ones((tokens, channels, width), dtype=torch.bfloat16, device="npu")
+    hashes = torch.zeros((tokens, heads), dtype=torch.int32, device="npu")
+    gates = torch.ones((tokens, channels), dtype=torch.bfloat16, device="npu")
+    scales = torch.zeros((channels, width), dtype=torch.bfloat16, device="npu")
+    signal = torch.full((tokens, width), 2.0, dtype=torch.bfloat16, device="npu")
+    actual = engram_gate_ops.engram_residual(hidden, hashes, gates, scales, signal)
+    probe = [104856, 104858, 104863]
+    expected = torch.full((len(probe), channels, width), 3.0, dtype=torch.bfloat16)
+    torch.testing.assert_close(actual[probe].cpu(), expected, rtol=0, atol=0)

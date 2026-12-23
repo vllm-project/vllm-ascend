@@ -227,3 +227,35 @@ def test_engram_gate_profile_shape_latency():
         timings[name] = statistics.median(samples)
         print(f"{name}_acl_replay: median={timings[name]:.3f} us samples={samples}")
     assert timings["fused_post_wkv"] < timings["unfused_post_wkv"]
+
+
+@pytest.mark.skipif(INTERPRET, reason="Large int64 offset test requires NPU execution")
+@pytest.mark.parametrize("rotated", [False, True])
+@torch.inference_mode()
+def test_engram_gate_int64_token_offsets(rotated):
+    """Regression: token * kv_stride_t must not overflow int32 at long-context shapes."""
+    # DeepSeek V4.1 shape (dim=5120, branches=4 -> kv_stride_t=25600):
+    # token * kv_stride_t crosses 2^31 at token 83,887 (within a 128K prefill).
+    tokens, branches, dim = 83900, 4, 5120
+    hidden = torch.ones((tokens, branches, dim), dtype=torch.bfloat16, device="npu")
+    kv = torch.ones((tokens, (branches + 1) * dim), dtype=torch.bfloat16, device="npu")
+    kv[:, branches * dim :] = 4.0
+    q = torch.ones((branches, dim), dtype=torch.bfloat16, device="npu")
+    k = torch.ones((branches, dim), dtype=torch.bfloat16, device="npu")
+    mask = torch.ones((tokens,), dtype=torch.bool, device="npu")
+    if rotated:
+        rotation = torch.eye(32, dtype=torch.float32, device="npu")
+        actual = fused_engram_gate_a3(hidden, kv, q, k, rotation, mask, 1e-6)
+    else:
+        actual = fused_engram_gate(hidden, kv, q, k, mask, 1e-6)
+    # Check tokens immediately before and past the int32 overflow boundary.
+    probe = [83885, 83888, 83899]
+    expected = _reference(
+        hidden[probe].cpu(),
+        kv[probe].cpu(),
+        q.cpu(),
+        k.cpu(),
+        mask[probe].cpu(),
+        hidden[probe].float().cpu(),
+    )
+    torch.testing.assert_close(actual[probe].cpu(), expected, rtol=1e-2, atol=1e-2)
