@@ -27,7 +27,7 @@ Tool calling lets the model select a client-defined function and return its argu
 | Engine | vLLM Ascend. |
 | Model | Verified models and their parsers are listed in the parser mapping table below. Other models follow vLLM parser support. |
 | Feature Mutual Exclusion | Can be used with reasoning parsers. Gemma4 also requires the tool chat template described below. |
-| Software Dependencies | Gemma4 requires `examples/tool_chat_template_gemma4.jinja` from the matching vLLM source tree. |
+| Software Dependencies | Gemma4 requires the Gemma4 tool chat template from the matching vLLM release, downloaded to an absolute local path. |
 | Other Limitations | The serving process parses tool calls but does not execute the functions. |
 
 ## Feature Usage
@@ -35,16 +35,17 @@ Tool calling lets the model select a client-defined function and return its argu
 ### Environment Preparation
 
 - A deployed model service, as described in the model tutorial. See [Supported Models](../support_matrix/supported_models.md) and the [Feature Guide](index.md) for the wider support matrix and configuration options.
-- For Gemma4, a vLLM source tree that contains `examples/tool_chat_template_gemma4.jinja`.
+- For Gemma4, the Gemma4 tool chat template from vLLM downloaded to an absolute path, such as `/root/.cache/tool_chat_template_gemma4.jinja` (see the Gemma4 command below).
 
 ### Usage Example
 
-Add both `--enable-auto-tool-choice` and the model-specific `--tool-call-parser` to the `vllm serve` command:
+Add both `--enable-auto-tool-choice` and the model-specific `--tool-call-parser` to the `vllm serve` command. The following example uses [Qwen3-Dense](../../tutorials/models/Qwen3-Dense.md):
 
 ```bash
 vllm serve <model_path> \
+  --served-model-name qwen3 \
   --enable-auto-tool-choice \
-  --tool-call-parser qwen3_coder
+  --tool-call-parser hermes
 ```
 
 For Prefill-Decode disaggregation, add both flags to the Prefill and Decode commands.
@@ -55,7 +56,7 @@ Key parameter description:
 | --- | --- |
 | `--enable-auto-tool-choice` | Lets the model select a tool when the request contains `tools`. |
 | `--tool-call-parser` | Converts the generated tool-call text into OpenAI-compatible `tool_calls` entries. The value is model-specific; select it from the mapping table below. |
-| `--chat-template` | Chat template used by the model. Gemma4 requires `examples/tool_chat_template_gemma4.jinja` from the vLLM source tree. |
+| `--chat-template` | Chat template used by the model. Gemma4 requires the Gemma4 tool chat template from vLLM downloaded to an absolute path. |
 | `--reasoning-parser` | Splits reasoning content from the final answer. Models that pair a reasoning parser with tool calling, such as Hy4 (`hy_v4`) and Muse Glimmer (`muse_glimmer`), configure both flags as shown in their tutorials. |
 
 Supported models and parsers:
@@ -84,13 +85,17 @@ Supported models and parsers:
 | Qwen4-35B-A3B | `qwen4` | [Qwen4-35B-A3B](../../tutorials/models/Qwen4-35B-A3B.md) |
 | Step-5-Preview | `step5` | [Step-5-Preview](../../tutorials/models/Step-5-Preview.md) |
 
-Add Gemma4's chat template flag to the command:
+Gemma4 requires an absolute path to the Gemma4 tool chat template from vLLM. Download the template, then pass it to the command:
 
 ```bash
+curl -fsSL -o /root/.cache/tool_chat_template_gemma4.jinja \
+  https://raw.githubusercontent.com/vllm-project/vllm/{{ vllm_version }}/examples/tool_chat_template_gemma4.jinja
+
 vllm serve <model_path> \
+  --served-model-name gemma4 \
   --enable-auto-tool-choice \
   --tool-call-parser gemma4 \
-  --chat-template examples/tool_chat_template_gemma4.jinja
+  --chat-template /root/.cache/tool_chat_template_gemma4.jinja
 ```
 
 ### Verifying the Feature
@@ -127,7 +132,7 @@ Expected result: the response returns HTTP 200, `choices[0].message.tool_calls` 
 | --- | --- | --- | --- | --- | --- |
 | `--enable-auto-tool-choice` | flag | off | Yes | on/off | Lets the model select a tool when the request contains `tools`. |
 | `--tool-call-parser` | str | none | Yes | Parser name from the mapping table above | Converts generated tool-call text into OpenAI-compatible `tool_calls` entries. |
-| `--chat-template` | str | model default | For Gemma4 | Path to a chat template file | Chat template applied by the server. Gemma4 requires `examples/tool_chat_template_gemma4.jinja` from the vLLM source tree. |
+| `--chat-template` | str | model default | For Gemma4 | Path to a chat template file | Chat template applied by the server. Gemma4 requires the Gemma4 tool chat template from vLLM downloaded to an absolute path. |
 | `--reasoning-parser` | str | none | No | Matching reasoning parser name | Splits reasoning content from the final answer. Required for models that pair reasoning output with tool calling, as shown in their tutorials. |
 
 For additional parser options and request examples, see the [vLLM tool calling documentation](https://docs.vllm.ai/en/latest/features/tool_calling/).

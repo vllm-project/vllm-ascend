@@ -31,6 +31,17 @@ Download the Gemma4 model weight to a local or shared directory, such as `/root/
 
 Both MXFP4 checkpoints contain a `quant_model_description.json` file and require `--quantization ascend` when served. For information about preparing quantized weights, refer to the [Quantization Guide](../../user_guide/feature_guide/quantization.md).
 
+### 3.2 Tool Calling Chat Template
+
+Gemma4 tool calling requires the Gemma4 tool chat template from vLLM. Download it to an absolute path before starting the service so the launch commands work from any working directory, including wheel installations:
+
+```shell
+curl -fsSL -o /root/.cache/tool_chat_template_gemma4.jinja \
+  https://raw.githubusercontent.com/vllm-project/vllm/{{ vllm_version }}/examples/tool_chat_template_gemma4.jinja
+```
+
+If you download the template to a different location, replace `/root/.cache/tool_chat_template_gemma4.jinja` in the launch commands with that absolute path.
+
 ## 4 Installation
 
 ### 4.1 Docker Image Installation
@@ -92,7 +103,7 @@ vllm serve ${MODEL_PATH} \
   --trust-remote-code \
   --enable-auto-tool-choice \
   --tool-call-parser gemma4 \
-  --chat-template examples/tool_chat_template_gemma4.jinja \
+  --chat-template /root/.cache/tool_chat_template_gemma4.jinja \
   --tensor-parallel-size 4 \
   --max-model-len 32768 \
   --enforce-eager
@@ -111,7 +122,7 @@ vllm serve ${MODEL_PATH} \
   --trust-remote-code \
   --enable-auto-tool-choice \
   --tool-call-parser gemma4 \
-  --chat-template examples/tool_chat_template_gemma4.jinja \
+  --chat-template /root/.cache/tool_chat_template_gemma4.jinja \
   --tensor-parallel-size 4 \
   --max-model-len 32768 \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
@@ -133,7 +144,7 @@ The following commands use TP4DP2 across all 8 NPUs on one 950DT Products node. 
       --trust-remote-code \
       --enable-auto-tool-choice \
       --tool-call-parser gemma4 \
-      --chat-template examples/tool_chat_template_gemma4.jinja \
+      --chat-template /root/.cache/tool_chat_template_gemma4.jinja \
       --tensor-parallel-size 4 \
       --data-parallel-size 2 \
       --quantization ascend \
@@ -153,7 +164,7 @@ The following commands use TP4DP2 across all 8 NPUs on one 950DT Products node. 
       --trust-remote-code \
       --enable-auto-tool-choice \
       --tool-call-parser gemma4 \
-      --chat-template examples/tool_chat_template_gemma4.jinja \
+      --chat-template /root/.cache/tool_chat_template_gemma4.jinja \
       --tensor-parallel-size 4 \
       --data-parallel-size 2 \
       --enable-expert-parallel \
@@ -174,7 +185,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--enforce-eager`: enables eager execution for baseline verification.
 - `--compilation-config`: configures graph execution. `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, and `PIECEWISE` is also supported.
 - `--trust-remote-code`: allows vLLM to load model-specific code when required by the model repository.
-- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template examples/tool_chat_template_gemma4.jinja`: enable function calling for Gemma4's native tool-call protocol. The chat template path is relative to the vLLM source tree; use the matching template from your vLLM installation. Add these flags only when requests use `tools`.
+- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template /root/.cache/tool_chat_template_gemma4.jinja`: enable function calling for Gemma4's native tool-call protocol. The chat template must be downloaded to this absolute path as described in Section 3.2. Omit these flags if requests do not use `tools`.
 
 #### Service Verification
 

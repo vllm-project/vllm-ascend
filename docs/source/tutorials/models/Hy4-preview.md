@@ -305,11 +305,11 @@ The server prints the log of the received request, similar to:
 INFO:     [IP]:[PORT] - "POST /v1/chat/completions HTTP/1.1" 200 OK
 ```
 
-The expected result is as follows:
+The response has the following field-level expectations:
 
-```text
-{"id":"chatcmpl-84c57a059e1d510c","object":"chat.completion","created":1787890448,"model":"hy4","choices":[{"index":0,"message":{"role":"assistant","content":"Okay, I'm the user asking \"Who are you?\" and I need to respond according to my identity and behavioral guidelines. First, my identity is Hunyuan, a large model developed by Tencent. The user's question directly asks about my identity, so I should clearly state who I am without extra information. Based on the core constraints, when the question involves identity confirmation, I need to clearly explain my identity and developer. Also, the user didn't mention any other functions or context, so keeping it concise is fine. Check if there's anything that needs clarification, like whether the user wants to know about features, but the current question is simply an identity inquiry, so a direct answer is enough. Make sure the response meets the format requirements, no markdown, and keep it natural and conversational.</think:opensource>I am Hunyuan, a large model developed by Tencent.","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null}],"service_tier":null,"system_fingerprint":"vllm-0.23.0-tp16-dp2-ep-36628cea","usage":{"prompt_tokens":25,"total_tokens":201,"completion_tokens":176,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null}
-```
+- `model` is `hy4` and `choices[0].finish_reason` is `stop`.
+- With the `hy_v4` reasoning parser enabled, `choices[0].message.reasoning` contains the reasoning text and `choices[0].message.content` contains only the final answer (for example, `I am Hunyuan, a large model developed by Tencent.`) without reasoning text or channel markers.
+- The exact reasoning and answer wording depends on the model and request; `usage` reports the prompt, completion, and total token counts.
 
 The startup commands also enable tool calling with `--enable-auto-tool-choice --tool-call-parser hy_v4` and the paired `--reasoning-parser hy_v4`. Keep these flags on the API-serving node in multi-node deployment, and add them only when requests use `tools` or need structured reasoning output. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
 
