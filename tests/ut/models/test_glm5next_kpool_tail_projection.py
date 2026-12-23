@@ -9,7 +9,6 @@ of being re-implemented here.
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -78,6 +77,14 @@ def test_weight_stacking_matches_two_projection_reference(monkeypatch):
 def test_plain_decode_skips_stacked_weight(monkeypatch):
     backend = _backend(monkeypatch, speculative_tokens=0)
     assert _cann_op(backend)._kg_weight is None
+    assert backend._keypool_op._key_gate_weight is not None
+    for new_gate in (
+        nn.Parameter(torch.randn(HEAD_DIM, HIDDEN, dtype=torch.float16)),
+        nn.Parameter(torch.randn(HEAD_DIM + 1, HIDDEN)),
+    ):
+        backend.index_kpool_compress_gate = new_gate
+        with pytest.raises(RuntimeError, match="Cannot refit packed KeyPool weights"):
+            backend.process_weights_after_loading()
 
 
 def test_fused_single_gemm_matches_two_projection_reference(monkeypatch):
@@ -164,9 +171,6 @@ def test_reload_refreshes_fused_weight_in_place(monkeypatch):
             torch.cat((backend.wk_weights_proj.weight[:HEAD_DIM].detach(), gate.detach()), dim=0),
         )
 
-
-def test_replaced_parameter_objects_refresh_packing(monkeypatch):
-    backend = _backend(monkeypatch, speculative_tokens=1)
     old_gate = backend.index_kpool_compress_gate
     old_ape = backend.index_kpool_compress_ape
     new_gate = nn.Parameter(torch.full((HEAD_DIM, HIDDEN), 3.0))
@@ -176,94 +180,15 @@ def test_replaced_parameter_objects_refresh_packing(monkeypatch):
     assert backend._keypool_op.compress_gate is old_gate
     assert backend._keypool_op.compress_ape is old_ape
     backend.process_weights_after_loading()
-    cann_op = _cann_op(backend)
-    assert cann_op._kg_weight is not None
-    torch.testing.assert_close(cann_op._kg_weight[HEAD_DIM:], new_gate.detach())
+    torch.testing.assert_close(captured[HEAD_DIM:], new_gate.detach())
     assert backend._keypool_op.compress_gate is new_gate
     assert backend._keypool_op.compress_ape is new_ape
     assert cann_op.compress_gate is new_gate
     assert cann_op.compress_ape is new_ape
-
-
-def test_cann_fallback_receives_replaced_gate_and_ape(monkeypatch):
-    backend = _backend(monkeypatch, speculative_tokens=1)
-    new_gate = nn.Parameter(torch.randn(HEAD_DIM, HIDDEN))
-    new_ape = nn.Parameter(torch.randn(4, HEAD_DIM))
-    backend.index_kpool_compress_gate = new_gate
-    backend.index_kpool_compress_ape = new_ape
-    backend.process_weights_after_loading()
-
-    state = torch.empty(1, 4, 2 * HEAD_DIM)
-    pooled = torch.zeros(1, HEAD_DIM)
-    prepare = MagicMock(return_value=state)
-    key_pool = MagicMock(return_value=pooled)
-    gather = MagicMock()
-    write = MagicMock()
-    backend._keypool_op.bind_ops(
-        prepare_keypool_state=prepare,
-        key_pool=key_pool,
-        gather_retained_hidden=gather,
-        write_keypool_caches=write,
-        fused_keypool_and_write_caches=MagicMock(),
-    )
-    metadata = SimpleNamespace(
-        write_metadata=None,
-        positions=torch.zeros(1, dtype=torch.int64),
-        cum_query_lens=torch.tensor([1], dtype=torch.int64),
-        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-        start_pos=torch.zeros(1, dtype=torch.int32),
-        pool_tail=torch.zeros(1, dtype=torch.int64),
-        pooled_slot_mapping=torch.tensor([0], dtype=torch.int64),
-        num_actual_tokens=1,
-        pcp_hidden_restore_indices=None,
-        indexer_row_shard=None,
-        dcp_selection=None,
-        kv_gather_block_ids=None,
-        keypool_state_table=torch.zeros(1, 2, dtype=torch.int32),
-        keypool_start_offsets=torch.zeros(1, dtype=torch.int32),
-    )
-    tail_metadata = SimpleNamespace(
-        block_size=5,
-        decode_query_bound=0,
-        cann_inputs=SimpleNamespace(
-            retained_indices=None,
-            page_rows=5,
-            write_indices=torch.empty(1, 1, dtype=torch.int64),
-        ),
-    )
-    cache = torch.empty(1, 1, 1, HEAD_DIM, dtype=torch.bfloat16)
-    tail = torch.empty(1, 5, 2 * HEAD_DIM, dtype=torch.float32)
-    result = backend._forward_cann(
-        torch.zeros(1, HIDDEN),
-        None,
-        None,
-        cache,
-        tail,
-        metadata,
-        tail_metadata,
-        compute_topk=False,
-    )
-    assert result is None
-    prepare.assert_called_once_with(tail, metadata.start_pos, tail_metadata, 4)
-    key_pool.assert_called_once()
-    assert key_pool.call_args.args[2] is new_gate
-    assert key_pool.call_args.args[3] is new_ape
-    write.assert_called_once()
-
-
-@pytest.mark.parametrize("speculative_tokens", [0, 1], ids=["decode", "mtp"])
-@pytest.mark.parametrize("mismatch", ["dtype", "shape"])
-def test_refit_after_packing_rejects_incompatible_key_gate(monkeypatch, speculative_tokens, mismatch):
-    backend = _backend(monkeypatch, speculative_tokens=speculative_tokens)
-    cann_op = _cann_op(backend)
-    if speculative_tokens:
-        assert cann_op._kg_weight is not None
-    else:
-        assert backend._keypool_op._key_gate_weight is not None
-    if mismatch == "dtype":
-        new_gate = nn.Parameter(torch.randn(HEAD_DIM, HIDDEN, dtype=torch.float16))
-    else:
-        new_gate = nn.Parameter(torch.randn(HEAD_DIM + 1, HIDDEN))
-    backend.index_kpool_compress_gate = new_gate
-    with pytest.raises(RuntimeError, match="Cannot refit packed KeyPool weights"):
-        backend.process_weights_after_loading()
+    for bad_gate in (
+        nn.Parameter(torch.randn(HEAD_DIM, HIDDEN, dtype=torch.float16)),
+        nn.Parameter(torch.randn(HEAD_DIM + 1, HIDDEN)),
+    ):
+        backend.index_kpool_compress_gate = bad_gate
+        with pytest.raises(RuntimeError, match="Cannot refit packed KeyPool weights"):
+            backend.process_weights_after_loading()

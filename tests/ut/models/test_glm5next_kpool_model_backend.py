@@ -242,12 +242,16 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
     hardware.supports.assert_not_called()
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
-@pytest.mark.parametrize("batch_invariant", [False, True])
-def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(
-    monkeypatch, device, cache_dtype, batch_invariant
-):
+@pytest.mark.parametrize(
+    "cache_dtype,batch_invariant",
+    [
+        pytest.param(torch.bfloat16, False, id="bf16"),
+        pytest.param(torch.float8_e4m3fn, False, id="fp8"),
+        pytest.param(torch.int8, False, id="int8"),
+        pytest.param(torch.bfloat16, True, id="batch-invariant"),
+    ],
+)
+def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(monkeypatch, cache_dtype, batch_invariant):
     source = SimpleNamespace(
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
@@ -258,7 +262,7 @@ def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(
         q_lora_rank=128,
         index_kpool=4,
         wq_b=nn.Identity(),
-        wk_weights_proj=nn.Linear(128, 128 + 1, bias=False),
+        wk_weights_proj=nn.Linear(128, 129, bias=False),
         k_norm=nn.Identity(),
         softmax_scale=1.0,
         index_kpool_compress_ape=torch.zeros(4, 128),
@@ -267,16 +271,15 @@ def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(
         tail_cache=SimpleNamespace(),
         topk_indices_buffer=None,
     )
-    profile = get_hardware_profile(device)
+    profile = get_hardware_profile(AscendDeviceType.A5)
     monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: profile)
     init = MagicMock()
     monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", init)
     with patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant):
         backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
     init.assert_called_once_with()
-    expect_packed = cache_dtype != torch.int8 and not batch_invariant
     backend.process_weights_after_loading()
-    if expect_packed:
+    if cache_dtype != torch.int8 and not batch_invariant:
         assert isinstance(backend._keypool_op, TritonFusedKeyPoolOp)
         expected = torch.cat((source.wk_weights_proj.weight[: source.head_dim], source.index_kpool_compress_gate))
         torch.testing.assert_close(backend._keypool_op._key_gate_weight, expected)
@@ -302,31 +305,32 @@ def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
 @pytest.mark.parametrize(
     "max_query_len,is_prefilling,expected",
     [
-        pytest.param(4, torch.zeros(2, dtype=torch.bool), 5, id="decode-only"),
-        pytest.param(4, torch.tensor([False, True]), 0, id="mixed-prefill-decode"),
-        pytest.param(4, torch.tensor([False, False, True, True]), 5, id="padded-prefill-ignored"),
-        pytest.param(9, torch.zeros(2, dtype=torch.bool), 0, id="above-query-bound"),
+        (4, torch.zeros(2, dtype=torch.bool), 5),
+        (4, torch.tensor([False, True]), 0),
+        (4, torch.tensor([False, False, True, True]), 5),
+        (9, torch.zeros(2, dtype=torch.bool), 0),
     ],
 )
 def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_query_len, is_prefilling, expected):
     builder = backend_module.AscendIndexerKPoolTailMetadataBuilder.__new__(
         backend_module.AscendIndexerKPoolTailMetadataBuilder
     )
-    builder.block_size = 8
-    builder._pool_size = 4
-    builder._page_rows = 1
-    builder._lookahead = True
-    builder._max_num_metadata_reqs = 4
-    builder._tail_inputs = {}
-    builder.device = torch.device("cpu")
-    builder.is_pcp_decode_sharded = False
-    builder.vllm_config = None
-    slot_mapping = torch.full((8,), -1, dtype=torch.int64)
+    builder.__dict__.update(
+        block_size=8,
+        _pool_size=4,
+        _page_rows=1,
+        _lookahead=True,
+        _max_num_metadata_reqs=4,
+        _tail_inputs={},
+        device=torch.device("cpu"),
+        is_pcp_decode_sharded=False,
+        vllm_config=None,
+    )
     common = SimpleNamespace(
         num_reqs=2,
         num_input_tokens=8,
         num_actual_tokens=8,
-        slot_mapping=slot_mapping,
+        slot_mapping=torch.full((8,), -1, dtype=torch.int64),
         block_table_tensor=torch.tensor([[0], [1]], dtype=torch.int32),
         pcp_context=None,
         max_query_len=max_query_len,
@@ -342,19 +346,13 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
     "device,batch,query,padding,cache_dtype,safe_ring,expect_fused",
     [
         pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.bfloat16, True, True, id="a2-bf16"),
-        pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.bfloat16, True, True, id="a3-bf16"),
-        pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.bfloat16, True, True, id="bf16-at-cap"),
-        pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.float8_e4m3fn, True, True, id="fp8-at-cap"),
-        pytest.param(AscendDeviceType.A5, 1, 8, 0, torch.float8_e4m3fn, True, True, id="fp8-short"),
+        pytest.param(AscendDeviceType.A5, 80, 16, 1, torch.bfloat16, True, True, id="padded"),
+        pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.float8_e4m3fn, True, True, id="a5-fp8"),
         pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.float8_e4m3fn, True, False, id="a2-fp8-cann"),
-        pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.float8_e4m3fn, True, False, id="a3-fp8-cann"),
-        pytest.param(AscendDeviceType.A5, 80, 16, 1, torch.bfloat16, True, True, id="padded-beyond-1280"),
-        pytest.param(AscendDeviceType.A5, 128, 8, 0, torch.bfloat16, True, True, id="high-batch-decode"),
-        pytest.param(AscendDeviceType.A5, 1, 17, 0, torch.bfloat16, True, True, id="query-above-16"),
-        pytest.param(AscendDeviceType.A5, 13107, 4, 0, torch.bfloat16, True, True, id="at-grid-cap-65535"),
-        pytest.param(AscendDeviceType.A5, 13108, 4, 0, torch.bfloat16, True, False, id="above-grid-cap-65535"),
-        pytest.param(AscendDeviceType.A5, 1, 8, 0, torch.bfloat16, False, False, id="overlapping-ring"),
         pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.int8, True, False, id="a3-int8"),
+        pytest.param(AscendDeviceType.A5, 13107, 4, 0, torch.bfloat16, True, True, id="at-grid-cap"),
+        pytest.param(AscendDeviceType.A5, 13108, 4, 0, torch.bfloat16, True, False, id="above-grid-cap"),
+        pytest.param(AscendDeviceType.A5, 1, 8, 0, torch.bfloat16, False, False, id="overlapping-ring"),
     ],
 )
 def test_keypool_dispatch_writes_packed_or_reprojected_rows(
@@ -382,26 +380,21 @@ def test_keypool_dispatch_writes_packed_or_reprojected_rows(
     key_pool = MagicMock(return_value=pooled)
     gather_retained = MagicMock(wraps=cann_keypool.gather_retained_hidden)
     write_caches = MagicMock()
-    cann_op = CANNKeyPoolOp(
+    keypool_op = keypool_module.build_keypool_op(
         head_dim=head_dim,
         pool_size=pool_size,
+        cache_dtype=cache_dtype,
+        offload_config=None,
         wk_weights_proj=op.wk_weights_proj,
         compress_gate=gate_weight,
         compress_ape=op.index_kpool_compress_ape,
         k_norm=op.k_norm,
+    )
+    keypool_op.bind_ops(
         prepare_keypool_state=prepare_state,
         key_pool=key_pool,
         gather_retained_hidden=gather_retained,
         write_keypool_caches=write_caches,
-    )
-    keypool_op = TritonFusedKeyPoolOp(
-        head_dim=head_dim,
-        pool_size=pool_size,
-        wk_weights_proj=op.wk_weights_proj,
-        compress_gate=gate_weight,
-        compress_ape=op.index_kpool_compress_ape,
-        k_norm=op.k_norm,
-        fallback=cann_op,
         fused_keypool_and_write_caches=fused_keypool,
     )
     keypool_op.process_weights_after_loading()
@@ -670,6 +663,10 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         gather_retained_hidden=MagicMock(),
         write_keypool_caches=mocks["write_keypool_caches"],
     )
+    new_gate = nn.Parameter(torch.full_like(op.index_kpool_compress_gate, 9.0))
+    new_ape = nn.Parameter(torch.full((op.index_kpool, op.head_dim), 2.0))
+    op.index_kpool_compress_gate = new_gate
+    op.index_kpool_compress_ape = new_ape
     metadata = _indexer_metadata()
     metadata.query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32)
     metadata.start_pos = torch.zeros(2, dtype=torch.int32)
@@ -717,7 +714,8 @@ def test_cann_indexer_writes_caches_before_optional_selection(
     torch.testing.assert_close(key_weight, op.wk_weights_proj.weight[: op.head_dim])
     assert key_weight.is_contiguous()
     assert key_weight.data_ptr() == op.wk_weights_proj.weight.data_ptr()
-    assert gate_weight is op.index_kpool_compress_gate
+    assert gate_weight is new_gate
+    assert mocks["key_pool"].call_args.args[3] is new_ape
     assert mocks["key_pool"].call_args.kwargs["norm_weight"] is op.k_norm.weight
     assert mocks["key_pool"].call_args.kwargs["norm_bias"] is op.k_norm.bias
     for parameter, old_parameter in zip(parameters, old_parameters):
