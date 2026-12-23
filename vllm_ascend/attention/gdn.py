@@ -216,7 +216,6 @@ def shard_gdn_heads_over_pcp(
         HeadParallelRowLinear,
         get_head_parallel_rank,
         get_head_parallel_size,
-        load_head_shard,
     )
 
     layer.tp_size = get_head_parallel_size(parallel_config)
@@ -245,7 +244,7 @@ def shard_gdn_heads_over_pcp(
         quant_config=layer.quant_config,
         prefix=f"{prefix}.in_proj_ba",
     )
-    loader = partial(load_head_shard, rank=layer.tp_rank)
+    loader = mamba_v2_sharded_weight_loader([(layer.num_v_heads, 0, False)], layer.tp_size, layer.tp_rank)
     local_heads = layer.num_v_heads // layer.tp_size
     for name in ("dt_bias", "A_log"):
         param = nn.Parameter(getattr(layer, name).new_empty(local_heads))
