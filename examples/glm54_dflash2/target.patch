@@ -4,39 +4,66 @@ diff --git a/vllm_ascend/models/glm54/config.py b/vllm_ascend/models/glm54/confi
 @@ -14,3 +14,4 @@
  from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index
  from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
-+from vllm_ascend.models.glm54_dflash2 import validate_dflash2
++from vllm_ascend.models.glm54_dflash2 import validate_ascend_draft
 
 @@ -300,5 +301,5 @@
          raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
      spec = vllm_config.speculative_config
      if spec is not None and getattr(spec, "method", None) != "mtp":
 -        raise ValueError("GLM-5.4 supports MTP speculative decoding")
-+        validate_dflash2(vllm_config, Glm54Layout.from_config(config))
++        validate_ascend_draft(vllm_config, Glm54Layout.from_config(config))
      hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
 diff --git a/vllm_ascend/models/glm54/model.py b/vllm_ascend/models/glm54/model.py
 --- a/vllm_ascend/models/glm54/model.py
 +++ b/vllm_ascend/models/glm54/model.py
-@@ -8,3 +8,3 @@
+@@ -7,5 +7,5 @@
+ from vllm.model_executor.models import deepseek_v2
  from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model, DeepseekV2MoE
 -from vllm.model_executor.models.interfaces import SupportsMRoPE
 +from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsMRoPE
  from vllm.model_executor.models.utils import extract_layer_index
-@@ -16,3 +16,4 @@
+ from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
+@@ -16,4 +16,5 @@
  from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
  from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
-+from vllm_ascend.models.glm54_dflash2 import forward_dflash2_coda
++from vllm_ascend.models.glm54_dflash2 import ImageAuxCapture
 
-@@ -57,3 +58,3 @@
+
+@@ -56,5 +57,5 @@
+
  @ignore_torch_compile
 -class Glm54Model(DeepseekV2Model):
 +class Glm54Model(DeepseekV2Model, EagleModelMixin):
      def __init__(self, *, vllm_config, prefix=""):
-@@ -179,3 +180,5 @@
+         nn.Module.__init__(self)
+@@ -169,18 +170,23 @@
+         layout = self.loop_layout
+         start, end = layout.start, layout.first_loop_end
++        capture = ImageAuxCapture(self) if getattr(self, "aux_hidden_state_layers", ()) else None
++        run = capture.run if capture is not None else self._run_layers
+         try:
+-            hidden_states, residual = self._run_layers(positions, hidden_states, None, 0, start)
++            hidden_states, residual = run(positions, hidden_states, None, 0, start)
+             hidden_states = self._finish_region(hidden_states, residual, num_tokens)
+             for pass_idx, gate in enumerate(self.damp_gates):
+                 inputs = hidden_states
+                 offset = pass_idx * layout.loop_layers
+-                candidate, residual = self._run_layers(positions, inputs.clone(), None, start + offset, end + offset)
++                candidate, residual = run(positions, inputs.clone(), None, start + offset, end + offset)
+                 candidate = self._finish_region(candidate, residual, num_tokens)
                  hidden_states = gate(inputs, candidate)
-+            if getattr(self, "aux_hidden_state_layers", ()):
-+                return forward_dflash2_coda(self, positions, hidden_states)
-             hidden_states, residual = self._run_layers(
+-            hidden_states, residual = self._run_layers(
++            hidden_states, residual = run(
                  positions, hidden_states, None, layout.coda_start, self.end_layer
+             )
++            if capture is not None and self.end_layer in capture.ids:
++                capture.capture(hidden_states, residual, num_tokens)
+             hidden_states = self.norm(hidden_states) if residual is None else self.norm(hidden_states, residual)[0]
+-            return self._finish_region(hidden_states, None, num_tokens)
++            output = self._finish_region(hidden_states, None, num_tokens)
++            return (output, capture.states) if capture is not None else output
+         finally:
+             for impl in implementations:
 diff --git a/vllm_ascend/models/glm54/multimodal.py b/vllm_ascend/models/glm54/multimodal.py
 --- a/vllm_ascend/models/glm54/multimodal.py
 +++ b/vllm_ascend/models/glm54/multimodal.py
@@ -88,7 +115,7 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
      )
 -    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
 +    drafts = defaultdict(list)
-+    if getattr(getattr(config, "speculative_config", None), "method", None) == "dflash":
++    if getattr(getattr(config, "speculative_config", None), "method", None) in ("dflash", "dspark"):
 +        for name, spec in specs.items():
 +            if _is_dense_draft(spec):
 +                drafts[type(spec), getattr(spec, "sliding_window", None)].append(name)
@@ -116,7 +143,7 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 -        if getattr(spec, "uses_packed_sfa_main_cache", False):
 +        if _is_dense_draft(spec):
 +            if spec.head_size != spec.head_size_v or spec.page_size_bytes != spec.real_page_size_bytes:
-+                raise ValueError("GLM-5.4 DFlash2 needs equal, unpadded K and V pages")
++                raise ValueError("GLM-5.4 draft attention needs equal, unpadded K and V pages")
 +            parts = (allocate(slot_bytes // 2), allocate(slot_bytes // 2))
 +        elif getattr(spec, "uses_packed_sfa_main_cache", False):
              parts = allocate(slot_bytes)

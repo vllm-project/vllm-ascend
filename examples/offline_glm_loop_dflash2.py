@@ -16,7 +16,7 @@ from pathlib import Path
 def generate(args, draft):
     from vllm import LLM, SamplingParams
 
-    spec = {"method": "dflash", "model": draft, "num_speculative_tokens": 7} if draft else None
+    spec = {"method": args.method, "model": draft, "num_speculative_tokens": args.tokens} if draft else None
     llm = LLM(
         model=args.target,
         dtype="bfloat16",
@@ -36,7 +36,7 @@ def generate(args, draft):
             count = sum(m.value for m in metrics if m.name == f"vllm:spec_decode_{name}")
             print(f"{name} = {count}")
             if count <= 0:
-                raise RuntimeError(f"No {name} recorded for DFlash2")
+                raise RuntimeError(f"No {name} recorded for {args.method}")
     sequences = [list(output.outputs[0].token_ids) for output in outputs]
     if len(sequences) != 2 or not all(sequences):
         raise RuntimeError("Expected two non-empty generations")
@@ -47,9 +47,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
     parser.add_argument("--draft", required=True)
+    parser.add_argument("--method", choices=("dflash", "dspark"), default="dflash")
+    parser.add_argument("--tokens", type=int, help="Draft proposals per step (DFlash2 default 7)")
     parser.add_argument("--tp", type=int, required=True)
     parser.add_argument("--baseline-output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.tokens is None and args.method == "dflash":
+        args.tokens = 7
+    if not args.tokens or args.tokens < 1:
+        parser.error("Supply a positive --tokens count matching the draft")
     if args.baseline_output:
         args.baseline_output.write_text(json.dumps(generate(args, None)), encoding="utf-8")
         return
@@ -59,7 +65,7 @@ def main():
         subprocess.run([sys.executable, __file__, *sys.argv[1:], "--baseline-output", str(baseline)], check=True)
         expected = json.loads(baseline.read_text(encoding="utf-8"))
     if generate(args, args.draft) != expected:
-        raise RuntimeError("Greedy generated token IDs differ with DFlash2 enabled")
+        raise RuntimeError("Greedy generated token IDs differ with speculation enabled")
     print("GLM Loop greedy parity passed")
 
 

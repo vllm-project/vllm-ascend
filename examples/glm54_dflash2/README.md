@@ -1,4 +1,4 @@
-# GLM-5.4 DFlash2 image integration (experimental)
+# GLM-5.4 DFlash2 and DSpark image integration (experimental)
 
 This example needs the GLM-5.4 model shipped in the [Ascend deployment image](../../docs/source/tutorials/models/GLM5.4.md).
 The public source tree currently lacks that target. Keep the image's vLLM and Ascend installation.
@@ -25,9 +25,15 @@ git apply /pr/examples/glm54_dflash2/target.patch
 The model still uses its original target, indexers, loop windows, quantization and gates.
 DFlash2 requests coda boundaries 82, 88, 94, 100 and 106. The first is the committed second
 cycle output. The last is the residual before the final RMSNorm. The draft owns separate
-dense K/V pages. No auxiliary request takes the original forward path.
+dense K/V pages. Plain decoding and MTP retain the original forward path.
 
-## Run the comparison
+The plugin uses the shared GLM Loop draft validator when installed. The
+image's pinned vLLM lacks that module, so a local validator supports the
+same boundary conventions. The image owns its decoder and captures residuals
+locally. Each new loop cycle sees the previous gate's committed output.
+The compatibility patch applies only to this decoder.
+
+## Run the DFlash2 comparison
 
 Use the matched OPD-MXFP8 verifier and the complete Inferact GLM-5.4 DFlash2 draft.
 The candidate selector requires an unquantized LM head. Start with local eager execution,
@@ -52,3 +58,12 @@ nonempty outputs. After it exits, the speculative run requests seven proposals p
 and checks for nonzero draft and accepted token counts and exact greedy token equality.
 This is a smoke test. Verify the baseline independently against a reference model before
 interpreting parity as evidence of model accuracy.
+
+## Qwen3 DSpark
+
+Supply a separate `Qwen3DSparkModel` trained for the same GLM-5.4 verifier.
+Set `--method dspark --tokens N` on the comparison script, using the positive
+proposal count from that draft. Choose a TP size compatible with both models.
+The preparation tool above only handles DFlash2. DSpark uses the draft's own
+layer list and can request features before, inside and after the repeated block.
+No matching DSpark checkpoint has been tested.

@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import runpy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from examples.glm54_dflash2.prepare_draft import prepare
-from vllm_ascend.models.glm54_dflash2 import forward_dflash2_coda, validate_dflash2
+from vllm_ascend.models.glm54_dflash2 import ImageAuxCapture, validate_ascend_draft
 
 BOUNDARIES = (82, 88, 94, 100, 106)
 LAYOUT = SimpleNamespace(coda_start=82, effective_layers=106)
@@ -37,21 +38,21 @@ def config():
 
 def test_config():
     cfg = config()
-    validate_dflash2(cfg, LAYOUT)
+    validate_ascend_draft(cfg, LAYOUT)
     cfg.speculative_config.draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids = None
-    validate_dflash2(cfg, LAYOUT)
+    validate_ascend_draft(cfg, LAYOUT)
     cfg.speculative_config = SimpleNamespace(method="mtp")
-    validate_dflash2(cfg, LAYOUT)
+    validate_ascend_draft(cfg, LAYOUT)
     cfg.speculative_config = None
-    validate_dflash2(cfg, LAYOUT)
+    validate_ascend_draft(cfg, LAYOUT)
 
 
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("architectures", ["DFlashDraftModel"], "DFlash2 draft"),
+        ("architectures", ["DFlashDraftModel"], "matching draft"),
         ("hidden_size", 4096, "width"),
-        ("eagle_aux_hidden_state_layer_ids", [81, 88], "boundaries in"),
+        ("eagle_aux_hidden_state_layer_ids", [-1, 88], "boundaries in"),
         ("eagle_aux_hidden_state_layer_ids", [82, 107], "boundaries in"),
         ("eagle_aux_hidden_state_layer_ids", [82, 82], "strictly increasing"),
         ("eagle_aux_hidden_state_layer_ids", [106, 82], "strictly increasing"),
@@ -61,9 +62,12 @@ def test_config():
 )
 def test_incompatible_draft(field, value, message):
     cfg = config()
-    setattr(cfg.speculative_config.draft_model_config.hf_config, field, value)
+    draft = cfg.speculative_config.draft_model_config.hf_config
+    if field == "eagle_aux_hidden_state_layer_ids" and message != "disagree":
+        draft.dflash_config = {}
+    setattr(draft, field, value)
     with pytest.raises(ValueError, match=message):
-        validate_dflash2(cfg, LAYOUT)
+        validate_ascend_draft(cfg, LAYOUT)
 
 
 @pytest.mark.parametrize("tp", [8, 16])
@@ -71,18 +75,33 @@ def test_incompatible_target_tp(tp):
     cfg = config()
     cfg.parallel_config.tensor_parallel_size = tp
     with pytest.raises(ValueError, match="12 KV"):
-        validate_dflash2(cfg, LAYOUT)
+        validate_ascend_draft(cfg, LAYOUT)
+
+
+@pytest.mark.parametrize("key", ["target_layer_ids", "dspark_target_layer_ids"])
+def test_dspark_layer_ids(key):
+    cfg = config()
+    cfg.speculative_config.method = "dspark"
+    draft = cfg.speculative_config.draft_model_config.hf_config
+    draft.architectures = ["Qwen3DSparkModel"]
+    draft.dflash_config = {}
+    draft.eagle_aux_hidden_state_layer_ids = None
+    setattr(draft, key, [0, 25, 53, 81, 105])
+    validate_ascend_draft(cfg, LAYOUT)
+    cfg.speculative_config.method = "dflash"
+    with pytest.raises(ValueError, match="matching draft"):
+        validate_ascend_draft(cfg, LAYOUT)
 
 
 def test_local_eager_only():
     cfg = config()
     cfg.kv_transfer_config = object()
     with pytest.raises(ValueError, match="local cache"):
-        validate_dflash2(cfg, LAYOUT)
+        validate_ascend_draft(cfg, LAYOUT)
     cfg.kv_transfer_config = None
     cfg.parallel_config.decode_context_parallel_size = 2
     with pytest.raises(ValueError, match="PP=PCP=DCP"):
-        validate_dflash2(cfg, LAYOUT)
+        validate_ascend_draft(cfg, LAYOUT)
 
 
 class Decoder:
@@ -116,12 +135,36 @@ class Decoder:
         return -residual, residual
 
 
+def test_dspark_uses_committed_cycle_inputs():
+    decoder = Decoder((1, 26, 54, 82, 106), False)
+    capture = ImageAuxCapture(decoder)
+    positions = torch.arange(2)
+    stream = torch.ones(2, 4)
+    for start, end in ((0, 26), (26, 54), (54, 82), (82, 106)):
+        hidden, residual = capture.run(positions, stream.clone(), None, start, end)
+        candidate = decoder._finish_region(hidden, residual, 2)
+        stream = (stream + candidate) / 2 if start in (26, 54) else candidate
+    capture.capture(hidden, residual, 2)
+    first = 1 + sum(range(26))
+    second = first + sum(range(26, 54)) / 2
+    coda = second + sum(range(54, 82)) / 2
+    assert decoder.calls == list(range(106))
+    expected = [1, first, second, coda, coda + sum(range(82, 106))]
+    for state, value in zip(capture.states, expected, strict=True):
+        torch.testing.assert_close(state, torch.full_like(stream, value))
+
+
 @pytest.mark.parametrize("ids", [BOUNDARIES, (88, 100), (106,), (82,)])
 @pytest.mark.parametrize("sharded", [False, True])
 def test_capture_and_unchanged_output(ids, sharded):
     decoder = Decoder(ids, sharded)
     stream = torch.full((2, 4), 53.0)
-    output, aux = forward_dflash2_coda(decoder, torch.arange(2), stream)
+    capture = ImageAuxCapture(decoder)
+    hidden, residual = capture.run(torch.arange(2), stream, None, 82, 106)
+    if 106 in ids:
+        capture.capture(hidden, residual, 2)
+    output = decoder._finish_region(decoder.norm(hidden, residual)[0], None, 2)
+    aux = capture.states
     assert decoder.calls == list(range(82, 106))
     assert len(aux) == len(ids)
     for state, boundary in zip(aux, ids):
@@ -131,6 +174,8 @@ def test_capture_and_unchanged_output(ids, sharded):
 
 @pytest.mark.parametrize(("tp", "expanded"), [(8, 24), (16, 48)])
 def test_replicated_kv_preserves_grouped_attention(tmp_path, tp, expanded):
+    script = Path(__file__).resolve().parents[3] / "examples/glm54_dflash2/prepare_draft.py"
+    prepare = runpy.run_path(str(script))["prepare"]
     text = dict(num_attention_heads=96, num_key_value_heads=12, head_dim=4, num_hidden_layers=1)
     raw = dict(architectures=["DFlash2DraftModel"], transformer_layer_config=text)
     (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
