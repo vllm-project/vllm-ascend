@@ -677,6 +677,8 @@ class RecomputeScheduler(Scheduler):
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, block_aligned_local
                         )
+                        if not vllm_version_is("0.35.0") and request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because

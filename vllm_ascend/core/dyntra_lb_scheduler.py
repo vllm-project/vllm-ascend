@@ -187,6 +187,8 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 request,
                 num_new_local_computed_tokens,
             )
+            if not vllm_version_is("0.35.0") and request.skip_reading_external_kv:
+                continue
             if ext_tokens is None:
                 kv_not_ready_req_ids.add(request.request_id)
                 continue
@@ -194,13 +196,6 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 continue
 
             num_recyclable_hit_blocks = 0
-            if not vllm_version_is("0.35.0"):
-                num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(  # type: ignore[attr-defined]
-                    new_computed_blocks
-                )
-            reserved_blocks = self._inflight_prefill_reserved_blocks()
-            if not vllm_version_is("0.35.0"):
-                reserved_blocks += num_recyclable_hit_blocks
             allocate_kwargs: dict[str, Any] = {
                 "num_new_computed_tokens": num_new_local_computed_tokens,
                 "new_computed_blocks": new_computed_blocks,
@@ -208,11 +203,15 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 "num_external_computed_tokens": ext_tokens,
                 "delay_cache_blocks": True,
                 "full_sequence_must_fit": self.scheduler_reserve_full_isl,
-                "reserved_blocks": reserved_blocks,
-                "has_scheduled_reqs": bool(self.running),
             }
             if not vllm_version_is("0.35.0"):
+                num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(  # type: ignore[attr-defined]
+                    new_computed_blocks
+                )
+                reserved_blocks = self._inflight_prefill_reserved_blocks() + num_recyclable_hit_blocks
                 allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_async
+                allocate_kwargs["reserved_blocks"] = reserved_blocks
+                allocate_kwargs["has_scheduled_reqs"] = bool(self.running)
                 allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
             new_blocks = self.kv_cache_manager.allocate_slots(request, 0, **allocate_kwargs)
             if new_blocks is None:
@@ -902,6 +901,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, block_aligned_local
                         )
+                        if not vllm_version_is("0.35.0") and request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
