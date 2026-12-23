@@ -14,7 +14,7 @@
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
+`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** on A3 series and 950DT&950PR products for Prefill-Decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
 
 ## 2 Supported Features
 
@@ -26,14 +26,14 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the fea
 
 ### 3.1 Model Weight
 
-Download the checkpoint from ModelScope for the hardware shown below. A3 and 950PR&950DT products checkpoints use different quantization formats; do not interchange them. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
+Download the checkpoint from ModelScope for the hardware shown below. Checkpoints for A3 series and 950DT&950PR products use different quantization formats. Use the checkpoint for your hardware. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
 
 |  Weight Version          | Hardware Requirements                                             | Download Links |
 |--------------------------|-------------------------------------------------------------------|----------------|
 |  `GLM-5.2-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8) |
 |  `GLM-5.2-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-W8A8C8-mxfp8) |
 |  `GLM-5.3-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) |
-|  `GLM-5.3-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) |
+|  `GLM-5.3-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment. For [PD](#513-prefill-decode-disaggregation), use 950DT&950PR products. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) |
 |  `GLM-5.3-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w4a4c8-mxfp4) |
 |  `GLM-5.2-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a4c8-mxfp4) |
 
@@ -69,9 +69,12 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
-For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
+For PD deployment on 950DT&950PR products, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
 
-=== "950DT products"
+=== "950DT&950PR products"
+
+    For GLM-5.3, use the same container command and PD scripts on both products.
+    The single-node and multi-node colocated examples cover 950DT only.
 
     Start the Docker container on each node.
 
@@ -182,7 +185,7 @@ All serving examples below explicitly use Model Runner V2 with
 
 <a id="glm-950-preparation"></a>
 
-**950DT products Preparation**
+**Preparation for 950DT&950PR products**
 
 Each node exposes eight devices. Install `fastokens` before enabling
 `VLLM_USE_FASTOKENS=1`.
@@ -881,13 +884,13 @@ hardware tabs combine Mooncake P-to-D transfer with an AscendStore
 connector backed by MemCache. Follow each tab's connector version,
 layerwise setting and topology.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    ##### 950DT products {: #glm52-53-5-1-3-950dt }
+    ##### 950DT&950PR products {: #glm52-53-5-1-3-950dt }
 
     ###### Topology and Prerequisites
 
-    See [950DT preparation](#glm-950-preparation) for checkpoint, environment and PP-node settings.
+    See [preparation for 950DT&950PR products](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
     This GLM-5.3 2P1D service layout has two independent Prefill instances and one Decode group. Each Prefill instance uses PP2/TP1/PCP8 across two eight-device nodes: P0/P1 form the first instance, and P2/P3 form the second. P0 and P2 expose the two Prefill API endpoints; P1 and P3 run headless. Decode uses DP16/TP1 across D0/D1, with eight local ranks per node (global ranks 0-15). Both roles declare DP16/TP1 in MooncakeConnectorV2. Prefill uses one MTP token; Decode uses five MTP tokens, a 360-token batch budget, and at most 60 sequences per rank.
 
@@ -933,7 +936,7 @@ layerwise setting and topology.
             if args.dp_rank_start < 0 or args.dp_rank_start + args.dp_size_local > args.dp_size:
                 parser.error("Local ranks must be within the global DP group")
             if args.dp_size_local * args.tp_size > 8:
-                parser.error("This 950DT configuration exposes eight devices per node")
+                parser.error("PD on 950DT&950PR products requires eight visible devices per node")
             processes = []
             for local_rank in range(args.dp_size_local):
                 process = multiprocessing.Process(target=run_command, args=(args, local_rank))
@@ -1684,9 +1687,9 @@ layerwise setting and topology.
     reuse. Validate long-context capacity and accuracy on the exact model/build
     before increasing concurrency. No new measured results accompany these scripts.
 
-    **Key Parameter Descriptions — 950DT products**
+    **Key Parameter Descriptions — 950DT&950PR products**
 
-    The following settings apply only to this 950DT products tab; use the
+    The following settings apply only to this 950DT&950PR products tab; use the
     topology and scripts in the other tabs for A3 or A2 series.
 
     - `--pipeline-parallel-size 2`, `--tensor-parallel-size 1`, and
@@ -2788,13 +2791,13 @@ hardware tab; apply only the settings for the selected platform.
 
 Select the tab that matches the deployment hardware and its Prefill topology.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    ##### 950DT products {: #glm52-53-5-1-4-950dt }
+    ##### 950DT&950PR products {: #glm52-53-5-1-4-950dt }
 
     ###### Topology and Prerequisites
 
-    See [950DT preparation](#glm-950-preparation) for checkpoint, environment and PP-node settings.
+    See [preparation for 950DT&950PR products](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
     This GLM-5.3 W8A8C8 MXFP8 example uses PP2/TP1/PCP8 on P0/P1
     and DP16/TP1 Decode on D0/D1. Only P0 serves Prefill requests.
@@ -2880,7 +2883,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
 
-        Use the [950DT DP launcher](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
+        Use the [DP launcher for 950DT&950PR products](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
 
     2. prepare the script `run_dp_template.sh` on each node.
 
@@ -3506,9 +3509,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
         --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
     ```
 
-    **Key Parameter Descriptions — 950DT products**
+    **Key Parameter Descriptions — 950DT&950PR products**
 
-    The following settings apply only to this 950DT products tab; use the
+    The following settings apply only to this 950DT&950PR products tab; use the
     topology and scripts in the other tabs for A3 or A2 series.
 
     - Prefill uses PP2/TP1/PCP8 across two nodes with partition `42,36`.
@@ -4626,16 +4629,16 @@ hardware tab; apply only the settings for the selected platform.
 
 Select the tab that matches your deployment hardware.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 950DT products {: #glm52-53-5-2-950dt }
+    #### 950DT&950PR products {: #glm52-53-5-2-950dt }
 
     Use DP2/TP8/DCP8 for ordinary PD or [DP16/TP1 with HiSparse](#glm53-950-1m-pool)
     for pooled PD. Use a fresh shell for each deployment.
 
     ##### 1M PD without pooling
 
-    See [950DT preparation](#glm-950-preparation) for checkpoint, environment and PP-node settings.
+    See [preparation for 950DT&950PR products](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
     This GLM-5.3 FP8 example uses one PP2/TP1/PCP8 Prefill instance across
     P0/P1 and a DP2/TP8/DCP8 Decode group across D0/D1. Prefill enables KVPP;
@@ -4647,7 +4650,7 @@ Select the tab that matches your deployment hardware.
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
 
-        Use the [950DT DP launcher](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
+        Use the [DP launcher for 950DT&950PR products](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
 
     2. prepare the script `run_dp_template.sh` on each node.
 
@@ -5202,7 +5205,7 @@ Select the tab that matches your deployment hardware.
         --decode "${D0_IP}:8000;${D1_IP}:8000"
     ```
 
-    **Key Parameter Descriptions — 950DT products**
+    **Key Parameter Descriptions — 950DT&950PR products**
 
     - Prefill uses PP2/TP1/PCP8 across P0/P1, with partition `42,36`.
       P0 is the PP master and serves the Prefill API. P1 runs with `--headless`.
@@ -5232,13 +5235,13 @@ Select the tab that matches your deployment hardware.
     Both roles use 128-token blocks and layerwise Mooncake transfer over
     MemFabric. On Decode, keep `HiSparseConnector` before `MooncakeConnectorV2`.
     Set `MODEL_PATH`, `LOCAL_IP` and `NIC_NAME` as in
-    [950DT preparation](#glm-950-preparation).
+    [preparation for 950DT&950PR products](#glm-950-preparation).
 
     ###### Prepare the Scripts
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
 
-        Use the [950DT DP launcher](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
+        Use the [DP launcher for 950DT&950PR products](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
 
     2. prepare the script `run_dp_template.sh` on each node.
 
@@ -6658,7 +6661,7 @@ Select the tab that matches your deployment hardware.
 
 ## 6 Functional Verification {: #6-functional-verification }
 
-Use the served model name configured in the selected script. The GLM-5.3 A3 ordinary PD, pooled PD and 1M examples use `glm5`; replace `glm` with `glm5` in the requests below for those examples. For colocated deployment, use the API-facing node and its configured HTTP port. For PD deployment, use the proxy host and the port in the selected example. The A2 ordinary, pooled and 1M PD examples use proxy port `1999`. The A3 and 950DT examples use proxy port `8000`.
+Use the served model name configured in the selected script. The GLM-5.3 A3 ordinary PD, pooled PD and 1M examples use `glm5`; replace `glm` with `glm5` in the requests below for those examples. For colocated deployment, use the API-facing node and its configured HTTP port. For PD deployment, use the proxy host and the port in the selected example. The A2 ordinary, pooled and 1M PD examples use proxy port `1999`. The PD examples for A3 series and 950DT&950PR products use proxy port `8000`.
 
 ```shell
 # Replace with the API server URL, or http://<proxy_ip>:<proxy_port> for PD.
@@ -6762,7 +6765,7 @@ Sections 5.1 and 5.2. Global DP includes all nodes within one DP group;
 independent instances are listed per instance. Local DP is the number of
 ranks on one node. Scheduler limits are per engine.
 
-For 950DT ordinary PD, the two independent PP2/TP1/PCP8 Prefill instances use
+For ordinary PD on 950DT&950PR products, the two independent PP2/TP1/PCP8 Prefill instances use
 four Prefill nodes in total (P0/P1 and P2/P3). The Prefill row below gives
 DP1 and scheduler limits per instance; it does not combine them into a DP2
 group. The single DP16/TP1 Decode group spans D0/D1. Pooling and 1M rows
@@ -6778,14 +6781,14 @@ scheduler limits; do not apply the multi-node rows to those examples.
 | Scenario | Hardware | Role | TP | PCP | Global DP | Local DP | PP | DCP | Max Num Seqs | Max Num Batched Tokens | Max Model Len | Speculative Tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Colocated | 950DT | Shared | 8 | 1 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 5 |
-| Ordinary PD | 950DT | Prefill (2 instances) | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
-| Ordinary PD | 950DT | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
-| Pooled PD | 950DT | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
-| Pooled PD | 950DT | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
-| 1M PD | 950DT | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
-| 1M PD | 950DT | Decode | 8 | 1 | 2 | 1 | 1 | 8 | 40 | 240 | 1048576 | 5 |
-| 1M pooled PD | 950DT | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
-| 1M pooled PD | 950DT | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 40 | 240 | 1048576 | 5 |
+| Ordinary PD | 950DT&950PR products | Prefill (2 instances) | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
+| Ordinary PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
+| Pooled PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
+| Pooled PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
+| 1M PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
+| 1M PD | 950DT&950PR products | Decode | 8 | 1 | 2 | 1 | 1 | 8 | 40 | 240 | 1048576 | 5 |
+| 1M pooled PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
+| 1M pooled PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 40 | 240 | 1048576 | 5 |
 | Colocated | A3 | Shared | 4 | 1 | 8 | 4 | 1 | 1 | 6 | 4096 | 202752 | 3 |
 | Ordinary PD | A3 | Prefill | 1 | 16 | 1 | 1 | 2 | 1 | 64 | 16384 | 135000 | 1 |
 | Pooled PD | A3 | Prefill | 1 | 16 | 1 | 1 | 2 | 1 | 64 | 16384 | 135000 | 1 |
@@ -6840,7 +6843,7 @@ It does not support context parallelism (DCP/PCP), so it must not be
 enabled in the DCP-enabled 1M reference deployment in [Section 5.2](#52-1m-context-configuration).
 In PD deployments, use the same KV cache format on Prefill and Decode.
 Revalidate capacity and accuracy after changing the format.
-This option does not apply to the 950DT products FP8 examples or GLM-5.3-Flash.
+This option does not apply to the 950DT&950PR products FP8 examples or GLM-5.3-Flash.
 
 ## 10 FAQ
 

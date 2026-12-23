@@ -14,7 +14,7 @@
 
 This document shows the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node deployment, Prefill-Decode (PD) disaggregated deployment, multi-node deployment, and accuracy and performance evaluation.
 
-`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation and KV cache pooling.
+`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** on A3 series and 950DT&950PR products for Prefill-Decode (PD) disaggregation and KV cache pooling.
 
 Section 4 lists the vLLM Ascend `{{ vllm_ascend_version }}` images for each platform.
 
@@ -37,7 +37,7 @@ for details.
 
 All deployment examples on this page use Model Runner V2 with
 `VLLM_USE_V2_MODEL_RUNNER=1`. A3 PD deployments use TP1/PCP16 on Prefill.
-The 950DT and A2 PD deployments use TP1/PCP8 on Prefill. Decode uses PCP1.
+PD deployments on 950DT&950PR products and A2 series use TP1/PCP8 on Prefill. Decode uses PCP1.
 
 The [A3 series PD example](#glm53-flash-5-3-a3) uses Prefill Context
 Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
@@ -84,11 +84,11 @@ configuration switch is needed.
 
 ### 3.1 Model Weight
 
-Download the checkpoint from ModelScope for the hardware shown below. A3 and 950DT products checkpoints use different quantization formats; do not interchange them. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
+Download the checkpoint from ModelScope for the hardware shown below. Checkpoints for A3 series and 950DT&950PR products use different quantization formats. Use the checkpoint for your hardware. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
 
 | Checkpoint | Hardware | Deployment | Download | Notes |
 | --- | --- | --- | --- | --- |
-| `GLM-5.3-Flash-w8a8-mxfp8` | 950DT products (96GB × 8 per node) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache; no separate C8 checkpoint is required. |
+| `GLM-5.3-Flash-w8a8-mxfp8` | 950DT&950PR products (96GB × 8 per node) | 1 node for colocated deployment on 950DT only. 2 nodes for PD on either product. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache; no separate C8 checkpoint is required. |
 | `GLM-5.3-Flash-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype int8` in the serving command to enable INT8 KV cache; no separate C8 checkpoint is required. |
 | `GLM-5.3-Flash-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | / |
 
@@ -129,7 +129,10 @@ NPUs using the [Ascend device-occupancy troubleshooting procedure](https://www.h
 Coordinate with their owners before stopping them; an empty compute-process
 list alone does not establish that a container has released its devices.
 
-=== "950DT products"
+=== "950DT&950PR products"
+
+    Use the same container command and PD scripts on both products.
+    The single-node example covers 950DT only.
 
     Start the Docker container on each node.
 
@@ -472,7 +475,7 @@ After starting all nodes of the selected deployment, open another terminal and r
 
 Before starting any role script, verify [Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect), select the matching host IP and interface on every node, and allow the DP RPC, API, HCCL socket, Mooncake handshake/control, and transfer-engine ports through the firewall. Use the port settings in the selected hardware tab; allowing only the proxy port is insufficient. Physical node count and the number of DP engines are different: follow each tab's topology and endpoint mapping.
 
-The 950DT products, A3 series and A2 series deployments use the same `launch_online_dp.py` script to
+PD deployments on 950DT&950PR products, A3 series and A2 series use the same `launch_online_dp.py` script to
 start one vLLM process per local DP rank. Save it on every Prefill and Decode
 node before following the platform-specific instructions below. Save the
 code block below as `launch_online_dp.py` in the same working directory as the
@@ -578,9 +581,9 @@ script. These options enable external DP load balancing, which requires DP>1.
 Keep each option on its own line so other arguments are preserved when filtering.
 For DP>1, the launcher executes the role script without filtering.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 950DT products {: #glm53-flash-5-3-950dt }
+    #### 950DT&950PR products {: #glm53-flash-5-3-950dt }
 
     ##### Topology and Prerequisites
 
@@ -1467,9 +1470,9 @@ PD topology in [PD Disaggregated Deployment](#53-1p1d-pd-disaggregated-deploymen
 For backend installation, hardware dependencies, memory sizing, eviction,
 and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md).
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 950DT products {: #glm53-flash-5-4-950dt }
+    #### 950DT&950PR products {: #glm53-flash-5-4-950dt }
 
     Reuse the Prefill TP1/PCP8/DP1 and Decode TP1/PCP1/DP8 topology,
     launcher and proxy from [Section 5.3](#glm53-flash-5-3-950dt).
@@ -2283,8 +2286,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
 ## 6 Functional Verification {: #6-functional-verification }
 
-Once the selected deployment is ready, query its service endpoint. For the
-950DT products PD deployment, use the separate proxy host and port `8000`.
+Once the selected deployment is ready, query its service endpoint. For PD on
+950DT&950PR products, use the separate proxy host and port `8000`.
 For the A3 series/A2 PD deployment, use the Prefill node IP and proxy
 port `8081`. For the A2 KV Cache Pool deployment, use the configured
 proxy host and port `28000`. For a
@@ -2375,9 +2378,9 @@ and role-specific settings when reproducing the deployment.
 ### 9.2 Tuning Guidelines {: #92-workload-specific-settings }
 
 The settings below refer to the [A3 series PD example](#glm53-flash-5-3-a3).
-Use the role-specific values in the 950DT products example when deploying on that hardware.
+For 950DT&950PR products, use the role-specific values in the [PD example](#glm53-flash-5-3-950dt).
 
-A3 W8A8/INT8 and 950DT MXFP8/FP8 use different execution and memory
+W8A8/INT8 on A3 series and MXFP8/FP8 on 950DT&950PR products use different execution and memory
 layouts, so do not copy all optimization switches between them. For supported
 options and constraints, see [Additional Configuration](../../user_guide/configuration/additional_config.md),
 [Context Parallelism](../../user_guide/feature_guide/context_parallel.md) and
