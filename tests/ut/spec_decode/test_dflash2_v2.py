@@ -51,6 +51,49 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
 
+@pytest.mark.parametrize(
+    ("model_type", "tokens", "graph_tokens", "staging", "expected_rows"),
+    [
+        ("glm_loop_text", 8, 0, False, [8]),
+        ("glm_loop_text", 19, 0, False, [8, 8, 3]),
+        ("glm_loop_text", 19, 4, True, [8, 7]),
+        ("glm_loop_text", 19, 4, False, [8, 8, 3]),
+        ("glm_loop_text", 19, 24, True, []),
+        ("glm_moe_dsa", 19, 0, False, [19]),
+    ],
+)
+def test_glm_loop_dflash2_context_projection(model_type, tokens, graph_tokens, staging, expected_rows):
+    spec = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    spec._GLM_LOOP_CHUNK_TOKENS = 8
+    spec.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
+    )
+    spec.dtype = torch.bfloat16
+    spec.hidden_states = torch.full((tokens + 1, 4), -1, dtype=spec.dtype)
+    spec._aux_staging = torch.full((graph_tokens, 20), -1, dtype=spec.dtype) if staging else None
+    rows = []
+    weight = torch.arange(80, dtype=torch.float32).reshape(20, 4)
+
+    def project(features):
+        rows.append(features.shape[0])
+        return (features.float() @ weight).to(spec.dtype)
+
+    spec.model = SimpleNamespace(combine_hidden_states=project)
+    # Five ordered captures, including the final boundary of the unrolled model.
+    aux = [torch.arange(tokens * 4, dtype=spec.dtype).reshape(tokens, 4) + i for i in range(5)]
+    spec._store_hidden_states(tokens, aux[-1], aux, graph_tokens)
+
+    features = torch.cat(aux, dim=-1)
+    start = min(tokens, graph_tokens) if staging else 0
+    expected = torch.full_like(spec.hidden_states, -1)
+    expected[start:tokens] = (features[start:].float() @ weight).to(spec.dtype)
+    torch.testing.assert_close(spec.hidden_states, expected, rtol=0, atol=0)
+    assert rows == expected_rows
+    if staging:
+        torch.testing.assert_close(spec._aux_staging[:start], features[:start])
+        assert torch.all(spec._aux_staging[start:] == -1)
+
+
 def _loader_config(**fields):
     return make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
 
