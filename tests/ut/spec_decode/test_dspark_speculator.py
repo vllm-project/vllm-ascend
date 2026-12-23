@@ -35,17 +35,8 @@ def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
 
 def _target() -> SimpleNamespace:
     return SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=object()),
+        model=SimpleNamespace(embed_tokens=object(), dspark_aux_capture_materialized=False),
         lm_head=object(),
-        set_dspark_aux_capture_materialized=MagicMock(),
-    )
-
-
-def _gqa_config() -> SimpleNamespace:
-    return SimpleNamespace(
-        architectures=["Qwen3DSparkModel"],
-        model_type="qwen3",
-        dspark_aux_hidden_state_format="materialized",
     )
 
 
@@ -60,13 +51,6 @@ def _vllm_config(*, quarot: bool) -> SimpleNamespace:
         model_config=SimpleNamespace(model="/target"),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
-
-
-def _draft():
-    draft = AscendQwen3DSparkForCausalLM.__new__(AscendQwen3DSparkForCausalLM)
-    torch.nn.Module.__init__(draft)
-    draft.config = _gqa_config()
-    return draft
 
 
 @pytest.mark.parametrize("architecture", ["Qwen3DSparkModel", "Qwen3OmniDSparkModel", "DSparkDraftModel"])
@@ -84,9 +68,8 @@ def test_registered_draft_class_declares_capabilities(architecture, monkeypatch)
         _get_transformers_backend_cls=lambda: "TransformersForCausalLM",
     )
     draft_cls = get_model_cls(config)
-    if architecture == "DSparkDraftModel":
-        assert not hasattr(draft_cls, "configure_target_aux_hidden_capture")
-    else:
+    assert not hasattr(draft_cls, "configure_target_aux_hidden_capture")
+    if architecture != "DSparkDraftModel":
         assert draft_cls is AscendQwen3DSparkForCausalLM
 
 
@@ -100,57 +83,8 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
 
     monkeypatch.setattr(DSparkSpeculator, "load_draft_model", load)
     assert _spec(_vllm_config(quarot=True), config).load_draft_model(target, set()) is draft
-    target.set_dspark_aux_capture_materialized.assert_not_called()
+    assert target.model.dspark_aux_capture_materialized is False
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
-
-
-def test_qwen3_class_selects_materialized_target_capture():
-    target = _target()
-    _draft().configure_target_aux_hidden_capture(target)
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-def test_undeclared_format_uses_materialized_capture():
-    target = _target()
-    draft = _draft()
-    del draft.config.dspark_aux_hidden_state_format
-    draft.configure_target_aux_hidden_capture(target)
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-def test_wrapped_target_capture():
-    target = _target()
-    _draft().configure_target_aux_hidden_capture(SimpleNamespace(get_language_model=lambda: target))
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_missing_target_setter_preserves_native_behavior(wrapped):
-    target = SimpleNamespace()
-    model = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
-    _draft().configure_target_aux_hidden_capture(model)
-    assert vars(target) == {}
-
-
-def test_configures_capture_after_loading_draft(monkeypatch):
-    events = []
-    target = _target()
-    target.set_dspark_aux_capture_materialized = lambda enabled: events.append(("capture", enabled))
-    draft = _draft()
-    draft.post_process = MagicMock()
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.spec_decode.dspark.speculator.set_current_vllm_config", lambda _: nullcontext()
-    )
-
-    def _load(self, target_model, target_attn_layer_names):
-        events.append(("load", None))
-        return draft
-
-    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", _load)
-    spec = _spec(_vllm_config(quarot=False), _gqa_config())
-
-    assert spec.load_draft_model(target, set()) is draft
-    assert events == [("load", None), ("capture", True)]
 
 
 def test_process_weight_preserves_the_unrotated_projection():
@@ -207,9 +141,7 @@ def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
     spec.model = SimpleNamespace(get_draft_kv_cache_layer_names=lambda: ("draft.0", "draft.1"))
     spec.draft_kv_cache_group_ids = group_ids
     spec._layer_group_idx = layer_map
-    spec.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=size)) for size in (64, 128)]
-    )
+    spec.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=size) for size in (64, 128)])
     spec.attn_architecture, spec.use_dcp = "MLA", False
     spec.device = torch.device("cpu")
     spec.speculative_config = object()

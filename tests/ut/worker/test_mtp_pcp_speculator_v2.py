@@ -272,8 +272,8 @@ def test_dspark_preserves_shared_engram_config(eplb_worker_config, pool):
     from vllm.v1.worker.gpu.spec_decode.dspark.utils import dspark_draft_supports_eplb
 
     from vllm_ascend.ascend_config import draft_config_context, normalize_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
     from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected
-    from vllm_ascend.platform import _validate_engram_config
 
     config = eplb_worker_config
     config.model_config._architecture = "DeepseekV41ForCausalLM"
