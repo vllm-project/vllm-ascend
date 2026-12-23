@@ -101,6 +101,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "nullcontext": nullcontext,
             "lmhead_tp_enable": lambda: False,
             "is_pd_decode_recompute_scheduler_enabled": lambda _vc: False,
+            "vllm_version_is": lambda version: version == "0.35.0",
         },
     )
     runner = runner_class()
@@ -246,7 +247,7 @@ def quant_methods(monkeypatch, request):
     )
     moe_config = SimpleNamespace()
     weight_loader = object()
-    native = AscendFusedMoEMethod(scheme, moe_config)
+    native = AscendFusedMoEMethod(scheme, moe_config)  # type: ignore[arg-type]
     quant_config = SimpleNamespace(online_quantization_config=None, get_quant_method=Mock(return_value=native))
 
     def parent_init(layer, *args, **kwargs):

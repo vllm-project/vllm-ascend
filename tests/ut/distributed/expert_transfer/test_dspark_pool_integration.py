@@ -299,7 +299,7 @@ def test_lifecycle_hooks_reset_and_prepare_roles_without_a_pool_reference(has_ma
             is_prefilling_np=batch.is_prefilling_np,
             has_prefill=False,
         )
-        expert_offload.prepare_batch(runner, prepared)
+        expert_offload.prepare_batch(runner, prepared)  # type: ignore[arg-type]
         assert pool.active is (not has_manager)
         expert_offload.prepare_capture(model, batch)
         expert_offload.prepare_inputs(model, batch)
@@ -312,7 +312,7 @@ def test_lifecycle_hooks_reset_and_prepare_roles_without_a_pool_reference(has_ma
         batch.has_prefill = True
         expert_offload.prepare_inputs(model, batch)
         assert not pool.active
-    expert_offload.prepare_batch(runner, None)
+    expert_offload.prepare_batch(runner, None)  # type: ignore[arg-type]
     assert expert_offload.get_manager(model) is (manager if has_manager else None)
 
 
@@ -350,6 +350,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             # This isolated runner owns no delayed-D2H buffers.
             "d2h_retire": lambda *args: None,
+            "vllm_version_is": lambda version: version == "0.35.0",
         },
     )
     runner = runner_class()
