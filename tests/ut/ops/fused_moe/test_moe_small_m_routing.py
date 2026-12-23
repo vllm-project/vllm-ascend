@@ -166,6 +166,23 @@ def test_unpermute_validation_and_empty_inputs() -> None:
         p, s, pr = torch.empty(ps, dtype=BF16), torch.zeros(ix, dtype=I32), torch.empty((1, 8), dtype=pdt)
         with pytest.raises(ValueError, match=match):
             mod.small_m_moe_token_unpermute(p, s, pr)
+    # Direct-call safety: non-unit last stride, non-contiguous indices, and device mismatch must still raise.
+    with pytest.raises(ValueError, match="Unpermute input mismatch"):
+        mod.small_m_moe_token_unpermute(
+            torch.empty((8, 64), dtype=BF16)[:, ::2], torch.zeros((8,), dtype=I32), torch.empty((1, 8), dtype=BF16)
+        )
+    with pytest.raises(ValueError, match="Unpermute input mismatch"):
+        mod.small_m_moe_token_unpermute(
+            torch.empty((8, 64), dtype=BF16), torch.zeros((16,), dtype=I32)[::2], torch.empty((1, 8), dtype=BF16)
+        )
+    with pytest.raises(ValueError, match="Unpermute input mismatch"):
+        mod.small_m_moe_token_unpermute(_fake((8, 64), dev=0), _fake((8,), I32, dev=1), _fake((1, 8), dev=0))
+    with pytest.raises(ValueError, match="Unsupported routing tensor layout/dtype/device"):
+        mod.small_m_moe_init_routing(_fake((2, 64), dev=0), _fake((2, 4), I32, dev=1), num_experts=8)
+    with pytest.raises(ValueError, match="Routing input mismatch"):
+        mod.small_m_moe_init_routing(
+            torch.empty((2, 64), dtype=BF16)[:, ::2], torch.zeros((2, 4), dtype=I32), num_experts=8
+        )
     ex, ei, ec, es = mod.small_m_moe_init_routing(
         torch.empty((0, 64), dtype=BF16), torch.empty((0, 4), dtype=I32), num_experts=8
     )
@@ -216,6 +233,8 @@ def test_allgather_dispatch_and_combine_guards(monkeypatch: pytest.MonkeyPatch, 
     ):
         out = d.token_dispatch(din)
     assert (mt.call_count, mn.call_count) == (int(exp_d), int(not exp_d))
+    if exp_d:
+        assert mt.call_args.kwargs["validate"] is False
     if ep_gt1:
         assert out.combine_metadata.topk_weights[:, 1::2].sum().item() == 0.0
         assert mn.call_args.kwargs["active_expert_range"] == [0, 128]
@@ -230,7 +249,9 @@ def test_allgather_dispatch_and_combine_guards(monkeypatch: pytest.MonkeyPatch, 
     ):
         comb = d.token_combine(perm, meta, bias=bias)
     assert comb is (et if exp_u else en) and (mut.call_count, mun.call_count) == (int(exp_u), int(not exp_u))
-    if not exp_u:
+    if exp_u:
+        assert mut.call_args.kwargs["validate"] is False
+    else:
         # Direct passthrough to native unpermute with zero intermediate guard tensors/ops.
         assert mun.call_args.kwargs["permuted_tokens"] is perm
         assert mun.call_args.kwargs["sorted_indices"] is idx
@@ -324,3 +345,19 @@ def test_cache_count_and_npu_device_context(monkeypatch: pytest.MonkeyPatch) -> 
     mod.small_m_moe_init_routing(_fake((2, 64), dev=1), _fake((2, 4), I32, 1), num_experts=8)
     mod.small_m_moe_token_unpermute(_fake((8, 64), dev=1), _fake((8,), I32, 1), _fake((2, 4), dev=1))
     assert len(entered) == 2 and all(d.type == "npu" and d.index == 1 for d in entered)
+
+    # Pre-validated dispatcher path (can_use_* -> validate=False) must not re-run stride/contiguity checks.
+    x, ids = _fake((2, 64), dev=0), _fake((2, 4), I32, 0)
+    assert mod.can_use_small_m_moe_init_routing(x, ids, **{**_RKW, "num_experts": 8, "num_local_experts": 8})
+    mod.small_m_moe_init_routing(x, ids, num_experts=8, validate=False)
+    assert [c.args for c in x.stride.call_args_list] == [(-1,), (0,)]
+    assert ids.is_contiguous.call_count == 1
+
+    perm, idx, probs = _fake((8, 64), dev=0), _fake((8,), I32, 0), _fake((2, 4), dev=0)
+    assert mod.can_use_small_m_moe_token_unpermute(
+        perm, idx, probs, num_experts=8, num_local_experts=8, has_lora_active=False
+    )
+    mod.small_m_moe_token_unpermute(perm, idx, probs, validate=False)
+    assert [c.args for c in perm.stride.call_args_list] == [(-1,), (0,)]
+    assert [c.args for c in probs.stride.call_args_list] == [(-1,), (0,)]
+    assert idx.is_contiguous.call_count == 1

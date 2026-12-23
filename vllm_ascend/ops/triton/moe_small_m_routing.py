@@ -399,7 +399,7 @@ def can_use_small_m_moe_init_routing(
     if not HAS_TRITON or envs.VLLM_BATCH_INVARIANT or _is_super_kernel_enabled():
         return False
     profile = get_current_hardware_profile()
-    max_tokens = profile.small_m_moe_init_routing_max_tokens
+    max_tokens = min(profile.small_m_moe_init_routing_max_tokens, SMALL_M_MAX_TOKENS)
     if (
         max_tokens <= 0
         or has_lora_active
@@ -455,7 +455,7 @@ def can_use_small_m_moe_token_unpermute(
     """Return True when TokenDispatcherWithAllGather.token_combine may use the small-M Triton kernel."""
     if not HAS_TRITON or envs.VLLM_BATCH_INVARIANT or _is_super_kernel_enabled():
         return False
-    max_tokens = get_current_hardware_profile().small_m_moe_unpermute_max_tokens
+    max_tokens = min(get_current_hardware_profile().small_m_moe_unpermute_max_tokens, SMALL_M_MAX_TOKENS)
     if max_tokens <= 0 or has_lora_active or bias is not None or num_local_experts != num_experts:
         return False
     if (
@@ -492,14 +492,17 @@ def small_m_moe_init_routing(
     *,
     num_experts: int,
     quant_mode: int = _QUANT_MODE_NONE,
+    validate: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Permute small-M tokens by expert ID and compute per-expert token counts.
 
     Matches ``torch_npu.npu_moe_init_routing_v2`` for ``EP == 1`` dispatch
     (``expert_tokens_num_type=1``, ``quant_mode in (-1, 1, 3)``), returning
     ``(expanded_x, expanded_row_idx, expert_tokens, dynamic_scale)``.
+    Pass ``validate=False`` only when inputs were just verified by
+    :func:`can_use_small_m_moe_init_routing`.
     """
-    if (
+    if validate and (
         hidden_states.ndim != 2
         or topk_ids.ndim != 2
         or topk_ids.device != hidden_states.device
@@ -516,29 +519,30 @@ def small_m_moe_init_routing(
     num_pairs = num_tokens * top_k
     quant_int8 = quant_mode == _QUANT_MODE_DYNAMIC_INT8
     quant_mxfp8 = quant_mode == _QUANT_MODE_DYNAMIC_MXFP8
-    if (
-        quant_mode not in _SUPPORTED_QUANT_MODES
-        or (quant_int8 and hidden_size > _INIT_ROUTING_BLOCK_H)
-        or (
-            quant_mxfp8
-            and (hidden_size % _MXFP8_HIDDEN_ALIGNMENT != 0 or _FP8_E4M3FN_DTYPE is None or _E8M0_DTYPE is None)
-        )
-    ):
-        raise ValueError(f"Unsupported quant_mode={quant_mode!r} for hidden_size={hidden_size}")
-    if (
-        ids_tokens != num_tokens
-        or hidden_size <= 0
-        or hidden_states.stride(-1) != 1
-        or not topk_ids.is_contiguous()
-        or not (0 < num_experts <= SMALL_M_MAX_EXPERTS)
-        or num_tokens > SMALL_M_MAX_TOKENS
-        or not (0 < top_k <= SMALL_M_MAX_TOPK)
-        or num_pairs > SMALL_M_MAX_EXPANDED_ROWS
-    ):
-        raise ValueError(
-            f"Routing input mismatch or out of bounds: hidden_states={tuple(hidden_states.shape)}, "
-            f"topk_ids={tuple(topk_ids.shape)}, num_experts={num_experts}"
-        )
+    if validate:
+        if (
+            quant_mode not in _SUPPORTED_QUANT_MODES
+            or (quant_int8 and hidden_size > _INIT_ROUTING_BLOCK_H)
+            or (
+                quant_mxfp8
+                and (hidden_size % _MXFP8_HIDDEN_ALIGNMENT != 0 or _FP8_E4M3FN_DTYPE is None or _E8M0_DTYPE is None)
+            )
+        ):
+            raise ValueError(f"Unsupported quant_mode={quant_mode!r} for hidden_size={hidden_size}")
+        if (
+            ids_tokens != num_tokens
+            or hidden_size <= 0
+            or hidden_states.stride(-1) != 1
+            or not topk_ids.is_contiguous()
+            or not (0 < num_experts <= SMALL_M_MAX_EXPERTS)
+            or num_tokens > SMALL_M_MAX_TOKENS
+            or not (0 < top_k <= SMALL_M_MAX_TOPK)
+            or num_pairs > SMALL_M_MAX_EXPANDED_ROWS
+        ):
+            raise ValueError(
+                f"Routing input mismatch or out of bounds: hidden_states={tuple(hidden_states.shape)}, "
+                f"topk_ids={tuple(topk_ids.shape)}, num_experts={num_experts}"
+            )
 
     if quant_mxfp8:
         out_dtype = _FP8_E4M3FN_DTYPE
@@ -556,15 +560,16 @@ def small_m_moe_init_routing(
 
     expanded_x = torch.empty((num_pairs, hidden_size), dtype=out_dtype, device=hidden_states.device)
     expanded_row_idx = torch.empty((num_pairs,), dtype=torch.int32, device=hidden_states.device)
-    if num_pairs == 0:
-        expert_tokens = torch.zeros((num_experts,), dtype=torch.int64, device=hidden_states.device)
-        return expanded_x, expanded_row_idx, expert_tokens, dynamic_scale
-    if hidden_states.device.type != "npu":
-        raise ValueError(
-            f"small_m_moe_init_routing requires NPU tensors for non-empty inputs, got {hidden_states.device}"
-        )
-    if not HAS_TRITON:
-        raise RuntimeError("small_m_moe_init_routing requires Triton.")
+    if validate:
+        if num_pairs == 0:
+            expert_tokens = torch.zeros((num_experts,), dtype=torch.int64, device=hidden_states.device)
+            return expanded_x, expanded_row_idx, expert_tokens, dynamic_scale
+        if hidden_states.device.type != "npu":
+            raise ValueError(
+                f"small_m_moe_init_routing requires NPU tensors for non-empty inputs, got {hidden_states.device}"
+            )
+        if not HAS_TRITON:
+            raise RuntimeError("small_m_moe_init_routing requires Triton.")
 
     expert_tokens = torch.empty((num_experts,), dtype=torch.int64, device=hidden_states.device)
     if quant_mxfp8:
@@ -612,13 +617,17 @@ def small_m_moe_token_unpermute(
     permuted_tokens: torch.Tensor,
     sorted_indices: torch.Tensor,
     probs: torch.Tensor,
+    *,
+    validate: bool = True,
 ) -> torch.Tensor:
     """Gather and weight-sum small-M expert outputs back to original token order.
 
     Matches ``torch_npu.npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs)``
     with FP32 accumulation and contiguous hidden-row DMA across AIV cores.
+    Pass ``validate=False`` only when inputs were just verified by
+    :func:`can_use_small_m_moe_token_unpermute`.
     """
-    if (
+    if validate and (
         permuted_tokens.ndim != 2
         or sorted_indices.ndim != 1
         or probs.ndim != 2
@@ -636,31 +645,33 @@ def small_m_moe_token_unpermute(
         )
     num_permuted_rows, hidden_size = permuted_tokens.shape
     num_tokens, top_k = probs.shape
-    num_pairs = num_tokens * top_k
-    if (
-        hidden_size <= 0
-        or sorted_indices.shape[0] != num_pairs
-        or permuted_tokens.stride(-1) != 1
-        or probs.stride(-1) != 1
-        or not sorted_indices.is_contiguous()
-        or num_tokens > SMALL_M_MAX_TOKENS
-        or not (0 < top_k <= SMALL_M_MAX_TOPK)
-        or num_pairs > SMALL_M_MAX_EXPANDED_ROWS
-    ):
-        raise ValueError(
-            f"Unpermute input mismatch or out of bounds: permuted={tuple(permuted_tokens.shape)}, "
-            f"sorted_indices={tuple(sorted_indices.shape)}, probs={tuple(probs.shape)}"
-        )
+    if validate:
+        num_pairs = num_tokens * top_k
+        if (
+            hidden_size <= 0
+            or sorted_indices.shape[0] != num_pairs
+            or permuted_tokens.stride(-1) != 1
+            or probs.stride(-1) != 1
+            or not sorted_indices.is_contiguous()
+            or num_tokens > SMALL_M_MAX_TOKENS
+            or not (0 < top_k <= SMALL_M_MAX_TOPK)
+            or num_pairs > SMALL_M_MAX_EXPANDED_ROWS
+        ):
+            raise ValueError(
+                f"Unpermute input mismatch or out of bounds: permuted={tuple(permuted_tokens.shape)}, "
+                f"sorted_indices={tuple(sorted_indices.shape)}, probs={tuple(probs.shape)}"
+            )
 
     output = torch.empty((num_tokens, hidden_size), dtype=permuted_tokens.dtype, device=permuted_tokens.device)
-    if num_tokens == 0:
-        return output
-    if permuted_tokens.device.type != "npu":
-        raise ValueError(
-            f"small_m_moe_token_unpermute requires NPU tensors for non-empty inputs, got {permuted_tokens.device}"
-        )
-    if not HAS_TRITON:
-        raise RuntimeError("small_m_moe_token_unpermute requires Triton.")
+    if validate:
+        if num_tokens == 0:
+            return output
+        if permuted_tokens.device.type != "npu":
+            raise ValueError(
+                f"small_m_moe_token_unpermute requires NPU tensors for non-empty inputs, got {permuted_tokens.device}"
+            )
+        if not HAS_TRITON:
+            raise RuntimeError("small_m_moe_token_unpermute requires Triton.")
 
     num_h_tiles = triton.cdiv(hidden_size, _UNPERMUTE_BLOCK_H)
     grid = (num_tokens * num_h_tiles,)

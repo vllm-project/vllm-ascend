@@ -470,6 +470,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 topk_ids,
                 num_experts=global_num_experts,
                 quant_mode=quant_mode,
+                validate=False,
             )
         else:
             sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
@@ -514,6 +515,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 hidden_states,
                 combine_metadata.expanded_row_idx,
                 probs,
+                validate=False,
             )
         else:
             final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
