@@ -204,8 +204,8 @@ def test_private_state_lookup_queries_the_restorable_boundary(backend_name, prom
         )
         with patch.object(
             scheduler,
-            "_get_block_key_layerwise_hit_tokens",
-            side_effect=lambda req, token_len, computed: token_len,
+            "_lookup_block_key_layerwise",
+            side_effect=lambda req, token_len, computed: scheduler_tests.StoreLookupResult(token_len),
             create=True,
         ) as layer_lookup:
             assert scheduler.get_num_new_matched_tokens(request, 0) == (boundary, False)

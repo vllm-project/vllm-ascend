@@ -881,7 +881,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         )
         scheduler.use_eagle = True
         scheduler.cache_transfer_granularity = 16
-        scheduler._get_layerwise_hit_tokens = MagicMock(return_value=64)
+        scheduler._lookup_layerwise = MagicMock(return_value=StoreLookupResult(64))
 
         request = self._make_lookup_request()
 
@@ -907,7 +907,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         )
         scheduler.use_eagle = True
         scheduler.cache_transfer_granularity = 16
-        scheduler._get_layerwise_hit_tokens = MagicMock(return_value=96)
+        scheduler._lookup_layerwise = MagicMock(return_value=StoreLookupResult(96))
 
         request = self._make_lookup_request(prompt_tokens=100, num_tokens=101, num_hashes=7)
 
@@ -1155,10 +1155,10 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                     get_max_cache_hit_length=lambda bound: 14911 if bound is None else min(14911, bound),
                     skip_reading_external_kv=False,
                 )
-                hit_fn_name = (
-                    "_get_layerwise_hit_tokens" if backend == "memcache" else "_get_block_key_layerwise_hit_tokens"
+                hit_fn_name = "_lookup_layerwise" if backend == "memcache" else "_lookup_block_key_layerwise"
+                probe = MagicMock(
+                    side_effect=[StoreLookupResult(13824), StoreLookupResult(13824), StoreLookupResult(0)]
                 )
-                probe = MagicMock(side_effect=[13824, 13824, 0])
                 setattr(scheduler, hit_fn_name, probe)
                 case_state = {"attempt": 0, "local": 0}
 
@@ -2670,7 +2670,7 @@ class TestKVPoolSchedulerUpdateStateAfterAllocBranches(unittest.TestCase):
             kv_cache_config=make_resolved_cache_config(make_config(extra_config={"backend": "memcache"})),
             use_layerwise=True,
         )
-        scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
+        scheduler._lookup_layerwise = MagicMock(return_value=StoreLookupResult(32))
         request = MagicMock(
             request_id="r1",
             prompt_token_ids=list(range(64)),
@@ -3067,9 +3067,9 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             self.assertEqual(kwargs["hbm_hit_tokens"], 24)
             query(0, hashes, None)
             query(1, [hashes[1], hashes[3]], None)
-            return 0
+            return 0, 0
 
-        scheduler.cache_coordinator.find_reachable_hit_tokens.side_effect = find_hits
+        scheduler.cache_coordinator.find_reachable_hit_with_boundary.side_effect = find_hits
         self._stub_pool(scheduler, 4, {})
         scheduler._get_layerwise_hit_tokens(self._request(4), 64, 24)
         calls = scheduler.store_scheduler.exists.call_args_list
@@ -3119,7 +3119,7 @@ def test_layerwise_retry_discards_stale_load_spec(second_hit):
         kv_cache_config=make_resolved_cache_config(make_config(block_size=768, extra_config={"backend": "memcache"})),
         use_layerwise=True,
     )
-    scheduler._get_layerwise_hit_tokens = MagicMock(side_effect=[12288, second_hit])
+    scheduler._lookup_layerwise = MagicMock(side_effect=[StoreLookupResult(12288), StoreLookupResult(second_hit)])
     request = SimpleNamespace(
         request_id="retry", prompt_token_ids=list(range(19000)), num_tokens=19000, block_hashes=[b"h"] * 25
     )
@@ -3305,12 +3305,12 @@ def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
     scheduler.cacheable_group_ids = [0]
     scheduler.original_block_size = [16]
     scheduler.cache_transfer_granularity = 16
-    scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=32)
-    scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
+    scheduler._lookup_block_key_layerwise = MagicMock(return_value=StoreLookupResult(32))
+    scheduler._lookup_layerwise = MagicMock(return_value=StoreLookupResult(32))
     request = SimpleNamespace(prompt_token_ids=list(range(48)))
 
     assert scheduler._lookup_external_hit_tokens(request, 16) == StoreLookupResult(32)
-    selected = scheduler._get_block_key_layerwise_hit_tokens if block_key else scheduler._get_layerwise_hit_tokens
+    selected = scheduler._lookup_block_key_layerwise if block_key else scheduler._lookup_layerwise
     selected.assert_called_once_with(request, 48, 16)
 
 
@@ -3321,7 +3321,7 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
         kv_cache_config=make_resolved_cache_config(make_config(block_size=256, extra_config={"backend": "memcache"})),
         use_layerwise=True,
     )
-    scheduler._get_layerwise_hit_tokens = MagicMock(return_value=pool_hit_tokens)
+    scheduler._lookup_layerwise = MagicMock(return_value=StoreLookupResult(pool_hit_tokens))
     request = SimpleNamespace(
         request_id="partial-tail", prompt_token_ids=list(range(2048)), num_tokens=2048, block_hashes=[b"h"] * 8
     )
@@ -3694,7 +3694,7 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
         # vLLM cache managers to resolve the sparse store's reachable prefixes.
         def lookup(token_len, block_hashes, group_ids, *, hbm_hit_tokens):
             assert group_ids == [0, 1]
-            hit = coordinator.find_reachable_hit_tokens(
+            hit, boundary = coordinator.find_reachable_hit_with_boundary(
                 block_hashes,
                 token_len,
                 lambda group_id, group_hashes, mask: [
@@ -3703,7 +3703,7 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
                 hbm_hit_tokens=hbm_hit_tokens,
             )
 
-            return StoreLookupResult(hit)
+            return StoreLookupResult(hit, shared_prefix_boundary=boundary)
 
         client = MagicMock(closed=False)
         scheduler.client = client
@@ -3719,7 +3719,9 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
         }
         scheduler.store_scheduler.exists.side_effect = lambda keys: [int(key in readable_keys) for key in keys]
 
-    with patch.object(coordinator, "find_reachable_hit_tokens", wraps=coordinator.find_reachable_hit_tokens) as lookup:
+    with patch.object(
+        coordinator, "find_reachable_hit_with_boundary", wraps=coordinator.find_reachable_hit_with_boundary
+    ) as lookup:
         hit, is_async = scheduler.get_num_new_matched_tokens(request, local_tokens)
     if mode.startswith("memcache"):
         lookup.assert_called_once()
@@ -3727,6 +3729,8 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
         assert lookup.call_args.args[1] == 48
     assert hit == expected - local_tokens
     assert not is_async
+    if mode in ("memcache_offload", "mooncake_layerwise") or family == "swa":
+        assert request.shared_prefix_boundary == 0
     if hit:
         load = scheduler.load_specs[request.request_id]
         assert load.kvpool_cached_tokens == expected

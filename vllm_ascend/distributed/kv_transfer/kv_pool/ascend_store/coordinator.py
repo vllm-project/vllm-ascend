@@ -170,6 +170,24 @@ class AscendStoreCoordinator:
             lookups,
             key=lambda group: not issubclass(group.manager_cls, FullAttentionManager),
         )
+        # Only advertise shared_prefix_boundary when every prefix-cacheable
+        # lookup group is FullAttention (retains all prefix pages) or Mamba
+        # (whose junction checkpoint is materialized and published). Topologies
+        # with additional sparse/windowed groups (e.g., FullAttn + SWA + Mamba)
+        # do not retain intermediate junction windows under sparse retention.
+        has_cacheable_mamba = any(
+            all(group_id in self.mamba_group_ids for group_id in group.group_ids) for group in self.attention_groups
+        )
+        has_full_attn = any(issubclass(group.manager_cls, FullAttentionManager) for group in self.attention_groups)
+        self.supports_shared_prefix_boundary = (
+            has_cacheable_mamba
+            and has_full_attn
+            and all(
+                issubclass(group.manager_cls, FullAttentionManager)
+                or all(group_id in self.mamba_group_ids for group_id in group.group_ids)
+                for group in self.attention_groups
+            )
+        )
         self.eagle_proof_margin_by_group: dict[int, int] = {}
 
     def find_longest_cache_hit(
@@ -189,6 +207,39 @@ class AscendStoreCoordinator:
         masks = tuple([block is not cached_block_pool.null_block for block in blocks] for blocks in blocks_per_group)
         return masks, hit_length
 
+    def find_partial_hit_with_boundary(
+        self,
+        block_hashes: Sequence[BlockHash],
+        token_len: int,
+        cached_block_pool: ExternalCachedBlockPool,
+        *,
+        hbm_hit_tokens: int,
+        apply_eagle: bool = True,
+    ) -> tuple[int, int]:
+        """Find a partial hit and any deeper full-attention prefix boundary."""
+        core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
+        lookahead_tokens = self.num_hash_lookahead_tokens
+        lookup_length = max(0, token_len - lookahead_tokens) if lookahead_tokens else token_len
+        _, hit, full_attn_hit = self._find_hit_blocks_with_boundary(
+            core_hashes,
+            self.align_lookup_length(lookup_length),
+            cached_block_pool,
+            apply_eagle=apply_eagle,
+        )
+        if not lookahead_tokens and hit >= token_len:
+            # Leave the last token for recomputation at a recoverable boundary.
+            _, hit, full_attn_hit = self._find_hit_blocks_with_boundary(
+                core_hashes,
+                self.align_lookup_length(max(0, token_len - 1)),
+                cached_block_pool,
+                apply_eagle=apply_eagle,
+            )
+        if not lookahead_tokens and full_attn_hit >= token_len:
+            full_attn_hit = self.align_lookup_length(max(0, token_len - 1))
+            if full_attn_hit <= hit:
+                full_attn_hit = 0
+        return hit, full_attn_hit
+
     def find_partial_hit_tokens(
         self,
         block_hashes: Sequence[BlockHash],
@@ -199,23 +250,13 @@ class AscendStoreCoordinator:
         apply_eagle: bool = True,
     ) -> int:
         """Find a partial hit given the original prompt length."""
-        core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
-        lookahead_tokens = self.num_hash_lookahead_tokens
-        lookup_length = max(0, token_len - lookahead_tokens) if lookahead_tokens else token_len
-        _, hit = self.find_longest_cache_hit(
-            core_hashes,
-            self.align_lookup_length(lookup_length),
+        hit, _ = self.find_partial_hit_with_boundary(
+            block_hashes,
+            token_len,
             cached_block_pool,
+            hbm_hit_tokens=hbm_hit_tokens,
             apply_eagle=apply_eagle,
         )
-        if not lookahead_tokens and hit >= token_len:
-            # Leave the last token for recomputation at a recoverable boundary.
-            _, hit = self.find_longest_cache_hit(
-                core_hashes,
-                self.align_lookup_length(token_len - 1),
-                cached_block_pool,
-                apply_eagle=apply_eagle,
-            )
         return hit
 
     def load_mask(
@@ -303,6 +344,38 @@ class AscendStoreCoordinator:
                 assert len(mask) == num_chunks
         return tuple(None if mask is None or all(mask) else mask.copy() for _, mask in masks)
 
+    def _collect_reachable_hits(
+        self,
+        block_hashes: list[BlockHash],
+        token_len: int,
+        query_group_hits: GroupHitQuery,
+        *,
+        log_context: str,
+        hbm_hit_tokens: int,
+    ) -> tuple[Sequence[BlockHash], ExternalCachedBlockPool] | None:
+        aligned_len = cdiv(token_len, self.lcm_block_size) * self.lcm_block_size
+        lookup_masks = self.lookup_mask(aligned_len)
+        exists: set[tuple[int, bytes]] = set()
+        block_hashes_to_check = block_hashes[: token_len // self.hash_block_size]
+
+        for group_id in self.cacheable_group_ids:
+            group_block_size = self.group_effective_block_sizes[group_id]
+            group_block_hashes = get_block_hashes(block_hashes_to_check, group_block_size, self.hash_block_size)
+            hits = query_group_hits(group_id, group_block_hashes, lookup_masks[group_id])
+            exists.update((group_id, block_hash_to_bytes(hit)) for hit in hits)
+
+        if not exists and hbm_hit_tokens <= 0:
+            logger.debug("%s: token_len=%d no pooled blocks found", log_context, token_len)
+            return None
+        hit_hashes: Sequence[BlockHash] = block_hashes
+        if hbm_hit_tokens > 0:
+            num_hbm_hashes = min(hbm_hit_tokens // self.hash_block_size, token_len // self.hash_block_size)
+            hit_hashes = _HBMPrefixBlockHashes(block_hashes, num_hbm_hashes)
+        pool = ExternalCachedBlockPool(
+            self.hash_block_size, exists, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens
+        )
+        return hit_hashes, pool
+
     def find_reachable_hit_tokens(
         self,
         block_hashes: list[BlockHash],
@@ -328,34 +401,59 @@ class AscendStoreCoordinator:
         external hits; locally computed complete blocks are marked lazily for
         the existing managers, including each group's terminal-hash selection.
         """
-        aligned_len = cdiv(token_len, self.lcm_block_size) * self.lcm_block_size
-        lookup_masks = self.lookup_mask(aligned_len)
-        exists: set[tuple[int, bytes]] = set()
-        block_hashes_to_check = block_hashes[: token_len // self.hash_block_size]
-
-        for group_id in self.cacheable_group_ids:
-            group_block_size = self.group_effective_block_sizes[group_id]
-            group_block_hashes = get_block_hashes(block_hashes_to_check, group_block_size, self.hash_block_size)
-            hits = query_group_hits(group_id, group_block_hashes, lookup_masks[group_id])
-            exists.update((group_id, block_hash_to_bytes(hit)) for hit in hits)
-
-        if not exists and hbm_hit_tokens <= 0:
-            logger.debug("%s: token_len=%d no pooled blocks found", log_context, token_len)
+        collected = self._collect_reachable_hits(
+            block_hashes,
+            token_len,
+            query_group_hits,
+            log_context=log_context,
+            hbm_hit_tokens=hbm_hit_tokens,
+        )
+        if collected is None:
             return 0
-        hit_hashes: Sequence[BlockHash] = block_hashes
-        if hbm_hit_tokens > 0:
-            num_hbm_hashes = min(hbm_hit_tokens // self.hash_block_size, token_len // self.hash_block_size)
-            hit_hashes = _HBMPrefixBlockHashes(block_hashes, num_hbm_hashes)
+        hit_hashes, pool = collected
         _, hit_length = self.find_longest_cache_hit(
             hit_hashes,
             token_len,
-            ExternalCachedBlockPool(
-                self.hash_block_size, exists, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens
-            ),
+            pool,
             apply_eagle=False,
         )
         logger.debug("%s: token_len=%d hit_tokens=%d", log_context, token_len, hit_length)
         return hit_length
+
+    def find_reachable_hit_with_boundary(
+        self,
+        block_hashes: list[BlockHash],
+        token_len: int,
+        query_group_hits: GroupHitQuery,
+        *,
+        log_context: str = "reachable_lookup",
+        hbm_hit_tokens: int = 0,
+    ) -> tuple[int, int]:
+        """Reachability-aware hit lookup also returning any deeper full-attention hit."""
+        collected = self._collect_reachable_hits(
+            block_hashes,
+            token_len,
+            query_group_hits,
+            log_context=log_context,
+            hbm_hit_tokens=hbm_hit_tokens,
+        )
+        if collected is None:
+            return 0, 0
+        hit_hashes, pool = collected
+        _, hit_length, full_attn_hit = self._find_hit_blocks_with_boundary(
+            hit_hashes,
+            token_len,
+            pool,
+            apply_eagle=False,
+        )
+        logger.debug(
+            "%s: token_len=%d hit_tokens=%d shared_prefix_boundary=%d",
+            log_context,
+            token_len,
+            hit_length,
+            full_attn_hit,
+        )
+        return hit_length, full_attn_hit
 
     def _find_hit_blocks(
         self,
@@ -365,6 +463,22 @@ class AscendStoreCoordinator:
         *,
         apply_eagle: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        blocks_by_group, hit_length, _ = self._find_hit_blocks_with_boundary(
+            block_hashes,
+            max_length,
+            cached_block_pool,
+            apply_eagle=apply_eagle,
+        )
+        return blocks_by_group, hit_length
+
+    def _find_hit_blocks_with_boundary(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        cached_block_pool: ExternalCachedBlockPool,
+        *,
+        apply_eagle: bool = True,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         alignment_tokens = self.hash_block_size if self.enable_partial_hash_hits else self.lcm_block_size
         hashes = cast(BlockHashList, block_hashes)
         if len(self.attention_groups) == 1:
@@ -382,7 +496,7 @@ class AscendStoreCoordinator:
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(len(self.kv_cache_groups))]
             for group_id, blocks in zip(group_ids, hit_blocks, strict=True):
                 blocks_by_group[group_id] = blocks
-            return tuple(blocks_by_group), hit_length
+            return tuple(blocks_by_group), hit_length, 0
 
         hit_length = max_length
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * len(self.kv_cache_groups)
@@ -402,16 +516,20 @@ class AscendStoreCoordinator:
                     curr_hit_length = min(curr_hit_length, hit_length_by_group[first_group_id])
                     continue
 
+                # Probe each FullAttention group against the original lookup
+                # limit so a shorter earlier group cannot prevent a coarser
+                # group from finding a covering full page in partial-hash mode.
+                group_max_length = max_length if issubclass(manager_cls, FullAttentionManager) else curr_hit_length
                 hit_blocks, new_hit_length = manager_cls.find_longest_cache_hit(
                     block_hashes=hashes,
-                    max_length=curr_hit_length,
+                    max_length=group_max_length,
                     kv_cache_group_ids=group_ids,
                     block_pool=cast(BlockPool, cached_block_pool),
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=alignment_tokens,
                 )
-                curr_hit_length = new_hit_length
+                curr_hit_length = min(curr_hit_length, new_hit_length)
                 for group_id, blocks in zip(group_ids, hit_blocks, strict=True):
                     hit_blocks_by_group[group_id] = blocks
                     hit_length_by_group[group_id] = new_hit_length
@@ -421,6 +539,14 @@ class AscendStoreCoordinator:
             hit_length = curr_hit_length
             if is_simple_hybrid:
                 break
+
+        full_attn_hits = [
+            hit_length_by_group[group.group_ids[0]]
+            for group in self.attention_groups
+            if issubclass(group.manager_cls, FullAttentionManager)
+        ]
+        full_attn_hit_length = min(full_attn_hits) if self.supports_shared_prefix_boundary and full_attn_hits else 0
+        shared_prefix_boundary = full_attn_hit_length if full_attn_hit_length > hit_length else 0
 
         for group in self.attention_groups:
             if not issubclass(group.manager_cls, FullAttentionManager):
@@ -434,6 +560,7 @@ class AscendStoreCoordinator:
         return (
             tuple(blocks if blocks is not None else [] for blocks in hit_blocks_by_group),
             hit_length,
+            shared_prefix_boundary,
         )
 
 
