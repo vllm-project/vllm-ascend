@@ -25,6 +25,19 @@ from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 MODELS = ["Qwen/Qwen3-0.6B"]
 
 
+def _uses_compiled_static_warmup(worker) -> bool:
+    config = worker.model_runner.ascend_config.ascend_compilation_config
+    manager = worker.model_runner.cudagraph_manager
+    return (
+        config.enable_static_kernel
+        and config.enable_npugraph_ex
+        and config.static_kernel_compile_during_warmup
+        and manager.cudagraph_mode.name == "PIECEWISE"
+        and not manager.use_breakable_cg
+        and manager._graphs_captured
+    )
+
+
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("max_tokens", [32])
 @pytest.mark.parametrize("enforce_eager", [True])
@@ -65,13 +78,20 @@ def test_qwen3_dense_eager_mode(
 @pytest.mark.parametrize("max_tokens", [32])
 @pytest.mark.parametrize("enforce_eager", [False])
 @pytest.mark.parametrize(
-    ("compilation_config", "enable_static_kernel"),
+    ("compilation_config", "enable_static_kernel", "static_warmup"),
     [
-        pytest.param({}, False, id="default_full_and_piecewise"),
+        pytest.param({}, False, False, id="default_full_and_piecewise"),
         pytest.param(
             {"cudagraph_capture_sizes": [1, 4, 32]},
             True,
+            False,
             id="static_kernel_full_and_piecewise",
+        ),
+        pytest.param(
+            {"cudagraph_mode": "PIECEWISE", "cudagraph_capture_sizes": [1, 4, 32]},
+            True,
+            True,
+            id="static_kernel_compiled_piecewise_warmup",
         ),
     ],
 )
@@ -82,14 +102,31 @@ def test_qwen3_dense_graph_mode(
     enforce_eager: bool,
     compilation_config: dict,
     enable_static_kernel: bool,
+    static_warmup: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     additional_config = {}
+    profiler_config = None
     if enable_static_kernel:
-        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0" if static_warmup else "1")
         monkeypatch.chdir(tmp_path)
-        additional_config = {"ascend_compilation_config": {"enable_static_kernel": True, "enable_super_kernel": True}}
+        additional_config = {
+            "ascend_compilation_config": {
+                "enable_static_kernel": True,
+                "enable_super_kernel": not static_warmup,
+                "static_kernel_compile_during_warmup": static_warmup,
+            }
+        }
+        if static_warmup:
+            monkeypatch.setenv("VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "0")
+            monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "0")
+            additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = True
+            profiler_config = {
+                "profiler": "torch",
+                "torch_profiler_dir": str(tmp_path / "profile"),
+                "torch_profiler_with_stack": False,
+            }
 
     prompts = [
         "Hello, my name is",
@@ -105,12 +142,26 @@ def test_qwen3_dense_graph_mode(
         enforce_eager=enforce_eager,
         compilation_config=compilation_config,
         additional_config=additional_config,
+        profiler_config=profiler_config,
     ) as runner:
-        outputs = runner.model.generate(prompts, sampling_params)
+        if static_warmup:
+            assert runner.model.collective_rpc(_uses_compiled_static_warmup) == [True]
+            runner.model.start_profile()
+        try:
+            outputs = runner.model.generate(prompts, sampling_params)
+        finally:
+            if static_warmup:
+                runner.model.stop_profile()
 
     assert len(outputs) == len(prompts)
     if enable_static_kernel:
         assert list((tmp_path / "static_kernel_compile_outputs").glob("*/*.run")), "No static kernels were compiled"
+    if static_warmup:
+        profiles = list((tmp_path / "profile").rglob("op_statistic.csv"))
+        assert profiles, "No NPU operator statistics were generated"
+        assert any("static_kernel" in path.read_text(encoding="utf-8").lower() for path in profiles), (
+            "Static kernels were compiled but no static kernel execution was observed"
+        )
 
     expected_outputs = [
         " Lina. I'm a 22-year-old student from China.",

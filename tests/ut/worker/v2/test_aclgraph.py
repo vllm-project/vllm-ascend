@@ -110,6 +110,25 @@ def test_capture_static_kernel_warmup(static_kernel, npugraph_ex, warmup, expect
         capture_forward.assert_not_called()
 
 
+@pytest.mark.parametrize("capturing", [False, True])
+def test_static_kernel_collection_synchronizes_only_outside_capture(capturing):
+    compiler = MagicMock(side_effect=lambda collect, **_: collect())
+    static_kernel = SimpleNamespace(compile_static_kernel=compiler)
+    forward = MagicMock()
+    config = SimpleNamespace(enable_super_kernel=False)
+
+    with (
+        patch.dict("sys.modules", {"npugraph_ex._acl_concrete_graph.static_kernel": static_kernel}),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=capturing),
+        patch.object(torch.npu, "synchronize") as synchronize,
+    ):
+        aclgraph_utils.prepare_static_kernels(forward, config)
+
+    compiler.assert_called_once()
+    forward.assert_called_once_with(CUDAGraphMode.NONE)
+    assert synchronize.call_count == int(not capturing)
+
+
 def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
     query_len, max_num_reqs = next(iter(decode_query_lens.items()))
     """Build native dispatch tables without allocating device graphs."""

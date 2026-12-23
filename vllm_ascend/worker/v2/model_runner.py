@@ -768,6 +768,10 @@ class NPUModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
+        if profile_only:
+            config = self.ascend_config.ascend_compilation_config
+            if config.enable_static_kernel and config.static_kernel_compile_during_warmup:
+                raise ValueError("Static kernel warmup does not support graph memory profiling")
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             encoder_runner = getattr(self.model_state, "encoder_runner", None)
             encoder_manager = getattr(encoder_runner, "cudagraph_manager", None)

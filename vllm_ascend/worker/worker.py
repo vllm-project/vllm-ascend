@@ -775,6 +775,8 @@ class NPUWorker(GPUWorker):
         if compilation.enable_static_kernel and compilation.static_kernel_compile_during_warmup:
             if self.vllm_config.is_mm_encoder_only:
                 raise ValueError("Static kernel warmup is not supported by the encoder-only model runner")
+            if self.vllm_config.parallel_config.use_ubatching:
+                raise ValueError("Static kernel warmup does not yet support microbatch graph capture")
             if getattr(vllm_envs, "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", False):
                 raise ValueError("Static kernel warmup requires eager warmup for every capture shape")
         if self.vllm_config.is_mm_encoder_only:
