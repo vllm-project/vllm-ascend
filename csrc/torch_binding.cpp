@@ -745,6 +745,183 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
 }
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+namespace {
+uint32_t get_small_m_aiv_core_count()
+{
+    static int64_t cached = []() {
+        int64_t aiv_num = 40;
+        aclGetDeviceCapability(0, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num);
+        return aiv_num > 0 ? aiv_num : 40;
+    }();
+    return static_cast<uint32_t>(cached);
+}
+}  // namespace
+
+at::Tensor w4a8_small_m_gmm1_swiglu(
+    const at::Tensor &x_bf16,
+    const at::Tensor &w13_nz,
+    const at::Tensor &w13_scale_i64,
+    const at::Tensor &topk_ids)
+{
+    TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16 && x_bf16.dim() == 2 && x_bf16.is_contiguous(),
+                "x_bf16 must be contiguous bfloat16 [T, K]");
+    TORCH_CHECK(w13_nz.dim() == 3, "w13_nz must be 3D [E, K, N/8] int32 FRACTAL_NZ");
+    TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.scalar_type() == torch::kInt32 && topk_ids.is_contiguous(),
+                "topk_ids must be contiguous int32 [T, top_k]");
+
+    uint32_t T = static_cast<uint32_t>(topk_ids.size(0));
+    uint32_t top_k = static_cast<uint32_t>(topk_ids.size(1));
+    uint32_t K = static_cast<uint32_t>(x_bf16.size(1));
+    uint32_t num_experts = static_cast<uint32_t>(w13_nz.size(0));
+    uint32_t N = static_cast<uint32_t>(w13_scale_i64.size(-1));
+    uint32_t N_half = N / 2;
+    TORCH_CHECK(T > 0 && top_k > 0 && top_k <= 16, "T must be > 0 and top_k in [1, 16]");
+    TORCH_CHECK(K > 0 && K % 512 == 0 && K <= 2048, "K must be a multiple of 512 and <= 2048");
+    TORCH_CHECK(N_half > 0 && N_half % 64 == 0, "N_half must be a positive multiple of 64");
+
+    at::Tensor out = at::empty({static_cast<int64_t>(T * top_k), static_cast<int64_t>(N_half)},
+                               x_bf16.options().dtype(torch::kFloat32));
+
+    void *x_ptr = x_bf16.data_ptr();
+    void *w_ptr = w13_nz.data_ptr();
+    void *ws_ptr = w13_scale_i64.data_ptr();
+    void *ids_ptr = topk_ids.data_ptr();
+    void *out_ptr = out.data_ptr();
+
+    uint32_t total_tasks = T * top_k * (N_half / 64);
+    uint32_t block_dim = std::min<uint32_t>(get_small_m_aiv_core_count(), total_tasks);
+
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("w4a8_small_m_gmm1_swiglu");
+    cmd.SetCustomHandler([stream, block_dim, x_ptr, w_ptr, ws_ptr, ids_ptr, out_ptr,
+                          T, top_k, K, N_half, num_experts]() -> int {
+        w4a8_small_m_gmm1_swiglu_impl(
+            stream, block_dim, x_ptr, w_ptr, ws_ptr, ids_ptr, out_ptr,
+            T, top_k, K, N_half, num_experts);
+        return 0;
+    });
+    cmd.Run();
+    return out;
+}
+
+at::Tensor w4a8_small_m_gmm2_unpermute_f32(
+    const at::Tensor &act_f32,
+    const at::Tensor &w2_nz,
+    const at::Tensor &w2_scale_i64,
+    const at::Tensor &topk_ids,
+    const at::Tensor &probs)
+{
+    TORCH_CHECK(act_f32.scalar_type() == torch::kFloat32 && act_f32.dim() == 2 && act_f32.is_contiguous(),
+                "act_f32 must be contiguous fp32 [T*top_k, K]");
+    TORCH_CHECK(w2_nz.dim() == 3, "w2_nz must be 3D [E, K, N/8] int32 FRACTAL_NZ");
+    TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.scalar_type() == torch::kInt32 && topk_ids.is_contiguous(),
+                "topk_ids must be contiguous int32 [T, top_k]");
+
+    at::Tensor probs_f32 = (probs.scalar_type() == torch::kFloat32 && probs.is_contiguous())
+                               ? probs
+                               : probs.to(torch::kFloat32).contiguous();
+
+    uint32_t T = static_cast<uint32_t>(topk_ids.size(0));
+    uint32_t top_k = static_cast<uint32_t>(topk_ids.size(1));
+    uint32_t K = static_cast<uint32_t>(act_f32.size(1));
+    uint32_t num_experts = static_cast<uint32_t>(w2_nz.size(0));
+    uint32_t N = static_cast<uint32_t>(w2_scale_i64.size(-1));
+    TORCH_CHECK(T > 0 && top_k > 0 && top_k <= 16, "T must be > 0 and top_k in [1, 16]");
+    TORCH_CHECK(K > 0 && K % 128 == 0 && K <= 1024, "K must be a multiple of 128 and <= 1024");
+    TORCH_CHECK(N > 0 && N % 64 == 0, "N must be a positive multiple of 64");
+
+    at::Tensor out = at::empty({static_cast<int64_t>(T), static_cast<int64_t>(N)},
+                               act_f32.options().dtype(torch::kBFloat16));
+
+    void *x_ptr = act_f32.data_ptr();
+    void *w_ptr = w2_nz.data_ptr();
+    void *ws_ptr = w2_scale_i64.data_ptr();
+    void *ids_ptr = topk_ids.data_ptr();
+    void *probs_ptr = probs_f32.data_ptr();
+    void *out_ptr = out.data_ptr();
+
+    uint32_t total_tasks = T * (N / 64);
+    uint32_t block_dim = std::min<uint32_t>(get_small_m_aiv_core_count(), total_tasks);
+
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("w4a8_small_m_gmm2_unpermute_f32");
+    cmd.SetCustomHandler([stream, block_dim, x_ptr, w_ptr, ws_ptr, ids_ptr, probs_ptr, out_ptr,
+                          T, top_k, K, N, num_experts]() -> int {
+        w4a8_small_m_gmm2_unpermute_f32_impl(
+            stream, block_dim, x_ptr, w_ptr, ws_ptr, ids_ptr, probs_ptr, out_ptr,
+            T, top_k, K, N, num_experts);
+        return 0;
+    });
+    cmd.Run();
+    return out;
+}
+
+at::Tensor w4a8_small_m_gmm2_unpermute(
+    const at::Tensor &x,
+    const at::Tensor &x_scale,
+    const at::Tensor &w2_nz,
+    const at::Tensor &w2_scale_i64,
+    const at::Tensor &topk_ids,
+    const at::Tensor &expanded_row_idx,
+    const at::Tensor &probs)
+{
+    TORCH_CHECK(x.scalar_type() == torch::kInt8 && x.dim() == 2 && x.is_contiguous(),
+                "x must be contiguous int8 [M_exp, K]");
+    TORCH_CHECK(x_scale.scalar_type() == torch::kFloat32 && x_scale.dim() == 1 && x_scale.is_contiguous(),
+                "x_scale must be contiguous fp32 [M_exp]");
+    TORCH_CHECK(w2_nz.dim() == 3, "w2_nz must be 3D [E, K, N/8] int32 FRACTAL_NZ");
+    TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.scalar_type() == torch::kInt32 && topk_ids.is_contiguous(),
+                "topk_ids must be contiguous int32 [T, top_k]");
+    TORCH_CHECK(expanded_row_idx.dim() == 1 && expanded_row_idx.scalar_type() == torch::kInt32 &&
+                    expanded_row_idx.is_contiguous(),
+                "expanded_row_idx must be contiguous int32 [T*top_k]");
+
+    at::Tensor probs_f32 = (probs.scalar_type() == torch::kFloat32 && probs.is_contiguous())
+                               ? probs
+                               : probs.to(torch::kFloat32).contiguous();
+
+    uint32_t T = static_cast<uint32_t>(topk_ids.size(0));
+    uint32_t top_k = static_cast<uint32_t>(topk_ids.size(1));
+    uint32_t K = static_cast<uint32_t>(x.size(1));
+    uint32_t num_experts = static_cast<uint32_t>(w2_nz.size(0));
+    uint32_t N = static_cast<uint32_t>(w2_scale_i64.size(-1));
+    TORCH_CHECK(T > 0 && top_k > 0 && top_k <= 16, "T must be > 0 and top_k in [1, 16]");
+    TORCH_CHECK(K > 0 && K % 128 == 0 && K <= 1024, "K must be a multiple of 128 and <= 1024");
+    TORCH_CHECK(N > 0 && N % 64 == 0, "N must be a positive multiple of 64");
+
+    at::Tensor out = at::empty({static_cast<int64_t>(T), static_cast<int64_t>(N)},
+                               x.options().dtype(torch::kBFloat16));
+
+    void *x_ptr = x.data_ptr();
+    void *xs_ptr = x_scale.data_ptr();
+    void *w_ptr = w2_nz.data_ptr();
+    void *ws_ptr = w2_scale_i64.data_ptr();
+    void *ids_ptr = topk_ids.data_ptr();
+    void *ridx_ptr = expanded_row_idx.data_ptr();
+    void *probs_ptr = probs_f32.data_ptr();
+    void *out_ptr = out.data_ptr();
+
+    uint32_t total_tasks = T * (N / 64);
+    uint32_t block_dim = std::min<uint32_t>(get_small_m_aiv_core_count(), total_tasks);
+
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("w4a8_small_m_gmm2_unpermute");
+    cmd.SetCustomHandler([stream, block_dim, x_ptr, xs_ptr, w_ptr, ws_ptr, ids_ptr, ridx_ptr, probs_ptr, out_ptr,
+                          T, top_k, K, N, num_experts]() -> int {
+        w4a8_small_m_gmm2_unpermute_impl(
+            stream, block_dim, x_ptr, xs_ptr, w_ptr, ws_ptr, ids_ptr, ridx_ptr, probs_ptr, out_ptr,
+            T, top_k, K, N, num_experts);
+        return 0;
+    });
+    cmd.Run();
+    return out;
+}
+#endif
+
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -3096,6 +3273,22 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
+
+    ops.def(
+        "w4a8_small_m_gmm1_swiglu(Tensor x_bf16, Tensor w13_nz, Tensor w13_scale_i64, Tensor topk_ids) -> Tensor");
+    ops.impl("w4a8_small_m_gmm1_swiglu", torch::kPrivateUse1, &vllm_ascend::w4a8_small_m_gmm1_swiglu);
+
+    ops.def(
+        "w4a8_small_m_gmm2_unpermute_f32(Tensor act_f32, Tensor w2_nz, Tensor w2_scale_i64, Tensor topk_ids,"
+        "                                Tensor probs) -> Tensor");
+    ops.impl("w4a8_small_m_gmm2_unpermute_f32", torch::kPrivateUse1,
+             &vllm_ascend::w4a8_small_m_gmm2_unpermute_f32);
+
+    ops.def(
+        "w4a8_small_m_gmm2_unpermute(Tensor x, Tensor x_scale, Tensor w2_nz, Tensor w2_scale_i64,"
+        "                            Tensor topk_ids, Tensor expanded_row_idx, Tensor probs) -> Tensor");
+    ops.impl("w4a8_small_m_gmm2_unpermute", torch::kPrivateUse1,
+             &vllm_ascend::w4a8_small_m_gmm2_unpermute);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
