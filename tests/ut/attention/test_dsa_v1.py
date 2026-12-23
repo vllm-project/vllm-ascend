@@ -311,23 +311,6 @@ def _make_builder(
     return builder
 
 
-def test_builder_binds_dspark_rope_for_the_full_capture_bucket():
-    config = _make_vllm_config()
-    context = config.compilation_config.static_forward_context
-    context["model.layers.0.self_attn.attn"] = SimpleNamespace(uses_dspark_rope=True)
-    builder = _make_builder(compressor_ratio=1, vllm_config=config)
-    context.clear()
-
-    req = SimpleNamespace(cos=None, sin=None, rope_positions=None)
-    common = SimpleNamespace(num_actual_tokens=2, num_input_tokens=4)
-    views = (torch.ones(4), torch.zeros(4))
-    with patch("vllm_ascend.attention.dsa_v1.get_dspark_rope_views", return_value=views) as bind:
-        builder._prepare_rope(common, req, can_use_rope_cache=True, full_graph_mode=True)
-    bind.assert_called_once_with(builder.layer_names, 4)
-    assert req.cos is views[0] and req.sin is views[1]
-    assert req.rope_positions is None
-
-
 @pytest.mark.parametrize(
     ("metadata_op", "expected_sas_size"),
     [

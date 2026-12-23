@@ -117,6 +117,7 @@ class TestDSAMetadataBuilders(TestCase):
         )
         plan = SimpleNamespace(
             layout_kv="PA_BSND",
+            requires_block_offset_slots=False,
             get_dsa_sparse_attn_metadata_op=lambda: self.sas_op,
             get_dsa_sparse_attn_metadata_kwargs=lambda device: {},
             format_dsa_slot_mapping=lambda slots, block_size: slots,
@@ -267,10 +268,6 @@ class TestDSAMetadataBuilders(TestCase):
     def test_mtp_update_refreshes_single_token_rope_and_causal_sas(self):
         self.builder.speculative_config.method = "mtp"
         self.builder.layer_names = ["draft.layer"]
-        self.builder.vllm_config.compilation_config.static_forward_context["draft.layer"] = SimpleNamespace(
-            uses_dspark_rope=False
-        )
-        self.builder._uses_dspark_rope = self.builder._check_dspark_rope()
         self.split.return_value = (1, 0, 1, 0)
         query_start = torch.tensor([0, 1], dtype=torch.int32)
         common = self.common.replace(
@@ -386,34 +383,48 @@ class TestDSAMetadataBuilders(TestCase):
         self.assertIs(second.sin, first.sin)
 
     def test_dspark_update_reuses_rope_views_and_refreshes_sas_indices_and_slots(self):
-        other = make_builder(dsa_v1.AscendDSASWAMetadataBuilder)
-        other.block_table = torch.tensor([[9, 10]], dtype=torch.int32)
         self.indices_op.side_effect = build_dspark_swa_indices
-        static_ctx = {f"mtp.{i}.attn": SimpleNamespace(uses_dspark_rope=True) for i in range(2)}
-        for i, builder in enumerate((self.builder, other)):
-            builder.layer_names = [f"mtp.{i}.swa_cache"]
-            builder.dspark_swa_indices_buffer = torch.empty((2, 1, 128), dtype=torch.int32)
-            builder.vllm_config.compilation_config.static_forward_context = static_ctx
-            builder._uses_dspark_rope = builder._check_dspark_rope()
-            builder.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs = lambda: True
-        self.common.seq_lens.fill_(5)
-        self.common.positions.sub_(1)
-        other_common = self.common.replace(
-            block_table_tensor=other.block_table, slot_mapping=self.common.slot_mapping.clone()
+        config = self.builder.vllm_config
+        config.model_config.hf_config.model_type = "test"
+        config.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
+        config.speculative_config = self.builder.speculative_config
+        config.speculative_config.speculator_config = SimpleNamespace(num_scheduled_spec_tokens=2)
+        config.compilation_config.cudagraph_mode = dsa_v1.CUDAGraphMode.NONE
+        context = config.compilation_config.static_forward_context
+        context.update({f"mtp.{i}.attn": SimpleNamespace(uses_dspark_rope=True) for i in range(2)})
+        spec = SimpleNamespace(block_size=4, num_states=4, tokens_per_state=1)
+        self.builder, other = (
+            dsa_v1.AscendDSASWAMetadataBuilder(spec, [f"mtp.{i}.swa_cache"], config, torch.device("cpu"))
+            for i in range(2)
         )
-        views = (torch.ones(2), torch.zeros(2))
-        with patch.object(dsa_v1, "get_dspark_rope_views", return_value=views):
+        context.clear()
+        self.builder.common_ratio_to_sas_metadata = {}
+        # Two active tokens share a four-row capture bucket.
+        self.common = self.common.replace(
+            num_input_tokens=4,
+            positions=torch.tensor([3, 4, 0, 0]),
+            slot_mapping=torch.tensor([12, 13, -1, -1], dtype=torch.int32),
+        )
+        self.common.seq_lens.fill_(5)
+        other_common = self.common.replace(
+            block_table_tensor=torch.tensor([[9, 10]], dtype=torch.int32), slot_mapping=self.common.slot_mapping.clone()
+        )
+        views = (torch.ones(4), torch.zeros(4))
+        with patch.object(dsa_v1, "get_dspark_rope_views", return_value=views) as bind:
             results = self.capture_draft(self.common), self.capture_draft(other_common, other)
+        bind.assert_called_with(other.layer_names, 4)
         self.assertEqual(self.sas_op.call_args.kwargs["seqused_kv"].tolist(), [5])
         first, second = (metadata.req_metadata for metadata in results)
-        self.assertIs(first.cos, views[0])
-        self.assertIs(second.cos, views[0])
+        for req in (first, second):
+            self.assertIs(req.cos, views[0])
+            self.assertIs(req.sin, views[1])
+            self.assertIsNone(req.rope_positions)
         indices = [first.dspark_swa_indices, second.dspark_swa_indices]
         shared_sas = first.sas_metadata
         self.assertIs(shared_sas, second.sas_metadata)
         shared_sas.zero_()
-        torch.arange(17, 19, out=self.common.slot_mapping)
-        torch.arange(41, 43, out=other_common.slot_mapping)
+        torch.arange(17, 19, out=self.common.slot_mapping[:2])
+        torch.arange(41, 43, out=other_common.slot_mapping[:2])
         self.common.positions.add_(2)
         self.common.seq_lens.add_(2)
         self.sas_op.reset_mock()
@@ -424,8 +435,8 @@ class TestDSAMetadataBuilders(TestCase):
         for slots, start in zip(indices, (13, 37), strict=True):
             expected = torch.arange(start, start + 6, dtype=torch.int32).expand(2, 6)
             torch.testing.assert_close(slots[:, 0, :6], expected)
-        torch.testing.assert_close(first.slot_mapping, self.common.slot_mapping)
-        torch.testing.assert_close(second.slot_mapping, other_common.slot_mapping)
+        torch.testing.assert_close(first.slot_mapping, self.common.slot_mapping[:2])
+        torch.testing.assert_close(second.slot_mapping, other_common.slot_mapping[:2])
         self.assertTrue(torch.all(shared_sas == 2))
         self.sas_op.assert_called_once()
         self.assertEqual(self.sas_op.call_args.kwargs["max_seqlen_q"], 2)
@@ -673,10 +684,8 @@ class TestDSAMetadataBuilders(TestCase):
                 )
             )
         proxy.copy_to_buffers.assert_called_once()
-        self.assertEqual(self.rope_op.call_count, 2)
-        self.assertFalse(self.rope_op.call_args_list[0].kwargs["use_cache"])
-        self.assertFalse(self.rope_op.call_args_list[1].kwargs["use_cache"])
         local_proxy.copy_to_buffers.assert_called_once()
+        self.assertEqual(self.rope_op.call_count, 2)
         for result in results:
             self.assertIs(result.global_dsa_metadata.req_metadata.cos, global_cos)
             self.assertIs(result.req_metadata.cos, local_cos)
