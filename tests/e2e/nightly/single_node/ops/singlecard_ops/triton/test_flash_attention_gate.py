@@ -133,3 +133,16 @@ def test_registry_warmup_prevents_runtime_compilation(dtype, gate_prefix, monkey
     expected = a * torch.sigmoid(g)
     graph.replay()
     torch.testing.assert_close(a, expected, **tolerance)
+
+
+@pytest.mark.parametrize("tokens", [1, 257, 32768])
+@torch.inference_mode()
+def test_qwen_attention_gate(tokens):
+    from vllm_ascend.patch.worker.patch_qwen3_5 import _apply_attention_gate
+
+    x = torch.randn(tokens, 4096, device="npu", dtype=torch.bfloat16)
+    gate = torch.randn_like(x)
+    expected = x * gate.sigmoid()
+    result = _apply_attention_gate(x, gate)
+    assert result is x
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)

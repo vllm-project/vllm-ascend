@@ -36,6 +36,8 @@ except ImportError:
     Qwen3_5MultiTokenPredictor = None
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -132,6 +134,43 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+def _attention_gate_inplace(output: torch.Tensor, gate: torch.Tensor) -> None:
+    from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate
+
+    flash_attention_gate(output, gate)
+
+
+def _attention_gate_fake(output: torch.Tensor, gate: torch.Tensor) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="ascend_qwen_attention_gate_",
+    op_func=_attention_gate_inplace,
+    fake_impl=_attention_gate_fake,
+    mutates_args=["output"],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _apply_attention_gate(output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    # The attention result is private to this forward and consumed only by o_proj.
+    if (
+        HAS_TRITON
+        and output.device.type == "npu"
+        and output.device == gate.device
+        and output.dtype == gate.dtype
+        and output.dtype in (torch.bfloat16, torch.float16)
+        and output.ndim == 2
+        and output.shape == gate.shape
+        and output.is_contiguous()
+        and gate.stride(1) == 1
+    ):
+        torch.ops.vllm.ascend_qwen_attention_gate_(output, gate)
+        return output
+    return output * torch.sigmoid(gate)
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
@@ -180,8 +219,7 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         attn_output = self.attn(q, k, v)
 
         if self.attn_output_gate:
-            gate = torch.sigmoid(gate)
-            attn_output = attn_output * gate
+            attn_output = _apply_attention_gate(attn_output, gate)
 
         out, _ = self.o_proj(attn_output)
         if output is not None:
