@@ -32,8 +32,8 @@ Refer to the [feature guide](../../user_guide/feature_guide/index.md) for featur
 |---|---|---|---|
 | Kimi K3.1 Pro target model (A3)<br>`Kimi-K3.1-Pro-w4a8` | Basic PD separation, [1M long-context PD](#52-long-context), and [pooled PD](#53-pooled-pd):<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 Atlas 800I A3 servers total.<br>High-throughput PD ([Section 5.4](#54-high-throughput-decode)):<br>2 Prefill instances (4 nodes each) + 1 shared Decode instance (8 nodes), 16 Atlas 800I A3 servers total.<br>Each node has 16 devices, 64 GB per device (64 GB × 16). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8) | Use the W4A8 quantized checkpoint for A3 with `--quantization ascend`. See [Section 5](#5-online-service-deployment) for the topology and loading options. |
 | Kimi K3.1 Pro target model (950DT Products)<br>`Kimi-K3.1-Pro-w4a8-mxfp` | Basic, 1M, and pooled PD separation:<br>1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), 8 950DT servers total.<br>High-throughput PD ([Section 5.4](#54-high-throughput-decode)):<br>1 Prefill instance (4 nodes) + 1 Decode instance (8 nodes), 12 950DT servers total.<br>Each node has 8 NPUs with 96 GB per device (96 GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp) | Use the W4A8_MXFP quantized checkpoint for 950DT Products with `--quantization ascend`. See the [950DT server specifications](https://www.hiascend.com/hardware/ai-server) and the host RAM/storage planning guidance below. |
-| Kimi K3.1 Pro DSpark draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark-preview` | Atlas 800I A3 and 950DT Products | [Hugging Face](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
 | Kimi K3.1 Pro DSpark sliding-window draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark` | Atlas 800I A3 and 950DT Products | [ModelScope](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
+| Kimi K3.1 Pro DSpark draft (A3 and 950DT Products)<br>`Kimi-K3.1-Pro-DSpark-preview` | Atlas 800I A3 and 950DT Products | [Hugging Face](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) | The same draft checkpoint supports both A3 and 950DT Products. Download it in addition to the platform-specific target model. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the Kimi K3.1 Pro release. DSpark is a speculative decoding method: a draft model proposes candidate tokens, which the target model then verifies. For DSpark in PD separation or pooled PD deployment, prepare a draft checkpoint compatible with the platform and target model and specify its local directory.
 
@@ -186,7 +186,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, `MASTER_PORT`, and `PREFILL_DP_RPC_PORT` variables. Run the script directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -465,7 +465,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables. Replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory. Run the script directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -779,7 +779,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
     Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>` and the same `<DECODE_DP_RPC_PORT>` on all four D nodes. Set `<DECODE_API_PORT>` to each node's actual API port. Start D0 before D1–D3.
 
-    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
+    The launcher passes the device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size as `$1`–`$7`. It also passes PCP as `$8` and PP as `$9`. Both must be `1` for this Decode template. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
 
     **Start the Proxy**
 
@@ -897,7 +897,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
     Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>` and the same `<DECODE_DP_RPC_PORT>` on all four D nodes. Set `<DECODE_API_PORT>` to each node's actual API port. Start D0 before D1–D3.
 
-    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
+    The launcher passes the device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size as `$1`–`$7`. It also passes PCP as `$8` and PP as `$9`. Both must be `1` for this Decode template. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
 
     **Start the Proxy**
 
@@ -977,7 +977,7 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV/HCCL ports, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, `MASTER_PORT`, and `PREFILL_DP_RPC_PORT` variables. Run the script directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -1236,7 +1236,7 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables. Replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory. Run the script directly with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -1506,7 +1506,7 @@ Both pooled PD examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 
 
 A3 uses a separate MetaService, 8 standalone Memcache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
 
-The supplied A3 reference uses **DP1 / PP4 / PCP16 / TP1 / DCP16** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, and DSpark. Both roles disable layerwise pool transfer (`use_layerwise=false`). The pooled example uses a separate MetaService host and one 1 GiB DRAM provider per P/D node. The 950DT Products engine templates below follow [Section 5.1.1](#511-create-the-engine-templates); see [Section 5.3.5](#535-create-the-engine-templates) for their lookup identifier assignments.
+The supplied A3 reference uses **DP1 / PP4 / PCP16 / TP1 / DCP16** on Prefill and **DP4 / PP1 / PCP1 / TP16 / DCP16** on Decode. Both roles use a maximum model length of `1048576`, INT8 attention/indexer caches, and DSpark. Both roles disable layerwise pool transfer (`use_layerwise=false`). Each A3 model node runs one 1 GiB DRAM provider. MetaService can run on a separate host. The 950DT Products pooled templates use the 1M settings from [Section 5.2.1](#521-create-the-engine-templates) and add `AscendStoreConnector` for Memcache. See [Section 5.3.5](#535-create-the-engine-templates) for the lookup identifiers.
 
 These are supplied deployment references. Environment readiness does not establish model-side pool hits, output correctness, or performance. Verify those on the deployed runtime as described in [Section 5.3.7](#537-verify-the-pool-and-model-service). Do not infer support for another cache layout from this reference.
 
@@ -1633,7 +1633,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
     ubsio.underfs.eviction.policy = lru
     ```
 
-    The reference sets `ubsio.standalone.force_new_disk=true` for fresh storage. Leave it disabled when reusing storage. Verify the target directory is empty and dedicated to this deployment before enabling it.
+    The example sets `ubsio.standalone.force_new_disk=false`. Keep this setting when reusing storage. Enable it only for fresh storage after verifying that the target directory is empty and dedicated to this deployment.
 
     Create `mmc-meta.conf` on the MetaService host. Keep the service and configuration store endpoints consistent with all eight local files.
 
@@ -1996,11 +1996,11 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
 
     Use the [1M templates](#521-create-the-engine-templates) as the baseline for parallelism, FP8 caches and DSpark. Keep the same draft checkpoint on both roles, with draft TP `1` on Prefill and `8` on Decode. Set `HCCL_BUFFSIZE` to `2000` on Prefill and `800` on Decode. Set `VLLM_SSM_CONV_STATE_LAYOUT=SD` on Prefill only.
 
-    Set `MODEL_PATH` to the local directory of the target checkpoint and `DRAFT_MODEL_PATH` to the compatible DSpark draft directory. Use the same paths on every node.
+    Set `MODEL_PATH` to the local directory of the target checkpoint and `DRAFT_MODEL_PATH` to the compatible DSpark draft directory. Use the same paths on every node. Replace `<PREFILL_ENGINE_ID>` and `<DECODE_ENGINE_ID>` with unique IDs for the corresponding engines.
 
     === "Prefill"
 
-        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables, then start it directly with Bash. The script automatically sets `--headless` on P1–P3.
+        Save the Prefill template below as `run_dp_template.sh`. Fill in the local IP, NIC, model paths, KV port, and the top-level `API_PORT`, `NODE_RANK`, `MASTER_ADDR`, and `MASTER_PORT` variables. Replace `<PROFILER_OUTPUT_DIR>` with a writable profiling output directory. Load the pool environment as described in [Section 5.3.6](#536-start-the-engines-and-proxy) before running the script with Bash. The script automatically sets `--headless` on P1–P3.
 
         ```bash
         #!/usr/bin/env bash
@@ -2343,7 +2343,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
 
     Set `<DECODE_DP_RANK>` to `0, 1, 2, 3` on D0–D3 respectively. Use the D0 IP for `<DECODE_MASTER_IP>`, `16331` for `<DECODE_DP_RPC_PORT>` and `29000` for `<DECODE_API_PORT>` on every host. Start D0 before D1–D3.
 
-    The launcher still passes Decode arguments `$1`–`$7`: device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
+    The launcher passes the device list, API port, DP size, DP rank, Decode master IP, DP RPC port, and TP size as `$1`–`$7`. It also passes PCP as `$8` and PP as `$9`. Both must be `1` for this Decode template. Configure master addresses and ports separately for P and D, and register the actual API endpoints with the Proxy.
 
     Set `lookup_rpc_port` to `0` on both roles. Use separate Mooncake KV base ports (`33100` for Prefill and `33500` for Decode).
 
@@ -2369,7 +2369,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
     | Prefix cache | Enabled | Disabled |
     | Pool role | `kv_producer` | `kv_consumer` |
 
-    Pooled PD uses the same 4P+4D layout as the basic deployment in [Section 5.1](#51-pd-deployment). The pooled templates in [Section 5.3.5](#535-create-the-engine-templates) load the Memcache environment and client configuration and add `AscendStoreConnector` on both Prefill and Decode.
+    As in [Section 5.1](#51-pd-deployment), pooled PD uses 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes). The pooled templates in [Section 5.3.5](#535-create-the-engine-templates) load the Memcache environment and client configuration and add `AscendStoreConnector` on both Prefill and Decode.
 
 === "950DT Products"
 
@@ -2689,7 +2689,7 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
 
 === "950DT Products"
 
-    This high-throughput PD configuration uses one four-host Prefill instance and one eight-host Decode instance on 950DT Products, with eight NPUs per host and twelve model hosts in total. Prefill follows the 1M configuration in [Section 5.2](#52-long-context): **DP1 / PP4 / PCP8 / DCP8 / TP1**, with layer partition `24,24,24,21`. Decode uses **DP64 / TP1 / EP64 / DCP1 / PCP1 / PP1**, with eight local DP ranks per host. Its seven `finegrained_tp_config` components use local TP8 across each host's DP ranks; the standard `--tensor-parallel-size` remains `1`.
+    This high-throughput PD configuration uses one four-host Prefill instance and one eight-host Decode instance on 950DT Products, with eight NPUs per host and twelve model hosts in total. Prefill retains the parallelism (**DP1 / PP4 / PCP8 / DCP8 / TP1**) and layer partition (`24,24,24,21`) from [Section 5.2](#52-long-context). Both roles use four speculative tokens in this high-throughput deployment. Decode uses **DP64 / TP1 / EP64 / DCP1 / PCP1 / PP1**, with eight local DP ranks per host. Its seven `finegrained_tp_config` components use local TP8 across each host's DP ranks; the standard `--tensor-parallel-size` remains `1`.
 
     Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Section 3](#3-prerequisites) and [Section 4](#4-installation). This Decode configuration receives KV through `MooncakeConnectorV2` and uses `PreemptOffloadConnector` with the recompute scheduler, following the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp). See the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for host memory and container shared-memory sizing.
 
@@ -2886,7 +2886,6 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
             --prefill-context-parallel-size 1 \
             --pipeline-parallel-size 1 \
             --enable-expert-parallel \
-            --enable-ep-weight-filter \
             --safetensors-load-strategy lazy \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
@@ -2904,8 +2903,6 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
             --tokenizer-mode kimi_k3 \
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
-            --skip-mm-profiling \
-            --no-mm-device-do-normalize \
             --enable-auto-tool-choice \
             --reasoning-parser kimi_k3 \
             --tool-call-parser kimi_k3 \
@@ -3201,11 +3198,11 @@ The following accuracy results were reported for Kimi K3.1 Pro with PD separatio
 
 | Dataset | Version | Metric | Mode | Score (%) | Deployment |
 |---|---|---|---|---|---|
-| GPQA | - | accuracy | gen | 92.93 | 950DT Products, PD separation |
-| MMMU-Pro | - | accuracy | gen | 83.75 | 950DT Products, PD separation |
-| DeepSWE | - | accuracy | gen | 78.76 | 950DT Products, PD separation |
+| GPQA | - | accuracy | gen | 94.95 | 950DT Products, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.47 | 950DT Products, PD separation |
+| DeepSWE | - | accuracy | gen | 74.34 | 950DT Products, PD separation |
 | GPQA | - | accuracy | gen | 93.94 | Atlas 800I A3, PD separation |
-| MMMU-Pro | - | accuracy | gen | 83.06 | Atlas 800I A3, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.35 | Atlas 800I A3, PD separation |
 | DeepSWE | - | accuracy | gen | 75.22 | Atlas 800I A3, PD separation |
 
 ### 7.1 Using AISBench {: #71-using-aisbench}
