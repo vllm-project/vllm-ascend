@@ -133,7 +133,14 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # QuaRot targets require draft weights to be aligned after sharing
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
+            shared_head = getattr(model, "lm_head", None)
             model.post_process(self.vllm_config)
+            if shared_head is not None and model.lm_head is not shared_head:
+                # QuaRot rebuilt the head in the draft dtype. Drop the input
+                # cast and projection dtype inherited from the target head.
+                self.shared_head_dtype = None
+                if getattr(model, "logits_processor", None) is not None:
+                    model.logits_processor.head_dtype = model.lm_head.weight.dtype
         return model
 
     def _build_attn_metadata(
