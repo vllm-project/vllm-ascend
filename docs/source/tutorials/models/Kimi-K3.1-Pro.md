@@ -454,9 +454,9 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
     On 950DT Products, the Prefill instance uses DP1 / PP4 / PCP8 / DCP8 / TP1 with layer partition `24,24,24,21`. The Decode instance uses DP4 / TP8 / DCP8. Only P0 exposes a Prefill API; P1–P3 use `--headless`, and all four Decode nodes expose APIs.
 
-    The basic configuration uses `--max-model-len 140000` on both roles. For 1M context, use the templates in [Section 5.2](#52-long-context). The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable ReplaySSM (`--use-replayssm`), Model Runner V2, and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode and `HCCL_EXEC_TIMEOUT=3600`.
+    The basic configuration uses `--max-model-len 140000` on both roles. For 1M context, use the templates in [Section 5.2](#52-long-context). The target model uses W4A8_MXFP weights with `--quantization ascend`; the main attention and indexer K caches use FP8. Both roles enable ReplaySSM (`--use-replayssm`), Model Runner V2, and CCU communication (`HCCL_OP_EXPANSION_MODE=CCU_SCHED`), with `HCCL_BUFFSIZE` set to `2000/800` on Prefill/Decode and `HCCL_EXEC_TIMEOUT=2040`.
 
-    Prefill uses eager execution, memory utilization `0.90`, a batched-token limit of `24576`, and a sequence limit of `64`, with `enable_shared_expert_dp=true` and `enable_fused_mc2=2` (MegaMoE). Prefill also sets DCP8 and `VLLM_SSM_CONV_STATE_LAYOUT=SD`. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use block size and interleave size `1536`.
+    Prefill uses eager execution, memory utilization `0.85`, a batched-token limit of `16384`, and a sequence limit of `64`, with `enable_shared_expert_dp=true` and `enable_fused_mc2=2` (MegaMoE). Prefill also sets DCP8 and `VLLM_SSM_CONV_STATE_LAYOUT=SD`. Decode uses `FULL_DECODE_ONLY`, memory utilization `0.92`, a batched-token limit of `768`, and a sequence limit of `64`, with MLAPO, shared-expert multistream overlap, and scheduler recomputation enabled. Both roles use the `BLHNC` KV cache layout and a block size of `1536`. Set `--cp-kv-cache-interleave-size` to `128` on Prefill and `512` on Decode.
 
     The current TP1 configuration does not meet the TP > 1 requirement for shared-expert DP, so `enable_shared_expert_dp=true` does not imply that this path is active; check startup logs for the matching version. All 950DT Products templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
 
@@ -507,13 +507,14 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
         export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -542,7 +543,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
+            --cp-kv-cache-interleave-size 128 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -550,8 +551,8 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --enable-expert-parallel \
             --max-num-seqs 64 \
             --max-model-len 140000 \
-            --max-num-batched-tokens 24576 \
-            --gpu-memory-utilization 0.90 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
             --quantization ascend \
@@ -563,7 +564,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -572,6 +573,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                 "engine_id": "'"$ENGINE_ID"'",
                 "kv_connector_extra_config": {
                     "prefill": {
+                        "pp_layer_partition": "24,24,24,21",
                         "pp_size": 4,
                         "pcp_size": 8,
                         "dcp_size": 8,
@@ -639,13 +641,14 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
         export HCCL_BUFFSIZE=800
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -670,7 +673,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --prefill-context-parallel-size 1 \
             --pipeline-parallel-size 1 \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
+            --cp-kv-cache-interleave-size 512 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -700,6 +703,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                 "engine_id": "'"$ENGINE_ID"'",
                 "kv_connector_extra_config": {
                     "prefill": {
+                        "pp_layer_partition": "24,24,24,21",
                         "pp_size": 4,
                         "pcp_size": 8,
                         "dcp_size": 8,
@@ -945,15 +949,15 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | DP / TP / PP | `1 / 1 / 4` | `4 / 8 / 1` |
     | PCP / DCP | `8 / 8` | `1 / 8` |
     | `VLLM_PP_LAYER_PARTITION` | `24,24,24,21` | Not explicitly set |
-    | `--block-size` / `--cp-kv-cache-interleave-size` | `1536 / 1536` | `1536 / 1536` |
+    | `--block-size` / `--cp-kv-cache-interleave-size` | `1536 / 128` | `1536 / 512` |
     | `--max-model-len` | `140000` | `140000` |
-    | `--max-num-batched-tokens` | `24576` | `768` |
+    | `--max-num-batched-tokens` | `16384` | `768` |
     | `--use-replayssm` | Enabled | Enabled |
     | `VLLM_SSM_CONV_STATE_LAYOUT` | `SD` | Not explicitly set |
     | `enable_fused_mc2` | `2` (MegaMoE) | Not explicitly set |
-    | `HCCL_EXEC_TIMEOUT` | `3600` | `3600` |
+    | `HCCL_EXEC_TIMEOUT` | `2040` | `2040` |
     | `--max-num-seqs` | `64` | `64` |
-    | `--gpu-memory-utilization` | `0.90` | `0.92` |
+    | `--gpu-memory-utilization` | `0.85` | `0.92` |
     | `--kv-cache-dtype` / `--attention_config.indexer_kv_dtype` | `fp8 / fp8` | `fp8 / fp8` |
     | `HCCL_OP_EXPANSION_MODE` / `HCCL_BUFFSIZE` | `CCU_SCHED / 2000` | `CCU_SCHED / 800` |
     | Graph mode | Eager | `FULL_DECODE_ONLY` |
@@ -1290,13 +1294,14 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
         export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -1325,7 +1330,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
+            --cp-kv-cache-interleave-size 128 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -1333,8 +1338,8 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
             --enable-expert-parallel \
             --max-num-seqs 64 \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 24576 \
-            --gpu-memory-utilization 0.90 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
             --quantization ascend \
@@ -1346,7 +1351,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -1355,6 +1360,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
                 "engine_id": "'"$ENGINE_ID"'",
                 "kv_connector_extra_config": {
                     "prefill": {
+                        "pp_layer_partition": "24,24,24,21",
                         "pp_size": 4,
                         "pcp_size": 8,
                         "dcp_size": 8,
@@ -1422,13 +1428,14 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
         export HCCL_BUFFSIZE=800
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -1453,7 +1460,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
             --prefill-context-parallel-size 1 \
             --pipeline-parallel-size 1 \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
+            --cp-kv-cache-interleave-size 512 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -1483,6 +1490,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
                 "engine_id": "'"$ENGINE_ID"'",
                 "kv_connector_extra_config": {
                     "prefill": {
+                        "pp_layer_partition": "24,24,24,21",
                         "pp_size": 4,
                         "pcp_size": 8,
                         "dcp_size": 8,
