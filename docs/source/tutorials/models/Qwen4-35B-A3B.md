@@ -32,9 +32,9 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 
 The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
 
-!!! note "Image and checkpoint pairing (0-day vs v0.35.0rc1)"
+!!! note "Image and checkpoint pairing (0-day vs nightly-main)"
 
-    - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products; **experimental support**, as full performance validation data is not yet complete) listed in the table above.
+    - **vLLM Ascend `nightly-main` (or later releases containing the unified QSA KV cache allocator):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products; **experimental support**, as full performance validation data is not yet complete) listed in the table above.
     - **Initial 0-day images (`quay.io/ascend/vllm-ascend:qwen4-35b-a3b`, `qwen4-35b-a3b-a3`, `qwen4-35b-a3b-a5`):** Pair only with the earlier 0-day W4A8 checkpoints — [`Eco-Tech/Qwen4-35B-A3B-w4a8`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) (A2 / A3 series) and [`Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp) (950DT products). Do not mix the initial 0-day images with the updated `*-mtp` or `w4a8c8*` checkpoints.
 
 ## 4 Installation {: #4-installation }
@@ -45,13 +45,13 @@ The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, 
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select the container image for your target hardware (`{{ vllm_ascend_version }}`, targeting vLLM Ascend v0.35.0rc1 or later). Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
+Select the container image for your target hardware (`nightly-main`, or a later official release containing the unified QSA KV cache allocator). Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
 
 !!! note "Initial 0-day container images and legacy W4A8 checkpoints"
 
-    Run Docker on the host. `IMAGE` selects the vLLM Ascend image (replace `{{ vllm_ascend_version }}` with the `v0.35.0rc1` or `nightly-main` tag when copying raw Markdown); `NAME` is the container name used by `docker exec`. Use matching vLLM, vLLM Ascend, CANN, and TorchNPU versions across all participating hosts.
+    Run Docker on the host. `IMAGE` selects the vLLM Ascend image (`nightly-main` / `nightly-main-a3` / `nightly-main-a5`, matching the `VLLM_KV_CACHE_LAYOUT=LBHNC` commands below); `NAME` is the container name used by `docker exec`. Use matching vLLM, vLLM Ascend, CANN, and TorchNPU versions across all participating hosts.
 
-    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
+    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8` / `w4a8-mxfp-mtp`) examples with `VLLM_KV_CACHE_LAYOUT=LBHNC` target **`nightly-main`** (or later releases). On earlier `v0.35.0rc1` images that still require `BLHNC`, keep `VLLM_KV_CACHE_LAYOUT=BLHNC`. If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
 
     | Hardware | 0-day Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM Ascend version |
     | --- | --- | --- | --- | --- | --- | --- |
@@ -63,7 +63,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
+    export IMAGE=quay.io/ascend/vllm-ascend:nightly-main
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -81,7 +81,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export IMAGE=quay.io/ascend/vllm-ascend:nightly-main-a3
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -99,7 +99,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
+    export IMAGE=quay.io/ascend/vllm-ascend:nightly-main-a5
     export NAME=vllm-ascend
 
     docker run --rm \
