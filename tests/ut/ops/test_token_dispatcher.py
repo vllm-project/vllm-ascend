@@ -950,6 +950,20 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
                 torch.testing.assert_close(preprocess.call_args.args[0], expected_hidden)
                 torch.testing.assert_close(result.combine_metadata.topk_weights, expected_weights)
 
+    def test_token_dispatch_rejects_input_weighting_with_multiple_experts(self):
+        token_input = build_token_dispatch_input_fixture(
+            hidden_states=torch.full((2, 16), 4.0),
+            topk_weights=torch.tensor([[0.5, 0.5], [0.25, 0.75]]),
+            topk_ids=torch.tensor([[0, 1], [1, 0]]),
+            apply_router_weight_on_input=True,
+        )
+        with (
+            patch.object(self.dispatcher, "_dispatch_preprocess") as preprocess,
+            self.assertRaisesRegex(AssertionError, "Only support topk=1"),
+        ):
+            self.dispatcher.token_dispatch(token_input)
+        preprocess.assert_not_called()
+
     def _mock_split_copy_state(self, dispatcher):
         input_splits_cpu = torch.empty(2, dtype=torch.int64)
         output_splits_cpu = torch.empty(2, dtype=torch.int64)
