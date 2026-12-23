@@ -379,7 +379,8 @@ def _quantize_sorted_mxfp8(states: torch.Tensor) -> tuple[torch.Tensor, torch.Te
 class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadata]):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.explicit_mxfp8_quant = envs.VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT
+        configured = get_ascend_config().explicit_mxfp8_ag_quant
+        self.explicit_mxfp8_quant = envs.VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT if configured is None else configured
         self.max_num_tokens = kwargs.get("max_num_tokens")
         num_experts_local = kwargs.get("num_local_experts", 0)
         self.num_experts_local = (
