@@ -340,12 +340,12 @@ __aicore__ inline void CompressorBlockCubePerf<COMP>::ComputeMm1(const RunInfo &
     // hSize为K_SIZE=512的倍数
     uint32_t hSize = constInfo_.hSize;
     // Batch-dependent D tiling can assign the same output channel to a different core.
-    const uint32_t hIdxStart = (constInfo_.aiCoreIdx % constInfo_.dBasicBlockNum) * K_L1_BASE;
+    const uint32_t hIdxStart = constInfo_.batchInvariant ? 0 : (constInfo_.aiCoreIdx % constInfo_.dBasicBlockNum) * K_L1_BASE;
     for (uint32_t h = 0; h < hSize; h += K_SIZE) {
         for (uint32_t k = 0; k < K_SIZE; k += K_L1_BASE) {
             bool isFirst = (h == 0 && k == 0);
             bool isLast = ((h + K_SIZE >= hSize) && (k + K_L1_BASE >= K_SIZE));
-            uint32_t hIdx = constInfo_.batchInvariant ? h + k : (h + k + hIdxStart) % hSize;
+            uint32_t hIdx = (h + k + hIdxStart) % hSize;    // h方向错位搬运
             WaitFlag<HardEvent::MTE1_MTE2>(X_EVENT0 + xBufId);
             LocalTensor<X_T> xL1Tensor = xBufL1.GetWithOffset<X_T>(L1_X_SIZE / sizeof(X_T), xBufId * L1_X_SIZE);
             CopyXGmToL1(info, xL1Tensor, hIdx, K_L1_BASE);
