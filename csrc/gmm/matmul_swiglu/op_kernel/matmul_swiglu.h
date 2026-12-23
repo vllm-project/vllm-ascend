@@ -92,13 +92,19 @@ public:
         uint32_t a2Bytes = a2PingpongSize * sizeof(inT);
         uint32_t b2Bytes = b2PingpongSize * sizeof(inT);
 
+        // A-resident: full A NZ tile [ma0, K] lives at A1[0, aResElems), loaded
+        // once (interleaved with B in K-loop on the first nBlock) and reused by
+        // all subsequent nBlocks. B1 ping-pong starts right after it.
+        uint32_t aResElems = kMinAlignedM * K_;
+        uint32_t b1BaseBytes = aResident_ ? (aResElems * sizeof(inT)) : a1TotalBytes;
+        LocalTensor<inT> a1Resident(TPosition::A1, 0, aResElems);
         LocalTensor<inT> a1LocalPing(TPosition::A1, 0, a1PingpongSize);
         LocalTensor<inT> a1LocalPong(TPosition::A1, a1PingpongSize * sizeof(inT), a1PingpongSize);
         LocalTensor<inT> a2LocalPing(TPosition::A2, 0, a2PingpongSize);
         LocalTensor<inT> a2LocalPong(TPosition::A2, a2Bytes, a2PingpongSize);
 
-        LocalTensor<inT> b1LocalPing(TPosition::B1, a1TotalBytes, b1PingpongSize);
-        LocalTensor<inT> b1LocalPong(TPosition::B1, a1TotalBytes + b1PingpongSize * sizeof(inT), b1PingpongSize);
+        LocalTensor<inT> b1LocalPing(TPosition::B1, b1BaseBytes, b1PingpongSize);
+        LocalTensor<inT> b1LocalPong(TPosition::B1, b1BaseBytes + b1PingpongSize * sizeof(inT), b1PingpongSize);
         LocalTensor<inT> b2LocalPing(TPosition::B2, 0, b2PingpongSize);
         LocalTensor<inT> b2LocalPong(TPosition::B2, b2Bytes, b2PingpongSize);
         LocalTensor<float> cLocal(TPosition::CO1, 0, kBaseM * kBaseN);
@@ -110,8 +116,8 @@ public:
         for (uint32_t nBlockIdx = 0; nBlockIdx < nLoopCount_; nBlockIdx++) {
             for (uint32_t mBlockIdx = 0; mBlockIdx < mLoopCount_; mBlockIdx++) {
                 if ASCEND_IS_AIC {
-                    ProcessLoopAic(a1LocalPing, a1LocalPong, a2LocalPing, a2LocalPong, b1LocalPing, b1LocalPong,
-                        b2LocalPing, b2LocalPong, cLocal, mBlockIdx, nBlockIdx);
+                    ProcessLoopAic(a1LocalPing, a1LocalPong, a1Resident, a2LocalPing, a2LocalPong,
+                        b1LocalPing, b1LocalPong, b2LocalPing, b2LocalPong, cLocal, mBlockIdx, nBlockIdx);
                 }
                 if ASCEND_IS_AIV {
                     SwigluFromUB(mBlockIdx, nBlockIdx);
@@ -146,7 +152,7 @@ private:
     }
 
     __aicore__ inline void ProcessLoopAic(
-        LocalTensor<inT>& a1LocalPing, LocalTensor<inT>& a1LocalPong,
+        LocalTensor<inT>& a1LocalPing, LocalTensor<inT>& a1LocalPong, LocalTensor<inT>& a1Resident,
         LocalTensor<inT>& a2LocalPing, LocalTensor<inT>& a2LocalPong,
         LocalTensor<inT>& b1LocalPing, LocalTensor<inT>& b1LocalPong,
         LocalTensor<inT>& b2LocalPing, LocalTensor<inT>& b2LocalPong,
@@ -157,11 +163,19 @@ private:
         uint8_t a1CopyInIdx = 0;
         uint8_t b1CopyInIdx = 0;
 
-        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
-        DataCopyInA(a1LocalPing, a1NextKChunkIdx, mBlockIdx);
-        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
-        a1NextKChunkIdx += kStepKa;
-        a1CopyInIdx ^= 1;
+        bool loadAHere = (!aResident_) || (nBlockIdx == 0);
+        if (loadAHere) {
+            WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+            if (aResident_) {
+                uint32_t ma = AlignedM(mBlockIdx);
+                DataCopyInA(a1Resident[a1NextKChunkIdx * kBaseK * ma], a1NextKChunkIdx, mBlockIdx, ma, CurM(mBlockIdx));
+            } else {
+                DataCopyInA(a1LocalPing, a1NextKChunkIdx, mBlockIdx);
+            }
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+            a1NextKChunkIdx += kStepKa;
+            a1CopyInIdx ^= 1;
+        }
 
         WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID2);
         DataCopyInB(b1LocalPing, b1NextKChunkIdx, nBlockIdx);
@@ -183,17 +197,22 @@ private:
 
             WaitFlag<HardEvent::M_MTE1>(mte1DBFlag_);
 
-            if (kOffsetInChunkA == 0) {
+            if (loadAHere && (kOffsetInChunkA == 0)) {
                 WaitFlag<HardEvent::MTE2_MTE1>((a1ReadIdx == 0) ? EVENT_ID0 : EVENT_ID1);
             }
             if (kOffsetInChunkB == 0) {
                 WaitFlag<HardEvent::MTE2_MTE1>((b1ReadIdx == 0) ? EVENT_ID2 : EVENT_ID3);
             }
 
-            DataLoadA(a1ReadBuf, a2Local, mBlockIdx, kOffsetInChunkA);
+            if (aResident_) {
+                uint32_t ma = AlignedM(mBlockIdx);
+                DataLoadARes(a1Resident, a2Local, ma, kBlockIdx * kBaseK * ma);
+            } else {
+                DataLoadA(a1ReadBuf, a2Local, mBlockIdx, kOffsetInChunkA);
+            }
             DataLoadB(b1ReadBuf, b2Local, nBlockIdx, kOffsetInChunkB);
 
-            if ((kOffsetInChunkA + 1) == kStepKa) {
+            if (loadAHere && ((kOffsetInChunkA + 1) == kStepKa)) {
                 SetFlag<HardEvent::MTE1_MTE2>((a1ReadIdx == 0) ? EVENT_ID0 : EVENT_ID1);
             }
             if ((kOffsetInChunkB + 1) == kStepKb) {
@@ -210,10 +229,17 @@ private:
                 b1NextKChunkIdx += kStepKb;
                 b1CopyInIdx ^= 1;
             }
-            if (((kBlockIdx == 0) || ((kOffsetInChunkA + 1) == kStepKa)) && a1NextKChunkIdx < kLoopCount_) {
+            if (loadAHere && (((kBlockIdx == 0) || ((kOffsetInChunkA + 1) == kStepKa)) &&
+                              a1NextKChunkIdx < kLoopCount_)) {
                 LocalTensor<inT> a1WriteBuf = (a1CopyInIdx == 0) ? a1LocalPing : a1LocalPong;
                 WaitFlag<HardEvent::MTE1_MTE2>((a1CopyInIdx == 0) ? EVENT_ID0 : EVENT_ID1);
-                DataCopyInA(a1WriteBuf, a1NextKChunkIdx, mBlockIdx);
+                if (aResident_) {
+                    uint32_t ma = AlignedM(mBlockIdx);
+                    DataCopyInA(a1Resident[a1NextKChunkIdx * kBaseK * ma], a1NextKChunkIdx, mBlockIdx,
+                                ma, CurM(mBlockIdx));
+                } else {
+                    DataCopyInA(a1WriteBuf, a1NextKChunkIdx, mBlockIdx);
+                }
                 SetFlag<HardEvent::MTE2_MTE1>((a1CopyInIdx == 0) ? EVENT_ID0 : EVENT_ID1);
                 a1NextKChunkIdx += kStepKa;
                 a1CopyInIdx ^= 1;
@@ -291,6 +317,13 @@ private:
         baseNCount_ = actualSingleCoreN_ / kBaseN;
         tailN_ = actualSingleCoreN_ % kBaseN;
         tailNAlign_ = Std::ceil_division(tailN_, kCubeBlock) * kCubeBlock;
+
+        // Small-M A-resident fast path: A NZ tile (ma0*K) + B1 ping-pong (128KB)
+        // fits in L1. Load A once (interleaved with B on first nBlock) and reuse
+        // across all nBlocks, removing per-nBlock A ND2NZ re-reads that dominate
+        // MTE2 at M<=32. mA layout is K-outer NZ (dstNzC0Stride=ma).
+        uint64_t aNzBytes = static_cast<uint64_t>(kMinAlignedM) * K_ * sizeof(inT);
+        aResident_ = (mLoopCount_ == 1) && (actualSingleCoreM_ <= kMinAlignedM) && (aNzBytes <= 256u * 1024u);
     }
 
     // Row count (unaligned, valid rows) and aligned tile height of the mBlock.
@@ -312,8 +345,12 @@ private:
 
     __aicore__ inline void DataCopyInA(LocalTensor<inT> a1Local, uint32_t kChunkIdx, uint32_t mBlockIdx)
     {
-        uint32_t curM = CurM(mBlockIdx);
-        uint32_t ma = AlignedM(mBlockIdx);
+        DataCopyInA(a1Local, kChunkIdx, mBlockIdx, AlignedM(mBlockIdx), CurM(mBlockIdx));
+    }
+
+    __aicore__ inline void DataCopyInA(LocalTensor<inT> a1Local, uint32_t kChunkIdx, uint32_t mBlockIdx,
+                                       uint32_t ma, uint32_t curM)
+    {
         Nd2NzParams nd2nzParams;
         nd2nzParams.ndNum = 1;
         nd2nzParams.nValue = curM;
@@ -382,6 +419,22 @@ private:
         loadDataParams.kStep = Std::ceil_division(kBaseK, kCubeBlock);
         loadDataParams.srcStride = maFrac;  // L1 A1 C0 pitch = ma/16
         loadDataParams.dstStride = maFrac;  // L0A dense pitch = ma/16
+        loadDataParams.sid = 0;
+        loadDataParams.ifTranspose = false;
+        LoadData(a2Local, a1Local[srcAddr], loadDataParams);
+    }
+
+    __aicore__ inline void DataLoadARes(
+        LocalTensor<inT> a1Local, LocalTensor<inT> a2Local, uint32_t ma, uint32_t srcAddr)
+    {
+        uint32_t maFrac = Std::ceil_division(ma, kCubeBlock);
+        LoadData2DParamsV2 loadDataParams;
+        loadDataParams.mStartPosition = 0;
+        loadDataParams.kStartPosition = 0;
+        loadDataParams.mStep = maFrac;
+        loadDataParams.kStep = Std::ceil_division(kBaseK, kCubeBlock);
+        loadDataParams.srcStride = maFrac;
+        loadDataParams.dstStride = maFrac;
         loadDataParams.sid = 0;
         loadDataParams.ifTranspose = false;
         LoadData(a2Local, a1Local[srcAddr], loadDataParams);
@@ -510,6 +563,7 @@ private:
     uint32_t singleCoreK_ = 0;
     uint32_t singleCoreN_ = 0;
     bool weightNz_ = false;
+    bool aResident_ = false;
     uint32_t nIterIdx_ = 0;
 
     // sliced global tensors for this core
