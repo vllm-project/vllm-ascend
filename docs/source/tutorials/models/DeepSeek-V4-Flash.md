@@ -310,6 +310,10 @@ PD (Prefill-Decode) separation addresses these issues by running Prefill and Dec
 
 The following sections describe multi-node PD separation deployment on Atlas 800I A3 (128GB × 8) and Atlas 800I A2 (64GB × 8), and single-node PD separation on 950DT products (96GB × 8).
 
+!!! note "Required startup order and KV-transfer troubleshooting"
+
+    Start Decode first, wait until every Decode API endpoint returns HTTP 200 from `GET /health`, then start Prefill and wait until every Prefill API endpoint returns HTTP 200 from `GET /health`. Start the proxy only after all Prefill and Decode endpoints are healthy. Starting Prefill before Decode finishes initializing can cause KV-transfer startup failures. When KV transfer fails, the proxy can return HTTP 500 for proxied requests while direct requests to the Prefill and Decode APIs still succeed; inspect the Prefill and Decode engine logs for Mooncake KV-transfer errors, then restart in the order Decode → Prefill → Proxy.
+
 === "950DT products with DSpark"
 
     #### 950DT products PD Separation Deployment with DSpark {: #524-950dt-series-pd-separation-deployment }
@@ -575,9 +579,9 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 2>&1 | tee "v4_flash_d_dp${4}.log"
             ```
 
-    3. Start the services.
+    3. Start the services in the required order: Decode first, then Prefill.
 
-        Open separate terminals in the same container and run the commands from the directory containing `launch_online_dp.py` and the startup scripts. Start Prefill and Decode in separate terminals. The startup sequence is Prefill and Decode → Proxy. Both roles use the same node IP but different DP RPC ports.
+        Open separate terminals in the same container and run the commands from the directory containing `launch_online_dp.py` and the startup scripts. Start Decode first and wait until all four Decode API endpoints on ports `7200`–`7203` return HTTP 200 from `GET /health`, then start Prefill and wait until its API endpoint on port `7100` returns HTTP 200 from `GET /health`. Both roles use the same node IP but different DP RPC ports. The startup sequence is Decode → Prefill → Proxy.
 
         - Decode (NPUs 4–7)
 
@@ -595,7 +599,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     4. Deploy the P-D disaggregation proxy.
 
-        Wait until the Prefill API endpoint and all four Decode API endpoints are healthy, then deploy the P-D disaggregation proxy as described in [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
+        Start the proxy only after the Prefill API endpoint (`7100`) and all four Decode API endpoints (`7200`–`7203`) return HTTP 200 from `GET /health`. Deploy the P-D disaggregation proxy as described in [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
 
     Key Parameter Descriptions:
 
@@ -906,27 +910,29 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 }'
             ```
 
-    3. Start the server with the following command on each node.
+    3. Start the servers in the required order: Decode first, then Prefill.
 
-        1. Prefill node
+        1. Decode node
 
-            For DSpark (`A3 series`), use PCP8, DP2, and TP1:
-
-            ```shell
-            # change ip to your own
-            python launch_online_dp.py --dp-size 2 --tp-size 1 --pcp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address xx.xx.xx.1 --dp-rpc-port 12321 --vllm-start-port 7100
-            ```
-
-        2. Decode node
+            Start Decode and wait until all sixteen Decode API endpoints on ports `7100`–`7115` return HTTP 200 from `GET /health`:
 
             ```shell
             # change ip to your own
             python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 16 --dp-rank-start 0 --dp-address xx.xx.xx.2 --dp-rpc-port 12321 --vllm-start-port 7100
             ```
 
+        2. Prefill node
+
+            For DSpark (`A3 series`), use PCP8, DP2, and TP1. Start Prefill only after all Decode endpoints are healthy, and wait until both Prefill API endpoints on ports `7100`–`7101` return HTTP 200 from `GET /health`:
+
+            ```shell
+            # change ip to your own
+            python launch_online_dp.py --dp-size 2 --tp-size 1 --pcp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address xx.xx.xx.1 --dp-rpc-port 12321 --vllm-start-port 7100
+            ```
+
     4. Deploy the P-D disaggregation proxy.
 
-        Refer to [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md) to deploy the P-D disaggregation proxy.
+        Start the proxy only after all Prefill and Decode API endpoints return HTTP 200 from `GET /health`. Refer to [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md) to deploy the P-D disaggregation proxy.
 
 === "A2 series"
 
@@ -975,7 +981,9 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     A 1M PD request was validated on A2: 256 requests at `--max-model-len 1048576` completed with zero failures. The Decode KV pool was measured at 2,431,352 tokens within 21.05 GiB, so one 1M-token request needs roughly 9.7 GiB and fits.
 
-    **Prefill: run this complete script on each P node.** Set `p_rank=0` on node A and `p_rank=1` on node B; keep `head_ip` pointing at P node A. Start both ranks before waiting for readiness.
+    Start Decode before Prefill: run the Decode script below on both D nodes and wait until all sixteen Decode API endpoints return HTTP 200 from `GET /health`, then run the Prefill script on both P nodes and wait until both Prefill API endpoints return HTTP 200 from `GET /health`. Start the proxy only after all Prefill and Decode endpoints are healthy.
+
+    **Prefill: run this complete script on each P node.** Set `p_rank=0` on node A and `p_rank=1` on node B; keep `head_ip` pointing at P node A. Start both ranks only after all Decode endpoints return HTTP 200 from `GET /health`, then wait for both Prefill endpoints to return HTTP 200 from `GET /health`.
 
     ```shell
     set -euo pipefail
@@ -1059,7 +1067,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
       --kv-transfer-config "$kv_config"
     ```
 
-    **Decode: run this complete script on each D node.** Set `rank_offset=0` on node A and `rank_offset=8` on node B; keep `head_ip` pointing at D node A. Launch all ranks before waiting for readiness.
+    **Decode: run this complete script on each D node.** Set `rank_offset=0` on node A and `rank_offset=8` on node B; keep `head_ip` pointing at D node A. Launch all ranks and wait until every Decode endpoint returns HTTP 200 from `GET /health` before starting Prefill.
 
     ```shell
     set -euo pipefail
@@ -1142,7 +1150,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
     wait
     ```
 
-    **Start the proxy after all endpoints are healthy.** From the repository root, run the following complete command block. Use four workers for the standard configuration; the recorded long-input configuration used one. Revalidate proxy workers with the client load:
+    **Start the proxy after all Prefill and Decode endpoints return HTTP 200 from `GET /health`.** From the repository root, run the following complete command block. Use four workers for the standard configuration; the recorded long-input configuration used one. Revalidate proxy workers with the client load:
 
     ```shell
     set -euo pipefail
@@ -1176,7 +1184,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
 ### 5.3 KV Cache Pool Deployment {: #53-memcache-kv-cache-pool-deployment }
 
-This section provides PD separation deployment examples with a KV Cache Pool for cross-engine KV cache reuse. The 950DT and A3 examples use the Memcache backend, while the A2 examples cover both Mooncake and Memcache. Each hardware tab describes backend and storage configuration, Prefill and Decode startup steps, and KV cache reuse verification.
+This section provides PD separation deployment examples with a KV Cache Pool for cross-engine KV cache reuse. The 950DT and A3 examples use the Memcache backend, while the A2 examples cover both Mooncake and Memcache. Each hardware tab describes backend and storage configuration, Prefill and Decode startup steps, and KV cache reuse verification. Pooled PD deployments follow the same required startup order and KV-transfer troubleshooting as Section 5.2: start Decode first, wait for `/health`, then start Prefill, and start the proxy last.
 
 === "950DT products"
 
@@ -1436,9 +1444,9 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             python -c "from memcache_hybrid import MetaService; MetaService.main()"
             ```
 
-            After the MetaService is ready, start Prefill and Decode in separate terminals in the same container. The startup sequence is MetaService → Prefill and Decode → Proxy.
+            After the MetaService is ready, start Decode first and wait until all four Decode API endpoints on ports `7200`–`7203` return HTTP 200 from `GET /health`, then start Prefill and wait until its API endpoint on port `7100` returns HTTP 200 from `GET /health`. The startup sequence is MetaService → Decode → Prefill → Proxy.
 
-        2. Start Prefill and Decode in separate terminals in the same container. Run both commands from the directory containing the shared launcher and the pooled scripts. Replace `MEMCACHE_CONFIG_DIR` with the directory prepared above. Both roles use the same node IP but different DP RPC ports.
+        2. Start Decode, then Prefill, in separate terminals in the same container. Run both commands from the directory containing the shared launcher and the pooled scripts. Replace `MEMCACHE_CONFIG_DIR` with the directory prepared above. Both roles use the same node IP but different DP RPC ports.
 
             - Decode (NPUs 4–7)
 
@@ -1456,7 +1464,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         3. Start the Proxy and Verify KV Cache Pool Reuse
 
-            Wait until the Prefill API endpoint and all four Decode API endpoints are healthy, then start the proxy using the configuration from [the 950DT PD deployment example](#524-950dt-series-pd-separation-deployment). Send a generation request to `<proxy_ip>:1999` as described in [Section 6](#6-functional-verification). Confirm that the response contains generated text.
+            Wait until the Prefill API endpoint (`7100`) and all four Decode API endpoints (`7200`–`7203`) return HTTP 200 from `GET /health`, then start the proxy using the configuration from [the 950DT PD deployment example](#524-950dt-series-pd-separation-deployment). Send a generation request to `<proxy_ip>:1999` as described in [Section 6](#6-functional-verification). Confirm that the response contains generated text.
 
             To verify KV Cache Pool reuse, send an initial request to warm up the cache, then send another request with the same identical token prefix. Check the Prefill logs for KV Pool lookup/get/put operations and cache-hit information. An HTTP 200 response alone does not confirm KV Cache Pool reuse. For details, refer to [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
@@ -1867,7 +1875,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --dp-address "<DECODE_NODE_IP>" --dp-rpc-port 12321 --vllm-start-port 7100
         ```
 
-        Wait until all Decode engines report `Application startup complete`, then
+        Wait until all Decode engines report `Application startup complete` and every Decode endpoint on ports `7100`–`7115` returns HTTP 200 from `GET /health`, then
         start Prefill on the Prefill node:
 
         ```shell
@@ -1880,7 +1888,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         Each Decode DP rank uses one die. `--dp-address` is the master IP of its own
         role; Prefill and Decode use separate DP groups.
 
-        After every Prefill engine is ready, start the proxy from
+        After every Prefill engine is ready and both Prefill endpoints on ports `7100`–`7101` return HTTP 200 from `GET /health`, start the proxy from
         [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md)
         with both Prefill endpoints and all sixteen Decode endpoints:
 
@@ -2022,7 +2030,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         **Mooncake backend**
 
-        **Prefill: run this complete script on each P node.** Set `p_rank=0` on node A and `p_rank=1` on node B; keep `head_ip` pointing at P node A. Start both ranks before waiting for readiness.
+        **Prefill: run this complete script on each P node.** Set `p_rank=0` on node A and `p_rank=1` on node B; keep `head_ip` pointing at P node A. Start both ranks only after all Decode endpoints return HTTP 200 from `GET /health`, then wait for both Prefill endpoints to return HTTP 200 from `GET /health`.
 
         ```shell
         set -euo pipefail
@@ -2136,7 +2144,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         **Memcache backend**
 
-        **Prefill: run this complete script on each P node.** Set `p_rank=0` on node A and `p_rank=1` on node B; keep `head_ip` pointing at P node A. Start both ranks before waiting for readiness.
+        **Prefill: run this complete script on each P node.** Set `p_rank=0` on node A and `p_rank=1` on node B; keep `head_ip` pointing at P node A. Start both ranks only after all Decode endpoints return HTTP 200 from `GET /health`, then wait for both Prefill endpoints to return HTTP 200 from `GET /health`.
 
         ```shell
         set -euo pipefail
@@ -2480,7 +2488,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
     4. **Startup and Verification**
 
-        **Start and verify the selected pool.** Bring up the backend first, then all D ranks and both P ranks using the same backend, wait for their readiness, and start the proxy. For the Memcache alternative, revalidate model initialization and capacity before adopting any throughput setting. For Mooncake SSD, verify worker offload activation, actual disk writes and successful same-key restore. For Memcache, inspect lookup/get/put and hit activity. HTTP 200 and an installed SDK do not establish pool reuse.
+        **Start and verify the selected pool.** Bring up the backend first, then start all D ranks and wait until all sixteen Decode endpoints return HTTP 200 from `GET /health`. Then start both P ranks using the same backend on both roles, wait until both Prefill endpoints return HTTP 200 from `GET /health`, and start the proxy. If proxied requests fail with HTTP 500 while direct P/D calls succeed, see the KV-transfer troubleshooting note in Section 5.2. For the Memcache alternative, revalidate model initialization and capacity before adopting any throughput setting. For Mooncake SSD, verify worker offload activation, actual disk writes and successful same-key restore. For Memcache, inspect lookup/get/put and hit activity. HTTP 200 and an installed SDK do not establish pool reuse.
 
         For PC90, warm multiple distinct prefix groups, then send suffixes not used during warmup. Repeating whole warmed prompts measures near-PC100. Keep the requested prefix ratio separate from observed P local-cache and D external-KV hit rates. Warmup is excluded from formal timing. Run diagnostic probes and formal loads serially, drain all 18 endpoints between rounds, and retain full success/token counts, native timing windows, launch configuration and source identity. Do not claim every request used SSD, or transfer a throughput result from one backend to another.
 
