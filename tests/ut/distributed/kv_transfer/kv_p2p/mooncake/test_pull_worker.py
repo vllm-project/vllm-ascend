@@ -1846,7 +1846,7 @@ def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
         side_effect=RuntimeError("metadata unavailable") if batch_error else None,
     )
 
-    def submit_group(_engine, _metadata, group, *_args):
+    def submit_group(_engine, _metadata, group, *_args, **_kwargs):
         futures = {}
         for request_id in group:
             future: Future[None] = Future()
@@ -3262,7 +3262,7 @@ def test_pull_fallback_drains_before_finish_and_keeps_other_engines(mode, monkey
     healthy.set_result(None)
     thread._get_remote_metadata = MagicMock()
     thread._submit_transfer_group = MagicMock(
-        side_effect=lambda _engine, _metadata, requests, *_args: (
+        side_effect=lambda _engine, _metadata, requests, *_args, **_kwargs: (
             {pending if request_id == "bad" else healthy: (0, 0, 0, {request_id}) for request_id in requests},
             None,
         )
@@ -3496,7 +3496,7 @@ def test_replica_round_robin_continues_per_engine_across_queue_items(mode: str) 
     thread._get_remote_metadata = MagicMock(side_effect=[None, RuntimeError("unavailable"), None, None, None])
     indices: dict[str, int] = {}
 
-    def record_indices(_engine, _metadata, requests, selection_index_offset=0):
+    def record_indices(_engine, _metadata, requests, selection_index_offset=0, **_kwargs):
         indices.update({rid: i for i, rid in enumerate(requests, start=selection_index_offset)})
         return {}, None
 
@@ -3951,3 +3951,47 @@ def test_get_remote_metadata_refreshes_on_endpoint_change(
     assert refreshed is not first
     assert recv.call_count == 2
     assert thread.remote_endpoints["engine-p"] == ("10.0.0.2", 6001)
+
+
+def test_submit_transfer_group_uses_snapshot_after_concurrent_invalidation() -> None:
+    """Concurrent invalidate_cached_metadata between lookup and submit must not raise KeyError."""
+    thread = make_thread()
+    remote_pp = make_pp_metadata(tp_base_addrs={0: [[5000]]})
+    remote_groups = make_metadata_groups(engine_id="engine-p", pp_metadata=remote_pp)
+    tp_groups = {0: {(0, 0): [[0]]}}
+    layer_pairs = {0: [(0, 0)]}
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_endpoints = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_tp_rank_groups = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_layer_index_pairs = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_metadata["engine-p"] = remote_groups
+    thread.remote_endpoints["engine-p"] = ("10.0.0.1", 6000)
+    thread.remote_tp_rank_groups["engine-p"] = tp_groups
+    thread.remote_layer_index_pairs["engine-p"] = layer_pairs
+    thread._build_transfer_block_buckets = MagicMock(return_value=({}, {}))  # type: ignore[method-assign]
+
+    snap_meta, snap_tp, snap_layers = thread._get_remote_metadata_snapshot("engine-p", "10.0.0.1", 6000)
+    # Simulate another worker thread invalidating all caches before _submit_transfer_group runs.
+    pull_worker.invalidate_cached_metadata(
+        thread.remote_metadata,
+        "engine-p",
+        remote_groups,
+        thread.remote_metadata_lock,
+        thread.remote_endpoints,
+        thread.remote_tp_rank_groups,
+        thread.remote_layer_index_pairs,
+    )
+    assert "engine-p" not in thread.remote_tp_rank_groups
+    assert "engine-p" not in thread.remote_layer_index_pairs
+
+    futures, err = thread._submit_transfer_group(
+        "engine-p",
+        snap_meta,
+        {"req-1": make_req_meta()},
+        0,
+        remote_tp_rank_groups=snap_tp,
+        remote_layer_index_pairs=snap_layers,
+    )
+    assert err is None
+    assert futures == {}
+    thread._build_transfer_block_buckets.assert_called_once()

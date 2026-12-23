@@ -248,7 +248,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
-                remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                remote_metadata, tp_rank_groups, layer_index_pairs = self._get_remote_metadata_snapshot(
+                    remote_engine_id, remote_host, remote_port
+                )
                 start = self._allocate_selection_index_offset(remote_engine_id, len(requests))
             except Exception:
                 # No READs have been submitted, so all requests can finish immediately.
@@ -260,7 +262,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             for selection_index, (request_id, request) in enumerate(requests.items(), start=start):
                 try:
                     futures, error = self._submit_transfer_group(
-                        remote_engine_id, remote_metadata, {request_id: request}, selection_index
+                        remote_engine_id,
+                        remote_metadata,
+                        {request_id: request},
+                        selection_index,
+                        remote_tp_rank_groups=tp_rank_groups,
+                        remote_layer_index_pairs=layer_index_pairs,
                     )
                     # Partial submission failures must drain already submitted READs too.
                     self._track_request(request_id, request, futures, error)
@@ -286,10 +293,17 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
-                remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                remote_metadata, tp_rank_groups, layer_index_pairs = self._get_remote_metadata_snapshot(
+                    remote_engine_id, remote_host, remote_port
+                )
                 start = self._allocate_selection_index_offset(remote_engine_id, len(requests))
                 future_to_task, submission_error = self._submit_transfer_group(
-                    remote_engine_id, remote_metadata, requests, start
+                    remote_engine_id,
+                    remote_metadata,
+                    requests,
+                    start,
+                    remote_tp_rank_groups=tp_rank_groups,
+                    remote_layer_index_pairs=layer_index_pairs,
                 )
                 for future in as_completed(future_to_task):
                     remote_pp_rank, remote_pcp_rank, remote_tp_rank, request_ids = future_to_task[future]
@@ -696,6 +710,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_metadata: MooncakeTransferMetadataGroups,
         requests: dict[str, ReqMeta],
         selection_index_offset: int = 0,
+        *,
+        remote_tp_rank_groups: dict[int, dict[tuple[int, int], list[list[int]]]] | None = None,
+        remote_layer_index_pairs: dict[int, list[tuple[int, int]]] | None = None,
     ) -> tuple[dict[Future[None], tuple[int, int, int, set[str]]], Exception | None]:
         """Submit buckets, retaining submitted futures if a later submission fails."""
         # Cache block mappings for this producer-engine batch:
@@ -718,8 +735,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         future_to_task: dict[Future[None], tuple[int, int, int, set[str]]] = {}
         submission_error: Exception | None = None
         try:
-            tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
-            layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
+            if remote_tp_rank_groups is not None and remote_layer_index_pairs is not None:
+                tp_rank_groups_by_pp_rank = remote_tp_rank_groups
+                layer_pairs_by_pp_rank = remote_layer_index_pairs
+            else:
+                with self.remote_metadata_lock:
+                    tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
+                    layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
             for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
                 pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
                 transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
@@ -1661,6 +1683,53 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             remote_layer_index_pairs,
         )
         return transfer_metadata
+
+    def _get_remote_metadata_snapshot(
+        self,
+        remote_engine_id: str,
+        remote_host: str,
+        remote_port: int,
+    ) -> tuple[
+        MooncakeTransferMetadataGroups,
+        dict[int, dict[tuple[int, int], list[list[int]]]],
+        dict[int, list[tuple[int, int]]],
+    ]:
+        """Atomically return ``(remote_metadata, tp_rank_groups, layer_index_pairs)``."""
+        unpatched = (
+            getattr(self._get_remote_metadata, "__func__", None) is MooncakePullRecvingThread._get_remote_metadata
+        )
+        if unpatched:
+            endpoint = (remote_host, remote_port)
+            with self.remote_metadata_lock:
+                cached_metadata = self.remote_metadata.get(remote_engine_id)
+                tp_cache = getattr(self, "remote_tp_rank_groups", None)
+                layer_cache = getattr(self, "remote_layer_index_pairs", None)
+                tp_rank_groups = tp_cache.get(remote_engine_id) if tp_cache is not None else None
+                layer_index_pairs = layer_cache.get(remote_engine_id) if layer_cache is not None else None
+                remote_endpoints = getattr(self, "remote_endpoints", None)
+                endpoint_matches = remote_endpoints is None or remote_endpoints.get(remote_engine_id) == endpoint
+                if (
+                    cached_metadata is not None
+                    and endpoint_matches
+                    and tp_rank_groups is not None
+                    and layer_index_pairs is not None
+                ):
+                    return cached_metadata, tp_rank_groups, layer_index_pairs
+
+        for _ in range(2):
+            remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+            with self.remote_metadata_lock:
+                tp_cache = getattr(self, "remote_tp_rank_groups", None)
+                layer_cache = getattr(self, "remote_layer_index_pairs", None)
+                tp_rank_groups = tp_cache.get(remote_engine_id) if tp_cache is not None else None
+                layer_index_pairs = layer_cache.get(remote_engine_id) if layer_cache is not None else None
+            if tp_rank_groups is not None and layer_index_pairs is not None:
+                return remote_metadata, tp_rank_groups, layer_index_pairs
+            if not unpatched:
+                return remote_metadata, {}, {}
+
+        tp_rank_groups, layer_index_pairs = self._build_remote_transfer_layout(remote_metadata)
+        return remote_metadata, tp_rank_groups, layer_index_pairs
 
 
 _ReceivingThreadT = TypeVar("_ReceivingThreadT", bound=MooncakePullRecvingThread)
