@@ -1833,6 +1833,8 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
 def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture):
     """Cache binding precedes KDA preparation and preserves PCP setup."""
     runner = _make_runner()
+    if architecture == "OtherModel":
+        runner.model.balance_pcp_prefills = True
     runner.input_buffers = object()
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.vllm_config = SimpleNamespace(
@@ -1898,7 +1900,9 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     create_kvpp.assert_called_once()
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
-    runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
+    runner.pcp_manager.set_runner_state.assert_called_once_with(
+        runner.vllm_config, seen["cfg"], runner.input_buffers, balance_prefills=architecture == "OtherModel"
+    )
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
 

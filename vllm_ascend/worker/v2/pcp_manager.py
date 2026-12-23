@@ -121,6 +121,7 @@ class AscendPCPManager(PCPManager):
 
     vllm_config: VllmConfig
     kv_cache_config: KVCacheConfig | None = None
+    _balance_prefills: bool = False
     _hidden_restore_idx: torch.Tensor | None
     _global_batch_slot_mappings: torch.Tensor | None
     _gathered_kv_slot_mappings: torch.Tensor | None
@@ -213,11 +214,14 @@ class AscendPCPManager(PCPManager):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         global_input_buffers: AscendInputBuffers,
+        *,
+        balance_prefills: bool = False,
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
+        self._balance_prefills = balance_prefills
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Only target-dependent AR drafts consume the local prefill batch."""
@@ -281,7 +285,18 @@ class AscendPCPManager(PCPManager):
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
         if self.dcp_world_size <= 1:
-            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            size = self.pcp_world_size
+            # At (2P)^2 tokens even the last ceil-divided chunk is nonempty.
+            if (
+                self._balance_prefills
+                and size > 1
+                and len(num_scheduled_tokens) > 1
+                and is_prefilling.all()
+                and num_scheduled_tokens.min() >= (2 * size) ** 2
+            ):
+                yield from self._balanced_prefill_chunks(rank, num_scheduled_tokens)
+            else:
+                yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
 
         pcp_size = self.pcp_world_size
@@ -310,6 +325,25 @@ class AscendPCPManager(PCPManager):
                 tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
+
+    def _balanced_prefill_chunks(self, rank: int, lengths: np.ndarray) -> Iterator[tuple[int, int, int]]:
+        """Rotate ownership of whole DualChunkSwap pairs, preserving request order."""
+        size = self.pcp_world_size
+        count = len(lengths)
+        for idx, length in enumerate(lengths):
+            # Adjacent requests assign complementary pairs to each rank.
+            owner = rank if idx % 2 == 0 else size - 1 - rank
+            if count % 2 and size % 2 == 0:
+                # For the last three requests, combine identity, a half rotation
+                # and reversed even/odd ranks. Their rank sums differ by at most one.
+                if idx == count - 2:
+                    owner = (rank + size // 2) % size
+                elif idx == count - 1:
+                    owner = size - 1 - (2 * rank % size) - rank // (size // 2)
+            width = (int(length) + 2 * size - 1) // (2 * size)
+            yield idx, owner * width, width
+            tail = (2 * size - 1 - owner) * width
+            yield idx, tail, min(width, int(length) - tail)
 
     def get_num_tokens_for_dispatch(
         self,

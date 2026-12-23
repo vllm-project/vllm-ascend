@@ -10,6 +10,22 @@ from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 
 
+@pytest.mark.parametrize("dtype,topk,enabled", [("int8", 2048, True), ("auto", 2048, False), ("int8", None, False)])
+def test_glm_balances_sparse_int8_prefills(dtype, topk, enabled):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        cache_config=SimpleNamespace(cache_dtype=dtype),
+    )
+
+    def init(self, *, vllm_config, prefix):
+        nn.Module.__init__(self)
+        self.config = SimpleNamespace(index_topk=topk)
+
+    with patch.object(GlmMoeDsaForCausalLM, "__init__", init):
+        model = AscendGlmMoeDsaForCausalLM(vllm_config=config)
+    assert model.balance_pcp_prefills is enabled
+
+
 @pytest.mark.parametrize("pp_size,local_layers", [(1, 75), (2, 39), (2, 36), (2, 0), (3, 24)])
 def test_eplb_layer_count_matches_local_weights_only_for_v2_pp(pp_size, local_layers):
     config = SimpleNamespace(

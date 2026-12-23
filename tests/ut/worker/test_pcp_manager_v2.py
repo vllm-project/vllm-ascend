@@ -110,6 +110,48 @@ def _make_pcp_config(
     )
 
 
+@pytest.mark.parametrize("lengths", [[4108, 4108], [4108, 4096, 4111]])
+def test_pcp_balanced_prefill_layout(lengths):
+    manager = AscendPCPManager(16, 0, torch.device("cpu"))
+    manager._balance_prefills = True
+    counts = np.array(lengths, dtype=np.int32)
+    prefills = np.ones(len(lengths), dtype=np.bool_)
+    starts = np.cumsum([0, *lengths])
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        segments, sizes = manager._build_batch_layout(counts, np.zeros_like(counts), prefills, starts)
+    assert max(sizes) == manager.get_num_tokens_for_dispatch(counts, prefills)
+    # Every token has exactly one KV writer and returns to its original position.
+    gathered = manager._padded_gather_idx
+    expected = torch.arange(sum(lengths))
+    torch.testing.assert_close(gathered[manager._gathered_kv_write_mask].sort().values, expected)
+    torch.testing.assert_close(gathered[manager._hidden_restore_idx], expected)
+
+    # Count visible keys per query for a fresh prefill with index_topk=2048.
+    work = []
+    for rows in segments:
+        assert len(rows) == 2 * len(lengths)
+        work.append(
+            sum(
+                min(pos - starts[row.global_batch_req_idx] + 1, 2048)
+                for row in rows
+                for pos in range(row.global_batch_slice.start, row.global_batch_slice.stop)
+            )
+        )
+    assert max(work) < 1.05 * np.mean(work)
+
+
+@pytest.mark.parametrize(
+    "lengths,prefills,dcp",
+    [([4108], [True], 1), ([4108, 1023], [True, True], 1), ([1, 4108], [False, True], 1), ([4108] * 2, [True] * 2, 2)],
+)
+def test_pcp_balanced_prefill_fallback(lengths, prefills, dcp):
+    manager = AscendPCPManager(16, 0, torch.device("cpu"), dcp_world_size=dcp)
+    args = np.array(lengths), np.array(prefills)
+    expected = [list(manager._iter_rank_chunks(rank, *args)) for rank in range(16)]
+    manager._balance_prefills = True
+    assert [list(manager._iter_rank_chunks(rank, *args)) for rank in range(16)] == expected
+
+
 def _partition_batch(manager, batch, *, batch_desc=None):
     """Use the batch descriptor API without token/request padding by default."""
     if batch_desc is None:

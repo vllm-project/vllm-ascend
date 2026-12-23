@@ -587,7 +587,12 @@ class NPUModelRunner(GPUModelRunner):
             self._target_uses_flashmla = self._has_target_flashmla_attention()
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
-                self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
+                self.pcp_manager.set_runner_state(
+                    self.vllm_config,
+                    kv_cache_config,
+                    self.input_buffers,
+                    balance_prefills=getattr(self.get_model(), "balance_pcp_prefills", False),
+                )
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
