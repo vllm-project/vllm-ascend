@@ -24,9 +24,7 @@ def validate_sparse_operators() -> None:
     if not all(
         callable(getattr(torch_npu, name, None)) for name in ("npu_lightning_indexer", "npu_sparse_flash_attention")
     ):
-        raise RuntimeError(
-            "Sparse Mistral 5 Nano requires the CANN LightningIndexer and SparseFlashAttention operators"
-        )
+        raise RuntimeError("Sparse Mistral 5 requires the CANN LightningIndexer and SparseFlashAttention operators")
 
 
 def round_index(x, floor):
@@ -141,12 +139,15 @@ def page_maps(table, slots, block):
 
 
 def native_attention(q, iq, weights, packed, index, kv_table, index_table, cu_q, lens, topk):
-    # LightningIndexer requires at least eight heads. Zero weights exclude
-    # padded heads from the signed sum. Keep the four-head normalization.
+    # LightningIndexer requires eight heads. Only Nano needs zero-weight padding.
+    padding = 8 - iq.size(1)
+    if padding:
+        iq = nn.functional.pad(iq, (0, 0, 0, padding))
+        weights = nn.functional.pad(weights, (0, padding))
     ids, _ = torch_npu.npu_lightning_indexer(
-        query=nn.functional.pad(iq, (0, 0, 0, 4)),
+        query=iq,
         key=index,
-        weights=nn.functional.pad(weights.to(iq.dtype), (0, 4)),
+        weights=weights.to(iq.dtype),
         actual_seq_lengths_query=cu_q,
         actual_seq_lengths_key=lens,
         block_table=index_table,
