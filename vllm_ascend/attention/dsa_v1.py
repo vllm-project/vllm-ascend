@@ -905,8 +905,12 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
             self.sas_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
+        get_qli_buf_size = getattr(DeviceOperator, "get_dsa_lightning_indexer_metadata_buffer_size", None)
+        qli_metadata_buffer_size = (
+            get_qli_buf_size(self.device) if get_qli_buf_size is not None else QLI_METADATA_BUFFER_SIZE
+        )
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            qli_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -2058,7 +2062,9 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 
         metadata_size = qli_metadata.numel()
         if metadata_size > self.qli_metadata_buffer.numel():
-            self.qli_metadata_buffer = torch.zeros(metadata_size, dtype=torch.int32, device=self.device)
+            raise ValueError(
+                f"QLI metadata size {metadata_size} exceeds buffer capacity {self.qli_metadata_buffer.numel()}."
+            )
         self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)

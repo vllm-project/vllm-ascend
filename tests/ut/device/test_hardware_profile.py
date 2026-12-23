@@ -589,3 +589,23 @@ def test_a6_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest.Monkey
     x_bf16 = torch.zeros(2, 1, 8, dtype=torch.bfloat16)
     device_op.BaseDeviceAdaptor.apply_partial_rotary_inplace(x_bf16, cos, sin, start=4, end=8)
     fallback_op.assert_called_once()
+
+
+def test_a6_qli_metadata_buffer_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm_ascend.device import device_op
+
+    # A5 keeps the fixed 1024-int32 buffer size without querying device properties.
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    assert device_op.A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 1024
+
+    # A6 sizes the buffer from (cube_core_num + vector_core_num) * 8, rounded up to 1024.
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    monkeypatch.setattr(
+        torch.npu,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(cube_core_num=48, vector_core_num=96),
+        raising=False,
+    )
+    assert device_op.A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 2048

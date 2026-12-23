@@ -16,7 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from functools import lru_cache
+from functools import cache, lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
@@ -280,7 +280,12 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
-    @lru_cache(maxsize=1)
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        """Return the persistent int32 buffer capacity for QLI metadata."""
+        return 1024
+
+    @staticmethod
+    @cache
     def _load_cann_transformer_op(op_name: str):
         try:
             import_module("cann_ops_transformer")
@@ -1627,6 +1632,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
         kwargs.pop("device", None)
         return metadata_op(**kwargs)
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            return 1024
+        # Matches CANN quant_lightning_indexer_metadata._calculate_metadata_size:
+        # 8 int32 records per (AIC + AIV) core, rounded up to a 1024-int32 boundary.
+        properties = torch.npu.get_device_properties(device)
+        core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
+        alignment = 1024
+        return max(alignment, ((core_size + alignment - 1) // alignment) * alignment)
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
