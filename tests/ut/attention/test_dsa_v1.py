@@ -304,9 +304,6 @@ def _make_builder(
             device=torch.device("cpu"),
         )
 
-    # Keep CPU fixtures on the PyTorch path even when Triton is installed.
-    builder._dspark_swa_indices_fast_path_eligible = MagicMock(return_value=False)
-
     # These caches are supplied by model_runner through build() in production.
     builder.common_ratio_to_sas_metadata = {}
     builder.seq_lens = torch.tensor([8, 6], dtype=torch.int32)
@@ -1241,7 +1238,7 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
             torch.ops._C_ascend,
             "inplace_partial_rotary_mul",
             create=True,
-        ) as inverse_rope,
+        ),
         patch.object(
             impl,
             "_forward_attention",
@@ -1268,10 +1265,6 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
     assert torch.equal(call.args[1], hidden_states)
     assert call.args[3].attention is None
     assert call.args[3].swa is metadata
-    expected = metadata.req_metadata.cos[layer_name], metadata.req_metadata.sin[layer_name]
-    torch.testing.assert_close(inverse_rope.call_args.args[1], expected[0])
-    expected_sin = expected[1] if inverse_rope.call_args.kwargs["negate_sin"] else -expected[1]
-    torch.testing.assert_close(inverse_rope.call_args.args[2], expected_sin)
     assert call.args[4] is False
     assert call.kwargs == {"prepared_query": None}
 

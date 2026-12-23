@@ -245,6 +245,7 @@ class TestDSAMetadataBuilders(TestCase):
         self.assertNotEqual(causal_sas.data_ptr(), draft_sas.data_ptr())
         self.assertTrue(torch.all(causal_sas == 1))
         self.assertTrue(torch.all(draft_sas == 2))
+        self.assertEqual(self.sas_op.call_count, 2)
 
         for metadata in (causal, draft):
             metadata.req_metadata.sas_metadata.zero_()
