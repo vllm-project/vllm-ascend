@@ -1,0 +1,8 @@
+pr: 27963
+entries:
+  - category: config
+    text: >-
+      Users can now toggle ``torch.npu.set_op_early_start`` during worker device
+      initialization via ``additional_config.enable_op_early_start`` (``None``
+      keeps the CANN/runtime default, ``False`` disables it with ``0``, and
+      ``True`` enables it with ``1``).
