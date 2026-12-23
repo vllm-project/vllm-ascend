@@ -145,7 +145,8 @@ class TestKVPPRuntime(TestCase):
         context = config.compilation_config.static_forward_context
         context[main] = layers[main]
         context[main].impl = SimpleNamespace()
-        register_kvpp_draft_layers(config, SimpleNamespace(speculator=None), specs, is_last_pp_rank=True)
+        runner = SimpleNamespace(speculator=SimpleNamespace(draft_attn_layer_names=set()))
+        register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
         backing = torch.full((100,), -1, dtype=torch.int8)
         # Single-tensor binding (e.g. FlashMLA unpacking a 1-element tuple).
         bound = backing[4:100].view(torch.bfloat16).view(2, 2, 1, 12)
