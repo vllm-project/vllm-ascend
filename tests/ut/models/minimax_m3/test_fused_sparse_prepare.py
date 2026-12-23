@@ -395,7 +395,6 @@ def make_layer():
     norm = SimpleNamespace(variance_epsilon=1e-6, weight=torch.zeros(128))
     return SimpleNamespace(
         main_kv_cache_format="native",
-        _wire_prefill=False,
         _tile_qk=False,
         use_dspark=False,
         kv_cache_torch_dtype=torch.bfloat16,
@@ -643,32 +642,40 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
 
 
 @pytest.mark.parametrize(
-    "wire,tokens,actual,fused",
+    "kv_heads,index_heads,prefill,tokens,actual,index_actual",
     [
-        (True, 4095, 4095, False),
-        (True, 4096, 4096, True),
-        (True, 8193, 8193, True),
-        (False, 4096, 4096, False),
-        (True, 4096, 4095, False),
+        (4, 4, False, 88, 88, 88),  # TP1
+        (2, 2, False, 64, 61, 61),  # TP2
+        (2, 4, False, 64, 64, 64),  # TP2 + Indexer CP
+        (1, 1, False, 64, 64, 64),  # TP4
+        (1, 4, False, 64, 60, 60),  # TP4 + Indexer CP
+        (4, 4, True, 128, 128, 128),
+        (2, 2, True, 256, 253, 253),
+        (1, 1, True, 4095, 4095, 4095),
+        (1, 1, True, 4096, 4095, 4095),
+        (1, 4, True, 4096, 4096, 4096),  # prefill with replicated Index Q
+        (1, 1, True, 8193, 8193, 8193),
+        (4, 4, False, 88, 88, 87),  # different valid ranges require separate insertion
     ],
 )
-def test_mxfp4_prefill_dispatch(wire, tokens, actual, fused):
+def test_mxfp4_index_dispatch(kv_heads, index_heads, prefill, tokens, actual, index_actual):
     layer = make_layer()
-    layer._wire_prefill = wire
+    fused = actual == index_actual
     layer.layer_name = "main"
-    layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16, 1, 1
+    layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16 * kv_heads, kv_heads, index_heads
     pages = (tokens + 127) // 128
-    layer.kv_cache = (torch.empty(pages, 128, 1, 128, dtype=torch.float8_e4m3fn),) * 2
+    layer.kv_cache = (torch.empty(pages, 128, kv_heads, 128, dtype=torch.float8_e4m3fn),) * 2
     layer.rotary_emb.cos_sin_cache = torch.empty(tokens, 64)
     layer.indexer = Mock(return_value="topk")
     layer.indexer.impl = SimpleNamespace(use_mxfp4=True)
     pair = torch.empty(pages, 128, 64, dtype=torch.uint8), torch.empty(pages, 128, 2, 2, dtype=torch.uint8)
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=pair)
-    layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=True)
+    layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=kv_heads == 1)
     slots = torch.arange(tokens)
-    meta = SimpleNamespace(slot_mapping=slots, num_actual_tokens=actual, num_prefills=1)
-    context = SimpleNamespace(attn_metadata={"main": meta, "index": meta})
-    iq = torch.empty(tokens, 64 if fused else 128, dtype=torch.uint8 if fused else torch.bfloat16)
+    meta = SimpleNamespace(slot_mapping=slots, num_actual_tokens=actual, num_prefills=int(prefill))
+    index_meta = SimpleNamespace(slot_mapping=slots, num_actual_tokens=index_actual)
+    context = SimpleNamespace(attn_metadata={"main": meta, "index": index_meta})
+    iq = torch.empty(tokens, index_heads * (64 if fused else 128), dtype=torch.uint8 if fused else torch.bfloat16)
     kernel = Mock(return_value=(torch.empty(1), iq))
     inserts_at_save = []
     with (
@@ -689,9 +696,11 @@ def test_mxfp4_prefill_dispatch(wire, tokens, actual, fused):
         native.assert_not_called()
         assert kernel.call_args.args[9] is pair[0] and kernel.call_args.kwargs["index_key_out"] is None
         data, query_scale = layer.indexer.call_args.args[1]
-        assert data.data_ptr() == iq.data_ptr() and data.shape == (tokens, 1, 64)
-        assert query_scale is scales[0] and scales[1].data_ptr() == pair[1].data_ptr()
+        assert data.data_ptr() == iq.data_ptr() and data.shape == (actual, index_heads, 64)
+        assert query_scale.shape == (actual, index_heads, 4) and query_scale.data_ptr() == scales[0].data_ptr()
+        assert scales[1].data_ptr() == pair[1].data_ptr()
+        assert kernel.call_args.kwargs["query_fp8"] == (not prefill or kv_heads == 1)
     else:
         assert scales is None
         native.assert_called_once()
-        assert native.call_args.args[-1].numel() == actual
+        assert native.call_args.args[-1].numel() == index_actual

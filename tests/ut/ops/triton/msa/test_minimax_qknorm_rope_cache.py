@@ -67,3 +67,41 @@ def test_fp8_query_rejects_bf16_main_cache():
             1e-6,
             query_fp8=True,
         )
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_empty_mxfp4_decode_preserves_cache_and_checks_scale_shape(heads):
+    packed = torch.empty(0, (64 + 8 + heads + 1) * 128, dtype=torch.bfloat16)
+    weight = torch.zeros(128, dtype=packed.dtype)
+    slots = torch.empty(0, dtype=torch.int64)
+    main = torch.full((1, 128, 4, 128), 165, dtype=torch.uint8)
+    key, value = (main.clone().view(torch.float8_e4m3fn) for _ in range(2))
+    index = torch.full((1, 128, 64), 165, dtype=torch.uint8)
+    scales = torch.full((1, 128, 2, 2), 165, dtype=torch.uint8)
+    args = (
+        packed,
+        packed.new_empty(1, 64),
+        slots,
+        weight,
+        weight,
+        weight,
+        weight,
+        key,
+        value,
+        index,
+        slots,
+        slots,
+        0,
+        64,
+        4,
+        heads,
+        1e-6,
+    )
+    qs = torch.empty(0, heads, 4, dtype=torch.uint8)
+    q, iq = minimax_qknorm_rope_cache(*args, query_fp8=True, mxfp4_scales=(qs, scales))
+    assert q.shape == (0, 64 * 128) and q.dtype == torch.float8_e4m3fn
+    assert iq.shape == (0, heads * 64) and iq.dtype == torch.uint8
+    assert torch.equal(key.view(torch.uint8), main) and torch.equal(value.view(torch.uint8), main)
+    assert (index == 165).all() and (scales == 165).all()
+    with pytest.raises(AssertionError):
+        minimax_qknorm_rope_cache(*args, query_fp8=True, mxfp4_scales=(qs, scales.flatten(2)))

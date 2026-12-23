@@ -478,7 +478,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             vllm_config, prefix, self.head_dim, self.kv_cache_torch_dtype, sparse_cfg["sparse_block_size"]
         )
         capacity = 0 if self.main_kv_cache_format == "native" else wire_capacity(vllm_config.kv_transfer_config)
-        self._wire_prefill = capacity > 0
         if self.main_kv_cache_format == "a8c4":
             if capacity:
                 from vllm_ascend.models.minimax_m3.fp8_wire import wire_shape
@@ -795,25 +794,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_query_out = None
         index_qk_out = None
         mxfp4_scales = None
+        # TP shards the main KV heads. Indexer CP can replicate the query
+        # heads, but each token still contributes exactly one index key.
         if (
             self.indexer.impl.use_mxfp4
-            and (
-                (
-                    self._wire_prefill
-                    and main_meta.num_prefills > 0
-                    and getattr(self.impl, "use_union_attention", False)
-                    and qkv.shape[0] >= 4096
-                    and qkv.shape[0] == main_meta.num_actual_tokens == index_meta.num_actual_tokens
-                    and self.num_idx_heads == 1
-                )
-                or (
-                    main_meta.num_prefills == 0
-                    and self.num_idx_heads == 4
-                    and torch.float8_e4m3fn == key_cache.dtype
-                    and main_meta.num_actual_tokens == index_meta.num_actual_tokens
-                )
-            )
-            and self.num_kv_heads == 1
+            and key_cache.dtype == torch.float8_e4m3fn
+            and self.num_idx_heads in (1, 2, 4)
+            and main_meta.num_actual_tokens == index_meta.num_actual_tokens
             and self.rotary_emb.rotary_dim == 64
             and index_cache.dtype == torch.uint8
             and index_cache.shape[1:] == (128, 64)
@@ -825,8 +812,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             mxfp4_scales = (query_scales, index_pair[1].view(torch.uint8))
             fused_index_cache = index_cache
         elif self.indexer.impl.use_mxfp4:
-            # Preserve fused norm/RoPE/main KV insertion. Only the index key
-            # is materialized for the validated FP4 quantization adapter.
+            # Preserve fused norm/RoPE/main KV insertion for other cache layouts.
             query_rows = qkv.shape[0] * self.num_idx_heads
             index_qk_out = qkv.new_empty((qkv.shape[0] * (self.num_idx_heads + 1), self.idx_head_dim))
             index_query_out = index_qk_out[:query_rows].view(qkv.shape[0], self.num_idx_heads * self.idx_head_dim)
@@ -877,20 +863,17 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # Window entry can record the last local layer's store event. Enqueue
         # the index key and scale writes before that event covers this layer.
         packed_query = None
-        if index_qk_out is not None:
+        if mxfp4_scales is not None:
+            actual = index_meta.num_actual_tokens
+            packed = index_query.view(-1, self.num_idx_heads, 64)
+            packed_query = (packed[:actual], mxfp4_scales[0][:actual])
+        elif index_qk_out is not None:
             packed_query = pack_mxfp4_query_and_insert_cache(
                 index_pair,
                 index_qk_out,
                 self.num_idx_heads,
                 index_meta.slot_mapping[: index_meta.num_actual_tokens],
             )
-        elif mxfp4_scales is not None:
-            packed = index_query.view(-1, self.num_idx_heads, 64)
-            scales = mxfp4_scales[0]
-            if main_meta.num_prefills == 0:
-                actual = index_meta.num_actual_tokens
-                packed, scales = packed[:actual], scales[:actual]
-            packed_query = packed, scales
         with attention_transfer_window():
             topk_idx = self.indexer(index_query) if packed_query is None else self.indexer(index_query, packed_query)
             result = self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
