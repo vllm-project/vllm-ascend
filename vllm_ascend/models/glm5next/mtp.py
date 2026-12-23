@@ -22,7 +22,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MixtureOfExperts
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -238,6 +238,13 @@ class Glm5NextMultiTokenPredictor(nn.Module):
 
 @support_torch_compile
 class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
+    # Drop rotary_emb.inv_freq buffers and strip the multimodal text-tower
+    # prefix ("model.language_model.") because the MTP head is text-only.
+    _mtp_mapper = WeightsMapper(
+        orig_to_new_substr={"rotary_emb.inv_freq": None},
+        orig_to_new_prefix={"model.language_model.": "model."},
+    )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_text_config
@@ -360,6 +367,13 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+
+        def load_param(name: str, weight: torch.Tensor) -> None:
+            param = params_dict[name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, weight)
+            loaded_params.add(name)
+
         # Keep the checkpoint's draft embedding source across update batches.
         use_layer_embedding = is_update and getattr(self, "_checkpoint_has_layer_embedding", False)
         pending_wk_fp8: dict[str, dict[str, torch.Tensor]] = {}
@@ -369,40 +383,24 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             self._pending_indexer_wk_fp8 = pending_wk_fp8
         elif hasattr(self, "_pending_indexer_wk_fp8"):
             self._pending_indexer_wk_fp8.clear()
-        for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
+        for name, loaded_weight in self._mtp_mapper.apply(weights):
             # This is an MTP input transform, not a decoder-layer weight.
             # Handle it before filtering out weights outside the MTP layers.
             if name == "rot.weight":
                 if self.is_rot_weight_used:
-                    param = self.rot.weight
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    weight_loader(param, loaded_weight)
-                    loaded_params.add(name)
+                    load_param(name, loaded_weight)
                 continue
-            # Multimodal (Glm5NextForConditionalGeneration) checkpoints prefix
-            # the text-tower weights with "model.language_model."; the MTP head
-            # is built as a text-only model (model.layers.*), so strip the
-            # prefix to match.
-            if name.startswith("model.language_model."):
-                name = name.replace("model.language_model.", "model.", 1)
             # The target embedding is absent on the last PP stage. Load a
             # local copy before filtering for MTP layers, while allowing an
             # MTP-specific embedding to take precedence in either file order.
             if name == "model.embed_tokens.weight":
                 if not use_layer_embedding and name not in loaded_params:
-                    param = params_dict[name]
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    weight_loader(param, loaded_weight)
-                    loaded_params.add(name)
+                    load_param(name, loaded_weight)
                 continue
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is None:
                 continue
             name = self._rewrite_spec_layer_name(spec_layer, name)
-            if name == "model.embed_tokens.weight":
-                use_layer_embedding = True
 
             if _try_load_fp8_indexer_wk(
                 name,
@@ -460,9 +458,10 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                         continue
                     if spec_layer != self.model.mtp_start_layer_idx and ".layers" not in name:
                         continue
-                    param = params_dict[name]
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    weight_loader(param, loaded_weight)
+                    load_param(name, loaded_weight)
+                    if name == "model.embed_tokens.weight":
+                        use_layer_embedding = True
+                    continue
             loaded_params.add(name)
 
         # An individual online batch may contain no MTP layer weights.
