@@ -51,6 +51,8 @@ examples and links together.
 | [spec_decode/suffix_corpus.py](spec_decode/suffix_corpus.py) | MRV2 Suffix launch interface | [suffix_corpus.md](docs/suffix_corpus.md) |
 | [spec_decode/suffix_observe.py](spec_decode/suffix_observe.py) | MRV2 Suffix launch interface | [suffix_observe.md](docs/suffix_observe.md) |
 | [spec_decode/suffix_finalize.py](spec_decode/suffix_finalize.py) | MRV2 Suffix launch interface | [suffix_finalize.md](docs/suffix_finalize.md) |
+| [spec_decode/xpress_latent_pass.py](spec_decode/xpress_latent_pass.py) | XPress draft head via `triton_kernel_overrides.py` | [xpress_latent_pass.md](docs/xpress_latent_pass.md) |
+| [spec_decode/fused_add_argmax_to_blk.py](spec_decode/fused_add_argmax_to_blk.py) | XPress draft head via `triton_kernel_overrides.py` | [fused_add_argmax_to_blk.md](docs/fused_add_argmax_to_blk.md) |
 | [mamba/gdn_prepare.py](mamba/gdn_prepare.py) | `attention/gdn_attn_builder.py` | [gdn_prepare.md](docs/gdn_prepare.md) |
 | [mamba/aligned_indices.py](mamba/aligned_indices.py) | `worker/v2/model_states/mamba_hybrid.py` | [aligned_indices.md](docs/aligned_indices.md) |
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
@@ -80,6 +82,9 @@ calls shared normalization, activation and attention-gate operators directly.
 
 | Module | Functional area |
 | --- | --- |
+| [mistral/mla_q.py](mistral/mla_q.py) | Mistral MLA query preparation; [operator document](docs/mistral_mla_q.md) |
+| [mistral/mla_k_rope.py](mistral/mla_k_rope.py) | Mistral MLA key RoPE; [operator document](docs/mistral_mla_k_rope.md) |
+| [mistral/indexer_q.py](mistral/indexer_q.py) | Mistral Indexer query/weight preparation; [operator document](docs/mistral_indexer_q.md) |
 | [hy_v4_flash/compact_draft_c8_rows.py](hy_v4_flash/compact_draft_c8_rows.py) | HY4 DFly; [operator contract](docs/hy4_compact_draft_c8_rows.md) |
 | [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
@@ -151,6 +156,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [linearnorm/split_qkv_rmsnorm_rope_simt.py](linearnorm/split_qkv_rmsnorm_rope_simt.py) | Normalization/rotary fusion |
 | [linearnorm/split_qkv_rmsnorm_rope_vnorm.py](linearnorm/split_qkv_rmsnorm_rope_vnorm.py) | Normalization/rotary fusion |
 | [linearnorm/split_qkv_tp_rmsnorm_rope.py](linearnorm/split_qkv_tp_rmsnorm_rope.py) | Normalization/rotary fusion |
+| [lora_expand.py](lora_expand.py) | [LoRA BGMV and SGMV Expand](docs/lora_expand.md) |
+| [lora_shrink.py](lora_shrink.py) | [LoRA BGMV and SGMV Shrink](docs/lora_shrink.md) |
 | [mamba/causal_conv1d.py](mamba/causal_conv1d.py) | Model state/attention |
 | [mamba/compact_conv_state.py](mamba/compact_conv_state.py) | [RecoverSSM convolution compaction](docs/compact_conv_state.md) |
 | [mamba/lightning_attn.py](mamba/lightning_attn.py) | Model state/attention |

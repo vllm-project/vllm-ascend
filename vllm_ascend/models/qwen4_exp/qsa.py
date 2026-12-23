@@ -1788,7 +1788,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
 
 class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
-    uses_descriptor_cache_view = True
     uses_qsa_page_major_kv_view = True
 
     @staticmethod
@@ -1909,7 +1908,6 @@ upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
-QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
 
 

@@ -33,7 +33,6 @@ def upstream_reservation(manager, **kwargs):
 
 def make_coordinator():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [
         FullAttentionSpec(block_size=b, num_kv_heads=1, head_size=8, dtype=torch.bfloat16) for b in (251904, 50688)
     ] + [
@@ -173,7 +172,6 @@ def test_dcp8_layerwise_hit_keeps_the_loadable_kda_page(reuse, full_pages, expec
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [FullAttentionSpec(block_size=1536, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)] + [
         LegacyMambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         for _ in range(3)

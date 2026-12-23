@@ -148,8 +148,8 @@ TITLES = {
     "tutorials/models/Hy4-preview.md": {"en": "Hy4-preview (Experimental)", "zh": "Hy4-preview (实验性支持)"},
     "tutorials/models/Hy4.md": {"en": "Hy4 (Experimental)", "zh": "Hy4 (实验性支持)"},
     "tutorials/models/HY4-Flash.md": {
-        "en": "Hy4-Flash(Experimental)",
-        "zh": "Hy4-Flash(Experimental)",
+        "en": "Hy4-Flash",
+        "zh": "Hy4-Flash",
     },
     "tutorials/models/InternVL3.5.md": {"en": "InternVL3.5(38B/241B-A28B)", "zh": "InternVL3.5(38B/241B-A28B)"},
     "tutorials/models/Kimi-K2-Thinking.md": {"en": "Kimi-K2-Thinking", "zh": "Kimi-K2-Thinking"},
@@ -167,6 +167,10 @@ TITLES = {
         "zh": "MiniMax-M3.1-Flash",
     },
     "tutorials/models/Minitron-8B-Base.md": {"en": "Minitron-8B-Base", "zh": "Minitron-8B-Base"},
+    "tutorials/models/MuseGlimmer.md": {
+        "en": "Muse Glimmer 1.5 30B (Experimental)",
+        "zh": "Muse Glimmer 1.5 30B (Experimental)",
+    },
     "tutorials/models/Mixtral-8x7B-Instruct-v0.1.md": {
         "en": "Mixtral-8x7B-Instruct-v0.1",
         "zh": "Mixtral-8x7B-Instruct-v0.1",
@@ -279,6 +283,7 @@ TITLES = {
         "zh": "LMCache 部署",
     },
     "user_guide/feature_guide/lora.md": {"en": "LoRA", "zh": "LoRA"},
+    "user_guide/feature_guide/moe_expert_offload.md": {"en": "MoE Expert Offload", "zh": "MoE 专家卸载"},
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
