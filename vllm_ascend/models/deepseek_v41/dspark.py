@@ -466,6 +466,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def __init__(self, *, vllm_config, prefix="") -> None:
         super().__init__()
+        self._vocab_prefix = prefix
         self.config = vllm_config.speculative_config.draft_model_config.hf_text_config
 
         from vllm_ascend.utils import get_rotation_path
@@ -591,7 +592,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                         config.vocab_size,
                         config.hidden_size,
                         quant_config=self.model.vllm_config.quant_config,
-                        prefix="model.embed_tokens",
+                        prefix=maybe_prefix(self._vocab_prefix, "model.embed_tokens"),
                     )
             self.has_own_embed_tokens = True
             return
@@ -601,7 +602,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 self.lm_head = ParallelLMHead(
                     self.config.vocab_size,
                     self.config.hidden_size,
-                    prefix="lm_head",
+                    prefix=maybe_prefix(self._vocab_prefix, "lm_head"),
                 )
             from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
 

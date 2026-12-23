@@ -94,6 +94,7 @@ def test_compute_logits_requires_shared_lm_head():
 class _FakeVocabModule(torch.nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__()
+        self.prefix = kwargs["prefix"]
         self.weight = torch.nn.Parameter(torch.zeros(2, 2))
 
 
@@ -104,13 +105,16 @@ class _FakeVocabModule(torch.nn.Module):
         (dspark_v4_module, DSparkDeepseekV4ForCausalLM),
     ],
 )
-def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, module, cls):
+@pytest.mark.parametrize("prefix", ["", "draft", "model.draft"])
+def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, module, cls, prefix):
     """Checkpoints that ship mtp.* embed/head weights still get own modules."""
     monkeypatch.setattr(module, "VocabParallelEmbedding", _FakeVocabModule)
     monkeypatch.setattr(module, "ParallelLMHead", _FakeVocabModule)
 
     draft = cls.__new__(cls)
     torch.nn.Module.__init__(draft)
+    draft._vocab_prefix = prefix
+    root = f"{prefix}." if prefix else ""
     draft.config = SimpleNamespace(vocab_size=4, hidden_size=4)
     draft.lm_head = None
     draft.model = torch.nn.Module()
@@ -127,6 +131,7 @@ def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, mod
     draft._ensure_own_vocab_module("model.embed_tokens.weight")
     first_embed = draft.model.embed_tokens
     assert isinstance(first_embed, _FakeVocabModule)
+    assert first_embed.prefix == f"{root}model.embed_tokens"
     assert first_embed.weight.device == draft.model.norm.weight.device
     assert draft.has_own_embed_tokens is True
     assert draft.model.embed_tokens is first_embed
@@ -136,6 +141,7 @@ def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, mod
     assert draft.lm_head is None
     draft._ensure_own_vocab_module("lm_head.weight")
     assert isinstance(draft.lm_head, _FakeVocabModule)
+    assert draft.lm_head.prefix == f"{root}lm_head"
     assert draft.lm_head.weight.device == draft.model.norm.weight.device
     assert draft.has_own_lm_head is True
 

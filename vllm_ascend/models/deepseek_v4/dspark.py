@@ -432,6 +432,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
+        self._vocab_prefix = prefix
         self.config = vllm_config.speculative_config.draft_model_config.hf_config
 
         # check if quant config exist
@@ -545,7 +546,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                         config.vocab_size,
                         config.hidden_size,
                         quant_config=self.model.vllm_config.quant_config,
-                        prefix="model.embed_tokens",
+                        prefix=maybe_prefix(self._vocab_prefix, "model.embed_tokens"),
                     )
             self.has_own_embed_tokens = True
             return
@@ -555,7 +556,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                 self.lm_head = ParallelLMHead(
                     self.config.vocab_size,
                     self.config.hidden_size,
-                    prefix="lm_head",
+                    prefix=maybe_prefix(self._vocab_prefix, "lm_head"),
                 )
         self.has_own_lm_head = True
 
