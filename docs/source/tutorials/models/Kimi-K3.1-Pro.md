@@ -2727,7 +2727,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
 
     === "Prefill"
 
-        For the high-throughput deployment in Section 5.4, use the complete Prefill script below and save it as `run_ep64_prefill.sh` on P0–P3. The script uses the same Prefill parallelism and 1M context length as the 950DT example in [Section 5.2.1](#521-create-the-engine-templates). It sets `--max-num-batched-tokens 12288` and sets the connector's `decode` topology to DP64 / TP1 / DCP1. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
+        For the high-throughput deployment in Section 5.4, use the complete Prefill script below and save it as `run_ep64_prefill.sh` on P0–P3. The script uses the same Prefill parallelism and 1M context length as the 950DT example in [Section 5.2.1](#521-create-the-engine-templates). It uses `--max-num-batched-tokens 16384` and sets the connector's `decode` topology to DP64 / TP1 / DCP1. Fill in the Prefill IP, NIC, `KV_PORT`, engine ID, target and draft paths, and `<PROFILER_OUTPUT_DIR>`. Set `NODE_RANK` to `0`, `1`, `2`, or `3`, use the P0 address for `MASTER_ADDR`, and use the same `MASTER_PORT` on all four P hosts. `API_PORT` is the P0 API port used by the Proxy.
 
         ```bash
         #!/usr/bin/env bash
@@ -2765,7 +2765,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_ENGINE_READY_TIMEOUT_S=7200
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
         export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
@@ -2775,7 +2775,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":4,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -2803,7 +2803,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
             --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
+            --cp-kv-cache-interleave-size 128 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
             --trust-remote-code \
@@ -2811,8 +2811,8 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
             --enable-expert-parallel \
             --max-num-seqs 64 \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 12288 \
-            --gpu-memory-utilization 0.90 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
             --quantization ascend \
@@ -2824,7 +2824,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
             --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
             --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -2853,7 +2853,9 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
 
     === "Decode"
 
-        Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode master IP, and model-path placeholders. Use the same master address and RPC port on all eight hosts.
+        Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode master IP, and model-path placeholders. Use the same master address and RPC port on all eight hosts. Each process sees one NPU and serves one global DP rank. Each rank reserves 4 GiB of host memory for preemption offload (32 GiB per host).
+
+        Keep `enable_force_eplb=false` for inference and accuracy checks. Set it to `true` only for synthetic routing benchmarks, since it replaces the model's routing decisions.
 
         ```bash
         #!/usr/bin/env bash
@@ -2873,7 +2875,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
 
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset ALL_PROXY all_proxy VLLM_PP_LAYER_PARTITION
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+        unset no_proxy NO_PROXY
         export HCCL_IF_IP="$local_ip"
         export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
@@ -2883,7 +2885,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_ENGINE_READY_TIMEOUT_S=7200
-        export HCCL_EXEC_TIMEOUT=3600
+        export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
         export HCCL_BUFFSIZE=512
         export HCCL_OP_EXPANSION_MODE=CCU_SCHED
@@ -2895,107 +2897,132 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
         export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=HND
+        export VLLM_WORKER_MULTIPROC_METHOD=spawn
+        export VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0
+        export MC_TRANSFER_TIMEOUT=180
+        export ASCEND_CONNECT_TIMEOUT=60000
+        export ASCEND_TRANSFER_TIMEOUT=30000
+        export ASCEND_THREAD_POOL_SIZE=32
 
         SPECULATIVE_CONFIG="$(
             printf \
-            '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+            '{"method":"dspark","model":"%s","num_speculative_tokens":4,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
             "$DRAFT_MODEL_PATH"
         )"
 
-        vllm serve "$MODEL_PATH" \
-            --host 0.0.0.0 \
-            --port 18564 \
-            --distributed-executor-backend mp \
-            --data-parallel-backend mp \
-            --data-parallel-address "$MASTER_ADDR" \
-            --data-parallel-rpc-port 22564 \
-            --data-parallel-size 64 \
-            --data-parallel-size-local 8 \
-            --data-parallel-start-rank "$FIRST_DP_RANK" \
-            --data-parallel-multi-port-external-lb \
-            --api-server-count 1 \
-            --data-parallel-supervisor-port 18572 \
-            --tensor-parallel-size 1 \
-            --decode-context-parallel-size 1 \
-            --prefill-context-parallel-size 1 \
-            --pipeline-parallel-size 1 \
-            --enable-expert-parallel \
-            --safetensors-load-strategy lazy \
-            --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
-            --trust-remote-code \
-            --max-num-seqs 9 \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 128 \
-            --gpu-memory-utilization 0.93 \
-            --enable-prefix-caching \
-            --block-size 1536 \
-            --cp-kv-cache-interleave-size 1536 \
-            --kv-cache-dtype fp8 \
-            --quantization ascend \
-            --attention-config '{"indexer_kv_dtype":"fp8"}' \
-            --tokenizer-mode kimi_k3 \
-            --mm-processor-cache-gb 0 \
-            --mm-encoder-tp-mode data \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --use-replayssm \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":40}' \
-            --speculative-config "$SPECULATIVE_CONFIG" \
-            --additional-config '{
-                "finegrained_tp_config": {
-                    "qkv_iproj_tensor_parallel_size": 8,
-                    "gproj_tensor_parallel_size": 8,
-                    "oproj_tensor_parallel_size": 8,
-                    "mlp_tensor_parallel_size": 8,
-                    "embedding_tensor_parallel_size": 8,
-                    "lmhead_tensor_parallel_size": 8,
-                    "shared_expert_tensor_parallel_size": 8
-                },
-                "enable_mlapo": true,
-                "enable_shared_expert_dp": false,
-                "multistream_overlap_shared_expert": true,
-                "scheduler_config": {
-                    "recompute_scheduler_enable": true
-                }
-            }' \
-            --kv-transfer-config '{
-                "kv_connector": "MultiConnector",
-                "kv_role": "kv_consumer",
-                "kv_connector_extra_config": {
-                    "connectors": [
-                        {
-                            "kv_connector": "MooncakeConnectorV2",
-                            "kv_role": "kv_consumer",
-                            "kv_port": "30300",
-                            "kv_connector_extra_config": {
-                                "prefill": {
-                                    "dp_size": 1,
-                                    "tp_size": 1,
-                                    "pp_size": 4,
-                                    "pcp_size": 8,
-                                    "dcp_size": 8
-                                },
-                                "decode": {
-                                    "dp_size": 64,
-                                    "tp_size": 1,
-                                    "pp_size": 1,
-                                    "pcp_size": 1,
-                                    "dcp_size": 1
+        start_rank() {
+            local DP_RANK=$((FIRST_DP_RANK + $1))
+            local API_PORT=$((18564 + $1))
+            export ASCEND_RT_VISIBLE_DEVICES="$1"
+            vllm serve "$MODEL_PATH" \
+                --host 0.0.0.0 \
+                --port "$API_PORT" \
+                --distributed-executor-backend mp \
+                --data-parallel-backend mp \
+                --data-parallel-address "$MASTER_ADDR" \
+                --data-parallel-rpc-port 22564 \
+                --data-parallel-size 64 \
+                --data-parallel-size-local 1 \
+                --data-parallel-rank "$DP_RANK" \
+                --api-server-count 1 \
+                --tensor-parallel-size 1 \
+                --decode-context-parallel-size 1 \
+                --prefill-context-parallel-size 1 \
+                --pipeline-parallel-size 1 \
+                --enable-expert-parallel \
+                --enable-ep-weight-filter \
+                --safetensors-load-strategy lazy \
+                --served-model-name kimi-k3.1-pro \
+                --allowed-local-media-path / \
+                --trust-remote-code \
+                --max-num-seqs 10 \
+                --max-model-len 1048576 \
+                --max-num-batched-tokens 256 \
+                --gpu-memory-utilization 0.90 \
+                --no-enable-prefix-caching \
+                --enable-prompt-tokens-details \
+                --block-size 1536 \
+                --kv-cache-dtype fp8 \
+                --quantization ascend \
+                --attention-config '{"indexer_kv_dtype":"fp8"}' \
+                --tokenizer-mode kimi_k3 \
+                --mm-processor-cache-gb 0 \
+                --mm-encoder-tp-mode data \
+                --skip-mm-profiling \
+                --no-mm-device-do-normalize \
+                --enable-auto-tool-choice \
+                --reasoning-parser kimi_k3 \
+                --tool-call-parser kimi_k3 \
+                --use-replayssm \
+                --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":50,"cudagraph_capture_sizes":[50]}' \
+                --speculative-config "$SPECULATIVE_CONFIG" \
+                --additional-config '{
+                    "finegrained_tp_config": {
+                        "qkv_iproj_tensor_parallel_size": 8,
+                        "gproj_tensor_parallel_size": 8,
+                        "oproj_tensor_parallel_size": 8,
+                        "mlp_tensor_parallel_size": 8,
+                        "embedding_tensor_parallel_size": 8,
+                        "lmhead_tensor_parallel_size": 8,
+                        "shared_expert_tensor_parallel_size": 8
+                    },
+                    "enable_force_eplb": false,
+                    "enable_mlapo": true,
+                    "enable_shared_expert_dp": false,
+                    "multistream_overlap_shared_expert": true,
+                    "scheduler_config": {
+                        "recompute_scheduler_enable": true
+                    }
+                }' \
+                --kv-transfer-config '{
+                    "kv_connector": "MultiConnector",
+                    "engine_id": "ep64-d-'"$DP_RANK"'",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                        "connectors": [
+                            {
+                                "kv_connector": "MooncakeConnectorV2",
+                                "kv_role": "kv_consumer",
+                                "kv_port": 31364,
+                                "kv_connector_extra_config": {
+                                    "prefill": {
+                                        "dp_size": 1,
+                                        "tp_size": 1,
+                                        "pp_size": 4,
+                                        "pcp_size": 8,
+                                        "dcp_size": 8
+                                    },
+                                    "decode": {
+                                        "dp_size": 64,
+                                        "tp_size": 1,
+                                        "pp_size": 1,
+                                        "pcp_size": 1,
+                                        "dcp_size": 1
+                                    }
+                                }
+                            },
+                            {
+                                "kv_connector": "PreemptOffloadConnector",
+                                "kv_role": "kv_consumer",
+                                "kv_connector_extra_config": {
+                                    "cpu_bytes_to_use_per_rank": 4294967296
                                 }
                             }
-                        },
-                        {
-                            "kv_connector": "PreemptOffloadConnector",
-                            "kv_role": "kv_consumer",
-                            "kv_connector_extra_config": {
-                                "cpu_bytes_to_use_per_rank": 4294967296
-                            }
-                        }
-                    ]
-                }
-            }'
+                        ]
+                    }
+                }'
+        }
+
+        pids=()
+        for device in {0..7}; do
+            start_rank "$device" &
+            pids+=("$!")
+        done
+        status=0
+        for pid in "${pids[@]}"; do
+            wait "$pid" || status=$?
+        done
+        exit "$status"
         ```
 
 #### 5.4.2 Start the Engines and Proxy {: #542-start-the-engines-and-proxy}
@@ -3115,9 +3142,9 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
     bash run_ep64_decode.sh "$NODE_RANK"
     ```
 
-    The starting DP ranks are `0, 8, 16, 24, 32, 40, 48, 56`, respectively. On every host, ports `18564` through `18571` serve the eight local ranks; port `18572` provides supervisor health checks. Register all 64 Decode API endpoints with the Proxy. The script starts all local ranks together with all eight NPUs visible.
+    The starting DP ranks are `0, 8, 16, 24, 32, 40, 48, 56`, respectively. On every host, ports `18564` through `18571` serve the eight local ranks. Register all 64 Decode API endpoints with the Proxy. Each process sees only its assigned NPU.
 
-    Both templates declare the same P/D topology and use block size `1536`, FP8 attention/indexer caches, and DSpark with draft TP1 and three speculative tokens. Use the same target and draft checkpoints on every P and D host.
+    Both templates declare the same P/D topology and use block size `1536`, FP8 attention/indexer caches, and DSpark with draft TP1 and four speculative tokens. Use the same target and draft checkpoints on every P and D host.
 
     **Start the Proxy**
 
@@ -3170,7 +3197,7 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
         --decode "${DECODE_INSTANCE}"
     ```
 
-    Port `18572` is the Decode supervisor health port. Send inference requests to the Proxy and verify text and multimodal requests using [Section 6](#6-functional-verification).
+    Check the `/health` endpoint on each Decode API port. Send inference requests to the Proxy and verify text and multimodal requests using [Section 6](#6-functional-verification).
 
 ## 6 Functional Verification {: #6-functional-verification}
 
