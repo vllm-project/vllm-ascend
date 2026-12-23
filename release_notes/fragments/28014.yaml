@@ -1,0 +1,6 @@
+pr: 28014
+entries:
+  - category: performance
+    text: >-
+      Reduced MemCache lookups for HiSparse models with recurrent states
+      when all whole blocks in a prompt can be reused.
