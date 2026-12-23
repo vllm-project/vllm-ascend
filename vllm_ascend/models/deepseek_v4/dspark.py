@@ -161,7 +161,7 @@ class DeepseekV4DSparkModel(nn.Module):
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
         if not vllm_config.speculative_config.prefill_context_kv_only:
             # One writer per query forward, including when the layers span multiple cache groups.
-            first_layer.self_attn.dsa_attn.dspark_rope_layers = self._rope_layers
+            first_layer.self_attn.dsa_attn.rope_update_layer_names = self._rope_layers
             for layer in self.layers.values():
                 layer.self_attn.dsa_attn.dsa_attn.uses_dspark_rope = True
         self.use_sequence_parallel_moe = first_layer.use_sequence_parallel_moe

@@ -114,7 +114,7 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         self.compressor = dsa_modules.compressor
         self.indexer_rotary_emb = dsa_modules.indexer_rotary_emb
         self.prefix = prefix
-        self.dspark_rope_layers: list[str] | None = None
+        self.rope_update_layer_names: list[str] | None = None
 
         self.swa_cache_layer = dsa_modules.swa_cache_layer
 
@@ -168,12 +168,12 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
 
         output = torch.empty(output_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
-        if self.dspark_rope_layers is not None:
+        if self.rope_update_layer_names is not None:
             get_cos_and_sin_dsa(
                 positions.long(),
                 use_cache=True,
                 draft_index=DSPARK_ROPE_DRAFT_INDEX,
-                layer_names=self.dspark_rope_layers,
+                layer_names=self.rope_update_layer_names,
             )
         dsa_forward(hidden_states, output, self.prefix)
 

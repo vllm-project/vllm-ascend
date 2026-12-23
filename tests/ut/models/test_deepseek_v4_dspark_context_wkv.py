@@ -49,7 +49,7 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
         cache.uses_dspark_rope = False
         result.self_attn = SimpleNamespace(
             kv_norm=torch.nn.Identity(),
-            dsa_attn=SimpleNamespace(dsa_attn=cache, dspark_rope_layers=None),
+            dsa_attn=SimpleNamespace(dsa_attn=cache, rope_update_layer_names=None),
             rotary_emb=SimpleNamespace(layername=f"layer-{len(draft_impls)}"),
         )
         return result
@@ -75,7 +75,7 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
     assert len(draft_impls) == 3
     for i, (layer, impl) in enumerate(zip(model.layers.values(), draft_impls, strict=True)):
         wrapper = layer.self_attn.dsa_attn
-        assert wrapper.dspark_rope_layers == (model._rope_layers if not context_only and i == 0 else None)
+        assert wrapper.rope_update_layer_names == (model._rope_layers if not context_only and i == 0 else None)
         assert wrapper.dsa_attn.uses_dspark_rope == (not context_only)
         if context_only:
             impl.reserve_oproj_buffers.assert_not_called()

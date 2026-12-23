@@ -295,8 +295,8 @@ def test_dspark_query_rope_refreshes_once_per_forward(monkeypatch):
         torch.testing.assert_close(sin[name], -table[positions])
 
     monkeypatch.setattr(dsa, "dsa_forward", check_rope)
-    wrappers = [SimpleNamespace(prefix=name, dspark_rope_layers=None) for name in names]
-    wrappers[0].dspark_rope_layers = names
+    wrappers = [SimpleNamespace(prefix=name, rope_update_layer_names=None) for name in names]
+    wrappers[0].rope_update_layer_names = names
     for step in (1, 2):
         for wrapper in wrappers:
             dsa.AscendDeepseekSparseAttention.forward(wrapper, positions, hidden)
