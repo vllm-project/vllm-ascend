@@ -19,7 +19,7 @@ test_cases:
       - "--safetensors-load-strategy"
       - "lazy"
       - "--max-model-len"
-      - "131072"
+      - "134096"  # Reserve 4096 tokens for the formatted AIME prompt.
       - "--max-num-batched-tokens"
       - "4096"
       - "--max-num-seqs"
@@ -38,7 +38,7 @@ test_cases:
         dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/aime2026
         request_conf: vllm_api_general_chat
         dataset_conf: aime2026/aime2026_gen_0_shot_chat_prompt
-        max_out_len: 125000
+        max_out_len: 130000
         batch_size: 8
         temperature: 1.0
         top_p: 0.95
