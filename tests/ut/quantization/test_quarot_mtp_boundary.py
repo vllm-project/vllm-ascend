@@ -10,9 +10,10 @@ from safetensors.torch import save
 
 from vllm_ascend.quantization.quarot_mtp_boundary import (
     QUAROT_MTP_SCHEME,
+    _refresh_mtp_transforms,
     load_quarot_mtp_boundary,
     prepare_quarot_target_hidden_states,
-    quarot_mtp_final_states,
+    quarot_mtp_packed_final_states,
     wrap_quarot_mtp_load_weights,
 )
 
@@ -31,7 +32,7 @@ def _write_boundary(root, rotation, gamma, *, file="optional/mtp-boundary.safete
         "sha256": hashlib.sha256(data).hexdigest(),
     }
     sidecar = root / manifest["sidecar"]
-    sidecar.parent.mkdir()
+    sidecar.parent.mkdir(exist_ok=True)
     sidecar.write_bytes(data)
     (root / "mtp-boundary-manifest.json").write_text(json.dumps(manifest))
     return sidecar
@@ -82,13 +83,46 @@ def test_mtp_loader_preserves_native_gate_weights(tmp_path, with_boundary, with_
     assert loaded == set(weights)
     torch.testing.assert_close(params, weights)
     if not with_boundary:
-        assert not hasattr(model, "quarot_mtp_rotation")
-        assert not hasattr(model, "quarot_mtp_main_gamma")
+        assert not hasattr(model, "quarot_mtp_target")
+        assert not hasattr(model, "quarot_mtp_output")
         return
 
-    torch.testing.assert_close(model.quarot_mtp_rotation, rotation)
-    torch.testing.assert_close(model.quarot_mtp_main_gamma, gamma)
+    torch.testing.assert_close(model.quarot_mtp_target[0], rotation.T @ torch.diag(gamma) @ rotation)
     assert not any(key.startswith("quarot_mtp_") for key in model.state_dict())
+
+
+def test_mtp_reload_refreshes_both_transforms_in_place(tmp_path):
+    model = torch.nn.Module()
+    model.norm = torch.nn.LayerNorm(64, dtype=torch.bfloat16)
+    draft = SimpleNamespace(
+        model=model,
+        config=SimpleNamespace(hidden_size=64),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path))),
+    )
+
+    def load_norm(draft, weight):
+        with torch.no_grad():
+            draft.model.norm.weight.copy_(weight)
+
+    load_weights = wrap_quarot_mtp_load_weights(load_norm)
+    _write_boundary(tmp_path, torch.eye(32), torch.ones(64))
+    load_weights(draft, torch.zeros(64))
+    target, output = model.quarot_mtp_target, model.quarot_mtp_output
+
+    gamma = torch.linspace(0.5, 1.5, 64)
+    _write_boundary(tmp_path, torch.eye(32), gamma)
+    load_weights(draft, torch.full((64,), 0.25))
+    assert model.quarot_mtp_target is target and model.quarot_mtp_output is output
+    torch.testing.assert_close(target, torch.diag_embed(gamma.reshape(2, 32)))
+    logits, feedback = output.chunk(2, dim=-1)
+    torch.testing.assert_close(logits, torch.diag_embed(1.25 / gamma.reshape(2, 32)))
+    torch.testing.assert_close(feedback, 1.25 * torch.eye(32).expand(2, -1, -1))
+
+    (tmp_path / "mtp-boundary-manifest.json").unlink()
+    load_weights(draft, torch.zeros(64))
+    hidden = torch.randn(1, 64)
+    assert prepare_quarot_target_hidden_states(draft, hidden) is hidden
+    assert not hasattr(model, "quarot_mtp_output")
 
 
 @pytest.mark.parametrize("corruption", ["checksum", "zero_gamma", "nonorthogonal", "missing_block"])
@@ -126,13 +160,19 @@ def test_rotated_mtp_matches_unrotated_shared_head_and_feedback(use_residual):
     hidden = torch.randn(3, 64, generator=rng)
     residual = torch.randn(3, 64, generator=rng) if use_residual else None
     head = torch.randn(7, 64, generator=rng)
-    draft = SimpleNamespace(model=SimpleNamespace(quarot_mtp_rotation=block, quarot_mtp_main_gamma=gamma))
+    model = torch.nn.Module()
+    model.norm = torch.nn.LayerNorm(64)
+    with torch.no_grad():
+        model.norm.weight.copy_(norm_weight)
+    _refresh_mtp_transforms(model, block, gamma)
+    draft = SimpleNamespace(model=model)
     target = prepare_quarot_target_hidden_states(draft, hidden @ rotation)
     torch.testing.assert_close(target, (hidden * gamma) @ rotation)
 
-    logits_input, feedback = quarot_mtp_final_states(
-        hidden @ rotation, residual @ rotation if use_residual else None, norm_weight, 1e-6, block, gamma
+    packed = quarot_mtp_packed_final_states(
+        hidden @ rotation, residual @ rotation if use_residual else None, 1e-6, model.quarot_mtp_output
     )
+    logits_input, feedback = packed.chunk(2, dim=-1)
     summed = hidden + residual if use_residual else hidden
     reference = torch.nn.functional.rms_norm(summed, (64,), 1 + norm_weight, eps=1e-6)
     folded_head = (head * gamma) @ rotation

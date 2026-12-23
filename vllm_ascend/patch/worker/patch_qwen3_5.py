@@ -53,7 +53,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 from vllm_ascend.quantization.quarot_mtp_boundary import (
     prepare_quarot_target_hidden_states,
-    quarot_mtp_final_states,
+    quarot_mtp_packed_final_states,
     wrap_quarot_mtp_load_weights,
 )
 
@@ -387,21 +387,12 @@ if Qwen3_5MultiTokenPredictor is not None:
                 }
             )
 
-        rotation = getattr(self, "quarot_mtp_rotation", None)
-        if rotation is not None:
-            logits_hidden, feedback_hidden = quarot_mtp_final_states(
-                hidden_states,
-                residual,
-                self.norm.weight,
-                self.norm.variance_epsilon,
-                rotation,
-                self.quarot_mtp_main_gamma,
-            )
+        output = getattr(self, "quarot_mtp_output", None)
+        if output is not None:
+            combined = quarot_mtp_packed_final_states(hidden_states, residual, self.norm.variance_epsilon, output)
             if mtp_layer.use_attn_reduce_scatter_for_moe:
-                # Pack each token's two outputs so both follow the same rank order and padding trim.
-                combined = torch.cat((logits_hidden, feedback_hidden), dim=-1)
-                gathered = tensor_model_parallel_all_gather(combined, 0)[: positions.shape[-1]]
-                logits_hidden, feedback_hidden = gathered.chunk(2, dim=-1)
+                combined = tensor_model_parallel_all_gather(combined, 0)[: positions.shape[-1]]
+            logits_hidden, feedback_hidden = combined.chunk(2, dim=-1)
             return logits_hidden, feedback_hidden
 
         hidden_states, _ = self.norm(hidden_states, residual)

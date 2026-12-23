@@ -79,6 +79,28 @@ def load_quarot_mtp_boundary(
     return rotation, gamma
 
 
+def _gain_blocks(rotation: torch.Tensor, gain: torch.Tensor) -> torch.Tensor:
+    """Compute R.T @ diag(gain) @ R per block without materializing diagonal matrices."""
+    scaled = rotation.T * gain.reshape(-1, 1, _BLOCK_SIZE)
+    return rotate_blocks(scaled, rotation)
+
+
+@torch.inference_mode()
+def _refresh_mtp_transforms(model, rotation: torch.Tensor, gamma: torch.Tensor) -> None:
+    # The sidecar is on CPU. Read the newly loaded norm once and build all transforms in FP32.
+    weight = model.norm.weight
+    scale = 1.0 + weight.to(device="cpu", dtype=torch.float32)
+    target = _gain_blocks(rotation, gamma)
+    output = torch.cat((_gain_blocks(rotation, scale / gamma), _gain_blocks(rotation, scale)), dim=-1)
+    for name, matrix in (("quarot_mtp_target", target), ("quarot_mtp_output", output)):
+        cached = getattr(model, name, None)
+        if cached is None:
+            model.register_buffer(name, matrix.to(weight.device), persistent=False)
+        else:
+            # Captured graphs refer to the original buffer addresses across weight reloads.
+            cached.copy_(matrix)
+
+
 def wrap_quarot_mtp_load_weights(original_load):
     """Add optional QuaRot buffers while preserving the model's native weight loader."""
 
@@ -93,40 +115,43 @@ def wrap_quarot_mtp_load_weights(original_load):
         # The native shared-expert gate may need the INT8 weight, scale and offset together.
         loaded = original_load(self, weights)
         if boundary is not None:
-            rotation, gamma = boundary
-            device = self.model.norm.weight.device
-            self.model.register_buffer("quarot_mtp_rotation", rotation.to(device), persistent=False)
-            self.model.register_buffer("quarot_mtp_main_gamma", gamma.to(device), persistent=False)
+            _refresh_mtp_transforms(self.model, *boundary)
+        elif getattr(self.model, "quarot_mtp_target", None) is not None:
+            # A reload without a boundary must not reuse the previous checkpoint's transforms.
+            del self.model.quarot_mtp_target
+            del self.model.quarot_mtp_output
         return loaded
 
     return load_weights
 
 
+def _apply_blocks(rows: torch.Tensor, matrices: torch.Tensor) -> torch.Tensor:
+    """Group the token rows by channel block for a single batched matrix multiply."""
+    blocks = rows.reshape(-1, matrices.shape[0], _BLOCK_SIZE).transpose(0, 1)
+    return torch.bmm(blocks, matrices).transpose(0, 1)
+
+
 def prepare_quarot_target_hidden_states(draft, hidden_states: torch.Tensor) -> torch.Tensor:
     """Restore the target gamma folded into its head before initial drafting."""
-    rotation = getattr(draft.model, "quarot_mtp_rotation", None)
-    if rotation is None:
+    target = getattr(draft.model, "quarot_mtp_target", None)
+    if target is None:
         return hidden_states
-    original_basis = rotate_blocks(hidden_states.float(), rotation.T)
-    return rotate_blocks(original_basis * draft.model.quarot_mtp_main_gamma, rotation).to(hidden_states.dtype)
+    return _apply_blocks(hidden_states.float(), target).to(hidden_states.dtype).reshape_as(hidden_states)
 
 
-def quarot_mtp_final_states(
+def quarot_mtp_packed_final_states(
     hidden: torch.Tensor,
     residual: torch.Tensor | None,
-    norm_weight: torch.Tensor,
     eps: float,
-    rotation: torch.Tensor,
-    main_gamma: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute separate shared-head input and next-step draft feedback."""
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Return full logits rows followed by feedback channels, ready for the optional SP gather."""
     summed = hidden.float()
     if residual is not None:
         summed = summed + residual.float()
-    original_basis = rotate_blocks(summed, rotation.T)
-    rms_inv = torch.rsqrt(original_basis.square().mean(dim=-1, keepdim=True) + eps)
-    normalized = original_basis * rms_inv * (1.0 + norm_weight.float())
-
-    logits_hidden = rotate_blocks(normalized / main_gamma, rotation)
-    feedback_hidden = rotate_blocks(normalized, rotation)
-    return logits_hidden.to(hidden.dtype), feedback_hidden.to(hidden.dtype)
+    # Orthogonal rotation preserves each row's RMS. Both channel gains are folded into output.
+    normalized = summed * torch.rsqrt(summed.square().mean(dim=-1, keepdim=True) + eps)
+    packed = _apply_blocks(normalized, output).to(hidden.dtype)
+    # [tokens, blocks, 2, 32] -> [tokens, 2, blocks, 32] before flattening.
+    grouped = packed.unflatten(-1, (2, _BLOCK_SIZE)).transpose(1, 2)
+    return grouped.reshape(*hidden.shape[:-1], 2 * hidden.shape[-1])

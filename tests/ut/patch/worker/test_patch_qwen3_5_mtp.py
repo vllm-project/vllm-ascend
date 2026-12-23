@@ -167,8 +167,7 @@ def test_qwen3_5_prepares_target_only_with_quarot_buffers():
 
     rotation = torch.eye(32).roll(3, 0)
     gamma = torch.linspace(0.5, 1.5, 32)
-    draft.model.quarot_mtp_rotation = rotation
-    draft.model.quarot_mtp_main_gamma = gamma
+    draft.model.quarot_mtp_target = (rotation.T @ torch.diag(gamma) @ rotation).unsqueeze(0)
     torch.testing.assert_close(prepare(draft, hidden @ rotation), (hidden * gamma) @ rotation)
 
 
@@ -179,10 +178,11 @@ def test_qwen3_5_prepares_target_only_with_quarot_buffers():
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 def test_qwen3_5_quarot_keeps_head_and_feedback_aligned(sequence_parallel):
     # Three tokens span two ranks with one padding row on the second rank.
-    hidden = torch.arange(1, 97, dtype=torch.float32).reshape(3, 32)
-    gamma = torch.linspace(0.5, 1.5, 32)
-    norm = SimpleNamespace(weight=torch.zeros(32), variance_epsilon=1e-6)
-    expected = torch.nn.functional.rms_norm(hidden, (32,), eps=norm.variance_epsilon)
+    hidden = torch.arange(1, 193, dtype=torch.float32).reshape(3, 64)
+    gamma = torch.linspace(0.5, 1.5, 64)
+    norm = SimpleNamespace(variance_epsilon=1e-6)
+    expected = torch.nn.functional.rms_norm(hidden, (64,), eps=norm.variance_epsilon)
+    logits_blocks = torch.diag_embed(gamma.reciprocal().reshape(2, 32))
     layer = MagicMock(side_effect=lambda **kwargs: (kwargs["hidden_states"], None))
     layer.use_attn_reduce_scatter_for_moe = sequence_parallel
     predictor = SimpleNamespace(
@@ -190,10 +190,9 @@ def test_qwen3_5_quarot_keeps_head_and_feedback_aligned(sequence_parallel):
         layers=[layer],
         pre_fc_norm_embedding=torch.nn.Identity(),
         pre_fc_norm_hidden=torch.nn.Identity(),
-        fc=lambda x: x[:, 32:],
+        fc=lambda x: x[:, 64:],
         norm=norm,
-        quarot_mtp_rotation=torch.eye(32),
-        quarot_mtp_main_gamma=gamma,
+        quarot_mtp_output=torch.cat((logits_blocks, torch.eye(32).expand(2, -1, -1)), dim=-1),
     )
 
     def gather(local, dim):
