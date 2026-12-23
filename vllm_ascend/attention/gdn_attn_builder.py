@@ -1637,18 +1637,40 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
+    def _matches_dual_chunk_order(self, context) -> bool:
+        # Check the same host slices on every rank, once per metadata build.
+        # Even local lengths alone do not rule out unequal head and tail chunks.
+        segments = getattr(context, "segments_by_rank", None)
+        if not segments or len(segments) != self.pcp_size:
+            return False
+        width, remainder = divmod(context.local_num_tokens, 2)
+        if not width or remainder:
+            return False
+        for rank, pair in enumerate(segments):
+            if len(pair) != 2:
+                return False
+            for slot, chunk in enumerate((rank, 2 * self.pcp_size - 1 - rank)):
+                segment = pair[slot]
+                if (
+                    segment.global_batch_req_idx != 0
+                    or segment.global_batch_slice != slice(chunk * width, (chunk + 1) * width)
+                    or segment.rank_local_batch_slice != slice(slot * width, (slot + 1) * width)
+                ):
+                    return False
+        return True
+
     def _attach_pcp(self, metadata, context):
         metadata = super()._attach_pcp(metadata, context)
-        # Decide from shared batch dimensions. An even local extent with
-        # no padding gives exactly two equal chunks per rank for one request.
         metadata.pcp_dual_gather = (
             context is not None
+            and self.pcp_size > 1
+            and self.head_parallel_size == self.pcp_size
             and context.local_token_indices is not None
             and 0 < context.global_batch.num_tokens == self.pcp_size * context.local_num_tokens
-            and context.local_num_tokens % 2 == 0
             and metadata.num_actual_tokens == context.global_batch.num_tokens
             and metadata.num_prefills == context.global_batch.num_reqs == 1
             and metadata.num_decodes == metadata.num_spec_decodes == 0
+            and self._matches_dual_chunk_order(context)
         )
         return metadata
 

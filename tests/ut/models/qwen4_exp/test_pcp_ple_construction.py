@@ -93,25 +93,91 @@ def test_head_parallel_group_uses_global_model_config(
         shard_layer.assert_not_called()
 
 
-@pytest.mark.parametrize("sorted_backend", [False, True])
-def test_reverse_group_uses_actual_pcp_membership(monkeypatch, sorted_backend):
+@pytest.mark.parametrize("failure", [None, "missing_topology", "no_sort_flag", "peer", "wrong_order", "transport"])
+def test_reverse_group_uses_actual_pcp_membership(monkeypatch, failure):
     pcp = SimpleNamespace(group_ranks=[[0, 2], [1, 3]], ranks=[1, 3])
     reverse = Mock(ranks=[3, 1])
     init = Mock(return_value=reverse)
+    if failure == "missing_topology":
+        del pcp.group_ranks
+    if failure == "no_sort_flag":
+        monkeypatch.setattr(torch.distributed, "new_group", lambda ranks: None)
+    if failure == "wrong_order":
+        init.side_effect = head_parallel.GroupRankOrderError("order mismatch")
+    if failure == "transport":
+        init.side_effect = RuntimeError("HCCL initialization failed")
+    world = SimpleNamespace(local_rank=1, backend="hccl", cpu_group=object())
+    vote = Mock(side_effect=lambda ready, group: ready and failure != "peer")
     monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: pcp)
-    monkeypatch.setattr(head_parallel, "get_world_group", lambda: SimpleNamespace(local_rank=1, backend="hccl"))
+    monkeypatch.setattr(head_parallel, "get_world_group", lambda: world)
+    monkeypatch.setattr(head_parallel, "all_ranks_agree", vote)
     monkeypatch.setattr(head_parallel, "init_model_parallel_group", init)
-    monkeypatch.setattr(
-        torch.distributed, "get_process_group_ranks", lambda _: pcp.ranks if sorted_backend else reverse.ranks
-    )
-    if sorted_backend:
-        with pytest.raises(RuntimeError, match="reverse PCP rank order"):
+    if failure == "transport":
+        with pytest.raises(RuntimeError, match="HCCL initialization failed"):
             head_parallel.create_reverse_pcp_group()
-        reverse.destroy.assert_called_once_with()
     else:
-        assert head_parallel.create_reverse_pcp_group() is reverse
-        reverse.destroy.assert_not_called()
-    init.assert_called_once_with([[2, 0], [3, 1]], 1, "hccl", group_name="gdn_input", use_device_communicator=False)
+        assert head_parallel.create_reverse_pcp_group() is (reverse if failure is None else None)
+    vote.assert_called_once_with(failure not in ("missing_topology", "no_sort_flag"), world.cpu_group)
+    if failure in ("missing_topology", "no_sort_flag", "peer"):
+        init.assert_not_called()
+    else:
+        init.assert_called_once_with([[2, 0], [3, 1]], 1, "hccl", group_name="gdn_input", use_device_communicator=False)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("fail_during_sharding", [False, True])
+def test_model_init_releases_owned_groups_on_error(monkeypatch, tp, fail_during_sharding):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=1,
+            enable_hc_sp=True,
+            use_sequence_parallel_moe=False,
+        ),
+        model_config=SimpleNamespace(
+            enforce_eager=True,
+            hf_text_config=SimpleNamespace(
+                layer_types=["linear_attention"], linear_num_key_heads=8, linear_num_value_heads=8
+            ),
+        ),
+    )
+    reverse, combined = Mock(), Mock()
+    monkeypatch.setattr(model, "get_ascend_device_type", lambda: AscendDeviceType.A3)
+    monkeypatch.setattr(head_parallel, "create_reverse_pcp_group", lambda: reverse)
+    monkeypatch.setattr(head_parallel, "create_head_parallel_group", lambda: combined)
+
+    def fail(*args, **kwargs):
+        raise ValueError("injected model error")
+
+    def init_layers(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.layers = [SimpleNamespace(linear_attn=SimpleNamespace())]
+        self.start_layer, self.end_layer = 0, 1
+
+    monkeypatch.setattr(
+        model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers if fail_during_sharding else fail
+    )
+    monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", fail)
+    if fail_during_sharding:
+        (reverse if tp == 1 else combined).destroy.side_effect = RuntimeError("cleanup failed")
+    with pytest.raises(ValueError, match="injected model error"):
+        model.AscendQwen4ExpModel(vllm_config=config)
+    assert reverse.destroy.call_count == int(tp == 1)
+    assert combined.destroy.call_count == int(tp == 2)
+
+
+def test_pcp_gather_validates_local_extent_before_collectives(monkeypatch):
+    single = SimpleNamespace(world_size=1)
+    two = SimpleNamespace(world_size=2)
+    gather = Mock()
+    monkeypatch.setattr(head_parallel, "all_gather_async", gather)
+    data = torch.ones(3, 8)
+    assert head_parallel.gather_pcp_head_tail(data, single, single) is data
+    for local, reverse in ((data, two), (data[:0], two), (data[:2], single)):
+        with pytest.raises(ValueError, match="equal nonempty chunks"):
+            head_parallel.gather_pcp_head_tail(local, two, reverse)
+    gather.assert_not_called()
 
 
 @pytest.mark.parametrize(

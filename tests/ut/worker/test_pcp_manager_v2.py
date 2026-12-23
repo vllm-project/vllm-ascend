@@ -42,6 +42,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_cp_max_num_reqs,
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
@@ -185,6 +186,9 @@ def test_gdn_gathers_dual_chunks_into_request_order(pcp, tokens, monkeypatch):
     batch = _make_policy_batch([tokens], [True])
     with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
         local = [_partition_batch(m, batch).input_ids[:, None] for m in managers]
+    builder = object.__new__(AscendGDNPCPMetadataBuilder)
+    builder.pcp_size = pcp
+    assert all(builder._matches_dual_chunk_order(m.build_attention_context()) for m in managers)
 
     forward = SimpleNamespace(world_size=pcp, ranks=list(range(pcp)))
     reverse = SimpleNamespace(world_size=pcp, ranks=forward.ranks[::-1])
@@ -202,6 +206,30 @@ def test_gdn_gathers_dual_chunks_into_request_order(pcp, tokens, monkeypatch):
     result = head_parallel.gather_pcp_head_tail(local[0], forward, reverse)
     assert calls == [forward, reverse]
     torch.testing.assert_close(result[:, 0], batch.input_ids)
+
+
+@pytest.mark.parametrize("layout", ["unequal", "wrong_offset"])
+def test_gdn_rejects_changed_partition_even_with_equal_rank_lengths(layout, monkeypatch):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    manager = _make_factory_pcp_manager(config, 0, block_tables=_cpu_block_tables())
+    builder = object.__new__(AscendGDNPCPMetadataBuilder)
+    builder.pcp_size = 2
+
+    def segments(rank, *_):
+        if layout == "unequal":
+            # The two ranks still have 12 rows each, but split them into 8 + 4.
+            return iter([(0, 8 * rank, 8), (0, 20 - 4 * rank, 4)])
+        # Interleave the two tails while retaining the correct widths.
+        return iter([(0, 6 * rank, 6), (0, 12 + 6 * rank, 6)])
+
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        _partition_batch(manager, _make_policy_batch([24], [True]))
+        assert builder._matches_dual_chunk_order(manager.build_attention_context())
+        monkeypatch.setattr(manager, "_iter_rank_chunks", segments)
+        _partition_batch(manager, _make_policy_batch([24], [True]))
+        context = manager.build_attention_context()
+    assert context.local_num_tokens == 12
+    assert not builder._matches_dual_chunk_order(context)
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])

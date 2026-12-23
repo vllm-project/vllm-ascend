@@ -3,6 +3,17 @@ import torch.distributed as dist
 from vllm.distributed.parallel_state import GroupCoordinator
 
 
+class GroupRankOrderError(RuntimeError):
+    """All ranks completed the order probe and agreed to disable the group."""
+
+
+def all_ranks_agree(ready: bool, cpu_group: dist.ProcessGroup) -> bool:
+    """Vote on a group lifecycle decision using the existing Gloo control plane."""
+    vote = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=cpu_group)
+    return bool(vote.item())
+
+
 def all_gather_async(
     input: torch.Tensor, group: GroupCoordinator, output: torch.Tensor | None = None, async_op: bool = True
 ):

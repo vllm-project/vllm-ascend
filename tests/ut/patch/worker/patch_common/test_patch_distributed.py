@@ -63,6 +63,26 @@ class FakeProcessGroup:
         self.pg_options = pg_options
 
 
+class RankMarker(list):
+    def __init__(self, data, **kwargs):
+        super().__init__(data)
+
+    def new_empty(self, size):
+        return RankMarker([None] * size[0])
+
+    def copy_(self, data):
+        self[:] = data
+
+    def cpu(self):
+        return self
+
+    def tolist(self):
+        return list(self)
+
+    def item(self):
+        return self[0]
+
+
 @dataclass
 class RealisticFakeHcclOptions:
     backend: str = "hccl"
@@ -129,6 +149,11 @@ def _load_patch_distributed_module():
         NON_GROUP_MEMBER = non_group_member
 
     torch_distributed.Backend = FakeBackend
+    torch_distributed.ProcessGroup = FakeProcessGroup
+    torch_distributed.ReduceOp = SimpleNamespace(MIN="min")
+    torch_distributed.all_reduce = MagicMock()
+    torch_distributed.get_process_group_ranks = lambda group: list(group.ranks)
+    torch_distributed.all_gather_into_tensor = MagicMock(side_effect=lambda out, marker, group: out.copy_(group.ranks))
     torch_distributed.get_rank = get_rank
     torch_distributed.new_group = new_group
     torch_distributed.destroy_process_group = destroy_process_group
@@ -136,6 +161,8 @@ def _load_patch_distributed_module():
     torch_distributed_c10d.GroupMember = GroupMember
 
     torch_module.Tensor = FakeTensor
+    torch_module.int32 = "int32"
+    torch_module.tensor = RankMarker
     torch_module.distributed = torch_distributed
     torch_module.equal = lambda lhs, rhs: lhs is rhs
     torch_module.randn = lambda *shape: FakeTensor(shape)
@@ -172,6 +199,8 @@ def _load_patch_distributed_module():
     distributed_utils_module.get_cpu_distributed_timeout_or_none = lambda: None
 
     vllm_distributed.parallel_state = parallel_state_module
+    vllm_distributed.get_pcp_group = lambda: SimpleNamespace(ranks=[0, 1, 2, 3])
+    vllm_distributed.get_world_group = lambda: SimpleNamespace(cpu_group="world_control")
     vllm_distributed.utils = distributed_utils_module
     vllm_distributed.destroy_distributed_environment = destroy_distributed_environment
     vllm_module.distributed = vllm_distributed
@@ -211,6 +240,7 @@ def _load_patch_distributed_module():
         "vllm_ascend.patch": vllm_ascend_patch,
         "vllm_ascend.patch.worker": vllm_ascend_patch_worker,
         "vllm_ascend.distributed": vllm_ascend_distributed,
+        "vllm_ascend.distributed.utils": ModuleType("vllm_ascend.distributed.utils"),
         "vllm_ascend.distributed.device_communicators": (vllm_ascend_device_communicators),
         "vllm_ascend.distributed.device_communicators.npu_communicator": (npu_communicator_module),
         "vllm_ascend.utils": utils_module,
@@ -224,6 +254,7 @@ def _load_patch_distributed_module():
         sys.modules.pop(_PATCH_MODULE_NAME, None)
         sys.modules.pop(_REGISTRY_MODULE_NAME, None)
         registry_module = _load_module(_REGISTRY_MODULE_NAME, _REGISTRY_MODULE_PATH)
+        _load_module("vllm_ascend.distributed.utils", _WORKTREE_ROOT / "vllm_ascend/distributed/utils.py")
         patch_module = _load_module(_PATCH_MODULE_NAME, _PATCH_MODULE_PATH)
         yield SimpleNamespace(
             module=patch_module,
@@ -320,8 +351,89 @@ def test_gdn_input_preserves_rank_order_on_device_cpu_and_restore(module_env):
     assert group.destroy_hccl()
     assert group.restore_hccl()
     assert group.device_group.ranks == tuple(ranks)
+    probes = module_env.distributed.all_gather_into_tensor.call_args_list
+    assert len(probes) == 2
+    assert probes[0].args[1].tolist() == [1]
+    assert probes[0].kwargs["group"] is not probes[1].kwargs["group"]
     regular = _make_group(module_env, group_ranks=[[0, 1, 2, 3]], group_name="head_parallel")
     assert regular.device_group.ranks == (0, 1, 2, 3)
+    assert len(probes) == 2
+
+
+@pytest.mark.parametrize("failure", ["payload", "metadata", "query", "peer"])
+@pytest.mark.parametrize("wake", [False, True])
+def test_gdn_input_rejects_unreliable_order(module_env, failure, wake):
+    def create():
+        return _make_group(module_env, group_ranks=[[3, 2, 1, 0]], group_name="gdn_input")
+
+    if wake:
+        group = create()
+        cpu = group.cpu_group
+        assert group.destroy_hccl()
+
+    dist = module_env.distributed
+    if failure == "payload":
+        # Python rank metadata is correct, but the actual gather returns sorted rows.
+        dist.all_gather_into_tensor.side_effect = lambda out, marker, group: out.copy_(sorted(group.ranks))
+    elif failure == "metadata":
+        dist.get_process_group_ranks = lambda group: sorted(group.ranks)
+    elif failure == "query":
+        dist.get_process_group_ranks = MagicMock(side_effect=KeyError("missing group"))
+    else:
+        dist.all_reduce.side_effect = lambda vote, op, group: vote.copy_([0])
+    if wake:
+        assert not group.restore_hccl()
+        assert group.device_group is None and group.cpu_group is cpu
+        assert not group._acquired_hccl_keys
+    else:
+        with pytest.raises(module_env.module.GroupRankOrderError):
+            create()
+    assert dist.all_reduce.call_args.kwargs["group"] == "world_control"
+    assert not module_env.module._HCCL_PG_REGISTRY._entries
+
+
+def test_restore_releases_partial_acquisitions_before_retry(module_env):
+    group = _make_group(module_env, group_ranks=[[0, 1], [2, 3]])
+    assert group.destroy_hccl()
+    cpu = group.cpu_group
+    create = module_env.distributed.new_group
+
+    def fail_second(ranks, **kwargs):
+        if ranks == [2, 3]:
+            raise RuntimeError("second subgroup failed")
+        return create(ranks, **kwargs)
+
+    module_env.distributed.new_group = fail_second
+    with pytest.raises(RuntimeError, match="second subgroup failed"):
+        group.restore_hccl()
+    registry = module_env.module._HCCL_PG_REGISTRY
+    assert not registry._entries and not group._acquired_hccl_keys
+    assert group.device_group is None and group.cpu_group is cpu
+    module_env.distributed.new_group = create
+    assert group.restore_hccl()
+    assert [entry.refcount for entry in registry._entries.values()] == [1, 1]
+    group.destroy()
+    assert not registry._entries
+
+
+def test_failed_probe_propagates_transport_error_and_rolls_back(module_env):
+    group = _make_group(module_env, group_ranks=[[3, 2, 1, 0]], group_name="gdn_input")
+    assert group.destroy_hccl()
+    module_env.distributed.all_gather_into_tensor.side_effect = RuntimeError("HCCL timeout")
+    with pytest.raises(RuntimeError, match="HCCL timeout"):
+        group.restore_hccl()
+    assert group.device_group is None and not module_env.module._HCCL_PG_REGISTRY._entries
+
+
+def test_restore_preserves_probe_error_if_cleanup_fails(module_env):
+    group = _make_group(module_env, group_ranks=[[3, 2, 1, 0]], group_name="gdn_input")
+    group.destroy_hccl()
+    module_env.distributed.all_gather_into_tensor.side_effect = RuntimeError("probe failed")
+    module_env.destroy_process_group.side_effect = RuntimeError("cleanup failed")
+    with pytest.raises(RuntimeError, match="probe failed") as error:
+        group.restore_hccl()
+    assert str(error.value.__cause__) == "cleanup failed"
+    assert group.device_group is None
 
 
 def test_same_hccl_group_reuses_device_pg_once(module_env):

@@ -191,14 +191,18 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
     assert result is scatter.return_value
 
 
-@pytest.mark.parametrize(("has_reverse", "balanced"), [(False, True), (True, False), (True, True)])
-def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(has_reverse, balanced):
+@pytest.mark.parametrize(
+    ("reverse", "balanced"), [("absent", True), ("disabled", True), ("ready", False), ("ready", True)]
+)
+def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(reverse, balanced):
     model = _GDNForwardWrapper()
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
     model.out_proj.reduce_results = True  # The decoder has HC sequence parallelism disabled.
     model.out_proj.can_reduce_scatter_rows = Mock(return_value=True)
     metadata = SimpleNamespace(pcp_dual_gather=balanced)
-    model.reverse_pcp_group = SimpleNamespace(world_size=2) if has_reverse else None
+    model.reverse_pcp_group = None
+    if reverse != "absent":
+        model.reverse_pcp_group = SimpleNamespace(world_size=2, device_group=object() if reverse == "ready" else None)
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
     gather = Mock(return_value=global_hidden)
@@ -224,7 +228,7 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(has_reve
     ):
         result = model(local_hidden, output)
 
-    if has_reverse and balanced:
+    if reverse == "ready" and balanced:
         dual.assert_called_once_with(local_hidden, model.out_proj.pcp_group, model.reverse_pcp_group)
         gather.assert_not_called()
     else:

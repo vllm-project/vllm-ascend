@@ -598,7 +598,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
         reverse = getattr(self, "reverse_pcp_group", None)
-        if reverse is not None and getattr(metadata, "pcp_dual_gather", False):
+        if reverse is not None and reverse.device_group is not None and getattr(metadata, "pcp_dual_gather", False):
             hidden_states = gather_pcp_head_tail(hidden_states, pcp_group, reverse)
         elif pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)

@@ -3030,12 +3030,25 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
 
 @pytest.mark.parametrize(
     "case",
-    ["balanced", "multi", "padding", "odd_local", "decode", "spec", "dummy", "mismatch", "no_context"],
+    [
+        "balanced",
+        "tp2",
+        "multi",
+        "padding",
+        "odd_local",
+        "decode",
+        "spec",
+        "dummy",
+        "mismatch",
+        "unverified",
+        "offset",
+        "no_context",
+    ],
 )
 def test_pcp_dual_gather_requires_two_complete_chunks_per_rank(case):
     config = _make_vllm_config()
     config.parallel_config.prefill_context_parallel_size = 4
-    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.tensor_parallel_size = 2 if case == "tp2" else 1
     spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     with patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=3)):
         builder = ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
@@ -3048,8 +3061,23 @@ def test_pcp_dual_gather_requires_two_complete_chunks_per_rank(case):
     # Rank 3 has no local padding even when rank 0 does. Eligibility must agree across ranks.
     tokens = rows.numel() - int(case == "padding")
     requests = 2 if case == "multi" else 1
+    segments = [
+        [
+            SimpleNamespace(
+                global_batch_req_idx=0,
+                global_batch_slice=slice(row, row + 1),
+                rank_local_batch_slice=slice(slot, slot + 1),
+            )
+            for slot, row in enumerate(pair)
+        ]
+        for pair in rows.tolist()
+    ]
+    if case == "offset":
+        # A bad local slice on a peer must disable the gather here too.
+        segments[0][1].rank_local_batch_slice = slice(0, 1)
     context = SimpleNamespace(
         global_batch=SimpleNamespace(num_tokens=tokens, num_reqs=requests),
+        segments_by_rank=None if case == "unverified" else segments,
         local_num_tokens=rows.shape[1],
         local_token_indices=None if case == "dummy" else rows[3],
         hidden_restore_idx=rows.flatten().argsort()[:tokens],

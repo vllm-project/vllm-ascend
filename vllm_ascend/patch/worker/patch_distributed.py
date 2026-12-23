@@ -26,6 +26,7 @@ from vllm.distributed.parallel_state import GroupCoordinator, _get_unique_name, 
 from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
 
 from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
+from vllm_ascend.distributed.utils import GroupRankOrderError, all_ranks_agree
 from vllm_ascend.patch.worker._hccl_pg_registry import HcclPgKey, HcclPgRegistry, make_hccl_pg_key
 from vllm_ascend.utils import create_hccl_pg_options
 
@@ -202,6 +203,30 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
         if self_device_group is not None:
             self.device_group = self_device_group
+        if reuse_domain == "gdn_input":
+            self._verify_gdn_input_order()
+
+    def _verify_gdn_input_order(self) -> None:
+        # Probe after *all* subgroups have been created, including on wake.
+        # The Python rank map alone cannot establish the order of received rows.
+        expected = vllm.distributed.get_pcp_group().ranks[::-1]
+        device = "npu" if self.backend == "hccl" else "cpu"
+        marker = torch.tensor([self.rank], dtype=torch.int32, device=device)
+        received = marker.new_empty((self.world_size,))
+        torch.distributed.all_gather_into_tensor(received, marker, group=self.device_group)
+        ordered = received.cpu().tolist() == expected and self.ranks == expected
+        # Never skip the vote if just one process cannot read its local c10d
+        # rank map. Transport errors from the gather or the vote still propagate.
+        try:
+            ordered = ordered and all(
+                torch.distributed.get_process_group_ranks(group) == expected
+                for group in (self.device_group, self.cpu_group)
+            )
+        except (KeyError, RuntimeError, ValueError):
+            logger.exception("Cannot verify the GDN group rank map")
+            ordered = False
+        if not all_ranks_agree(ordered, vllm.distributed.get_world_group().cpu_group):
+            raise GroupRankOrderError("GDN tail gather requires reverse PCP rank order")
 
     def _init_device_communicator(self) -> None:
         self.device = torch.npu.current_device()
@@ -270,9 +295,21 @@ class GroupCoordinatorPatch(GroupCoordinator):
         if self.device_group is not None:
             return False
 
-        self._init_device_groups(create_cpu_group=False)
-        assert self.device_group is not None
-        self._init_device_communicator()
+        try:
+            self._init_device_groups(create_cpu_group=False)
+            assert self.device_group is not None
+            self._init_device_communicator()
+        except Exception as exc:
+            try:
+                self.destroy_hccl()
+            except Exception as cleanup_error:
+                self.device_group = None
+                logger.exception("Failed to roll back HCCL restoration for %s", self.unique_name)
+                raise exc from cleanup_error
+            if isinstance(exc, GroupRankOrderError):
+                logger.warning("Reverse PCP rank order changed on wake. Using the standard GDN gather.")
+                return False
+            raise
         return True
 
 
