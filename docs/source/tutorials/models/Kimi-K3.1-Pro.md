@@ -209,70 +209,65 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
-        export HCCL_IF_IP="$local_ip"
-        export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_BUFFSIZE=2048
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export HCCL_SOCKET_IFNAME="$nic_name"
         export HCCL_CONNECT_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export PYTHONHASHSEED=0
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export FLA_STABLE_DEBUG_DESC=0
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_BUFFSIZE=2048
         export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export PYTHONHASHSEED=0
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
-        export VLLM_KV_CACHE_LAYOUT=BLHNC
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_HOST_IP="$local_ip"
         export VLLM_PP_LAYER_PARTITION="24,24,24,21"
-        export FLA_STABLE_DEBUG_DESC=0
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 \
-            --port "$API_PORT" \
             --quantization ascend \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --tokenizer-mode kimi_k3 \
-            --data-parallel-size "1" \
+            --tensor-parallel-size 1 \
             --pipeline-parallel-size 4 \
             --prefill-context-parallel-size 16 \
-            --decode-context-parallel-size 16 \
             --nnodes 4 \
             --node-rank "$NODE_RANK" \
-            "${headless_args[@]}" \
-            --distributed-executor-backend mp \
-            --data-parallel-size-local 1 \
-            --data-parallel-address "$MASTER_ADDR" \
-            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
             --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            --tensor-parallel-size 1 \
+            "${headless_args[@]}" \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
+            --distributed-executor-backend mp \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
-            --max-model-len 204800 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
-            --enforce-eager \
             --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
-            --enable-prefix-caching \
-            --use-replayssm \
-            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --max-model-len 204800 \
+            --port "$API_PORT" \
+            --data-parallel-size "1" \
+            --decode-context-parallel-size 16 \
+            --data-parallel-size-local 1 \
+            --data-parallel-address "$MASTER_ADDR" \
+            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
+            --master-port "$MASTER_PORT" \
+            --max-num-seqs 32 \
+            --enforce-eager \
+            --gpu-memory-utilization 0.90 \
+            --enable-prefix-caching \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_producer",
@@ -302,7 +297,12 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                   }
                 ]
               }
-            }'
+            }' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --use-replayssm
         ```
 
         **DSpark options**
@@ -348,62 +348,57 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
 
-        export HCCL_IF_IP="$local_ip"
-        export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV
-        export HCCL_BUFFSIZE=1024
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export HCCL_SOCKET_IFNAME="$nic_name"
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=1024
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 \
-            --port "$2" \
             --quantization ascend \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --tokenizer-mode kimi_k3 \
+            --tensor-parallel-size "$7" \
+            --pipeline-parallel-size 1 \
             --data-parallel-size "$3" \
             --data-parallel-size-local 1 \
             --data-parallel-rank "$4" \
             --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
             --distributed-executor-backend mp \
-            --tensor-parallel-size "$7" \
-            --pipeline-parallel-size 1 \
-            --decode-context-parallel-size 16 \
-            --block-size 768 \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
-            --max-model-len 204800 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
+            --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
+            --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --max-model-len 204800 \
+            --port "$2" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 16 \
+            --max-num-seqs 32 \
+            --gpu-memory-utilization 0.90 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --no-enable-prefix-caching \
-            --use-replayssm \
             --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
-            --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_consumer",
@@ -434,7 +429,12 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                   }
                 ]
               }
-            }'
+            }' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --use-replayssm
         ```
 
         **DSpark options**
@@ -493,10 +493,8 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             headless_args=(--headless)
         fi
 
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -504,12 +502,14 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
         export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_IF_IP="$local_ip"
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -517,50 +517,15 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
           "$DRAFT_MODEL_PATH"
         )"
 
-        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=2000
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
-            --use-replayssm \
-            --host 0.0.0.0 \
-            --port "$API_PORT" \
-            --data-parallel-size 1 \
-            --tensor-parallel-size 1 \
-            --prefill-context-parallel-size 8 \
-            --decode-context-parallel-size 8 \
-            --nnodes 4 \
-            --node-rank "$NODE_RANK" \
-            --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            --pipeline-parallel-size 4 \
-            "${headless_args[@]}" \
-            --block-size 1536 \
-            --cp-kv-cache-interleave-size 128 \
-            --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
-            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --enable-expert-parallel \
-            --max-num-seqs 64 \
-            --max-model-len 140000 \
-            --max-num-batched-tokens 16384 \
-            --gpu-memory-utilization 0.85 \
-            --enable-prefix-caching \
-            --kv-cache-dtype fp8 \
             --quantization ascend \
-            --attention_config.indexer_kv_dtype fp8 \
-            --tokenizer-mode kimi_k3 \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --mm-processor-cache-gb 0 \
-            --mm-encoder-tp-mode data \
-            --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
@@ -584,6 +549,41 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                     }
                 }
             }' \
+            --tensor-parallel-size 1 \
+            --pipeline-parallel-size 4 \
+            --prefill-context-parallel-size 8 \
+            --nnodes 4 \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            "${headless_args[@]}" \
+            --host 0.0.0.0 \
+            --block-size 1536 \
+            --served-model-name kimi-k3.1-pro \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-expert-parallel \
+            --max-num-seqs 64 \
+            --enable-prefix-caching \
+            --kv-cache-dtype fp8 \
+            --attention_config.indexer_kv_dtype fp8 \
+            --tokenizer-mode kimi_k3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+            --max-model-len 140000 \
+            --port "$API_PORT" \
+            --data-parallel-size 1 \
+            --decode-context-parallel-size 8 \
+            --master-port "$MASTER_PORT" \
+            --cp-kv-cache-interleave-size 128 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
+            --enforce-eager \
+            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -627,10 +627,8 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
-        export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
+        export ASCEND_RT_VISIBLE_DEVICES="$1"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -638,12 +636,14 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=800
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
         export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_IF_IP="$local_ip"
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -651,46 +651,13 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
           "$DRAFT_MODEL_PATH"
         )"
 
-        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=800
         export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
-            --use-replayssm \
-            --host 0.0.0.0 \
-            --port "$2" \
-            --data-parallel-size "$3" \
-            --data-parallel-rank "$4" \
-            --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
-            --tensor-parallel-size "$7" \
-            --decode-context-parallel-size 8 \
-            --prefill-context-parallel-size 1 \
-            --pipeline-parallel-size 1 \
-            --block-size 1536 \
-            --cp-kv-cache-interleave-size 512 \
-            --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
-            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --enable-expert-parallel \
-            --max-num-seqs 64 \
-            --max-model-len 140000 \
-            --max-num-batched-tokens 768 \
-            --gpu-memory-utilization 0.92 \
-            --enable-prefix-caching \
-            --kv-cache-dtype fp8 \
             --quantization ascend \
-            --attention_config.indexer_kv_dtype fp8 \
-            --tokenizer-mode kimi_k3 \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --mm-processor-cache-gb 0 \
-            --mm-encoder-tp-mode data \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_consumer",
@@ -714,6 +681,39 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
                     }
                 }
             }' \
+            --tensor-parallel-size "$7" \
+            --prefill-context-parallel-size 1 \
+            --pipeline-parallel-size 1 \
+            --data-parallel-size "$3" \
+            --data-parallel-rank "$4" \
+            --data-parallel-address "$5" \
+            --host 0.0.0.0 \
+            --block-size 1536 \
+            --served-model-name kimi-k3.1-pro \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-expert-parallel \
+            --max-num-seqs 64 \
+            --enable-prefix-caching \
+            --kv-cache-dtype fp8 \
+            --attention_config.indexer_kv_dtype fp8 \
+            --tokenizer-mode kimi_k3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+            --max-model-len 140000 \
+            --port "$2" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 8 \
+            --cp-kv-cache-interleave-size 512 \
+            --max-num-batched-tokens 768 \
+            --gpu-memory-utilization 0.92 \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -1000,70 +1000,65 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
-        export HCCL_IF_IP="$local_ip"
-        export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_BUFFSIZE=2048
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export HCCL_SOCKET_IFNAME="$nic_name"
         export HCCL_CONNECT_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export PYTHONHASHSEED=0
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export FLA_STABLE_DEBUG_DESC=0
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_BUFFSIZE=2048
         export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export PYTHONHASHSEED=0
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
-        export VLLM_KV_CACHE_LAYOUT=BLHNC
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_HOST_IP="$local_ip"
         export VLLM_PP_LAYER_PARTITION="24,24,24,21"
-        export FLA_STABLE_DEBUG_DESC=0
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 \
-            --port "$API_PORT" \
             --quantization ascend \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --tokenizer-mode kimi_k3 \
-            --data-parallel-size "1" \
+            --tensor-parallel-size 1 \
             --pipeline-parallel-size 4 \
             --prefill-context-parallel-size 16 \
-            --decode-context-parallel-size 16 \
             --nnodes 4 \
             --node-rank "$NODE_RANK" \
-            "${headless_args[@]}" \
-            --distributed-executor-backend mp \
-            --data-parallel-size-local 1 \
-            --data-parallel-address "$MASTER_ADDR" \
-            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
             --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            --tensor-parallel-size 1 \
+            "${headless_args[@]}" \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
+            --distributed-executor-backend mp \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
-            --enforce-eager \
             --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
-            --enable-prefix-caching \
-            --use-replayssm \
-            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --port "$API_PORT" \
+            --data-parallel-size "1" \
+            --decode-context-parallel-size 16 \
+            --data-parallel-size-local 1 \
+            --data-parallel-address "$MASTER_ADDR" \
+            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
+            --master-port "$MASTER_PORT" \
+            --max-num-seqs 32 \
+            --enforce-eager \
+            --gpu-memory-utilization 0.90 \
+            --enable-prefix-caching \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_producer",
@@ -1093,7 +1088,12 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
                   }
                 ]
               }
-            }'
+            }' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --use-replayssm
         ```
 
     === "Decode"
@@ -1131,62 +1131,57 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
 
-        export HCCL_IF_IP="$local_ip"
-        export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV
-        export HCCL_BUFFSIZE=1024
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export HCCL_SOCKET_IFNAME="$nic_name"
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=1024
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 \
-            --port "$2" \
             --quantization ascend \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --tokenizer-mode kimi_k3 \
+            --tensor-parallel-size "$7" \
+            --pipeline-parallel-size 1 \
             --data-parallel-size "$3" \
             --data-parallel-size-local 1 \
             --data-parallel-rank "$4" \
             --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
             --distributed-executor-backend mp \
-            --tensor-parallel-size "$7" \
-            --pipeline-parallel-size 1 \
-            --decode-context-parallel-size 16 \
-            --block-size 768 \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
+            --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
+            --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --port "$2" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 16 \
+            --max-num-seqs 32 \
+            --gpu-memory-utilization 0.90 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --no-enable-prefix-caching \
-            --use-replayssm \
             --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
-            --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_consumer",
@@ -1217,7 +1212,12 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
                   }
                 ]
               }
-            }'
+            }' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --use-replayssm
         ```
 
 === "950DT Products"
@@ -1264,10 +1264,8 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
             headless_args=(--headless)
         fi
 
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -1275,12 +1273,14 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
         export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_IF_IP="$local_ip"
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -1288,50 +1288,15 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
           "$DRAFT_MODEL_PATH"
         )"
 
-        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=2000
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
-            --use-replayssm \
-            --host 0.0.0.0 \
-            --port "$API_PORT" \
-            --data-parallel-size 1 \
-            --tensor-parallel-size 1 \
-            --prefill-context-parallel-size 8 \
-            --decode-context-parallel-size 8 \
-            --nnodes 4 \
-            --node-rank "$NODE_RANK" \
-            --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            --pipeline-parallel-size 4 \
-            "${headless_args[@]}" \
-            --block-size 1536 \
-            --cp-kv-cache-interleave-size 128 \
-            --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
-            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --enable-expert-parallel \
-            --max-num-seqs 64 \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 16384 \
-            --gpu-memory-utilization 0.85 \
-            --enable-prefix-caching \
-            --kv-cache-dtype fp8 \
             --quantization ascend \
-            --attention_config.indexer_kv_dtype fp8 \
-            --tokenizer-mode kimi_k3 \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --mm-processor-cache-gb 0 \
-            --mm-encoder-tp-mode data \
-            --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
@@ -1355,6 +1320,41 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
                     }
                 }
             }' \
+            --tensor-parallel-size 1 \
+            --pipeline-parallel-size 4 \
+            --prefill-context-parallel-size 8 \
+            --nnodes 4 \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            "${headless_args[@]}" \
+            --host 0.0.0.0 \
+            --block-size 1536 \
+            --served-model-name kimi-k3.1-pro \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-expert-parallel \
+            --max-num-seqs 64 \
+            --max-model-len 1048576 \
+            --enable-prefix-caching \
+            --kv-cache-dtype fp8 \
+            --attention_config.indexer_kv_dtype fp8 \
+            --tokenizer-mode kimi_k3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+            --port "$API_PORT" \
+            --data-parallel-size 1 \
+            --decode-context-parallel-size 8 \
+            --master-port "$MASTER_PORT" \
+            --cp-kv-cache-interleave-size 128 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
+            --enforce-eager \
+            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -1398,10 +1398,8 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
         MODEL_PATH="<YOUR_MODEL_PATH>"
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
-        export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
+        export ASCEND_RT_VISIBLE_DEVICES="$1"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -1409,12 +1407,14 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=800
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
         export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_IF_IP="$local_ip"
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -1422,46 +1422,13 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
           "$DRAFT_MODEL_PATH"
         )"
 
-        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=800
         export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
-            --use-replayssm \
-            --host 0.0.0.0 \
-            --port "$2" \
-            --data-parallel-size "$3" \
-            --data-parallel-rank "$4" \
-            --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
-            --tensor-parallel-size "$7" \
-            --decode-context-parallel-size 8 \
-            --prefill-context-parallel-size 1 \
-            --pipeline-parallel-size 1 \
-            --block-size 1536 \
-            --cp-kv-cache-interleave-size 512 \
-            --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
-            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --enable-expert-parallel \
-            --max-num-seqs 64 \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 768 \
-            --gpu-memory-utilization 0.92 \
-            --enable-prefix-caching \
-            --kv-cache-dtype fp8 \
             --quantization ascend \
-            --attention_config.indexer_kv_dtype fp8 \
-            --tokenizer-mode kimi_k3 \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --mm-processor-cache-gb 0 \
-            --mm-encoder-tp-mode data \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_consumer",
@@ -1485,6 +1452,39 @@ Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes),
                     }
                 }
             }' \
+            --tensor-parallel-size "$7" \
+            --prefill-context-parallel-size 1 \
+            --pipeline-parallel-size 1 \
+            --data-parallel-size "$3" \
+            --data-parallel-rank "$4" \
+            --data-parallel-address "$5" \
+            --host 0.0.0.0 \
+            --block-size 1536 \
+            --served-model-name kimi-k3.1-pro \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-expert-parallel \
+            --max-num-seqs 64 \
+            --max-model-len 1048576 \
+            --enable-prefix-caching \
+            --kv-cache-dtype fp8 \
+            --attention_config.indexer_kv_dtype fp8 \
+            --tokenizer-mode kimi_k3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+            --port "$2" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 8 \
+            --cp-kv-cache-interleave-size 512 \
+            --max-num-batched-tokens 768 \
+            --gpu-memory-utilization 0.92 \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -1744,70 +1744,73 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
         unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
-        export HCCL_IF_IP="$local_ip"
+        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
+        export HCCL_CONNECT_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
+        test -r "$MMC_LOCAL_CONFIG_PATH"
+        export PYTHONHASHSEED=0
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export FLA_STABLE_DEBUG_DESC=0
+        export HCCL_IF_IP="$local_ip"
         export HCCL_BUFFSIZE=2048
         export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
-        export HCCL_CONNECT_TIMEOUT=1200
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-
-        source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
-        test -r "$MMC_LOCAL_CONFIG_PATH"
-        export VLLM_PP_LAYER_PARTITION="24,24,24,21"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export PYTHONHASHSEED=0
         export VLLM_HOST_IP="$local_ip"
-        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_PP_LAYER_PARTITION="24,24,24,21"
         export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export FLA_STABLE_DEBUG_DESC=0
-        export VLLM_KV_CACHE_LAYOUT=BLHNC
 
         exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 --port "$API_PORT" \
             --quantization ascend \
             --tensor-parallel-size 1 \
+            --pipeline-parallel-size 4 \
+            --prefill-context-parallel-size 16 \
             --nnodes 4 \
             --node-rank "$NODE_RANK" \
             --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
             "${worker_args[@]}" \
-            --prefill-context-parallel-size 16 \
-            --pipeline-parallel-size 4 \
-            --decode-context-parallel-size 16 \
-            --data-parallel-size "1" \
-            --data-parallel-size-local 1 \
-            --data-parallel-address "$MASTER_ADDR" \
-            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
-            --distributed-executor-backend mp \
-            --enable-expert-parallel --seed 1024 \
-            --tokenizer-mode kimi_k3 \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
             --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --use-replayssm \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
+            --distributed-executor-backend mp \
+            --enable-expert-parallel \
+            --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
-            --enforce-eager --trust-remote-code \
-            --gpu-memory-utilization 0.9 \
+            --trust-remote-code \
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
-            --enable-prefix-caching \
-            --use-replayssm \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --port "$API_PORT" \
+            --data-parallel-size "1" \
+            --decode-context-parallel-size 16 \
+            --data-parallel-size-local 1 \
+            --data-parallel-address "$MASTER_ADDR" \
+            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
+            --master-port "$MASTER_PORT" \
+            --max-num-seqs 32 \
+            --enforce-eager \
+            --gpu-memory-utilization 0.9 \
+            --enable-prefix-caching \
             --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -1883,64 +1886,66 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
         unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
 
-        export HCCL_IF_IP="$local_ip"
+        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_BUFFSIZE=1024
-        export HCCL_OP_EXPANSION_MODE=AIV
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-
         source '<MEMCACHE_CONFIG_DIR>/runtime_env.sh'
-        export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
         test -r "$MMC_LOCAL_CONFIG_PATH"
-
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
-        export VLLM_HOST_IP="$local_ip"
+
         export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
+
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export FLA_STABLE_DEBUG_DESC=0
-        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=1024
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         exec vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 --port "$2" \
             --quantization ascend \
             --tensor-parallel-size "$7" \
             --pipeline-parallel-size 1 \
             --data-parallel-size "$3" \
-            --data-parallel-size-local 1 \
-            --distributed-executor-backend mp \
-            --data-parallel-rank "$4" \
             --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
-            --decode-context-parallel-size 16 \
-            --block-size 768 \
-            --enable-expert-parallel --seed 1024 \
-            --tokenizer-mode kimi_k3 \
+            --data-parallel-size-local 1 \
+            --data-parallel-rank "$4" \
             --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
             --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --use-replayssm \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
+            --distributed-executor-backend mp \
+            --enable-expert-parallel \
+            --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
+            --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
-            --no-enable-prefix-caching \
-            --use-replayssm \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --port "$2" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 16 \
+            --max-num-seqs 32 \
+            --gpu-memory-utilization 0.90 \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --no-enable-prefix-caching \
             --additional-config '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
@@ -2029,8 +2034,6 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
         fi
 
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
@@ -2039,12 +2042,14 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
         export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -2052,55 +2057,56 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
           "$DRAFT_MODEL_PATH"
         )"
 
-        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=2000
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
         export VLLM_SSM_CONV_STATE_LAYOUT=SD
 
         LOOKUP_RPC_PORT=0
         : "${MMC_LOCAL_CONFIG_PATH:?Load the node-specific pool environment before starting vLLM}"
         test -r "$MMC_LOCAL_CONFIG_PATH"
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
-            --use-replayssm \
-            --host 0.0.0.0 \
-            --port "$API_PORT" \
-            --data-parallel-size 1 \
+            --trust-remote-code \
+            --quantization ascend \
             --tensor-parallel-size 1 \
+            --pipeline-parallel-size 4 \
             --prefill-context-parallel-size 8 \
-            --decode-context-parallel-size 8 \
             --nnodes 4 \
             --node-rank "$NODE_RANK" \
             --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            --pipeline-parallel-size 4 \
             "${headless_args[@]}" \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
+            --speculative-config "$SPECULATIVE_CONFIG" \
+            --host 0.0.0.0 \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 128 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
-            --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
             --max-num-seqs 64 \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 16384 \
-            --gpu-memory-utilization 0.85 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
-            --quantization ascend \
             --attention_config.indexer_kv_dtype fp8 \
             --tokenizer-mode kimi_k3 \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+            --port "$API_PORT" \
+            --data-parallel-size 1 \
+            --decode-context-parallel-size 8 \
+            --master-port "$MASTER_PORT" \
+            --cp-kv-cache-interleave-size 128 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
             --enforce-eager \
             --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
                 "kv_role": "kv_producer",
@@ -2141,8 +2147,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
                         }
                     ]
                 }
-            }' \
-            --speculative-config "$SPECULATIVE_CONFIG"
+            }'
         ```
 
     === "Decode"
@@ -2186,8 +2191,6 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
         DRAFT_MODEL_PATH="<YOUR_DRAFT_MODEL_PATH>"
 
         export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
@@ -2196,12 +2199,14 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=800
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
         export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -2209,51 +2214,52 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
           "$DRAFT_MODEL_PATH"
         )"
 
-        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=800
 
         LOOKUP_RPC_PORT=0
         : "${MMC_LOCAL_CONFIG_PATH:?Load the node-specific pool environment before starting vLLM}"
         test -r "$MMC_LOCAL_CONFIG_PATH"
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
-            --use-replayssm \
-            --host 0.0.0.0 \
-            --port "$2" \
-            --data-parallel-size "$3" \
-            --data-parallel-rank "$4" \
-            --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
+            --trust-remote-code \
+            --quantization ascend \
             --tensor-parallel-size "$7" \
-            --decode-context-parallel-size 8 \
             --prefill-context-parallel-size 1 \
             --pipeline-parallel-size 1 \
+            --data-parallel-size "$3" \
+            --data-parallel-address "$5" \
+            --data-parallel-rank "$4" \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
+            --speculative-config "$SPECULATIVE_CONFIG" \
+            --host 0.0.0.0 \
             --block-size 1536 \
-            --cp-kv-cache-interleave-size 512 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
-            --trust-remote-code \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --enable-expert-parallel \
             --max-num-seqs 64 \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 768 \
-            --gpu-memory-utilization 0.92 \
             --enable-prefix-caching \
             --kv-cache-dtype fp8 \
-            --quantization ascend \
             --attention_config.indexer_kv_dtype fp8 \
             --tokenizer-mode kimi_k3 \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
             --mm-processor-cache-gb 0 \
             --mm-encoder-tp-mode data \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+            --port "$2" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 8 \
+            --cp-kv-cache-interleave-size 512 \
+            --max-num-batched-tokens 768 \
+            --gpu-memory-utilization 0.92 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --additional-config '{"enable_mlapo":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
                 "kv_role": "kv_consumer",
@@ -2294,8 +2300,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
                         }
                     ]
                 }
-            }' \
-            --speculative-config "$SPECULATIVE_CONFIG"
+            }'
         ```
 
 #### 5.3.6 Start the Engines and Proxy {: #536-start-the-engines-and-proxy}
@@ -2450,73 +2455,68 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset LD_PRELOAD HCCL_OP_EXPANSION_MODE VLLM_PP_LAYER_PARTITION
 
-        export HCCL_IF_IP="$local_ip"
-        export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_BUFFSIZE=2048
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export HCCL_SOCKET_IFNAME="$nic_name"
         export HCCL_CONNECT_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+        export PYTHONHASHSEED=0
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+        export FLA_STABLE_DEBUG_DESC=0
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_BUFFSIZE=2048
         export HCCL_IF_BASE_PORT='<PREFILL_HCCL_BASE_PORT>'
         export HCCL_HOST_SOCKET_PORT_RANGE='<PREFILL_HCCL_PORT_RANGE>'
         export HCCL_NPU_SOCKET_PORT_RANGE=auto
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export PYTHONHASHSEED=0
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
-        export VLLM_KV_CACHE_LAYOUT=BLHNC
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
         export VLLM_HOST_IP="$local_ip"
         export VLLM_PP_LAYER_PARTITION="24,24,24,21"
-        export FLA_STABLE_DEBUG_DESC=0
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 \
-            --port "$API_PORT" \
             --quantization ascend \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --tokenizer-mode kimi_k3 \
-            --data-parallel-size "1" \
+            --tensor-parallel-size 1 \
             --pipeline-parallel-size 4 \
             --prefill-context-parallel-size 16 \
-            --decode-context-parallel-size 16 \
             --nnodes 4 \
             --node-rank "$NODE_RANK" \
-            "${headless_args[@]}" \
-            --distributed-executor-backend mp \
-            --data-parallel-backend mp \
-            --data-parallel-size-local 1 \
-            --data-parallel-address "$MASTER_ADDR" \
-            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
             --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            --tensor-parallel-size 1 \
+            --data-parallel-backend mp \
+            "${headless_args[@]}" \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
+            --distributed-executor-backend mp \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
             --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
-            --enforce-eager \
             --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
-            --enable-prefix-caching \
-            --use-replayssm \
             --allowed-local-media-path / \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --port "$API_PORT" \
+            --data-parallel-size "1" \
+            --decode-context-parallel-size 16 \
+            --data-parallel-size-local 1 \
+            --data-parallel-address "$MASTER_ADDR" \
+            --data-parallel-rpc-port "$PREFILL_DP_RPC_PORT" \
+            --master-port "$MASTER_PORT" \
+            --max-num-seqs 32 \
+            --enforce-eager \
+            --gpu-memory-utilization 0.90 \
+            --enable-prefix-caching \
+            --additional-config '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "kv_role": "kv_producer",
@@ -2546,7 +2546,12 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
                   }
                 ]
               }
-            }'
+            }' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --use-replayssm
         ```
 
     === "Decode"
@@ -2585,69 +2590,64 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         unset LD_PRELOAD VLLM_PP_LAYER_PARTITION
         engine_id="kimi-k31-d-$4"
 
-        export HCCL_IF_IP="$local_ip"
-        export HCCL_SOCKET_IFNAME="$nic_name"
         export GLOO_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV
-        export HCCL_BUFFSIZE=500
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export HCCL_SOCKET_IFNAME="$nic_name"
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export VLLM_HOST_IP="$local_ip"
         export FLA_STABLE_DEBUG_DESC=0
+        export HCCL_IF_IP="$local_ip"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=500
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_HOST_IP="$local_ip"
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve '/root/.cache/Kimi-K3.1-Pro-w4a8' \
-            --host 0.0.0.0 \
-            --port "$2" \
             --quantization ascend \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --tokenizer-mode kimi_k3 \
+            --tensor-parallel-size "$7" \
+            --pipeline-parallel-size 1 \
+            --prefill-context-parallel-size 1 \
             --data-parallel-size "$3" \
             --data-parallel-size-local 1 \
             --data-parallel-rank "$4" \
             --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
+            --host 0.0.0.0 \
+            --tokenizer-mode kimi_k3 \
             --distributed-executor-backend mp \
-            --tensor-parallel-size "$7" \
-            --pipeline-parallel-size 1 \
-            --prefill-context-parallel-size 1 \
-            --decode-context-parallel-size 1 \
-            --block-size 768 \
             --enable-expert-parallel \
             --seed 1024 \
             --served-model-name kimi-k3.1-pro \
             --max-model-len 1048576 \
-            --max-num-batched-tokens 128 \
-            --max-num-seqs 8 \
             --trust-remote-code \
-            --gpu-memory-utilization 0.92 \
+            --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --limit-mm-per-prompt '{"vision_chunk":2}' \
+            --port "$2" \
+            --data-parallel-rpc-port "$6" \
+            --decode-context-parallel-size 1 \
+            --max-num-batched-tokens 128 \
+            --max-num-seqs 8 \
+            --gpu-memory-utilization 0.92 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --no-enable-prefix-caching \
             --enable-eplb \
             --eplb-config.window_size 512 \
             --eplb-config.step_interval 1024 \
             --eplb-config.num_redundant_experts 128 \
-            --use-replayssm \
-            --allowed-local-media-path / \
-            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
             --additional-config '{"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":16,"gproj_tensor_parallel_size":16,"oproj_tensor_parallel_size":16,"mlp_tensor_parallel_size":16,"shared_expert_tensor_parallel_size":16,"embedding_tensor_parallel_size":16,"lmhead_tensor_parallel_size":16},"enable_shared_expert_dp":false,"enable_mlapo":true,"multistream_overlap_shared_expert":true,"enable_force_eplb":false,"scheduler_config":{"recompute_scheduler_enable":true},"eplb_config":{"mode":"dynamic"}}' \
-            --limit-mm-per-prompt '{"vision_chunk":2}' \
             --kv-transfer-config '{
               "kv_connector": "MultiConnector",
               "engine_id": "'"$engine_id"'",
@@ -2684,7 +2684,12 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
                   }
                 ]
               }
-            }'
+            }' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --use-replayssm
         ```
 
 === "950DT Products"
@@ -2723,10 +2728,9 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
             headless_args=(--headless)
         fi
 
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -2735,11 +2739,12 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         export VLLM_ENGINE_READY_TIMEOUT_S=7200
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=2000
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+        export VLLM_USE_V2_MODEL_RUNNER=1
 
         SPECULATIVE_CONFIG="$(
           printf \
@@ -2747,53 +2752,16 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
           "$DRAFT_MODEL_PATH"
         )"
 
-        export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=2000
         export VLLM_PP_LAYER_PARTITION=24,24,24,21
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
         export VLLM_KV_CACHE_LAYOUT=BLHNC
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         vllm serve "$MODEL_PATH" \
-            --use-replayssm \
-            --host 0.0.0.0 \
-            --port "$API_PORT" \
-            --distributed-executor-backend mp \
-            --data-parallel-backend mp \
-            --data-parallel-size 1 \
-            --tensor-parallel-size 1 \
-            --prefill-context-parallel-size 8 \
-            --decode-context-parallel-size 8 \
-            --nnodes 4 \
-            --node-rank "$NODE_RANK" \
-            --master-addr "$MASTER_ADDR" \
-            --master-port "$MASTER_PORT" \
-            --pipeline-parallel-size 4 \
-            "${headless_args[@]}" \
-            --block-size 1536 \
-            --cp-kv-cache-interleave-size 128 \
-            --served-model-name kimi-k3.1-pro \
-            --allowed-local-media-path / \
             --trust-remote-code \
-            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --enable-expert-parallel \
-            --max-num-seqs 64 \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 16384 \
-            --gpu-memory-utilization 0.85 \
-            --enable-prefix-caching \
-            --kv-cache-dtype fp8 \
             --quantization ascend \
-            --attention_config.indexer_kv_dtype fp8 \
-            --tokenizer-mode kimi_k3 \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --mm-processor-cache-gb 0 \
-            --mm-encoder-tp-mode data \
-            --enforce-eager \
-            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
-            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
             --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
@@ -2816,6 +2784,43 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
                     }
                 }
             }' \
+            --tensor-parallel-size 1 \
+            --pipeline-parallel-size 4 \
+            --prefill-context-parallel-size 8 \
+            --nnodes 4 \
+            --node-rank "$NODE_RANK" \
+            --master-addr "$MASTER_ADDR" \
+            --distributed-executor-backend mp \
+            --data-parallel-backend mp \
+            "${headless_args[@]}" \
+            --host 0.0.0.0 \
+            --block-size 1536 \
+            --served-model-name kimi-k3.1-pro \
+            --allowed-local-media-path / \
+            --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+            --enable-expert-parallel \
+            --max-num-seqs 64 \
+            --max-model-len 1048576 \
+            --kv-cache-dtype fp8 \
+            --attention_config.indexer_kv_dtype fp8 \
+            --tokenizer-mode kimi_k3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --profiler-config '{"profiler":"torch","torch_profiler_dir":"<PROFILER_OUTPUT_DIR>","torch_profiler_with_stack":false}' \
+            --port "$API_PORT" \
+            --data-parallel-size 1 \
+            --decode-context-parallel-size 8 \
+            --master-port "$MASTER_PORT" \
+            --cp-kv-cache-interleave-size 128 \
+            --max-num-batched-tokens 16384 \
+            --gpu-memory-utilization 0.85 \
+            --enable-prefix-caching \
+            --enforce-eager \
+            --additional-config '{"enable_mlapo":false,"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_force_eplb":false}' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
             --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
@@ -2835,10 +2840,9 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
         unset ALL_PROXY all_proxy VLLM_PP_LAYER_PARTITION
         unset no_proxy NO_PROXY
-        export ASCEND_RT_VISIBLE_DEVICES="$1"
-        export HCCL_IF_IP="$local_ip"
-        export VLLM_HOST_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
+        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export ASCEND_RT_VISIBLE_DEVICES="$1"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -2847,15 +2851,15 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         export VLLM_ENGINE_READY_TIMEOUT_S=7200
         export HCCL_EXEC_TIMEOUT=2040
         export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_BUFFSIZE=512
-        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export TASK_QUEUE_ENABLE=1
+        export HCCL_OP_EXPANSION_MODE=CCU_SCHED
         export VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
-        export VLLM_SSM_CONV_STATE_LAYOUT=SD
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_BUFFSIZE=512
         export VLLM_KV_CACHE_LAYOUT=HND
         export VLLM_WORKER_MULTIPROC_METHOD=spawn
         export VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0
@@ -2863,6 +2867,7 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         export ASCEND_CONNECT_TIMEOUT=60000
         export ASCEND_TRANSFER_TIMEOUT=30000
         export ASCEND_THREAD_POOL_SIZE=32
+        export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
 
         SPECULATIVE_CONFIG="$(
             printf \
@@ -2871,44 +2876,39 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         )"
 
         vllm serve "$MODEL_PATH" \
-            --host 0.0.0.0 \
-            --port "$2" \
-            --distributed-executor-backend mp \
-            --data-parallel-backend mp \
-            --data-parallel-address "$5" \
-            --data-parallel-rpc-port "$6" \
+            --trust-remote-code \
+            --quantization ascend \
+            --tensor-parallel-size "$7" \
+            --prefill-context-parallel-size 1 \
+            --pipeline-parallel-size 1 \
             --data-parallel-size "$3" \
             --data-parallel-size-local 1 \
             --data-parallel-rank "$4" \
-            --api-server-count 1 \
-            --tensor-parallel-size "$7" \
-            --decode-context-parallel-size 1 \
-            --prefill-context-parallel-size 1 \
-            --pipeline-parallel-size 1 \
-            --enable-expert-parallel \
-            --safetensors-load-strategy lazy \
+            --data-parallel-address "$5" \
+            --host 0.0.0.0 \
+            --block-size 1536 \
             --served-model-name kimi-k3.1-pro \
             --allowed-local-media-path / \
-            --trust-remote-code \
+            --enable-expert-parallel \
+            --kv-cache-dtype fp8 \
+            --attention-config '{"indexer_kv_dtype":"fp8"}' \
+            --tokenizer-mode kimi_k3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --port "$2" \
+            --distributed-executor-backend mp \
+            --data-parallel-backend mp \
+            --data-parallel-rpc-port "$6" \
+            --api-server-count 1 \
+            --decode-context-parallel-size 1 \
+            --safetensors-load-strategy lazy \
             --max-num-seqs 10 \
             --max-model-len 1048576 \
             --max-num-batched-tokens 256 \
             --gpu-memory-utilization 0.90 \
             --no-enable-prefix-caching \
             --enable-prompt-tokens-details \
-            --block-size 1536 \
-            --kv-cache-dtype fp8 \
-            --quantization ascend \
-            --attention-config '{"indexer_kv_dtype":"fp8"}' \
-            --tokenizer-mode kimi_k3 \
-            --mm-processor-cache-gb 0 \
-            --mm-encoder-tp-mode data \
-            --enable-auto-tool-choice \
-            --reasoning-parser kimi_k3 \
-            --tool-call-parser kimi_k3 \
-            --use-replayssm \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":50,"cudagraph_capture_sizes":[50]}' \
-            --speculative-config "$SPECULATIVE_CONFIG" \
             --additional-config '{
                 "finegrained_tp_config": {
                     "qkv_iproj_tensor_parallel_size": 8,
@@ -2963,7 +2963,12 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
                         }
                     ]
                 }
-            }'
+            }' \
+            --enable-auto-tool-choice \
+            --tool-call-parser kimi_k3 \
+            --reasoning-parser kimi_k3 \
+            --use-replayssm \
+            --speculative-config "$SPECULATIVE_CONFIG"
         ```
 
 #### 5.4.2 Start the Engines and Proxy {: #542-start-the-engines-and-proxy}
