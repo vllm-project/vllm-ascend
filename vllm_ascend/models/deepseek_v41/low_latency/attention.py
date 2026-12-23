@@ -171,6 +171,13 @@ def try_project_consumer(impl: Any, attn: Any, hidden: torch.Tensor, metadata: A
     weights = _prepare_index_weights(attn.indexer) if read.qli_metadata is not None and all(t is not None for t in tensors) else None
     if weights is None:
         return None
+    if read.block_table.shape[1] > 256:
+        from dsv41_kernels.attention.long_consumer import project_indexed
+        from vllm_ascend.attention.dsa_v41 import DeepseekV41PreparedIndexer
+
+        query, iq, scales, head = project_indexed(plan.args, plan.scale_stride, hidden, weights)
+        impl._select_sparse_indices(attn, metadata.positions[:6], metadata, prepared_indexer=DeepseekV41PreparedIndexer(query=iq, weights=head, quantized_query=iq, query_scale=scales))
+        return query
     return run_qkv_source_consumer_checked(
         plan.args, plan.scale_stride, hidden, weights, cache, read.block_table, metadata.positions[:6],
         read.query_start_loc, read.cache_seq_lens, *(t[:6] for t in tensors),
@@ -216,7 +223,8 @@ def publish_source_layer(layer: Any, hidden: torch.Tensor, metadata: Any, plan: 
         return True
 
     reindex_info = None
-    if ratio == 2 and read.max_cache_seq_len > 0 and read.qli_metadata is not None and shared is not None and shared.candidates is not None:
+    cp8 = not short_graph and 256 < read.block_table.shape[1] <= 1056 and (ratio == 2 or role.is_candidate_source) and not impl.use_deepselect_indexer
+    if not cp8 and read.block_table.shape[1] <= 256 and ratio == 2 and read.max_cache_seq_len > 0 and read.qli_metadata is not None and shared is not None and shared.candidates is not None:
         reindex_info = (metadata.positions[:6], read.block_table, read.query_start_loc, read.cache_seq_lens, read.cmp_residual, shared.candidates[:6], shared.topk_indices[:6], shared.topk_lengths[:6])
     raw = run_source_cache_publish_checked(
         plan.args, plan.scale_stride, hidden, ratio, index_weights, indexer.wk.weight, indexer.k_norm.weight, float(indexer.k_norm.variance_epsilon),
@@ -229,6 +237,22 @@ def publish_source_layer(layer: Any, hidden: torch.Tensor, metadata: Any, plan: 
         return False
     _, idx_q, idx_s, idx_w, indexed = raw
     if indexed:
+        return True
+    if cp8:
+        from dsv41_kernels.attention.qli_cp8 import run_qli_cp8_for_layer
+        from .moe import get_tp8_window
+
+        ctx = get_tp8_window(hidden)
+        if ctx is None:
+            raise RuntimeError("QLI-CP8 requires a TP8 window")
+        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(read.qli_metadata))
+        run_qli_cp8_for_layer(
+            idx_q, idx_s, idx_w, key, scale, read.block_table, metadata.positions[:6],
+            read.query_start_loc, read.cache_seq_lens, read.cmp_residual if ratio == 2 else None,
+            shared.topk_indices[:6].view(6, 512), shared.topk_lengths[:6], ratio=ratio,
+            cand_out=shared.candidates[:6] if ratio == 1 else None, cand_lengths=shared.candidate_lengths[:6] if ratio == 1 else None,
+            ubmem_window=ctx.window, rank=ctx.rank,
+        )
         return True
     if role.is_candidate_source and ratio == 1 and not impl.use_deepselect_indexer:
         source_cache, read_meta = impl._read_index_cache(attn, metadata.indexer.cache)

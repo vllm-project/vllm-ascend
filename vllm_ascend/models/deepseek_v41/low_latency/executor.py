@@ -13,6 +13,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from . import TailAuxCollector, is_specialized_decode_enabled
 from .fused_layer import (
     FusedDecodeLayerStrategy,
+    _decode_metadata,
     try_forward_draft_group,
     try_forward_target_group,
     try_hc_boot_layer,
@@ -33,7 +34,8 @@ def _run_single_layer(strategy: FusedDecodeLayerStrategy, layer: Any, next_layer
     fused = strategy.try_forward(layer, next_layer, x, hidden_states, attn_mixes, packed_qkv, mhc_state)
     if fused is not None:
         return fused
-    mhc_state.attention_inputs, mhc_state.attention_qkv = (x, attn_mixes), packed_qkv
+    # Ordinary DSA consumes normalized BF16, not the fused decode QKV pack.
+    mhc_state.attention_inputs, mhc_state.attention_qkv = (x, attn_mixes), None
     return layer(positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state)
 
 
@@ -49,7 +51,14 @@ class TargetSpecializedDecoder:
         engram_pending=None, engram_graph_events: bool = False, lookback_token_ids=None, engram_mask_ready_event=None, use_sequence_parallel: bool = False,
     ):
         model = self.model
-        if not is_specialized_decode_enabled() or use_sequence_parallel or intermediate_tensors is not None or model.decoder_replay_layers is not None or model._mtp_hidden_buffer is not None or positions.shape[0] != 6 or model.start_layer != 0 or model.end_layer <= 0:
+        if not is_specialized_decode_enabled() or positions.shape[0] != 6 or use_sequence_parallel or intermediate_tensors is not None or model._mtp_hidden_buffer is not None or model.start_layer != 0 or model.end_layer <= 0:
+            return None
+        replay = model.decoder_replay_layers
+        if replay is not None and (replay.rows is not None or replay.context_factory is not None or replay.skip_decoder):
+            return None
+        # Exclude 6-row chunked prefill tails that share the T=6 token shape.
+        runtime = _decode_metadata(model.layers[0])
+        if runtime is None or runtime[1].swa.num_actual_tokens != 6:
             return None
 
         from ..engram.embedding import AscendParallelEngramEmbedding

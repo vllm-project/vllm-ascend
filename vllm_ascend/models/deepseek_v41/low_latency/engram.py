@@ -11,6 +11,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.distributed import ubmem_comm
+
 from . import TargetEmbedBootSlot, is_specialized_decode_enabled
 
 
@@ -53,7 +55,7 @@ def _engram_wkv_weights(engram: Any, rows: torch.Tensor):
 
 
 def try_fused_engram_layer_forward(engram: Any, hidden_states: torch.Tensor, rows: torch.Tensor, token_mask: torch.Tensor, rotation: torch.Tensor | None) -> torch.Tensor | None:
-    if rotation is not None or hidden_states.shape != (6, 4, 5120) or hidden_states.dtype != torch.bfloat16:
+    if rotation is not None or hidden_states.shape != (6, 4, 5120) or hidden_states.dtype != torch.bfloat16 or not ubmem_comm.is_decode_or_capture():
         return None
     weights = _engram_wkv_weights(engram, rows)
     ctx = getattr(get_tp_group().device_communicator, "ubmem_ctx", None)
@@ -119,12 +121,17 @@ class TP8DeviceEngramRuntime:
         graph = self.graph_inputs
         if graph is None or kwargs.get("engram_query_start_loc") is not graph["engram_query_start_loc"]:
             return
+        inner = getattr(model, "language_model", model).model
         if cg_mode != CUDAGraphMode.FULL:
             kwargs.pop("engram_query_start_loc")
             kwargs.pop("engram_valid_token_count")
             kwargs.update(model.prepare_engram_graph_inputs(6))
+            # Eager graph warmup must exercise the same projection/gate without mutating static buffers.
+            buffers = kwargs["engram_lookups"]
+            if all(isinstance(buffers.get(i), torch.Tensor) for i in (1, 14)):
+                lookups = {i: rows[:6] for i, rows in buffers.items()}
+                kwargs.update(engram_lookups=lookups, engram_pending=self._project_pair(inner, lookups))
             return
-        inner = getattr(model, "language_model", model).model
         lookups, mask = self._lookup_pair(
             inner,
             args[0] if args else kwargs.get("input_ids"),
@@ -166,7 +173,7 @@ class TP8DeviceEngramRuntime:
         return {1: rows[:6], 14: rows[6:]}, mask
 
     def _project_pair(self, model: Any, lookups: dict[int, torch.Tensor]) -> dict[int, torch.npu.Event] | None:
-        if not torch.npu.is_current_stream_capturing() or model.engram_rotated or model.start_layer != 0 or model.end_layer <= 14:
+        if model.engram_rotated or model.start_layer != 0 or model.end_layer <= 14:
             return None
         weights = {i: _engram_wkv_weights(model.layers[i].engram, lookups[i]) for i in (1, 14)}
         if any(v is None for v in weights.values()):

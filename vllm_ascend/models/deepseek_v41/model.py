@@ -425,14 +425,6 @@ class DeepseekV41MoE(nn.Module):
         image_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Use the model's mHC producer and consume its MXFP8 in one graph op."""
-        if self.tp8_decode_shard is not None:
-            from .low_latency.moe import uses_tp8_packed_weights
-
-            if uses_tp8_packed_weights(self):
-                residual, hidden, post, comb, pre = mega_mhc(
-                    x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations
-                )
-                return residual, self.forward(hidden, input_ids=input_ids), post, comb, pre
         if self.tp_size != 1 or self.is_sequence_parallel:
             return None
         config = get_ascend_config()
@@ -1391,19 +1383,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 base=self.hc_ffn_base,
                 norm=norm,
             )
-            # A direct write into the expert buffer needs the unchanged local token layout.
+            # Only local MegaMoE can consume mHC output directly. TP8 always
+            # consumes BF16 via self.mlp below, keeping the token axis dynamic.
             fused_ffn = getattr(self.mlp, "forward_after_mega_mhc", None)
             if (
                 fused_ffn is not None
                 and not self.use_sequence_parallel
                 and not self.use_pcp
-                and (
-                    self.mlp.tp_size == 1
-                    or (
-                        getattr(self.mlp, "tp8_decode_shard", None) is not None
-                        and x.shape[0] != (5 if self.mlp.is_draft_layer else 6)
-                    )
-                )
+                and self.mlp.tp_size == 1
                 and x.shape[0] > 0
             ):
                 outputs = fused_ffn(*args, input_ids=input_ids, image_token_mask=image_token_mask)

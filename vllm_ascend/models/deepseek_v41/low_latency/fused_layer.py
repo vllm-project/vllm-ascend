@@ -296,7 +296,35 @@ def _entry_identity(entry) -> tuple[int, ...]:
     return (front.qkv_weight.data_ptr(), mla.ori_kv.data_ptr(), mla.ori_table.data_ptr(), front.slots.data_ptr(), w4a.woa.data_ptr(), moe.w13.data_ptr(), 0 if nxt_mhc is None else nxt_mhc.projection.data_ptr())
 
 
-def _get_or_build_group_desc(owner: Any, attr: str, key: Any, entries: list[Any], identity: tuple[Any, ...], device: torch.device):
+def _is_inline_c1_consumer(layer_obj: Any, metadata: Any, upper_int: int | None, *, short_graph: bool) -> bool:
+    attn = layer_obj.self_attn
+    impl, role = attn.v41_impl, attn.v41_impl.role
+    return (
+        not short_graph and select_layer_front(role, upper_int, short_graph=short_graph) == "mla_only"
+        and role.uses_candidate_filter and not role.is_kv_source and role.compress_ratio == 1
+        and not impl.use_deepselect_indexer and metadata.indexer is not None and attn.shared_state is not None
+    )
+
+
+def _bind_inline_c1_consumers(group_layers: list[Any], stage1_kinds: list[int], metadata: Any, head_cu: torch.Tensor | None = None):
+    from dsv41_kernels.fused_layer import bind_c1_consumer_context
+
+    from .attention import _prepare_index_weights
+
+    slots: list[tuple[Any, Any, Any, Any, Any] | None] = []
+    for layer_obj, kind in zip(group_layers, stage1_kinds, strict=True):
+        if kind != 1:
+            slots.append(None)
+            continue
+        attn = layer_obj.self_attn
+        if attn.shared_state is None or metadata.indexer is None:
+            return None
+        cache, read = attn.v41_impl._read_index_cache(attn, metadata.indexer.cache)
+        slots.append((cache, read, attn.shared_state, _prepare_index_weights(attn.indexer), read.qli_metadata))
+    return bind_c1_consumer_context(slots, metadata.positions, head_cu)
+
+
+def _get_or_build_group_desc(owner: Any, attr: str, key: Any, entries: list[Any], identity: tuple[Any, ...], device: torch.device, *, stage1_kinds: list[int] | None = None, consumer_weights: list[Any] | None = None):
     descs = getattr(owner, attr, None)
     if descs is None:
         descs = {}
@@ -308,7 +336,7 @@ def _get_or_build_group_desc(owner: Any, attr: str, key: Any, entries: list[Any]
         return None
     from dsv41_kernels.fused_layer import build_fused_group_descriptor
 
-    desc = build_fused_group_descriptor(entries, device)
+    desc = build_fused_group_descriptor(entries, device, stage1_kinds=stage1_kinds, consumer_weights=consumer_weights)
     descs[key] = (identity, desc)
     return desc
 
@@ -365,7 +393,7 @@ def _bind_group_entries(layers, next_for, *, rows: int, x, residual, pre, post, 
     return entries, tuple(identities), body_front
 
 
-def _launch_track_f_group(strategy: FusedDecodeLayerStrategy, model: Any, group_layers: list[Any], next_for: list[Any | None], hidden_states, mhc_state, context, metadata, *, rows: int, desc_attr: str, desc_key: Any, tail_boundary_moe: bool, short_graph: bool = False):
+def _launch_track_f_group(strategy: FusedDecodeLayerStrategy, model: Any, group_layers: list[Any], next_for: list[Any | None], hidden_states, mhc_state, context, metadata, *, rows: int, desc_attr: str, desc_key: Any, tail_boundary_moe: bool, short_graph: bool = False, stage1_kinds: list[int] | None = None):
     """Shared Track F superkernel binder & launcher for Target (T=6) and Draft (T=5) groups."""
     head_layer = group_layers[0]
     head_attn, head_impl = head_layer.self_attn, head_layer.self_attn.v41_impl
@@ -394,7 +422,15 @@ def _launch_track_f_group(strategy: FusedDecodeLayerStrategy, model: Any, group_
     if built is None:
         return None
     entries, id_tuple, body_front = built
-    desc_gm = _get_or_build_group_desc(model, desc_attr, desc_key, entries, id_tuple, x.device)
+    has_inline_c1 = stage1_kinds is not None and any(k == 1 for k in stage1_kinds)
+    consumer_weights = c1_ctx = c1_meta_id = None
+    if has_inline_c1:
+        c1_bound = _bind_inline_c1_consumers(group_layers, stage1_kinds, metadata, head_mla.cu)
+        if c1_bound is None:
+            return None
+        consumer_weights, weight_ids, c1_ctx, c1_meta_id = c1_bound
+        id_tuple = id_tuple + (tuple(stage1_kinds), weight_ids)
+    desc_gm = _get_or_build_group_desc(model, desc_attr, desc_key, entries, id_tuple, x.device, stage1_kinds=stage1_kinds if has_inline_c1 else None, consumer_weights=consumer_weights)
     if desc_gm is None:
         return None
 
@@ -417,10 +453,20 @@ def _launch_track_f_group(strategy: FusedDecodeLayerStrategy, model: Any, group_
     mhc_state.attention_inputs = mhc_state.attention_qkv = None
     stride = head_qkv_plan.scale_stride if rows == 5 else 6
     layer_spec = FusedLayerSpec(rows, FrontEndKind.R21_MLA, BackEndKind.W4A_N1_FULL, swa_only=(rows == 5), quant_mode=(0 if rows == 5 else 1), projection_stride=stride, w4b_mhc_mode=2, w4b_gsf_stride=stride)
+    if has_inline_c1 and c1_meta_id is not None:
+        from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
+
+        wait_for_device_metadata(DeviceMetadataStage.INDEXER, c1_meta_id)
+    group_spec = FusedGroupSpec(
+        layer_spec, head_mla_only=(rows == 6), tail_boundary_moe=tail_boundary_moe, inline_c1_consumer=has_inline_c1,
+        consumer_pages=1 if has_inline_c1 and c1_ctx is not None else 0,
+        consumer_pitch=int(c1_ctx.key.stride(0)) if has_inline_c1 and c1_ctx is not None else 0,
+        consumer_capacity=1 if has_inline_c1 and c1_ctx is not None else 0,
+        consumer_dtype=c1_ctx.positions.dtype if has_inline_c1 and c1_ctx is not None else None,
+    )
     res = launch_fused_decode_group(
-        FusedGroupSpec(layer_spec, head_mla_only=(rows == 6), tail_boundary_moe=tail_boundary_moe),
-        desc_gm, len(group_layers), window, head_w4a, head_mla, head_mhc, head_eps, head_moe, body_front if rows == 6 else head_front, x,
-        cpu_group=getattr(get_tp_group(), "cpu_group", None),
+        group_spec, desc_gm, len(group_layers), window, head_w4a, head_mla, head_mhc, head_eps, head_moe, body_front if rows == 6 else head_front, x,
+        cpu_group=getattr(get_tp_group(), "cpu_group", None), consumer_context=c1_ctx,
     )
     for l in group_layers:
         maybe_save_kv_layer_to_connector(l.self_attn.v41_layer_name, l.self_attn.dsa_attn.swa_cache_layer.kv_cache)
@@ -449,7 +495,9 @@ def try_forward_target_group(strategy: FusedDecodeLayerStrategy, model: Any, sta
         return None
 
     head_cos, head_sin = metadata.rope(head_attn.rotary_emb.layername, 6)
-    group_layers, tail_boundary_moe = [head_layer], False
+    idx_bt = getattr(getattr(metadata.indexer, "cache", None), "block_table", None)
+    allow_inline_c1 = head_impl.role.is_kv_source and head_ratio == 1 and not short_graph and idx_bt is not None and idx_bt.ndim == 2 and idx_bt.shape[1] <= 256
+    group_layers, stage1_kinds, tail_boundary_moe, first_aux_off = [head_layer], [2], False, None
     for j in range(start_idx + 1, fusion_end):
         cand = model.layers[j]
         nxt = model.layers[j + 1] if j + 1 < fusion_end else None
@@ -458,22 +506,34 @@ def try_forward_target_group(strategy: FusedDecodeLayerStrategy, model: Any, sta
             break
         c_attn, c_impl = cand.self_attn, cand.self_attn.v41_impl
         c_cos, c_sin = metadata.rope(c_attn.rotary_emb.layername, 6)
-        if select_layer_front(c_impl.role, upper_int, short_graph=short_graph) != "r21_mla" or (c_impl.role.compress_ratio if c_impl.role.has_long_context else 0) != head_ratio or c_attn.shared_state is not head_attn.shared_state or c_impl.long_kv_source_prefix != head_impl.long_kv_source_prefix or c_cos.data_ptr() != head_cos.data_ptr() or c_sin.data_ptr() != head_sin.data_ptr():
+        if (c_impl.role.compress_ratio if c_impl.role.has_long_context else 0) != head_ratio or c_attn.shared_state is not head_attn.shared_state or c_impl.long_kv_source_prefix != head_impl.long_kv_source_prefix or c_cos.data_ptr() != head_cos.data_ptr() or c_sin.data_ptr() != head_sin.data_ptr():
             break
-        if cand.layer_idx in model.aux_hidden_state_layers and (j - start_idx) > (3 if is_tail else 2):
+        front_kind = select_layer_front(c_impl.role, upper_int, short_graph=short_graph)
+        if front_kind == "r21_mla":
+            s1_kind = 0
+        elif allow_inline_c1 and _is_inline_c1_consumer(cand, metadata, upper_int, short_graph=short_graph):
+            s1_kind = 1
+        else:
+            break
+        off = j - start_idx
+        if cand.layer_idx in model.aux_hidden_state_layers and first_aux_off is None:
+            first_aux_off = off
+        if first_aux_off is not None and (off - first_aux_off) > (2 if is_tail else 1):
             break
         group_layers.append(cand)
+        stage1_kinds.append(s1_kind)
         if is_tail:
             tail_boundary_moe = True
             break
-        if any(l.layer_idx in model.aux_hidden_state_layers for l in group_layers[1:]) and len(group_layers) == 3 and not (j + 1 < fusion_end and model.layers[j + 1].layer_idx in _STANDALONE_MOE_LAYERS):
+        if first_aux_off is not None and (off - first_aux_off) == 1 and not (j + 1 < fusion_end and model.layers[j + 1].layer_idx in _STANDALONE_MOE_LAYERS):
             break
 
     n_layers = len(group_layers)
     if n_layers < 2:
         return None
+    has_inline_c1 = any(k == 1 for k in stage1_kinds)
     next_for = [None if (tail_boundary_moe and p == n_layers - 1) else model.layers[l.layer_idx + 1] for p, l in enumerate(group_layers)]
-    desc_key = (start_idx, n_layers, tail_boundary_moe)
+    desc_key = (start_idx, n_layers, tail_boundary_moe, has_inline_c1)
 
     if mhc_state.attention_inputs is None:
         if not torch.npu.is_current_stream_capturing() and desc_key not in getattr(model, "_tp8_group_descs", ()):
@@ -485,17 +545,26 @@ def try_forward_target_group(strategy: FusedDecodeLayerStrategy, model: Any, sta
                 context=context, cos=head_cos, sin=head_sin, image_mask=mhc_state.image_token_mask,
             )
             if built is not None:
-                _get_or_build_group_desc(model, "_tp8_group_descs", desc_key, built[0], built[1], dev)
+                c1_weights, id_tup = None, built[1]
+                if has_inline_c1:
+                    c1_bound = _bind_inline_c1_consumers(group_layers, stage1_kinds, metadata)
+                    if c1_bound is None:
+                        return None
+                    c1_weights, weight_ids, _, _ = c1_bound
+                    id_tup = id_tup + (tuple(stage1_kinds), weight_ids)
+                _get_or_build_group_desc(model, "_tp8_group_descs", desc_key, built[0], id_tup, dev, stage1_kinds=stage1_kinds if has_inline_c1 else None, consumer_weights=c1_weights)
         return None
 
-    res = _launch_track_f_group(strategy, model, group_layers, next_for, hidden_states, mhc_state, context, metadata, rows=6, desc_attr="_tp8_group_descs", desc_key=desc_key, tail_boundary_moe=tail_boundary_moe, short_graph=short_graph)
+    res = _launch_track_f_group(strategy, model, group_layers, next_for, hidden_states, mhc_state, context, metadata, rows=6, desc_attr="_tp8_group_descs", desc_key=desc_key, tail_boundary_moe=tail_boundary_moe, short_graph=short_graph, stage1_kinds=stage1_kinds if has_inline_c1 else None)
     if res is None:
         return None
 
     if tail_boundary_moe:
         tail_y, expert_output, res_ping, res_pong, out_res = res
         last_obj = group_layers[-1]
-        aux_res = [r for off, r in ((1, res_ping), (2, res_pong), (3, out_res)) if off < n_layers and group_layers[off].layer_idx in model.aux_hidden_state_layers]
+        even_base = (n_layers - 4) % 2 == 0
+        tail_bufs = ((n_layers - 3, res_ping if even_base else res_pong), (n_layers - 2, res_pong if even_base else res_ping), (n_layers - 1, out_res))
+        aux_res = [r for off, r in tail_bufs if 0 < off < n_layers and group_layers[off].layer_idx in model.aux_hidden_state_layers]
         next_after = model.layers[last_obj.layer_idx + 1] if last_obj.layer_idx + 1 < fusion_end else None
         if next_after is None:
             all_aux = (list(mhc_state.tail_aux.residuals) if mhc_state.tail_aux is not None else []) + aux_res

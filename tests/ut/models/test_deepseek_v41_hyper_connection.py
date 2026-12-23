@@ -228,6 +228,40 @@ def test_cross_layer_mega_mhc_carry_is_local_to_compiled_forward(monkeypatch):
         torch.testing.assert_close(compiled(positions, hidden, pre), stack(positions, hidden, pre), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("draft,rows", [(True, 5), (False, 6)])
+def test_tp8_mega_mhc_ffn_keeps_token_axis_dynamic(monkeypatch, draft, rows):
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+
+    class TP8MLP(torch.nn.Module):
+        tp_size = 8
+        tp8_decode_shard = object()
+        is_draft_layer = draft
+
+        def forward_after_mega_mhc(self, *args, **kwargs):
+            return None
+
+        def forward(self, x, **kwargs):
+            return x * 2
+
+    def native(x, residual, pre, post, comb, *args):
+        return residual, x + 1, post, comb, pre
+
+    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    layer = _cross_layer_fixture(DeepseekV41DecoderLayer, 0)
+    layer.mlp = TP8MLP()
+
+    def ffn(x):
+        pre = x[:, :4]
+        mixes = deepseek_v41_module.MHCMixes(pre, pre, x[:, :16].reshape(-1, 4, 4))
+        return layer._forward_ffn(x, x[:, None, :].expand(-1, 4, -1), mixes, input_ids=None)[1]
+
+    compiled = torch.compile(ffn, backend="eager", fullgraph=True)
+    for count in (rows, 512):
+        x = torch.randn(count, 1024, dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(x, 0)
+        assert torch.equal(compiled(x), (x + 1) * 2)
+
+
 @pytest.mark.parametrize("boundary", ["engram", "disabled", "dtype", "none"])
 def test_cross_layer_mega_mhc_falls_back_at_unsupported_boundary(monkeypatch, boundary):
     first, second = (_cross_layer_fixture(DeepseekV41DecoderLayer, idx) for idx in range(2))
@@ -540,6 +574,7 @@ def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream():
 
     model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
     torch.nn.Module.__init__(model)
+    model._specialized_decoder = None
     model.config = SimpleNamespace()
     model.hc_mult = 2
     model.needs_moe_input_ids = False
@@ -567,8 +602,8 @@ def test_v41_target_emits_input_residual_for_selected_aux_layers():
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model._specialized_decoder = None
     model.config = SimpleNamespace()
-    model.decoder_replay_layers = None
     model.hc_mult = 2
     model.start_layer = 0
     model.end_layer = 3
