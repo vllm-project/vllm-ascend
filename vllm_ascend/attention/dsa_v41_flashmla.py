@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
 import torch_npu
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
@@ -51,6 +52,31 @@ _WO_GROUP_IN = 4096
 _WO_GROUP_OUT = 1024
 _WO_HIDDEN = 5120
 _WO_MID = _WO_GROUPS * _WO_GROUP_OUT
+_WV_GROUP_SIZE = 8
+
+
+def get_padded_num_q_heads(num_heads: int) -> int:
+    """Return the fused FlashMLA kernel head width for rank-local Q heads.
+
+    Mirrors upstream vLLM's DeepSeek V4.1 padding rule: the fused kernel is
+    instantiated for 64 and 128 Q heads, so smaller local TP shards (32/16/8)
+    are zero-padded to the 64-head kernel width.
+    """
+    if num_heads <= 64:
+        return 64
+    if num_heads <= 128:
+        return 128
+    raise ValueError(f"FlashMLA fused attention supports at most 128 query heads, got {num_heads}")
+
+
+def pad_q_heads(q: torch.Tensor, padded_heads: int) -> torch.Tensor:
+    """Zero-pad the query head dimension to the fused kernel width."""
+    if q.shape[1] == padded_heads:
+        return q
+    if q.shape[1] > padded_heads:
+        raise ValueError(f"Cannot pad {q.shape[1]} query heads down to {padded_heads}")
+    # Single fused padding copy (faster than new_zeros + slice copy on NPU).
+    return F.pad(q, (0, 0, 0, padded_heads - q.shape[1]))
 
 
 def prepare_wo_weight(layer, block_size: int) -> None:
@@ -161,18 +187,30 @@ def _prefill_workspace_config(vllm_config, config):
 
 def validate_flashmla_config(vllm_config, config):
     parallel = vllm_config.parallel_config
+    tp = parallel.tensor_parallel_size
+    num_heads = config.num_attention_heads
+    o_groups = getattr(config, "o_groups", 8)
+    local_heads = num_heads // tp if tp > 0 and num_heads % tp == 0 else 0
+    local_groups = o_groups // tp if tp > 0 and o_groups % tp == 0 else 0
     if (
         not uses_a5_packed_cache()
         or vllm_config.cache_config.block_size != 128
-        or parallel.tensor_parallel_size != 1
+        or tp not in (1, 2, 4, 8)
+        or num_heads % tp != 0
+        or o_groups % tp != 0
+        or local_heads not in (8, 16, 32, 64)
+        or local_heads != 8 * local_groups
         or parallel.pipeline_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.use_sequence_parallel_moe
         or get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
-        or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
+        or (num_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
     ):
-        raise ValueError("DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
+        raise ValueError(
+            "DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, TP in {1, 2, 4, 8}, "
+            "and PP=PCP=DCP=1 without SP"
+        )
     return _prefill_workspace_config(vllm_config, config)
 
 
@@ -318,13 +356,27 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
     @staticmethod
     def configure_output_projection(projector, vllm_config):
+        parallel = getattr(vllm_config, "parallel_config", None)
+        tp = getattr(parallel, "tensor_parallel_size", None)
+        expected_local_groups = _WO_GROUPS // tp if tp in (1, 2, 4, 8) else None
+        n_local_groups = getattr(projector, "n_local_groups", 0)
+        n_local_heads = getattr(projector, "n_local_heads", None)
+        padded_heads = get_padded_num_q_heads(n_local_heads) if n_local_heads is not None else None
         if (
             not projector.support_fp8_attention
             or getattr(projector.wo_a, "weight_scale", None) is None
-            or projector.n_local_groups != 8
+            or n_local_groups not in (1, 2, 4, 8)
+            or (tp is not None and n_local_groups != expected_local_groups)
+            or (n_local_heads is not None and n_local_heads != 8 * n_local_groups)
         ):
-            raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
-        if is_pd_decode_recompute_scheduler_enabled(vllm_config):
+            raise ValueError("DeepSeek V4.1 FlashMLA requires the MXFP8 WoA projection with 8/TP local output groups")
+        sink = getattr(projector, "attn_sink", None)
+        if padded_heads is not None and sink is not None and getattr(sink, "numel", None) is not None:
+            if sink.numel() != padded_heads:
+                raise ValueError(f"FlashMLA attn_sink has {sink.numel()} entries, expected {padded_heads} padded heads")
+        # The fused DeepGEMM Wo kernel is fixed to the eight full groups. TP>1
+        # keeps the standard ColumnParallel wo_a + RowParallel wo_b path.
+        if n_local_groups == _WO_GROUPS and is_pd_decode_recompute_scheduler_enabled(vllm_config):
             for layer in (projector.wo_a, projector.wo_b):
                 method = layer.quant_method
                 if not isinstance(method, AscendLinearMethod) or not isinstance(
@@ -361,9 +413,12 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     ):
         """Prepare FlashMLA queries and write their packed KV caches."""
         if start_swa_cache_write is not None:
-            return super()._preprocess(
+            q, prepared_indexer = super()._preprocess(
                 attn, hidden_states, local_metadata, global_metadata, start_swa_cache_write=start_swa_cache_write
             )
+            if q is not None:
+                q = pad_q_heads(q, get_padded_num_q_heads(attn.n_local_heads))
+            return q, prepared_indexer
         hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
         cos, sin = (
             local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
@@ -416,7 +471,9 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         if q is not None:
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
-        return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
+        if q is not None:
+            q = pad_q_heads(q, get_padded_num_q_heads(attn.n_local_heads)).to(hidden_states.dtype)
+        return q, prepared_indexer
 
     def _multistream_projected_qkv(self, attn, cos, sin, swa_metadata, projected):
         wq_b = attn.dsa_attn.dsa_attn.impl.cv_wq_b
@@ -568,6 +625,10 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         write(attn.long_kv_cache.kv_cache, metadata.flat_slot_mapping[: latent.shape[0]], latent)
 
     def _call_fused(self, kernel, attn, q, positions, **cache):
+        padded_heads = get_padded_num_q_heads(attn.n_local_heads)
+        padded_groups = padded_heads // _WV_GROUP_SIZE
+        if q.shape[1] != padded_heads:
+            raise ValueError(f"FlashMLA fused kernel expects {padded_heads} padded Q heads, got {q.shape[1]}")
         values, scale, *_ = kernel(
             enable_q_norm=False,
             rms_norm_eps=0.0,
@@ -575,7 +636,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             is_rope_neox_style=False,
             rope_dim=attn.rope_head_dim,
             cos_sin_cache=attn.rotary_emb.flashmla_rope_table,
-            n_wv_group=attn.n_local_groups,
+            n_wv_group=padded_groups,
             num_per_channels=32,
             use_tma_aligned_col_major_sf=True,
             round_sf=True,
@@ -585,6 +646,13 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             attn_sink=attn.attn_sink.detach().float().contiguous(),
             **cache,
         )
+        n_local_groups = attn.n_local_groups
+        if padded_groups != n_local_groups:
+            # Slice views only: project_wo_from_fp8 consumes strided group
+            # slices directly (and makes scale contiguous internally), so no
+            # extra full-tensor copies are needed here.
+            values = values[:, :n_local_groups]
+            scale = scale[:, :n_local_groups]
         return values, scale
 
     def _decode(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths):

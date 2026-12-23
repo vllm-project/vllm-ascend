@@ -1,0 +1,11 @@
+pr: 27398
+entries:
+  - category: feature
+    text: >-
+      Users can now run the DeepSeek V4.1 native FlashMLA backend
+      (`--attention-backend FLASHMLA_MEGA_ATTN_DSV41`) with tensor parallelism
+      TP=2/4/8. Each rank pads its local query heads to the fused kernel's
+      64-head width, slices the padded output groups back to its local output
+      groups, keeps the MLA latent KV cache, indexer and compressor
+      replicated, and uses the standard ColumnParallel wo_a + RowParallel wo_b
+      path for TP>1.

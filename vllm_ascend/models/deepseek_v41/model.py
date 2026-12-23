@@ -519,7 +519,32 @@ class DeepseekV41MixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-def init_attention_projections(self, config, quant_config, prefix, reduce_results):
+_FLASHMLA_PADDED_SINK_FLAG = "_vllm_flashmla_padded_sink"
+
+
+def load_flashmla_attention_sink(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+    """Load this rank's heads of a global sink; padded heads are set to -inf."""
+    tp_size = get_tensor_model_parallel_world_size()
+    tp_rank = get_tensor_model_parallel_rank()
+    heads = loaded_weight.numel()
+    if heads % tp_size:
+        raise ValueError(f"Attention sink heads ({heads}) must be divisible by tp_size ({tp_size})")
+    local_heads = heads // tp_size
+    start = tp_rank * local_heads
+    with torch.no_grad():
+        default_weight_loader(param[:local_heads], loaded_weight.narrow(0, start, local_heads))
+        param.data[local_heads:].fill_(-float("inf"))
+
+
+def make_flashmla_attention_sink(num_heads: int, dtype: torch.dtype | None = torch.float32) -> nn.Parameter:
+    """Create a padded FlashMLA sink with -inf padding and a TP weight loader."""
+    sink = nn.Parameter(torch.full((num_heads,), -float("inf"), dtype=dtype), requires_grad=False)
+    sink.weight_loader = load_flashmla_attention_sink
+    setattr(sink, _FLASHMLA_PADDED_SINK_FLAG, True)
+    return sink
+
+
+def init_attention_projections(self, config, quant_config, prefix, reduce_results, *, use_flashmla=False):
     tp_size = get_tensor_model_parallel_world_size()
     self.dim = config.hidden_size
     self.n_heads = config.num_attention_heads
@@ -535,8 +560,16 @@ def init_attention_projections(self, config, quant_config, prefix, reduce_result
     self.eps = config.rms_norm_eps
     self.norm_eps = config.rms_norm_eps
     self.scale = self.head_dim**-0.5
+    self.use_flashmla = use_flashmla
 
-    self.attn_sink = nn.Parameter(torch.empty(self.n_local_heads, dtype=torch.float32))
+    if use_flashmla:
+        from vllm_ascend.attention.dsa_v41_flashmla import get_padded_num_q_heads
+
+        self.padded_heads = get_padded_num_q_heads(self.n_local_heads)
+        self.attn_sink = make_flashmla_attention_sink(self.padded_heads)
+    else:
+        self.padded_heads = self.n_local_heads
+        self.attn_sink = nn.Parameter(torch.empty(self.n_local_heads, dtype=torch.float32))
     self.wq_a = ReplicatedLinear(
         self.dim,
         self.q_lora_rank,
@@ -924,7 +957,7 @@ class DeepseekV41SWAAttention(nn.Module):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
         self.output_token_shard_size = 1
-        init_attention_projections(self, config, quant_config, prefix, reduce_results)
+        init_attention_projections(self, config, quant_config, prefix, reduce_results, use_flashmla=use_flashmla)
         self.compress_ratio = 0
         self.compressor = None
         self.indexer = None
@@ -2980,9 +3013,15 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                 # ``weight_loader``; a direct ``param.data.copy_`` bypasses that
                 # buffer and is lost.
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                # Handle attention sinks (distributed across ranks)
-                narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
-                weight_loader(param, narrow_weight)
+                # Handle attention sinks (distributed across ranks). FlashMLA
+                # TP pads the sink to the fused kernel head width and places
+                # -inf in the padding slots; its loader consumes the full
+                # global tensor and slices by TP rank itself.
+                if getattr(param, _FLASHMLA_PADDED_SINK_FLAG, False):
+                    weight_loader(param, loaded_weight)
+                else:
+                    narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
+                    weight_loader(param, narrow_weight)
                 loaded_params.add(name)
                 continue
 
