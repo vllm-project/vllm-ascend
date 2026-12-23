@@ -1,0 +1,7 @@
+pr: 27773
+entries:
+  - category: bugfix
+    text: >-
+      GLM-5.3 and other models using the DeepSeek V2 decoder no longer fail with
+      an intermediate tensor size mismatch when combining FlashComm1 and
+      pipeline parallelism on vLLM 0.35.0.

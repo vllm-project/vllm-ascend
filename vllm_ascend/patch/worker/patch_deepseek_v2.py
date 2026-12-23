@@ -458,6 +458,18 @@ def _patched_forward(
         if track_sequence_parallel and not hidden_states_are_sp:
             hidden_states = sequence_parallel_chunk(hidden_states)
             residual = sequence_parallel_chunk(residual)
+        elif (
+            not track_sequence_parallel
+            and self.start_layer < self.end_layer
+            and self.layers[self.end_layer - 1].use_sequence_parallel_moe
+        ):
+            # v0.35.0 expects full token rows at PP boundaries, even when the last local layer uses SP.
+            # TODO: Remove this branch and the v0.35.0 override in _patched_deepseek_v2_model_init
+            # once the minimum supported vLLM includes vllm-project/vllm#71947 (SP shards across PP stages).
+            hidden_states, residual = _gather_sequence_parallel_states(
+                hidden_states, residual, positions.shape[0], self.hidden_size
+            )
+            hidden_states = hidden_states.contiguous()
         pp_output = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
         # vLLM's buffer-mutation check also sees names in traced-out branches.
         # Avoid leaving "update" in the forward's co_names for PP=1.
