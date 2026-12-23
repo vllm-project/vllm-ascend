@@ -91,7 +91,9 @@ def test_equal_tp1_nhd_transfers_physical_pages_without_head_slicing(heads):
         with pytest.raises(ValueError, match="unequal TP requires HND"):
             thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, remote_tp, 1)
     thread.tp_size = 1
-    local, peer, lengths = [], [], []
+    local: list[npt.NDArray[np.uint64]] = []
+    peer: list[npt.NDArray[np.uint64]] = []
+    lengths: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
         0, 0, 0, 1, 1, 1, {(0, 0): [("request", [0, 2], [3, 1])]}, remote, local, peer, lengths
     )

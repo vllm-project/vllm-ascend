@@ -265,7 +265,9 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
         )
         peer = replace(peer, nhd_layers=source_meta.nhd_layers)
         assert thread._get_layer_remote_tp_rank_groups(0, 0, spec, peer, 1, 1, 1) == [[0]]
-        local, remote, sizes = [], [], []
+        local: list[npt.NDArray[np.uint64]] = []
+        remote: list[npt.NDArray[np.uint64]] = []
+        sizes: list[npt.NDArray[np.uint64]] = []
         thread._append_spec_transfer_addresses(
             0, 0, 0, 1, 1, 1, {(0, 0): [("r", [1, 3], [2, 0])]}, peer, local, remote, sizes
         )
@@ -489,8 +491,8 @@ def test_pull_reorders_split_page_before_bucket_completes(
     if qsa_heads:
         spec = thread.kv_cache_specs[0]
         spec.num_kv_heads, spec.head_size, spec.dtype = qsa_heads, first_head_bytes // 2, torch.bfloat16
-        shape = (tokens, qsa_heads, spec.head_size) if token_major else (qsa_heads, tokens, spec.head_size)
-        remote.block_shapes = [[shape] * 2]
+        block_shape = (tokens, qsa_heads, spec.head_size) if token_major else (qsa_heads, tokens, spec.head_size)
+        remote.block_shapes = [[block_shape] * 2]
         remote.nhd_layers = tuple(remote.layer_names) if token_major else ()
         thread.tp_size = 1
     remote.layer_dcp_sizes = [1]

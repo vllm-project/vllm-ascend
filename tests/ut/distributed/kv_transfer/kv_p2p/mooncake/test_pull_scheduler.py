@@ -5,6 +5,7 @@ import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call
 
 import msgspec
@@ -78,7 +79,7 @@ def make_sending_thread(
 
 
 def test_tp1_nhd_handshake_preserves_kvpp_layer_union():
-    workers = {}
+    workers: dict[int | tuple[int, ...], Any] = {}
     for rank, name in enumerate(("attention.a", "attention.b")):
         metadata = make_transfer_metadata(
             layer_names=[name],
