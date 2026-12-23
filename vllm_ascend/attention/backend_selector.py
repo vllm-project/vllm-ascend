@@ -165,7 +165,7 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
         return True
     parallel = config.parallel_config
     return (
-        parallel.pipeline_parallel_size == 1
+        (parallel.pipeline_parallel_size == 1 or _uses_step5_fa3(config))
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )

@@ -7,3 +7,9 @@ entries:
       another layout, unset `VLLM_KV_CACHE_LAYOUT` or set it to `BLNHC` on
       all nodes before starting the engine.
     model: Step-5-Preview
+  - category: feature
+    text: >-
+      Step-5-Preview on Ascend 950 can now use FlashAttention 3 (FA3) with
+      pipeline parallelism and MTP, allowing compatible layers to share KV
+      cache storage during Prefill.
+    model: Step-5-Preview

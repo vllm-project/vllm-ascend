@@ -163,6 +163,12 @@ Step-5-Preview selects the BLNHC KV cache layout automatically. Leave
 `VLLM_KV_CACHE_LAYOUT` unset on all nodes, or set it to `BLNHC` on both
 Prefill and Decode. An incompatible override prevents the engine from starting.
 
+On Ascend 950, compatible Step-5-Preview attention layers can use
+`flash_attn_npu_3` (FA3) with pipeline parallelism when MTP is enabled.
+For the TP4 × PP4 Prefill example, check the worker logs for
+`Using Ascend FA3 attention backend` and `Allocating unified KV cache`
+to confirm that the layers share KV storage.
+
 ### 5.1 Multi-Node Co-located Deployment {: #51-multi-node-co-located-deployment }
 
 The validated co-located deployment uses two 950DT product nodes with eight devices
