@@ -505,18 +505,12 @@ The INT8 Decode interface expects 32-column NZ blocks in a contiguous 4D
 ND tensor. BA uses two blocks and keeps all 48 scales. The checkpoint stays
 unchanged.
 
-For static A3 TP2 INT8 weights, build the optional storage-sharing extension
-inside the serving image from the vLLM-Ascend source root before starting
-the service. Rebuild it when the Torch or TorchNPU ABI changes.
-
-```bash
-bash tools/mega_gdn_nz/build.sh
-```
-
-With native FRACTAL_NZ projections, the extension creates read-only ND
-descriptors over the same storage. Check for `MegaGDN Decode shared projections: 3/3`
-in the worker log. Without the extension or with ND source weights, Decode
-packs a separate copy. Only fused Prefill retains dense INT8 projections.
+For static A3 TP2 INT8 weights, MegaGDN Decode automatically shares compatible
+FRACTAL_NZ projections through the built-in vLLM-Ascend extension. No separate
+build is required. Check for `MegaGDN Decode shared projections: 3/3` in the
+worker log to confirm that all three projections share storage. If the operator
+is unavailable or a projection has an incompatible layout, Decode packs a
+separate copy of that projection. Only fused Prefill retains dense INT8 projections.
 Keep the native projections available for fallback and avoid replacing or
 updating the weights after graph capture.
 

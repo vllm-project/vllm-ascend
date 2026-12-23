@@ -24,6 +24,7 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/framework/utils/OpPreparation.h>
+#include <torch_npu/csrc/aten/CustomFunctions.h>
 #include <torch_npu/csrc/aten/common/from_blob.h>
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 #include <torch_npu/csrc/npu/Module.h>
@@ -77,6 +78,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace vllm_ascend {
@@ -162,6 +164,42 @@ at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mappe
     auto* mapped = reinterpret_cast<void*>(static_cast<uintptr_t>(mapped_address));
     return at_npu::native::from_blob(mapped, cpu_tensor.sizes(), cpu_tensor.strides(),
                                      0, keep_cpu_alive, cpu_tensor.options().device(device), device);
+}
+
+// MegaGDN Decode reads the physical INT8 NZ tiles through an ND descriptor.
+// The native projection must retain its original format for mixed batches.
+c10::optional<at::Tensor> mega_gdn_nz_alias(const at::Tensor& weight)
+{
+    namespace npu = at_npu::native::custom_ops;
+    constexpr int64_t tile_k = 16;
+    constexpr int64_t tile_n = 32;
+    TORCH_CHECK(weight.scalar_type() == at::kChar && weight.dim() == 2 &&
+                npu::get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ,
+                "MegaGDN requires a 2D FRACTAL_NZ INT8 weight");
+    const auto k = weight.size(0);
+    const auto n = weight.size(1);
+    TORCH_CHECK((k == 5120 && (n == 48 || n == 8192)) || (k == 3072 && n == 5120),
+                "Unsupported MegaGDN A3 TP2 projection shape: ", weight.sizes());
+
+    // BA has 48 logical columns but occupies two complete 32-column tiles.
+    const auto blocks = (n + tile_n - 1) / tile_n;
+    const auto bytes = k * blocks * tile_n;
+    auto storage = weight.storage();
+    if (!weight.is_contiguous() || weight.storage_offset() != 0 ||
+        npu::get_storage_size(weight) != bytes || storage.nbytes() != static_cast<size_t>(bytes) ||
+        weight.data_ptr() != storage.data() || reinterpret_cast<uintptr_t>(weight.data_ptr()) % tile_n != 0) {
+        return c10::nullopt;
+    }
+
+    // A 1D base selects ND instead of NCHW. Keep the source allocation alive
+    // for the lifetime of the alias, even if the Parameter is rebound.
+    auto raw = at_npu::native::from_blob(
+        weight.data_ptr(), {bytes}, [owner = std::move(storage)](void*) {}, weight.options(), weight.device());
+    auto view = raw.view({blocks, k / tile_k, tile_k, tile_n});
+    TORCH_CHECK(view.data_ptr() == weight.data_ptr() && npu::get_npu_format(view) == ACL_FORMAT_ND &&
+                npu::get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ,
+                "Unexpected MegaGDN alias pointer or format");
+    return view;
 }
 
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
@@ -2958,6 +2996,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("hisparse_resolve_residency.c8", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<true>);
     ops.def("hisparse_mapped_host_view(Tensor cpu_tensor, int mapped_address) -> Tensor");
     ops.impl("hisparse_mapped_host_view", torch::kCPU, &vllm_ascend::hisparse_mapped_host_view);
+    ops.def("mega_gdn_nz_alias(Tensor(a) weight) -> Tensor(a)?");
+    ops.impl("mega_gdn_nz_alias", torch::kPrivateUse1, &vllm_ascend::mega_gdn_nz_alias);
     ops.def("hisparse_resolver_validate_scratch(int hot, int union_rows) -> ()",
             [](int64_t hot, int64_t union_rows) {
                 vllm_ascend::hisparse::validate_resolver_scratch(hot, union_rows);

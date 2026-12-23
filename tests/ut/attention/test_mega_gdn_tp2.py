@@ -28,7 +28,8 @@ def test_decode_shares_native_weight(monkeypatch, prefill):
     dense = alias.permute(1, 2, 0, 3).reshape(256, 64)[:, :48].contiguous()
     proj = NS(weight=native, weight_scale=torch.ones(48))
     monkeypatch.setattr(mg.torch_npu, "get_npu_format", lambda x: 29 if x is native else 2)
-    monkeypatch.setattr(mg, "_nz_alias_op", lambda: lambda x: alias)
+    monkeypatch.setattr(mg, "enable_custom_op", lambda: True)
+    monkeypatch.setattr(torch.ops, "_C_ascend", NS(mega_gdn_nz_alias=lambda x: alias))
 
     def to_nd(x):
         if x is native:
@@ -43,12 +44,23 @@ def test_decode_shares_native_weight(monkeypatch, prefill):
     assert scale.dtype == torch.bfloat16 and scale.shape == (48,)
 
 
-@pytest.mark.parametrize("layout,decode", [(2, True), (29, True), (29, False)])
-def test_int8_weights_without_alias(monkeypatch, layout, decode):
+@pytest.mark.parametrize(
+    "layout,decode,enabled,has_op",
+    [
+        (2, True, True, True),
+        (29, False, True, True),
+        (29, True, False, True),
+        (29, True, True, False),
+        (29, True, True, True),
+    ],
+)
+def test_int8_weights_without_alias(monkeypatch, layout, decode, enabled, has_op):
     weight = torch.arange(32 * 48, dtype=torch.int8).view(32, 48)
     proj = NS(weight=weight, weight_scale=torch.ones(48))
     monkeypatch.setattr(mg.torch_npu, "get_npu_format", lambda x: layout if x is weight else 2)
-    monkeypatch.setattr(mg, "_nz_alias_op", lambda: None)
+    monkeypatch.setattr(mg, "enable_custom_op", lambda: enabled)
+    alias = Mock(return_value=None)
+    monkeypatch.setattr(torch.ops, "_C_ascend", NS(mega_gdn_nz_alias=alias) if has_op else NS())
     monkeypatch.setattr(mg, "_nd", lambda x: x)
     dense, packed, scale = mg._projection(proj, 32, 48, decode, not decode)
     if decode:
@@ -57,6 +69,7 @@ def test_int8_weights_without_alias(monkeypatch, layout, decode):
     else:
         assert packed is None and torch.equal(dense, weight)
     assert scale.numel() == 48
+    assert alias.called == (layout == 29 and decode and enabled and has_op)
 
 
 @pytest.fixture
@@ -161,6 +174,15 @@ def test_prefill_pages(pages, offsets, ok):
         assert mg._prefill_args(meta, 5, 3) is result
         meta.prefill_state_indices = torch.tensor([0, 1])
         assert mg._prefill_args(meta, 5, 3) is None
+
+
+def test_profile_prepares_weights_before_native_forward(monkeypatch, layer):
+    x = torch.ones((4, 2), dtype=torch.bfloat16)
+    monkeypatch.setattr(mg, "get_forward_context", lambda: NS(attn_metadata=None, no_compile_layers={"a": layer}))
+    monkeypatch.setattr(mg, "_weights", lambda layer: setattr(layer, "_mega_weights", ()))
+    layer.forward.side_effect = lambda x, **kwargs: x if hasattr(layer, "_mega_weights") else None
+    assert mg._mega_gdn(x, "a") is x
+    layer.forward.assert_called_once_with(x, _native_only=True)
 
 
 def test_batch_dispatch(monkeypatch):

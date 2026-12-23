@@ -2,9 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A3 Qwen3.8-27B TP2 fused GDN. Preserve the native mixed-batch path."""
 
-from functools import lru_cache
-from pathlib import Path
-
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -17,6 +14,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.utils import enable_custom_op
 
 _ND = 2
 _FRACTAL_NZ = 29
@@ -70,25 +68,12 @@ def pack_decode_weight(weight):
     return weight.view(weight.shape[0] // _NZ_K, _NZ_K, -1, _NZ_N).permute(2, 0, 1, 3).contiguous()
 
 
-@lru_cache(maxsize=1)
-def _nz_alias_op():
-    # Load the optional torch_npu extension only during weight preparation.
-    library = Path(__file__).with_name("_mega_gdn_nz.so")
-    if not library.is_file():
-        return None
-    torch.ops.load_library(str(library))
-    return torch.ops.mega_gdn_a3.nz_int8_as_nd
-
-
 def _decode_alias(weight):
-    if torch_npu.get_npu_format(weight) != _FRACTAL_NZ or weight.storage_offset() != 0 or not weight.is_contiguous():
+    if torch_npu.get_npu_format(weight) != _FRACTAL_NZ or not enable_custom_op():
         return None
-    op = _nz_alias_op()
-    if op is None:
-        return None
-    # Native and FlashInfer descriptors share read-only bytes. The operator
-    # keeps the source Storage alive and checks the physical size and formats.
-    return op(weight)
+    # Older wheels may lack this op. Pack a copy if the native storage cannot be shared.
+    op = getattr(torch.ops._C_ascend, "mega_gdn_nz_alias", None)
+    return op(weight) if op is not None else None
 
 
 def _projection(proj, i, o, decode, prefill):
@@ -171,7 +156,7 @@ def _prefill_args(meta, tokens, capacity):
 
 
 def _phase(layer, meta, x):
-    if meta is None or x.dtype != torch.bfloat16 or meta.num_decodes:
+    if x.dtype != torch.bfloat16 or meta.num_decodes:
         return None
     if meta.num_prefills:
         if (
@@ -202,6 +187,7 @@ def _mega_gdn(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
     meta = (ctx.attn_metadata or {}).get(layer_name)
     if meta is None:
         _weights(layer)
+        return layer.forward(hidden_states, _native_only=True)
     phase = _phase(layer, meta, hidden_states)
     if phase is None:
         return layer.forward(hidden_states, _native_only=True)
