@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -38,10 +39,24 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCap
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
 if TYPE_CHECKING:
-    from vllm.config import CompilationConfig, ParallelConfig, VllmConfig
+    from vllm.config import VllmConfig
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+
+
+# InitVars are keyword-only so existing positional construction is unchanged.
+# SkipJsonSchema keeps constructor dependencies out of user-facing schemas.
+def _build_subconfig(config_type: type, options: Any, vllm_config: VllmConfig, **context: Any) -> Any:
+    """Bind InitVars on a fresh config, including for pre-parsed inputs."""
+    if isinstance(options, config_type):
+        return dataclasses.replace(options, vllm_config=vllm_config, **context)
+    if not isinstance(options, dict):
+        raise ValueError(f"{config_type.__name__} requires a dictionary of options.")
+    for key in ("vllm_config", *context):
+        if key in options:
+            raise ValueError(f"{key} is a factory-only input and cannot be set in additional_config.")
+    return config_type(**options, vllm_config=vllm_config, **context)
 
 
 @config(config=ConfigDict(frozen=True, extra="forbid"))
@@ -52,19 +67,21 @@ class EngramOffloadConfig:
     through the native ConfigStore at ``store_url``.
     """
 
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     store_url: str
     world_size: int
     contribute: bool
     timeout_seconds: int = 1800
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
         endpoint = urlparse(self.store_url)
         if endpoint.scheme != "tcp" or not endpoint.hostname or not endpoint.port:
             raise ValueError("shared_engram.store_url must be tcp://host:port, with port in [1, 65535]")
         if self.world_size <= 0 or self.timeout_seconds <= 0:
             raise ValueError("shared_engram world size and timeout must be positive")
 
-    def validate(self, vllm_config: VllmConfig) -> None:
+        if vllm_config is None:
+            return
         vc = vllm_config
         engram_config = getattr(vc, "engram_config", None)
         if engram_config is None or not engram_config.cpu_offload:
@@ -139,10 +156,12 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
 
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     size: int = 1
 
     @classmethod
-    def from_vllm_config(cls, vllm_config: VllmConfig) -> KVPPConfig:
+    def from_vllm_config(cls, vllm_config: VllmConfig, *, check_compatibility: bool = False) -> KVPPConfig:
+        """Layout consumers need the size before the platform resolves the graph mode."""
         additional_config = vllm_config.additional_config or {}
         enabled = validate_additional_config_bool(
             additional_config.get("enable_kvpp", False), "additional_config.enable_kvpp"
@@ -152,9 +171,14 @@ class KVPPConfig:
         parallel_config = vllm_config.parallel_config
         # With DCP disabled, MLA caches are replicated after PCP's KV gather.
         # Share layer ownership over that replica domain, not across DP or PP.
-        return cls(size=parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size)
+        return cls(
+            size=parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size,
+            vllm_config=vllm_config if check_compatibility else None,
+        )
 
-    def validate(self, vllm_config: VllmConfig) -> None:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
+        if vllm_config is None or self.size <= 1:
+            return
         parallel_config = vllm_config.parallel_config
         if parallel_config.decode_context_parallel_size != 1:
             raise ValueError("KVPP and DCP cannot be enabled at the same time.")
@@ -190,6 +214,7 @@ class KVPPConfig:
 class AscendCompilationConfig:
     """Ascend graph optimizations with hardware-specific defaults and kernel dependencies."""
 
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     enable_npugraph_ex: bool = True
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
@@ -213,7 +238,7 @@ class AscendCompilationConfig:
                 data["enable_super_kernel"] = data["enable_static_kernel"]
         return data
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
         from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
         # TODO: Validate static kernel compilation during graph warmup on profiles without npugraph_ex support.
@@ -230,10 +255,11 @@ class AscendCompilationConfig:
         if self.enable_super_kernel:
             assert self.enable_static_kernel, "Super kernel generation requires static kernel to be enabled."
 
-    def apply_compilation_config(self, compilation_config: CompilationConfig) -> None:
+        if vllm_config is None:
+            return
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
-        if is_breakable_cudagraph_enabled(compilation_config):
+        if is_breakable_cudagraph_enabled(vllm_config.compilation_config):
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.
             self.enable_npugraph_ex = False
@@ -365,6 +391,7 @@ _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
 
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
@@ -373,7 +400,7 @@ class EplbConfig:
     expert_placement_path: str | None = None
 
     @classmethod
-    def from_additional_config(cls, eplb_config: Any) -> EplbConfig:
+    def from_additional_config(cls, eplb_config: Any, *, vllm_config: VllmConfig | None = None) -> EplbConfig:
         """Build the typed config from ``additional_config.eplb_config``.
 
         ``eplb_config`` is the raw dict as the user wrote it; any other type,
@@ -406,17 +433,18 @@ class EplbConfig:
                     key: value for key, value in stair_config.items() if key in _V2_STAIR_CONFIG_FIELDS
                 }
             eplb_config = fields
-        return cls(**eplb_config)  # type: ignore[call-arg]
+        return cls(vllm_config=vllm_config, **eplb_config)  # type: ignore[call-arg]
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
             self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
 
-    def apply_parallel_config(self, parallel_config: ParallelConfig, *, is_draft: bool) -> None:
-        """Validate the requested EPLB mode and adapt the derived phase without rewriting user input."""
-        if not parallel_config.enable_eplb and not is_draft:
+        if vllm_config is None:
+            return
+        parallel_config = vllm_config.parallel_config
+        if not parallel_config.enable_eplb and not is_draft_config_context():
             # Disabled drafts inherit the target-only settings below but never
             # collect EPLB load. Keep target validation strict.
             if self.mode == "static":
@@ -512,6 +540,13 @@ class RlConfig:
             logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
+def _flashcomm1_requested(vc: VllmConfig) -> bool:
+    return validate_additional_config_bool(
+        (getattr(vc, "additional_config", None) or {}).get("enable_flashcomm1", False),
+        "additional_config.enable_flashcomm1",
+    ) or os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
+
+
 @config(config=ConfigDict(frozen=True))
 class QuantizedAllReduceConfig:
     """Configuration Object for ``additional_config["quantized_all_reduce_config"]``.
@@ -538,6 +573,7 @@ class QuantizedAllReduceConfig:
     8 ranks. The TP degree itself is validated here before group construction.
     """
 
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     enable: bool = False
     # None selects the per-TP int8 default measured on A2. A5 int8 has no
     # calibration, so it requires an explicit value; MXFP8 falls back to its
@@ -552,9 +588,20 @@ class QuantizedAllReduceConfig:
             raise ValueError("additional_config.quantized_all_reduce_config.min_numel must be >= 1")
         return value
 
-    def _validate_preconditions(self, vllm_config: Any) -> None:
-        if not self.enable:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
+        if vllm_config is None or not self.enable:
             return
+        # SP replaces TP all-reduce. Resolve the fallback before hardware checks.
+        if _flashcomm1_requested(vllm_config) and vllm_config.parallel_config.use_sequence_parallel_moe:
+            logger.warning_once(
+                "additional_config.quantized_all_reduce_config is enabled together "
+                "with FlashComm1/SP. Sequence parallelism replaces TP all-reduce "
+                "with all-gather/reduce-scatter, so the int8 quantized all-reduce "
+                "would never be used. Disabling quantized_all_reduce_config."
+            )
+            object.__setattr__(self, "enable", False)
+            return
+
         # Imported lazily: the wrapper module imports torch_npu, which should not
         # be pulled in from the config factory at module import time.
         from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
@@ -590,24 +637,13 @@ class QuantizedAllReduceConfig:
             if tp_size != 1 and tp_size not in _SUPPORTED_WORLD_SIZES:
                 raise ValueError("MXFP8 AllToAll quantized all-reduce requires TP=2/4/8 (or TP=1 to bypass).")
 
-    def for_sequence_parallelism(self, *, sp_active: bool) -> QuantizedAllReduceConfig:
-        # SP replaces the TP all-reduce, so its quantized wrapper would never run.
-        if not (sp_active and self.enable):
-            return self
-        logger.warning_once(
-            "additional_config.quantized_all_reduce_config is enabled together "
-            "with FlashComm1/SP. Sequence parallelism replaces TP all-reduce "
-            "with all-gather/reduce-scatter, so the int8 quantized all-reduce "
-            "would never be used. Disabling quantized_all_reduce_config."
-        )
-        return dataclasses.replace(self, enable=False)
-
 
 @config
 class SharedEngramConfig:
     """Shared Engram owner and per-rank receive capacity."""
 
     model_config = ConfigDict(extra="forbid")
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     backend: Literal["a2", "a3", "a5"]
     endpoints: list[str]
     capacity: int = 65536
@@ -639,7 +675,7 @@ class SharedEngramConfig:
             return options
         return data
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
         if not self.endpoints:
             raise ValueError("shared Engram endpoints must not be empty")
         if len(set(self.endpoints)) != len(self.endpoints):
@@ -657,7 +693,8 @@ class SharedEngramConfig:
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:
             raise ValueError("shared Engram timeout_seconds must be positive")
 
-    def validate(self, vllm_config: VllmConfig) -> None:
+        if vllm_config is None:
+            return
         if self.backend in ("a2", "a5"):
             if getattr(vllm_config, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
@@ -701,19 +738,24 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
     values = dataclasses.asdict(upstream) if upstream is not None else {}
     engram = EngramConfig(**(values | options))
 
-    pool = None
-    if embedded is not None:
-        pool = TypeAdapter(EngramOffloadConfig).validate_python(embedded)
-    elif standalone is not None:
-        owner = TypeAdapter(dict[str, Any]).validate_python(standalone)
-        backend = get_ascend_device_type().name.lower()
-        if owner.setdefault("backend", backend) != backend:
-            raise ValueError("standalone_pool backend must match the detected device")
-        pool = TypeAdapter(SharedEngramConfig).validate_python(owner)
-
+    # The upstream hook needs the Engram settings before model validation.
+    # Keep the pool as data until the factory can see the resolved settings.
     resolved = {name: value for name, value in additional.items() if name != "engram_config"}
-    if pool is not None:
-        resolved["shared_engram"] = dataclasses.asdict(pool)
+    if embedded is not None:
+        pool = (
+            dataclasses.asdict(embedded)
+            if isinstance(embedded, EngramOffloadConfig)
+            else TypeAdapter(dict[str, Any]).validate_python(embedded)
+        )
+        if "backend" in pool:
+            raise ValueError("embedded_pool does not accept a standalone_pool backend")
+        resolved["shared_engram"] = pool
+    elif standalone is not None:
+        pool = TypeAdapter(dict[str, Any]).validate_python(standalone)
+        backend = get_ascend_device_type().name.lower()
+        if pool.setdefault("backend", backend) != backend:
+            raise ValueError("standalone_pool backend must match the detected device")
+        resolved["shared_engram"] = pool
     vllm_config.engram_config = engram
     vllm_config.additional_config = resolved
 
@@ -739,8 +781,8 @@ class AscendConfig:
     """Ascend settings parsed from vLLM's additional_config.
 
     Pydantic coerces input fields and rejects unknown keys. Each config checks
-    its own values in ``__post_init__``. The factory passes the upstream
-    config to ``derive_and_validate()`` for runtime checks and fallbacks
+    its own values in ``__post_init__``. The factory supplies the upstream config
+    as a keyword-only ``InitVar`` for runtime checks and fallbacks
     without storing it on the dataclass.
 
     Example: pass this dict via ``--additional-config '<json>'``. All keys
@@ -882,6 +924,8 @@ class AscendConfig:
 
     model_config = ConfigDict(extra="forbid")
 
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
+
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
@@ -955,7 +999,7 @@ class AscendConfig:
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
     npu_op_timeout_seconds: int = Field(default=60, ge=1)
 
-    # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
+    # ---- nested configs ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
@@ -995,7 +1039,51 @@ class AscendConfig:
     _sparse_li_c4_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_layer_filter_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
 
-    def __post_init__(self) -> None:
+    @model_validator(mode="before")
+    @classmethod
+    def _build_runtime_subconfigs(cls, data: Any) -> Any:
+        """Pass the upstream InitVar to each child before Pydantic parses nested inputs."""
+        raw = data.kwargs if isinstance(data, ArgsKwargs) else data
+        if not isinstance(raw, dict) or (vllm_config := raw.get("vllm_config")) is None:
+            return data
+
+        kwargs = dict(raw)
+        sched = kwargs.get("scheduler_config")
+        if not isinstance(sched, SchedulerConfig):
+            sched = SchedulerConfig.from_additional_config(kwargs)
+            kwargs["scheduler_config"] = sched
+        sparse = kwargs.get("sparse_kv_offload_config", {})
+        if isinstance(sparse, SparseKVOffloadConfig):
+            kwargs["sparse_kv_offload_config"] = dataclasses.replace(sparse, vllm_config=vllm_config)
+        else:
+            kwargs["sparse_kv_offload_config"] = SparseKVOffloadConfig.from_additional_config(vllm_config, sparse)
+        eplb = kwargs.get("eplb_config", {})
+        if isinstance(eplb, EplbConfig):
+            kwargs["eplb_config"] = dataclasses.replace(eplb, vllm_config=vllm_config)
+        else:
+            kwargs["eplb_config"] = EplbConfig.from_additional_config(eplb, vllm_config=vllm_config)
+
+        for key, config_type in (
+            ("ascend_compilation_config", AscendCompilationConfig),
+            ("quantized_all_reduce_config", QuantizedAllReduceConfig),
+            ("xlite_graph_config", XliteGraphConfig),
+        ):
+            kwargs[key] = _build_subconfig(config_type, kwargs.get(key, {}), vllm_config)
+        kwargs["finegrained_tp_config"] = _build_subconfig(
+            FinegrainedTPConfig,
+            kwargs.get("finegrained_tp_config", {}),
+            vllm_config,
+            recompute_scheduler_enable=sched.recompute_scheduler_enable,
+        )
+        shared = kwargs.get("shared_engram")
+        if shared is not None:
+            standalone = isinstance(shared, SharedEngramConfig) or (isinstance(shared, dict) and "backend" in shared)
+            pool_type = SharedEngramConfig if standalone else EngramOffloadConfig
+            kwargs["shared_engram"] = _build_subconfig(pool_type, shared, vllm_config)
+
+        return ArgsKwargs(data.args, kwargs) if isinstance(data, ArgsKwargs) else kwargs
+
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
@@ -1027,6 +1115,9 @@ class AscendConfig:
                 f"(MegaMoE + shared-expert fusion); got {self.enable_fused_mc2}"
             )
 
+        if vllm_config is not None:
+            self.derive_and_validate(vllm_config)
+
     # ---- derivations + cross-config downgrades/mutex ----
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         """Apply runtime-dependent settings in order, before publishing the config."""
@@ -1037,14 +1128,9 @@ class AscendConfig:
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         self._configure_engram(vc)
         self._validate_force_eplb(vc)
-        self.eplb_config.apply_parallel_config(vc.parallel_config, is_draft=is_draft_config_context())
         validate_mooncake_c8_kv_cache_quant(vc)
 
-        # Resolve SP before checking the effective all-reduce configuration.
         self._configure_parallelism(vc)
-        self.finegrained_tp_config.validate_scheduler(
-            vc, recompute_scheduler_enable=self.scheduler_config.recompute_scheduler_enable
-        )
         clear_megamoe_flags = self._configure_fused_moe(vc)
         self._validate_mlapo(vc)
         self._derive_pd_ratios(vc)
@@ -1070,15 +1156,11 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
-        self.ascend_compilation_config.apply_compilation_config(vc.compilation_config)
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
 
     def _configure_engram(self, vc: VllmConfig) -> None:
-        if self.shared_engram is not None:
-            self.shared_engram.validate(vc)
-
         # Upstream Engram can also run without a shared pool.
         engram_config = getattr(vc, "engram_config", None)
         if (
@@ -1128,10 +1210,7 @@ class AscendConfig:
             and vc.parallel_config.tensor_parallel_size > 1
         )
         # FlashComm remains the SP MoE switch on Ascend.
-        effective_flashcomm = validate_additional_config_bool(
-            (vc.additional_config or {}).get("enable_flashcomm1", False),
-            "additional_config.enable_flashcomm1",
-        ) or os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
+        effective_flashcomm = _flashcomm1_requested(vc)
 
         # Dense Qwen3.5-family sequence parallelism: the same FlashComm switch
         # also drives SP for dense checkpoints (no MoE to shard).
@@ -1155,10 +1234,6 @@ class AscendConfig:
                 "and an SP-capable model family: MoE with expert parallelism or the dense "
                 "Qwen3.5 family). Disabling."
             )
-
-        self.quantized_all_reduce_config = self.quantized_all_reduce_config.for_sequence_parallelism(
-            sp_active=effective_flashcomm and vc.parallel_config.use_sequence_parallel_moe
-        )
 
         # Sequence-parallel max_num_batched_tokens divisibility writeback
         if vc.parallel_config.prefill_context_parallel_size > 1 and enable_sp(vllm_config=vc):
@@ -1641,16 +1716,12 @@ class AscendConfig:
 
 @config
 class FinegrainedTPConfig:
-    """Configuration Object for ``additional_config["finegrained_tp_config"]``.
+    """Per-module tensor parallelism with deployment checks at construction."""
 
-    Migrated to ``@config`` (pydantic dataclass). Integer fields get lax coercion
-    ('2'→2). vllm_config-dependent preconditions (TP/eager/kv_consumer/is_moe/
-    data_parallel divisibility) are validated in ``_validate_preconditions()``,
-    a plain method invoked explicitly by ``init_ascend_config`` (Plan B:
-    business validation stays out of pydantic). ``vllm_config`` is no longer a
-    member field.
-    """
-
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
+    recompute_scheduler_enable: dataclasses.InitVar[SkipJsonSchema[bool | None]] = dataclasses.field(
+        default=None, kw_only=True
+    )
     oproj_tensor_parallel_size: int = 1
     lmhead_tensor_parallel_size: int = 1
     embedding_tensor_parallel_size: int = 1
@@ -1673,14 +1744,7 @@ class FinegrainedTPConfig:
             or (self.qkv_iproj_tensor_parallel_size > 1 and model_uses_kimi_kda(vllm_config.model_config))
         )
 
-    def validate_scheduler(self, vllm_config: VllmConfig, *, recompute_scheduler_enable: bool) -> None:
-        if self.requires_graph(vllm_config) and not recompute_scheduler_enable:
-            raise AssertionError(
-                "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
-                "to keep decode-node steps decode-shaped."
-            )
-
-    def __post_init__(self) -> None:
+    def __post_init__(self, vllm_config: VllmConfig | None, recompute_scheduler_enable: bool | None) -> None:
         size_fields = (
             "oproj_tensor_parallel_size",
             "lmhead_tensor_parallel_size",
@@ -1695,7 +1759,17 @@ class FinegrainedTPConfig:
             if value < 0:
                 raise ValueError(f"finegrained_tp_config.{field_name} must be non-negative, got {value}")
 
-    def _validate_preconditions(self, vllm_config: Any):
+        if vllm_config is None:
+            return
+        # Check the requested splits before capture-size fallback changes them.
+        if recompute_scheduler_enable is False and self.requires_graph(vllm_config):
+            raise AssertionError(
+                "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
+                "to keep decode-node steps decode-shaped."
+            )
+        self._validate_preconditions(vllm_config)
+
+    def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         # Local import to avoid a circular import during platform resolution.
         from vllm.config.compilation import CUDAGraphMode
 
@@ -1842,20 +1916,14 @@ class FinegrainedTPConfig:
 
 @config
 class XliteGraphConfig:
-    """Configuration Object for ``additional_config["xlite_graph_config"]``.
+    """Graph settings checked against speculation, pipeline parallelism and block size."""
 
-    Migrated to ``@config`` (pydantic dataclass). The vllm_config-dependent
-    preconditions (speculative decoding / pipeline parallelism / cache block
-    size) are validated in ``_validate_preconditions()``, a plain method
-    invoked explicitly by ``init_ascend_config`` (Plan B: business validation
-    stays out of pydantic). ``vllm_config`` is no longer a member field.
-    """
-
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     enabled: bool = False
     full_mode: bool = False
 
-    def _validate_preconditions(self, vllm_config: VllmConfig):
-        if not self.enabled:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
+        if vllm_config is None or not self.enabled:
             return
 
         if spec := vllm_config.speculative_config:
@@ -2050,6 +2118,7 @@ class SparseKVOffloadConfig:
     Configuration for the Sparse KV cache offloading.
     """
 
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     enabled: bool = False
     # -1 resolves to (1 + num_speculative_tokens) * 2048.
     topk_buffer_size: int = -1
@@ -2067,13 +2136,20 @@ class SparseKVOffloadConfig:
         """Use fused LIM + Copy-SFA unless the overlap operator is selected."""
         return self.enabled and not self.use_fused_overlap
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, vllm_config: VllmConfig | None) -> None:
         if self.topk_buffer_size != -1 and self.topk_buffer_size <= 0:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be -1 or positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
         if not 1 <= self.store_port_base <= 65535:
             raise ValueError("sparse_kv_offload_config.store_port_base must be a valid TCP port")
+        if vllm_config is None:
+            return
+        if self.topk_buffer_size == -1:
+            speculative = getattr(vllm_config, "speculative_config", None)
+            num_speculative_tokens = speculative.num_speculative_tokens if speculative is not None else 0
+            self.topk_buffer_size = (1 + num_speculative_tokens) * 2048
+        self._validate_preconditions(vllm_config)
 
     @classmethod
     def from_additional_config(cls, vllm_config: VllmConfig, user_config: Any) -> SparseKVOffloadConfig:
@@ -2081,13 +2157,7 @@ class SparseKVOffloadConfig:
             raise ValueError(
                 f"additional_config.sparse_kv_offload_config must be a dict, got {type(user_config).__name__}."
             )
-        config = cls(**user_config)  # type: ignore[call-arg]
-        if config.topk_buffer_size == -1:
-            speculative = getattr(vllm_config, "speculative_config", None)
-            num_speculative_tokens = speculative.num_speculative_tokens if speculative is not None else 0
-            config.topk_buffer_size = (1 + num_speculative_tokens) * 2048
-        config._validate_preconditions(vllm_config)
-        return config
+        return _build_subconfig(cls, user_config, vllm_config)
 
     def validate_cache_layout(self, *, uses_packed_sfa_main_cache: bool, is_hif8_c8_kv_quant: bool) -> None:
         if self.enabled and (uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
@@ -2140,9 +2210,6 @@ class SparseKVOffloadConfig:
 
 _ASCEND_CONFIG: AscendConfig | None = None
 # Identity key for the singleton cache: the vllm_config that initialized it.
-# Private module state (not a field on AscendConfig) — replaces the former
-# ``getattr(_ASCEND_CONFIG, "vllm_config", None) is vllm_config`` check, now
-# that vllm_config is no longer a member of AscendConfig.
 _INIT_VLLM_CONFIG: Any = None
 # Marks synchronous draft construction/loading for validation and config publication.
 # Nested scopes restore their caller's marker, including on failure.
@@ -2189,6 +2256,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         check_kv_extra_config(vllm_config)
 
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
+    if "vllm_config" in additional_config:
+        raise ValueError("vllm_config is a factory-only input and cannot be set in additional_config.")
     offload_options = additional_config.get("expert_offload_config")
     if "dspark_expert_pool" in additional_config or (
         isinstance(offload_options, dict) and "dspark_expert_pool" in offload_options
@@ -2239,18 +2308,12 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     ):
         return _ASCEND_CONFIG
 
-    # Pre-construct sub-configs that need precedence resolution or vllm_config.
+    # Resolve legacy keys and upstream-dependent defaults before construction.
     sched = SchedulerConfig.from_additional_config(additional_config)
-    sparse_kv = SparseKVOffloadConfig.from_additional_config(
-        vllm_config, additional_config.get("sparse_kv_offload_config", {})
-    )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
-    # Unsupported eplb_config keys are dropped from the typed config instead of
-    # being filtered in additional_config; extra="forbid" would reject them.
-    eplb_config = EplbConfig.from_additional_config(additional_config.get("eplb_config", {}))
 
     from vllm_ascend.observability.runtime_config import (
         ADDITIONAL_CONFIG_STRIP_KEYS as _RUNTIME_CONFIG_STRIP_KEYS,
@@ -2328,9 +2391,10 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         kwargs["enable_fused_mc2"] = 3
 
     new_config = AscendConfig(  # type: ignore[call-arg]
+        vllm_config=vllm_config,
         scheduler_config=sched,
-        sparse_kv_offload_config=sparse_kv,
-        eplb_config=eplb_config,
+        sparse_kv_offload_config=additional_config.get("sparse_kv_offload_config", {}),
+        eplb_config=additional_config.get("eplb_config", {}),
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
@@ -2338,13 +2402,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         runtime_config=runtime_boot.runtime_config,
         **kwargs,
     )
-    # Check runtime preconditions on the effective settings. For example,
-    # sequence parallelism may have already disabled quantized all-reduce.
-    new_config.derive_and_validate(vllm_config)
-    new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
+    # Apply process-wide RL settings only after all constructors succeed.
     new_config.rl_config.apply(new_config)
-    new_config.finegrained_tp_config._validate_preconditions(vllm_config)
-    new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
     if _is_ascend_config_initialized(new_config):

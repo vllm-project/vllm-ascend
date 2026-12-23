@@ -149,9 +149,7 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
 
-    kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
-    if kvpp_config.size > 1:
-        kvpp_config.validate(vllm_config)
+    KVPPConfig.from_vllm_config(vllm_config, check_compatibility=True)
 
     # A separate draft model shares the target model's CacheConfig and must use
     # its resolved cache layout. Model-free proposers may alias the target as

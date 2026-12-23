@@ -372,7 +372,6 @@ def test_model_constructor_rolls_back_pool_at_every_wrapper(filename, classname,
 )
 @pytest.mark.parametrize("sleep", [False, True])
 def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(load_format, strategy, sleep):
-    pool = EngramOffloadConfig(store_url="tcp://127.0.0.1:8500", world_size=2, contribute=True)
     vc = SimpleNamespace(
         engram_config=SimpleNamespace(cpu_offload=True),
         model_config=SimpleNamespace(enable_sleep_mode=sleep),
@@ -385,11 +384,12 @@ def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(load
             data_parallel_size=1,
         ),
     )
-    if sleep or (load_format != "dummy" and (load_format == "pt" or strategy == "eager")):
-        with pytest.raises(ValueError, match="sleep mode" if sleep else "lazy safetensors"):
-            pool.validate(vc)
-    else:
-        pool.validate(vc)
+    invalid = sleep or (load_format != "dummy" and (load_format == "pt" or strategy == "eager"))
+    expected = (
+        pytest.raises(ValueError, match="sleep mode" if sleep else "lazy safetensors") if invalid else nullcontext()
+    )
+    with expected:
+        EngramOffloadConfig(vllm_config=vc, store_url="tcp://127.0.0.1:8500", world_size=2, contribute=True)
 
 
 @pytest.mark.parametrize("backend", ["mp", "external_launcher"])
@@ -403,16 +403,17 @@ def test_memfabric_pool_counts_workers_once(monkeypatch, backend, pcp_size):
         prefill_context_parallel_size=pcp_size,
         distributed_executor_backend=backend,
     )
-    pool = EngramOffloadConfig(store_url="tcp://127.0.0.1:8500", world_size=8 * pcp_size, contribute=True)
     vc = SimpleNamespace(
         model_config=SimpleNamespace(enable_sleep_mode=False),
         load_config=SimpleNamespace(load_format="auto", safetensors_load_strategy="lazy"),
         parallel_config=parallel_config,
         engram_config=SimpleNamespace(cpu_offload=True),
     )
-    pool.validate(vc)
+    pool = EngramOffloadConfig(
+        vllm_config=vc, store_url="tcp://127.0.0.1:8500", world_size=8 * pcp_size, contribute=True
+    )
     with pytest.raises(ValueError, match="engine worker count exceeds the pool world size"):
-        replace(pool, world_size=pool.world_size - 1).validate(vc)
+        replace(pool, vllm_config=vc, world_size=pool.world_size - 1)
 
 
 def test_loader_finalization_uses_ascend_storage_lifecycle_without_upstream_peers():

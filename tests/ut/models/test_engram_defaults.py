@@ -272,16 +272,9 @@ def test_deep_ep_host_storage_probe(monkeypatch, mode, expected):
     assert deep_ep_host_storage_supported() is expected
 
 
-def test_shared_reader_rejects_immediate_shutdown(monkeypatch):
-    monkeypatch.setattr(
-        "vllm_ascend.ascend_config.get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
-    config = AscendConfig(
-        shared_engram=SharedEngramConfig(backend="a2", endpoints=["127.0.0.1:29500"]),
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
-    )
+def test_shared_reader_rejects_immediate_shutdown():
     with pytest.raises(ValueError, match="shutdown-timeout"):
-        config.derive_and_validate(SimpleNamespace(shutdown_timeout=0))
+        SharedEngramConfig(vllm_config=SimpleNamespace(shutdown_timeout=0), backend="a2", endpoints=["127.0.0.1:29500"])
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -346,6 +339,7 @@ def test_unified_engram_is_resolved_before_upstream_defaults(cpu_offload):
     [
         ({"unknown": True}, "unexpected_keyword_argument"),
         ({"embedded_pool": {}}, "Field required"),
+        ({"embedded_pool": {"backend": "a3", "endpoints": ["owner:123"]}}, "backend"),
         ({"standalone_pool": {"endpoints": []}}, "must not be empty"),
         ({"standalone_pool": {"endpoints": ["owner:0"]}}, "host:port"),
         ({"standalone_pool": {"endpoints": ["owner:1"], "timeout_seconds": 0}}, "must be positive"),
@@ -355,6 +349,7 @@ def test_unified_engram_rejects_invalid_inputs(options, message):
     vc = SimpleNamespace(additional_config={"engram_config": options}, engram_config=None)
     with pytest.raises(ValueError, match=message):
         normalize_engram_config(vc)
+        AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **vc.additional_config)
 
 
 @pytest.mark.parametrize("override", [False, True])
