@@ -372,12 +372,15 @@ jobs:
     # Shift-left CodeQL scanning in parallel with pre-commit (PR #26298).
     # Language detection runs inside prepare (0 extra codeql-detect job);
     # docs-only PRs skip this job entirely.
+    # Keep codeql-action's diff-informed analysis enabled so the PR scan only
+    # reports alerts on changed lines and can use overlay incremental analysis.
+    # codeql_gate.py still diffs the SARIF against open alerts on the base ref,
+    # so pre-existing findings in the repository do not block the PR.
     name: codeql (${{ matrix.language }})
     permissions:
       contents: read
       security-events: read
     env:
-      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
       # Must match ARG CODEQL_BUNDLE_VERSION in Dockerfile.codeql.
       CODEQL_BUNDLE_VERSION: "2.27.7"
     needs: [prepare]
