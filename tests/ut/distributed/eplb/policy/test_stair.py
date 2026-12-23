@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
-
 from vllm_ascend.ascend_config import StairConfig
+
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.stair import (
     PlacementImbalance,
@@ -1260,8 +1260,9 @@ def _ref_placement_counts(rank_expert_ids, num_experts):
     return counts
 
 
-def _ref_validate_plan(current_rank_expert_ids, plan, num_experts, rank_node_ids,
-                       rank_transfer_limit, cross_node_transfer_limit):
+def _ref_validate_plan(
+    current_rank_expert_ids, plan, num_experts, rank_node_ids, rank_transfer_limit, cross_node_transfer_limit
+):
     # Minimal reference: only the per-layer/per-slot transfer-counting loop.
     # Structural validation is guaranteed by the input generator and validate_plan's
     # own pre-loop block, so the reference does not repeat those checks.
@@ -1320,18 +1321,21 @@ class TestStairValidatePlan(unittest.TestCase):
         cur = np.broadcast_to(np.arange(E).reshape(R, S), (L, R, S)).copy()
         sr = np.broadcast_to(np.arange(R)[None, :, None], (L, R, S)).copy()
         ss = np.broadcast_to(np.arange(S)[None, None, :], (L, R, S)).copy()
-        plan = StairPlan(rank_expert_ids=cur.copy(), source_rank_ids=sr, source_slot_ids=ss,
-                         predicted_mean_ratios=np.full(L, np.nan))
+        plan = StairPlan(
+            rank_expert_ids=cur.copy(), source_rank_ids=sr, source_slot_ids=ss, predicted_mean_ratios=np.full(L, np.nan)
+        )
         return cur, plan, E
 
     @staticmethod
     def _swap(plan, L, R, S, r1=0, r2=1, s1=0, s2=0):
-        for l in range(L):
-            plan.rank_expert_ids[l, r1, s1], plan.rank_expert_ids[l, r2, s2] = (
-                plan.rank_expert_ids[l, r2, s2], plan.rank_expert_ids[l, r1, s1])
-            plan.source_rank_ids[l, r1, s1], plan.source_slot_ids[l, r1, s1] = r2, s2
-            plan.source_rank_ids[l, r2, s2], plan.source_slot_ids[l, r2, s2] = r1, s1
-            plan.predicted_mean_ratios[l] = 1.5
+        for layer in range(L):
+            plan.rank_expert_ids[layer, r1, s1], plan.rank_expert_ids[layer, r2, s2] = (
+                plan.rank_expert_ids[layer, r2, s2],
+                plan.rank_expert_ids[layer, r1, s1],
+            )
+            plan.source_rank_ids[layer, r1, s1], plan.source_slot_ids[layer, r1, s1] = r2, s2
+            plan.source_rank_ids[layer, r2, s2], plan.source_slot_ids[layer, r2, s2] = r1, s1
+            plan.predicted_mean_ratios[layer] = 1.5
         return plan
 
     def _call(self, cur, plan, E, nodes, rtl=-1, cntl=-1):
@@ -1339,8 +1343,7 @@ class TestStairValidatePlan(unittest.TestCase):
 
     def test_valid_identity_and_swap_across_topologies(self):
         for L, R, S in [(1, 2, 2), (2, 4, 3), (3, 6, 5)]:
-            for nodes in [np.arange(R) // max(1, R // 2), np.arange(R) * 3 + 5,
-                          np.array([2, 2, 4, 4, 7, 7][:R])]:
+            for nodes in [np.arange(R) // max(1, R // 2), np.arange(R) * 3 + 5, np.array([2, 2, 4, 4, 7, 7][:R])]:
                 with self.subTest(L=L, R=R, S=S, nodes=np.asarray(nodes[:R]).tolist()):
                     cur, plan, E = self._identity(L, R, S)
                     self._call(cur, plan, E, nodes[:R])
@@ -1361,6 +1364,7 @@ class TestStairValidatePlan(unittest.TestCase):
 
     def test_matches_reference_loop_on_random_plans(self):
         import random as _random
+
         py = _random.Random(7)
 
         def rand_placement(R, S, E):
@@ -1378,31 +1382,31 @@ class TestStairValidatePlan(unittest.TestCase):
             return np.array(slots, dtype=np.int64)
 
         for it in range(500):
-            R = py.randint(2, 5); S = py.randint(2, 5)
+            R = py.randint(2, 5)
+            S = py.randint(2, 5)
             E = py.randint(max(R, S), R * S)
             L = py.randint(1, 3)
             cur = np.broadcast_to(rand_placement(R, S, E), (L, R, S)).copy()
             target, sr = cur.copy(), np.broadcast_to(np.arange(R)[None, :, None], (L, R, S)).copy()
             ss = np.broadcast_to(np.arange(S)[None, None, :], (L, R, S)).copy()
             ra = np.full(L, np.nan)
-            for l in range(L):
+            for layer in range(L):
                 for _ in range(py.randint(0, 3)):
                     k = py.randrange(4)
                     if k == 0:
                         r1, r2, s1, s2 = py.randrange(R), py.randrange(R), py.randrange(S), py.randrange(S)
-                        target[l, r1, s1], target[l, r2, s2] = target[l, r2, s2], target[l, r1, s1]
-                        sr[l, r1, s1], ss[l, r1, s1], sr[l, r2, s2], ss[l, r2, s2] = r2, s2, r1, s1
-                        ra[l] = 1.5
+                        target[layer, r1, s1], target[layer, r2, s2] = target[layer, r2, s2], target[layer, r1, s1]
+                        sr[layer, r1, s1], ss[layer, r1, s1], sr[layer, r2, s2], ss[layer, r2, s2] = r2, s2, r1, s1
+                        ra[layer] = 1.5
                     elif k == 1:
-                        target[l, py.randrange(R), py.randrange(S)] = py.randrange(E + 1)
+                        target[layer, py.randrange(R), py.randrange(S)] = py.randrange(E + 1)
                     elif k == 2:
-                        sr[l, py.randrange(R), py.randrange(S)] = py.randrange(R + 1)
+                        sr[layer, py.randrange(R), py.randrange(S)] = py.randrange(R + 1)
                     else:
-                        ss[l, py.randrange(R), py.randrange(S)] = py.randrange(S + 1)
+                        ss[layer, py.randrange(R), py.randrange(S)] = py.randrange(S + 1)
                 if py.random() < 0.3:
-                    ra[l] = py.choice([np.nan, 0.5, 1.0, 2.0])
-            plan = StairPlan(rank_expert_ids=target, source_rank_ids=sr, source_slot_ids=ss,
-                             predicted_mean_ratios=ra)
+                    ra[layer] = py.choice([np.nan, 0.5, 1.0, 2.0])
+            plan = StairPlan(rank_expert_ids=target, source_rank_ids=sr, source_slot_ids=ss, predicted_mean_ratios=ra)
             nodes = np.array([py.choice([0, 1, 2, 4, 7]) for _ in range(R)], dtype=np.int64)
             rtl, cntl = py.choice([-1, 1, 2]), py.choice([-1, 1, 2])
             a, b = "OK", "OK"
@@ -1420,8 +1424,10 @@ class TestStairValidatePlan(unittest.TestCase):
         cur, plan, E = self._identity(1, 2, 2)
         for dtype in (np.int16, np.int32, np.uint8, np.uint64):
             with self.subTest(dtype=dtype):
-                p = StairPlan(rank_expert_ids=plan.rank_expert_ids.astype(dtype),
-                              source_rank_ids=plan.source_rank_ids.astype(dtype),
-                              source_slot_ids=plan.source_slot_ids.astype(dtype),
-                              predicted_mean_ratios=plan.predicted_mean_ratios)
+                p = StairPlan(
+                    rank_expert_ids=plan.rank_expert_ids.astype(dtype),
+                    source_rank_ids=plan.source_rank_ids.astype(dtype),
+                    source_slot_ids=plan.source_slot_ids.astype(dtype),
+                    predicted_mean_ratios=plan.predicted_mean_ratios,
+                )
                 StairEplbPolicy.validate_plan(cur.astype(dtype), p, E, np.array([0, 1]), -1, -1)

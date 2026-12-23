@@ -19,10 +19,10 @@ import numpy.typing as npt
 import torch
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
-
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
+
+from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
 _PLANNER_THREAD_ENV = {
@@ -1765,9 +1765,15 @@ class StairEplbPolicy(AbstractEplbPolicy):
         moved_src = source_ranks[is_moved].astype(np.int64)
         moved_dst = dst_ranks[is_moved].astype(np.int64)
 
-        outgoing = np.bincount(moved_layer * num_ranks + moved_src, minlength=num_layers * num_ranks).reshape(num_layers, num_ranks)
-        incoming = np.bincount(moved_layer * num_ranks + moved_dst, minlength=num_layers * num_ranks).reshape(num_layers, num_ranks)
-        if rank_transfer_limit != -1 and (np.any(outgoing > rank_transfer_limit) or np.any(incoming > rank_transfer_limit)):
+        outgoing = np.bincount(moved_layer * num_ranks + moved_src, minlength=num_layers * num_ranks).reshape(
+            num_layers, num_ranks
+        )
+        incoming = np.bincount(moved_layer * num_ranks + moved_dst, minlength=num_layers * num_ranks).reshape(
+            num_layers, num_ranks
+        )
+        if rank_transfer_limit != -1 and (
+            np.any(outgoing > rank_transfer_limit) or np.any(incoming > rank_transfer_limit)
+        ):
             raise ValueError("STAIR plan exceeds a per-rank transfer limit")
 
         unique_nodes, compact_node_ids = np.unique(node_ids, return_inverse=True)
