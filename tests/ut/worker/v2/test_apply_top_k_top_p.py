@@ -83,15 +83,23 @@ def test_topk_topp_custom_mask_value_top_p_masks_input_neginf(monkeypatch):
     assert out.tolist() == [[4.0, -100.0, -100.0, -100.0]]
 
 
-def test_topk_topp_default_mask_value_forwards_to_npu_operator(monkeypatch):
+@pytest.mark.parametrize("k_dtype", [torch.int32, torch.int64])
+def test_topk_topp_default_mask_value_forwards_to_npu_operator(monkeypatch, k_dtype):
     monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", True)
     fake_op = MagicMock(return_value=torch.zeros(1, 4))
     monkeypatch.setattr(topk_topp_impl_module.torch_npu, "npu_top_k_top_p", fake_op)
     logits = torch.zeros(1, 4)
-    k = torch.tensor([2], dtype=torch.int32)
+    k = torch.tensor([2], dtype=k_dtype)
     impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
     out = impl(logits, k, None, has_topp_only_rows=False)
-    fake_op.assert_called_once_with(logits, k=k, p=None)
+    forwarded_k = fake_op.call_args.kwargs["k"]
+    assert forwarded_k.dtype == torch.int32
+    assert forwarded_k.tolist() == [2]
+    if k_dtype == torch.int32:
+        assert forwarded_k is k
+    else:
+        assert forwarded_k is not k
+    fake_op.assert_called_once_with(logits, k=forwarded_k, p=None)
     assert out is fake_op.return_value
     # The pre-existing no-masking early exit still bypasses the operator.
     same = impl(logits, None, None)
