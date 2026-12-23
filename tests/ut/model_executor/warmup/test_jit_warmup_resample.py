@@ -14,9 +14,10 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTens
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-from tests.ut.model_executor.warmup.helpers import make_registry
+from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
+kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 resample_ops = importlib.import_module("vllm_ascend.ops.triton.spec_decode.resample")
 
 
@@ -134,7 +135,11 @@ class TestResampleWarmup(unittest.TestCase):
                         runner.speculator = speculator
                     else:
                         runner.speculator = None
-                    runner._register_resample_warmup()
+                    # Registration outside an active window is a no-op.
+                    resample_ops.register_resample_warmup(runner)
+                    self.assertEqual(len(runner.jit_warmup_registry), 0)
+                    with runner.jit_warmup_registry.activate():
+                        resample_ops.register_resample_warmup(runner)
                     registry = runner.jit_warmup_registry
                     self.assertEqual(len(registry), 1)
                     owner = resample_ops._RESAMPLE_KERNEL
@@ -151,5 +156,38 @@ class TestResampleWarmup(unittest.TestCase):
             with self.subTest(sampler=sampler):
                 runner.jit_warmup_registry = make_registry()
                 runner.rejection_sampler = sampler
-                runner._register_resample_warmup()
+                with runner.jit_warmup_registry.activate():
+                    resample_ops.register_resample_warmup(runner)
                 self.assertEqual(len(runner.jit_warmup_registry), 0)
+        bare_runner = NPUModelRunner.__new__(NPUModelRunner)
+        bare_registry = make_registry()
+        with bare_registry.activate():
+            resample_ops.register_resample_warmup(bare_runner)
+        self.assertEqual(len(bare_registry), 0)
+
+    def test_kernel_warmup_registers_resample_respecting_enable_flag(self):
+        owner = resample_ops._RESAMPLE_KERNEL
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config = make_mock_vllm_config(enable_jit_warmup=enabled)
+                registry = make_registry(config)
+                rejection_sampler = MagicMock(spec=RejectionSampler)
+                rejection_sampler.use_block_verification = False
+                runner = SimpleNamespace(
+                    vllm_config=config,
+                    jit_warmup_registry=registry,
+                    vocab_size=4133,
+                    dtype=torch.bfloat16,
+                    input_buffers=SimpleNamespace(input_ids=torch.empty(0, dtype=torch.int32)),
+                    rejection_sampler=rejection_sampler,
+                    speculator=None,
+                )
+                worker = SimpleNamespace(vllm_config=config, model_runner=runner)
+                with (
+                    patch.object(kw, "HAS_TRITON", True),
+                    patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
+                    patch.object(registry, "warmup") as compile_kernels,
+                ):
+                    kw.kernel_warmup(worker)
+                self.assertEqual(compile_kernels.call_count, int(enabled))
+                self.assertEqual(owner in registry._registrations, enabled)
