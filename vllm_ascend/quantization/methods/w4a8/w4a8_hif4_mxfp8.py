@@ -131,13 +131,10 @@ class AscendW4A8HIF4MXFP8DynamicLinearMethod(AscendLinearScheme):
     def __init__(self):
         ensure_w4a8_hif4_mxfp8_linear_available("W4A8_HIF4_MXFP8 linear quantization")
         vllm_config = get_current_vllm_config()
-        desc = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = int(desc.get("group_size", WEIGHT_GROUP_SIZE))
-        if self.group_size != WEIGHT_GROUP_SIZE:
-            raise NotImplementedError(
-                "W4A8_HIF4_MXFP8 expects 'group_size' to be the HiFloat4 weight block "
-                f"({WEIGHT_GROUP_SIZE}), got {self.group_size}."
-            )
+        # HiFloat4 quantizes weights in a fixed 64-element block regardless of
+        # the checkpoint-wide "group_size": mixed checkpoints (combining MXFP8
+        # and HiFloat4) carry the MXFP value (32) there.
+        self.group_size = WEIGHT_GROUP_SIZE
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -302,13 +299,9 @@ class AscendW4A8HIF4MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     def __init__(self):
         ensure_w4a8_hif4_mxfp8_moe_available("W4A8_HIF4_MXFP8 MoE quantization")
         vllm_config = get_current_vllm_config()
-        desc = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = int(desc.get("group_size", WEIGHT_GROUP_SIZE))
-        if self.group_size != WEIGHT_GROUP_SIZE:
-            raise NotImplementedError(
-                "W4A8_HIF4_MXFP8 MoE expects 'group_size' to be the HiFloat4 weight "
-                f"block ({WEIGHT_GROUP_SIZE}), got {self.group_size}."
-            )
+        # Same as the linear scheme: HiFloat4 always uses a 64-element weight
+        # block, while the checkpoint-wide group_size may describe an MXFP part.
+        self.group_size = WEIGHT_GROUP_SIZE
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     @staticmethod

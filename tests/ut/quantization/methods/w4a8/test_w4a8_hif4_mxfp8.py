@@ -169,13 +169,15 @@ class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
     @patch(f"{MODULE}.get_dynamic_mx_quant_scale_alg", return_value=0)
     @patch(f"{MODULE}.ensure_w4a8_hif4_mxfp8_linear_available")
     @patch(f"{MODULE}.get_current_vllm_config")
-    def test_init_rejects_non_64_group_size(self, mock_vllm, mock_ensure, _mock_scale_alg):
-        # HiFloat4 packs 64 codes per 32-byte fractal block, so any other weight
-        # group size must be rejected before the operator rejects it.
+    def test_init_pins_group_size_to_64_for_mixed_checkpoint(self, mock_vllm, mock_ensure, _mock_scale_alg):
+        # Mixed checkpoints (e.g. MXFP8 + HiFloat4) carry the MXFP block size
+        # (32) in the top-level group_size; HiFloat4 weights always use 64.
         mock_vllm.return_value = create_mock_vllm_config(quant_description={"group_size": 32})
         mock_ensure.return_value = None
-        with self.assertRaises(NotImplementedError):
-            AscendW4A8HIF4MXFP8DynamicLinearMethod()
+        scheme = AscendW4A8HIF4MXFP8DynamicLinearMethod()
+        self.assertEqual(scheme.group_size, GROUP_SIZE)
+        scale_param = scheme.get_pergroup_param(256, 128, torch.bfloat16)
+        self.assertEqual(scale_param["weight_scale"].shape, (128, 256 // GROUP_SIZE))
 
     @patch(f"{MODULE}.get_dynamic_mx_quant_scale_alg", return_value=0)
     @patch(f"{MODULE}.ensure_w4a8_hif4_mxfp8_linear_available")
@@ -437,11 +439,16 @@ class TestAscendW4A8HIF4MXFP8MoEMethod(TestBase):
     @patch(f"{MODULE}.get_dynamic_mx_quant_scale_alg", return_value=0)
     @patch(f"{MODULE}.ensure_w4a8_hif4_mxfp8_moe_available")
     @patch(f"{MODULE}.get_current_vllm_config")
-    def test_init_rejects_non_64_group_size(self, mock_vllm, mock_ensure, _mock_scale_alg):
+    def test_init_pins_group_size_to_64_for_mixed_checkpoint(self, mock_vllm, mock_ensure, _mock_scale_alg):
+        # Mixed checkpoints (e.g. MXFP8 + HiFloat4) carry the MXFP block size
+        # (32) in the top-level group_size; HiFloat4 weights always use 64.
         mock_vllm.return_value = create_mock_vllm_config(quant_description={"group_size": 32})
         mock_ensure.return_value = None
-        with self.assertRaises(NotImplementedError):
-            AscendW4A8HIF4MXFP8DynamicFusedMoEMethod()
+        scheme = AscendW4A8HIF4MXFP8DynamicFusedMoEMethod()
+        self.assertEqual(scheme.group_size, GROUP_SIZE)
+        scale_params = scheme.get_dynamic_quant_param(NUM_EXPERTS, INTER, HIDDEN, torch.bfloat16)
+        self.assertEqual(tuple(scale_params["w13_weight_scale"].shape), (NUM_EXPERTS, 2 * INTER, HIDDEN // GROUP_SIZE))
+        self.assertEqual(tuple(scale_params["w2_weight_scale"].shape), (NUM_EXPERTS, HIDDEN, INTER // GROUP_SIZE))
 
     def test_get_weight_packs_two_codes_per_byte(self):
         result = self.scheme.get_weight(NUM_EXPERTS, INTER, HIDDEN, torch.bfloat16)
