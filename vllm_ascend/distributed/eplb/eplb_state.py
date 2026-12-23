@@ -119,8 +119,7 @@ def _reduce_scatter_layer_shards(
         ]
     rank = device_group.rank()
     total_chunk_size = sum(
-        shard_capacity * num_samples * num_experts
-        for _, shard_capacity, num_samples, num_experts in layouts
+        shard_capacity * num_samples * num_experts for _, shard_capacity, num_samples, num_experts in layouts
     )
     first = stats[0].values
     # One preallocated send buffer: destination rank ``r`` gets the layers
@@ -137,9 +136,7 @@ def _reduce_scatter_layer_shards(
             # Copy all complete shards in one permuted block copy.
             full_layers = full_shards * world_size
             blocks[:, :full_shards].copy_(
-                value[:, :full_layers]
-                .reshape(num_samples, full_shards, world_size, num_experts)
-                .permute(2, 1, 0, 3)
+                value[:, :full_layers].reshape(num_samples, full_shards, world_size, num_experts).permute(2, 1, 0, 3)
             )
         if remainder:
             # The final partial shard is one more copy; only its padding is
