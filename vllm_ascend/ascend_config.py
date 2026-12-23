@@ -1763,16 +1763,14 @@ class FinegrainedTPConfig:
                 "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
                 "to keep decode-node steps decode-shaped."
             )
-        self._validate_preconditions(vllm_config)
 
-    def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
-        # Local import to avoid a circular import during platform resolution.
+        # Local imports avoid a circular import during platform resolution.
         from vllm.config.compilation import CUDAGraphMode
+
+        from vllm_ascend.utils import model_uses_kimi_kda
 
         vc = vllm_config
         enabled_configs = []
-        from vllm_ascend.utils import model_uses_kimi_kda
-
         if self.gproj_tensor_parallel_size > 1 and getattr(vc.model_config.hf_config, "model_type", None) != "kimi_k31":
             raise ValueError("gproj_tensor_parallel_size > 1 is supported only on Kimi K3.1 Pro.")
 
@@ -1882,15 +1880,9 @@ class FinegrainedTPConfig:
             enabled_configs.append(f"lmhead_tensor_parallel_size={self.lmhead_tensor_parallel_size}")
         if self.embedding_tensor_parallel_size > 1:
             enabled_configs.append(f"embedding_tensor_parallel_size={self.embedding_tensor_parallel_size}")
-        module_tp_sizes = [
-            self.oproj_tensor_parallel_size,
-            self.lmhead_tensor_parallel_size,
-            self.embedding_tensor_parallel_size,
-            self.mlp_tensor_parallel_size,
-            self.shared_expert_tensor_parallel_size,
-            self.qkv_iproj_tensor_parallel_size,
-            self.gproj_tensor_parallel_size,
-        ]
+
+        # Pipeline and data parallelism must use the effective sizes after graph fallback.
+        module_tp_sizes = [getattr(self, name) for name in size_fields]
         if any(size > 1 for size in module_tp_sizes) and vc.parallel_config.pipeline_parallel_size > 1:
             raise ValueError(
                 "finegrained_tp_config is not supported with pipeline_parallel_size > 1. "
@@ -2145,24 +2137,7 @@ class SparseKVOffloadConfig:
             speculative = getattr(vllm_config, "speculative_config", None)
             num_speculative_tokens = speculative.num_speculative_tokens if speculative is not None else 0
             self.topk_buffer_size = (1 + num_speculative_tokens) * 2048
-        self._validate_preconditions(vllm_config)
 
-    @classmethod
-    def from_additional_config(cls, vllm_config: VllmConfig, user_config: Any) -> SparseKVOffloadConfig:
-        if not isinstance(user_config, dict):
-            raise ValueError(
-                f"additional_config.sparse_kv_offload_config must be a dict, got {type(user_config).__name__}."
-            )
-        return _build_subconfig(cls, user_config, vllm_config)
-
-    def validate_cache_layout(self, *, uses_packed_sfa_main_cache: bool, is_hif8_c8_kv_quant: bool) -> None:
-        if self.enabled and (uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
-            raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
-                "Sparse LI C8 is supported because the indexer cache remains device-resident."
-            )
-
-    def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         if not self.enabled:
             return
 
@@ -2201,6 +2176,21 @@ class SparseKVOffloadConfig:
             raise ValueError(
                 "sparse_kv_offload_config.topk_buffer_size must be >= topk, "
                 f"got topk_buffer_size={self.topk_buffer_size}, topk={self.topk}"
+            )
+
+    @classmethod
+    def from_additional_config(cls, vllm_config: VllmConfig, user_config: Any) -> SparseKVOffloadConfig:
+        if not isinstance(user_config, dict):
+            raise ValueError(
+                f"additional_config.sparse_kv_offload_config must be a dict, got {type(user_config).__name__}."
+            )
+        return _build_subconfig(cls, user_config, vllm_config)
+
+    def validate_cache_layout(self, *, uses_packed_sfa_main_cache: bool, is_hif8_c8_kv_quant: bool) -> None:
+        if self.enabled and (uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
+            raise NotImplementedError(
+                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
 
 

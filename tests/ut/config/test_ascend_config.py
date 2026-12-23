@@ -280,7 +280,7 @@ class TestAscendConfig(TestBase):
                     "scheduler_config": {"recompute_scheduler_enable": False},
                 }
                 if otp_size > 1 or mlp_size > 1:
-                    with self.assertRaisesRegex((AssertionError, ValueError), "recompute_scheduler_enable=true"):
+                    with self.assertRaisesRegex(ValidationError, "recompute_scheduler_enable=true"):
                         init_ascend_config(config)
                 else:
                     result = init_ascend_config(config)
@@ -1215,20 +1215,19 @@ class TestSparseKVOffloadConfig(TestBase):
                     self.subTest(keep_device_kv_cache=keep_device_kv_cache, use_fused_overlap=use_fused_overlap),
                     self.assertRaisesRegex(ValueError, "not supported on 950PR&950DT Products"),
                 ):
-                    SparseKVOffloadConfig.from_additional_config(
-                        SimpleNamespace(speculative_config=None),
-                        {
-                            "enabled": True,
-                            "keep_device_kv_cache": keep_device_kv_cache,
-                            "use_fused_overlap": use_fused_overlap,
-                        },
+                    SparseKVOffloadConfig(
+                        vllm_config=SimpleNamespace(speculative_config=None),
+                        enabled=True,
+                        keep_device_kv_cache=keep_device_kv_cache,
+                        use_fused_overlap=use_fused_overlap,
                     )
         mock_is_950.assert_called()
 
     @patch("vllm_ascend.ascend_config.is_950", return_value=True)
     def test_a5_allows_sparse_offload_disabled(self, mock_is_950):
-        config = SparseKVOffloadConfig.from_additional_config(SimpleNamespace(speculative_config=None), {})
+        config = SparseKVOffloadConfig(vllm_config=SimpleNamespace(speculative_config=None))
         self.assertFalse(config.enabled)
+        self.assertEqual(config.topk_buffer_size, 2048)
         mock_is_950.assert_not_called()
 
     def test_preempt_offload_is_mutually_exclusive(self):
@@ -1635,25 +1634,23 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             "mlp_tensor_parallel_size",
         ):
             with self.subTest(field_name=field_name):
-                config = FinegrainedTPConfig(**{field_name: 2})
-                with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
-                    config._validate_preconditions(self._oproj_tp_vllm_config(pipeline_parallel_size=2))
+                vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2)
+                with self.assertRaisesRegex(ValidationError, "not supported with pipeline_parallel_size > 1"):
+                    FinegrainedTPConfig(vllm_config=vc, **{field_name: 2})
 
     def test_finegrained_tp_allows_pipeline_parallelism_when_disabled(self):
         vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2)
-        FinegrainedTPConfig()._validate_preconditions(vc)
-        FinegrainedTPConfig(embedding_tensor_parallel_size=0, lmhead_tensor_parallel_size=0)._validate_preconditions(vc)
+        FinegrainedTPConfig(vllm_config=vc)
+        FinegrainedTPConfig(vllm_config=vc, embedding_tensor_parallel_size=0, lmhead_tensor_parallel_size=0)
 
     def test_finegrained_tp_pipeline_check_uses_effective_sizes(self):
         vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2, max_cudagraph_capture_size=128)
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=2)
-        config._validate_preconditions(vc)
+        config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=2)
         self.assertEqual(config.oproj_tensor_parallel_size, 1)
         self.assertEqual(config.mlp_tensor_parallel_size, 1)
 
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, embedding_tensor_parallel_size=2)
-        with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
-            config._validate_preconditions(vc)
+        with self.assertRaisesRegex(ValidationError, "not supported with pipeline_parallel_size > 1"):
+            FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2, embedding_tensor_parallel_size=2)
 
     def _oproj_tp_vllm_config(
         self,
@@ -1688,11 +1685,11 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         )
 
     def test_oproj_tp_requires_graph_mode(self):
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
+        vc = self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE)
         # VllmConfig.__post_init__ normalizes enforce_eager into NONE, so this
         # single check covers both spellings of "no graph mode".
-        with self.assertRaisesRegex(AssertionError, "only supported in graph mode"):
-            config._validate_preconditions(self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE))
+        with self.assertRaisesRegex(ValidationError, "only supported in graph mode"):
+            FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2)
 
     def test_qkv_iproj_tp_preconditions(self):
         def deployment():
@@ -1703,30 +1700,29 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             return vc
 
         for size in (2, 4, 8):
-            config = FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=size)
-            config._validate_preconditions(deployment())
+            config = FinegrainedTPConfig(vllm_config=deployment(), qkv_iproj_tensor_parallel_size=size)
             self.assertEqual(config.qkv_iproj_tensor_parallel_size, size)
         for field in ("tensor_parallel_size", "prefill_context_parallel_size", "pipeline_parallel_size"):
             vc = deployment()
             setattr(vc.parallel_config, field, 2)
             with self.assertRaisesRegex(ValueError, "TP=1, PCP=1 and PP=1"):
-                FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)._validate_preconditions(vc)
+                FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
         vc = deployment()
         vc.kv_transfer_config.is_kv_consumer = False
         with self.assertRaisesRegex(ValueError, "PD decode node"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)._validate_preconditions(vc)
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
         vc = deployment()
         vc.model_config.hf_text_config.model_type = "other"
         with self.assertRaisesRegex(ValueError, "supports GLM-5.3-Flash and Kimi-K3.1 only"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)._validate_preconditions(vc)
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
         for size in (0, 1):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=size)._validate_preconditions(vc)
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=size)
         with self.assertRaisesRegex(ValueError, "divide the KDA head count"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=3)._validate_preconditions(deployment())
+            FinegrainedTPConfig(vllm_config=deployment(), qkv_iproj_tensor_parallel_size=3)
         vc = deployment()
         vc.parallel_config.data_parallel_size = 6
-        with self.assertRaisesRegex(AssertionError, "divide by data_parallel_size"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=4)._validate_preconditions(vc)
+        with self.assertRaisesRegex(ValidationError, "divide by data_parallel_size"):
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=4)
         with self.assertRaisesRegex(ValueError, "qkv_iproj_tensor_parallel_size must be non-negative"):
             FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=-1)
 
@@ -1736,50 +1732,41 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             with self.subTest(model_type=model_type):
                 vc.model_config.hf_config = SimpleNamespace(model_type=model_type)
                 with self.assertRaisesRegex(ValueError, "supported only on Kimi K3.1 Pro"):
-                    FinegrainedTPConfig(gproj_tensor_parallel_size=2)._validate_preconditions(vc)
+                    FinegrainedTPConfig(vllm_config=vc, gproj_tensor_parallel_size=2)
                 for size in (0, 1):
-                    FinegrainedTPConfig(gproj_tensor_parallel_size=size)._validate_preconditions(vc)
+                    FinegrainedTPConfig(vllm_config=vc, gproj_tensor_parallel_size=size)
 
     def test_oproj_tp_rejects_pcp(self):
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        with self.assertRaisesRegex(AssertionError, "not supported with prefill_context_parallel_size"):
-            config._validate_preconditions(self._oproj_tp_vllm_config(prefill_context_parallel_size=2))
+        vc = self._oproj_tp_vllm_config(prefill_context_parallel_size=2)
+        with self.assertRaisesRegex(ValidationError, "not supported with prefill_context_parallel_size"):
+            FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2)
 
     def test_oproj_tp_size_one_skips_the_checks(self):
-        # Size 1 requests no split: no exchange groups to align, so the preconditions do not apply.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=1)
-        config._validate_preconditions(self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE))
+        vc = self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE)
+        config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=1)
         self.assertEqual(config.oproj_tensor_parallel_size, 1)
 
     def test_oproj_tp_capture_bound_check(self):
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        config._validate_preconditions(self._oproj_tp_vllm_config())
-        # max_num_batched_tokens can cap the step below the capture bound.
-        config._validate_preconditions(self._oproj_tp_vllm_config(max_num_batched_tokens=512))
-        self.assertEqual(config.oproj_tensor_parallel_size, 2)
-        # 300 reqs x decode_query_len 2 (spec window) = 600 > 512: disabled with a warning.
-        config._validate_preconditions(self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1))
-        self.assertEqual(config.oproj_tensor_parallel_size, 1)
-        # An explicit capture size that covers the step keeps the knob on.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        config._validate_preconditions(
-            self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1, max_cudagraph_capture_size=1024)
-        )
-        self.assertEqual(config.oproj_tensor_parallel_size, 2)
-        # Before _set_cudagraph_sizes backfills it, an explicit sizes list is the bound.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        config._validate_preconditions(
-            self._oproj_tp_vllm_config(max_cudagraph_capture_size=None, cudagraph_capture_sizes=[8, 16, 512])
-        )
-        self.assertEqual(config.oproj_tensor_parallel_size, 2)
+        # With one speculative token, 300 requests can require 600 tokens per step.
+        speculative = {"max_num_seqs": 300, "num_speculative_tokens": 1}
+        for options, expected in (
+            ({}, 2),
+            ({**speculative, "max_num_batched_tokens": 512}, 2),
+            (speculative, 1),
+            ({**speculative, "max_cudagraph_capture_size": 1024}, 2),
+            ({"max_cudagraph_capture_size": None, "cudagraph_capture_sizes": [8, 16, 512]}, 2),
+        ):
+            with self.subTest(options=options):
+                vc = self._oproj_tp_vllm_config(**options)
+                config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2)
+                self.assertEqual(config.oproj_tensor_parallel_size, expected)
 
     def test_mlp_tp_capture_bound_check(self):
-        config = FinegrainedTPConfig(mlp_tensor_parallel_size=2)
-        config._validate_preconditions(self._oproj_tp_vllm_config())
+        config = FinegrainedTPConfig(vllm_config=self._oproj_tp_vllm_config(), mlp_tensor_parallel_size=2)
         self.assertEqual(config.mlp_tensor_parallel_size, 2)
-        # The step bound is knob-independent, so an oversized step disables both knobs together.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=4)
-        config._validate_preconditions(self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1))
+        # An oversized step disables both splits together.
+        vc = self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1)
+        config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=4)
         self.assertEqual(config.oproj_tensor_parallel_size, 1)
         self.assertEqual(config.mlp_tensor_parallel_size, 1)
 
