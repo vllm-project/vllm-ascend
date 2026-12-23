@@ -190,8 +190,10 @@ public:
                 if (b < active) ClearRange(b ? x.ends[b - 1] : 0, x.ends[b]);
                 asc_vf_call<Skip>(dim3(LANES), x.snap + b * 8, x.copyCounts + b, mode);
             } else {
-                if (!prepared) Configure(req, false);
-                Allocate(req);
+                const bool stage = !prepared && !req.first && req.q == MAX_ROUTES &&
+                    req.a <= 32 * UNION_WORDS && t.bitmapWords <= 2 * CAP / WARP;
+                if (!prepared) Configure(req, stage, stage);
+                Allocate(req, stage);
             }
         }
         GlobalWritePipeBarrier();
@@ -368,7 +370,7 @@ private:
         VectorPipeBarrier();
     }
 
-    __aicore__ inline void Configure(const Request &r, bool early)
+    __aicore__ inline void Configure(const Request &r, bool early, bool staged = false)
     {
         auto work = arena.ReinterpretCast<int32_t>();
         auto cfg = work[CONFIG];
@@ -395,6 +397,7 @@ private:
         }
         if (early) {
             SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
+            if (staged) StageRows(r);
             asc_vf_call<PreparePlan>(dim3(LANES), (__ubuf__ int *)work.GetPhyAddr(),
                 x.resident + b * t.residentBlocks, x.hot + b * t.hotBlocks,
                 x.state + p * 4, x.counts + p, x.bits + p * t.bitmapWords,
@@ -403,14 +406,22 @@ private:
         }
     }
 
-    __aicore__ inline void Allocate(const Request &r)
+
+    __aicore__ inline void StageRows(const Request &r)
     {
         auto work = arena.ReinterpretCast<int32_t>();
-        uint64_t b = r.b, p = r.row, start = uint64_t(r.begin) * TOPK;
+        uint64_t b = r.b, start = uint64_t(r.begin) * TOPK;
         AscendC::DataCopy(work[TEMP], GM<int32_t>((GM_ADDR)x.topSrc)[start], r.q * TOPK);
         // The mask pitch includes the error word and rounds up to 32 bytes.
         AscendC::DataCopy(work[STAGED_DST], GM<int32_t>((GM_ADDR)protection)[b * protectionStride],
                           r.q * ((t.bitmapWords + 8) & ~7U));
+    }
+
+    __aicore__ inline void Allocate(const Request &r, bool staged)
+    {
+        auto work = arena.ReinterpretCast<int32_t>();
+        uint64_t b = r.b, p = r.row, start = uint64_t(r.begin) * TOPK;
+        if (!staged) StageRows(r);
         SyncLocalPipe<AscendC::HardEvent::MTE2_V>(AscendC::HardEvent::MTE2_V);
         asc_vf_call<Plan>(dim3(LANES), (__ubuf__ int *)work.GetPhyAddr(),
             x.resident + b * t.residentBlocks, x.hot + b * t.hotBlocks, x.pool + p * t.sourceCapacity,
