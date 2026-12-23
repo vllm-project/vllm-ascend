@@ -21,6 +21,10 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op
 
@@ -65,9 +69,12 @@ class AscendRMSNorm(RMSNorm):
         self.bias = None
         self.bias_loaded = False
 
-        # quantization with anti_method m4 will generate none-zero norm bias
-        quant_description = getattr(getattr(vllm_config, "quant_config", None), "quant_description", None) or {}
-        if _quant_description_has_norm_bias(quant_description):
+        quant_config = getattr(vllm_config, "quant_config", None)
+        has_norm_bias = getattr(quant_config, "rms_norm_has_bias", None)
+        if not isinstance(has_norm_bias, bool):
+            quant_description = getattr(quant_config, "quant_description", None) or {}
+            has_norm_bias = _quant_description_has_norm_bias(quant_description)
+        if has_norm_bias:
             self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
             self.bias.weight_loader = self._bias_weight_loader
 
@@ -93,7 +100,9 @@ class AscendRMSNorm(RMSNorm):
         import torch_npu
 
         if residual is not None:
-            if enable_custom_op():
+            # The fused custom op needs aclnnAddRmsNormBias, which A6 lacks;
+            # the capability check keeps A6 on the native fused op.
+            if enable_custom_op() and get_current_hardware_profile().supports(HardwareCapability.ADD_RMS_NORM_BIAS_OP):
                 x, _, residual = torch.ops._C_ascend.npu_add_rms_norm_bias(
                     x, residual, self.weight, self.bias, self.variance_epsilon
                 )

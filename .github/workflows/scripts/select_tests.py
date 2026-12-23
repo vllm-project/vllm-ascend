@@ -16,8 +16,8 @@
 #
 """Determine which tests to run.
 
-Test selection is driven by the coverage/AST based precision testing pipeline
-(``test_selector.py``) and four mutually exclusive input modes:
+Test selection is driven by the precision-test plugin recommendation and four
+mutually exclusive input modes:
 
 - ``--test-list-file``: File-driven. The input is a text file with one
   pytest target per line (UT or E2E). Lines starting with ``#`` and
@@ -792,7 +792,7 @@ def main():
         help="Path to a text file listing pytest targets to run (one per line). "
         "Supports UT and E2E paths, directories, and ``::nodeid`` suffixes for "
         "test classes or methods. Blank lines and ``#`` comments are ignored. "
-        "Used by the coverage/AST based precision-testing recommendation flow.",
+        "Used by the precision-test plugin recommendation flow.",
     )
     input_group.add_argument(
         "--all-tests",
@@ -837,12 +837,6 @@ def main():
         help="Emit CPU UT groups as ut_test_groups/has_ut and keep test_groups "
         "for the remaining runners. The PR workflow runs UT only when has_ut "
         "is true, then runs E2E after that UT succeeds.",
-    )
-    parser.add_argument(
-        "--skip-a5",
-        action="store_true",
-        help="Exclude A5 runner groups. PR precision/full runs use this while "
-        "A5 capacity is limited; A5 tests run separately under ready-a5.",
     )
     args = parser.parse_args()
     if args.skip_cpu_ut and args.separate_cpu_ut:
@@ -961,8 +955,6 @@ def main():
             parser.error(str(exc))
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
-    if args.skip_a5:
-        test_groups = [group for group in test_groups if group["npu_type"] != NpuType.A5.value]
 
     ut_groups = None
     if args.separate_cpu_ut:

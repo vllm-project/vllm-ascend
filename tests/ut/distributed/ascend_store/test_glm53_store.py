@@ -565,34 +565,55 @@ class TestGLM53Store(unittest.TestCase):
             LayerwiseKVPoolWorker.wait_for_previous_save(worker)
         self.assertEqual(worker._attention_saved_layers, {0})
 
-    def test_layerwise_null_kda_slots_never_publish_readable_keys(self):
+    def test_null_kda_slots_never_publish_readable_keys(self):
         plan = make_glm53_plan()
-        worker = make_worker(
-            self,
-            kv_cache_config=plan,
-            use_layerwise=True,
-            use_mla=True,
-            num_layers=4,
-            extra_config={"backend": "memcache"},
-        )
-        worker.register_kv_caches(make_glm53_caches(plan))
-        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [
-            100000 + i * 4096 for i in range(len(keys))
-        ]
-        worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
         hashes = [bytes([i]) * 32 for i in (1, 2, 3)]
         blocks = [[1, 2, 3], [4], [0, 5, 0], [6, 0, 0], [0, 0, 7]]
-        metadata = self.make_metadata(blocks, hashes, req_id="null-kda-slots")
-        request = metadata.requests[0]
-        worker.prepare_layerwise_step(metadata)
-        expected = {2: [False, True, False], 3: [True, False, False], 4: [False, False, True]}
-        for group_id, mask in expected.items():
-            np.testing.assert_array_equal(request.transfer.store_masks[group_id], mask)
-            for index, valid in enumerate(mask):
-                key = worker._make_layerwise_full_key(group_id, hashes[index].hex())
-                self.assertEqual(key in request.transfer.save_keys, valid)
-        for tasks in worker.layer_save_tasks:
-            for task in tasks:
-                if task.group_id in expected:
-                    for block_range in task.block_ranges:
-                        self.assertTrue(all(expected[task.group_id][block_range.start_block : block_range.end_block]))
+        # The attention group keeps all three hashes. Each KDA group has one live slot.
+        expected_indices = {0: [0, 1, 2], 2: [1], 3: [0], 4: [2]}
+        for backend, layerwise in product(("memcache", "mooncake"), (True, False)):
+            with self.subTest(backend=backend, layerwise=layerwise):
+                worker = make_worker(
+                    self,
+                    kv_cache_config=plan,
+                    use_layerwise=layerwise,
+                    use_mla=True,
+                    num_layers=4,
+                    extra_config={"backend": backend},
+                )
+                if layerwise and backend == "mooncake":
+                    worker.m_store = MemoryRangeStore()
+                elif layerwise:
+                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [
+                        100000 + i * 4096 for i in range(len(keys))
+                    ]
+                    worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+                else:
+                    worker.m_store.exists.side_effect = lambda keys: [0] * len(keys)
+                    worker.m_store.put.return_value = True
+                worker.register_kv_caches(make_glm53_caches(plan))
+                metadata = self.make_metadata(blocks, hashes, req_id="null-kda-slots")
+                if layerwise:
+                    worker.prepare_layerwise_step(metadata)
+                    keys = worker.m_store.objects if backend == "mooncake" else metadata.requests[0].transfer.save_keys
+                    transfer_blocks = {
+                        task.group_id: task.shared_block_data.block_ids_arr.tolist()
+                        for tasks in worker.layer_save_tasks
+                        for task in tasks
+                        if task.shared_block_data is not None
+                    }
+                    self.assertEqual(transfer_blocks, {0: [1, 2, 3], 2: [5], 3: [6], 4: [7]})
+                else:
+                    worker.wait_for_save(metadata)
+                    worker.wait_for_previous_save()
+                    keys = [key for call in worker.m_store.put.call_args_list for key in call.args[0]]
+
+                expected_keys = [
+                    worker._make_layerwise_full_key(group, hashes[index].hex())
+                    if layerwise
+                    else worker.token_database._make_key_by_hash(hashes[index].hex(), group).to_string()
+                    for group, indices in expected_indices.items()
+                    for index in indices
+                ]
+                self.assertCountEqual(keys, expected_keys)
+                self.doCleanups()

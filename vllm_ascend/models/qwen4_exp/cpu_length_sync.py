@@ -39,6 +39,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendGDNHostMetadataBuilder,
         )
         from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
+        from vllm_ascend.models.qwen4_exp.hisparse import AscendQSAHiSparseBackend, AscendQSAHiSparseMetadataBuilder
         from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
         from vllm_ascend.models.qwen4_exp.qsa import (
             AscendQSABackend,
@@ -135,11 +136,15 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             allowed_builders.update(flash_builders)
             draft_backends = {backend for backend, _ in draft_pairs}
             draft_supported = len(draft_backends) == 1 and draft_backends.issubset(flash_builders)
+        # HiSparse sizes prefill staging from a CPU upper bound. Rejection-corrected
+        # lengths and positions come from the device, just as for dense QSA.
+        target_builders = {**allowed_builders, AscendQSAHiSparseBackend: (AscendQSAHiSparseMetadataBuilder,)}
         return (
             draft_supported
             and bool(draft_pairs)
-            and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
-            and any(backend is AscendQSABackend for backend, _ in target_pairs)
+            and all(builder in allowed_builders.get(backend, ()) for backend, builder in draft_pairs)
+            and all(builder in target_builders.get(backend, ()) for backend, builder in target_pairs)
+            and any(backend in (AscendQSABackend, AscendQSAHiSparseBackend) for backend, _ in target_pairs)
             and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:

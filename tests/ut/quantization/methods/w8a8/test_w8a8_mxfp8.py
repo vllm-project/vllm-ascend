@@ -197,6 +197,33 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (2, 64, 2))
         mock_cast.assert_not_called()
 
+    @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
+    @patch("torch_npu.npu_format_cast")
+    def test_agmm_v3_keeps_nd_views_after_nz_conversion(self, cast, _):
+        layer = nn.Module()
+        weight = torch.randn(128, 256).to(torch.float8_e4m3fn)
+        scales = torch.arange(128 * 8).reshape(128, 8).to(torch.uint8)
+        layer.weight = nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(scales, requires_grad=False)
+        layer.register_buffer("agmm_v3_weight", None, persistent=False)
+        layer.register_buffer("agmm_v3_scale", None, persistent=False)
+        cast.return_value = weight.t().contiguous()
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.agmm_v3_weight.stride(), (1, 256))
+        self.assertEqual(layer.agmm_v3_weight.data_ptr(), weight.data_ptr())
+        self.assertEqual(layer.agmm_v3_scale.data_ptr(), scales.data_ptr())
+        torch.testing.assert_close(layer.agmm_v3_weight.float(), weight.t().float())
+        expected = scales.reshape(128, 4, 2)
+        torch.testing.assert_close(layer.agmm_v3_scale, expected)
+        self.assertEqual(layer.weight.data_ptr(), cast.return_value.data_ptr())
+        self.assertTrue(cast.call_args.args[0].is_contiguous())
+        torch.testing.assert_close(cast.call_args.args[0].float(), weight.t().float())
+        self.assertNotEqual(layer.weight_scale.data_ptr(), scales.data_ptr())
+        self.assertTrue(layer.weight_scale.is_contiguous())
+        torch.testing.assert_close(layer.weight_scale, expected.transpose(0, 1))
+
     def test_restore_after_process_returns_original_shape(self):
         layer = nn.Module()
         layer.weight = nn.Parameter(torch.randn(128, 256).to(torch.float8_e4m3fn), requires_grad=False)

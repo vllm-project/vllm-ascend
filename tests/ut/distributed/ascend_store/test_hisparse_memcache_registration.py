@@ -12,6 +12,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayout,
     KVCacheTensor,
@@ -19,7 +20,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
@@ -518,7 +518,6 @@ def test_register_hisparse_views_requires_sized_host_pool():
         from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
     else:
         from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
     source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)
@@ -540,7 +539,9 @@ def test_hisparse_late_view_failure_leaves_all_bindings_untouched(failure):
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
     )
     tensors = [KVCacheTensor(size, names[:2], 32768, size), KVCacheTensor(size, names[2:], 32768, size)]
-    config = KVCacheConfig(1, tensors, [KVCacheGroupSpec(names, spec)])
+    config = KVCacheConfig(
+        1, tensors, [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names})]
+    )
     slab = torch.zeros(padded_size, dtype=torch.int8)
     typed = slab[:size].view(torch.bfloat16).view(3, 1, 1, 128, 128)
     original = dict(zip(names, typed.unbind(), strict=True))

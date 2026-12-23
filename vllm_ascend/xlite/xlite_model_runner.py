@@ -27,6 +27,7 @@ import torch.nn as nn
 from vllm.config import get_layers_from_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import extract_layer_index
 
@@ -130,6 +131,10 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
         # NOTE: this will create a circular reference between XliteModelRunner and XliteWrapper instances,
         # but this should be fine since they are both long-lived objects
         self.model = self.runner_model = self.runner_cls(self, self.vllm_config, device=self.device)  # type: ignore[assignment]
+        # model_state.model (EPLB's registered model) == get_mixture_of_experts_model(model).
+        moe_model: Any = get_mixture_of_experts_model(self.fallback_model)
+        if moe_model is not None:
+            moe_model._xlite_eplb_refresh = self.runner_model.adapter_xlite_model._xlite_eplb_refresh
 
     def _dummy_run(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """Route dummy/profile runs to the native runnable, bypassing the xlite wrapper.

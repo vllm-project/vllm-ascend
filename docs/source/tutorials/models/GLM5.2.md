@@ -12,7 +12,7 @@
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for prefill-decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
+`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
 
 The A2 examples for [200K PD](#glm53-pd-a2), [200K PD with MemCache](#glm53-pool-a2), and [1M PD](#glm52-53-5-2-a2) target vLLM Ascend v0.34.0 and `main`.
 
@@ -217,7 +217,6 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export VLLM_USE_V2_MODEL_RUNNER=1
 
@@ -241,7 +240,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       --reasoning-parser glm47 \
       --kv-cache-dtype fp8 \
       --attention_config.indexer_kv_dtype fp8 \
-      --additional-config '{"enable_flashcomm1": true, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
+      --additional-config '{"enable_flashcomm1": true, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "ascend_compilation_config": {"enable_npugraph_ex": false}}'
     ```
 
     **Key Parameter Descriptions — 950DT products**
@@ -305,7 +304,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       reduced-context W8A8C8 layout, with a maximum of 32768 total tokens.
     - `--max-num-seqs 12` and `--max-num-batched-tokens 8192` cap concurrent
       sequences and scheduled tokens per iteration; adjust them to KV capacity.
-    - `--quantization ascend` loads ModelSlim W8A8C8 weights. Both attention
+    - `--quantization ascend` loads msModelSlim W8A8C8 weights. Both attention
       and indexer KV caches use `int8` in this hardware tab.
     - `FULL_DECODE_ONLY` captures only Decode execution; `deepseek_mtp` uses
       three speculative tokens with an eager draft model.
@@ -369,7 +368,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -456,7 +454,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -987,8 +984,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1094,8 +1089,6 @@ layerwise setting and topology.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -1204,8 +1197,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1312,8 +1303,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1399,7 +1388,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -1501,7 +1489,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -1661,6 +1648,21 @@ layerwise setting and topology.
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007 \
             8000 8001 8002 8003 8004 8005 8006 8007
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    P2_IP="<P2_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --prefill "${P2_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
     ```
 
     Use `glm` in requests to the proxy and follow [Section 6](#6-functional-verification) for smoke tests.
@@ -2258,6 +2260,19 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
     Use `glm5` as the request model when following
     [Section 6](#6-functional-verification) with this deployment.
 
@@ -2667,6 +2682,23 @@ layerwise setting and topology.
         10010 10011 10012 10013 10010 10011 10012 10013
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<PREFILL_NODE0_IP>"
+    D0_IP="<DECODE_NODE0_IP>"
+    D1_IP="<DECODE_NODE1_IP>"
+    D2_IP="<DECODE_NODE2_IP>"
+    D3_IP="<DECODE_NODE3_IP>"
+
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:10010,10011,10012,10013;${D1_IP}:10010,10011,10012,10013;${D2_IP}:10010,10011,10012,10013;${D3_IP}:10010,10011,10012,10013"
+    ```
+
     Send requests to the proxy on port 8000 using the model name `glm`.
 
     ```shell
@@ -2796,7 +2828,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     following settings. Set `ubsio.disk.path` to the dedicated device inside
     the container. **`force_new_disk = true` reinitializes the device at
     startup and can erase existing data.** Reserve another 10 GB of host
-    memory per worker for UBS IO.
+    memory per worker for UBS I/O.
 
     ```ini
     ock.mmc.local_service.storage.enabled = true
@@ -2879,8 +2911,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -3017,8 +3047,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -3129,7 +3157,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -3269,7 +3296,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -3445,6 +3471,20 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007 \
             8000 8001 8002 8003 8004 8005 8006 8007
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    PROXY_IP="<REACHABLE_PROXY_IP>"
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host "$PROXY_IP" --port 8000 --dispatch-mode cdp \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
     ```
 
     **Key Parameter Descriptions — 950DT products**
@@ -4541,6 +4581,23 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             10010 10011 10012 10013 10010 10011 10012 10013
         ```
 
+        Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+        ```shell
+        P0_IP="<PREFILL_NODE0_IP>"
+        D0_IP="<DECODE_NODE0_IP>"
+        D1_IP="<DECODE_NODE1_IP>"
+        D2_IP="<DECODE_NODE2_IP>"
+        D3_IP="<DECODE_NODE3_IP>"
+
+        unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+        python3 -m coord \
+            --host 0.0.0.0 --port 8000 \
+            --prefill "${P0_IP}:8077" \
+            --decode "${D0_IP}:10010,10011,10012,10013;${D1_IP}:10010,10011,10012,10013;${D2_IP}:10010,10011,10012,10013;${D3_IP}:10010,10011,10012,10013"
+        ```
+
     Send requests to the proxy on port 8000 using the model name `glm`.
     See [Functional Verification](#6-functional-verification).
 
@@ -4616,8 +4673,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -4740,8 +4795,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -4842,7 +4895,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -4965,7 +5017,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -5118,6 +5169,19 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8000
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:18320" \
+        --decode "${D0_IP}:8000;${D1_IP}:8000"
+    ```
+
     **Key Parameter Descriptions — 950DT products**
 
     - Prefill uses PP2/TP1/PCP8 across P0/P1, with partition `42,36`.
@@ -5183,7 +5247,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5308,7 +5371,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5421,7 +5483,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -5549,7 +5610,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -6182,6 +6242,19 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8001 8000 8001
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:8000,8001;${D1_IP}:8000,8001"
+    ```
+
     Send requests to `<PROXY_IP>:8000` using the served model name `glm5`.
 
     **Key Parameter Descriptions**
@@ -6789,6 +6862,6 @@ No. Keep thinking enabled for the GLM-5.3 commands on this page. If thinking is 
 the model still generates reasoning text. vLLM returns this text in the
 `content` field, while vLLM Ascend returns it in the `reasoning` field.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

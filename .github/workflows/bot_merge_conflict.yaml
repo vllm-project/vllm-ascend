@@ -3,7 +3,7 @@ on:
   push:
     branches: ['**']
   pull_request_target:
-    types: [opened, reopened, synchronize, edited]
+    types: [opened, reopened, synchronize]
   schedule:
     # Revisit PRs whose mergeability was still unknown after the last scan.
     - cron: '37 * * * *'
@@ -15,9 +15,6 @@ permissions:
 
 jobs:
   main:
-    if: >-
-      !github.event.deleted &&
-      (github.event.action != 'edited' || github.event.changes.base.ref != null)
     concurrency:
       # Only coalesce work in the same scope. A PR update can run during a branch scan.
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || 'full' }}
