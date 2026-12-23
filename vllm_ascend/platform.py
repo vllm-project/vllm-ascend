@@ -33,13 +33,12 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
+from vllm_ascend.attention.backend_selector import _resolve_tree_fa3_backend, _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
     prepare_producer_dcp_pool_identity,
 )
 from vllm_ascend.attention.tree_attention.common_tree import (
-    _validate_draft_fa3_backend,
     enforce_tree_scheduler,
     ensure_tree_capture_sizes,
     widen_decode_query_len_for_tree,
@@ -342,14 +341,7 @@ class NPUPlatform(Platform):
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = _select_attn_backend_cls(attn_selector_config)
-        # Keep existing backend choices. An eligible local Tree draft can use
-        # device-side tiling when the standard choice would be dense FIA.
-        if (
-            backend == "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
-            and not attn_selector_config.use_pcp
-            and _validate_draft_fa3_backend(attn_selector_config)
-        ):
-            backend = "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
+        backend = _resolve_tree_fa3_backend(backend, attn_selector_config)
 
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls

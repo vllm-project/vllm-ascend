@@ -613,3 +613,5 @@ Asynchronous scheduling reserves space for every proposed tree node.
 
 MegaTree uses greedy verification and a draft checkpoint with contiguous
 rank-256 BF16 codebooks. Keep the pipeline and context parallel sizes at 1.
+Install a build of `flash_attn_npu_3` that provides `fa3_custom_mask`. MegaTree
+checks this at startup because target verification must hide sibling branches.

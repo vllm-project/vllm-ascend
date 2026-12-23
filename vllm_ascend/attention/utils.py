@@ -499,6 +499,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
     tree_visibility: torch.Tensor | None = None
+    # Real requests only. GDN may mark padded graph rows as speculative too.
+    tree_verify_mask_cpu: torch.Tensor | None = None
     for_cudagraph_capture: bool = False
     seq_lens_host_exact: bool = False
 
@@ -587,6 +589,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
             tree_visibility=_slice_reqs(self.tree_visibility),
+            tree_verify_mask_cpu=_slice_reqs(self.tree_verify_mask_cpu),
             for_cudagraph_capture=self.for_cudagraph_capture,
             seq_lens_host_exact=self.seq_lens_host_exact,
         )

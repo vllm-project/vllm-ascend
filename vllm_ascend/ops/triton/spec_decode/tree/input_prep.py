@@ -327,6 +327,7 @@ def tree_attention_mask_kernel(
     stride_mask_k,
     stride_vis_r,
     stride_vis_i,
+    CAUSAL: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -350,6 +351,11 @@ def tree_attention_mask_kernel(
     k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)  # [BK]
     q_valid = q_offs < query_len
     k_valid = k_offs < kv_len
+    out_offs = req * stride_mask_r + q_offs[:, None] * stride_mask_q + k_offs[None, :] * stride_mask_k
+    if CAUSAL:
+        blocked = k_offs[None, :] > prev + q_offs[:, None]
+        tl.store(mask_ptr + out_offs, blocked.to(tl.int8), mask=q_valid[:, None] & k_valid[None, :])
+        return
 
     # Default: masked out (1). Committed KV (k <= prev) is always visible (0).
     result = tl.full([BLOCK_Q, BLOCK_K], 1, tl.int8)
@@ -357,12 +363,12 @@ def tree_attention_mask_kernel(
 
     # Draft columns k > prev  ->  draft_col = k - prev - 1, valid in [0, max_nodes).
     draft_col = k_offs - prev - 1
-    col_in_range = (draft_col >= 0) & (draft_col < max_nodes)
+    col_in_range = (draft_col >= 0) & (draft_col < max_nodes) & (draft_col < query_len - 1)
     draft_col_safe = tl.where(col_in_range, draft_col, 0)
 
     # visibility[req, q-1, draft_col] is read only for query rows q >= 1.
     vis_q = q_offs - 1
-    q_can_draft = (q_offs >= 1) & q_valid
+    q_can_draft = (vis_q >= 0) & (vis_q < max_nodes) & q_valid
     vis_q_safe = tl.where(q_can_draft, vis_q, 0)
 
     in_draft = q_can_draft[:, None] & col_in_range[None, :] & k_valid[None, :]
@@ -377,7 +383,6 @@ def tree_attention_mask_kernel(
     result = tl.where(in_draft & (vis != 0), 0, result)
     result = tl.where(in_draft & (vis == 0), 1, result)
 
-    out_offs = req * stride_mask_r + q_offs[:, None] * stride_mask_q + k_offs[None, :] * stride_mask_k
     tl.store(mask_ptr + out_offs, result, mask=q_valid[:, None] & k_valid[None, :])
 
 
@@ -389,16 +394,21 @@ def fill_tree_attention_mask_triton(
     attn_mask,
     tree_visibility,
     root_kv_positions,
+    *,
+    causal: bool = False,
 ) -> None:
-    import torch
+    """Fill [R, 1, Q, KV] in place, blocking 1 for invisible keys.
 
+    Root positions count cached prefix tokens. Causal rows in mixed batches
+    see that prefix and their query prefix, independent of the tree table.
+    """
     num_tree_mask_reqs = root_kv_positions.shape[0]
     max_nodes = tree_visibility.shape[-1]
     query_len = attn_mask.shape[2]
     kv_len = attn_mask.shape[3]
     # Bool view must share storage with attn_mask (in-place FIA mask).
     mask_i8 = attn_mask.view(torch.int8)
-    vis_i8 = tree_visibility.to(torch.int8).contiguous()
+    vis_i8 = tree_visibility.view(torch.int8)
     prev = root_kv_positions.to(torch.int32).contiguous()
 
     # Tile the (Q, Kv) plane. query_len is ~max_nodes+1 (typically 64-ish) so a
@@ -424,6 +434,7 @@ def fill_tree_attention_mask_triton(
         mask_i8.stride(3),
         vis_i8.stride(0),
         vis_i8.stride(1),
+        CAUSAL=causal,
         BLOCK_Q=BLOCK_Q,
         BLOCK_K=BLOCK_K,
     )

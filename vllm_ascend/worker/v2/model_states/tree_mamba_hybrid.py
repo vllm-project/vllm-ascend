@@ -32,9 +32,9 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
 if TYPE_CHECKING:
-    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
     from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePagePointers
+    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
 
 
@@ -71,7 +71,14 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
     tree_prev_path: torch.Tensor | None = None
     tree_prev_num_sampled: torch.Tensor | None = None
     tree_depths: torch.Tensor | None = None
+    tree_verify_mask_cpu: torch.Tensor | None = None
     shared_gdn_tree: "SharedGDNTreeMetadata | None" = None
+
+    def get_extra_common_attn_kwargs(self, kv_cache_group_id: int, num_reqs: int) -> dict[str, Any]:
+        kwargs = super().get_extra_common_attn_kwargs(kv_cache_group_id, num_reqs)
+        if self.tree_verify_mask_cpu is not None:
+            kwargs["tree_verify_mask_cpu"] = self.tree_verify_mask_cpu[:num_reqs]
+        return kwargs
 
     def get_extra_attn_kwargs(
         self,
@@ -246,6 +253,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         is_prefilling[:real_reqs] = torch.from_numpy(is_prefilling_np)
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        tree_verify_mask_cpu = None
         if not for_capture:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[:real_reqs] = self.num_accepted_tokens_gpu[input_batch.idx_mapping[:real_reqs]]
@@ -254,6 +262,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                 drafts = input_batch.num_draft_tokens_per_req[:real_reqs]
                 scheduled = input_batch.num_scheduled_tokens[:real_reqs]
                 is_verify = ~is_prefilling_np & (drafts > 0) & (scheduled == drafts + 1) & (scheduled <= tree_slots)
+                tree_verify_mask_cpu = torch.from_numpy(is_verify)
                 draft_counts[:real_reqs] = np.where(is_verify, drafts, -1)
                 if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > real_reqs and is_verify.all():
                     padding_widths = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[real_reqs:]
@@ -273,6 +282,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            tree_verify_mask_cpu=tree_verify_mask_cpu,
             # ``None`` unless the runner populated the draft-tree layout.
             tree_parents=layout.parents if layout is not None else None,
             tree_num_nodes=layout.num_nodes if layout is not None else None,
@@ -552,9 +562,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if with_row_mask is None:
             from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
 
-            with_row_mask = self._tree_recoverssm_row_mask = gdn_tree_recoverssm_enabled(
-                self.vllm_config
-            )
+            with_row_mask = self._tree_recoverssm_row_mask = gdn_tree_recoverssm_enabled(self.vllm_config)
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(
             metadata.tree_parents,
             metadata.tree_num_nodes,
