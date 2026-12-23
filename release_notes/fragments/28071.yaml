@@ -1,0 +1,7 @@
+pr: 28071
+entries:
+  - category: dependency
+    text: >-
+      A5 Docker images now include FlashInfer Ascend 0.1.0.dev20261223+master,
+      and A2 and A3 images upgrade from 0.1.0b4 to the same version.
+      Pull the updated Ubuntu or openEuler image for your hardware to use the bundled package.
