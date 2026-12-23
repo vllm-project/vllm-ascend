@@ -8,7 +8,8 @@
 
 import torch
 from torch import nn
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.distributed import get_tensor_model_parallel_world_size, tensor_model_parallel_all_gather
+from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
@@ -43,21 +44,28 @@ def _fake_hbm_engram_gate(hidden, kv, weight, blocked, eps):
 
 
 class AscendEngram(nn.Module):
-    """Consume rows prepared by the v1 runner in the checkpoint residual basis."""
+    """Consume BF16 lookup rows or a scheduled TP8 WKV shard in the checkpoint basis."""
+
+    _tp8_wkv = False
 
     def __init__(self, config, quant_config, prefix: str) -> None:
         super().__init__()
         self.dim = config.hidden_size
         self.hc_mult = config.hc_mult
         self.eps = config.rms_norm_eps
-        self.wkv = ReplicatedLinear(
-            (config.engram_max_ngram_size - 1) * config.engram_n_heads * config.engram_head_dim,
-            (self.hc_mult + 1) * self.dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.wkv",
-            return_bias=False,
+        from ..low_latency import is_specialized_decode_enabled
+
+        width = (config.engram_max_ngram_size - 1) * config.engram_n_heads * config.engram_head_dim
+        self._tp8_wkv = (
+            is_specialized_decode_enabled()
+            and (width, self.hc_mult, self.dim) == (6144, 4, 5120)
+            and get_tensor_model_parallel_world_size() == 8
         )
+        args = dict(bias=False, quant_config=quant_config, prefix=f"{prefix}.wkv", return_bias=False)
+        if self._tp8_wkv:
+            self.wkv = ColumnParallelLinear(width, (self.hc_mult + 1) * self.dim, gather_output=True, **args)
+        else:
+            self.wkv = ReplicatedLinear(width, (self.hc_mult + 1) * self.dim, **args)
         self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
         self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
 
@@ -76,11 +84,20 @@ class AscendEngram(nn.Module):
         token_mask: torch.Tensor,
         rotation: torch.Tensor | None,
     ) -> torch.Tensor:
-        if isinstance(rows, tuple):
+        if self._tp8_wkv and isinstance(rows, torch.Tensor) and rows.shape == (6, 3200):
+            kv = tensor_model_parallel_all_gather(rows)
+        elif isinstance(rows, tuple):
             kv = self.wkv.quant_method.apply(self.wkv, rows, bias=None)
+            if self._tp8_wkv:
+                kv = tensor_model_parallel_all_gather(kv)
             if hasattr(self, "hbm_gate_weight"):
                 return hbm_engram_gate(hidden_states, kv, self.hbm_gate_weight, token_mask, self.eps)
         else:
+            from ..low_latency.engram import try_fused_engram_layer_forward
+
+            fused = try_fused_engram_layer_forward(self, hidden_states, rows, token_mask, rotation)
+            if fused is not None:
+                return fused
             kv = self.wkv(rows)
         if hidden_states.device.type == "npu":
             profile = get_current_hardware_profile()

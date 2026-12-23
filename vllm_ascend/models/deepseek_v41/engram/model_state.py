@@ -17,6 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from __future__ import annotations
+
 from typing import Any
 
 import numpy as np
@@ -80,6 +82,7 @@ class EngramModelState(AscendModelState):
 
     _engram_graph_inputs: dict[str, torch.Tensor] | None = None
     _engram_inputs: dict[str, Any] | None = None
+    _tp8_engram: Any | None = None
 
     def _initialize_decoder_replay(self) -> None:
         # Engram uses the model-specific replay state instead of preparing
@@ -103,6 +106,8 @@ class EngramModelState(AscendModelState):
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
         if depth > 0:
+            from ..low_latency.engram import TP8DeviceEngramRuntime
+
             model.register_forward_pre_hook(self._prepare_engram_before_forward, with_kwargs=True)
             # Persistent so a captured graph can read it on replay.
             self.lookback_token_ids = torch.full((self.max_num_reqs, depth), -1, dtype=torch.int32, device=device)
@@ -113,6 +118,14 @@ class EngramModelState(AscendModelState):
                     "engram_query_start_loc": torch.zeros(self.max_num_reqs + 1, dtype=torch.int32, device=device),
                     "engram_valid_token_count": torch.zeros(1, dtype=torch.int32, device=device),
                 }
+            self._tp8_engram = TP8DeviceEngramRuntime.maybe_create(
+                vllm_config, model, self.max_num_reqs, device, check_device=self.device
+            )
+
+    def _graph_inputs_for(self, padded_tokens: int) -> dict[str, torch.Tensor] | None:
+        if self._tp8_engram is not None:
+            return self._tp8_engram.graph_inputs_for(padded_tokens, self._engram_graph_inputs)
+        return self._engram_graph_inputs
 
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
@@ -130,12 +143,31 @@ class EngramModelState(AscendModelState):
         # Engram owns its lookup buffers and events. Keep their retirement
         # beside the input preparation instead of exposing them to the runner.
         try:
+            if self._tp8_engram is not None:
+                self._tp8_engram.finish_execution(failed=failed)
             if self.decoder_replay_state is not None:
                 self.decoder_replay_state.wait_for_metadata()
             self._engram_inputs = None
             self.model.retire_engram_lookups(reset_events=failed)
         finally:
             super().finish_execution(failed=failed)
+
+    def _pad_replayed_slots(self, slots, groups, batch, start, window: int) -> None:
+        if self._tp8_engram is not None:
+            self._tp8_engram.pad_replayed_slots(slots, groups, batch, start, window)
+            return
+        _pad_v2_replayed_slots_kernel[(batch.num_reqs,)](
+            slots,
+            slots.stride(0),
+            groups,
+            batch.query_start_loc,
+            batch.positions,
+            start,
+            window,
+            PAD_SLOT_ID,
+            NUM_GROUPS=groups.numel(),
+            BLOCK=1024,
+        )
 
     def prepare_attn(
         self,
@@ -152,6 +184,10 @@ class EngramModelState(AscendModelState):
         # prepare_inputs runs before any forward context, so the graph mode of
         # this step is only known here; engram overlap dispatch keys off it.
         self._cg_mode = cudagraph_mode
+        if for_capture and self._tp8_engram is not None and self._tp8_engram.graph_inputs is not None:
+            # V2 passes NONE for both dummy modes, after preparing the kwargs.
+            # Only FULL sets for_capture. Leave attention metadata unchanged.
+            self._cg_mode = CUDAGraphMode.FULL
         if self._replay_groups is None:
             groups = kv_cache_config.kv_cache_groups
             self._replay_groups = (
@@ -198,33 +234,17 @@ class EngramModelState(AscendModelState):
             self._global_replay_start.np[:global_reqs] = global_replay_np
             self._global_replay_start.copy_to_gpu(global_reqs)
             if replay_window > 0 and global_replay_np.any() and cacheable_groups.numel() > 0:
-                _pad_v2_replayed_slots_kernel[(global_reqs,)](
+                self._pad_replayed_slots(
                     pcp_context.global_slot_mappings,
-                    pcp_context.global_slot_mappings.stride(0),
                     cacheable_groups,
-                    global_batch.query_start_loc,
-                    global_batch.positions,
+                    global_batch,
                     self._global_replay_start.gpu,
                     replay_window,
-                    PAD_SLOT_ID,
-                    NUM_GROUPS=cacheable_groups.numel(),
-                    BLOCK=1024,
                 )
                 self.pcp_manager.refresh_gathered_slot_mappings(slot_mappings)
         elif replay_window > 0 and has_replay and cacheable_groups.numel() > 0:
             assert replay_start is not None
-            _pad_v2_replayed_slots_kernel[(num_reqs,)](
-                slot_mappings,
-                slot_mappings.stride(0),
-                cacheable_groups,
-                input_batch.query_start_loc,
-                input_batch.positions,
-                replay_start,
-                replay_window,
-                PAD_SLOT_ID,
-                NUM_GROUPS=cacheable_groups.numel(),
-                BLOCK=1024,
-            )
+            self._pad_replayed_slots(slot_mappings, cacheable_groups, input_batch, replay_start, replay_window)
         # No prefix-cache replay is active for the ordinary request path. Do
         # not opt every FULL graph step into the bounded-replay band metadata:
         # the optional ori_topk_length input changes the graph attention path
@@ -275,9 +295,16 @@ class EngramModelState(AscendModelState):
             # Hash contiguous requests; select local rows only after hashing.
             batch = self.pcp_context.global_batch
             token_indices = self.pcp_context.local_token_indices
+        graph_inputs = None
+        if self._cg_mode == CUDAGraphMode.FULL:
+            graph_inputs = self._graph_inputs_for(input_batch.num_tokens_after_padding)
+        elif self._cg_mode == CUDAGraphMode.PIECEWISE:
+            graph_inputs = self._engram_graph_inputs
         if dummy:
             # Idle ranks still participate in lookup, but have no history.
             window.fill_(-1)
+        elif self._tp8_engram is not None:
+            self._tp8_engram.gather_lookback(window, batch, req_states, graph_inputs)
         else:
             all_token_ids = req_states.all_token_ids.gpu
             depth = window.shape[1]
@@ -294,14 +321,14 @@ class EngramModelState(AscendModelState):
                 BLOCK_DEPTH=triton.next_power_of_2(depth),
             )
         model_inputs["lookback_token_ids"] = window
-        if self._engram_graph_inputs is not None and self._cg_mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
-            graph_inputs = self._engram_graph_inputs
-            query = graph_inputs["engram_query_start_loc"]
-            valid_tokens = 0 if dummy else batch.num_tokens
-            query.fill_(valid_tokens)
-            if not dummy:
-                query[: batch.num_reqs + 1].copy_(batch.query_start_loc[: batch.num_reqs + 1])
-            graph_inputs["engram_valid_token_count"].fill_(valid_tokens)
+        if graph_inputs is not None:
+            if dummy or self._tp8_engram is None:
+                query = graph_inputs["engram_query_start_loc"]
+                valid_tokens = 0 if dummy else batch.num_tokens
+                query.fill_(valid_tokens)
+                if not dummy:
+                    query[: batch.num_reqs + 1].copy_(batch.query_start_loc[: batch.num_reqs + 1])
+                graph_inputs["engram_valid_token_count"].fill_(valid_tokens)
             model_inputs.update(graph_inputs)
             # Replay reads these buffers directly, bypassing the model pre-hook.
             return model_inputs
@@ -319,6 +346,19 @@ class EngramModelState(AscendModelState):
         model_inputs.update(self.model.prepare_engram_graph_inputs(input_batch.num_tokens_after_padding))
         return model_inputs
 
+    def dummy_inputs_embeds(self, num_tokens: int, input_ids: torch.Tensor | None = None) -> torch.Tensor:
+        supplied = super().dummy_inputs_embeds(num_tokens, input_ids)
+        if self._tp8_engram is not None:
+            self._tp8_engram.on_dummy_inputs_embeds(self, supplied, num_tokens, input_ids)
+        return supplied
+
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states) -> torch.Tensor:
+        if self._tp8_engram is not None:
+            fast = self._tp8_engram.try_prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch)
+            if fast is not None:
+                return fast
+        return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+
     def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         self._engram_inputs = None
         model_inputs: dict[str, Any] = {}
@@ -327,10 +367,11 @@ class EngramModelState(AscendModelState):
             # The captured graph reads this buffer; replays refill it in place.
             window.fill_(-1)
             model_inputs["lookback_token_ids"] = window
-            if self._engram_graph_inputs is not None:
-                for buffer in self._engram_graph_inputs.values():
+            graph_inputs = self._graph_inputs_for(num_tokens)
+            if graph_inputs is not None:
+                for buffer in graph_inputs.values():
                     buffer.zero_()
-                model_inputs.update(self._engram_graph_inputs)
+                model_inputs.update(graph_inputs)
                 return model_inputs
             prime_engram = getattr(self.model, "prime_engram_v2_graph_inputs", None)
             if prime_engram is not None:
@@ -340,6 +381,9 @@ class EngramModelState(AscendModelState):
     def _prepare_engram_before_forward(self, model, args, kwargs) -> None:
         if self.has_pending_engram:
             kwargs.update(self.prepare_engram())
+            return
+        if self._tp8_engram is not None:
+            self._tp8_engram.prepare_before_forward(model, self._cg_mode, args, kwargs)
 
     @property
     def has_pending_engram(self) -> bool:
