@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu
@@ -135,6 +137,57 @@ def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, c
     physical = table.cpu()[logical // block_size].long() * block_size + logical % block_size
     assert torch.equal(key.cpu(), rows[physical].bfloat16())
     assert torch.equal(value.cpu(), rows[physical, :512].bfloat16())
+
+
+@torch.inference_mode()
+def test_expanded_window_prefill_uses_physical_page_size():
+    torch.manual_seed(1024)
+    # First visible positions 63 and 256 exercise both unaligned and aligned window starts.
+    queries = 256
+    prefixes = (574, 767)
+    rows = queries * len(prefixes)
+    count = 2 * 1024
+    latent = torch.randn(count, 1, 512, device="npu", dtype=torch.bfloat16)
+    rope = torch.randn(count, 64, device="npu", dtype=torch.bfloat16)
+    payload, scales = torch_npu.npu_dynamic_block_quant(
+        latent, dst_type=torch.float8_e4m3fn, row_block_size=1, col_block_size=128
+    )
+    cache = pack_c8_components(payload, rope, scales).reshape(count, -1)
+    q_nope = torch.randn(rows, 64, 192, device="npu", dtype=torch.bfloat16)
+    q_rope = torch.randn(rows, 64, 64, device="npu", dtype=torch.bfloat16)
+    weight = torch.randn(64 * 448, 512, device="npu", dtype=torch.bfloat16) * 512**-0.5
+    sink = torch.zeros(64, device="npu")
+    meta = SimpleNamespace(
+        prefill_reqs=[True, True],
+        query_start_loc=[0, queries, rows],
+        seq_lens=[prefix + queries for prefix in prefixes],
+        expanded_window_plan=None,
+    )
+
+    def attend(data, page_size, block_table):
+        meta.block_table = block_table.to("npu")
+        return attention_ops.attend_expanded_window(
+            q_nope, q_rope, data, meta, weight, sink, 256**-0.5, block_size=page_size
+        )
+
+    reference_table = torch.arange(count // 64, dtype=torch.int32).reshape(2, -1)
+    assert attend(cache, 0, reference_table) is None
+    expected = attend(cache, 64, reference_table)
+    assert expected is not None
+    expected = expected.cpu()
+
+    for block_size in (32, 64, 128, 256):
+        table = torch.arange(count // block_size, dtype=torch.int32).flip(0).reshape(2, -1)
+        assert attend(cache[:-1], block_size, table) is None
+        assert attend(cache, block_size, table[:, :-1].contiguous()) is None
+
+        # Reverse physical pages and their mapping together to preserve the logical KV sequence.
+        reversed_cache = cache.view(-1, block_size, cache.shape[1]).flip(0).view_as(cache)
+        actual = attend(reversed_cache, block_size, table)
+        assert actual is not None
+        torch.testing.assert_close(
+            actual.cpu(), expected, rtol=2**-6, atol=2**-6, msg=lambda msg, size=block_size: f"block_size={size}: {msg}"
+        )
 
 
 @pytest.mark.parametrize(

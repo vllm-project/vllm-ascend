@@ -130,6 +130,38 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
         )
 
 
+@pytest.mark.parametrize(
+    ("query_start_loc", "seq_lens", "mm_prefix_ranges", "expected_lengths", "expected_first_row"),
+    [
+        # The chunk writes positions 0..3 while the image span continues to 6.
+        ([0, 4], [4], {0: [(2, 6)]}, [1, 2, 4, 4], [40, 41, 42, 43]),
+        # The chunk writes positions 8..11 while the image span continues to
+        # 15; positions 2..7 are already in the KV cache.
+        ([0, 4], [12], {0: [(2, 15)]}, [10, 10, 10, 10], list(range(42, 52))),
+    ],
+)
+def test_build_vision_bidirectional_swa_indices_clamps_span_to_chunk(
+    query_start_loc, seq_lens, mm_prefix_ranges, expected_lengths, expected_first_row
+):
+    indices, lengths = build_vision_bidirectional_swa_indices(
+        block_table=torch.tensor([[10, 11, 12, 13]], dtype=torch.int32),
+        window_size=4,
+        max_image_tokens=16,
+        block_size=4,
+        query_start_loc=torch.tensor(query_start_loc, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        mm_prefix_ranges=mm_prefix_ranges,
+        num_tokens=4,
+    )
+
+    assert lengths.tolist() == expected_lengths
+    # The third query token lies inside the span in both cases.
+    assert indices[2, 0, : len(expected_first_row)].tolist() == expected_first_row
+    # The block table maps position p to slot 40 + p, so no returned slot may
+    # point past the last position written by this chunk.
+    assert indices[:, 0].max() <= 40 + seq_lens[0] - 1
+
+
 @pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
 @pytest.mark.parametrize("logical", [False, True])
 def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
@@ -1950,9 +1982,13 @@ def test_prepared_cache_rejects_multistream_before_cache_access():
 
 
 def test_dsa_backend_selects_pcp():
-    with (
-        patch("vllm_ascend.attention.dsa_v1.is_pcp_enabled", return_value=True),
-    ):
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=8))
+    with patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=config):
+        with set_model_tag("dspark_head"):
+            assert AscendDSABackend.get_builder_cls() is AscendDSAMetadataBuilder
+            assert AscendDSABackend.get_impl_cls() is AscendDSAImpl
         assert AscendDSABackend.get_builder_cls() is AscendDSAPCPMetadataBuilder
         assert AscendDSABackend.get_impl_cls() is AscendDSAPCPImpl
         assert (
@@ -1967,7 +2003,6 @@ def test_dsa_backend_selects_pcp():
 def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     """Keep the PCP global path for mixed prefill/decode batches."""
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1
@@ -2018,9 +2053,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         replace=MagicMock(return_value=local_common),
     )
     gather_block_tables = MagicMock(return_value=global_block_tables)
-    pcp_manager = AscendPCPManager.__new__(AscendPCPManager)
-    pcp_manager._kernel_block_table_groups = {}
-    pcp_manager.dcp_world_size = 1
+    pcp_manager = AscendPCPManager(2, 1, torch.device("cpu"))
     pcp_manager._global_batch = global_batch
     pcp_manager._local_batch = SimpleNamespace(
         num_tokens=local_common.num_actual_tokens,
@@ -2033,9 +2066,8 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     )
     pcp_manager._global_batch_slot_mappings = global_slot_mappings
     pcp_manager._hidden_restore_idx = hidden_restore_idx
-    pcp_manager._padded_gather_idx = None
-    pcp_manager._gathered_kv_write_mask = None
     pcp_context = pcp_manager.build_attention_context()
+    assert pcp_context.segments_by_rank is None
     assert torch.equal(pcp_context.local_token_indices, torch.tensor([0, 4], dtype=torch.int64))
     global_metadata = AscendDSAMetadata(
         num_actual_tokens=5,
@@ -2059,6 +2091,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         autospec=True,
         return_value=local_metadata,
     ) as build_local:
+        common_attn_metadata.pcp_partitioned = True
         common_attn_metadata.pcp_context = pcp_context
         common_attn_metadata.pcp_cache_group_idx = 1
         actual = builder.build(
@@ -2109,7 +2142,6 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     seq_lens = torch.ones(graph_size, dtype=torch.int32) if is_dummy else torch.tensor([8, 9, 0, 0], dtype=torch.int32)
 
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1

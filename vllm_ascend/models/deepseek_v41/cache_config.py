@@ -6,8 +6,12 @@ from dataclasses import replace
 from itertools import chain, zip_longest
 
 import torch
+from vllm import envs as vllm_envs
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config.cache import _layout_from_name
+from vllm.config.utils import hash_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.utils import record_kv_cache_layout
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
@@ -15,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheTensor,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -42,6 +47,13 @@ INDEX_FOLD_ROWS = 8
 FLASHMLA_SWA_BYTES = 528
 FLASHMLA_LONG_BYTES = 288
 
+# Single-head V4.1 caches in place_deepseek_v41_cache's layer-major pool are
+# byte-identical in LBNHC and LBHNC; keep LBNHC first as the default order.
+SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
+    KVCacheLayout.LBNHC,
+    KVCacheLayout.LBHNC,
+)
+
 
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
@@ -62,6 +74,32 @@ def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
         raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
     if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
         raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
+    # V4.1 producer DCP shards long-context/index pages while keeping SWA
+    # replicated inside place_deepseek_v41_cache's layer-major single-backing
+    # pool. Pin the resolved layer-major layout here so engine-core
+    # resolve_kv_cache_layout does not misclassify mixed dcp_sharded + mixed
+    # page-size specs as a replicated draft requiring block-outermost layout.
+    requested = config.cache_config.kv_cache_layout or vllm_envs.VLLM_KV_CACHE_LAYOUT
+    layout = SUPPORTED_KV_CACHE_LAYOUTS[0] if requested is None else _layout_from_name(requested)
+    if layout not in SUPPORTED_KV_CACHE_LAYOUTS:
+        raise ValueError(
+            f"KV cache layout {requested!r} is not supported for DeepSeek V4.1 producer DCP; "
+            f"valid layouts: {[m.name for m in SUPPORTED_KV_CACHE_LAYOUTS]}."
+        )
+    if config.cache_config.kv_cache_layout is None:
+        record_kv_cache_layout(config.cache_config, layout.name)
+
+
+def prepare_pool_model_identity(config: VllmConfig) -> None:
+    """Preserve the scheduler's pool identity across worker-local HF config changes."""
+    model = config.model_config
+    if not hasattr(model, "_ascend_cp_pool_model_hash"):
+        model._ascend_cp_pool_model_hash = hash_config(model)
+
+    # DSpark normalizes the draft HF config in place, changing the speculative hash too.
+    spec = config.speculative_config
+    if spec is not None and spec.use_dspark() and not hasattr(spec, "_ascend_cp_pool_spec_hash"):
+        spec._ascend_cp_pool_spec_hash = hash_config(spec)
 
 
 def make_swa_cache_spec(

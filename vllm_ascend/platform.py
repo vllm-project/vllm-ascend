@@ -34,10 +34,12 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.context_parallel.generic_dcp import (
+    ProducerDCPValidator,
     get_producer_dcp_validator,
     is_pooled_pcp_producer,
     validate_producer_dcp_config,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -57,6 +59,7 @@ from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
+    bootstrap_flashinfer_op_env,
     check_kv_extra_config,
     enable_sfa_dcp,
     is_c8_mxfp_kv_quant,
@@ -77,8 +80,8 @@ if TYPE_CHECKING:
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
+    from vllm.v1.kv_cache_interface import KVCacheGroup
     from vllm_ascend.ascend_config import AscendConfig
-    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 else:
     ModelConfig = None
     SpeculativeConfig = None
@@ -88,16 +91,19 @@ else:
     MLAPrefillSelectorConfig = None
     AscendConfig = None
 
-# Keep Breakable CUDAGraph opt-in on Ascend. Upstream may auto-enable it
-# for selected architectures when the environment variable is absent.
-value = os.environ.setdefault("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
-logger.info_once(
-    "Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=%s.",
-    value,
-    scope="process",
-)
 
 _CUSTOM_OP_REGISTERED = False
+# TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
+# Remove once all models finish breakable-graph migration.
+_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
+    {
+        "Glm5NextForConditionalGeneration",
+        "DeepseekV4ForCausalLM",
+        "DeepseekV4ForConditionalGeneration",
+        "DeepSeekV4MTPModel",
+        "DeepseekV41ForCausalLM",
+    }
+)
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForCausalLM",
@@ -116,6 +122,14 @@ QWEN_FA3_TARGETS = frozenset(
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
+
+
+def apply_ascend_breakable_cudagraph_allowlist() -> None:
+    """Apply Ascend's breakable-graph allowlist in the current process."""
+    from vllm.config import vllm as _vllm_config
+
+    _vllm_config.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES
+    _vllm_config.default_breakable_cudagraph_architectures.cache_clear()
 
 
 def _split_visible_devices(value: str) -> list[str]:
@@ -250,6 +264,7 @@ class NPUPlatform(Platform):
         COMPRESSED_TENSORS_METHOD,
         FP8_METHOD,
         "deepseek_v4_fp8",
+        "inkling2",
         "modelopt_mxfp8",
         "mxfp8",
     ]
@@ -323,6 +338,7 @@ class NPUPlatform(Platform):
         """
         # Keep runtime initialization lazy and independent of compute-op flags.
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         import_module("vllm_ascend.vllm_ascend_C")
         return torch.ops._C_ascend.get_physical_device_id(device_id)
 
@@ -401,12 +417,6 @@ class NPUPlatform(Platform):
     @classmethod
     def set_device(cls, device: torch.device):
         torch.npu.set_device(device)
-
-    @classmethod
-    def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
-
-        register_ascend_kv_cache_specs()
 
     @classmethod
     def get_pass_manager_cls(cls) -> str:
@@ -580,6 +590,7 @@ class NPUPlatform(Platform):
         if _CUSTOM_OP_REGISTERED:
             return
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         _CUSTOM_OP_REGISTERED = True
 
     @classmethod
@@ -588,7 +599,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch(is_global_patch=True)
-
+        apply_ascend_breakable_cudagraph_allowlist()
         # Eager side-effect import: registers the Ascend KV-cache dtype
         # handlers (fp8 -> torch.float8_e4m3fn, int8, mxfp8) via vLLM's
         # register_kv_cache_dtype mechanism. This runs in the launcher
@@ -855,6 +866,25 @@ class NPUPlatform(Platform):
                     else:
                         has_topk = True
 
+    @staticmethod
+    def validate_model_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+        """Check model-specific hardware and parallelism constraints before worker startup."""
+        from transformers import DiffusionGemmaConfig
+
+        if isinstance(vllm_config.model_config.hf_config, DiffusionGemmaConfig):
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support prefill context parallelism. "
+                    "Set --prefill-context-parallel-size to 1."
+                )
+            if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+                raise ValueError(
+                    "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
+                    "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
+                )
+            if not is_950():
+                raise ValueError("DiffusionGemma on Ascend requires an Ascend 950DT NPU.")
+
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
@@ -876,6 +906,11 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        if not vllm_version_is("0.35.0") and vllm_config.cache_config.kv_cache_host_pinned:
+            raise ValueError("kv_cache_host_pinned is not supported on Ascend.")
+
+        _validate_model_config(vllm_config.model_config)
+        _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
@@ -898,13 +933,15 @@ class NPUPlatform(Platform):
 
         cls._validate_indexer_pp_config(vllm_config)
 
-        _validate_target_dcp_config(vllm_config)
+        producer_dcp = _validate_target_dcp_config(vllm_config)
+        _validate_draft_early_exit_config(vllm_config)
         _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
 
         # 3.Auto detect quantization method and verify cache dtype
+        _normalize_mistral_large4_kv_cache_dtype(vllm_config)
         maybe_auto_detect_quantization(vllm_config)
         from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
@@ -919,6 +956,7 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        cls.validate_model_config(vllm_config, ascend_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
@@ -937,9 +975,10 @@ class NPUPlatform(Platform):
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        # 9.Validate parallel layouts after resolving the graph mode.
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
+        _validate_full_graph_ep_lora(vllm_config, ascend_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -949,6 +988,10 @@ class NPUPlatform(Platform):
             from vllm_ascend.models import configure_kv_transfer
 
             configure_kv_transfer(vllm_config)
+
+        # Capture the pool identity after quantization detection and before worker startup.
+        if prepare_identity := getattr(producer_dcp, "prepare_pool_model_identity", None):
+            prepare_identity(vllm_config)
 
     @classmethod
     def set_additional_forward_context(
@@ -990,7 +1033,7 @@ class NPUPlatform(Platform):
             get_mrv2_in_profile_run,
             select_draft_moe_comm_routes,
             select_moe_comm_method,
-            use_cann_megamoe,
+            should_run_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -1046,10 +1089,12 @@ class NPUPlatform(Platform):
         draft_routing_config = get_mrv2_draft_routing_config()
         draft_moe_comm_types = None
         if draft_routing_config is None:
-            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+            moe_comm_type = select_moe_comm_method(
+                max_tokens_across_dp, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode
+            )
         else:
             moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
-                max_tokens_across_dp, draft_routing_config
+                max_tokens_across_dp, draft_routing_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
@@ -1067,7 +1112,7 @@ class NPUPlatform(Platform):
         extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "use_mega_moe": use_cann_megamoe(vllm_config),
+            "use_mega_moe": should_run_megamoe_for_batch(max_tokens_across_dp, vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
@@ -1133,6 +1178,32 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
         ", ".join(gqa_layer_ids),
         cache_config.cache_dtype,
     )
+
+
+def _validate_model_config(model_config: ModelConfig) -> None:
+    is_mistral_large4 = model_config.architecture == "MistralLarge4ForCausalLM" or (
+        model_config.architecture == "PixtralForConditionalGeneration"
+        and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
+    )
+    if is_mistral_large4 and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
+        raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
+
+
+def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
+    """Use Ascend's native FP8 SFA cache for the format selected by upstream Mistral Large 4."""
+    # TODO: Upstream Mistral Large 4 should select "fp8" instead of
+    # "fp8_ds_mla" when running on NPU. Remove this workaround once
+    # upstream supports NPU-specific KV cache dtype selection.
+    cache_config = vllm_config.cache_config
+    if cache_config.cache_dtype != "fp8_ds_mla":
+        return
+
+    model_config = vllm_config.model_config
+    if model_config.architecture == "MistralLarge4ForCausalLM" or (
+        model_config.architecture == "PixtralForConditionalGeneration"
+        and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
+    ):
+        cache_config.cache_dtype = "fp8"
 
 
 def _normalize_sleep_backend(model_config) -> None:
@@ -1856,11 +1927,8 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
-                "vllm::dsa_forward",
-                "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
-                "vllm::glm5next_kda_forward_with_output",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_with_output",
@@ -1968,7 +2036,7 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     defaults to on while each of the modes below is an explicit user opt-in.
     """
     cache_config = vllm_config.cache_config
-    if cache_config is None or not getattr(cache_config, "swa_bounded_replay", False):
+    if cache_config is None or not cache_config.swa_bounded_replay:
         return
 
     mode = _swa_bounded_replay_unsupported_mode(ascend_config)
@@ -2106,7 +2174,7 @@ def allows_dcp_kv_interleave_auto_resolution(vllm_config: VllmConfig) -> bool:
 
 def adjust_dcp_kv_cache_interleave_size(
     vllm_config: VllmConfig,
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
 ) -> None:
     """Fill the default DCP KV cache interleave from the global cache groups."""
     if (
@@ -2147,6 +2215,39 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
 
         if is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
             raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
+
+
+def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Check the AllGather layout required by full-graph EP LoRA."""
+    parallel = vllm_config.parallel_config
+    if (
+        vllm_config.lora_config is None
+        or not parallel.enable_expert_parallel
+        or not vllm_config.model_config.is_moe
+        or vllm_config.model_config.enforce_eager
+        or not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        return
+
+    # The EP group spans TP, DP and PCP and is created later by the worker.
+    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size * parallel.prefill_context_parallel_size
+    if ep_size == 1:
+        return
+    if parallel.use_sequence_parallel_moe:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires MoE sequence parallelism off. "
+            "Unset additional_config.enable_flashcomm1 and VLLM_ASCEND_ENABLE_FLASHCOMM1 to disable FlashComm1."
+        )
+    if parallel.prefill_context_parallel_size != 1:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires prefill context parallelism size 1. "
+            "Set --prefill-context-parallel-size 1."
+        )
+    if parallel.expert_placement_strategy != "linear" or ascend_config.mix_placement:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires linear expert placement. "
+            "Set --expert-placement-strategy linear and disable additional_config.mix_placement."
+        )
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
@@ -2272,7 +2373,6 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not getattr(spec, "enable_adaptive_verification", False)
         and selector.attn_type == AttentionType.DECODER
@@ -2711,18 +2811,20 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
             )
 
 
-def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
-    """Validate DCP support for the target model."""
+def _validate_target_dcp_config(vllm_config: VllmConfig) -> ProducerDCPValidator | None:
+    """Return the model adapter only for a validated producer DCP deployment."""
     if vllm_config.parallel_config.decode_context_parallel_size <= 1:
-        return
+        return None
 
     model_config = vllm_config.model_config
     if (validator := get_producer_dcp_validator(model_config)) is not None:
         validate_producer_dcp_config(vllm_config, validator)
-    elif not model_supports_dcp(model_config):
+        return validator
+    if not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
         )
+    return None
 
 
 def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
@@ -2751,6 +2853,27 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     if num_experts == 384:
         return "V4 Pro"
     return None
+
+
+def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_config.watermark_config is None or spec.prefill_context_kv_only:
+        return
+    # Only probabilistic drafts pass watermark tensors to the NPU rejection sampler.
+    if spec.draft_sample_method == "probabilistic":
+        raise ValueError(
+            "Watermarking with probabilistic speculative decoding is not supported on NPU. "
+            "Remove --watermark-config or disable speculative decoding."
+        )
+
+
+def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_version_is("0.35.0"):
+        return
+
+    if spec.draft_early_exit:
+        raise ValueError("draft_early_exit requires CUDA graph WHILE nodes and is not supported on Ascend.")
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:

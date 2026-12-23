@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
@@ -25,7 +26,10 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, requires_padded_page_layout
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import query_block_hits
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    BatchResultShapeError,
+    query_block_hits,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -223,36 +227,48 @@ def _certified_shared_slots(config, caches):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT, as_kv_cache_tensors
 
     owner_groups = {name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
+    blocks = config.num_blocks
+    if blocks <= 0:
+        return {}
+
+    # Group layer placements sharing one physical slot window across both
+    # positive-layer_stride overlay descriptors and legacy layer_stride == 0.
+    candidates: dict[tuple[int, int, int, int, int], list[tuple[str, tuple[torch.Tensor, ...]]]] = {}
+    for descriptor in getattr(config, "kv_cache_tensors", ()):
+        stride = descriptor.block_stride
+        layer_stride = descriptor.layer_stride
+        slot_bytes = stride * blocks
+        if stride <= 0 or layer_stride < 0 or descriptor.offset < 0:
+            continue
+        for layer_idx, name in enumerate(descriptor.layers):
+            slot_offset = descriptor.offset + layer_idx * layer_stride
+            if slot_offset + slot_bytes > descriptor.size or name not in caches:
+                continue
+            parts = tuple(tensor for tensor in as_kv_cache_tensors(caches[name]) if tensor.numel())
+            storages = {(tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes()) for tensor in parts}
+            if not parts or len(storages) != 1:
+                continue
+            ((storage, storage_bytes),) = storages
+            key = (storage, storage_bytes, descriptor.size, slot_offset, stride)
+            candidates.setdefault(key, []).append((name, parts))
+
     slots: dict[str, _SharedSlot] = {}
-    for index, descriptor in enumerate(getattr(config, "kv_cache_tensors", ())):
-        names = descriptor.layers
+    for index, ((storage, storage_bytes, backing_size, slot_offset, stride), entries) in enumerate(candidates.items()):
+        names = [name for name, _ in entries]
         groups = {owner_groups.get(name) for name in names}
-        stride, blocks = descriptor.block_stride, config.num_blocks
+        base = (storage + KV_CACHE_BUFFER_ALIGNMENT - 1) // KV_CACHE_BUFFER_ALIGNMENT * KV_CACHE_BUFFER_ALIGNMENT
+        slot_base = base + slot_offset
         if (
             len(names) < 2
             or len(groups) != len(names)
             or None in groups
-            or not all(name in caches for name in names)
-            or descriptor.layer_stride != 0
-            or descriptor.offset != 0
-            or stride <= 0
-            or blocks <= 0
-            or descriptor.size != stride * blocks
+            or base + backing_size > storage + storage_bytes
+            or slot_base + stride * blocks > storage + storage_bytes
         ):
             continue
-        parts = [tuple(tensor for tensor in as_kv_cache_tensors(caches[name]) if tensor.numel()) for name in names]
-        if not all(parts):
-            continue
-        tensors = [tensor for owner in parts for tensor in owner]
-        storages = {(tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes()) for tensor in tensors}
-        if len(storages) != 1:
-            continue
-        ((storage, storage_bytes),) = storages
-        base = (storage + KV_CACHE_BUFFER_ALIGNMENT - 1) // KV_CACHE_BUFFER_ALIGNMENT * KV_CACHE_BUFFER_ALIGNMENT
-        if base + descriptor.size > storage + storage_bytes:
-            continue
-        if all(_uses_slot_pages(tensor, base, stride, blocks) for tensor in tensors):
-            slots.update((name, _SharedSlot(index, base, stride, blocks, owner_groups[name])) for name in names)
+        tensors = [tensor for _, parts in entries for tensor in parts]
+        if all(_uses_slot_pages(tensor, slot_base, stride, blocks) for tensor in tensors):
+            slots.update((name, _SharedSlot(index, slot_base, stride, blocks, owner_groups[name])) for name in names)
     return slots
 
 
@@ -277,7 +293,7 @@ def _exclusive_group_blocks(requests):
     for request in requests:
         for gid, blocks in enumerate(request.block_ids_by_group):
             for block in blocks:
-                if block > 0 and owners.setdefault(block, gid) != gid:
+                if block != NULL_BLOCK_ID and owners.setdefault(block, gid) != gid:
                     return False
     return True
 
@@ -572,8 +588,8 @@ class SharedPoolTransfer:
                     block = blocks[index]
                 if hash_index >= len(request.block_hashes):
                     raise ValueError("Shared object has no committed prefix hash")
-                if block <= 0:
-                    if layout.state and writing and block == 0:
+                if block == NULL_BLOCK_ID:
+                    if layout.state and writing:
                         # Align mode retains only materialized checkpoints.
                         # A null historical slot must never be published using
                         # the bytes of the current live state.
@@ -637,14 +653,20 @@ class SharedPoolTransfer:
         try:
             for request in metadata.requests:
                 if request.can_save and self.worker.can_put:
-                    plans = self._write_plans(request, seen)
-                    if request.published_prompt_end and not plans:
+                    try:
+                        plans = self._write_plans(request, seen)
+                        if request.published_prompt_end and not plans:
+                            if request.event_id is not None:
+                                self.completed_events[request.event_id] = 1
+                            continue
+                        # Recheck the remaining keys immediately before allocation.
+                        session = self.io.begin(plans, writing=True)
+                    except BatchResultShapeError as exc:
+                        # Both readability probes precede allocation and DMA.
                         if request.event_id is not None:
                             self.completed_events[request.event_id] = 1
+                        logger.error("Shared pool save probe failed for request %s: %s", request.req_id, exc)
                         continue
-                    # Recheck the remaining keys immediately before allocation.
-                    try:
-                        session = self.io.begin(plans, writing=True)
                     except MemCacheAllocationError:
                         if not skip_unallocated:
                             raise

@@ -76,8 +76,10 @@ run of one platform cannot erase a failure on another. The `ci-gate` check reads
 the label live and fails with a message telling the author to fix the failure
 and retry with the failed test names (see the notes below; a bare `/ci nightly`
 dispatches nothing). Whenever the verdict is block or clear, the bot
-re-runs only the `ci-gate` job - never the NPU jobs and never the whole run - so
-unrelated code or test failures stay red and their results are not reset.
+dispatches `ci-gate-evaluate` so `ci-gate` is re-derived in place (on frozen
+release branches it re-runs only the legacy `ci-gate` job) - never the NPU
+jobs and never the whole run - so unrelated code or test failures stay red and
+their results are not reset.
 
 Notes:
 
@@ -112,9 +114,10 @@ Notes:
   alone starts no E2E run, so the new head has no `ci-gate` check until one is
   requested.
 - Removing the label by hand does not by itself re-evaluate an existing
-  `ci-gate` check (the workflow does not trigger on `unlabeled`). Re-run the
-  failed `ci-gate` job from the Actions page, or comment `/ci rerun`. The next
-  non-presmoke nightly completion re-applies the label if the failure persists.
+  `ci-gate` check run (no workflow triggers on `unlabeled`). Comment `/ci run`
+  (or submit a review / trigger another gate evaluation) to refresh `ci-gate`.
+  The next non-presmoke nightly completion re-applies the label if the failure
+  persists.
 
 ## Trigger tests from your PR
 
@@ -338,9 +341,11 @@ The workflow will:
 **My `/ci nightly` comment was blocked during the maintenance window.**
 
 - If the repository variable `NIGHTLY_COMMAND_BLOCK_WINDOW` is set and the current
-  Beijing time is inside the configured range, `/ci nightly` and `/ci weekly` are
-  intentionally blocked to protect the third-party scheduling tests. The bot replies
-  with the active window; retry after it ends. See
+  Beijing time is inside the configured range, `/ci nightly`, `/ci weekly` and
+  `/ci presmoke` are intentionally blocked to protect the third-party scheduling
+  tests. The bot replies with the active window; retry after it ends. Users with
+  write access or above can still run `/ci nightly` and `/ci presmoke` inside the
+  window; `/ci weekly` stays blocked for everyone. See
   [For maintainers: scheduling and operations](#for-maintainers-scheduling-and-operations).
 
 **Only some tests ran, not the ones I expected.**
@@ -386,8 +391,10 @@ switch followed by an `HH:MM-HH:MM` range in Beijing time (UTC+8):
 Switch aliases are `true/1/yes/on` and `false/0/no/off` (case-insensitive); a space
 or comma may separate the switch from the range. Cross-midnight ranges are
 supported. While the gate is enabled and the current Beijing time falls inside the
-range, `/ci nightly` and `/ci weekly` comments do not dispatch tests; the bot replies with
-the active window instead.
+range, `/ci nightly`, `/ci weekly` and `/ci presmoke` comments do not dispatch tests;
+the bot replies with the active window instead. Users with write access or above
+bypass the gate for `/ci nightly` and `/ci presmoke` (incident handling); `/ci weekly`
+is blocked for everyone.
 
 ### Scheduled runs and the PR-run drain
 

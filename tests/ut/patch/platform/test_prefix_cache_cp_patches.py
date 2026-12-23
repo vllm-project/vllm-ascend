@@ -304,8 +304,7 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     assert full_mgr.cache_hit_alignment_tokens == scheduler_size
     assert tail_mgr.cache_hit_alignment_tokens == scheduler_size
     assert tail_mgr.req_to_blocks["old"][0].block_hash is None
-    full_mgr.free("old")
-    tail_mgr.free("old")
+    coordinator.free(request)
     result = coordinator.find_longest_cache_hit(hashes, 64)
     assert result[1] == 64
     assert len(result[0]) == 2
@@ -313,7 +312,7 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     assert result[0][1] == []
     tail_mgr.allocate_external_computed_blocks("new", 64, 0)
     assert len(tail_mgr.req_to_blocks["new"]) == 1
-    tail_mgr.free("new")
+    coordinator.free(SimpleNamespace(request_id="new"))
 
 
 def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:

@@ -26,7 +26,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder, FlashMLASWAMetadataBuilder
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
@@ -41,7 +41,7 @@ from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicLinearMe
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 from vllm_ascend.worker.device_metadata import DeviceMetadataExecutor
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
 
 @pytest.mark.parametrize("actual,padded", [(4, 4), (3, 4), (0, 4), (0, 0)])
@@ -71,8 +71,10 @@ def test_cache_row_gather_keeps_padding_and_restore_order(monkeypatch, actual, p
 
 @pytest.mark.parametrize("pcp", [False, True])
 def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, pcp):
-    config = {"pcp": pcp}
-    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: config["pcp"])
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=8 if pcp else 1))
+    monkeypatch.setattr("vllm_ascend.attention.utils.get_current_vllm_config", lambda: config)
     expected = (
         (dsa_v41_cp.AscendDSAV41PCPMetadataBuilder, dsa_v41_cp.AscendDSAV41PCPImpl)
         if pcp
@@ -81,8 +83,9 @@ def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, p
     assert dsa_v41_cp.get_v41_cp_classes() == expected
     assert dsa_v41.DeepseekV41CacheBackend.get_builder_cls() is expected[0]
     assert dsa_v41.DeepseekV41CacheBackend.supports_pcp()
-    config["pcp"] = False
-    assert dsa_v41_cp.get_v41_cp_classes() == (dsa_v41.AscendDSAV41MetadataBuilder, dsa_v41.AscendDSAV41Impl)
+    with set_model_tag("dspark_head"):
+        assert dsa_v41_cp.get_v41_cp_classes() == (dsa_v41.AscendDSAV41MetadataBuilder, dsa_v41.AscendDSAV41Impl)
+    assert dsa_v41_cp.get_v41_cp_classes() == expected
 
 
 LAYER = "model.layers.0.attn"
@@ -92,6 +95,32 @@ PREFIXES = {
     "index_k": "model.layers.0.indexer.k_cache",
     "compressor_state": "model.layers.0.compressor.state_cache",
 }
+
+
+def _rank_segments(batch, world, *, decode_sharded=False, dcp=1):
+    if batch.is_dummy:
+        return None
+    manager = AscendPCPManager(world, 0, torch.device("cpu"), shard_decode_requests=decode_sharded, dcp_world_size=dcp)
+    prefilling = apply_prefill_as_decode_mask(batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None))
+    segments, _ = manager._build_batch_layout(
+        batch.num_scheduled_tokens, batch.num_computed_tokens_np, prefilling, batch.query_start_loc_np
+    )
+    return segments
+
+
+def _c2_metadata(batch, rank_segments, rank):
+    return dsa_v41_cp.build_v41_pcp_c2_metadata(
+        batch,
+        len(rank_segments),
+        rank,
+        torch.device("cpu"),
+        rank_segments=rank_segments,
+        min_send_rows=0,
+        num_local_reqs=len(rank_segments[rank]),
+        num_ring_rows=0,
+        buffers=None,
+        buffer_capacity=0,
+    )
 
 
 @pytest.mark.parametrize("world", [2, 4, 8, 16])
@@ -111,6 +140,7 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
     positions = np.asarray(positions, dtype=np.int32)
     actual_tokens = int(starts[-1]) - drop_tail
     batch = SimpleNamespace(
+        is_dummy=False,
         num_reqs=len(lengths),
         num_tokens=actual_tokens,
         num_scheduled_tokens=lengths,
@@ -118,6 +148,8 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
         num_computed_tokens_np=positions,
         is_prefilling_np=np.ones(len(lengths), dtype=np.bool_),
     )
+    rank_segments = _rank_segments(batch, world)
+    optimistic_batch = SimpleNamespace(**(vars(batch) | {"num_computed_tokens_np": positions + 1}))
     rank_c2_metadata, rank_rows, gathered = [], [], []
     for rank in range(world):
         rows: list[int] = []
@@ -129,30 +161,8 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                 if offset < length:
                     segment_starts.append((req, int(starts[req]) + offset))
                     rows.extend(range(int(starts[req]) + offset, int(starts[req]) + min(offset + chunk, length)))
-        c2_metadata = dsa_v41_cp.build_v41_pcp_c2_metadata(
-            batch,
-            world,
-            rank,
-            torch.device("cpu"),
-            decode_sharded=False,
-            min_send_rows=0,
-            num_local_reqs=len(segment_starts),
-            num_ring_rows=0,
-            buffers=None,
-            buffer_capacity=0,
-        )
-        optimistic = dsa_v41_cp.build_v41_pcp_c2_metadata(
-            SimpleNamespace(**(vars(batch) | {"num_computed_tokens_np": positions + 1})),
-            world,
-            rank,
-            torch.device("cpu"),
-            decode_sharded=False,
-            min_send_rows=0,
-            num_local_reqs=len(segment_starts),
-            num_ring_rows=0,
-            buffers=None,
-            buffer_capacity=0,
-        )
+        c2_metadata = _c2_metadata(batch, rank_segments, rank)
+        optimistic = _c2_metadata(optimistic_batch, rank_segments, rank)
         for field in fields(c2_metadata):
             torch.testing.assert_close(getattr(c2_metadata, field.name), getattr(optimistic, field.name))
         send_rows = torch.full_like(c2_metadata.send_token_indices, -1)
@@ -199,28 +209,19 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
 def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
     length = max(end for rank in segments for _, end in rank)
     batch = SimpleNamespace(
+        is_dummy=False,
         num_reqs=1,
         num_tokens=length,
+        num_computed_tokens_np=np.array([0]),
         num_scheduled_tokens=np.array([length]),
         query_start_loc_np=np.array([0, length]),
         is_prefilling_np=np.array([True]),
     )
+    rank_segments = _rank_segments(batch, 2, decode_sharded=True, dcp=dcp)
     metadata, sent = [], []
     for rank, chunks in enumerate(segments):
         rows = torch.tensor([row for start, end in chunks for row in range(start, end)], dtype=torch.long)
-        plan = dsa_v41_cp.build_v41_pcp_c2_metadata(
-            batch,
-            2,
-            rank,
-            torch.device("cpu"),
-            decode_sharded=True,
-            dcp_world_size=dcp,
-            min_send_rows=0,
-            num_local_reqs=len(chunks),
-            num_ring_rows=0,
-            buffers=None,
-            buffer_capacity=0,
-        )
+        plan = _c2_metadata(batch, rank_segments, rank)
         payload = torch.full_like(plan.send_token_indices, -1)
         payload[plan.send_valid_mask] = rows[plan.send_token_indices[plan.send_valid_mask]]
         sent.append(payload)
@@ -238,29 +239,21 @@ def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
 def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len):
     """Gather cached prompt tails from their decode owner, including draft tokens."""
     batch = SimpleNamespace(
+        is_dummy=False,
         num_reqs=2,
         num_tokens=1 + query_len,
+        num_computed_tokens_np=np.array([4, 127]),
         num_scheduled_tokens=np.array([1, query_len], dtype=np.int32),
         query_start_loc_np=np.array([0, 1, 1 + query_len], dtype=np.int32),
         is_prefilling_np=np.array([False, True]),
         prefill_runs_as_decode_np=np.array([False, True]),
     )
     # Decode requests are owned round-robin. Each rank's local rows start at zero.
+    rank_segments = _rank_segments(batch, world, decode_sharded=True)
     rank_rows = [[0], list(range(1, batch.num_tokens))] + [[] for _ in range(world - 2)]
     rank_metadata, gathered_rows = [], []
     for rank, rows in enumerate(rank_rows):
-        metadata = dsa_v41_cp.build_v41_pcp_c2_metadata(
-            batch,
-            world,
-            rank,
-            torch.device("cpu"),
-            decode_sharded=True,
-            min_send_rows=0,
-            num_local_reqs=int(bool(rows)),
-            num_ring_rows=0,
-            buffers=None,
-            buffer_capacity=0,
-        )
+        metadata = _c2_metadata(batch, rank_segments, rank)
         assert int(metadata.send_valid_mask.sum()) == len(rows)
         assert metadata.prev_token_row_indices.tolist() == ([-1] if rows else [])
         sent_rows = torch.full_like(metadata.send_token_indices, -1)
@@ -605,6 +598,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         gathered_slots[peer, : len(ids)] = slots[ids]
     context = AscendPCPAttentionContext(
         global_batch=global_batch,
+        segments_by_rank=_rank_segments(global_batch, world, decode_sharded=decode_sharded),
         global_block_tables=(tables, tables if scenario == "dummy" else tables + 16),
         global_slot_mappings=torch.stack([global_slots, torch.where(global_slots >= 0, global_slots + 128, -1)]),
         hidden_restore_idx=restore,
@@ -645,11 +639,9 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         positions=local_positions,
         is_prefilling=torch.tensor(local_flags),
         attn_state=scenario,
+        pcp_context=context,
+        pcp_cache_group_idx=0,
     )
-    # Populate the new common-metadata interface while retaining keyword
-    # arguments at call sites for compatibility with the branch's runner.
-    local.pcp_context = context
-    local.pcp_cache_group_idx = 0
     return SimpleNamespace(
         local=local,
         context=context,
@@ -687,11 +679,20 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
-    def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders):
-        owners = builders(2, 1, specialized=True, decode_sharded=True)
+    def test_compact_replay_skips_c2_metadata(self, builders):
+        batch = _batch(2, 0, "prefill")
+        common = batch.local.replace(pcp_context=replace(batch.context, segments_by_rank=None))
+        swa = builders(specialized=True)["swa"]
+        metadata = swa.build(0, common, build_compressor_metadata=False)
+        assert metadata.c2_metadata is None
+        assert metadata.global_metadata.num_actual_tokens == len(batch.positions)
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders, rank):
+        owners = builders(2, rank, specialized=True, decode_sharded=True)
         addresses = None
         for scenario in ("decode", "dummy", "decode"):
-            batch = _batch(2, 1, scenario, decode_sharded=True)
+            batch = _batch(2, rank, scenario, decode_sharded=True)
             batch.graph = True
             metadata = _build_planes(owners, batch)
             c2_metadata = metadata[PREFIXES["swa"]].c2_metadata
@@ -700,7 +701,10 @@ class TestPCPMetadata:
                 addresses = current
             assert current == addresses
             assert c2_metadata.send_token_indices.numel() == batch.local.num_input_tokens
-            assert torch.all(c2_metadata.ring_request_indices[len(batch.positions) :] == -1)
+            live = 0 if scenario == "dummy" else len(batch.positions)
+            assert torch.all(c2_metadata.ring_request_indices[live:] == -1)
+            assert c2_metadata.send_valid_mask.sum() == int(scenario != "dummy")
+            assert c2_metadata.ring_request_indices[:live].tolist() == list(range(live))
 
     @pytest.mark.parametrize("graph_width", [1, 8])
     @pytest.mark.parametrize("packed_cache", [False, True])
@@ -986,7 +990,9 @@ class TestPCPMetadata:
         # PCP context and must get the ordinary, PCP=1-shaped metadata.
         common = _batch(2, 0, "decode").local
         # Replicated drafts keep rank-local slots, unlike target PCP batches.
-        common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
+        common = common.replace(
+            slot_mapping=common.slot_mapping[: common.num_input_tokens], pcp_context=None, pcp_cache_group_idx=None
+        )
         for builder in builders().values():
             metadata = builder.build(0, common)
             assert not isinstance(metadata, dsa_v41_cp.AscendDSAV41PCPMetadata)
