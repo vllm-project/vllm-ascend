@@ -25,7 +25,6 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
 )
@@ -119,7 +118,6 @@ def _kpool_scheduler(
     monkeypatch, *, scheduler_cls=Scheduler, dcp=8, backend="memcache", reuse=True, full_pages=True, apc=True
 ):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     config = create_vllm_config(max_num_batched_tokens=34816, block_size=1152)
     config.parallel_config.decode_context_parallel_size = dcp
     config.cache_config.num_gpu_blocks = 128
