@@ -141,8 +141,8 @@ def test_post_process_aligns_weights_without_modifying_target(
             assert actual is not original
             assert actual.weight.data_ptr() != original.weight.data_ptr()
             expected_prefix = ""
-            if not is_embed:
-                expected_prefix = "lm_head" if lmhead_tp else "draft.projection"
+            if not is_embed and lmhead_tp:
+                expected_prefix = "lm_head"
             assert actual.prefix == expected_prefix
             torch.testing.assert_close(actual.weight, target_weight @ rotation.T if rotated else target_weight)
         else:

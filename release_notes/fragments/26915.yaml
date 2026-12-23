@@ -2,7 +2,5 @@ pr: 26915
 entries:
   - category: bugfix
     text: >-
-      PCP and fine-grained tensor parallelism now recognize unnamed input
-      embeddings and LM heads with matching vocabulary dimensions. PCP logits
-      gathering restores the full vocabulary for compatible tied weights.
-      Incompatible tied PCP or fine-grained TP layouts are rejected before inference.
+      Qwen4Exp now shards input embeddings correctly when PCP embedding
+      weight sharding or fine-grained embedding tensor parallelism is enabled.

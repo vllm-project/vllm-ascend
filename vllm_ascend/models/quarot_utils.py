@@ -161,9 +161,8 @@ def align_draft_weights(model, projection, vllm_config):
         prefix = ""
         # Rebuilt draft heads opt into fine-grained TP only; without it,
         # use standard TP even when the target enables PCP vocabulary sharding.
-        if name == "lm_head":
-            # An empty prefix would infer a target vocabulary head from its shape.
-            prefix = "lm_head" if lmhead_tp_enable() else "draft.projection"
+        if name == "lm_head" and lmhead_tp_enable():
+            prefix = "lm_head"
         with torch.device(weight.device):
             layer = layer_cls(
                 target_config.vocab_size,

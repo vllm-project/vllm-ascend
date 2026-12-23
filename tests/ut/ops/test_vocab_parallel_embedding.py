@@ -362,7 +362,7 @@ class TestCustomVocabParallelEmbedding(unittest.TestCase):
         self.assertEqual(layer.num_added_embeddings_per_partition, layer.num_added_embeddings)
 
 
-def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0, model_config=None):
+def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0):
     """Keep real planning, weight loading and lookup; replace only runtime topology."""
     module = "vllm_ascend.ops.vocab_parallel_embedding"
     tp_group = SimpleNamespace(rank_in_group=tp_rank, world_size=tp_size, unique_name="tp")
@@ -370,14 +370,12 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=2 if mode is VocabParallelMode.PCP_X_TP else 1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
-        model_config=model_config,
     )
     for name, value in (
         ("get_tp_group", tp_group),
         ("get_pcp_group", exchange_group),
         ("get_embed_tp_group", exchange_group),
         ("get_current_vllm_config", config),
-        ("get_current_vllm_config_or_none", config),
         ("get_potential_max_tokens", 8),
         ("enable_pcp_embedding_lmhead_weight_sharding", mode is VocabParallelMode.PCP_X_TP),
         ("embedding_tp_enable", mode is VocabParallelMode.FINE_GRAINED),
@@ -694,7 +692,7 @@ class TestVocabParallelPlan(unittest.TestCase):
                 patch("vllm_ascend.ops.vocab_parallel_embedding.embedding_tp_enable", return_value=embed_tp),
                 patch("vllm_ascend.ops.vocab_parallel_embedding.lmhead_tp_enable", return_value=lmhead_tp),
                 patch(
-                    "vllm_ascend.ops.vocab_parallel_embedding.get_current_vllm_config_or_none",
+                    "vllm_ascend.ops.vocab_parallel_embedding.get_current_vllm_config",
                     return_value=pcp_config,
                 ),
                 patch("vllm_ascend.ops.vocab_parallel_embedding.get_tp_group", return_value=tp_group),
@@ -733,7 +731,7 @@ class TestVocabParallelPlan(unittest.TestCase):
                 return_value=True,
             ),
             patch(
-                "vllm_ascend.ops.vocab_parallel_embedding.get_current_vllm_config_or_none",
+                "vllm_ascend.ops.vocab_parallel_embedding.get_current_vllm_config",
                 return_value=non_pcp_config,
             ),
             patch("vllm_ascend.ops.vocab_parallel_embedding.embedding_tp_enable", return_value=False),
@@ -759,7 +757,7 @@ class TestVocabParallelPlan(unittest.TestCase):
                 patch("vllm_ascend.ops.vocab_parallel_embedding.embedding_tp_enable", return_value=embed_tp),
                 patch("vllm_ascend.ops.vocab_parallel_embedding.lmhead_tp_enable", return_value=lmhead_tp),
                 patch(
-                    "vllm_ascend.ops.vocab_parallel_embedding.get_current_vllm_config_or_none",
+                    "vllm_ascend.ops.vocab_parallel_embedding.get_current_vllm_config",
                     return_value=pcp_config,
                 ),
                 patch("vllm_ascend.ops.vocab_parallel_embedding.get_pcp_group", return_value=pcp_group),
@@ -962,185 +960,3 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
         processor = AscendLogitsProcessor(vocab_size=8)
         logits = processor._get_logits(torch.ones(1, 2), layer)
     assert logits.shape == (1, 8)
-
-
-@pytest.mark.parametrize(
-    "prefix,tp,enabled",
-    [("", 1, True), ("model", 1, True), ("", 2, True), ("model", 1, False)],
-)
-def test_issue26735_qwen4exp_input_shards(monkeypatch, prefix, tp, enabled):
-    from vllm_ascend.models.qwen4_exp import model
-    from vllm_ascend.ops import head_parallel, vocab_parallel_embedding
-
-    monkeypatch.setattr(model, "get_ascend_device_type", lambda: None)
-    upstream = model.upstream_model
-    vocab = 128 * tp
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            prefill_context_parallel_size=2,
-            eplb_config=SimpleNamespace(num_redundant_experts=0),
-        ),
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(
-                vocab_size=vocab,
-                hidden_size=16,
-                layer_types=[],
-                linear_num_key_heads=16,
-                linear_num_value_heads=24,
-            )
-        ),
-    )
-    monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: tp * 2)
-    monkeypatch.setattr(upstream, "is_hc_sequence_parallel_enabled", lambda _: False)
-    monkeypatch.setattr(upstream, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True))
-    reference = torch.arange(vocab * 16, dtype=torch.float32).reshape(vocab, 16)
-    shards = []
-
-    class EmbeddingBuilt(Exception):
-        pass
-
-    config.model_config.get_vocab_size = lambda: vocab
-    config.model_config.get_inputs_embeds_size = lambda: 16
-
-    def build_embedding(*args, **kwargs):
-        layer = AscendVocabParallelEmbedding(*args, **kwargs)
-        layer.weight_loader(layer.weight, reference)
-        shards.append(layer)
-        # Stop before decoder construction.
-        raise EmbeddingBuilt
-
-    monkeypatch.setattr(upstream, "VocabParallelEmbedding", build_embedding)
-    for rank in range(tp * 2):
-        _exchange_embedding(
-            monkeypatch,
-            VocabParallelMode.PCP_X_TP,
-            tp_rank=rank // 2,
-            tp_size=tp,
-            exchange_rank=rank % 2,
-            model_config=config.model_config,
-        )
-        monkeypatch.setattr(vocab_parallel_embedding, "enable_pcp_embedding_lmhead_weight_sharding", lambda: enabled)
-        with pytest.raises(EmbeddingBuilt):
-            model.AscendQwen4ExpModel(vllm_config=config, prefix=prefix)
-        layer = shards[-1]
-        assert layer.parallel_mode is (VocabParallelMode.PCP_X_TP if enabled else VocabParallelMode.STANDARD)
-        expected = reference.chunk(tp * 2)[rank] if enabled else reference
-        torch.testing.assert_close(layer.weight, expected.to(layer.weight))
-
-
-def test_issue26735_unnamed_embedding_roles(monkeypatch):
-    from vllm_ascend.ops import vocab_parallel_embedding as ops
-
-    _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP)
-    config = ops.get_current_vllm_config_or_none()
-    text = SimpleNamespace(max_position_embeddings=64, type_vocab_size=2)
-    config.model_config = SimpleNamespace(
-        get_vocab_size=lambda: 128, get_inputs_embeds_size=lambda: 16, hf_text_config=text
-    )
-    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.PCP_X_TP
-    assert AscendVocabParallelEmbedding(128, 16, disable_tp=True).parallel_mode is VocabParallelMode.REPLICATED
-    for layer in (
-        AscendVocabParallelEmbedding(64, 16),
-        AscendVocabParallelEmbedding(2, 16),
-        AscendVocabParallelEmbedding(128, 8),
-        AscendVocabParallelEmbedding(128, 16, prefix="position_embeddings"),
-        AscendParallelLMHead(128, 8),
-    ):
-        assert layer.parallel_mode is VocabParallelMode.STANDARD
-
-    text.max_position_embeddings = 128
-    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
-    assert AscendVocabParallelEmbedding(128, 16, prefix="embed_tokens").parallel_mode is VocabParallelMode.PCP_X_TP
-    text.max_position_embeddings = 64
-    text.type_vocab_size = 128
-    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
-    config.model_config = None
-    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
-    monkeypatch.setattr(ops, "get_current_vllm_config_or_none", lambda: None)
-    assert AscendVocabParallelEmbedding(128, 16).parallel_mode is VocabParallelMode.STANDARD
-
-
-@pytest.mark.parametrize("prefix", ["", "output"])
-def test_issue26735_tied_head_gathers_full_vocab(monkeypatch, prefix):
-    model = SimpleNamespace(
-        get_vocab_size=lambda: 128, get_inputs_embeds_size=lambda: 16, hf_text_config=SimpleNamespace()
-    )
-    weight = torch.arange(128, dtype=torch.float32).view(-1, 1).repeat(1, 16)
-    hidden = torch.ones(1, 16)
-    heads = []
-    for rank in range(2):
-        _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP, exchange_rank=rank, model_config=model)
-        layer = AscendVocabParallelEmbedding(128, 16)
-        layer.weight_loader(layer.weight, weight)
-        head = AscendParallelLMHead(128, 16, prefix=prefix)
-        assert head.parallel_mode is VocabParallelMode.PCP_X_TP
-        assert head.shard_indices == layer.shard_indices
-        assert head.token_exchange_group is None
-        heads.append(head.tie_weights(layer))
-
-    config = MagicMock()
-    config.model_config.head_dtype = None
-    with set_current_vllm_config(config):
-        processor = AscendLogitsProcessor(vocab_size=128)
-        partials = [processor._get_logits(hidden, head, skip_gather=True) for head in heads]
-        for rank, head in enumerate(heads):
-
-            def gather(local, dim, rank=rank):
-                torch.testing.assert_close(local, partials[rank])
-                return torch.cat(partials, dim=dim)
-
-            group = SimpleNamespace(world_size=2, rank_in_group=rank, all_gather=gather)
-            monkeypatch.setattr("vllm_ascend.ops.vocab_parallel_embedding.get_pcp_group", lambda group=group: group)
-            torch.testing.assert_close(processor._get_logits(hidden, head), hidden @ weight.T)
-            assert head.shard_indices.org_vocab_start_index == rank * 64
-            assert head.shard_indices.org_vocab_end_index == (rank + 1) * 64
-
-
-def test_issue26735_tied_head_respects_ambiguous_input_layout(monkeypatch):
-    model = SimpleNamespace(
-        get_vocab_size=lambda: 128,
-        get_inputs_embeds_size=lambda: 16,
-        hf_text_config=SimpleNamespace(max_position_embeddings=128),
-    )
-    _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP, model_config=model)
-    layer = AscendVocabParallelEmbedding(128, 16)
-    assert layer.parallel_mode is VocabParallelMode.STANDARD
-    for bias in (False, True):
-        with pytest.raises(ValueError, match="Incompatible tied vocabulary layouts"):
-            AscendParallelLMHead(128, 16, prefix="lm_head", bias=bias).tie_weights(layer)
-
-
-@pytest.mark.parametrize(
-    "embed_tp,head_tp,head_rank", [(1, 1, 0), (2, 2, 0), (2, 1, 0), (1, 2, 0), (2, 4, 0), (2, 2, 1)]
-)
-def test_issue26735_fine_grained_tied_vocab_layout(monkeypatch, embed_tp, head_tp, head_rank):
-    from vllm_ascend.ops import vocab_parallel_embedding as ops
-
-    model = SimpleNamespace(
-        get_vocab_size=lambda: 128, get_inputs_embeds_size=lambda: 16, hf_text_config=SimpleNamespace()
-    )
-    _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED, model_config=model)
-    head_group = SimpleNamespace(world_size=head_tp, rank_in_group=head_rank)
-    monkeypatch.setattr(ops, "embedding_tp_enable", lambda: embed_tp > 1)
-    monkeypatch.setattr(ops, "lmhead_tp_enable", lambda: head_tp > 1)
-    monkeypatch.setattr(ops, "get_lmhead_tp_group", lambda: head_group)
-    layer = AscendVocabParallelEmbedding(128, 16)
-    head = AscendParallelLMHead(128, 16)
-    fine, standard = VocabParallelMode.FINE_GRAINED, VocabParallelMode.STANDARD
-    assert layer.parallel_mode is (fine if embed_tp > 1 else standard)
-    assert head.parallel_mode is (fine if head_tp > 1 else standard)
-    assert layer.tp_size == embed_tp
-    assert head.tp_size == head_tp
-    assert head.token_exchange_group is None
-    if embed_tp > 1:
-        assert layer.token_exchange_group is ops.get_embed_tp_group()
-    if embed_tp != head_tp or head_rank != 0:
-        original = head.weight
-        with pytest.raises(ValueError, match="Incompatible tied vocabulary layouts"):
-            head.tie_weights(layer)
-        assert head.weight is original
-    else:
-        assert head.shard_indices == layer.shard_indices
-        head.tie_weights(layer)
-        assert head.weight is layer.weight

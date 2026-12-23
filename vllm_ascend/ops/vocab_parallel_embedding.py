@@ -25,11 +25,10 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import ModelConfig, get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
-from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
@@ -102,52 +101,10 @@ class VocabParallelPlan:
     output_gather_group: GroupCoordinator | None = None
 
 
-def _resolve_vocab_role(
-    prefix: str,
-    model: ModelConfig | None,
-    shape: tuple[int, int] | None,
-    is_head: bool,
-) -> tuple[bool, bool]:
-    """Identify token inputs and vocabulary heads independently of the parallel strategy."""
-    if "embed_tokens" in prefix or "head" in prefix:
-        return "embed_tokens" in prefix, "head" in prefix
-    # InternLM2 calls its vocabulary projection "output". Other named tables
-    # and expanded vocabularies are not candidates for shape inference.
-    if shape is None or (prefix and not (is_head and prefix.rsplit(".", 1)[-1] == "output")):
-        return False, False
-    if model is None:
-        logger.info_once("Skipping vocabulary role inference for %s: model configuration unavailable.", shape)
-        return False, False
-
-    name = getattr(model, "model", None) or getattr(model.hf_text_config, "model_type", "unknown")
-    expected = (model.get_vocab_size(), model.get_inputs_embeds_size())
-    if shape != expected:
-        logger.info_once(
-            "Skipping vocabulary role inference for %s: table %s does not match %s.", name, shape, expected
-        )
-        return False, False
-
-    # Only an input table can be confused with a position or token-type table.
-    if not is_head:
-        for field in ("max_position_embeddings", "type_vocab_size"):
-            if shape[0] == getattr(model.hf_text_config, field, None):
-                logger.info_once(
-                    "Skipping input embedding inference for %s: table %s conflicts with %s.", name, shape, field
-                )
-                return False, False
-
-    logger.info_once(
-        "Inferred %s for %s from table shape %s.", "LM head" if is_head else "input embedding", name, shape
-    )
-    return not is_head, is_head
-
-
 def _resolve_vocab_parallel_plan(
     *,
     prefix: str,
     disable_tp: bool,
-    shape: tuple[int, int] | None = None,
-    is_head: bool = False,
 ) -> VocabParallelPlan:
     # vLLM's DSpark Markov head constructs markov_w2 as a ParallelLMHead with
     # disable_tp=True. Resolve it first so its "markov_head" prefix cannot route
@@ -155,16 +112,15 @@ def _resolve_vocab_parallel_plan(
     if disable_tp:
         return VocabParallelPlan(VocabParallelMode.REPLICATED, 0, 1)
 
-    config = get_current_vllm_config_or_none()
-    is_token_embedding, is_lm_head = _resolve_vocab_role(
-        prefix, config.model_config if config is not None else None, shape, is_head
-    )
-    if (
+    is_token_embedding = "embed_tokens" in prefix
+    is_lm_head = "head" in prefix
+    use_pcp_sharding = (
         (is_token_embedding or is_lm_head)
-        and config is not None
         and enable_pcp_embedding_lmhead_weight_sharding()
-        and config.parallel_config.prefill_context_parallel_size > 1
-    ):
+        and get_current_vllm_config().parallel_config.prefill_context_parallel_size > 1
+    )
+
+    if use_pcp_sharding:
         pcp_group = get_pcp_group()
         if is_token_embedding and embedding_tp_enable():
             raise ValueError(
@@ -264,8 +220,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         plan = _resolve_vocab_parallel_plan(
             prefix=prefix,
             disable_tp=disable_tp,
-            shape=(num_embeddings, embedding_dim) if org_num_embeddings in (None, num_embeddings) else None,
-            is_head=isinstance(self, ParallelLMHead),
         )
         self.parallel_mode = plan.mode
         self.token_exchange_group = plan.token_exchange_group
@@ -549,26 +503,6 @@ class AscendParallelLMHead(ParallelLMHead):
             )
         else:
             self.register_parameter("bias", None)
-
-    def tie_weights(self, embed_tokens: VocabParallelEmbedding):
-        # Sharing a weight cannot change the gather plan selected at initialization.
-        mode = getattr(embed_tokens, "parallel_mode", None)
-        sharded_modes = (VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED)
-        if self.parallel_mode in sharded_modes or mode in sharded_modes:
-            if (
-                self.parallel_mode != mode
-                or self.tp_size != embed_tokens.tp_size
-                or self.tp_rank != embed_tokens.tp_rank
-                or self.num_embeddings != embed_tokens.num_embeddings
-                or self.org_vocab_size != embed_tokens.org_vocab_size
-                or self.embedding_dim != embed_tokens.embedding_dim
-                or self.shard_indices != embed_tokens.shard_indices
-            ):
-                raise ValueError(
-                    "Incompatible tied vocabulary layouts. Use matching embedding and LM head "
-                    "sharding modes, TP sizes and vocabulary partitions."
-                )
-        return super().tie_weights(embed_tokens)
 
 
 def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
