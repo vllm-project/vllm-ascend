@@ -1,7 +1,7 @@
 """DeepSeek sparse attention backends and kernel runtime interfaces."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
@@ -782,38 +782,45 @@ def build_vision_bidirectional_swa_indices(
     return slot_ids.unsqueeze(1), visible_lens.to(torch.int32)
 
 
-def _active_vision_mm_ranges(
-    mm_prefix_ranges: dict[int, list[tuple[int, int]]],
-    query_start_loc_cpu: torch.Tensor | None,
-    seq_lens_cpu: torch.Tensor | None,
-    num_decodes: int,
-    num_actual_reqs: int,
-    has_prefill: bool,
-) -> dict[int, list[tuple[int, int]]]:
-    """Select requests needing bidirectional vision SWA indices.
+def overlapping_mm_prefix_ranges(
+    ranges: Sequence[tuple[int, int]] | None,
+    pos_start: int,
+    query_len: int = 1,
+) -> list[tuple[int, int]]:
+    """Return multimodal prefix-LM spans overlapping ``[pos_start, pos_start + query_len - 1]``."""
+    if not ranges or query_len <= 0:
+        return []
+    pos_end = pos_start + query_len - 1
+    return [span for span in ranges if pos_start <= span[1] and pos_end >= span[0]]
 
-    Keeps any request whose scheduled query tokens overlap an image span
-    (prefill chunks as well as decode-partition short extends such as a 1-token
-    interior APC hit), while skipping post-image text-only prefill chunks and
-    decodes so they stay on the causal sliding-window path.
+
+def _active_vision_mm_ranges(
+    mm_prefix_ranges: Mapping[int, Sequence[tuple[int, int]]],
+    query_start_loc_cpu: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    num_computed_tokens_cpu: torch.Tensor | None,
+    num_actual_reqs: int,
+) -> dict[int, list[tuple[int, int]]]:
+    """Select per-request image spans overlapping the scheduled query tokens.
+
+    Uses ``num_computed_tokens_cpu`` when available so adaptive verification
+    draft compaction cannot shift ``pos_start`` relative to ``seq_lens_cpu``.
     """
-    q_locs: list[int] = query_start_loc_cpu.tolist() if query_start_loc_cpu is not None else []
-    seq_lens: list[int] = seq_lens_cpu.tolist() if seq_lens_cpu is not None else []
+    q_locs: list[int] = query_start_loc_cpu.tolist()
+    seq_lens: list[int] = seq_lens_cpu.tolist()
+    num_computed: list[int] | None = num_computed_tokens_cpu.tolist() if num_computed_tokens_cpu is not None else None
     active: dict[int, list[tuple[int, int]]] = {}
     for req_idx, ranges in mm_prefix_ranges.items():
         if not ranges or req_idx < 0 or req_idx >= num_actual_reqs:
             continue
-        if req_idx >= len(seq_lens) or req_idx + 1 >= len(q_locs):
-            if has_prefill and req_idx >= num_decodes:
-                active[req_idx] = ranges
-            continue
         q_len = int(q_locs[req_idx + 1]) - int(q_locs[req_idx])
-        if q_len <= 0:
-            continue
-        pos_end = int(seq_lens[req_idx]) - 1
-        pos_start = pos_end - q_len + 1
-        if any(pos_start <= span_end and pos_end >= span_start for span_start, span_end in ranges):
-            active[req_idx] = ranges
+        pos_start = (
+            int(num_computed[req_idx])
+            if num_computed is not None and req_idx < len(num_computed)
+            else int(seq_lens[req_idx]) - q_len
+        )
+        if overlapping := overlapping_mm_prefix_ranges(ranges, pos_start, q_len):
+            active[req_idx] = overlapping
     return active
 
 
@@ -1470,7 +1477,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     seq_lens_cpu = common_attn_metadata.seq_lens_cpu
                 if seq_lens_cpu is None:
                     seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
-                metadata_cache["seq_lens_cpu"] = seq_lens_cpu
+        metadata_cache.setdefault("seq_lens_cpu", seq_lens_cpu)
         # build() runs once per (kv_cache_group, attn_group) pair, but
         # build_attn_metadata hands every pair the same query_start_loc /
         # seq_lens objects -- only block_table, slot_mapping and causal vary by
@@ -1884,18 +1891,15 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
         )
         if common_attn_metadata.causal and max_image_tokens > 0 and mm_ranges:
             actual_reqs = num_reqs if num_actual_reqs is None else num_actual_reqs
-            seq_lens_cpu = metadata_cache.get("seq_lens_cpu")
-            if seq_lens_cpu is None:
-                seq_lens_cpu = common_attn_metadata._seq_lens_cpu
-            if seq_lens_cpu is None:
-                seq_lens_cpu = common_attn_metadata.seq_lens_cpu
+            num_computed_tokens_cpu = common_attn_metadata.num_computed_tokens_cpu
+            if num_computed_tokens_cpu is None:
+                num_computed_tokens_cpu = common_attn_metadata._num_computed_tokens_cpu
             active_mm_ranges = _active_vision_mm_ranges(
                 mm_ranges,
                 common_attn_metadata.query_start_loc_cpu,
-                seq_lens_cpu,
-                self.num_decodes,
+                metadata_cache["seq_lens_cpu"],
+                num_computed_tokens_cpu,
                 actual_reqs,
-                has_prefill,
             )
             if active_mm_ranges:
                 vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
