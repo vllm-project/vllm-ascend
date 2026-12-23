@@ -23,6 +23,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
     as multiple logical views. Build one upstream zeroer per component; this
     also keeps views sharing one backing storage from being skipped. Layers
     declare component indices to preserve in ``static_kv_cache_components``.
+    Cache owners may expose logical zeroing views separately from read aliases
+    through ``get_kv_cache_zeroing_views``; upstream validation stays intact.
     """
 
     def __init__(
@@ -49,7 +51,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 layer_obj = static_forward_context[layer_name]
-                layer_caches[layer_name] = layer_obj.kv_cache
+                zeroing_views = getattr(layer_obj, "get_kv_cache_zeroing_views", None)
+                layer_caches[layer_name] = zeroing_views() if callable(zeroing_views) else layer_obj.kv_cache
                 excluded_cache_components.update(
                     (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
                 )

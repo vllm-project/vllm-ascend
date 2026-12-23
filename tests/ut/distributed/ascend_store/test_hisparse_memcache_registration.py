@@ -91,6 +91,44 @@ def test_hisparse_pool_keys_track_checkpoint_identity():
     assert key() != with_draft
 
 
+def test_hisparse_pipeline_pool_namespace_covers_every_stage():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse import layout
+
+    config = _key_config(_checkpoint("team/sparse"))
+    config.parallel_config.pipeline_parallel_size = 1
+    spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    caches = [
+        KVCacheConfig(
+            2,
+            [KVCacheTensor(2 * stride, [name], layer_stride=0, block_stride=stride)],
+            [KVCacheGroupSpec([name], spec)],
+            hisparse_host_num_blocks=3,
+        )
+        for name, stride in (("model.layers.0.attn", 32768), ("model.layers.20.attn", 65536))
+    ]
+    local_keys = [build_pool_key_namespace(config, cache, 1, 128) for cache in caches]
+    assert local_keys[0] != local_keys[1]
+    digests: list[str | None] = [key.rsplit(":", 1)[1] for key in local_keys]
+    config.parallel_config.pipeline_parallel_size = 2
+
+    def gather(values, local, *, group):
+        assert local in digests
+        values[:] = digests
+
+    with (
+        patch.object(layout, "get_pp_group", return_value=SimpleNamespace(cpu_group=object())),
+        patch.object(torch.distributed, "all_gather_object", side_effect=gather),
+    ):
+        keys = [build_pool_key_namespace(config, cache, 1, 128) for cache in caches]
+        assert keys[0] == keys[1]
+        assert keys[0] not in local_keys
+        digests[1] = "changed-peer-page-stride"
+        assert build_pool_key_namespace(config, caches[0], 1, 128) != keys[0]
+        digests[1] = None
+        with pytest.raises(ValueError, match="incomplete"):
+            build_pool_key_namespace(config, caches[0], 1, 128)
+
+
 @pytest.mark.parametrize("model_role", ["target", "draft"])
 def test_pool_keys_use_resolved_hub_commit(model_role):
     from huggingface_hub import ResolvedRevision

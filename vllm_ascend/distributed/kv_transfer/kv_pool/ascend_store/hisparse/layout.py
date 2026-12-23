@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.distributed import get_pp_group
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
@@ -120,6 +121,14 @@ def build_pool_key_namespace(
         }
         identity = (*identity, topology)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+    if getattr(parallel, "pipeline_parallel_size", 1) > 1:
+        # Rank zero expands lookups over every owning stage. Its namespace
+        # must therefore describe all stage-local pages, including padding.
+        stage_digests: list[str | None] = [None] * parallel.pipeline_parallel_size
+        torch.distributed.all_gather_object(stage_digests, digest, group=get_pp_group().cpu_group)
+        if any(value is None for value in stage_digests):
+            raise ValueError("HiSparse pipeline pool page descriptions are incomplete")
+        digest = hashlib.sha256(json.dumps(stage_digests, separators=(",", ":")).encode()).hexdigest()[:24]
     return f"{_HISPARSE_POOL_KEY_NAMESPACE}:{digest}"
 
 

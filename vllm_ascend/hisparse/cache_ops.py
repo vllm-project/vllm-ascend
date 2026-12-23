@@ -28,9 +28,12 @@ from vllm_ascend.ops.triton.hisparse import (
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
-# Bound sequential writes per tile on the arch22 decode path.
-_BATCH_INVALIDATE_MAX_WRITES = 64
+# Amortize arch22 program setup for decode writes and medium prefill tails,
+# while retaining the sorted/direct paths for larger batches.
+_BATCH_INVALIDATE_MAX_WRITES = 1024
 _BATCH_INVALIDATE_TILE = 2048
+_RESOLVER_ALIGNMENT = 512
+_ALIGNED_RESOLVER_OUTPUTS = ("hot_indices", "attention_indices")
 # Reserve an aligned record for the compact attention bitmap in each plan row.
 HOST_PLAN_BITMAP_WORDS = 8
 
@@ -67,8 +70,32 @@ class ResolverWorkspace:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
         self.native = _load_resolver()
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
+        # An explicitly aligned Hot capacity can reuse the native cooperative
+        # path without changing the logical TopK consumed by attention. Compact
+        # swap plans keep their padded row pitch all the way into the gather.
+        aligned_topk = triton.cdiv(self.max_topk, _RESOLVER_ALIGNMENT) * _RESOLVER_ALIGNMENT
+        self.plan_topk = self.max_topk
+        self.aligned_buffers: dict[str, torch.Tensor] = {}
+        if (
+            not is_950()
+            and max_rows <= _RESOLVER_ALIGNMENT
+            and self.max_topk >= _RESOLVER_ALIGNMENT
+            and self.max_topk != aligned_topk
+            and hot_size % _RESOLVER_ALIGNMENT == 0
+            and aligned_topk <= hot_size < torch.iinfo(torch.int16).max
+        ):
+            self.plan_topk = aligned_topk
+            self.aligned_buffers = {
+                name: torch.empty((max_rows, aligned_topk), dtype=torch.int32, device=device)
+                for name in (
+                    "global_indices",
+                    *_ALIGNED_RESOLVER_OUTPUTS,
+                    "swap_host_physical_rows",
+                    "swap_device_physical_rows",
+                )
+            }
         # One resolved Host row per selected token, not per Hot-cache slot.
-        width = self.max_topk + (HOST_PLAN_BITMAP_WORDS if overlap else 0)
+        width = self.plan_topk + (HOST_PLAN_BITMAP_WORDS if overlap else 0)
         self.first_refs = torch.empty(max_rows * width, dtype=torch.int32, device=device)
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
 
@@ -219,7 +246,8 @@ class HiSparseNPUOps:
             ("swap_device_physical_rows", swap_device_physical_rows),
         ):
             if tensor is not None:
-                _check_tensor(tensor, name, device, (torch.int32,), shape=(rows, topk))
+                width = workspace.plan_topk if workspace.aligned_buffers and name != "hot_indices" else topk
+                _check_tensor(tensor, name, device, (torch.int32,), shape=(rows, width))
         if request_ids is not None:
             _check_tensor(request_ids, "request_ids", device, (torch.int32,), shape=(rows,))
         if request_state_indices is not None:
@@ -275,7 +303,19 @@ class HiSparseNPUOps:
         """
         rows, topk = arguments["global_indices"].shape
         plan = arguments["overlap_plan"]
-        resolved = workspace.first_refs[: rows * topk].view(rows, topk) if plan is None else plan
+        original = arguments
+        use_aligned = bool(workspace.aligned_buffers) and plan is None
+        if use_aligned:
+            arguments = arguments.copy()
+            logical = workspace.aligned_buffers["global_indices"][:rows]
+            logical.fill_(-1)
+            logical[:, :topk].copy_(original["global_indices"])
+            arguments["global_indices"] = logical
+            for name in _ALIGNED_RESOLVER_OUTPUTS:
+                if original[name] is not None:
+                    arguments[name] = workspace.aligned_buffers[name][:rows]
+        native_topk = arguments["global_indices"].shape[1]
+        resolved = workspace.first_refs[: rows * native_topk].view(rows, native_topk) if plan is None else plan
         resolve = workspace.native.hisparse_resolve_residency
         if plan is not None:
             resolve = resolve.c8
@@ -308,6 +348,10 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
+        if use_aligned:
+            for name in _ALIGNED_RESOLVER_OUTPUTS:
+                if original[name] is not None:
+                    original[name].copy_(arguments[name][:, :topk])
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts

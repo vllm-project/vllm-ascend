@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
 from vllm_ascend.models.qwen4_exp import hisparse, qsa
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
@@ -167,6 +169,60 @@ def test_mtp3_graph_capture_keeps_verification_tokens_in_decode():
     metadata = builder.build_for_cudagraph_capture(common)
     assert metadata.num_decode_tokens == query_len
     assert metadata.hisparse_for_capture
+
+
+class TestHiSparsePrefillStateOffset(unittest.TestCase):
+    def test_prefill_uses_its_own_state_after_decode_requests(self):
+        config = SimpleNamespace(
+            speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+            compilation_config=SimpleNamespace(max_cudagraph_capture_size=8),
+        )
+        for num_decodes in [0, 1, 2]:
+            with self.subTest(num_decodes=num_decodes):
+                builder = hisparse.AscendQSAHiSparseMetadataBuilder(
+                    SimpleNamespace(block_size=4), ["attention"], config, torch.device("cpu")
+                )
+                starts = torch.tensor([4 * i for i in range(num_decodes + 1)] + [4 * num_decodes + 5])
+                mapping = torch.repeat_interleave(torch.arange(num_decodes + 1, dtype=torch.int32), starts.diff())
+                table = torch.zeros((num_decodes + 1, 4), dtype=torch.int32)
+                table[-1, :2] = torch.tensor([20, 21], dtype=torch.int32)
+                lengths = torch.tensor([16] * num_decodes + [5], dtype=torch.int32)
+                common = SimpleNamespace(
+                    num_reqs=num_decodes + 1,
+                    num_actual_tokens=mapping.numel(),
+                    max_query_len=5,
+                    block_table_tensor=table,
+                    slot_mapping=torch.arange(mapping.numel()),
+                    query_start_loc=starts,
+                    query_start_loc_cpu=starts,
+                    seq_lens=lengths,
+                    seq_lens_cpu_upper_bound=lengths,
+                    token_to_req_indices=lambda buffer, mapping=mapping: buffer[: mapping.numel()].copy_(mapping),
+                )
+                metadata = builder.build(0, common)
+                self.assertEqual(metadata.num_decode_tokens, num_decodes * 4)
+                plan = metadata.prefill.host_staging_plan
+                if not hasattr(plan, "first_request"):
+                    self.skipTest("This Core carries prefill request offsets outside the staging plan")
+                # Decode and prefill requests have deliberately distinct resident pages.
+                device_tables = torch.zeros((8, 8), dtype=torch.int32)
+                device_tables[3, :2] = torch.tensor([61, 62])
+                device_tables[5, :2] = torch.tensor([51, 52])
+                device_tables[7, :2] = torch.tensor([31, 37])
+                handle = SimpleNamespace(
+                    view=SimpleNamespace(block_size=4),
+                    block_table=device_tables,
+                    runtime=SimpleNamespace(request_state_indices=torch.tensor([3, 5][:num_decodes] + [7])),
+                )
+                HiSparseCacheHandle.ensure_prefill_gpu_sources(handle, plan)
+                expected = torch.tensor([[-1, -1, -1, -1, 124, 125, 126, 127, 148, 149, 150, 151]], dtype=torch.int32)
+                torch.testing.assert_close(plan.gpu_row_ids, expected, rtol=0, atol=0)
+                cache = SimpleNamespace(stage_prefill_rows=lambda *_args: torch.empty(0))
+                group = SimpleNamespace(cache=lambda _index, cache=cache: cache)
+                _, _, requests = HiSparseMLAIndexGroup.stage_prefill_rows(group, 0, torch.empty(0), metadata)
+                torch.testing.assert_close(requests, torch.zeros(5, dtype=torch.int32), rtol=0, atol=0)
 
 
 def test_compact_rows_use_the_bound_hot_cache_stride():
