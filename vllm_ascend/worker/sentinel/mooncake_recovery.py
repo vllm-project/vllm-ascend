@@ -30,6 +30,10 @@ def _restore_receiver_transfers(worker, tracker_factory: Callable) -> None:
         ),
     )
     worker.xfer_handshake_metadata.te_rpc_port = worker.te_rpc_port
+    _reset_receiver_state(recv, tracker_factory)
+
+
+def _reset_receiver_state(recv, tracker_factory: Callable) -> None:
     if recv is not None:
         recv.task_tracker = tracker_factory()
         recv.request_task_counts.clear()
@@ -211,6 +215,61 @@ def clear_cancelled_transfer_requests(connectors) -> None:
             tracker.finished_requests.clear()
             tracker.delayed_free_requests.clear()
             sender.port_send_num.clear()
+
+
+def _wait_for_idle(thread, deadline: float) -> None:
+    pending = thread.request_queue
+    with pending.all_tasks_done:
+        if not pending.all_tasks_done.wait_for(
+            lambda: pending.unfinished_tasks == 0, timeout=max(0, deadline - time.monotonic())
+        ):
+            raise RuntimeError("Timed out draining KV transfers after device stop")
+    if not thread.is_alive():
+        raise RuntimeError("Cannot reuse a stopped KV transfer thread")
+
+
+def drain_for_reuse(connectors, timeout: float) -> None:
+    """Quiesce Hybrid PD and optional Mooncake Store before restarting devices."""
+    deadline = time.monotonic() + timeout
+    for worker in connectors:
+        _, restore = _transfer_recovery_handlers(worker)
+        if restore is _restore_pool_transfers:
+            if worker.backend_name != "mooncake" or worker.use_layerwise or worker.shared_pool is not None:
+                raise RuntimeError("KV transport reuse requires a non-layerwise Mooncake store without shared pool")
+            for thread in (worker.kv_send_thread, worker.kv_recv_thread):
+                if thread is not None:
+                    _wait_for_idle(thread, deadline)
+                    thread.raise_if_failed()
+                    thread.reset_after_drain()
+            worker._previous_save_batch = None
+            with worker._invalid_block_ids_lock:
+                worker._failed_requests.clear()
+                worker._invalid_block_ids.clear()
+            continue
+        if (
+            restore is not _restore_hybrid_transfers
+            or worker.engine is None
+            or worker.engine is not global_te.transfer_engine
+        ):
+            raise RuntimeError("KV transport reuse requires MooncakeHybridConnector with the shared transfer engine")
+        if worker.kv_send_thread is not None and not worker.kv_send_thread.is_alive():
+            raise RuntimeError("Cannot reuse a stopped Mooncake sender")
+        recv = worker.kv_recv_thread
+        if recv is None:
+            continue
+        _wait_for_idle(recv, deadline)
+        # Hybrid calls task_done before sending the final peer notification.
+        # Wait for the handler to return without shutting down its executor.
+        while True:
+            with recv.peer_request_queues_lock:
+                if not recv.active_peer_request_handlers:
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Timed out draining Mooncake peer handlers")
+            time.sleep(min(remaining, 0.01))
+        _reset_receiver_state(recv, type(recv.task_tracker))
+    clear_cancelled_transfer_requests(connectors)
 
 
 def release_kv_transfer_resources(connectors, timeout: float):
