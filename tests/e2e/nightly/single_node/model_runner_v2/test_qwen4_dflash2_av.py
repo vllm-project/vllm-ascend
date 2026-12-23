@@ -2,45 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """A3 TP2 validation with the Qwen4 W4A8C8 and DFlash2 checkpoints."""
 
-from unittest.mock import patch
-
 import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
 from vllm.config import CompilationConfig
 
-from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLELayer
+from vllm_ascend.models.qwen4_exp.av_experiment import AVExperimentWorker
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
-from vllm_ascend.worker.worker import NPUWorker
 
 
-class ValidationPLEBackend(AscendPLEBackend):
-    """Only the test worker opts in until the state and replay checks pass."""
-
-    @classmethod
-    def supports_device_cpu_query_lens_mismatch(cls):
-        # Speculative convolution consumes device starts. The CPU split only
-        # describes the invariant total of the contiguous verification prefix.
-        return True
-
-
-class ValidationPLELayer(AscendPLELayer):
-    def get_attn_backend(self):
-        return ValidationPLEBackend
-
-
-class ValidationWorker(NPUWorker):
-    def load_model(self):
-        from vllm_ascend.models.qwen4_exp import model
-        from vllm_ascend.models.qwen4_exp.qsa import _adaptive_qsa_bound
-
-        assert _adaptive_qsa_bound(self.vllm_config) in (4, 8)
-        # Register the candidate layer before allocating its host tables.
-        # Leave the upstream builder, manager and graph admission checks intact.
-        with patch.object(model.upstream_model, "Qwen4ExpPLELayer", ValidationPLELayer):
-            super().load_model()
-
+class ValidationWorker(AVExperimentWorker):
     def start_av_probe(self):
         runner = self.model_runner
         assert type(runner.speculator).__name__ == "AscendDFlash2Speculator"

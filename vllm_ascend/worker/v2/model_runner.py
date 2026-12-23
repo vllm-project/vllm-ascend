@@ -1192,12 +1192,14 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
                 "Adaptive verification budget: requests=%d, scheduled_drafts=%d, admitted_drafts=%d, "
-                "padded_tokens=%d, graph_mode=%s",
+                "padded_tokens=%d, graph_mode=%s, actual_tokens=%d, graph_reqs=%s",
                 num_reqs,
                 num_scheduled_draft_tokens,
                 total_num_draft_tokens,
                 num_tokens_after_padding,
                 batch_desc.cg_mode,
+                num_tokens,
+                batch_desc.num_reqs,
             )
 
             # Non-fia backends skip padding query boundary when using adaptive verification
