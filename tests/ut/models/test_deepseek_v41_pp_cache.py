@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm_ascend.utils import vllm_version_is
+
 pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.sequence import IntermediateTensors
-from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
 
 from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
 from vllm_ascend.attention.dsa_v41 import scatter_cache_sk
@@ -126,11 +127,9 @@ def runtime(monkeypatch):
     context = SimpleNamespace(attn_metadata=None, no_compile_layers={})
     monkeypatch.setattr(v41_model, "get_forward_context", lambda: context)
     monkeypatch.setattr(pp_transport, "get_forward_context", lambda: context)
-    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: context)
     library = torch.library.Library("vllm", "IMPL", "CPU")
     library.impl("pp_dependency_export", pp_transport._export_dependencies)
     library.impl("pp_dependency_import", pp_transport._import_dependencies)
-    library.impl("dsv41_decoder_replay_forward", replay_mod.dsv41_decoder_replay_forward)
     yield context
     library._destroy()
     torch._dynamo.reset()
@@ -328,7 +327,12 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
             or (".mtp." in "." + name and end == 40)
             or (".layers." in name and start <= int(name.split(".layers.")[1].split(".")[0]) < end)
         }
-        stage_groups = [_project_kv_cache_groups_to_worker(global_groups, local)]
+        if vllm_version_is("0.35.0"):
+            from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+
+            stage_groups = [_project_kv_cache_groups_to_worker(global_groups, local)]
+        else:
+            stage_groups = [[group.for_layers(local) for group in global_groups]]
         if not draft_layers:
             # Also cover stage-local backbone grouping used for profiling.
             stage_groups.append(make_cache_groups(group_cache_specs(local)))
@@ -555,8 +559,6 @@ def test_replay_preserves_pp_states_and_full_source_writes(runtime, monkeypatch,
         runtime.no_compile_layers[transport.name] = transport
         model.pp_cache_transport = transport
         model.decoder_replay_layers = replay_mod.make_decoder_replay(model, settings)
-        model.decoder_replay_layer_name = f"stage_{rank}.replay"
-        runtime.no_compile_layers[model.decoder_replay_layer_name] = model.decoder_replay_layers
         return model
 
     baseline = make_stage(0, 6)

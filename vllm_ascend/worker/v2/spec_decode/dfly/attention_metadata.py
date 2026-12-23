@@ -15,6 +15,7 @@ class DFlyAttentionMetadata(NamedTuple):
     block_table: torch.Tensor
     indices: torch.Tensor
     query_positions: torch.Tensor
+    shared_history: torch.Tensor
 
 
 class DFlyAttentionMetadataBuilder:
@@ -25,7 +26,8 @@ class DFlyAttentionMetadataBuilder:
         self.query_capacity = capacity
         self.num_query_per_req = draft.query_width
         self.device = device
-        candidates = self.config.target_index_topk + (self.config.context_local_window or 0) + draft.query_width
+        self.history_width = self.config.target_index_topk + (self.config.context_local_window or 0)
+        candidates = self.history_width + draft.query_width
         self.indices = torch.full(
             (len(kv_layers), capacity * draft.query_width, candidates), -1, dtype=torch.int64, device=device
         )
@@ -65,7 +67,10 @@ class DFlyAttentionMetadataBuilder:
                     current = target.block_table
                 table[:num_reqs].copy_(current[:num_reqs])
             table[num_reqs:batch].zero_()
+            # The upstream builder uses one snapshot and anchor per request.
+            # Only the causal tail depends on the draft query offset.
+            history = indices[:batch, 0, : self.history_width]
             metadata[layer_name] = DFlyAttentionMetadata(
-                source.kv_cache.shape[2], table[:batch], indices[:batch], positions
+                source.kv_cache.shape[2], table[:batch], indices[:batch], positions, history
             )
         return metadata

@@ -51,6 +51,7 @@ from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_in
 from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     ACL_FORMAT_ND,
+    BATCH_VERIFY_MAX_QUERIES,
     BF16_QUERY_PROJECTION_LAYER,
     BUDGET,
     INDEX_DIM,
@@ -183,6 +184,7 @@ class FlashIndexPool(nn.Module):
         group_map=None,
         history_context_key=None,
         normalization=None,
+        decode_factor_cache=None,
     ):
         if (
             eager_prefill
@@ -242,39 +244,33 @@ class FlashIndexPool(nn.Module):
             weight, multiplier = normalization
             vectors = ((vectors * multiplier[:, None]) * weight).bfloat16()
         decode = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-        inverse = self._decode_inverse_frequency if decode else None
-        if inverse is None:
-            inverse = self.theta ** (
-                -torch.arange(0, self.rope_dim, 2, device=vectors.device, dtype=torch.float32) / self.rope_dim
+        factors = None
+        if decode_factor_cache is not None:
+            cache, selection = decode_factor_cache
+            # Geometry is local to this forward and stream. K positions also depend on the request tile.
+            decode_key = (
+                "indexer_rope",
+                selection,
+                self.theta,
+                self.rope_dim,
+                tuple(self.sections or ()),
+                self.interleaved,
+                self.ratio,
+                positions.shape,
+                vectors.ndim,
             )
-            if decode:
-                self._decode_inverse_frequency = inverse
-        phase = positions.float().unsqueeze(-1) * inverse
-        if positions.ndim == 2:
-            if self.interleaved and decode:
-                axis = self._decode_rope_axis
-                if axis is None:
-                    dims = torch.arange(self.rope_dim // 2, device=vectors.device)
-                    axis = torch.zeros_like(dims)
-                    axis = torch.where((dims % 3 == 1) & (dims < 3 * self.sections[1]), 1, axis)
-                    axis = torch.where((dims % 3 == 2) & (dims < 3 * self.sections[2]), 2, axis)
-                    self._decode_rope_axis = axis
-                phase = torch.gather(phase, 0, axis.view(1, 1, -1).expand(1, phase.shape[1], -1)).squeeze(0)
-            elif self.interleaved:
-                from vllm.model_executor.layers.rotary_embedding.mrope import (
-                    apply_interleaved_rope,
-                )
-
-                phase = apply_interleaved_rope(phase, self.sections)
-            else:
-                parts = phase.split(self.sections, dim=-1)
-                phase = torch.cat([part[axis] for axis, part in enumerate(parts)], dim=-1)
-        if vectors.ndim == 3:
-            phase = phase.unsqueeze(1)
+            factor_table = cache.get("indexer_factors", cache)
+            factors = factor_table.get(decode_key)
+            if factors is not None:
+                logger.info_once("HY4 indexer factors reused")
+        if factors is None:
+            factors = self._position_factors(positions, vectors.ndim == 3, decode)
+            if decode_factor_cache is not None:
+                factor_table[decode_key] = factors
+        cos, sin = factors
         nope, rotary = vectors.split((INDEX_DIM - self.rope_dim, self.rope_dim), dim=-1)
         rotary_fp32 = rotary.float()
         even, odd = rotary_fp32[..., ::2], rotary_fp32[..., 1::2]
-        cos, sin = phase.cos(), phase.sin()
         if (
             is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
             and vectors.device.type == "npu"
@@ -297,6 +293,38 @@ class FlashIndexPool(nn.Module):
             ),
             dim=-1,
         )
+
+    def _position_factors(self, positions, head_axis, decode):
+        inverse = self._decode_inverse_frequency if decode else None
+        if inverse is None:
+            inverse = self.theta ** (
+                -torch.arange(0, self.rope_dim, 2, device=positions.device, dtype=torch.float32) / self.rope_dim
+            )
+            if decode:
+                self._decode_inverse_frequency = inverse
+        phase = positions.float().unsqueeze(-1) * inverse
+        if positions.ndim == 2:
+            if self.interleaved and decode:
+                axis = self._decode_rope_axis
+                if axis is None:
+                    dims = torch.arange(self.rope_dim // 2, device=positions.device)
+                    axis = torch.zeros_like(dims)
+                    axis = torch.where((dims % 3 == 1) & (dims < 3 * self.sections[1]), 1, axis)
+                    axis = torch.where((dims % 3 == 2) & (dims < 3 * self.sections[2]), 2, axis)
+                    self._decode_rope_axis = axis
+                phase = torch.gather(phase, 0, axis.view(1, 1, -1).expand(1, phase.shape[1], -1)).squeeze(0)
+            elif self.interleaved:
+                from vllm.model_executor.layers.rotary_embedding.mrope import (
+                    apply_interleaved_rope,
+                )
+
+                phase = apply_interleaved_rope(phase, self.sections)
+            else:
+                parts = phase.split(self.sections, dim=-1)
+                phase = torch.cat([part[axis] for axis, part in enumerate(parts)], dim=-1)
+        if head_axis:
+            phase = phase.unsqueeze(1)
+        return phase.cos(), phase.sin()
 
     def _encode_fp8(self, vectors, *, full_graph, output_dtype=torch.float32):
         if is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name)):
@@ -337,10 +365,15 @@ class FlashIndexPool(nn.Module):
         shared_positions=None,
         output_dtype=torch.float32,
         projected=None,
+        decode_factor_cache=None,
     ):
         query, weight = self.project_queries(hidden, q_c) if projected is None else projected
         rotated = self.rotate(
-            query, positions, shared_positions=shared_positions, eager_prefill=shared_positions is not None
+            query,
+            positions,
+            shared_positions=shared_positions,
+            eager_prefill=shared_positions is not None,
+            decode_factor_cache=decode_factor_cache,
         )
         return self._encode_fp8(rotated, full_graph=full_graph, output_dtype=output_dtype), weight
 
@@ -355,6 +388,7 @@ class FlashIndexPool(nn.Module):
         position_start=0,
         group_map=None,
         history_context_key=None,
+        decode_factor_cache=None,
     ):
         groups = raw.shape[0] // self.ratio
         raw = raw[: groups * self.ratio].reshape(groups, self.ratio, INDEX_DIM)
@@ -413,6 +447,7 @@ class FlashIndexPool(nn.Module):
             shared_positions=shared_positions,
             position_start=position_start,
             position_step=self.ratio,
+            decode_factor_cache=decode_factor_cache,
             history_context_key=history_context_key,
             normalization=normalization,
         )
@@ -760,6 +795,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         self._prefill_input_projection = None
         self._prefill_shared_input_schemes = None
         self.use_pd_decode = is_decode_consumer(vllm_config)
+        self._hy4_quant_prolog = None
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
         self.decode_index_pages = None
@@ -846,6 +882,21 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and hasattr(torch_npu, "npu_apply_rotary_pos_emb")
         )
         self.batch_verify_attention = use_a5_c8
+        self.use_flashmla_window = (
+            self.use_pd_decode
+            and self.native_decode_attention
+            and use_a5_c8
+            and self.is_window_layer
+            and self.window == 512
+            and (self.local_heads, self.latent_dim, self.rope_dim) == (64, 512, 64)
+            and vllm_config.cache_config.block_size in (64, 128)
+            and 1 <= vllm_config.uniform_decode_query_len <= BATCH_VERIFY_MAX_QUERIES
+            and not getattr(getattr(vllm_config, "scheduler_config", None), "disable_hybrid_kv_cache_manager", True)
+            and has_cann_prefill_operators("flash_mla", "flash_mla_metadata")
+        )
+        self.flashmla_cache = None
+        if self.use_flashmla_window:
+            self._flashmla_capacity = vllm_config.scheduler_config.max_num_seqs
         self.kv_storage_width = C8_ROW_BYTES if self.use_fp8_cache else self.kv_width
         # Indexer keys and position lanes remain BF16 in either layout.
         index_element_width = 2 if self.use_fp8_cache else 1
@@ -1176,34 +1227,48 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
         )
-        q_a = None
-        kv = None
-        if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
-            if self._prefill_input_projection is not None:
-                q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
-            elif self._prefill_shared_input_schemes is not None:
-                q_a, kv = self._project_prefill_shared_input(hidden_states)
-        q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
-        if kv is None:
-            kv = self.kv_a_proj_with_mqa(hidden_states)[0]
-        q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
+        quant_prolog = getattr(self, "_hy4_quant_prolog", None)
         if (
-            full_prefill
-            and cast(FlashAttentionMetadata, meta).query_start_loc[-1] == q.shape[0] > 0
-            and self.use_eager_prefill_rotary
-            and HAS_TRITON
-            and q.device.type == "npu"
-            and q.dtype == kv.dtype == torch.bfloat16
-            and q.is_contiguous()
-            and kv.is_contiguous()
-            and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
-            and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
+            quant_prolog is not None
+            and graph_decode
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
         ):
-            q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
+            from .quant_mla_prolog import project
+
+            q_nope, q_pe, kv_c, k_pe = project(self, hidden_states)
+            q_c = None
+            logger.info_once("HY4 quant prolog active")
+            q = q_nope
         else:
-            kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
-            q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
-        kv_c = self.kv_a_layernorm(kv_c)
+            q_a = None
+            kv = None
+            if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
+                if self._prefill_input_projection is not None:
+                    q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
+                elif self._prefill_shared_input_schemes is not None:
+                    q_a, kv = self._project_prefill_shared_input(hidden_states)
+            q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
+            if kv is None:
+                kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+            q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
+            if (
+                full_prefill
+                and cast(FlashAttentionMetadata, meta).query_start_loc[-1] == q.shape[0] > 0
+                and self.use_eager_prefill_rotary
+                and HAS_TRITON
+                and q.device.type == "npu"
+                and q.dtype == kv.dtype == torch.bfloat16
+                and q.is_contiguous()
+                and kv.is_contiguous()
+                and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
+                and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
+            ):
+                q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
+            else:
+                kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
+                q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
+            kv_c = self.kv_a_layernorm(kv_c)
         from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
 
         rotary_inputs = (
@@ -1310,7 +1375,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and self.cache_width % torch.int32.itemsize == 0
             and (
                 num_tokens <= MAX_FUSED_C8_WRITE_TOKENS
-                or (not full_graph and meta.prefill_reqs and all(meta.prefill_reqs))
+                or (not full_graph and meta.prefill_reqs and any(meta.prefill_reqs))
             )
         )
         keys = index_norm = None
@@ -1338,6 +1403,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 keys = (native_rms_norm(keys, norm) if is_decode_batch(meta) else norm(keys)).bfloat16()
         if use_fused_write:
             payload, scales = self._quantize_c8(kv_c[:num_tokens])
+            if (
+                full_graph
+                and getattr(self, "flashmla_cache", None) is not None
+                and meta.flashmla_request_slots is not None
+            ):
+                from .flashmla import write_cache
+
+                write_cache(self, meta, payload, k_pe[:num_tokens], scales)
             if index_norm is not None:
                 return self.ops.write_c8_rows(
                     cache,
@@ -1365,6 +1438,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         else:
             kv = self._pack_kv(kv_c[:num_tokens], k_pe[:num_tokens])
             write_packed_cache_rows(cache, slots, kv, keys, positions)
+            if (
+                full_graph
+                and getattr(self, "flashmla_cache", None) is not None
+                and meta.flashmla_request_slots is not None
+            ):
+                from .flashmla import write_packed
+
+                write_packed(self, meta, kv)
         return keys
 
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
@@ -1639,6 +1720,10 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         return q_a.contiguous(), kv.contiguous()
 
     def process_weights_after_loading(self):
+        if self.use_flashmla_window and self.kv_b_proj.weight.device.type == "npu":
+            from .flashmla import initialize_cache
+
+            initialize_cache(self, self._flashmla_capacity, self.kv_b_proj.weight.device)
         if self.use_eager_prefill_fusions:
             self._prefill_input_projection, self._prefill_shared_input_schemes = (
                 self._prepare_prefill_input_projection()
@@ -1661,6 +1746,12 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             assert self._decode_value_projection is not None
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
+        if self.use_pd_decode and self.native_decode_attention and self.is_window_layer and is_950():
+            from .quant_mla_prolog import prepare
+
+            self._hy4_quant_prolog = prepare(self, self._hy4_quant_prolog)
+            if self._hy4_quant_prolog is not None:
+                logger.info_once("Quant MLA SWA prepared")
 
     def _attend(self, query, selected, kv_selected, wv, out):
         if self.use_fp8_cache:

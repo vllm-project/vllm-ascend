@@ -23,26 +23,27 @@ import pytest
 import torch
 from vllm.v1.worker import gpu_worker
 
-from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackendImpl,
-    mxfp_paged_cache_views,
-)
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
+from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages, MXFPVScale
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 from vllm_ascend.worker.worker import NPUWorker
 
 
 @pytest.fixture
 def calls():
-    """One mock that records the device, Mooncake and backend calls in order."""
+    """One mock that records the device, connector and backend calls in order."""
     return MagicMock()
 
 
 @pytest.fixture
 def worker(monkeypatch, calls):
-    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: False)
+    for module in (gpu_worker, worker_module):
+        monkeypatch.setattr(module, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(module, "get_kv_transfer_group", lambda: calls.connector)
     monkeypatch.setattr(worker_module.torch.npu, "mem_get_info", lambda: (0, 1), raising=False)
     monkeypatch.setattr(worker_module, "global_te", calls.global_te)
     monkeypatch.setattr(NPUWorker, "synchronize_device", lambda self: calls.synchronize_device())
@@ -53,8 +54,13 @@ def worker(monkeypatch, calls):
     worker._extra_cleanup_pending = False
     worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
     model_runner = MagicMock(spec=NPUModelRunner)
+    model_runner.kv_block_zeroer = None
     model_runner.model = Mock(named_buffers=Mock(return_value=[]))
-    model_runner.restore_c8_mxfp_v_scale_caches.side_effect = calls.model_runner.restore_c8_mxfp_v_scale_caches
+    scale = Mock(spec=MXFPVScale, is_bound=True)
+    scale.restore_cache.side_effect = calls.scale.restore_cache
+    model_runner.compilation_config = SimpleNamespace(
+        static_forward_context={"attn": SimpleNamespace(mxfp_v_scale=scale)}
+    )
     worker.model_runner = model_runner
     return worker
 
@@ -71,34 +77,25 @@ def names(calls) -> list[str]:
     return [name for name, _, _ in calls.mock_calls]
 
 
-def test_discarding_the_kv_cache_unregisters_mooncake_before_releasing_it(worker, calls):
+def test_discard_without_connector_skips_registration(monkeypatch, worker, calls):
+    for module in (gpu_worker, worker_module):
+        monkeypatch.setattr(module, "has_kv_transfer_group", lambda: False)
     worker.discard(("kv_cache",))
+    worker.wake_up(["kv_cache"])
 
-    # Mooncake hands these addresses to the NIC, so a remote peer could read
-    # them after the release if the unregister came second.
-    assert names(calls) == ["synchronize_device", "global_te.unregister_buffer", "backend.discard"]
-    calls.backend.discard.assert_called_once_with(("kv_cache",))
+    assert names(calls) == [
+        "synchronize_device",
+        "backend.discard",
+        "backend.resume",
+        "scale.restore_cache",
+        "synchronize_device",
+    ]
 
 
-def test_discarding_other_tags_leaves_mooncake_registered(worker, calls):
+def test_discarding_other_tags_leaves_kv_registered(worker, calls):
     worker.discard(("weights",))
 
     assert names(calls) == ["backend.discard"]
-
-
-def test_repeated_release_unregisters_once_and_kv_wake_registers_again(monkeypatch, worker):
-    engine = Mock(register_memory=Mock(return_value=0), unregister_memory=Mock(return_value=0))
-    transfer = GlobalTE()
-    transfer.transfer_engine = engine
-    transfer.register_buffer([0x1000], [64])
-    monkeypatch.setattr(worker_module, "global_te", transfer)
-
-    worker.discard(("kv_cache",))
-    worker.discard(("kv_cache",))
-    engine.unregister_memory.assert_called_once_with(0x1000)
-
-    worker.wake_up(["kv_cache"])
-    assert engine.register_memory.call_count == 2
 
 
 def test_kv_wake_after_discard_skips_extra_cleanup(monkeypatch, worker, calls):
@@ -111,7 +108,7 @@ def test_kv_wake_after_discard_skips_extra_cleanup(monkeypatch, worker, calls):
     # restore groups or recapture graphs.
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
     calls.backend.resume.assert_called_once_with(["kv_cache"])
-    calls.global_te.reregister_buffer.assert_called_once_with()
+    calls.connector.restore_kv_caches.assert_called_once_with()
 
 
 def test_sleep_after_discard_runs_extra_cleanup_on_wake(monkeypatch, worker, calls):
@@ -135,7 +132,7 @@ def test_kv_wake_recovers_a_discard_that_failed_part_way(worker, calls):
     worker.wake_up(["kv_cache"])
 
     calls.backend.resume.assert_called_once_with(["kv_cache"])
-    calls.global_te.reregister_buffer.assert_called_once_with()
+    calls.connector.restore_kv_caches.assert_called_once_with()
 
 
 def test_extra_cleanup_stays_pending_when_the_teardown_raises(monkeypatch, worker, calls):
@@ -170,17 +167,15 @@ def test_wake_without_a_sleep_skips_extra_cleanup(monkeypatch, worker, calls):
     worker.wake_up()
 
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
-    calls.model_runner.restore_c8_mxfp_v_scale_caches.assert_called_once_with()
+    calls.scale.restore_cache.assert_called_once_with()
 
 
 @pytest.mark.parametrize("tags", [None, ["weights"], ["kv_cache"]])
 @pytest.mark.parametrize("v2", [False, True])
-def test_wake_only_clears_after_kv_restore(monkeypatch, worker, calls, tags, v2):
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
+def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
     worker._extra_cleanup_pending = True
     if not v2:
-        worker.model_runner = Mock()
+        worker.model_runner = Mock(compilation_config=None)
     worker.model_runner._zero_null_block.side_effect = calls.zero
 
     worker.wake_up(tags)
@@ -188,29 +183,27 @@ def test_wake_only_clears_after_kv_restore(monkeypatch, worker, calls, tags, v2)
     expected = [call.backend.resume(tags)]
     if tags is None or "kv_cache" in tags:
         if v2:
-            expected.append(call.model_runner.restore_c8_mxfp_v_scale_caches())
-        expected.extend([call.connector.restore_kv_caches(), call.global_te.reregister_buffer()])
+            expected.append(call.scale.restore_cache())
+        expected.append(call.connector.restore_kv_caches())
         if v2:
             expected.append(call.zero())
     assert calls.mock_calls == expected + [call.sleep_wakeup_manager.wakeup(tags), call.synchronize_device()]
 
 
-def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, calls):
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
+@pytest.mark.parametrize("operation", ["sleep", "discard"])
+def test_kv_hooks_surround_memory_remap(worker, calls, operation):
+    if operation == "sleep":
+        worker.sleep(level=1)
+    else:
+        worker.discard(("kv_cache",))
 
-    worker.sleep(level=1)
-    assert names(calls) == [
-        "synchronize_device",
-        "synchronize_device",
-        "global_te.unregister_buffer",
-        "connector.unregister_kv_caches",
-        "backend.suspend",
-    ]
+    sync = ["synchronize_device"] * (2 if operation == "sleep" else 1)
+    release = "backend.suspend" if operation == "sleep" else "backend.discard"
+    assert names(calls) == [*sync, "connector.unregister_kv_caches", release]
     calls.reset_mock()
 
     worker.wake_up(["weights"])
-    calls.model_runner.restore_c8_mxfp_v_scale_caches.assert_not_called()
+    calls.scale.restore_cache.assert_not_called()
     calls.connector.restore_kv_caches.assert_not_called()
     calls.global_te.reregister_buffer.assert_not_called()
     calls.reset_mock()
@@ -218,34 +211,8 @@ def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, call
     worker.wake_up(["kv_cache"])
     assert names(calls) == [
         "backend.resume",
-        "model_runner.restore_c8_mxfp_v_scale_caches",
+        "scale.restore_cache",
         "connector.restore_kv_caches",
-        "global_te.reregister_buffer",
-        "synchronize_device",
-    ]
-
-
-def test_discard_and_kv_wake_align_mooncake_and_kv_connector_order(monkeypatch, worker, calls):
-    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: calls.connector)
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
-
-    worker.discard(("kv_cache",))
-    assert names(calls) == [
-        "synchronize_device",
-        "global_te.unregister_buffer",
-        "connector.unregister_kv_caches",
-        "backend.discard",
-    ]
-    calls.reset_mock()
-
-    worker.wake_up(["kv_cache"])
-    assert names(calls) == [
-        "backend.resume",
-        "model_runner.restore_c8_mxfp_v_scale_caches",
-        "connector.restore_kv_caches",
-        "global_te.reregister_buffer",
         "synchronize_device",
     ]
 
@@ -258,11 +225,11 @@ def test_kv_only_release_and_wake_work_with_nz_enabled(monkeypatch, worker, call
 
     assert names(calls) == [
         "synchronize_device",
-        "global_te.unregister_buffer",
+        "connector.unregister_kv_caches",
         "backend.discard",
         "backend.resume",
-        "model_runner.restore_c8_mxfp_v_scale_caches",
-        "global_te.reregister_buffer",
+        "scale.restore_cache",
+        "connector.restore_kv_caches",
         "synchronize_device",
     ]
     calls.backend.discard.assert_called_once_with(("kv_cache",))
@@ -293,23 +260,14 @@ def _make_c8_mxfp_runner():
     pitch = heads * block * (k_dim + v_dim + (k_dim + v_dim) // 32)
     raw = torch.zeros((num_pages * pitch,), dtype=torch.int8)
     views = mxfp_paged_cache_views(raw, num_pages, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
-    layer = torch.nn.Module()
-    layer.register_parameter(
-        "v_cache_scale",
-        torch.nn.Parameter(
-            torch.arange(heads * v_dim, dtype=torch.int32).remainder(251).to(torch.uint8),
-            requires_grad=False,
-        ),
-    )
-    layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
-    layer.kv_cache = views
+    layer = make_mxfp_layer(heads, v_dim)
     runner = object.__new__(NPUModelRunner)
     runner.model = layer
     runner.kv_block_zeroer = None
     runner.get_draft_model = lambda: None
     runner.kv_cache_config = SimpleNamespace(num_blocks=num_pages)
     runner.compilation_config = SimpleNamespace(static_forward_context={"attn": layer})
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     return raw, layer, runner
 
 
@@ -330,12 +288,17 @@ def test_discard_and_wake_up_restores_c8_mxfp_v_scale_bytes(worker, calls):
 def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, calls):
     raw, layer, runner = _make_c8_mxfp_runner()
     initial = raw.clone()
+    initial_scale = layer.v_cache_scale.clone()
+    initial_reciprocal = torch.exp2(127 - initial_scale.float()).bfloat16()
+    reciprocal = torch.nn.Parameter(initial_reciprocal.clone(), requires_grad=False)
+    layer.v_cache_scale_float_reciprocal = reciprocal
     scale_ptr = layer.v_cache_scale.untyped_storage().data_ptr()
 
     def suspend(discardable):
         assert scale_ptr in discardable
         # Level-2 sleep discards both weights-pool parameters and KV pages.
         layer.v_cache_scale.data.zero_()
+        reciprocal.zero_()
         raw.zero_()
 
     calls.backend.suspend.side_effect = suspend
@@ -347,15 +310,20 @@ def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, ca
 
     worker.wake_up()
     assert torch.equal(raw, initial)
+    assert torch.equal(layer.v_cache_scale, initial_scale)
+    assert torch.equal(reciprocal, initial_reciprocal)
 
 
 def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(worker, calls):
     raw, layer, runner = _make_c8_mxfp_runner()
     initial = raw.clone()
+    delegate = Mock()
+    delegate.zero_block_ids.side_effect = lambda ids: layer.kv_cache[3][0].zero_()
+    runner.kv_block_zeroer = MXFPVScaleBlockZeroer(delegate, MXFPScalePages([layer], runner.kv_cache_config.num_blocks))
 
     def suspend(_discardable):
-        # Weights stay unmapped during a subsequent KV-only wake-up.
-        layer.v_cache_scale.data.untyped_storage().resize_(0)
+        # Any access to the live scale must fail while only the KV pool is mapped.
+        del layer.v_cache_scale
         raw.zero_()
 
     calls.backend.suspend.side_effect = suspend
@@ -365,7 +333,33 @@ def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(wor
     assert not torch.equal(raw, initial)
 
     worker.wake_up(["kv_cache"])
+    delegate.zero_block_ids.assert_called_once_with([0])
     assert torch.equal(raw, initial)
+
+
+@pytest.mark.parametrize("operation", ["reload_weights", "finish_weight_update"])
+def test_weight_update_rejects_changed_dense_v_scales_while_kv_resident(monkeypatch, worker, operation):
+    _, layer, runner = _make_c8_mxfp_runner()
+    worker.model_runner = runner
+    monkeypatch.setattr(NPUWorker, "_refresh_recurrent_gate_biases", lambda self: None)
+    layer.v_cache_scale.fill_(127)
+    MXFPVScale.bind(layer, layer.kv_cache)
+
+    updated_scale = layer.v_cache_scale.clone()
+
+    def update(*_args):
+        layer.v_cache_scale.copy_(updated_scale)
+
+    target = runner if operation == "reload_weights" else gpu_worker.Worker
+    monkeypatch.setattr(target, operation, update)
+    getattr(worker, operation)()  # Unchanged scales are allowed.
+
+    updated_scale[0] = 128
+    with pytest.raises(RuntimeError, match="KV cache is resident"):
+        getattr(worker, operation)()
+
+    assert torch.all(layer.mxfp_v_scale.value_scale_cpu == 127)
+    assert torch.all(layer.kv_cache[3] == 127)
 
 
 @pytest.mark.parametrize("operation", ["reload_weights", "finish_weight_update"])

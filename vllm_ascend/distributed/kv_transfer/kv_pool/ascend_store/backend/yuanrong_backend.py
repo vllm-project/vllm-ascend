@@ -1,10 +1,10 @@
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
-from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import logger
 from vllm.utils.network_utils import split_host_port
 
@@ -18,15 +18,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 
 @dataclass
 class YuanrongConfig:
-    worker_addr: str
-    enable_remote_h2d: bool
-    remote_h2d_transport_backend: str
-    enable_fabric_mem: bool
-    use_layerwise: bool = False
-    connect_timeout_ms: int = 9000
-    request_timeout_ms: int = 0
-    get_sub_timeout_ms: int = 0
-    enable_dev_mem_pregister: bool = False
+    host: str
+    port: int
+    client: dict[str, Any] = field(repr=False)
 
     @staticmethod
     def from_file(file_path: str) -> "YuanrongConfig":
@@ -34,17 +28,16 @@ class YuanrongConfig:
             config = json.load(f)
         if not isinstance(config, dict):
             raise ValueError(f"Invalid JSON content in {file_path}, expected a dictionary/object.")
-        return YuanrongConfig(
-            worker_addr=config.get("worker_addr", ""),
-            enable_remote_h2d=bool(config.get("enable_remote_h2d", False)),
-            remote_h2d_transport_backend=config.get("remote_h2d_transport_backend", "HIXL"),
-            enable_fabric_mem=bool(config.get("enable_fabric_mem", False)),
-            use_layerwise=bool(config.get("use_layerwise", False)),
-            connect_timeout_ms=config.get("connect_timeout_ms", 9000),
-            request_timeout_ms=config.get("request_timeout_ms", 0),
-            get_sub_timeout_ms=config.get("get_sub_timeout_ms", 0),
-            enable_dev_mem_pregister=bool(config.get("enable_dev_mem_pregister", False)),
-        )
+        if "host" in config or "port" in config:
+            raise ValueError("Use worker_addr in yuanrong config, not separate host or port fields.")
+        worker_addr = config.pop("worker_addr", None)
+        if not isinstance(worker_addr, str) or not worker_addr:
+            raise ValueError("Missing or invalid worker_addr in yuanrong config, expected '<host>:<port>'.")
+        try:
+            host, port = split_host_port(worker_addr)
+        except (IndexError, TypeError, ValueError) as exc:
+            raise ValueError("Invalid worker_addr in yuanrong config, expected '<host>:<port>'.") from exc
+        return YuanrongConfig(host=host, port=port, client=config)
 
     @staticmethod
     def load_from_env() -> "YuanrongConfig":
@@ -65,15 +58,24 @@ class YuanrongBackend(Backend):
         enable_data_plane: bool = True,
         extra_config: dict | None = None,
     ):
+        # Whole-block lookups run on the worker. The scheduler needs neither an SDK client nor an NPU context.
+        self.device_id: int | None = None
+        if not enable_data_plane:
+            return
         if lazy_init:
             logger.warning("YuanrongBackend does not support lazy initialization; initializing eagerly.")
+        config = YuanrongConfig.load_from_env()
         try:
             from yr.datasystem.hetero_client import HeteroClient  # type: ignore[import-not-found]
-            from yr.datasystem.kv_client import ExistenceOpt, SetParam  # type: ignore[import-not-found]
+            from yr.datasystem.kv_client import (  # type: ignore[import-not-found]
+                DataPlacementPolicy,
+                ExistenceOpt,
+                SetParam,
+            )
             from yr.datasystem.object_client import WriteMode  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError(
-                "Please install openyuanrong-datasystem by following the instructions at "
+                "Please install openyuanrong-datasystem with DataPlacementPolicy and multi-buffer support following "
                 "https://atomgit.com/openeuler/yuanrong-datasystem/blob/master/docs/source_zh_cn/installation/installation_linux.md "  # noqa: E501
                 "to run vLLM with AscendStoreConnector."
             ) from exc
@@ -82,58 +84,41 @@ class YuanrongBackend(Backend):
         self._ds_set_param.write_mode = WriteMode.NONE_L2_CACHE_EVICT
         self._ds_set_param.existence = ExistenceOpt.NX
 
-        self.config = YuanrongConfig.load_from_env()
-        try:
-            host, port = split_host_port(self.config.worker_addr)
-        except Exception as exc:
-            raise ValueError(
-                f"Invalid worker_addr {self.config.worker_addr} in yuanrong config, expected '<host>:<port>'."
-            ) from exc
-        enable_remote_h2d = enable_data_plane and self.config.enable_remote_h2d
-        self.store = HeteroClient(
-            host,
-            int(port),
-            connect_timeout_ms=self.config.connect_timeout_ms,
-            req_timeout_ms=self.config.request_timeout_ms,
-            enable_remote_h2d=enable_remote_h2d,
-        )
-        if enable_data_plane or self.config.use_layerwise:
-            self.store.init()
-        self._needs_dev_mem_pregister = (
-            enable_remote_h2d
-            and self.config.remote_h2d_transport_backend == "HIXL"
-            and not self.config.enable_fabric_mem
-            and self.config.enable_dev_mem_pregister
-        )
-        self._registered_buffers: tuple[list[int], list[int]] | None = None
-        self._buffers_registered = False
+        client = config.client
+        if "data_placement_policy" in client:
+            policy_name = client["data_placement_policy"]
+            if not isinstance(policy_name, str) or policy_name not in DataPlacementPolicy.__members__:
+                raise ValueError(
+                    f"Invalid data_placement_policy {policy_name!r} in yuanrong config, "
+                    f"expected one of {', '.join(DataPlacementPolicy.__members__)}."
+                )
+            client["data_placement_policy"] = DataPlacementPolicy[policy_name]
+        # Transfer threads must bind the worker's actual NPU, not its local rank.
+        self.device_id = torch.npu.current_device()
+        self.store = HeteroClient(config.host, config.port, **client)
+        self.store.init()
 
     def set_device(self):
-        local_rank = get_world_group().local_rank
-        device = torch.device(f"npu:{local_rank}")
-        torch.npu.set_device(device)
+        if self.device_id is None:
+            raise RuntimeError("Metadata-only Yuanrong clients do not bind an NPU device.")
+        torch.npu.set_device(self.device_id)
 
     @classmethod
     def create_scheduler_client(cls, parallel_config: ParallelConfig):
+        # Scheduler clients are metadata-only and never bind an NPU device.
         return cls(parallel_config, enable_data_plane=False)
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
             raise ValueError("Yuanrong does not support Host pool buffers")
-        self._registered_buffers = buffer_arrays(buffers)
-        self._register_buffers_if_needed()
-
-    def _register_buffers_if_needed(self):
-        if not self._needs_dev_mem_pregister:
+        if not buffers or self.store is None:
             return
-        if self._registered_buffers is None or self._buffers_registered:
-            return
-        ptrs, lengths = self._registered_buffers
-        assert self.store is not None
-        self.store.pre_register_device_memory(ptrs, lengths)
-        self._buffers_registered = True
+        # The SDK decides which ranges need registration for each batch.
+        self.store.pre_register_device_memory(*buffer_arrays(buffers))
 
     def exists(self, keys: list[str]) -> list[int]:
+        if not keys:
+            return []
         assert self.store is not None
         try:
             return self.store.batch_is_exist(keys)
@@ -146,6 +131,10 @@ class YuanrongBackend(Backend):
             )
             return [0] * len(keys)
 
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        assert self.store is not None
+        return self.store.batch_is_exist(keys)
+
     def get(
         self,
         keys: list[str],
@@ -156,10 +145,12 @@ class YuanrongBackend(Backend):
     ) -> list[int] | None:
         if memory_location is MemoryLocation.HOST:
             raise ValueError("Yuanrong does not support Host pool transfers")
+        if not keys and not addrs and not sizes:
+            return []
         assert self.store is not None
         failed_keys_for_log = keys
         try:
-            failed_keys = self.store.mget_h2d_from_multi_buffers(keys, addrs, sizes, self.config.get_sub_timeout_ms)
+            failed_keys = self.store.mget_h2d_from_multi_buffers(keys, addrs, sizes)
             if failed_keys:
                 logger.error(
                     "Failed to get %d keys out of %d. Check key existence and memory state.",
@@ -193,6 +184,8 @@ class YuanrongBackend(Backend):
         # hint; yuanrong placement is not request-affine.
         if memory_location is MemoryLocation.HOST:
             raise ValueError("Yuanrong does not support Host pool transfers")
+        if not keys and not addrs and not sizes:
+            return True
         assert self.store is not None
         failed_keys_for_log = keys
         try:

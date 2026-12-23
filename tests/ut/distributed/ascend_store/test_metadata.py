@@ -22,18 +22,15 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 # isort: split
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    UniformTypeKVCacheSpecs,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerPoolKey,
     masked_block_runs,
@@ -58,6 +55,76 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 
+@pytest.mark.parametrize(
+    "layer_id,start,end,byte_offset,byte_count",
+    [(1, 0, 16, 0, 160), (2, 20, 28, 40, 80), (3, 0, 16, 0, 160)],
+)
+# Verify multi-layer cache addresses use the selected layer and byte range.
+def test_multilayer_addresses(layer_id, start, end, byte_offset, byte_count):
+    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], None)
+    bases = [10000 * (index + 1) for index in range(8)]
+    db.set_group_buffers({0: bases}, {0: [160, 320] * 4}, group_num_layers={0: 4})
+    addresses, sizes, block_id = db.prepare_value_layer(start, end, [5, 7], layer_id)
+    expected_block = 5 if start == 0 else 7
+    assert block_id == expected_block
+    assert addresses == [
+        bases[2 * layer_id] + expected_block * 160 + byte_offset,
+        bases[2 * layer_id + 1] + expected_block * 320 + 2 * byte_offset,
+    ]
+    assert sizes == [byte_count, 2 * byte_count]
+
+
+@pytest.mark.parametrize("layer_id", [-1, 4, 99])
+# Verify invalid layer IDs do not alias another layer buffer.
+def test_invalid_layer_does_not_alias_another_layer(layer_id):
+    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], None)
+    db.set_group_buffers({0: [1000, 2000, 3000, 4000]}, {0: [160] * 4}, group_num_layers={0: 4})
+    assert db.prepare_value_layer(0, 16, [5], layer_id) == ([], [], 0)
+
+
+@pytest.mark.parametrize("partitions", [[1, 3], [0, 4], [1, 1, 2]])
+# Verify uneven and empty PP partitions preserve every key, address, and size.
+def test_uneven_pp_partitions_preserve_all_entries(partitions):
+    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], partitions)
+    db.set_group_buffers({0: list(range(8))}, {0: [16] * 8}, group_num_layers={0: 4})
+    keys = ["model@pp_rank:0@hash-a", "model@pp_rank:0@hash-b"]
+    addresses = [list(range(8)), list(range(100, 108))]
+    sizes = [[16] * 8, [32] * 8]
+    actual_keys, actual_addresses, actual_sizes = db.decode_adaptor_prefill_pp(keys, addresses, sizes)
+    width = len(partitions)
+    assert len(actual_keys) == 2 * width
+    for chunk in range(2):
+        rows = slice(chunk * width, (chunk + 1) * width)
+        assert actual_keys[rows] == [keys[chunk].replace("@pp_rank:0", f"@pp_rank:{rank}") for rank in range(width)]
+        assert [len(row) for row in actual_addresses[rows]] == [2 * count for count in partitions]
+        assert [value for row in actual_addresses[rows] for value in row] == addresses[chunk]
+        assert [value for row in actual_sizes[rows] for value in row] == sizes[chunk]
+    assert addresses == [list(range(8)), list(range(100, 108))]
+
+
+@pytest.mark.parametrize("is_last_chunk", [None, False, True])
+@pytest.mark.parametrize("discard_partial_chunks,expected_tokens", [(True, 16), (False, 20)])
+# Verify bytes hashes and final partial chunks across all is_last_chunk states.
+def test_bytes_hashes_and_final_partial_chunk(is_last_chunk, discard_partial_chunks, expected_tokens):
+    hashes = [b"\x00\xff", b"\x80\x01"]
+    tracker = RequestTracker("partial", token_len=20, allocated_block_ids=[5, 7], token_ids=list(range(20)))
+    meta = ReqMeta.from_request_tracker(
+        tracker,
+        cache_transfer_granularity=16,
+        block_hashes=hashes,
+        is_last_chunk=is_last_chunk,
+        discard_partial_chunks=discard_partial_chunks,
+    )
+    assert meta is not None and meta.can_save
+    assert meta.is_last_chunk is is_last_chunk
+    assert meta.block_hashes == hashes
+    assert meta.token_len_chunk == meta.save_end_token == tracker.num_saved_tokens == expected_tokens
+    assert meta.target_token_len == 20
+    assert meta.token_ids == list(range(expected_tokens))
+    tracker.token_ids[0] = 999
+    assert meta.token_ids[0] == 0
+
+
 class TestCacheLayoutHelpers(unittest.TestCase):
     def test_engine_transfer_config_uses_planner_then_core_context_then_child(self):
         child, engine, planner = object(), object(), object()
@@ -75,46 +142,51 @@ class TestCacheLayoutHelpers(unittest.TestCase):
         ):
             self.assertIs(get_engine_transfer_config(config, None), child)
 
-    def test_sharded_mamba_groups_exclude_tp_replicas(self):
-        mamba_spec = LegacyMambaSpec(
-            shapes=((4,),),
-            dtypes=(torch.float32,),
-            block_size=16,
-            mamba_cache_mode="align",
+    @staticmethod
+    def _attn_group(name: str, block_size: int, *, dcp_sharded: bool = True) -> KVCacheGroup:
+        spec = AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32, dcp_sharded=dcp_sharded
         )
-        specs = [
-            FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
-            mamba_spec,
-            replace(mamba_spec, tp_replicated=True),
-            UniformTypeKVCacheSpecs.from_specs({"layer.3": mamba_spec}),
-        ]
+        return KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})
+
+    def test_sharded_mamba_groups_exclude_tp_replicas(self):
+        mamba_spec = MambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16)
+        mamba_cfg = MambaManager.config(enable_prefix_caching=True)
         config = SimpleNamespace(
-            kv_cache_groups=[KVCacheGroupSpec([f"layer.{group_id}"], spec) for group_id, spec in enumerate(specs)]
+            kv_cache_groups=[
+                self._attn_group("layer.0", 16),
+                KVCacheGroup({"layer.1": mamba_spec}, mamba_cfg, 16),
+                KVCacheGroup({"layer.2": replace(mamba_spec, tp_replicated=True)}, mamba_cfg, 16),
+                KVCacheGroup({"layer.3": mamba_spec, "layer.3b": mamba_spec}, mamba_cfg, 16),
+            ]
         )
         self.assertEqual(get_sharded_mamba_group_ids(config), {1, 3})
 
     def test_uses_hybrid_kv_cache(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
         self.assertTrue(uses_hybrid_kv_cache(scheduler_config, groups))
+        self.assertFalse(
+            uses_hybrid_kv_cache(scheduler_config, [self._attn_group("layer.0", 16), self._attn_group("layer.1", 16)])
+        )
+        self.assertTrue(
+            uses_hybrid_kv_cache(
+                scheduler_config,
+                [
+                    self._attn_group("layer.0", 16, dcp_sharded=True),
+                    self._attn_group("layer.1", 16, dcp_sharded=False),
+                ],
+            )
+        )
         self.assertFalse(uses_hybrid_kv_cache(scheduler_config, None))
 
     def test_uses_hybrid_kv_cache_disabled(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=True)
         self.assertFalse(uses_hybrid_kv_cache(scheduler_config, groups))
 
     def test_infer_group_block_sizes(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         self.assertEqual(infer_group_block_sizes(8, groups), [16, 32])
         self.assertEqual(infer_group_block_sizes(8, None), [8])
 

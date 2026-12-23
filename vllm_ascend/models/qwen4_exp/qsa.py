@@ -57,8 +57,8 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
+from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale, fill_mxfp_v_scale_cache
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     maybe_save_kv_layer_to_connector,
@@ -531,6 +531,8 @@ def apply_qsa_rope(
 
 class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     """QSA indexer using NPU-compatible cache, RoPE and top-k operators."""
+
+    hisparse_enabled = False
 
     @property
     def output_width(self) -> int:
@@ -1061,6 +1063,11 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             kwargs["indexer_format"] = indexer_format
             if getattr(self, "use_qli_read64", False):
                 kwargs["read_block_table"] = getattr(metadata, "qsa_qli_read_block_table", None)
+        if self.hisparse_enabled:
+            # Share page IDs across layers, never across forward passes.
+            kwargs["hisparse_page_tables"] = get_forward_context().additional_kwargs.setdefault(
+                "qsa_bf16_remapped_page_tables", {}
+            )
         main_store_args = (main_key, main_value, main_key_cache, main_value_cache, main_slot_mapping)
         if use_qsa_hotpath() and all(arg is not None for arg in main_store_args):
             kwargs.update(
@@ -1418,7 +1425,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         return result
 
 
-_qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
+_qsa_metadata_options = ContextVar("qsa_metadata_options", default=(False, False))
 
 
 def _qsa_cp_layout(
@@ -1435,13 +1442,13 @@ def _qsa_cp_layout(
 
 
 @contextmanager
-def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
-    """Expose the Qwen model state's replay mode during the parent metadata build."""
-    token = _qsa_full_graph_replay.set(full_graph)
+def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = False) -> Iterator[None]:
+    """Expose the Qwen model state's replay mode and Indexer builder choice."""
+    token = _qsa_metadata_options.set((full_graph, use_triton_indexer))
     try:
         yield
     finally:
-        _qsa_full_graph_replay.reset(token)
+        _qsa_metadata_options.reset(token)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1449,6 +1456,9 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
+
+    # Ascend QSA must rebuild draft plans and compressed lengths before replay.
+    supports_draft_decode_metadata_update = False
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -1471,12 +1481,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         if parallel is not None and parallel.decode_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        parallel = getattr(vllm_config, "parallel_config", None)
-        if parallel is not None and parallel.decode_context_parallel_size > 1:
-            self.supports_draft_decode_metadata_update = False
 
     def prepare_step_metadata(
         self,
@@ -1637,7 +1641,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         for_capture: bool = False,
         is_runtime_idle_dp: bool = False,
     ):
-        full_graph_mode = _qsa_full_graph_replay.get()
+        full_graph_mode, _ = _qsa_metadata_options.get()
         use_dcp, pcp_context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             common_attn_metadata = common_attn_metadata.replace(num_actual_tokens=common_attn_metadata.graph_pad_size)
@@ -1784,7 +1788,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
 
 class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
-    uses_descriptor_cache_view = True
     uses_qsa_page_major_kv_view = True
 
     @staticmethod
@@ -1905,9 +1908,37 @@ upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
-QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+
+
+# The upstream builder resolves the metadata function from its module globals.
+# Scope the Triton path to the active model's attention preparation.
+def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *buffers, **kwargs):
+    common = common_attn_metadata
+    _, use_triton_indexer = _qsa_metadata_options.get()
+    if (
+        use_triton_indexer
+        and 0 < common.num_actual_tokens == common.num_reqs * common.max_query_len
+        and common.query_start_loc.device.type == "npu"
+        and common.is_prefilling is not None
+        # Only branch on host flags, including one-token prefills.
+        and common.is_prefilling.device.type == "cpu"
+        and not common.is_prefilling.any()
+    ):
+        # Core disables CUDA PDL on Ascend. One launch fills positions, slots
+        # and compression work for this indexer cache group.
+        metadata = qsa_indexer.build_qsa_metadata_triton(common, *buffers, **kwargs)
+        # FIA appends device boundaries for dummy requests. Match Core's Torch
+        # padding even when an MTP dummy spans several query positions.
+        if common.query_start_loc_cpu.numel() < common.num_reqs + 1:
+            live = int(common.query_start_loc_cpu[-1])
+            metadata[0][live:].zero_()
+            metadata[1][live:].fill_(-1)
+        return metadata
+    return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
+
+
+qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
@@ -2143,8 +2174,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self._qsa_model_dtype = vllm_config.model_config.dtype
             if use_mxfp4 and kv_role == "kv_producer":
                 union_restore.register_warmup(self, self._qsa_model_dtype)
-            # MRV2 assigns cache views directly. Protect the static V scale on owners and aliases.
-            self.static_kv_cache_components = (3,)
+            self.binds_materialized_kv_cache = True
             self.kv_cache_dtype = effective_cache_dtype
             self.kv_cache_torch_dtype = torch.uint8 if use_mxfp4 else torch.float8_e4m3fn
             self.impl.kv_cache_dtype = effective_cache_dtype
@@ -2300,9 +2330,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def _v_scale_view(self, cache: QSAKVCache | torch.Tensor) -> torch.Tensor:
         """Expose QSA channel pairs in the axis order expected by fill_mxfp_v_scale_cache."""
-        if isinstance(cache, torch.Tensor) or len(cache) != 4:
-            raise ValueError("QSA MX requires K/V and two scale caches")
-        pages = cache[3]
+        pages = cache[QSAMXFPVScale.cache_component]
         if resolve_qsa_kv_layout(cache[0])[1] == "PA_BNBD":
             pages = pages.transpose(1, 2)
         return pages.unflatten(-1, (self.head_dim // 16, 16, 2)).permute(0, 2, 3, 1, 4, 5)
@@ -2331,16 +2359,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 num_head_slots=2,
                 state_content_bytes=self.num_kv_heads * (self.head_dim + INT8_C8_SCALE_BYTES),
             )
-        get_spec = getattr(super(), "get_kv_cache_spec", None)
-        if get_spec is not None:
-            return get_spec(vllm_config)
         return super().get_kv_cache_config(vllm_config).spec
-
-    def get_mxfp_v_scale_cache_entry(self):
-        """Expose the GBSA scale storage in the axis order used by the page restorer."""
-        if not layer_kv_format(self).is_mx:
-            return None
-        return self.attn.v_cache_scale, self._v_scale_view(self.kv_cache), self._refresh_mxfp_v_scale
 
     def _main_fused_norm_rope_eligible(
         self,
@@ -2461,10 +2480,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
         if layer_kv_format(self).is_mx:
-            value_scale_cache = self._v_scale_view(kv_cache)
-            if not getattr(self, "kv_sharing_target_layer_name", None):
-                fill_mxfp_v_scale_cache(self.attn.v_cache_scale, value_scale_cache)
-        elif isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
+            QSAMXFPVScale.bind(self, kv_cache)
+            return
+
+        if isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
             # Core reserves both slots in every dense MTP cache block. GBSA
             # needs contiguous rows in each K and V page, even under BLNHC.
             num_blocks, _, block_size, head_width = kv_cache.shape

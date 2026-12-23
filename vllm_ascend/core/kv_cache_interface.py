@@ -5,15 +5,15 @@ import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -23,13 +23,25 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
-    KVCacheSpecRegistry,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     legacy_allocation_blocks,
     legacy_block_table_width,
 )
+
+
+@dataclass(frozen=True)
+class KVCacheBackingLayout:
+    """Logical block span and the physical owner of each independently scheduled layer."""
+
+    block_size: int
+    backing_layers: dict[str, str]
+
+
+def get_shared_backing_layers(groups: list[KVCacheGroup]) -> dict[str, str]:
+    """The draft group follows its target and shares pages, but not block IDs."""
+    return getattr(groups[-1], "backing_layers", {}) if groups else {}
 
 
 @dataclass(kw_only=True)
@@ -230,6 +242,12 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     num_query_heads: int = 1
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
+    # TODO(#23913): Remove this field once FIA and FlashMLA have separate backends.
+    mla_cache_layout: Literal["component_major", "token_interleaved"] | None = None
+    # True stores each component across all blocks, e.g. [L0 L1][R0 R1].
+    # False keeps components within a page or interleaves them per token.
+    # TODO: Remove this flag once GLM DSA supports non-contiguous SFA cache components.
+    contiguous_cache_components: bool = True
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
     # Sparse C8 changes the main cache into one packed byte tensor. Keep that
@@ -301,6 +319,8 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.num_query_heads,
                 spec.kv_lora_rank,
                 spec.qk_rope_head_dim,
+                spec.mla_cache_layout,
+                spec.contiguous_cache_components,
                 spec.scale_dtype,
                 spec.cache_sparse_sfa_c8,
                 spec.cache_sparse_sfa_turboquant,
@@ -341,6 +361,11 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
+    """Compressed indexer history with the same DCP token owners as MLA."""
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
     """Attention with multiple components in each kernel cache page."""
 
@@ -354,6 +379,13 @@ class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
 @dataclass(frozen=True, kw_only=True)
 class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
+
+    @staticmethod
+    def get_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
+        # Loading the model package eagerly would import the model on unrelated workers.
+        from vllm_ascend.models.minimax_m3.cache_config import get_dspark_backing_layout
+
+        return get_dspark_backing_layout(specs)
 
     @property
     def state_content_size_bytes(self) -> int:
@@ -386,6 +418,9 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     scale_dtype: torch.dtype = torch.int8
     cache_sparse_li_c8: bool = False
     cache_sparse_li_c4: bool = False
+    # True stores [K0 K1][S0 S1]. False stores [K0 S0][K1 S1].
+    # TODO: Remove this flag once GLM DSA supports non-contiguous Indexer cache components.
+    contiguous_cache_components: bool = True
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
     # Each TP rank stores block_size / indexer_cp_size tokens per logical block.
@@ -408,8 +443,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     @property
     def state_content_size_bytes(self) -> int:
         # The V2 layout planner derives strides from stored row bytes. Include
-        # replicated K/scale regions so its descriptors cover the full page;
-        # the indexer reshape still exposes component-major K/scale views.
+        # replicated K/scale regions so its descriptors cover the full page.
         return self.sfa_dcp_replicated_indexer_size * (
             self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
         )
@@ -579,41 +613,3 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 
     def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
-
-
-def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendCircularBufferSpec,
-        manager_class=AscendCircularBufferManager,
-        uniform_type_base_spec=AscendCircularBufferSpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMLAAttentionSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMiniMaxM3Int8CacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSFAIndexerCacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSlidingWindowMLASpec,
-        manager_class=SlidingWindowManager,
-        uniform_type_base_spec=SlidingWindowMLASpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendIndexerKPoolTailSpec,
-        manager_class=KpoolTailManager,
-        uniform_type_base_spec=AscendIndexerKPoolTailSpec,
-    )

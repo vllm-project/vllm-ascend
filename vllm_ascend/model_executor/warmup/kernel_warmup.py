@@ -60,7 +60,9 @@ def _iter_dspark_draft_groups(runner: Any) -> Any:
             else:
                 yield item
 
-    for group in _flatten(groups):
+    from vllm.v1.worker.utils import groups_with_metadata_builders
+
+    for group in groups_with_metadata_builders(_flatten(groups)):
         yield adapter, group
 
 
@@ -73,7 +75,8 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     rather than from the metadata builder's ``__init__``.
     """
     runner = worker.model_runner
-    if not hasattr(runner, "jit_warmup_registry"):
+    speculative_config = worker.vllm_config.speculative_config
+    if speculative_config is not None and speculative_config.prefill_context_kv_only:
         return 0
 
     from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -211,8 +214,11 @@ def kernel_warmup(worker: NPUWorker) -> None:
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+        from vllm_ascend.ops.triton.paged_mqa_rows import register_paged_mqa_rows_warmup
 
         with registry.activate():
+            register_paged_mqa_rows_warmup(worker.model_runner)
+
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
                 indexer = getattr(getattr(layer, "impl", None), "indexer", None)
                 if isinstance(indexer, AscendSFAIndexerBackend):
