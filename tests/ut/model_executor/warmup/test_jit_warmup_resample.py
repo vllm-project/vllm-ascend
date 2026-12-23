@@ -128,9 +128,12 @@ class TestResampleWarmup(unittest.TestCase):
                     runner.jit_warmup_registry = make_registry()
                     runner.rejection_sampler = MagicMock(spec=RejectionSampler)
                     runner.rejection_sampler.use_block_verification = block
-                    runner.speculator = MagicMock(spec=DraftModelSpeculator) if has_draft else None
                     if has_draft:
-                        runner.speculator.draft_logits = SimpleNamespace(values=torch.empty(8, 3, 1025))
+                        speculator = MagicMock(spec=DraftModelSpeculator)
+                        speculator.draft_logits = SimpleNamespace(values=torch.empty(8, 3, 1025))
+                        runner.speculator = speculator
+                    else:
+                        runner.speculator = None
                     runner._register_resample_warmup()
                     registry = runner.jit_warmup_registry
                     self.assertEqual(len(registry), 1)
