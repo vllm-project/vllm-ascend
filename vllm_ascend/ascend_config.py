@@ -774,6 +774,11 @@ class AscendConfig:
                 "enabled": false,
                 "full_mode": false
             },
+            "cann_flash_attn_config": {
+                "enabled": false,
+                "enable_prefill": true,
+                "enable_decode": true
+            },
             "finegrained_tp_config": {
                 "oproj_tensor_parallel_size": 1,
                 "lmhead_tensor_parallel_size": 1,
@@ -923,6 +928,7 @@ class AscendConfig:
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
+    cann_flash_attn_config: CANNFlashAttnConfig = dataclasses.field(default_factory=lambda: CANNFlashAttnConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
@@ -1913,6 +1919,22 @@ class FinegrainedTPConfig:
                 raise AssertionError("finegrained tp sizes must divide by data_parallel_size.")
         if any(size > 1 for size in module_tp_sizes) and enabled_configs:
             logger.info("finegrained_tp_config enabled: %s", ", ".join(enabled_configs))
+
+
+@config(config=ConfigDict(frozen=True))
+class CANNFlashAttnConfig:
+    """Configuration Object for ``additional_config["cann_flash_attn_config"]``.
+
+    Enables the optional CANN ops-transformer FlashAttn backend on the v1
+    attention path. The backend is disabled by default; when enabled, prefill
+    and decode can be switched independently. Decode-only mode is the
+    recommended configuration on Ascend 950DT because prefill FlashAttn adds
+    TTFT overhead compared with FIA.
+    """
+
+    enabled: bool = False
+    enable_prefill: bool = True
+    enable_decode: bool = True
 
 
 @config

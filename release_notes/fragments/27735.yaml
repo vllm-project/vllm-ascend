@@ -1,4 +1,4 @@
 pr: 27735
 entries:
   - category: feature
-    text: Added an optional CANN FlashAttn backend for the v1 attention path on Ascend 950DT, enabled via VLLM_ASCEND_CANN_FA=1 with separate VLLM_ASCEND_CANN_FA_PREFILL and VLLM_ASCEND_CANN_FA_DECODE switches. Decode-only FlashAttn improves TPOT and output throughput for Qwen3 dense models; default behavior remains the existing FIA path.
+    text: Added an optional CANN FlashAttn backend for the v1 attention path on Ascend 950DT, enabled via additional_config.cann_flash_attn_config.enabled=true with separate enable_prefill and enable_decode switches. Decode-only FlashAttn improves TPOT and output throughput for Qwen3 dense models; default behavior remains the existing FIA path.

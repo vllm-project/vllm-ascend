@@ -36,6 +36,7 @@ The following table lists additional configuration options available in vLLM Asc
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
+| `cann_flash_attn_config`            | dict | `{}`    | Optional CANN FlashAttn backend for the v1 attention path on Ascend 950DT. See <a href="#cann_flash_attn_config">cann_flash_attn_config</a>. |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
@@ -270,6 +271,33 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `False` | Whether to enable Xlite graph mode. See [Using XliteGraph](../feature_guide/graph_mode.md#using-xlitegraph) for the supported models, the decode-only vs. full-mode distinction, and examples. |
 | `full_mode` | bool | `False` | Token budget sizing for the xlite runtime. Batches are routed by token count: those within the budget run on the xlite runtime, larger ones fall back to the runnable under ACLGraph. By default (`False`), the budget is sized for decode steps (`max_num_seqs × (1 + num_speculative_tokens)`), so prefill and large mixed batches typically fall back. When `True`, the budget is `max_num_batched_tokens`, so xlite handles prefill and decode alike, ACLGraph capture is not used, and `--enforce-eager` is recommended (unless speculative decoding is configured, etc.). Since v0.28.0, routing is by token count instead of the batch attention state. |
+
+**cann_flash_attn_config**
+
+<span id="cann_flash_attn_config"></span>
+
+Optional CANN ops-transformer FlashAttn backend for the v1 attention path on
+Ascend 950DT. The backend is disabled by default and falls back to the existing
+FIA path. Decode-only FlashAttn is recommended: enabling prefill FlashAttn adds
+TTFT overhead compared with FIA on current Qwen3 workloads.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled` | bool | `False` | Whether to enable the CANN FlashAttn backend. |
+| `enable_prefill` | bool | `True` | Whether to use FlashAttn for the eager prefill path when `enabled` is true. |
+| `enable_decode` | bool | `True` | Whether to use FlashAttn for the ACL-graph decode path when `enabled` is true. |
+
+Example:
+
+```json
+{
+  "cann_flash_attn_config": {
+    "enabled": true,
+    "enable_prefill": false,
+    "enable_decode": true
+  }
+}
+```
 
 **finegrained_tp_config**
 
