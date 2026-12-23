@@ -239,6 +239,24 @@ def test_base_scheduler_keeps_recoverssm_checkpoint_and_trims_native_scratch_blo
     assert scheduler._get_transfer_block_ids(([7], [20, 21, 22, 23, 24, 25]), prompt_len=32) == ([7], [20])
 
 
+@pytest.mark.parametrize("prompt_len", [63, 64, 65, 79, 80, 81, 96, 97, 8192, 32768, 65536])
+@pytest.mark.parametrize("truncate", [False, True])
+def test_draft_window_preserves_replay_and_alignment_pages(prompt_len: int, truncate: bool) -> None:
+    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.dcp_size = 1
+    scheduler.need_truncate = truncate
+    scheduler.group_block_size = [16, 16]
+    draft = replace(make_sliding_spec(), extra_retained_tokens=4)
+    scheduler.group_unique_specs = [[make_sliding_spec(), draft], [make_full_spec(), draft]]
+    pages = (prompt_len - int(truncate) + 15) // 16
+    blocks = list(range(1, pages + 3))
+    endpoint = scheduler._state_prefill_token_count(prompt_len)
+    window, mixed = scheduler._get_transfer_block_ids((blocks, blocks), prompt_len=endpoint)
+    # 64 tokens plus four replay tokens occupy five pages, plus one for alignment.
+    assert window == blocks[:pages][-6:]
+    assert mixed == blocks[:pages]
+
+
 def test_base_scheduler_pcp_does_not_shard_attention_blocks() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.pcp_size = 2
