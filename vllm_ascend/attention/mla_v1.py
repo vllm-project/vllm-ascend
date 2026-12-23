@@ -3328,8 +3328,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         # The cache op uses token-major [T, N, D], while decode attention also
         # consumes the current-token tensors in [B, N, S, D].
         DeviceOperator.reshape_and_cache(
-            key=cache_k_nope.view(cache_k_nope.shape[0], self.num_kv_heads, cache_rank),
-            value=k_pe.view(k_pe.shape[0], self.num_kv_heads, self.qk_rope_head_dim),
+            key=cache_k_nope.reshape(cache_k_nope.shape[0], self.num_kv_heads, cache_rank),
+            value=k_pe.reshape(k_pe.shape[0], self.num_kv_heads, self.qk_rope_head_dim),
             key_cache=kv_cache[0],
             value_cache=kv_cache[1],
             slot_mapping=slots.to(torch.int32),

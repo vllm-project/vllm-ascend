@@ -74,6 +74,9 @@ def _is_mistral_native_fp8_eagle_config(config: ModelConfig) -> bool:
     except (OSError, TypeError, ValueError):
         return False
 
+    if not isinstance(params, dict):
+        return False
+
     quantization = params.get("quantization")
     return (
         isinstance(quantization, dict)

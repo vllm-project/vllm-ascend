@@ -274,7 +274,8 @@ def _patched_eagle_load_weights(
         # Set the two loader-only fields explicitly. vLLM >= 0.34.0 already
         # initializes both with the same values, so this only pins them.
         self.model.use_mha = False
-        self.model.num_redundant_experts = self.model.vllm_config.parallel_config.eplb_config.num_redundant_experts
+        eplb_config = getattr(self.model.vllm_config.parallel_config, "eplb_config", None)
+        self.model.num_redundant_experts = eplb_config.num_redundant_experts if eplb_config is not None else 0
         weights = _fp8_dequant_weight_iter(weights, "Mistral native EAGLE")
     return _ORIGINAL_EAGLE_LOAD_WEIGHTS(self, weights)
 
