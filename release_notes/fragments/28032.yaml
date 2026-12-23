@@ -1,0 +1,9 @@
+pr: 28032
+entries:
+  - category: performance
+    model: DeepSeek-V4-Flash
+    hardware: [A3]
+    text: >-
+      DeepSeek-V4-Flash W4A8 decode used 3.9% less time per output token and delivered 3.7% higher output throughput in an A3 TP4 benchmark with experimental C4 INT8 attention.
+      The test used eight concurrent requests with 1,280 input and 128 output tokens each.
+      First-token latency varied on shorter prompts.
