@@ -23,6 +23,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.step5.sparse_attention import AscendStep5SparseSummaryBackend
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
@@ -1653,11 +1654,15 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     )
     step_groups = [
         SimpleNamespace(
-            kernel_block_size=None, kv_cache_group_id=i, kv_cache_spec=spec, layer_names=[name], backend=backend
+            kernel_block_size=None,
+            kv_cache_group_id=i,
+            kv_cache_spec=spec,
+            layer_names=[name],
+            backend=AscendStep5SparseSummaryBackend if spec is summary else backend,
         )
         for i, (name, spec) in enumerate(step_specs.items())
     ]
-    step_raw = _allocate_kv_cache(step_cfg, {}, torch.device("cpu"))
+    step_raw = _allocate_kv_cache(step_cfg, {}, torch.device("cpu"), attn_groups=step_groups)
     step_caches = _reshape_kv_cache_v2(step_groups, step_raw, "auto", [128, 128], {}, step_cfg)
     assert isinstance(step_caches["model.layers.0.self_attn.sparse_summary_cache"], torch.Tensor)
 

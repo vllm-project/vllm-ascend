@@ -77,6 +77,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
+from vllm_ascend.models.step5.sparse_attention import AscendStep5CSATailRingBackend, AscendStep5SparseSummaryBackend
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
@@ -4112,16 +4113,21 @@ def _step5_vllm_config(model_type: str) -> SimpleNamespace:
     )
 
 
+def _step5_layers():
+    return {
+        STEP5_L0: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend),
+        STEP5_L2: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend),
+        STEP5_SUMMARY: SimpleNamespace(get_attn_backend=lambda: AscendStep5SparseSummaryBackend),
+        STEP5_RING: SimpleNamespace(get_attn_backend=lambda: AscendStep5CSATailRingBackend),
+    }
+
+
 def _step5_allocate(config, vllm_config, monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    backend = SimpleNamespace(full_cls_name=lambda: "step5-attn-test", is_sparse=lambda: False)
-    layers = {
-        name: SimpleNamespace(get_attn_backend=lambda: backend, num_heads=1)
-        for group in config.kv_cache_groups
-        for name in group.layer_names
-    }
+    layers = _step5_layers()
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    return attn_utils._allocate_kv_cache(config, {}, torch.device("cpu"))
+    groups = attn_utils._get_cache_attention_groups(config, layers, {})
+    return attn_utils._allocate_kv_cache(config, {}, torch.device("cpu"), attn_groups=groups)
 
 
 def _step5_kv_cache_config(tensors, groups) -> KVCacheConfig:
@@ -4182,27 +4188,9 @@ def test_step5_allocate_kv_cache_rejects_step_view_beyond_backing(monkeypatch) -
 
 def _step5_reshape(config, raw, monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace())
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
-    backend = SimpleNamespace(
-        get_kv_cache_shape=lambda num_blocks, block_size, heads, head_size, *a, **k: (
-            2,
-            num_blocks,
-            block_size,
-            heads,
-            head_size,
-        )
-    )
-    groups = [
-        SimpleNamespace(
-            kernel_block_size=None,
-            kv_cache_group_id=index,
-            kv_cache_spec=group.kv_cache_spec,
-            layer_names=group.layer_names,
-            backend=backend,
-        )
-        for index, group in enumerate(config.kv_cache_groups)
-    ]
-    return attn_utils._reshape_kv_cache_v2(groups, raw, "auto", [STEP5_BLOCK] * len(groups), {}, config)
+    groups = attn_utils._get_cache_attention_groups(config, _step5_layers(), {})
+    sizes = [STEP5_BLOCK] * len(config.kv_cache_groups)
+    return attn_utils._reshape_kv_cache_v2(groups, raw, "auto", sizes, {}, config)
 
 
 def test_step5_reshape_aux_views_match_compute_layer_shape(monkeypatch) -> None:

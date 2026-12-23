@@ -34,6 +34,14 @@ from typing import Any, ClassVar
 import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.models.step5.common.csa_tail_ring import (  # type: ignore[import-not-found]
+    Step5CSATailRing,
+    Step5CSATailRingBackend,
+)
+from vllm.models.step5.common.sparse_summary_cache import (  # type: ignore[import-not-found]
+    Step5SparseSummaryBackend,
+    Step5SparseSummaryCacheLayer,
+)
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -65,6 +73,25 @@ from vllm_ascend.ops.triton.step5.summary_update import (
     update_prefill,
     update_verify,
 )
+
+
+# Both auxiliary layers bind a single upstream page view, without a K/V split.
+class AscendStep5CSATailRingBackend(Step5CSATailRingBackend):
+    uses_upstream_cache_view = True
+
+
+class AscendStep5CSATailRing(Step5CSATailRing):
+    def get_attn_backend(self) -> type[AscendStep5CSATailRingBackend]:
+        return AscendStep5CSATailRingBackend
+
+
+class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
+    uses_upstream_cache_view = True
+
+
+class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
+    def get_attn_backend(self) -> type[AscendStep5SparseSummaryBackend]:
+        return AscendStep5SparseSummaryBackend
 
 
 class AscendStep5DSABackend(AttentionBackend):

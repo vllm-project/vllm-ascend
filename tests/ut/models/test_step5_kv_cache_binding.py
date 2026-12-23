@@ -8,8 +8,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.models.step5.common.csa_tail_ring import Step5CSATailRing  # type: ignore[import-not-found]
-from vllm.models.step5.common.sparse_summary_cache import Step5SparseSummaryCacheLayer  # type: ignore[import-not-found]
 from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -24,7 +22,11 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.models.step5.sparse_attention import AscendStep5DSABackend
+from vllm_ascend.models.step5.sparse_attention import (
+    AscendStep5CSATailRing,
+    AscendStep5DSABackend,
+    AscendStep5SparseSummaryCacheLayer,
+)
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
 with patch.dict(sys.modules, {"flash_attn_npu_3": Mock()}):
@@ -44,9 +46,10 @@ L0 = "model.layers.0.self_attn.attn"
 L2 = "model.layers.4.self_attn.attn"
 L1 = "model.layers.1.self_attn.attn"
 L3 = "model.layers.2.self_attn.attn"
-RING0 = f"{L0}.csa_tail_ring"
+# Deliberately vary the auxiliary names to test both allocators without a naming convention.
+RING0 = f"{L0}.ring"
 RING2 = f"{L2}.csa_tail_ring"
-SUMMARY0 = f"{L0}.sparse_summary_cache"
+SUMMARY0 = f"{L0}.summary"
 SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
@@ -105,8 +108,10 @@ def _attn_layers(*, swa_backend=AscendFlashAttentionBackend):
     }
     for main, summary, ring in ((L0, SUMMARY0, RING0), (L2, SUMMARY2, RING2)):
         layers[main].impl = SimpleNamespace(summary_cache=None)
-        Step5SparseSummaryCacheLayer(prefix=summary, target_impl=layers[main].impl, static_forward_context=layers)
-        Step5CSATailRing(prefix=ring, main_layer_name=main, num_speculative_tokens=3, static_forward_context=layers)
+        AscendStep5SparseSummaryCacheLayer(prefix=summary, target_impl=layers[main].impl, static_forward_context=layers)
+        AscendStep5CSATailRing(
+            prefix=ring, main_layer_name=main, num_speculative_tokens=3, static_forward_context=layers
+        )
     return layers
 
 

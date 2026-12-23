@@ -239,8 +239,8 @@ def dsa_env(monkeypatch):
     monkeypatch.setattr(step5_model, "RowParallelLinear", fake_row_parallel)
     monkeypatch.setattr(step5_model, "get_rope", fake_get_rope)
     monkeypatch.setattr(step5_model, "AscendStep5DSAImpl", fake_impl)
-    built["ring"] = MagicMock(wraps=step5_model.Step5CSATailRing)
-    monkeypatch.setattr(step5_model, "Step5CSATailRing", built["ring"])
+    built["ring"] = MagicMock(wraps=step5_model.AscendStep5CSATailRing)
+    monkeypatch.setattr(step5_model, "AscendStep5CSATailRing", built["ring"])
     monkeypatch.setattr(step5_model, "_validate_step5_dsa_parallel_geometry", fake_validate)
     monkeypatch.setattr(step5_model, "get_tensor_model_parallel_world_size", lambda: 1)
     return built
