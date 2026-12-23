@@ -1113,6 +1113,7 @@ def test_skip_masked_vocab_blocks_resample_parity(has_draft_logits: bool, use_bl
         make_cu_num_logits=_cu_num_logits,
         expanded_mapping=_expanded_mapping,
         position_tensor=_position_tensor,
+        warmup=True,
     )
 
 

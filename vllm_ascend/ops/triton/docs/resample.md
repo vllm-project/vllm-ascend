@@ -133,13 +133,13 @@ def resample(
 | `draft_logits` | Input | `[max_num_reqs, num_speculative_steps, vocab_size]` or `None` | fp16, bf16, or fp32. `None` selects one-hot draft semantics. Vocabulary dimension must be contiguous when present. |
 | `draft_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected draft row. |
 | `cu_num_logits` | Input | `[num_reqs + 1]` | int32 prefix sum of logit rows. Request lengths may be ragged. |
-| `expanded_idx_mapping` | Input | `[num_logits]` | int32 mapping from global logit row to request-state row. |
+| `expanded_idx_mapping` | Input | `[num_logits]` | int32 or int64 mapping from global logit row to request-state row. MRV2 serving uses int64. |
 | `draft_sampled` | Input | `[num_logits]` | int32 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
 | `temperature` | Input | `[max_num_reqs]` | fp32. Zero is the greedy sentinel; non-zero selects random sampling. |
 | `seed` | Input | `[max_num_reqs]` | int64 request-state seed. |
 | `pos` | Input | `[num_logits]` | int64 logical position; currently cast to int32 by the NPU random path. |
 | `has_draft_logits` | Attribute | scalar | If `None`, inferred from `draft_logits is not None`. Pass `False` when an upper layer replaced `None` with a dummy tensor. |
-| `skip_masked_vocab_blocks` | Attribute | scalar | Optional bool (default `False`). When `True`, compiles the skip check in `_resample_kernel` to bypass draft loads and exponentials on vocabulary blocks whose target logits are all `-inf`. |
+| `skip_masked_vocab_blocks` | Attribute | scalar | Optional bool (default `False`). With full draft logits, `True` bypasses draft loads and exponentials on vocabulary blocks whose target logits are all `-inf`. One-hot drafts retain their original path. |
 
 `temperature` is used here to distinguish greedy and random rows. The surrounding rejection path owns the logits/LSE preprocessing contract.
 
@@ -233,6 +233,23 @@ resample(
     has_draft_logits=has_draft_logits,
 )
 ```
+
+### JIT warmup
+
+After the Model Runner V2 loader selects the rejection sampler and allocates
+the draft cache, it registers `TritonResampleKernel` inside the runner's active
+`JitWarmupRegistry` window. Startup warmup compiles both
+`SKIP_MASKED_BLOCKS=False` and `True` for full-draft verification, including
+block verification. One-hot verification registers the original unskipped
+variant, avoiding an extra block reduction. Registration covers the original
+logits dtype and the FP32 logits produced by sampling processors, the draft
+cache's actual dtype and strides, and unaligned chunk starts when the
+vocabulary byte width is not a multiple of 16.
+
+The public `resample()` function uses the same wrapper and launch arguments
+as warmup. Compilation creates tensor metadata without allocating or running
+sampling workloads. The existing `kernel_config.enable_jit_warmup` setting
+controls startup compilation.
 
 ## Test Cases
 
