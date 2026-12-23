@@ -392,6 +392,8 @@ class MooncakeMetadataThread(threading.Thread):
 class MooncakeBaseConnectorScheduler:
     """Scheduler logic shared by Mooncake transfer modes."""
 
+    replay_tokens = 1
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -448,6 +450,23 @@ class MooncakeBaseConnectorScheduler:
         ):
             raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
         self.need_truncate = self._needs_prefill_token_truncation()
+        extra = getattr(self.kv_transfer_config, "kv_connector_extra_config", None) or {}
+        if "dspine2_replay_tokens" in extra:
+            # The persistent GDN/PLE convolution layouts include the speculative
+            # width. Neither side has a separate draft KV group.
+            expected = "ngram" if self.kv_transfer_config.is_kv_producer else "dflash"
+            if (
+                extra["dspine2_replay_tokens"] != 3
+                or not self.need_truncate
+                or extra.get("use_layerwise", False)
+                or self.num_speculative_tokens != 7
+                or vllm_config.speculative_config.method != expected
+                or self.tp_size != 1
+                or self.pcp_size != 1
+                or self.dcp_size != 1
+            ):
+                raise ValueError(f"DSpine2 suffix replay requires Mooncake pull, three rows and {expected} with K=7")
+            self.replay_tokens = 3
         self._logged_mamba_allocation = False
 
         logger.info("Initializing Mooncake Scheduler %s", engine_id)
@@ -549,6 +568,9 @@ class MooncakeBaseConnectorScheduler:
 
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
         """Return the prompt token count transferred for stateful models."""
+        if self.replay_tokens > 1:
+            # A short prompt is cheaper and safer to compute entirely on D.
+            return max(0, num_prompt_tokens - self.replay_tokens)
         if self.need_truncate and num_prompt_tokens > 1:
             return num_prompt_tokens - 1
         return num_prompt_tokens
@@ -562,6 +584,7 @@ class MooncakeBaseConnectorScheduler:
                 request,
                 hash_block_size=self.kv_cache_config.hash_block_size,
                 lookahead=self.vllm_config.num_hash_lookahead_tokens,
+                replay_tokens=self.replay_tokens,
             )
 
     def shutdown(self) -> None:
@@ -585,6 +608,10 @@ class MooncakeBaseConnectorScheduler:
         if params is not None and params.get("do_remote_prefill"):
             token_ids = request.prompt_token_ids or []
             actual = self._state_prefill_token_count(len(token_ids))
+            # A mismatched producer may have saved h(N-1) instead of h(N-3).
+            # Decline the transfer so pull acknowledges it and D prefills locally.
+            if self.replay_tokens > 1 and params.get("remote_num_prompt_tokens") != actual:
+                return 0, False
             params["num_computed_tokens"] = num_computed_tokens
             count = max(actual - num_computed_tokens, 0)
             if count > 0:
