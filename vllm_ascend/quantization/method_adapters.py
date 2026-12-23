@@ -30,6 +30,7 @@ from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
 
 from .methods import AscendAttentionScheme, AscendLinearScheme, AscendMoEScheme, is_mx_quant_type
 from .methods.base import PreparedLinearInput
+from .weight_reload import skip_incomplete_mxfp8_layer
 
 # vLLM's typed parameter classes take these through their constructor and expose
 # them as read-only properties, so replaying them via set_weight_attrs raises.
@@ -201,6 +202,8 @@ class AscendLinearMethod(LinearMethodBase):
                 )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if skip_incomplete_mxfp8_layer(layer, self.quant_method):
+            return
         if hasattr(self.quant_method, "process_weights_after_loading"):
             self.quant_method.process_weights_after_loading(layer)
 
@@ -350,6 +353,8 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         return self.quant_method.get_eplb_weight_views(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if skip_incomplete_mxfp8_layer(layer, self.quant_method):
+            return
         if hasattr(self.quant_method, "process_weights_after_loading"):
             self.quant_method.process_weights_after_loading(layer)
 
