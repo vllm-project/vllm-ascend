@@ -50,7 +50,6 @@ class MoEAllGatherCombineMetadata:
     topk_weights: torch.Tensor
     expanded_row_idx: torch.Tensor
     restore_shape: torch.Size
-    used_small_m_routing: bool = False
 
 
 @dataclass(frozen=True, slots=True)

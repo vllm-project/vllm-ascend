@@ -58,9 +58,9 @@ def _set_profile(mp: pytest.MonkeyPatch, chip: AscendDeviceType, inv: bool = Fal
     mp.setattr(td_mod, "get_current_hardware_profile", getter)
 
 
-def _dispatcher() -> TokenDispatcherWithAllGather:
+def _dispatcher(num_local_experts: int = 256, lora_context: Any = None) -> TokenDispatcherWithAllGather:
     d = object.__new__(TokenDispatcherWithAllGather)
-    d.num_experts, d.num_experts_local, d.top_k, d.lora_context = 256, 256, 8, None
+    d.num_experts, d.num_experts_local, d.top_k, d.lora_context = 256, num_local_experts, 8, lora_context
     return d
 
 
@@ -175,68 +175,124 @@ def test_unpermute_validation_and_empty_inputs() -> None:
     assert (ex.shape, ei.shape, ec.shape, es, eo.shape) == ((0, 64), (0,), (8,), None, (0, 64))
 
 
-@pytest.mark.parametrize("case", [(A5, 16, True), (A5, 17, False), (A2, 8, True), (A2, 9, False), (A3, 1, False)])
+@pytest.mark.parametrize(
+    "case",
+    [
+        # (chip, m, ep_gt1, lora, bias, exp_triton_dispatch, exp_triton_unpermute)
+        (A5, 16, False, False, False, True, True),
+        (A5, 16, False, False, True, True, False),
+        (A5, 17, False, False, False, False, False),
+        (A5, 8, True, False, False, False, False),
+        (A5, 8, True, True, False, False, False),
+        (A2, 8, False, False, False, True, False),
+        (A2, 8, False, False, True, True, False),
+        (A2, 9, False, False, False, False, False),
+        (A2, 8, True, False, False, False, False),
+        (A2, 8, True, True, False, False, False),
+        (A2, 8, True, False, True, False, False),
+        (A3, 1, False, False, False, False, False),
+    ],
+)
 def test_allgather_dispatch_and_combine_guards(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
-    chip, m, exp_d = case
+    chip, m, ep_gt1, lora, use_bias, exp_d, exp_u = case
     _set_profile(monkeypatch, chip)
-    d, ret = _dispatcher(), (_fake((m * 8, 2048)), _fake((m * 8,), I32), _fake((256,), I64), None)
-    r_in, q_in = MoeRouterInput(None, 0, None, False), MoEQuantParams(QuantType.NONE)
-    din = MoETokenDispatchInput(_fake((m, 2048)), _fake((m, 8), FP32), _fake((m, 8), I32), r_in, q_in)
+    assert not hasattr(TokenDispatcherWithAllGather, "_combine_with_invalid_route_guard")
+    d = _dispatcher(num_local_experts=128 if ep_gt1 else 256, lora_context="active" if lora else None)
+    ret = (_fake((m * 8, 2048)), _fake((m * 8,), I32), _fake((256 if not ep_gt1 else 128,), I64), None)
+    if ep_gt1:
+        expert_map = torch.cat([torch.arange(128, dtype=I32), torch.full((128,), -1, dtype=I32)])
+        topk_ids: Any = torch.tensor([[0, 128, 1, 129, 2, 130, 3, 131]] * m, dtype=I32)
+        topk_w: Any = torch.full((m, 8), 0.125, dtype=FP32)
+    else:
+        expert_map, topk_ids, topk_w = None, _fake((m, 8), I32), _fake((m, 8), FP32)
+    din = MoETokenDispatchInput(
+        _fake((m, 2048)), topk_w, topk_ids, MoeRouterInput(expert_map, 0, None, False), MoEQuantParams(QuantType.NONE)
+    )
     with (
+        patch.object(td_mod, "has_lora", return_value=lora),
+        patch.object(td_mod, "get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
         patch.object(td_mod, "small_m_moe_init_routing", return_value=ret) as mt,
         patch.object(td_mod.DeviceOperator, "npu_moe_init_routing", return_value=ret) as mn,
     ):
         out = d.token_dispatch(din)
-    assert out.combine_metadata.used_small_m_routing is exp_d
     assert (mt.call_count, mn.call_count) == (int(exp_d), int(not exp_d))
-    exp_u, et, en = chip == A5 and m <= 16, torch.randn((m, 16), dtype=BF16), torch.randn((m, 16), dtype=BF16)
-    meta = MoEAllGatherCombineMetadata(_fake((m, 8), FP32), _fake((m * 8,), I32), torch.Size((m, 16)))
+    if ep_gt1:
+        assert out.combine_metadata.topk_weights[:, 1::2].sum().item() == 0.0
+        assert mn.call_args.kwargs["active_expert_range"] == [0, 128]
+    perm, idx = _fake((m * 8, 16)), _fake((m * 8,), I32)
+    et, en = torch.randn((m, 16), dtype=BF16), torch.randn((m, 16), dtype=BF16)
+    meta = MoEAllGatherCombineMetadata(_fake((m, 8), FP32), idx, torch.Size((m, 16)))
+    bias = torch.zeros((16,), dtype=BF16) if use_bias else None
     with (
+        patch.object(td_mod, "has_lora", return_value=lora),
         patch.object(td_mod, "small_m_moe_token_unpermute", return_value=et) as mut,
         patch.object(td_mod.DeviceOperator, "npu_moe_token_unpermute", return_value=en) as mun,
     ):
-        comb = d.token_combine(_fake((m * 8, 16)), meta)
+        comb = d.token_combine(perm, meta, bias=bias)
     assert comb is (et if exp_u else en) and (mut.call_count, mun.call_count) == (int(exp_u), int(not exp_u))
+    if not exp_u:
+        # Direct passthrough to native unpermute with zero intermediate guard tensors/ops.
+        assert mun.call_args.kwargs["permuted_tokens"] is perm
+        assert mun.call_args.kwargs["sorted_indices"] is idx
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        (A2, False, [10.0, 20.0, 30.0, 99.0], [-1, 1, 0, 2], (2, 2), [3, 1, 0, 2], [10.0, 20.0]),
-        (A2, False, [10.0, 20.0, 30.0, 99.0], [0, 1, 2, 3], (2, 2), [0, 1, 2, 3], [15.0, 64.5]),
-        (A2, False, [float("nan"), 20.0, 30.0, float("nan")], [-1, 1, 0, 2], (2, 2), [3, 1, 0, 2], [10.0, None]),
-        (A2, False, [float("nan")], [-1], (1, 1), [0], [0.0]),
+        # A2 EP=1 valid routes (with and without bias): direct BaseDeviceAdaptor passthrough, 0 guard ops.
         (
             A2,
             False,
-            [12.0, float("nan"), float("nan"), float("nan")],
-            [-1, -1, 0, -1],
-            (2, 2),
-            [1, 2, 0, 3],
-            [0.0, 6.0],
+            False,
+            [10.0, 20.0, 30.0, 40.0],
+            [0, 1, 2, 3],
+            [[0.5, 0.5], [0.5, 0.5]],
+            [0, 1, 2, 3],
+            [15.0, 35.0],
         ),
-        (A5, True, [10.0, 20.0, 30.0, 99.0], [-1, 1, 0, 2], (2, 2), [-1, 1, 0, 2], [10.0, 20.0]),
+        (A2, False, True, [10.0, 20.0, 30.0, 40.0], [2, 0, 3, 1], [[0.5, 0.5], [0.5, 0.5]], [2, 0, 3, 1], [20.0, 30.0]),
+        # A2 EP>1 with masked remote-expert weights (with bias): BaseDeviceAdaptor abs(-1)=1 * 0.0 == 0.0.
+        (A2, True, True, [10.0, 20.0, 30.0, 40.0], [-1, 1, 0, 2], [[0.0, 0.5], [0.5, 0.5]], [1, 1, 0, 2], [10.0, 20.0]),
+        # A5 fallback (bias forces native A5DeviceAdaptor): preserves raw -1 indices without torch.abs.
+        (
+            A5,
+            False,
+            True,
+            [10.0, 20.0, 30.0, 99.0],
+            [-1, 1, 0, 2],
+            [[0.5, 0.5], [0.5, 0.5]],
+            [-1, 1, 0, 2],
+            [10.0, 20.0],
+        ),
+        (
+            A5,
+            True,
+            True,
+            [10.0, 20.0, 30.0, 99.0],
+            [-1, 1, 0, 2],
+            [[0.0, 0.5], [0.5, 0.5]],
+            [-1, 1, 0, 2],
+            [10.0, 20.0],
+        ),
     ],
 )
-def test_invalid_route_guard_and_a5_fallback(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
-    chip, use_bias, pvals, ivals, ws, eidx, eout = case
+def test_direct_unpermute_fallback_semantics(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
+    chip, ep_gt1, use_bias, pvals, ivals, wvals, eidx, eout = case
     _set_profile(monkeypatch, chip)
     monkeypatch.setattr(td_mod, "DeviceOperator", A5DeviceAdaptor if chip == A5 else BaseDeviceAdaptor)
     perm = torch.tensor([[v, v] for v in pvals], dtype=BF16)
-    idx, w = torch.tensor(ivals, dtype=I32), torch.full(ws, 0.5, dtype=FP32)
-    meta = MoEAllGatherCombineMetadata(w, idx, torch.Size((ws[0], 2)), used_small_m_routing=True)
+    idx, w = torch.tensor(ivals, dtype=I32), torch.tensor(wvals, dtype=FP32)
+    meta = MoEAllGatherCombineMetadata(w, idx, torch.Size((len(wvals), 2)))
     bias = torch.zeros((2,), dtype=BF16) if use_bias else None
+    d = _dispatcher(num_local_experts=128 if ep_gt1 else 256)
     with patch(_UNPERMUTE_OP, side_effect=_ref_unpermute) as op:
-        if chip == A2 and ivals == [-1, 1, 0, 2] and pvals[0] == 10.0:
-            raw = BaseDeviceAdaptor.npu_moe_token_unpermute(perm, idx, w.to(BF16))
-            torch.testing.assert_close(raw[0], torch.tensor([20.0, 20.0], dtype=BF16))
-        out, sent = _dispatcher().token_combine(perm, meta, bias=bias), op.call_args.kwargs["sorted_indices"]
-    assert sent.dtype == I32 and sent.tolist() == eidx
-    if chip == A2:
-        assert sorted(sent.tolist()) == list(range(len(eidx)))
+        out = d.token_combine(perm, meta, bias=bias)
+        sent_perm = op.call_args.kwargs["permuted_tokens"]
+        sent_idx = op.call_args.kwargs["sorted_indices"]
+    assert sent_perm is perm
+    assert sent_idx.dtype == I32 and sent_idx.tolist() == eidx
     for i, val in enumerate(eout):
-        if val is not None:
-            torch.testing.assert_close(out[i], torch.tensor([val, val], dtype=BF16))
+        torch.testing.assert_close(out[i], torch.tensor([val, val], dtype=BF16))
 
 
 def test_cache_count_and_npu_device_context(monkeypatch: pytest.MonkeyPatch) -> None:

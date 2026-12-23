@@ -121,16 +121,17 @@ def test_small_m_moe_routing_invalid_ids(case: str, monkeypatch: pytest.MonkeyPa
             ax, ai, ac, _ = _aclnn(x, ids, 4, -1)
             torch.npu.synchronize()
             _eq((gc, ac.to(I64)), (gi, ai), (gx[v], ax[v]))
-        monkeypatch.setattr(td_mod.DeviceOperator, "npu_moe_init_routing", _forbid_native_dispatch)
-        d = _dispatcher(4, 2)
-        dispatch_out = _dispatch(d, x, ids, torch.full((2, 2), 0.5, dtype=FP32, device=dev))
-        assert dispatch_out.combine_metadata.used_small_m_routing is True
-        eo = (
-            torch.tensor([10.0, 20.0, 30.0, float("nan")], dtype=BF16, device=dev)[:, None].expand(4, 2048).contiguous()
-        )
-        comb = d.token_combine(eo, dispatch_out.combine_metadata)
-        torch.npu.synchronize()
-        assert torch.equal(comb, torch.tensor([10.0, 20.0], dtype=BF16, device=dev)[:, None].expand(2, 2048))
+            monkeypatch.setattr(td_mod.DeviceOperator, "npu_moe_init_routing", _forbid_native_dispatch)
+            d = _dispatcher(4, 2)
+            dispatch_out = _dispatch(d, x, ids, torch.full((2, 2), 0.5, dtype=FP32, device=dev))
+            eo = (
+                torch.tensor([10.0, 20.0, 30.0, float("nan")], dtype=BF16, device=dev)[:, None]
+                .expand(4, 2048)
+                .contiguous()
+            )
+            comb = d.token_combine(eo, dispatch_out.combine_metadata)
+            torch.npu.synchronize()
+            assert torch.equal(comb, torch.tensor([10.0, 20.0], dtype=BF16, device=dev)[:, None].expand(2, 2048))
     elif case == "all_invalid":
         x = torch.randn((2, 2048), generator=g, dtype=BF16).to(dev)
         ids = torch.full((2, 4), -1, dtype=I32, device=dev)
@@ -209,8 +210,9 @@ def test_small_m_moe_init_routing_quant_mode3_mxfp8_bit_exact(case: tuple[int, i
 
 
 @_REQ_A2_A5
-def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles() -> None:
+def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles(monkeypatch: pytest.MonkeyPatch) -> None:
     dev, is_a5 = torch.device("npu:0"), get_ascend_device_type() == A5
+    monkeypatch.setattr(td_mod.DeviceOperator, "npu_moe_init_routing", _forbid_native_dispatch)
     e, k, h, max_m = 256, 8, 2048, (16 if is_a5 else 8)
     k0, k1 = routing_mod._small_m_moe_init_routing_kernel, routing_mod._small_m_moe_token_unpermute_kernel
     _clear_cache(k0)
@@ -225,7 +227,6 @@ def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles() -> None:
 
     def _step(x: torch.Tensor, ids: torch.Tensor, p: torch.Tensor) -> None:
         dispatch_out = _dispatch(d, x, ids, p)
-        assert dispatch_out.combine_metadata.used_small_m_routing is True
         d.token_combine(dispatch_out.hidden_states, dispatch_out.combine_metadata)
         small_m_moe_init_routing(x, ids, num_experts=e, quant_mode=1)
         if is_a5:
@@ -252,7 +253,6 @@ def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles() -> None:
     g = torch.npu.NPUGraph()
     with torch.npu.graph(g):
         gd = _dispatch(d, xg, idsg, pg)
-        assert gd.combine_metadata.used_small_m_routing is True
         go = d.token_combine(gd.hidden_states, gd.combine_metadata)
         gq, gqi, gqc, gqs = small_m_moe_init_routing(xg, idsg, num_experts=e, quant_mode=1)
         if is_a5:
