@@ -676,8 +676,16 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<CubeBlockType, VecBloc
                 if (taskId > 0 && notLast) {
                     auto &runInfo2 = runInfo[(taskId + 2) % 3];
                     if ASCEND_IS_AIV {
-                        this->vecBlock.ProcessVec1(this->l1RightBuffers.GetReused(), this->bmm1Buffers.Get(), runInfo2,
-                            this->constInfo);
+                        const auto pairedTiles = PairedPvTiles<Q_T, KV_T, NO_ROPE, IS_SPLIT_G>(runInfo2, constInfo);
+                        if (runInfo2.s2LoopCount >= pairedTiles) {
+                            vecBlock.ProcessVec1(l1RightBuffers.GetReused(), bmm1Buffers, runInfo2, constInfo);
+                        } else if (runInfo2.s2LoopCount & 1) {
+                            // Defer the first tile until both QK results are available.
+                            // Vec0 can fill the third L1 slot while QK is still running.
+                            auto &first = runInfo[(taskId + 1) % 3];
+                            vecBlock.ProcessVec1(l1RightBuffers.GetReused(), bmm1Buffers, first, constInfo);
+                            vecBlock.ProcessVec1(l1RightBuffers.GetReused(), bmm1Buffers, runInfo2, constInfo);
+                        }
                     } else {
                         RunInfo &runInfo2 = runInfo[(taskId + 2) % 3];
                         this->cubeBlock.IterateBmm2(this->bmm2Buffers.Get(), this->l1RightBuffers, this->l1RightBuffers.GetReused(), runInfo2,

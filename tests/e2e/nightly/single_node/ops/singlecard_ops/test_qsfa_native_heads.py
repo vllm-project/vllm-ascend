@@ -178,3 +178,30 @@ def test_packed_query_changed_input_graph_replay(heads, rope_dim):
     graph.replay()
     torch.npu.synchronize()
     _check_reference(result, changed_query, key, value, inputs["scale_value"], True)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="A5 FP8 NoPE prefill")
+@pytest.mark.parametrize("heads", [16, 32, 64])
+def test_nope_paired_pv_graph_replay(heads):
+    # Cover a pair followed by a full tile, a partial tile, or both.
+    counts = (0, 1, 127, 128, 255, 256, 257, 384, 511, 512, 513, 2048)
+    inputs, key, value = _make_case(heads, 0, len(counts), 2048)
+    indices = inputs["sparse_indices"].cpu()
+    for row, count in enumerate(counts):
+        indices[row, :, count:] = -1
+    inputs["sparse_indices"].copy_(indices)
+    op = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
+    for _ in range(3):
+        op(**inputs, return_softmax_lse=True)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output, maximum, total = op(**inputs, return_softmax_lse=True)
+    query = inputs["query"].cpu().neg()
+    inputs["query"].copy_(query)
+    graph.replay()
+    torch.npu.synchronize()
+    plain = op(**inputs, return_softmax_lse=False)[0]
+    torch.testing.assert_close(plain, output, rtol=0, atol=0)
+    for row, count in enumerate(counts):
+        result = (output[row : row + 1], maximum[:, row : row + 1], total[:, row : row + 1])
+        _check_reference(result, query[row : row + 1], key[:count], value[:count], inputs["scale_value"], True)

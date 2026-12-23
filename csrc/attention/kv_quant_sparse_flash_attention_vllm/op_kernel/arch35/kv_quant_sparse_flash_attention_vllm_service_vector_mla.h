@@ -91,7 +91,7 @@ public:
         Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
         const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void ProcessVec1(Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputBuf,
-        Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &bmm1ResBuf, RunInfo &runInfo,
+        BuffersPolicyDB<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &scores, RunInfo &runInfo,
         ConstInfo &constInfo);
     using mm2ResPos = Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH>;
     __aicore__ inline void ProcessVec2(mm2ResPos &bmm2ResBuf, RunInfo &runInfo,
@@ -660,29 +660,109 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     }
 }
 
+// Normalize two QK tiles with a single row maximum so their PV terms
+// can be added in L0C without an intervening vector rescale.
+template <bool update>
+__simd_vf__ inline void PairedSoftmaxVF(__ubuf__ float *a, __ubuf__ float *b, __ubuf__ float *oldMax,
+    __ubuf__ float *rowMax, __ubuf__ float *rowSum, __ubuf__ bfloat16_t *p, __ubuf__ bfloat16_t *q,
+    uint16_t rows, float scale)
+{
+    using namespace AscendC::MicroAPI;
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    MaskReg full = CreateMask<uint16_t, MaskPattern::ALL>();
+    UnalignRegForStore maxStore, sumStore;
+    for (uint16_t i = 0; i < rows; ++i) {
+        RegTensor<float> x, y, z, w, maximum, tmp;
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(x, y, a + i * 128);
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(z, w, b + i * 128);
+        Muls(x, x, scale, all);
+        Muls(y, y, scale, all);
+        Muls(z, z, scale, all);
+        Muls(w, w, scale, all);
+        Max(maximum, x, y, all);
+        Max(tmp, z, w, all);
+        Max(maximum, maximum, tmp, all);
+        Reduce<ReduceType::MAX, float, float, MaskMergeMode::ZEROING>(maximum, maximum, all);
+        Duplicate(maximum, maximum, all);
+        if constexpr (update) {
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(tmp, oldMax + i);
+            Max(maximum, maximum, tmp, all);
+        }
+        StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(rowMax, maximum, maxStore, 1);
+        ExpSub(x, x, maximum, all);
+        ExpSub(y, y, maximum, all);
+        ExpSub(z, z, maximum, all);
+        ExpSub(w, w, maximum, all);
+        Add(tmp, x, y, all);
+        Add(maximum, z, w, all);
+        Add(tmp, tmp, maximum, all);
+        Reduce<ReduceType::SUM, float, float, MaskMergeMode::ZEROING>(tmp, tmp, all);
+        StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(rowSum, tmp, sumStore, 1);
+
+        // Pack even and odd lanes into the existing 33-row NZ layout.
+        RegTensor<bfloat16_t> even, odd;
+        Cast<bfloat16_t, float, castTraitZero>(even, x, all);
+        Cast<bfloat16_t, float, castTraitOne>(odd, y, all);
+        Or((RegTensor<uint16_t>&)even, (RegTensor<uint16_t>&)even, (RegTensor<uint16_t>&)odd, full);
+        StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY, PostLiteral::POST_MODE_UPDATE>(p, even, 33, 1, full);
+        Cast<bfloat16_t, float, castTraitZero>(even, z, all);
+        Cast<bfloat16_t, float, castTraitOne>(odd, w, all);
+        Or((RegTensor<uint16_t>&)even, (RegTensor<uint16_t>&)even, (RegTensor<uint16_t>&)odd, full);
+        StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY, PostLiteral::POST_MODE_UPDATE>(q, even, 33, 1, full);
+    }
+    StoreUnAlignPost<float, PostLiteral::POST_MODE_UPDATE>(rowMax, maxStore, 0);
+    StoreUnAlignPost<float, PostLiteral::POST_MODE_UPDATE>(rowSum, sumStore, 0);
+}
+
 TEMPLATES_DEF_NO_DEFAULT
 __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec1(
     Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputBuf,
-    Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &bmm1ResBuf, RunInfo &runInfo,
+    BuffersPolicyDB<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &scores, RunInfo &runInfo,
     ConstInfo &constInfo)
 {
-    bmm1ResBuf.WaitCrossCore();
-
-    LocalTensor<float> sumUb = this->softmaxSumBuf[runInfo.multiCoreIdxMod2].template Get<float>();
-    LocalTensor<float> maxUb = this->softmaxMaxBuf[runInfo.multiCoreIdxMod2].template Get<float>();
-    LocalTensor<float> qsfaExpUb = this->softmaxExpBuf[runInfo.taskIdMod2].template Get<T>();
-    int64_t stage1Offset = runInfo.taskIdMod2;
-    auto stage1CastTensor = this->stage1OutQue[stage1Offset].template AllocTensor<Q_T>();
-
-    LocalTensor<T> apiTmpBuffer = this->commonTBuf.template Get<T>();
-    LocalTensor<T> mmRes = bmm1ResBuf.template GetTensor<T>();
-
-    ProcessVec1SoftmaxDispatchQSFA(stage1CastTensor, mmRes, sumUb, maxUb, apiTmpBuffer, runInfo, constInfo);
-
-    bmm1ResBuf.SetCrossCore();
-    // ===================DataCopy to L1 ====================
-    this->stage1OutQue[stage1Offset].template EnQue(stage1CastTensor);
-    this->stage1OutQue[stage1Offset].template DeQue<Q_T>();
+    const auto pairedTiles = PairedPvTiles<Q_T, KV_T, NO_ROPE, IS_SPLIT_G>(runInfo, constInfo);
+    const bool paired = runInfo.s2LoopCount < pairedTiles;
+    const int64_t stage1Offset = runInfo.taskIdMod2;
+    if (!paired || !(runInfo.s2LoopCount & 1)) {
+        auto &first = scores.Get();
+        first.WaitCrossCore();
+        auto sumUb = softmaxSumBuf[runInfo.multiCoreIdxMod2].template Get<float>();
+        auto maxUb = softmaxMaxBuf[runInfo.multiCoreIdxMod2].template Get<float>();
+        auto apiTmpBuffer = commonTBuf.template Get<T>();
+        auto mmRes = first.template GetTensor<T>();
+        auto prob = stage1OutQue[stage1Offset].template AllocTensor<Q_T>();
+        if (paired) {
+            // QK for the next tile has already been issued by the cube.
+            auto &second = scores.Get();
+            second.WaitCrossCore();
+            auto next = stage1OutQue[1 - stage1Offset].template AllocTensor<Q_T>();
+            auto a = (__ubuf__ float *)mmRes.GetPhyAddr();
+            auto b = (__ubuf__ float *)second.template GetTensor<T>().GetPhyAddr();
+            auto p = (__ubuf__ bfloat16_t *)prob.GetPhyAddr();
+            auto q = (__ubuf__ bfloat16_t *)next.GetPhyAddr();
+            auto maximum = (__ubuf__ float *)maxUb.GetPhyAddr();
+            auto tmp = (__ubuf__ float *)apiTmpBuffer.GetPhyAddr();
+            if (runInfo.s2LoopCount == 0) {
+                PairedSoftmaxVF<false>(a, b, maximum, maximum, (__ubuf__ float *)sumUb.GetPhyAddr(),
+                    p, q, runInfo.halfMRealSize, constInfo.softmaxScale);
+            } else {
+                PairedSoftmaxVF<true>(a, b, maximum, tmp + 64, tmp, p, q, runInfo.halfMRealSize, constInfo.softmaxScale);
+            }
+            stage1OutQue[1 - stage1Offset].template EnQue(next);
+            second.SetCrossCore();
+        } else {
+            ProcessVec1SoftmaxDispatchQSFA(prob, mmRes, sumUb, maxUb, apiTmpBuffer, runInfo, constInfo);
+        }
+        first.SetCrossCore();
+        stage1OutQue[stage1Offset].template EnQue(prob);
+        if (runInfo.s2LoopCount != 0) {
+            const auto step = paired ? runInfo.s2LoopCount / 2 : runInfo.s2LoopCount - pairedTiles / 2;
+            const auto slot = step & 1;
+            auto expUb = softmaxExpBuf[slot].template Get<T>();
+            SFAUpdateExpSumAndExpMax<T>(sumUb, maxUb, expUb, sumUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize);
+        }
+    }
+    auto stage1CastTensor = stage1OutQue[stage1Offset].template DeQue<Q_T>();
 
     LocalTensor<Q_T> mm2AL1Tensor =
         outputBuf.GetTensor<Q_T>(s2BaseSize * constInfo.dSizeV);
@@ -697,9 +777,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec1(
     this->stage1OutQue[stage1Offset].template FreeTensor(stage1CastTensor);
 
     outputBuf.SetCrossCore();
-    if (runInfo.s2LoopCount != 0) {
-        SFAUpdateExpSumAndExpMax<T>(sumUb, maxUb, qsfaExpUb, sumUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize);
-    }
+
 }
 
 TEMPLATES_DEF_NO_DEFAULT
@@ -744,6 +822,14 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec2(
     Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &bmm2ResBuf, RunInfo &runInfo,
     ConstInfo &constInfo)
 {
+    const auto pairedTiles = PairedPvTiles<Q_T, KV_T, NO_ROPE, IS_SPLIT_G>(runInfo, constInfo);
+    const bool paired = runInfo.s2LoopCount < pairedTiles;
+    if (paired && !(runInfo.s2LoopCount & 1)) {
+        // The next Vec0 reuses this tile's slot in the triple-buffered L1.
+        CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(PV_L1_RELEASE);
+        return;
+    }
+    const auto step = paired ? runInfo.s2LoopCount / 2 : runInfo.s2LoopCount - pairedTiles / 2;
     bmm2ResBuf.WaitCrossCore();
 
     if (unlikely(runInfo.vec2MBaseSize == 0)) {
@@ -758,10 +844,10 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec2(
     LocalTensor<T> mmRes = bmm2ResBuf.template GetTensor<T>();
 
     WaitFlag<HardEvent::MTE3_V>(mte3ToVId[0]);
-    if (unlikely(runInfo.s2LoopCount == 0)) {
+    if (unlikely(step == 0)) {
         DataCopy(vec2ResUb, mmRes, qsfaVec2CalcSize);
     } else {
-        LocalTensor<T> qsfaExpUb = softmaxExpBuf[runInfo.taskIdMod2].template Get<T>();
+        LocalTensor<T> qsfaExpUb = softmaxExpBuf[step & 1].template Get<T>();
         if (runInfo.s2LoopCount < runInfo.s2LoopLimit) {
             FlashUpdateNew<T, Q_T, OUTPUT_T, qsfaDTemplateAlign64, false, false>(
                 vec2ResUb, mmRes, vec2ResUb, qsfaExpUb, qsfaExpUb, runInfo.vec2MRealSize,
@@ -776,7 +862,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec2(
 
     bmm2ResBuf.SetCrossCore();
     if (runInfo.s2LoopCount == runInfo.s2LoopLimit) {
-        if (unlikely(runInfo.s2LoopCount == 0)) {
+        if (unlikely(step == 0)) {
             LocalTensor<float> sumUb = this->softmaxSumBuf[runInfo.multiCoreIdxMod2].template Get<float>();
             LastDivNew<T, Q_T, OUTPUT_T, qsfaDTemplateAlign64, false>(
                 vec2ResUb, vec2ResUb, sumUb, runInfo.vec2MRealSize, qsfaDTemplateAlign64, 1.0);
@@ -1529,7 +1615,7 @@ public:
     __aicore__ inline void InitLocalBuffer(TPipe *pipe, ConstInfo &constInfo) {}
 
     __aicore__ inline void ProcessVec1(Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputBuf,
-        Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &bmm1ResBuf,
+        BuffersPolicyDB<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &scores,
         RunInfo &runInfo,
         ConstInfo &constInfo) {}
     using mm2ResPos = Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH>;

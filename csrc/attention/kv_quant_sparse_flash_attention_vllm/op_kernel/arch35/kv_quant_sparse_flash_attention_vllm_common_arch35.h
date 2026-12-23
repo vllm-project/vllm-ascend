@@ -81,6 +81,20 @@ constexpr uint32_t QSFA_NOPE_DIM = 512;
 constexpr uint32_t QSFA_ROPE_DIM = 64;
 constexpr uint32_t QSFA_SCALE_BYTES = 4 * sizeof(float);
 
+// IDs 0..8 belong to the buffer policies, 15 to initialization.
+constexpr uint32_t PV_L1_RELEASE = 9;
+
+// Pair only complete 128-column tiles. Both engines must make the same
+// decision, including when the sparse list ends in -1 padding.
+template <typename Q, typename KV, bool noRope, bool splitG>
+__aicore__ inline int64_t PairedPvTiles(const regbaseutil::RunInfo &run, const regbaseutil::ConstInfo &info)
+{
+    if constexpr (noRope && !splitG && std::is_same_v<Q, bfloat16_t> && std::is_same_v<KV, fp8_e4m3fn_t>) {
+        return info.s1Size > 1 ? (run.s2EndIdx - run.s2StartIdx) / 256 * 2 : 0;
+    }
+    return 0;
+}
+
 __aicore__ inline uint32_t QueryInputDim(const regbaseutil::ConstInfo &info)
 {
     // Packed KV has one byte per NoPE element and two bytes per RoPE element.

@@ -137,7 +137,8 @@ private:
     // L0B
     BuffersPolicyDB<BufferType::L0B> mmL0BBuffers;
     // L0C
-    BuffersPolicyDB<BufferType::L0C> mmL0CBuffers;
+    BuffersPolicySingleBuffer<BufferType::L0C> qkL0C;
+    BuffersPolicySingleBuffer<BufferType::L0C> pvL0C;
 };
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAMatmulService<TEMPLATE_ARGS>::InitCubeBlock(
@@ -182,7 +183,8 @@ QSFAMatmulService<TEMPLATE_ARGS>::InitLocalBuffer(uint32_t headDim)
 
     mmL0ABuffers.Init(l0aBufferManager, BUFFER_SIZE_16K); // db类型，填入数值是总大小的一半
     mmL0BBuffers.Init(l0bBufferManager, BUFFER_SIZE_32K);
-    mmL0CBuffers.Init(l0cBufferManager, BUFFER_SIZE_128K);
+    qkL0C.Init(l0cBufferManager, BUFFER_SIZE_128K);
+    pvL0C.Init(l0cBufferManager, BUFFER_SIZE_128K);
 }
 
 TEMPLATES_DEF_NO_DEFAULT
@@ -250,7 +252,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAMatmulService<TEMPLATE_ARGS>
     }
 
     inputLeftBuf.Wait<HardEvent::MTE2_MTE1>(); // 等待L1A
-    Buffer<BufferType::L0C> mm1ResL0C = mmL0CBuffers.Get();
+    Buffer<BufferType::L0C> mm1ResL0C = qkL0C.Get();
     mm1ResL0C.Wait<HardEvent::FIX_M>(); // 占用
 
     MMParam param = {static_cast<uint32_t>(runInfo.mRealSize),  // singleM
@@ -318,14 +320,21 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAMatmulService<TEMPLATE_ARGS>
     RunInfo &runInfo, ConstInfo &constInfo)
 {
     inputRightBuf.WaitCrossCore();
-    Buffer<BufferType::L0C> mm2ResL0C = mmL0CBuffers.Get();
-    mm2ResL0C.Wait<HardEvent::FIX_M>(); // 占用
+    Buffer<BufferType::L0C> mm2ResL0C = pvL0C.Get();
+    // Keep PV separate from QK even during pipeline warmup and drain.
+    const auto pairedTiles = PairedPvTiles<Q_T, KV_T, NO_ROPE, IS_SPLIT_G>(runInfo, constInfo);
+    const bool paired = runInfo.s2LoopCount < pairedTiles;
+    const bool accumulate = paired && (runInfo.s2LoopCount & 1);
+    if (!accumulate) {
+        mm2ResL0C.Wait<HardEvent::FIX_M>();
+    }
 
     MMParam qsfaParam = {static_cast<uint32_t>(runInfo.mRealSize),   // singleM 64
                          static_cast<uint32_t>(constInfo.dSizeNope), // singleN 576->512
                          static_cast<uint32_t>(runInfo.s2RealSize),  // singleK 128
                          0, 0};
 
+    qsfaParam.isOutKFisrt = !accumulate;
     MatmulN<Q_T, Q_T, T, s1BaseSize, s2BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
         inputRightBuf.GetTensor<Q_T>(s2BaseSize * constInfo.dSizeNope), // 左矩阵P 来自rope位置
         inputRightBuf.GetTensor<Q_T>(), // 右矩阵V nope
@@ -333,6 +342,12 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAMatmulService<TEMPLATE_ARGS>
         mm2ResL0C.GetTensor<T>(), qsfaParam);
 
     inputRightBuf.SetCrossCore();   // bmm2才释放KV，在这里释放
+    if (paired && !accumulate) {
+        // Without a Fixpipe writeback, explicitly release the V slot to both AIVs.
+        CrossCoreSetFlag<SYNC_MODE, PIPE_MTE1>(PV_L1_RELEASE);
+        CrossCoreSetFlag<SYNC_MODE, PIPE_MTE1>(PV_L1_RELEASE + AIV0_AIV1_OFFSET);
+        return;
+    }
     mm2ResL0C.Set<HardEvent::M_FIX>();  // 通知
     mm2ResL0C.Wait<HardEvent::M_FIX>(); // 等待
 
