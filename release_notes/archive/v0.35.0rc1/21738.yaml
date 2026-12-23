@@ -1,0 +1,10 @@
+pr: 21738
+entries:
+  - category: feature
+    text: >-
+      Added DSpine speculative decoding on Ascend for the `Qwen/Qwen3.8-27B`
+      target model paired with the `tencent/Qwen3.8-27B-DSpine-b16` draft model.
+      To enable it, pass `--speculative-config
+      '{"method":"dflash","model":"/path/to/local/dspine-checkpoint","num_speculative_tokens":15}'`.
+      The target LM head must be unquantized.
+    model: Qwen3.8-27B

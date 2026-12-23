@@ -20,6 +20,8 @@ on:
     workflows: [Revert CI Waiver Label Changed]
     types: [completed]
 
+permissions: {}
+
 jobs:
   reject-invalid-waiver:
     if: >-

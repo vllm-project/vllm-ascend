@@ -4,7 +4,6 @@
 
 import json
 import math
-import os
 
 import numpy as np
 import torch
@@ -34,7 +33,7 @@ from transformers.processing_utils import (
     VideosKwargs,
 )
 from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
-from transformers.utils import TensorType, logging
+from transformers.utils import TensorType, cached_file, logging
 from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import (
     VideoInput,
@@ -196,7 +195,7 @@ def smart_resize(
     if min_pixels > max_pixels:
         raise ValueError("min_pixels must be less than or equal to max_pixels.")
 
-    t_bar = max(t_factor, round(t / t_factor) * t_factor)
+    t_bar = _ceil_to_factor(t, t_factor)
     h_bar = _ceil_to_factor(h, h_factor)
     w_bar = _ceil_to_factor(w, w_factor)
 
@@ -324,6 +323,17 @@ class Glm5NextImageProcessorKwargs(ImagesKwargs, total=False):  # type: ignore[c
     max_image_tokens: int | None
 
 
+def _validate_unresized_image_size(height: int, width: int, patch_size: int, merge_size: int) -> None:
+    if min(height, width, patch_size, merge_size) <= 0:
+        raise ValueError("Image dimensions, patch_size and merge_size must be positive.")
+    alignment = patch_size * merge_size
+    if height % alignment or width % alignment:
+        raise ValueError(
+            f"With do_resize=False, image dimensions must be multiples of {alignment} "
+            f"(patch_size * merge_size), got {height}x{width}."
+        )
+
+
 class Glm5NextImageProcessor(BaseImageProcessorFast):
     """Fast torchvision image processor for GLM-5.3-Flash.
 
@@ -406,6 +416,8 @@ class Glm5NextImageProcessor(BaseImageProcessorFast):
                     resize=self.resize,
                     allow_upscale=(temporal_patch_size * height * width < min_pixels),
                 )
+            else:
+                _validate_unresized_image_size(height, width, patch_size, merge_size)
             resized_images_grouped[shape] = stacked_images
 
         resized_images = reorder_images(resized_images_grouped, grouped_images_index)
@@ -485,6 +497,9 @@ class Glm5NextImageProcessor(BaseImageProcessorFast):
         images_kwargs = images_kwargs or {}
         patch_size = images_kwargs.get("patch_size", self.patch_size)
         merge_size = images_kwargs.get("merge_size", self.merge_size)
+        if not images_kwargs.get("do_resize", self.do_resize):
+            _validate_unresized_image_size(height, width, patch_size, merge_size)
+            return (height // patch_size) * (width // patch_size)
         patch_expand_factor = images_kwargs.get("patch_expand_factor", self.patch_expand_factor)
         min_pixels, max_pixels = _pixel_budget(
             images_kwargs.get("min_image_tokens", self.min_image_tokens),
@@ -577,12 +592,13 @@ class Glm5NextVideoProcessor(BaseVideoProcessor):
         target_fps = fps if fps is not None else kwargs.get("target_fps")
         if target_fps is None:
             target_fps = self.fps_interval
+        max_frames = kwargs.get("max_frames") or kwargs.get("max_frame_count_dynamic")
         indices = glm_sample_frame_indices(
             metadata.total_num_frames,
             metadata.fps,
             metadata.duration or 0,
             target_fps=target_fps,
-            max_frame_count=kwargs.get("max_frames") or self.max_frame_count_dynamic,
+            max_frame_count=max_frames or self.max_frame_count_dynamic,
             temporal_patch_size=self.temporal_patch_size,
         )
         return np.array(indices)
@@ -609,7 +625,7 @@ class Glm5NextVideoProcessor(BaseVideoProcessor):
         return_tensors: str | TensorType | None = None,
         **kwargs,
     ) -> BatchFeature:
-        patch_expand_factor = self.patch_expand_factor
+        patch_expand_factor = patch_expand_factor if patch_expand_factor is not None else self.patch_expand_factor
         patch_size = patch_size if patch_size is not None else self.patch_size
         temporal_patch_size = temporal_patch_size if temporal_patch_size is not None else self.temporal_patch_size
         merge_size = merge_size if merge_size is not None else self.merge_size
@@ -759,7 +775,7 @@ class Glm5NextProcessor(ProcessorMixin):
         )
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+    def from_pretrained(cls, pretrained_model_name_or_path, *, tokenizer=None, **kwargs):
         """Build the processor directly from the checkpoint config.
 
         GLM-5.3-Flash stores nested image/video configs in
@@ -769,7 +785,9 @@ class Glm5NextProcessor(ProcessorMixin):
         from transformers import AutoTokenizer
 
         model_path = pretrained_model_name_or_path
-        tokenizer = AutoTokenizer.from_pretrained(model_path, **kwargs)
+        # The engine may have resolved a different revision for the tokenizer.
+        if tokenizer is None:
+            tokenizer = AutoTokenizer.from_pretrained(model_path, **kwargs)
 
         def _cap_cfg(cfg: dict, *, is_video: bool) -> dict:
             # Video keeps a serving token cap (the checkpoint's 240k-token
@@ -780,11 +798,11 @@ class Glm5NextProcessor(ProcessorMixin):
                 cfg["max_image_tokens"] = min(cfg["max_image_tokens"], _MAX_VIDEO_TOKENS)
             return cfg
 
-        ip_cfg = _cap_cfg(dict(get_image_processor_config(model_path)), is_video=False)
+        ip_cfg = _cap_cfg(get_image_processor_config(model_path, **kwargs), is_video=False)
         image_processor = Glm5NextImageProcessor(**{k: v for k, v in ip_cfg.items() if k != "image_processor_type"})
 
-        with open(os.path.join(model_path, "processor_config.json")) as f:
-            vp_cfg = _cap_cfg(dict(json.load(f)["video_processor"]), is_video=True)
+        with open(cached_file(model_path, "processor_config.json", **kwargs)) as f:
+            vp_cfg = _cap_cfg(json.load(f)["video_processor"], is_video=True)
         video_processor = Glm5NextVideoProcessor(**{k: v for k, v in vp_cfg.items() if k != "video_processor_type"})
 
         return cls(

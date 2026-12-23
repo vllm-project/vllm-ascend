@@ -128,11 +128,31 @@ class TestKVPoolProfileCPU(unittest.TestCase):
                     namespace = {bulk: Mock(), layerwise: Mock()}
                     _definitions("ascend_store_connector.py", {function}, namespace)
                     profile = self.Profile.from_config({"backend": backend}, enabled)
+                    config = types.SimpleNamespace(
+                        kv_transfer_config=types.SimpleNamespace(kv_connector_extra_config={"backend": backend})
+                    )
                     with patch.object(self.profile_module, "resolve_backend") as resolve:
-                        namespace[function]("config", profile, "cache")
+                        namespace[function](config, profile, "cache")
                     resolve.assert_not_called()
-                    namespace[layerwise if enabled else bulk].assert_called_once_with("config", profile, "cache")
+                    namespace[layerwise if enabled else bulk].assert_called_once_with(config, profile, "cache")
                     namespace[bulk if enabled else layerwise].assert_not_called()
+
+    def test_shared_pool_factories_use_bulk_clients(self):
+        for function, bulk, layerwise in (
+            ("create_kv_pool_worker", "KVPoolWorker", "LayerwiseKVPoolWorker"),
+            ("create_kv_pool_scheduler", "KVPoolScheduler", "LayerwiseKVPoolScheduler"),
+        ):
+            with self.subTest(factory=function):
+                namespace = {bulk: Mock(), layerwise: Mock()}
+                _definitions("ascend_store_connector.py", {function}, namespace)
+                extra = {"backend": "mooncake", "store_tp_size": 2, "use_layerwise": True}
+                config = types.SimpleNamespace(
+                    kv_transfer_config=types.SimpleNamespace(kv_connector_extra_config=extra)
+                )
+                profile = self.Profile.from_config(extra, False)
+                namespace[function](config, profile, "cache")
+                namespace[bulk].assert_called_once_with(config, profile, "cache")
+                namespace[layerwise].assert_not_called()
 
     def test_plane_factory_uses_profile_without_legacy_worker_attributes(self):
         namespace = {"BlockKeyDataPlane": Mock(), "GvaDataPlane": Mock()}
@@ -282,7 +302,7 @@ class TestKVPoolProfileCPU(unittest.TestCase):
                 trace.backend.assert_called_once_with(config.parallel_config, extra)
 
     def test_backend_initialization_retains_lazy_flags_and_extra_config(self):
-        namespace: dict[str, Any] = {}
+        namespace: dict[str, Any] = {"is_950": lambda: False, "_get_hdk_version": lambda: None}
         _definitions("pool_worker.py", {"_init_backend"}, namespace, "BaseKVPoolWorker")
         for enabled, backend in ((False, "yuanrong"), (False, "mooncake"), (True, "memcache")):
             for compressed in (False, True):

@@ -182,6 +182,31 @@ def test_init_rejects_unsupported_runtime_and_cleans_region(monkeypatch):
     assert region.cleanup_calls == 1
 
 
+def test_init_marks_process_for_process_wide_migration_skip(monkeypatch):
+    region, _, _, register_calls = patch_init_dependencies(monkeypatch)
+    marked = []
+    monkeypatch.setattr(worker_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+
+    AscendECCPUWorker(config)
+
+    assert register_calls == [region.blocks]
+    assert marked == [True]
+
+
+def test_init_registration_failure_does_not_mark_migration_guard(monkeypatch):
+    _, _, _, register_calls = patch_init_dependencies(monkeypatch, register_error=RuntimeError("registration failed"))
+    marked = []
+    monkeypatch.setattr(worker_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        AscendECCPUWorker(config)
+
+    assert register_calls
+    assert marked == []
+
+
 def test_init_registration_failure_cleans_region(monkeypatch):
     region, _, _, register_calls = patch_init_dependencies(
         monkeypatch, register_error=RuntimeError("registration failed")
@@ -246,9 +271,9 @@ def test_submit_failure_propagates_without_releasing_descriptors(monkeypatch):
     assert worker._buf_pool._pool == []
 
 
-def test_upstream_completion_recycles_npu_transfer_resources():
-    worker = make_worker()
-    worker._stream_pool = []
+def test_upstream_completion_recycles_npu_transfer_resources(monkeypatch):
+    patch_init_dependencies(monkeypatch)
+    worker = AscendECCPUWorker(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)))
     bufs = worker._buf_pool.acquire(1)
     stream = FakeStream()
     start_event = FakeEvent()
@@ -266,9 +291,12 @@ def test_upstream_completion_recycles_npu_transfer_resources():
         ]
     )
 
-    completed = worker._collect_finished(inflight, "save")
+    worker._inflight_saves = inflight
+    metadata = worker.build_connector_worker_meta()
 
-    assert completed == ["hash"]
+    assert metadata is not None
+    assert metadata.completed_saves == ["hash"]
+    assert metadata.completed_loads == []
     assert inflight == deque()
     assert worker._buf_pool._pool == [bufs]
     assert worker._stream_pool == [stream]

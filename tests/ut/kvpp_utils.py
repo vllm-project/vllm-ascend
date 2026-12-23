@@ -6,10 +6,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+from vllm.config import ParallelConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_placement import register_kvpp_draft_layers
 
 
 def layer_name(index):
@@ -20,6 +22,13 @@ def indexer_name(index):
     return f"model.layers.{index}.self_attn.indexer.k_cache"
 
 
+def _register_layers(config, specs, drafts):
+    context = {name: SimpleNamespace(impl=SimpleNamespace()) for name in specs}
+    config.compilation_config.static_forward_context = context
+    runner = SimpleNamespace(speculator=SimpleNamespace(draft_attn_layer_names=set(drafts)))
+    register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
+
+
 def make_kvpp_config(tp=3, pcp=1):
     speculative_config = SimpleNamespace(
         method="mtp",
@@ -27,14 +36,10 @@ def make_kvpp_config(tp=3, pcp=1):
     )
     speculative_config.use_eagle = lambda: speculative_config.method in ("eagle", "eagle3", "mtp", "dflash", "dspark")
     speculative_config.uses_target_hidden_states = speculative_config.use_eagle()
-    return SimpleNamespace(
-        compilation_config=SimpleNamespace(
-            static_forward_context={
-                name: SimpleNamespace(_kvpp_is_draft=name == layer_name(17)) for name in make_kvpp_specs()
-            }
-        ),
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(),
         additional_config={"enable_kvpp": True},
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             tensor_parallel_size=tp,
             pipeline_parallel_size=1,
             prefill_context_parallel_size=pcp,
@@ -51,6 +56,8 @@ def make_kvpp_config(tp=3, pcp=1):
         quant_config=None,
         cache_config=SimpleNamespace(cache_dtype="auto"),
     )
+    _register_layers(config, make_kvpp_specs(), [layer_name(17)])
+    return config
 
 
 def make_kvpp_specs():
@@ -86,21 +93,19 @@ def make_dspark_kvpp_case(tp=3, draft_names=None):
     drafts = tuple(draft_names) if draft_names is not None else tuple(layer_name(i) for i in range(17, 20))
     for name in drafts:
         specs[name] = FullAttentionSpec(block_size=2, num_kv_heads=2, head_size=8, dtype=torch.float16)
-    config.compilation_config = SimpleNamespace(
-        static_forward_context={
-            name: SimpleNamespace(impl=SimpleNamespace(), _kvpp_is_draft=name in drafts) for name in specs
-        }
-    )
+    _register_layers(config, specs, drafts)
     return config, specs, drafts
 
 
-def make_layer_cache_configs(specs):
+def make_layer_cache_configs(specs, draft_names=()):
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
     from vllm_ascend.core.kv_cache_compat import legacy_manager_config
 
     return {
-        name: KVCacheLayerConfig(legacy_manager_config(spec), spec, is_draft=getattr(spec, "is_draft", False))
+        name: KVCacheLayerConfig(
+            legacy_manager_config(spec), spec, is_draft=name in draft_names or getattr(spec, "is_draft", False)
+        )
         for name, spec in specs.items()
     }
 
@@ -151,11 +156,10 @@ class ManualExecutor:
 
     def run_next(self):
         future, fn, args = self.pending.popleft()
-        future.set_result(fn(*args))
-
-    def fail_next(self, error):
-        future, _, _ = self.pending.popleft()
-        future.set_exception(error)
+        try:
+            future.set_result(fn(*args))
+        except Exception as error:
+            future.set_exception(error)
 
 
 def make_attention_cache_case(packed):

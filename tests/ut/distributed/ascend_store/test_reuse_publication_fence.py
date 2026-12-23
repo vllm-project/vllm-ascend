@@ -30,7 +30,7 @@ class TestReusePublicationFence(unittest.TestCase):
 
     def test_block_key_offload_drains_inline_at_tail(self):
         worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
-        worker._pool_profile = KVPoolProfile.from_config({"backend": "mooncake"}, True)
+        worker._pool_profile = KVPoolProfile.from_config({}, True)
         worker.layerwise_offload = True
         worker.block_key_hybrid = True
         worker.num_layers = 2
@@ -49,19 +49,24 @@ class TestReusePublicationFence(unittest.TestCase):
         self.assertEqual(worker.current_layer, 2)
 
     def test_fence_order_and_scope(self):
-        for backend, reuse, tp_size, pcp_size, barriers in [
-            ("memcache", True, 16, 4, ["tp", "pcp"]),
-            ("memcache", True, 1, 4, ["pcp"]),
-            ("memcache", True, 16, 1, ["tp"]),
-            ("memcache", True, 1, 1, []),
-            ("memcache", False, 16, 4, []),
-            ("mooncake", True, 16, 4, ["tp", "pcp"]),
+        for transfer, reuse, tp_size, pcp_size, barriers in [
+            (True, True, 16, 4, ["tp", "pcp"]),
+            (True, True, 1, 4, ["pcp"]),
+            (True, True, 16, 1, ["tp"]),
+            (True, True, 1, 1, []),
+            (True, False, 16, 4, []),
+            (False, True, 16, 4, ["tp", "pcp"]),
         ]:
             for requests in ([], [object()]):
-                with self.subTest(backend=backend, reuse=reuse, tp_size=tp_size, pcp_size=pcp_size, empty=not requests):
+                with self.subTest(
+                    transfer=transfer, reuse=reuse, tp_size=tp_size, pcp_size=pcp_size, empty=not requests
+                ):
                     worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
+                    worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
                     worker.use_kvpp = False
-                    worker._pool_profile = KVPoolProfile.from_config({"backend": backend}, True)
+                    worker._pool_profile = KVPoolProfile.from_config(
+                        {"backend": "memcache" if transfer else "mooncake"}, True
+                    )
                     worker.layerwise_offload = reuse
                     worker.pcp_size = pcp_size
                     worker.tp_size = tp_size
@@ -100,6 +105,7 @@ class TestReusePublicationFence(unittest.TestCase):
         worker._attention_saved_layers = {1}
         worker.current_layer = 1
         worker.num_layers = 2
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         worker.pp_size = 1
         worker.kv_send_thread = object()
         with (

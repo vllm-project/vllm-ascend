@@ -190,3 +190,20 @@ def test_pool_validation_runs_during_config_derivation():
     _, vc, ac = make_pool_configs(protected=0)
     with pytest.raises(ValueError, match="protected_positions"):
         AscendConfig.derive_and_validate(ac, vc)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("cache_recent_window", 32),
+        ("cache_ema_beta", 0.9),
+        ("cache_recent_weight", 1.0),
+        ("cache_ema_weight", 0.5),
+        ("cache_router_weight", 0.3),
+        ("cache_age_weight", 0.01),
+        ("cache_stats_log_interval", 0),
+    ],
+)
+def test_cache_tuning_is_not_public_config(field, value):
+    with pytest.raises(ValueError, match=field):
+        TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
