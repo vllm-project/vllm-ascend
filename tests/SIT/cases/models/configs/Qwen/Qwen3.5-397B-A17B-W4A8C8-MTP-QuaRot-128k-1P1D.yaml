@@ -1,0 +1,267 @@
+test_name: "Qwen3.5-397B-A17B-W4A8C8-MTP-QuaRot-128k-1P1D"
+model: "mamashengde/Qwen3.5-397B-A17B-W4A8C8-MTP-QuaRot"
+num_nodes: 2
+npu_per_node: 16
+dp_load_balancing: external
+
+routing:
+  type: "disaggregated_prefill"
+  groups:
+    prefiller: [ 0 ]
+    decoder: [ 1 ]
+
+config:
+  # Prefill node: one TP16 rank, DP1.
+  - node_index: 0
+    port_start: 7100
+    dp_rpc_port: 13321
+    dp_size: 1
+    dp_size_local: 1
+    dp_rank_start: 0
+    tp_size: 16
+    dp_address: "${NODE_0_IP}"
+  # Decode node: eight TP2 ranks, DP8.
+  - node_index: 1
+    port_start: 7100
+    dp_rpc_port: 13321
+    dp_size: 8
+    dp_size_local: 8
+    dp_rank_start: 0
+    tp_size: 2
+    dp_address: "${NODE_1_IP}"
+
+env_common: &env_common
+  # --- flashinfer custom operators (both roles) ---
+  FLASHINFER_NPU_JIT_DISABLE: "1"
+  FLASHINFER_VENDOR_PATHS: >-
+    /usr/local/python3.12.13/lib/python3.12/site-packages/flashinfer/data/op_packages/8ee2f922e4c27965b18d692aa34b5771202bda58b13fb81df31e747924008da9/packages/vendors/flashinfer_quant_flash_attn_int8_metad  ta:/usr/local/python3.12.13/lib/python3.12/site-packages/flashinfer/data/op_packages/dc54c9a0472413173f7cb33ced9a424d8459d5a558be052434ed3e29c8070a41/packages/vendors/flashinfer_quant_flash_attn_int8
+  ASCEND_CUSTOM_OPP_PATH: "$FLASHINFER_VENDOR_PATHS"
+  # --- process / runtime ---
+  VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+  VLLM_USE_MODELSCOPE: "false"
+  R223_R6_SPLIT_W4A8: "1"
+  R223_D_PROFILE_DIE: "0"
+  # --- HCCL / communication ---
+  ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.protocol_desc":["hccs:device"]}'
+  ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
+  ASCEND_BUFFER_POOL: "0:0"
+  ACL_OP_INIT_MODE: "1"
+  HCCL_BUFFSIZE: "3072"
+  HCCL_BUFFSIZE_EP: "3072"
+  HCCL_CONNECT_TIMEOUT: "120"
+  HCCL_EXEC_TIMEOUT: "204"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  HCCL_NPU_SOCKET_PORT_RANGE: "auto"
+  # --- allocator / engine ---
+  OMP_PROC_BIND: "false"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
+  VLLM_MOONCAKE_CONNECTOR_TIMEOUT: "1800"
+  VLLM_USE_FASTOKENS: "1"
+  VLLM_ASCEND_ENABLE_MLAPO: "1"
+  VLLM_SERVER_DEV_MODE: "1"
+  FLA_NPU_STABLE_TRACE: "1"
+  VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+  # --- framework-injected ---
+  SERVER_PORT: "${PORT}"
+  ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
+
+env_prefill: &env_prefill
+  <<: *env_common
+
+env_decode: &env_decode
+  <<: *env_common
+
+templates:
+  # ================= Prefill: TP16 x DP1 =================
+  - node_index: 0
+    envs:
+      <<: *env_prefill
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --max-model-len
+      - "262144"
+      - --max-num-batched-tokens
+      - "32768"
+      - --max-num-seqs
+      - "256"
+      - --trust-remote-code
+      - --allowed-local-media-path
+      - "/"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --quantization
+      - "ascend"
+      - --kv-cache-dtype
+      - "int8"
+      - --enable-prefix-caching
+      - --prefix-match-unit
+      - "64"
+      - --async-scheduling
+      - --all2all-backend
+      - "allgather_reducescatter"
+      - --mm-processor-cache-gb
+      - "0"
+      - --mm-encoder-tp-mode
+      - "data"
+      - --distributed-executor-backend
+      - "mp"
+      - --no-disable-hybrid-kv-cache-manager
+      - --compilation-config
+      - '{"cudagraph_mode": "PIECEWISE", "prefill_cudagraph_capture_token_sizes": [256, 512, 1024, 2048, 4096]}'
+      - --speculative-config
+      - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+      - --additional-config
+      - '{"enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": false, "enable_static_kernel": false}, "weight_nz_mode": 1, "enable_cpu_binding": true, "enable_fused_mc2": 1, "enable_shared_expert_dp": true, "multistream_overlap_shared_expert": false, "scheduler_config": {"recompute_scheduler_enable": false}}'
+      - --kv-transfer-config
+      - '{
+          "kv_connector": "MooncakeConnectorV2",
+          "kv_buffer_device": "npu",
+          "kv_role": "kv_producer",
+          "kv_port": "55220",
+          "engine_id": "0",
+          "kv_connector_extra_config": {
+            "prefill": {
+              "dp_size": 1,
+              "tp_size": 16
+            },
+            "decode": {
+              "dp_size": 8,
+              "tp_size": 2
+            }
+          }
+        }'
+  # ================= Decode: TP2 x DP8 =================
+  - node_index: 1
+    envs:
+      <<: *env_decode
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --max-model-len
+      - "262144"
+      - --max-num-batched-tokens
+      - "4096"
+      - --max-num-seqs
+      - "256"
+      - --trust-remote-code
+      - --allowed-local-media-path
+      - "/"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --quantization
+      - "ascend"
+      - --kv-cache-dtype
+      - "int8"
+      - --no-enable-prefix-caching
+      - --async-scheduling
+      - --all2all-backend
+      - "allgather_reducescatter"
+      - --mm-processor-cache-gb
+      - "0"
+      - --mm-encoder-tp-mode
+      - "data"
+      - --distributed-executor-backend
+      - "mp"
+      - --no-disable-hybrid-kv-cache-manager
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - --speculative-config
+      - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+      - --additional-config
+      - '{"enable_flashcomm1": true, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false, "enable_super_kernel": false}, "weight_nz_mode": 1, "enable_cpu_binding": true, "enable_fused_mc2": 1, "enable_shared_expert_dp": true, "multistream_overlap_shared_expert": false, "recompute_scheduler_enable": true}'
+      - --kv-transfer-config
+      - '{
+          "kv_connector": "MooncakeConnectorV2",
+          "kv_buffer_device": "npu",
+          "kv_role": "kv_consumer",
+          "kv_port": "55320",
+          "engine_id": "2",
+          "kv_connector_extra_config": {
+            "prefill": {
+              "dp_size": 1,
+              "tp_size": 16
+            },
+            "decode": {
+              "dp_size": 8,
+              "tp_size": 2
+            }
+          }
+        }'
+
+benchmarks:
+  perf_128k_90_warm_up:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs1000_Qwen3.5-397B-A17B-w8a8c8-mxfp8
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 80
+    max_out_len: 1024
+    batch_size: 80
+    request_rate: 5.76
+    baseline: 0
+    threshold: 0.97
+  perf_128k_90:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs1000_Qwen3.5-397B-A17B-w8a8c8-mxfp8
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 320
+    max_out_len: 1024
+    batch_size: 80
+    request_rate: 5.76
+    baseline: 1
+    threshold: 0.97
+  perf_128k_99_warm_up:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix99_in131072_bs10_Qwen3.5-397B-A17-W4A8C8
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 1
+    max_out_len: 1024
+    batch_size: 1
+    request_rate: 0
+    baseline: 0
+    threshold: 0.97
+  perf_128k_99:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix99_in131072_bs10_Qwen3.5-397B-A17-W4A8C8
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 1024
+    batch_size: 1
+    request_rate: 0
+    baseline: 0
+    threshold: 0.97
