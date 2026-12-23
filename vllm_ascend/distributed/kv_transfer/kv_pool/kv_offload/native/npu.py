@@ -100,6 +100,10 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
                     else None
                 ),
             )
+        if not vllm_version_is("0.35.0"):
+            # Either the scheduler or a worker can map first. An unlink owner
+            # would remove the paths during construction, before peers join.
+            region_kwargs["unlink_owner"] = False
         return SharedOffloadRegion(**region_kwargs)
 
     def get_manager(self, offloading_parent: offload_base.OffloadingParent | None = None) -> OffloadingManager:

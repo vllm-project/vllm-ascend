@@ -858,6 +858,7 @@ def test_balance_schedule_pause_freeze_and_v2():
         v2_sched.add_request(req)
     out = v2_sched.schedule()
     assert out.total_num_scheduled_tokens > 0
+    assert out.num_spec_tokens_to_schedule == 2
 
     # Fresh scheduler: lowering max_num_running_reqs below len(running) trips
     # schedule()'s running-cap assert.

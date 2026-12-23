@@ -319,28 +319,6 @@ presets:
     select: { frontend: python }
     env: { ASCEND_RT_VISIBLE_DEVICES: '0' }
 
-  # The core variants inherit the upstream Rust frontend.
-  ascend_910b_core_python:
-    label: A2 core checkpoints (Python)
-    hardware: ascend_910b
-    variants: [default, fp8, redhat_fp8, redhat_fp8_plain]
-    default: true
-    select: { frontend: python }
-  ascend_910c_core_python:
-    label: A3 core checkpoints (Python)
-    hardware: ascend_910c
-    variants: [default, fp8, redhat_fp8, redhat_fp8_plain]
-    default: true
-    select: { frontend: python }
-  ascend_950dt_core_python:
-    label: 950DT core checkpoints (Python)
-    hardware: ascend_950dt
-    variants: [default, fp8, redhat_fp8, redhat_fp8_plain]
-    default: true
-    select: { frontend: python }
-
-  # shared_node splits the full host in half. Use explicit, disjoint device
-  # lists and point both role endpoints at the same host instead.
   ascend_a3_pd:
     label: A3 W8A8 direct 1P1D (one host)
     description: >-
@@ -783,7 +761,7 @@ presets:
             ock.mmc.log_level = info
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_urma
-            ock.mmc.local_service.dram.size = 1GB
+            ock.mmc.local_service.dram.size = 128GB
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
       pool_service:
@@ -852,7 +830,7 @@ presets:
         processes:
           - { id: d, host: pd0, devices: [1], dp_start: 0, local_dp: 1, http_port: 30050 }
     runbook: |
-      This example allocates `1GB` of host DRAM per LocalService instance. Size
+      This example allocates `128GB` of host DRAM per LocalService instance. Size
       the pool for the prefix lengths under test and the total host memory
       available after reserving memory for both serving processes.
 
@@ -932,7 +910,7 @@ guide_sections:
   ascend: |
     ## Ascend deployment
 
-    The container and Python frontend also apply to explicit core checkpoint
+    The container also applies to explicit core checkpoint
     links. Only the listed ModelScope examples have tutorial launch settings.
 
     The [Ascend tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html)

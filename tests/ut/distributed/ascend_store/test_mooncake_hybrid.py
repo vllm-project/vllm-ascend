@@ -832,3 +832,32 @@ class TestMooncakeHybrid(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "unreachable state"):
             self.save_prefix(worker)
         self.assertFalse(store.objects)
+
+    def test_can_retain_running_prefix_reads_native_manager_cls(self):
+        import torch
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager, SlidingWindowManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import (
+            BlockKeyDataPlane,
+        )
+
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]))
+        cases = (
+            (FullAttentionManager.layer_config(spec), True),
+            (RSWAManager.layer_config(spec, rswa_window=32), False),
+            (SlidingWindowManager.layer_config(spec, sliding_window=32), False),
+        )
+        for lc, expected in cases:
+            with self.subTest(manager=lc.manager_cls.__name__):
+                groups = [KVCacheGroup.from_layers({"l0": lc})]
+                worker = SimpleNamespace(
+                    block_key_hybrid=True,
+                    kv_role="kv_producer",
+                    backend_name="mooncake",
+                    cacheable_group_ids=(0,),
+                    vllm_config=vllm_cfg,
+                    kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+                )
+                self.assertIs(BlockKeyDataPlane._can_retain_running_prefix(worker), expected)
