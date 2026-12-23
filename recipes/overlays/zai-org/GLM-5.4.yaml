@@ -20,7 +20,7 @@ hardware_notes:
       Select the A3 W8A8 1M PD preset and keep Ascend Store · Memcache selected.
       This is a reference deployment. For production, use MindIE Motor with vLLM Ascend.
       Baseline, Simple and Off do not use the required Ascend PD configuration.
-      Export LOCAL_MEDIA_DIR on all four hosts before starting Docker.
+      Set LOCAL_MEDIA_DIR to the same absolute path on all four engine hosts before starting Docker.
     link:
       label: Open the A3 W8A8 1M PD preset
       href: '?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_a3_w8a8_1m_pd'
@@ -95,6 +95,7 @@ presets:
       Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
       For production, use MindIE Motor with vLLM Ascend.
       Follow the Guide to load the runtime in each shell before starting the DRAM pool.
+      For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1.
       Run one multi-port vLLM command on each Decode host for eight local ranks on ports 8000 to 8007.
     router_port: 8000
     select:
@@ -106,7 +107,7 @@ presets:
     pd_launch:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L246-L313
+      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#glm54-1m-950dt
       memcache_storage: dram
       container:
         name: glm54-1m
@@ -403,7 +404,8 @@ presets:
       Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
       For production, use MindIE Motor with vLLM Ascend.
       Follow the Guide to load the runtime in each shell before starting the DRAM pool.
-      Export LOCAL_MEDIA_DIR before starting Docker.
+      For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1.
+      Export the same absolute LOCAL_MEDIA_DIR path on all four engine hosts before starting Docker.
       Start MetaService on P0 and the two standalone providers on P0 and P1 for a new pool.
       Only P0 and D0 expose HTTP.
     router_port: 8000
@@ -416,7 +418,7 @@ presets:
     pd_launch:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L1072-L1142
+      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#glm54-1m-a3
       memcache_storage: dram
       memcache_client_only: true
       container:
@@ -733,7 +735,7 @@ guide_sections:
   ascend: |
     ## GLM-5.4 on Ascend
 
-    **Experimental support.** See the [GLM-5.4 deployment tutorial](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md)
+    **Experimental support.** See the [GLM-5.4 deployment tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html)
     for prerequisites and verification. For production, use
     [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md)
     with vLLM Ascend. These examples use the Ascend layerwise proxy.
@@ -755,13 +757,14 @@ guide_sections:
     the pool services running and open a shell with
     `docker exec -it glm54-1m bash`. Initialize each shell as described below.
 
-    The ARM64 image tags are `quay.io/ascend/vllm-ascend:glm5.4-a5` for
-    950DT and `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3. To evaluate
-    the experimental images in section 4 of the tutorial, copy only the
-    `export IMAGE` line for [950DT](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L58-L78)
-    or [A3](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L80-L99)
-    into **Container**. Keep the generated container name, mounts and
-    environment. Run the generated `docker run` command only once.
+    Use the GLM-5.4 build for your hardware. The ARM64 image tags are
+    `quay.io/ascend/vllm-ascend:glm5.4-a5` for 950DT and
+    `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3. A standard source
+    installation does not reproduce these builds. To use an experimental
+    image, select **950DT products** or **A3 series** in the
+    [Docker installation instructions](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#41-docker-image-installation).
+    Replace only the `export IMAGE` line in **Container**. Keep the
+    generated container name, mounts and environment.
 
     Use matching builds of vLLM and vLLM Ascend across all hosts. The
     reference configuration uses `memcache-hybrid` and `memfabric-hybrid`
@@ -772,7 +775,7 @@ guide_sections:
     creates this directory. Choose unused file paths. **Use existing pool**
     expects the directory and files to exist already.
 
-    The [tutorial](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L25-L37) uses local checkpoint paths.
+    The [tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.4.html#31-model-weight) uses local checkpoint paths.
     Both presets load weights by model ID. For online downloads, allow direct
     access to the corresponding hub from all four engine containers. The
     launch scripts clear proxy variables. If your environment sets offline
@@ -794,12 +797,25 @@ guide_sections:
     - **A3 (4 × 16 NPUs).** Prefill and Decode use the W8A8 QuaRot model ID
       [Eco-Tech/GLM-5.4-w8a8](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8).
       Docker mounts `~/.cache/modelscope` at `/root/.cache/modelscope`.
-      Export `LOCAL_MEDIA_DIR`
-      **on the host before Docker**. Use an absolute path to a read-only
-      media directory containing only files the service may read.
+      Before starting Docker, export `LOCAL_MEDIA_DIR` with the same absolute
+      path on all four engine hosts. Mount the directory read-only and
+      include only files the service may read.
       Check `/etc/hccn.conf` and
       `/usr/local/Ascend/driver/tools/hccn_tool`. HiSparse requires a BIOS
       newer than 32.85 and 52 GiB of host memory per Decode rank (832 GiB per host).
+
+    ### Check each engine container
+
+    From a second terminal on each engine host, run these checks after
+    starting or reusing the container.
+
+    ```bash
+    docker ps --filter name=glm54-1m
+    docker exec glm54-1m npu-smi info
+    ```
+
+    Confirm that the container status is `Up` and that each container
+    sees 8 NPUs on 950DT or 16 on A3 before starting MemCache or vLLM.
 
     ### Initialize each container shell
 
@@ -839,8 +855,14 @@ guide_sections:
     ### Configure and start MemCache
 
     Both examples place MetaService on P0. Set `HOST_P0` to its reachable
-    address. In the Pool Config and Prefill shells on P0 and P1, run
-    `export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"`.
+    address. On P0 and P1, run the following command in each **Pool Config**
+    and **Prefill** shell. When reusing an existing pool, also run it in
+    each **Pool Service** shell before checking the endpoints.
+
+    ```bash
+    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+    ```
+
     Decode uses [HiSparse](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/hisparse.html)
     and does not join the MemCache pool.
 
