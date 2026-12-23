@@ -155,7 +155,7 @@ def _reduce_scatter_layer_shards(
         chunk_size = shard_capacity * num_samples * num_experts
         shard = reduced[offset : offset + chunk_size].view(shard_capacity, num_samples, num_experts)
         # Padding layers only reach the ranks that own fewer layers.
-        layer_indices = np.arange(rank, num_layers, world_size, dtype=np.int64)
+        layer_indices: np.ndarray = np.arange(rank, num_layers, world_size, dtype=np.int64)
         shards.append(
             PreparedLoadShard(
                 shard[: layer_indices.size].transpose(0, 1).contiguous(),

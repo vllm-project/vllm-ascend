@@ -313,7 +313,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if group_size != num_ranks:
             raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
         rank = cpu_group.rank()
-        owned_layers = np.arange(rank, current_map.shape[0], group_size, dtype=np.int64)
+        owned_layers: np.ndarray = np.arange(rank, current_map.shape[0], group_size, dtype=np.int64)
         if isinstance(stats, PreparedLoadShard):
             if stats.values.device.type != "cpu" or stats.sample_counts is None:
                 raise ValueError("prepared STAIR shards require CPU values and sample counts")
@@ -1628,7 +1628,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 raise ValueError("current_rank_expert_ids must be a [layers, ranks, slots] array")
             current = current_array
             num_layers = current_array.shape[0]
-            owned_indices = np.arange(cpu_group.rank(), num_layers, group_size, dtype=np.int64)
+            owned_indices: np.ndarray = np.arange(cpu_group.rank(), num_layers, group_size, dtype=np.int64)
             layer_indices = np.asarray(load_shard.layer_indices)
             if (
                 layer_indices.ndim != 1
