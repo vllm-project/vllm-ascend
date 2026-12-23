@@ -4,40 +4,10 @@
 #include "log/log.h"
 #include "tiling/platform/platform_ascendc.h"
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
 #include "../op_kernel/resolver_scratch.h"
 
 namespace optiling {
 namespace {
-
-// Same name and the same "1"/"0" rule as VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY in vllm_ascend/envs.py.
-constexpr char kResolverLegacyEnv[] = "VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY";
-
-// Rollback switch for the cooperative path: "1" sends every shape down the single-group path (tiling key 0).
-// Unset, empty or any other value keeps the shape-based choice made below. The variable is set before the
-// engine starts, so it is parsed once per host process instead of on every tiling call.
-bool ResolverLegacyForced()
-{
-    static const bool forced = []() {
-        const char* raw = std::getenv(kResolverLegacyEnv);
-        if (raw == nullptr) {
-            return false;
-        }
-        while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
-            ++raw;
-        }
-        if (std::strncmp(raw, "1", 1) != 0) {
-            return false;
-        }
-        ++raw;
-        while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
-            ++raw;
-        }
-        return *raw == '\0';
-    }();
-    return forced;
-}
 
 // Input positions follow the registered def order.
 constexpr size_t kLogicalInput = 0;
@@ -322,7 +292,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const bool compactMode = (*attentionCapacity != 0);
     // The cooperative path walks rows in 512-wide tiles whose last tile may be partial. A partial tile is
     // moved and written back as a whole number of 32-byte blocks, so topk only has to be a multiple of 8.
-    const bool coopEligible = !ResolverLegacyForced() && arch22 && aivNum >= 2 &&
+    const bool coopEligible = arch22 && aivNum >= 2 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
                               topk >= 512 && (topk % 8 == 0) &&
                               hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
