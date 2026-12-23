@@ -309,6 +309,10 @@ class AscendMoEScheme(ABC):
         """
         ...
 
+    def get_weight_attrs(self, name: str) -> dict[str, Any]:
+        """Return scheme-specific attributes for a registered expert weight."""
+        return {}
+
     @abstractmethod
     def get_dynamic_quant_param(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
@@ -405,6 +409,14 @@ class AscendMoEScheme(ABC):
         """Whether this method provides a fused gmm1+act+quant path for
         ``activation`` (an ``MoEActivation`` member or its string value)."""
         return getattr(activation, "value", activation) in self.fused_activations
+
+    def supports_fused_mlp(self, activation) -> bool:
+        """Whether this scheme implements the complete expert MLP in one call."""
+        return False
+
+    def apply_fused_mlp(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
+        """Run a complete expert MLP without the separate GMM stage hooks."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement apply_fused_mlp().")
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         """gate/up projection (gmm1), returns the pre-activation output."""
