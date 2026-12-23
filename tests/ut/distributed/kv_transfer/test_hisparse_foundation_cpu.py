@@ -46,7 +46,10 @@ from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse import cache_ops as hisparse_ops
 from vllm_ascend.hisparse import host_pool
-from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
+from vllm_ascend.hisparse.backend import (  # noqa: E402
+    AscendHiSparseBackend,
+    synchronize_hisparse_initialization,
+)
 from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
     align_hisparse_indexer_specs,
@@ -60,6 +63,47 @@ from vllm_ascend.hisparse.c8 import (
 )
 from vllm_ascend.ops.triton import sfa_indexer_store
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("hisparse,ep,size", [(False, True, 4), (True, False, 4), (True, True, 1)])
+def test_host_pool_initialization_does_not_join_unrelated_workers(monkeypatch, hisparse, ep, size):
+    config = NS(
+        attention_config=NS(hisparse_config=NS() if hisparse else None), parallel_config=NS(enable_expert_parallel=ep)
+    )
+
+    def get_group():
+        assert hisparse and ep
+        return NS(world_size=size)
+
+    def unexpected_barrier(**kwargs):
+        raise AssertionError("Independent workers must not enter a collective")
+
+    monkeypatch.setattr("vllm.distributed.get_ep_group", get_group)
+    monkeypatch.setattr(torch.distributed, "barrier", unexpected_barrier)
+    synchronize_hisparse_initialization(config)
+
+
+def test_host_pool_initialization_holds_fast_worker_until_peer_ready(monkeypatch):
+    config = NS(attention_config=NS(hisparse_config=NS()), parallel_config=NS(enable_expert_parallel=True))
+    cpu_group = object()
+    group = NS(world_size=2, unique_name="ep:0", cpu_group=cpu_group)
+    arrived = threading.Event()
+    peers = threading.Barrier(2, timeout=5)
+
+    def cpu_barrier(*, group):
+        assert group is cpu_group
+        arrived.set()
+        peers.wait()
+
+    monkeypatch.setattr("vllm.distributed.get_ep_group", lambda: group)
+    monkeypatch.setattr(torch.distributed, "barrier", cpu_barrier)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        fast = executor.submit(synchronize_hisparse_initialization, config)
+        assert arrived.wait(5)
+        assert not fast.done(), "The fast replica reached device warmup before its peer finished Host initialization"
+        slow = executor.submit(synchronize_hisparse_initialization, config)
+        fast.result(timeout=5)
+        slow.result(timeout=5)
 
 
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
@@ -540,21 +584,32 @@ def test_mapped_addresses_retain_offsets_and_reject_expired_or_external_views():
         mapping.address_of(backing)
 
 
-@pytest.mark.parametrize("max_rows,hot_rows,union_rows", [(1, 16, 8), (9, 48, 24), (37, 128, 72)])
+@pytest.mark.parametrize(
+    "max_rows,hot_rows,union_rows,topk,plan_topk",
+    [
+        (1, 16, 8, 8, 8),
+        (9, 48, 24, 24, 24),
+        (37, 128, 72, 72, 72),
+        (4, 10752, 8204, 2051, 2560),
+        (4, 10240, 8192, 2048, 2048),
+        (4, 10255, 8204, 2051, 2051),
+    ],
+)
 def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups(
-    monkeypatch, max_rows, hot_rows, union_rows, prepare_workspaces
+    monkeypatch, max_rows, hot_rows, union_rows, topk, plan_topk, prepare_workspaces
 ):
     # Loading a device extension is the only mocked boundary; the group-owned
     # tensors below are real CPU storage, not a replacement resolver algorithm.
     native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
+    monkeypatch.setattr(hisparse_ops, "is_950", lambda: False)
     backend = AscendHiSparseBackend()
 
     def group(*, overlap=False):
         owner = NS(
             copy_stream=NS(device=torch.device("cpu")),
             followers=[],
-            shared_topk=NS(device_topk_rows=torch.empty((max_rows, union_rows), dtype=torch.int32)),
+            shared_topk=NS(device_topk_rows=torch.empty((max_rows, topk), dtype=torch.int32)),
         )
         leader = NS(
             index_group=owner,
@@ -575,6 +630,12 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
             prepare_workspaces([leader])
             assert leader._ascend_profiled_cache_ops is pending
         leader.cache_ops = backend.create_cache_ops(leader)
+        assert owner.shared_topk.device_topk_rows.shape == (max_rows, topk)
+        if plan_topk != topk:
+            workspace = leader.cache_ops.workspace
+            assert owner.shared_topk.swap_host_physical_rows is workspace.aligned_buffers["swap_host_physical_rows"]
+            assert owner.shared_topk.swap_device_physical_rows is workspace.aligned_buffers["swap_device_physical_rows"]
+            assert owner.shared_topk.swap_host_physical_rows.shape == (max_rows, plan_topk)
         if prepare_workspaces is not None:
             assert leader.cache_ops.workspace is pending[0]
         assert not hasattr(leader, "_ascend_profiled_cache_ops")
@@ -587,8 +648,8 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert follower.host_mapping is first.registered_host_pool._hisparse_registration
     assert second.cache_ops.workspace is not first.cache_ops.workspace
     first_workspace, second_workspace = first.cache_ops.workspace, second.cache_ops.workspace
-    assert first_workspace.first_refs.shape == (max_rows * union_rows,)
-    assert second_workspace.first_refs.shape == (max_rows * (union_rows + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
+    assert first_workspace.first_refs.shape == (max_rows * plan_topk,)
+    assert second_workspace.first_refs.shape == (max_rows * (plan_topk + hisparse_ops.HOST_PLAN_BITMAP_WORDS),)
     assert first_workspace.errors.shape == (max_rows, 8)
     assert first_workspace.max_union_rows == union_rows
     assert not torch.is_inference(first_workspace.first_refs)

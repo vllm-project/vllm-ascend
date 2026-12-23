@@ -39,8 +39,8 @@ across requests.
 | Category | Constraint |
 | --- | --- |
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
-| Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
+| Cache formats | A2/A3 sparse MLA: INT8 C8. BF16 QSA P/D transfer is also supported on A3. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
+| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes, PCP=DCP=1 on both endpoints, and PP=1 on Decode. Prefill may use pipeline parallelism. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
@@ -95,10 +95,28 @@ For a `MultiConnector` configuration, put `transfer_backend` in the
 the private Host allocator. Omitting it uses native ACL Host-memory registration.
 
 For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnector` with `MooncakeConnectorV2` on Decode.
+Keep HiSparse disabled on the ordinary Prefill producer. Enable `hisparse_config`
+and `HiSparseConnector` on Decode, alongside its P/D connector.
 On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
 `kv_connector_extra_config`. By default, Decode pulls KV. Set `use_layerwise` to `true`
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+
+For BF16 full-attention caches with multiple KV heads per Prefill rank, select
+the block-compact head-major layout on Prefill before starting the server:
+
+```bash
+export VLLM_KV_CACHE_LAYOUT=BLHNC
+```
+
+This uses the existing backend layout contract and avoids the legacy `HND`
+alias selecting a layout outside the backend's supported set. Keep Decode's
+HiSparse layout selection unchanged. HiSparse Pull receives the separate K/V
+planes and reorders them into token-major Host rows; layerwise Push writes each
+head's K/V components into those same rows. Prefill and Decode must use matching
+TP sizes. This does not enable TP-size mismatch or quantized multi-head transfer.
+Ordinary K/V planes retained by a HiSparse instance keep their token-major
+Decode layout; the boundary adapter maps their heads without changing the cache writer.
 
 #### Prefill DCP with HiSparse on Decode
 
@@ -225,6 +243,26 @@ See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
 The Mooncake storage backend for AscendStore is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
+
+For a separate Decode instance, retain the HiSparse and AscendStore children
+with `kv_role=kv_both`, and add exactly one `MooncakeConnectorV2` child with
+`kv_role=kv_consumer` and `transfer_backend=memfabric`. Set the parent
+`MultiConnector` role to `kv_consumer`, including when Decode saves its cache.
+Keep `load_async=true`, `use_layerwise=false`, `discard_partial_chunks=true`
+and `save_decode_cache=true` on the AscendStore child. Use `host_tcp` for the
+MemCache Host-page transport; the separate PD connector retains its configured
+MemFabric transport. Each service instance must fit on one node, with PCP=1
+and DCP=1 for this combination. Ordinary Prefill does not enable HiSparse.
+The PD connector imports remote KV, while AscendStore provides prefix reuse;
+they do not share a producer/consumer cache namespace across different layouts.
+
+Whole-block reuse needs a recoverable state checkpoint at a boundary aligned
+to every transferable cache group. HiSparse packs several logical Indexer pages
+into one physical block, so `--block-size` alone does not determine that boundary.
+Inspect the resolved group spans and their common alignment, including MTP
+lookahead. A prompt without a jointly aligned checkpoint can miss external
+reuse even when its ordinary attention pages are present; PD transfer and local
+prefix caching remain available for those requests.
 
 #### Qualifying direct Mooncake Store transfers over MemFabric
 
