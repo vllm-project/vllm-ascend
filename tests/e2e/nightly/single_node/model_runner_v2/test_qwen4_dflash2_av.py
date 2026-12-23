@@ -101,7 +101,7 @@ class ValidationWorker(AVExperimentWorker):
 
 
 @pytest.mark.parametrize("k", [3, 7])
-def test_pp1_dflash2_av(monkeypatch, k):
+def test_pp1_dflash2_av(monkeypatch, pytestconfig, k):
     from tests.e2e.conftest import VllmRunner
 
     if get_ascend_device_type() != AscendDeviceType.A3 or torch.npu.device_count() < 2:
@@ -117,7 +117,7 @@ def test_pp1_dflash2_av(monkeypatch, k):
 
     for adaptive in (False, True):
         with VllmRunner(
-            "Eco-Tech/Qwen4-35B-A3B-w4a8c8",
+            pytestconfig.getoption("--qwen4-av-target"),
             quantization="ascend",
             dtype="bfloat16",
             tensor_parallel_size=2,
@@ -134,7 +134,7 @@ def test_pp1_dflash2_av(monkeypatch, k):
             else "auto",
             speculative_config={
                 "method": "dflash",
-                "model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+                "model": pytestconfig.getoption("--qwen4-av-draft"),
                 "num_speculative_tokens": k,
                 "enable_adaptive_verification": adaptive,
                 "use_local_argmax_reduction": False,

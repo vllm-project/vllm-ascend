@@ -4,6 +4,7 @@
 
 import argparse
 import csv
+import importlib.util
 import json
 import os
 import re
@@ -21,7 +22,13 @@ from urllib.request import urlopen
 
 MODES = ("ar", "fixed3", "fixed5", "fixed7", "av3", "av7")
 WORKER = "vllm_ascend.models.qwen4_exp.av_experiment.AVExperimentWorker"
-METRICS = ("num_drafts", "num_draft_tokens", "num_accepted_tokens", "num_verified_tokens")
+METRICS = {
+    "num_drafts": "spec_decode_num_drafts",
+    "num_draft_tokens": "spec_decode_draft_tokens",
+    "num_accepted_tokens": "spec_decode_accepted_tokens",
+    "num_verified_tokens": "spec_decode_verified_tokens",
+}
+CLI = [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 BUDGET = re.compile(
     r"Adaptive verification budget: requests=(\d+), scheduled_drafts=(\d+), admitted_drafts=(\d+), "
     r"padded_tokens=(\d+), graph_mode=([^,]+), actual_tokens=(\d+), graph_reqs=(\S+)"
@@ -30,7 +37,7 @@ BUDGET = re.compile(
 
 def serve_command(args, mode):
     cmd = [
-        "vllm",
+        *CLI,
         "serve",
         args.model,
         "--served-model-name",
@@ -122,6 +129,7 @@ def read_url(port, path):
 @contextmanager
 def server(args, mode, root, debug=False):
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", args.port))
     root.mkdir(parents=True, exist_ok=False)
     cmd = serve_command(args, mode)
@@ -153,6 +161,10 @@ def server(args, mode, root, debug=False):
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+            # A worker can survive its parent exiting. This group was created
+            # by start_new_session and belongs exclusively to this run.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
 
 
 def counters(raw):
@@ -168,7 +180,7 @@ def counters(raw):
 
 def bench_command(args, concurrency, length, count, seed, root, name):
     return [
-        "vllm",
+        *CLI,
         "bench",
         "serve",
         "--backend",
@@ -191,6 +203,10 @@ def bench_command(args, concurrency, length, count, seed, root, name):
         "0",
         "--num-prompts",
         str(count),
+        # The service has passed /health and the separate warmup has exercised
+        # inference. Skip the CLI's extra completion for timed measurements.
+        "--ready-check-timeout-sec",
+        "0" if name == "measure" else "600",
         "--seed",
         str(seed),
         "--max-concurrency",
@@ -215,11 +231,34 @@ def bench_command(args, concurrency, length, count, seed, root, name):
 def run_bench(args, concurrency, length, count, seed, root, name):
     cmd = bench_command(args, concurrency, length, count, seed, root, name)
     with (root / (name + ".log")).open("w") as log:
-        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.bench_timeout)
     data = json.loads((root / (name + ".json")).read_text())
     if data["completed"] != count or data.get("failed", 0):
         raise RuntimeError(f"Incomplete benchmark: {root / name}")
     return data
+
+
+def measured_counters(mode, data, before, after):
+    """Use the pinned bench CLI's own timed-window counters.
+
+    External snapshots also contain any readiness/warmup traffic and are
+    preserved for debugging. The upstream JSON is bounded by its measurement.
+    """
+    if mode == "ar":
+        return {}
+    old, new = counters(before), counters(after)
+    if not set(METRICS).issubset(new) or any(new[key] < old.get(key, 0) for key in METRICS):
+        raise RuntimeError("Missing or reset speculative Prometheus counters")
+    missing = [field for field in METRICS.values() if field not in data]
+    if missing:
+        raise RuntimeError(f"Benchmark lacks timed speculative counts: {missing}; check the pinned vLLM revision")
+    delta = {key: data[field] for key, field in METRICS.items()}
+    drafted, verified, accepted = (
+        delta[key] for key in ("num_draft_tokens", "num_verified_tokens", "num_accepted_tokens")
+    )
+    if not (0 <= accepted <= verified <= drafted and drafted > 0 and delta["num_drafts"] > 0):
+        raise RuntimeError(f"Invalid or empty speculative counts: {delta}")
+    return delta
 
 
 def benchmark(args, root):
@@ -245,12 +284,7 @@ def benchmark(args, root):
                         after = read_url(args.port, "metrics")
                         (case / "metrics-before.prom").write_text(before)
                         (case / "metrics-after.prom").write_text(after)
-                        old, new = counters(before), counters(after)
-                        delta = {key: new[key] - old.get(key, 0) for key in new}
-                        if mode != "ar" and (
-                            not set(METRICS[:3]).issubset(delta) or any(v < 0 for v in delta.values())
-                        ):
-                            raise RuntimeError(f"Missing or reset speculative counters in {case}")
+                        delta = measured_counters(mode, data, before, after)
                         drafts = delta.get("num_draft_tokens", 0)
                         verified = delta.get("num_verified_tokens")
                         row = {
@@ -265,10 +299,14 @@ def benchmark(args, root):
                                     "total_output_tokens",
                                     "output_throughput",
                                     "mean_ttft_ms",
+                                    "p99_ttft_ms",
                                     "median_ttft_ms",
                                     "p95_ttft_ms",
                                     "median_tpot_ms",
                                     "p95_tpot_ms",
+                                    "p99_tpot_ms",
+                                    "median_itl_ms",
+                                    "p95_itl_ms",
                                 )
                             },
                             "draft_tokens": delta.get("num_draft_tokens"),
@@ -293,7 +331,14 @@ def benchmark(args, root):
             for length in args.input_lengths:
                 group = [r for r in rows if (r["mode"], r["concurrency"], r["input_len"]) == (mode, c, length)]
                 summary = {"mode": mode, "concurrency": c, "input_len": length}
-                for key in ("output_throughput", "median_tpot_ms", "p95_tpot_ms", "median_ttft_ms"):
+                for key in (
+                    "output_throughput",
+                    "median_tpot_ms",
+                    "p95_tpot_ms",
+                    "median_ttft_ms",
+                    "p95_ttft_ms",
+                    "p95_itl_ms",
+                ):
                     values = [r[key] for r in group]
                     summary[key + "_median"] = statistics.median(values)
                     summary[key + "_stdev"] = statistics.stdev(values) if len(values) > 1 else 0
@@ -343,6 +388,28 @@ def diagnostic(args, root):
         print(f"{mode}: {len(rows)} rank-local budget records", flush=True)
 
 
+def check_installation():
+    """Detect stale editable installations before loading an NPU model."""
+    repo = Path(__file__).resolve().parents[3]
+    expected = (repo / ".github/vllm-main-verified.commit").read_text().strip()
+    paths = {}
+    for name in ("vllm", "vllm_ascend"):
+        spec = importlib.util.find_spec(name)
+        if spec is None or spec.origin is None:
+            raise RuntimeError(f"{name} is unavailable in {sys.executable}")
+        paths[name] = Path(spec.origin).resolve()
+    if paths["vllm_ascend"] != repo / "vllm_ascend" / "__init__.py":
+        raise RuntimeError(f"Install this PR checkout in editable mode; found {paths['vllm_ascend']}")
+    source = paths["vllm"].parent.parent
+    if (source / ".git").exists():
+        revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+        if revision != expected:
+            raise RuntimeError(f"vLLM checkout {revision} does not match verified revision {expected}")
+    else:
+        print(f"Cannot verify vLLM commit from {paths['vllm']}; confirm it was built from {expected}", flush=True)
+    return {name: str(path) for name, path in paths.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("serve", "bench", "diagnostic"))
@@ -361,6 +428,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--start-timeout", type=int, default=2400)
+    parser.add_argument("--bench-timeout", type=int, default=7200)
     parser.add_argument("--output-dir", type=Path, default=Path("qwen4-av-results"))
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG for a manually launched service")
     parser.add_argument("--profile-dir", type=Path, help="Enable the torch profiler for a manually launched service")
@@ -375,6 +443,13 @@ def main():
         or len(set(args.input_lengths)) != len(args.input_lengths)
     ):
         parser.error("duplicate modes, concurrency or input lengths")
+    if args.start_timeout <= 0 or args.bench_timeout <= 0:
+        parser.error("timeouts must be positive")
+    if args.action != "serve" and args.requests < max(args.concurrency):
+        parser.error("requests must cover maximum concurrency")
+    if args.action == "diagnostic" and not any(mode.startswith("av") for mode in args.modes):
+        parser.error("diagnostic requires at least one AV mode")
+    installed_paths = check_installation()
     if args.action == "serve":
         if len(args.modes) != 1:
             parser.error("serve requires one mode")
@@ -384,7 +459,9 @@ def main():
         parser.error("profile-dir is only for a manually launched serve action")
     root = args.output_dir.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    (root / "config.json").write_text(json.dumps(vars(args), default=str, indent=2))
+    (root / "config.json").write_text(
+        json.dumps({**vars(args), "installed_paths": installed_paths}, default=str, indent=2)
+    )
     with (root / "environment.txt").open("w") as stream:
         for command in (
             ["git", "rev-parse", "HEAD"],

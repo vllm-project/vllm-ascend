@@ -409,6 +409,21 @@ class AscendPLELayer(Qwen4ExpPLELayer):
         return AscendPLEBackend
 
 
+class AscendAVExperimentPLEBackend(AscendPLEBackend):
+    """Only the experiment worker opts in until the state and replay checks pass."""
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # Speculative convolution consumes device starts. The CPU split only
+        # describes the invariant total of the contiguous verification prefix.
+        return True
+
+
+class AscendAVExperimentPLELayer(AscendPLELayer):
+    def get_attn_backend(self) -> type[AscendAVExperimentPLEBackend]:
+        return AscendAVExperimentPLEBackend
+
+
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
     def _attach_pcp(self, metadata, context):
         # All ranks must take the same path when any rank has no work.

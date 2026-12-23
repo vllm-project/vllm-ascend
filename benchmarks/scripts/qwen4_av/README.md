@@ -3,7 +3,8 @@
 Temporary experiment material for PR #27959. Run on an A3 host with two available
 devices, PP1, TP2, DP1, PCP/DCP1, the Qwen4 W4A8C8 target and DFlash2 selector
 checkpoint. The experiment worker selects the candidate PLE backend before
-model initialization. The upstream AV checks still execute. This is an
+model initialization. The upstream AV checks still execute. Startup logs `Qwen4 AV experiment ready`
+only after the expected speculator, AV manager and captured cost tables are checked. This is an
 experimental path pending model-level numerical and ACLGraph validation.
 
 ## 1. Prepare the host
@@ -30,7 +31,8 @@ python -m pip show vllm vllm-ascend
 ```
 
 In an existing environment verify the editable installations resolve to these
-checkouts. Use the same checkpoint revisions for every case. The examples use
+checkouts. The launcher checks the imported Ascend source path and the vLLM
+revision when a Git checkout is available, and records the resolved paths. Use the same checkpoint revisions for every case. The examples use
 local checkpoint paths to avoid fetching during each restart. Set the paths
 to the downloaded target and draft directories.
 
@@ -57,16 +59,23 @@ commit hashes and environment settings next to the results.
 
 ## 2. Validate correctness before timing
 
+The experiment launcher and metrics parser also have a lightweight CPU check.
+
+```bash
+python benchmarks/scripts/qwen4_av/test_experiment.py
+```
+
+
 Run the PLE/GDN operator regressions first, with the repository's NPU test dependencies installed.
 
 ```bash
 python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_triton_ple_spec.py -k adaptive
 python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py -k adaptive
-python -m pytest -sv tests/e2e/nightly/single_node/model_runner_v2/test_qwen4_dflash2_av.py
+python -m pytest -sv tests/e2e/nightly/single_node/model_runner_v2/test_qwen4_dflash2_av.py \
+  --qwen4-av-target "$TARGET" --qwen4-av-draft "$DRAFT"
 ```
 
-The model test currently uses the original model IDs (use locally cached
-snapshots or ensure the IDs can be resolved). It compares greedy output for
+The model test accepts local checkpoint paths and defaults to the original model IDs. It compares greedy output for
 K=3/7, exercises mixed prefill/decode, real estimator updates, forced zero,
 partial and full budgets and partial FULL replay. It must pass on both TP
 ranks. Preserve failures and investigate before interpreting speedups.
@@ -104,7 +113,11 @@ python "$SCRIPT" bench --modes fixed7 av7 --model "$TARGET" --draft "$DRAFT"   -
 Run the full matrix after the smoke test. The default uses six modes,
 C1/8/32, 1K/8K prompts, 256 output tokens, 128 requests and three repeats.
 Each case launches its own server, calibrates graphs, executes a separate
-warmup, scrapes counters before and after the timed run, and shuts down.
+warmup, scrapes raw counters around the timed run, uses the vLLM benchmark JSON for
+exact timed-window speculative counts, and shuts down. The timed command
+skips the extra readiness completion because the separate warmup has already
+exercised inference. If a service or client exceeds its timeout, increase
+`--start-timeout` or `--bench-timeout` only after checking the case logs.
 It can take considerable time because this configuration loads each model
 and captures graphs 108 times. Increase requests if the estimator receives
 too few decode steps to refit naturally.
@@ -171,8 +184,9 @@ primary comparison.
 ## 6. Interpret and preserve results
 
 - `runs.csv` has one row per measured run with throughput, TTFT, TPOT,
-  draft and accepted tokens, acceptance rate and verified-token metrics
-  when exposed by vLLM. Raw metrics snapshots retain all counters.
+  draft and accepted tokens, acceptance rate and verified-token metrics from the pinned benchmark JSON. An empty or incoherent
+  speculative counter result is a failed experiment. Raw metrics snapshots
+  retain all counters for diagnostics.
 - `summary.csv` provides medians and sample standard deviations of run
   throughput, median/p95 TPOT and median TTFT.
 - Each case contains benchmark JSON and console logs, server logs and exact
