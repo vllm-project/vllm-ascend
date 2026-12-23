@@ -115,11 +115,11 @@ def test_mhc_tilelang_row_selection(rows, fused):
     ],
 )
 def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, square_chunk):
-    kernel = Mock()
+    kernel = Mock(wraps=hc._BoundaryKernel())
     monkeypatch.setattr(hc, "_device_kernel", lambda device: kernel)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
     hc.register_boundary_warmup(20, 1e-5, 1e-6, 1e-5, keep_norm_for_quant=True)
-    warmed = {call.args[0] for call in kernel.register_warmup.call_args_list}
+    warmed = {key for call in kernel.register_warmup.call_args_list for key in kernel.get_warmup_keys(*call.args)}
 
     monkeypatch.setattr(torch.npu, "current_device", lambda: None)
     monkeypatch.setattr(hc, "supports_boundary", lambda *args: True)
@@ -139,12 +139,12 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
     partial = project.call_args.args[-1]
     assert partial is finish.call_args.args[1]
     assert partial.shape == (rows, parts, 32) and partial.dtype == torch.float32
-    for call in kernel.call_args_list:
-        key = call.args[0]
-        assert key in warmed
-        assert key[2:4] == partial.shape[1:]
-        if key[0] == "project":
-            assert key[-1] == square_chunk
+    project_key, finish_key = (call.args[0] for call in kernel.call_args_list)
+    assert {project_key, finish_key} <= warmed
+    assert (project_key.stage, finish_key.stage) == ("project", "finish")
+    assert project_key.args == (4096, parts, 32, square_chunk)
+    assert finish_key.args[:3] == (4096, parts, 32)
+    assert finish_key.args[-1] is False
 
 
 @pytest.mark.parametrize("rows", [513, 4097])

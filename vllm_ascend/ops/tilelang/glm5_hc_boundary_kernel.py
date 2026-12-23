@@ -189,14 +189,14 @@ def _sinkhorn(logits, comb, group, iterations, hc_eps):
 
 
 @tilelang.jit(out_idx=None, target="ascend", execution_backend="tvm_ffi")
-def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_chunk: int):
+def post_projection_kernel(HIDDEN: int, PARTS: int, PARTIAL_WIDTH: int, SQUARE_CHUNK: int):
     rows = T.dynamic("rows")
     tile_m, streams, coeffs, cube_n = 16, 4, 24, 32
     half = tile_m // 2
-    split_streams = partial_width == cube_n
-    persistent = square_chunk != _PANEL_K
+    split_streams = cube_n == PARTIAL_WIDTH
+    persistent = SQUARE_CHUNK != _PANEL_K
     vectors = _PANEL_K // _VECTOR_WIDTH
-    chunk = max(1, square_chunk // _VECTOR_WIDTH)
+    chunk = max(1, SQUARE_CHUNK // _VECTOR_WIDTH)
     # A single vector needs no inner accumulation. Keep the loop rolled in that case.
     block_size = chunk if chunk > 1 else vectors
     blocks = (vectors + block_size - 1) // block_size
@@ -205,13 +205,13 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
     unroll_chunk = vectors % block_size == 0 and block_size < blocks
     # Two independent projections can reuse the same HCPost inputs without
     # changing the order of the contiguous K segments consumed by HCPre.
-    outputs = (2 if square_chunk == _VECTOR_WIDTH else 1) if split_streams else streams
-    tasks = parts // outputs if split_streams else parts
+    outputs = (2 if SQUARE_CHUNK == _VECTOR_WIDTH else 1) if split_streams else streams
+    tasks = PARTS // outputs if split_streams else PARTS
     width = _PANEL_K
-    panels = streams * hidden // (parts * width) if split_streams else 1
+    panels = streams * HIDDEN // (PARTS * width) if split_streams else 1
     steps = panels * outputs
     span = width * panels
-    tiles_per_stream = hidden // span
+    tiles_per_stream = HIDDEN // span
     # A single-vector square reduction lets both outputs share the input
     # conversions regardless of how many panels each projection spans.
     paired = outputs == 2
@@ -219,13 +219,13 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
 
     @T.prim_func
     def post_projection(
-        X: T.Tensor((rows, hidden), "bfloat16"),
-        Residual: T.Tensor((rows, streams, hidden), "bfloat16"),
+        X: T.Tensor((rows, HIDDEN), "bfloat16"),
+        Residual: T.Tensor((rows, streams, HIDDEN), "bfloat16"),
         Post: T.Tensor((rows, streams), "float32"),
         Comb: T.Tensor((rows, streams, streams), "float32"),
-        Weight: T.Tensor((coeffs, streams * hidden), "float32"),
-        Updated: T.Tensor((rows, streams, hidden), "bfloat16"),
-        Projection: T.Tensor((rows, parts, partial_width), "float32"),
+        Weight: T.Tensor((coeffs, streams * HIDDEN), "float32"),
+        Updated: T.Tensor((rows, streams, HIDDEN), "bfloat16"),
+        Projection: T.Tensor((rows, PARTS, PARTIAL_WIDTH), "float32"),
     ):
         with T.MixedKernel(
             T.min(T.ceildiv(rows, tile_m) * tasks, _PERSISTENT_CUBE_BLOCKS)
@@ -239,7 +239,7 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
             if persistent:
                 for bank in T.serial(steps):
                     stream = core % tasks // tiles_per_stream * outputs + bank // panels
-                    weight_col = stream * hidden + core % tiles_per_stream * span + bank % panels * width
+                    weight_col = stream * HIDDEN + core % tiles_per_stream * span + bank % panels * width
                     T.copy(Weight[:, weight_col : weight_col + width], right[bank * cube_n : bank * cube_n + coeffs, :])
             for wave in T.serial(
                 T.ceildiv(T.ceildiv(rows, tile_m) * tasks - core, _PERSISTENT_CUBE_BLOCKS) if persistent else 1
@@ -370,7 +370,7 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
                                         mask,
                                     )
                     T.dual_copy(cube_in[panel, :half, :], left)
-                    wk = dst * hidden + col + offset
+                    wk = dst * HIDDEN + col + offset
                     if not persistent:
                         T.copy(Weight[:, wk : wk + width], right[:coeffs, :])
                     T.copy(left, left_l0)
@@ -420,87 +420,87 @@ def post_projection_kernel(hidden: int, parts: int, partial_width: int, square_c
                 if not split_streams:
                     T.dual_copy(acc, projected)
                     if valid > 0:
-                        T.copy(projected[:valid, :partial_width], Projection[first : first + valid, part, :])
+                        T.copy(projected[:valid, :PARTIAL_WIDTH], Projection[first : first + valid, part, :])
 
     return post_projection
 
 
 @tilelang.jit(out_idx=None, target="ascend", execution_backend="tvm_ffi")
 def mix_norm_kernel(
-    hidden: int,
-    parts: int,
-    partial_width: int,
-    iterations: int,
-    rms_eps: float,
-    hc_eps: float,
-    norm_eps: float,
-    group: int = 4,
-    apply_norm: bool = True,
+    HIDDEN: int,
+    PARTS: int,
+    PARTIAL_WIDTH: int,
+    ITERATIONS: int,
+    RMS_EPS: float,
+    HC_EPS: float,
+    NORM_EPS: float,
+    GROUP: int = 4,
+    APPLY_NORM: bool = True,
 ):
     rows = T.dynamic("rows")
     streams, coeffs = 4, 24
-    split_streams = partial_width > coeffs
+    split_streams = coeffs < PARTIAL_WIDTH
 
     @T.prim_func
     def mix_norm(
-        Residual: T.Tensor((rows, streams, hidden), "bfloat16"),
-        Projection: T.Tensor((rows, parts, partial_width), "float32"),
+        Residual: T.Tensor((rows, streams, HIDDEN), "bfloat16"),
+        Projection: T.Tensor((rows, PARTS, PARTIAL_WIDTH), "float32"),
         Scale: T.Tensor((3,), "float32"),
         Base: T.Tensor((coeffs,), "float32"),
-        Gamma: T.Tensor((hidden,), "bfloat16"),
+        Gamma: T.Tensor((HIDDEN,), "bfloat16"),
         Post: T.Tensor((rows, streams), "float32"),
         Comb: T.Tensor((rows, streams, streams), "float32"),
-        Y: T.Tensor((rows, hidden), "bfloat16"),
+        Y: T.Tensor((rows, HIDDEN), "bfloat16"),
     ):
-        with T.Kernel(T.min(T.ceildiv(rows, group), _PERSISTENT_VECTOR_BLOCKS)) as core:
-            for wave in T.serial(T.ceildiv(T.ceildiv(rows, group) - core, _PERSISTENT_VECTOR_BLOCKS)):
+        with T.Kernel(T.min(T.ceildiv(rows, GROUP), _PERSISTENT_VECTOR_BLOCKS)) as core:
+            for wave in T.serial(T.ceildiv(T.ceildiv(rows, GROUP) - core, _PERSISTENT_VECTOR_BLOCKS)):
                 block = core + wave * _PERSISTENT_VECTOR_BLOCKS
-                first = block * group
-                r = T.alloc_shared((group, streams, hidden), "bfloat16")
-                partial = T.alloc_shared((group, parts, partial_width), "float32")
+                first = block * GROUP
+                r = T.alloc_shared((GROUP, streams, HIDDEN), "bfloat16")
+                partial = T.alloc_shared((GROUP, PARTS, PARTIAL_WIDTH), "float32")
                 scale = T.alloc_shared((3,), "float32")
                 base = T.alloc_shared((_VECTOR_WIDTH if split_streams else coeffs,), "float32")
-                gamma = T.alloc_shared((hidden,), "bfloat16")
-                row_stats = T.alloc_shared((group, 64), "float32")
+                gamma = T.alloc_shared((HIDDEN,), "bfloat16")
+                row_stats = T.alloc_shared((GROUP, 64), "float32")
                 # Align each four-gate SIMD store to a 32-byte UB block.
-                pre = T.alloc_shared((group, 8), "float32")
-                post = T.alloc_shared((group, 8), "float32")
+                pre = T.alloc_shared((GROUP, 8), "float32")
+                post = T.alloc_shared((GROUP, 8), "float32")
                 logits = T.alloc_shared((4, 16), "float32")
                 comb = T.alloc_shared((4, 16), "float32")
-                collapse = T.alloc_shared((group, hidden), "bfloat16")
-                output = T.alloc_shared((group, hidden), "bfloat16")
+                collapse = T.alloc_shared((GROUP, HIDDEN), "bfloat16")
+                output = T.alloc_shared((GROUP, HIDDEN), "bfloat16")
 
-                if group == 3:
+                if GROUP == 3:
                     T.clear(logits)
                 if split_streams:
                     T.clear(base)
-                if first + group <= rows:
-                    T.copy(Residual[first : first + group, :, :], r)
-                    T.copy(Projection[first : first + group, :, :], partial)
+                if first + GROUP <= rows:
+                    T.copy(Residual[first : first + GROUP, :, :], r)
+                    T.copy(Projection[first : first + GROUP, :, :], partial)
                 else:
-                    for t in T.unroll(group):
+                    for t in T.unroll(GROUP):
                         row = T.min(first + t, rows - 1)
                         T.copy(Residual[row, :, :], r[t, :, :])
                         T.copy(Projection[row, :, :], partial[t, :, :])
                 T.copy(Scale, scale)
                 T.copy(Base, base[:coeffs])
-                if apply_norm:
+                if APPLY_NORM:
                     T.copy(Gamma, gamma)
                 if split_streams:
-                    _split_k_gates(partial, scale, base, pre, post, logits, hidden, rms_eps, hc_eps, parts, group)
+                    _split_k_gates(partial, scale, base, pre, post, logits, HIDDEN, RMS_EPS, HC_EPS, PARTS, GROUP)
                 else:
                     _prefill_gates(
-                        r, partial, scale, base, pre, post, logits, row_stats, hidden, rms_eps, hc_eps, parts, group
+                        r, partial, scale, base, pre, post, logits, row_stats, HIDDEN, RMS_EPS, HC_EPS, PARTS, GROUP
                     )
-                _sinkhorn(logits, comb, group, iterations, hc_eps)
+                _sinkhorn(logits, comb, GROUP, ITERATIONS, HC_EPS)
                 with T.SimdVF():
-                    for t in T.unroll(group):
+                    for t in T.unroll(GROUP):
                         mask = T.simd.pset(32, "PAT_ALL")
                         g0 = T.simd.vld(pre[t, 0], "BRC_B32")
                         g1 = T.simd.vld(pre[t, 1], "BRC_B32")
                         g2 = T.simd.vld(pre[t, 2], "BRC_B32")
                         g3 = T.simd.vld(pre[t, 3], "BRC_B32")
-                        for j in T.serial(hidden // 64):
+                        for j in T.serial(HIDDEN // 64):
                             d = j * 64
                             r0 = T.simd.vcvt(T.simd.vld(r[t, 0, d], "UNPK_B16"), "float32", mask)
                             r1 = T.simd.vcvt(T.simd.vld(r[t, 1, d], "UNPK_B16"), "float32", mask)
@@ -510,23 +510,23 @@ def mix_norm_kernel(
                             total = T.simd.vadd(T.simd.vadd(total, T.simd.vmul(r2, g2)), T.simd.vmul(r3, g3))
                             rounded = T.simd.vcvt(total, "bfloat16", mask)
                             T.simd.vsts(collapse[t, d], rounded, mask, "PK_B32")
-                if apply_norm:
-                    _rms_norm(collapse, row_stats, gamma, output, group, hidden, norm_eps)
-                if first + group <= rows:
-                    T.copy(post[:, :streams], Post[first : first + group, :])
-                    T.copy(comb[:group, :], Comb[first : first + group, :, :])
-                    if apply_norm:
-                        T.copy(output, Y[first : first + group, :])
+                if APPLY_NORM:
+                    _rms_norm(collapse, row_stats, gamma, output, GROUP, HIDDEN, NORM_EPS)
+                if first + GROUP <= rows:
+                    T.copy(post[:, :streams], Post[first : first + GROUP, :])
+                    T.copy(comb[:GROUP, :], Comb[first : first + GROUP, :, :])
+                    if APPLY_NORM:
+                        T.copy(output, Y[first : first + GROUP, :])
                     else:
-                        T.copy(collapse, Y[first : first + group, :])
+                        T.copy(collapse, Y[first : first + GROUP, :])
                 else:
-                    valid = T.min(group, T.max(0, rows - first))
+                    valid = T.min(GROUP, T.max(0, rows - first))
                     if valid > 0:
                         T.copy(post[:valid, :streams], Post[first : first + valid, :])
-                    for t in T.unroll(group):
+                    for t in T.unroll(GROUP):
                         if first + t < rows:
                             T.copy(comb[t, :], Comb[first + t, :, :])
-                            if apply_norm:
+                            if APPLY_NORM:
                                 T.copy(output[t, :], Y[first + t, :])
                             else:
                                 T.copy(collapse[t, :], Y[first + t, :])

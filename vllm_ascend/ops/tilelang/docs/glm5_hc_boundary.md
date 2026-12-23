@@ -66,7 +66,9 @@ The custom op selects the implementation at runtime so one dynamic graph can cov
 | 257–384 | 1,024 | 64 | 3 |
 | 385–512 | 1,024 | 64 | 4 |
 
-For the fused path, M is dynamic. The worker registers seven projection keys and five mixing keys for fused RMSNorm. Quantized dense FFNs add five mixing keys for the shapes that keep RMSNorm outside the operator. Mixing keys include the split count, scratch width, row group, iteration count, epsilons and normalization mode. The per-device `AscendTileLangJitKernel` uses scalar factory arguments for compile-only warmup. Both stages resolve their executables from the native JIT cache before either stage launches. A missing specialization during ACL Graph capture raises an error. The custom op registers a FakeTensor implementation for `torch.compile`.
+The worker registers projection and mixing separately. Warmup traces `_BoundaryKernel.dispatch` over the supported tilings. At runtime the same method returns one `CompileKey` per stage, pairing the stage name with the factory arguments. Both stages specialize on the hidden size, split count and scratch width. Projection also uses the square reduction chunk. Mixing uses the row group, iteration count, epsilons and normalization mode. M remains dynamic.
+
+Fused RMSNorm needs seven projection keys and five mixing keys. Quantized dense FFNs add five mixing keys for external RMSNorm. The per-device `AscendTileLangJitKernel` uses scalar factory arguments for compile-only warmup. Both stages resolve their executables from the native JIT cache before either stage launches. A missing specialization during ACL Graph capture raises an error. The custom op registers a FakeTensor implementation for `torch.compile`.
 
 ## Origin and Differences
 

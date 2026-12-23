@@ -58,9 +58,38 @@ def can_use_tilelang_hc(config: VllmConfig, streams: int, hidden: int, iteration
     return is_ascend_tilelang_available()
 
 
-class _BoundaryKernel(AscendTileLangJitKernel[tuple]):
-    def get_warmup_keys(self, key):
-        return [key]
+class _BoundaryKernel(AscendTileLangJitKernel["_BoundaryKernel.CompileKey"]):
+    class CompileKey(NamedTuple):
+        stage: str
+        args: tuple[int | float | bool, ...]
+
+    def dispatch(
+        self,
+        stage: str,
+        tiling: _Tiling,
+        iterations: int,
+        rms_eps: float,
+        hc_eps: float,
+        norm_eps: float,
+        apply_norm: bool = True,
+    ) -> CompileKey:
+        args = (
+            (tiling.square_chunk,)
+            if stage == "project"
+            else (iterations, rms_eps, hc_eps, norm_eps, tiling.group, apply_norm)
+        )
+        return self.CompileKey(stage=stage, args=(_HIDDEN, tiling.parts, _PADDED_COEFFICIENTS) + args)
+
+    def get_warmup_keys(self, stage, iterations, rms_eps, hc_eps, norm_eps, apply_norm=True):
+        return self._trace_dispatch(self.dispatch)(
+            stage=stage,
+            tiling=_TILINGS,
+            iterations=iterations,
+            rms_eps=rms_eps,
+            hc_eps=hc_eps,
+            norm_eps=norm_eps,
+            apply_norm=apply_norm,
+        )
 
     def warmup_inputs(self, compile_key):
         # The factories specialize on scalars only.
@@ -73,11 +102,11 @@ class _BoundaryKernel(AscendTileLangJitKernel[tuple]):
             post_projection_kernel,
         )
 
-        return post_projection_kernel if key[0] == "project" else mix_norm_kernel
+        return post_projection_kernel if key.stage == "project" else mix_norm_kernel
 
     @kernel_launcher
-    def __call__(self, key):
-        return (key,), key[1:]
+    def __call__(self, key: CompileKey):
+        return (key,), key.args
 
 
 @cache
@@ -85,35 +114,13 @@ def _device_kernel(device: torch.device):
     return _BoundaryKernel()
 
 
-def _keys(tiling: _Tiling, iterations, rms_eps, hc_eps, norm_eps, apply_norm=True):
-    return (
-        ("project", _HIDDEN, tiling.parts, _PADDED_COEFFICIENTS, tiling.square_chunk),
-        (
-            "finish",
-            _HIDDEN,
-            tiling.parts,
-            _PADDED_COEFFICIENTS,
-            iterations,
-            rms_eps,
-            hc_eps,
-            norm_eps,
-            tiling.group,
-            apply_norm,
-        ),
-    )
-
-
 def register_boundary_warmup(
     iterations: int, rms_eps: float, hc_eps: float, norm_eps: float, keep_norm_for_quant: bool = False
 ):
     kernel = _device_kernel(torch.device("npu", torch.npu.current_device()))
-    for tiling in _TILINGS:
-        project, finish = _keys(tiling, iterations, rms_eps, hc_eps, norm_eps)
-        kernel.register_warmup(project)
-        kernel.register_warmup(finish)
-        if keep_norm_for_quant:
-            _, finish = _keys(tiling, iterations, rms_eps, hc_eps, norm_eps, apply_norm=False)
-            kernel.register_warmup(finish)
+    kernel.register_warmup("project", iterations, rms_eps, hc_eps, norm_eps)
+    norm_modes = (True, False) if keep_norm_for_quant else (True,)
+    kernel.register_warmup("finish", iterations, rms_eps, hc_eps, norm_eps, norm_modes)
 
 
 def prefers_tilelang_boundary(rows: int) -> bool:
@@ -194,7 +201,8 @@ def _hc_boundary(
     )
     kernels = _device_kernel(x.device)
     tiling = next(t for t in _TILINGS if rows <= t.max_rows)
-    project, finish = _keys(tiling, iterations, rms_eps, hc_eps, norm_eps, apply_norm)
+    project = kernels.dispatch("project", tiling, iterations, rms_eps, hc_eps, norm_eps)
+    finish = kernels.dispatch("finish", tiling, iterations, rms_eps, hc_eps, norm_eps, apply_norm)
     partial = x.new_empty((rows, tiling.parts, _PADDED_COEFFICIENTS), dtype=torch.float32)
     project_kernel = kernels(project)
     finish_kernel = kernels(finish)
