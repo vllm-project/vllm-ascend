@@ -645,9 +645,13 @@ done
 #### Layerwise Mooncake GET stream
 
 With `backend="mooncake"` and `use_layerwise=true`, AscendStore automatically
-uses a dedicated NPU stream when the Store provides
-`batch_get_into_multi_buffer_ranges_on_stream` and the worker runs in eager
-mode without buffer reuse, KVPP, shared KV or external slot management.
+uses a dedicated NPU stream in eager mode without buffer reuse, KVPP, shared
+KV or external slot management. This requires a Mooncake Store build exposing
+`submit_batch_get_into_multi_buffer_ranges` with a live batch ID, and a shared
+Python TransferEngine with `wait_batch_on_stream(batch_id, stream_ptr)`.
+The TENT C++ API alone is insufficient. The receiver enqueues a wait on the
+same engine used by the Store before recording layer readiness. The Store
+operation checks completion and the read lease before the GET session ends.
 Other configurations retain synchronous GETs. Set `mooncake_load_stream=false`
 in `kv_connector_extra_config` to opt out, or set it to `true` to require the
 stream API and fail startup on incompatible configurations. Individual

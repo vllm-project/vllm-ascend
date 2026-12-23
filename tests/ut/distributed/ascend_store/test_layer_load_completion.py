@@ -1763,7 +1763,7 @@ def test_mooncake_reset_preserves_read_lease_and_orders_next_step(monkeypatch, g
     if stream_enabled:
         read = Mock()
         read.wait.side_effect = lambda: order.append("read") or True
-        receiver._range_fences.append(read)
+        receiver._range_operations.append(read)
     stream, waiter = Mock(), Mock()
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
     completion = load_completion.LayerLoadCompletion(Mock(), Mock(), waiter, async_get=stream_enabled)

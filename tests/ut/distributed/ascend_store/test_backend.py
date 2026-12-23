@@ -1091,6 +1091,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend = MooncakeBackend.__new__(MooncakeBackend)
             backend.device_id = 0
             backend.store = MagicMock()
+            backend._shared_engine = MagicMock()
             backend.config = MagicMock()
             backend.local_seg = "127.0.0.1:1234"
             backend._lazy_init = False
@@ -1263,6 +1264,62 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         self.assertEqual(replicate_config.preferred_segment, "segment-0")
         self.assertFalse(replicate_config.prefer_alloc_in_same_node)
         b.store.batch_put_session_start.assert_called_once_with(["k0"], [1024], replicate_config)
+
+    def test_mooncake_stream_requires_session_submit(self):
+        b = self._make_backend()
+        engine = b._shared_engine
+        b._shared_engine = None
+        self.assertFalse(b.supports_stream_reads())
+        b._shared_engine = engine
+        b.store = MagicMock(spec=["batch_get_into_multi_buffer_ranges"])
+        self.assertFalse(b.supports_stream_reads())
+
+    def test_mooncake_stream_wait_uses_submitted_operation(self):
+        b = self._make_backend()
+        op = MagicMock(batch_id=42)
+        submit = b.store.submit_batch_get_into_multi_buffer_ranges
+        submit.return_value = ([16], op)
+        b._shared_engine.wait_batch_on_stream.return_value = 0
+        self.assertTrue(b.supports_stream_reads())
+        args = (["k"], [[200]], [[16]], [[32]])
+        self.assertEqual(b.batch_copy_get_on_stream(*args, 123), ([16], op))
+        submit.assert_called_once_with(*args)
+        b._shared_engine.wait_batch_on_stream.assert_called_once_with(42, 123)
+        op.wait.assert_not_called()
+
+    def test_mooncake_unsupported_stream_drains_without_resubmit(self):
+        b = self._make_backend()
+        op = MagicMock(batch_id=42)
+        b._shared_engine.wait_batch_on_stream.return_value = -303
+        submit = b.store.submit_batch_get_into_multi_buffer_ranges
+        submit.return_value = ([16], op)
+        args = (["k"], [[200]], [[16]], [[32]], 123)
+        self.assertEqual(b.batch_copy_get_on_stream(*args), ([16], None))
+        op.wait.assert_called_once_with()
+        submit.assert_called_once()
+        b.store.batch_get_into_multi_buffer_ranges.assert_not_called()
+        op.wait.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "lease expired"):
+            b.batch_copy_get_on_stream(*args)
+
+    def test_mooncake_stream_error_drains_before_propagating(self):
+        b = self._make_backend()
+        op = MagicMock(batch_id=42)
+        b.store.submit_batch_get_into_multi_buffer_ranges.return_value = ([16], op)
+        b._shared_engine.wait_batch_on_stream.return_value = -202
+        with self.assertRaisesRegex(RuntimeError, "failed with code -202"):
+            b.batch_copy_get_on_stream(["k"], [[200]], [[16]], [[32]], 123)
+        op.wait.assert_called_once_with()
+        b.store.batch_get_into_multi_buffer_ranges.assert_not_called()
+
+    def test_mooncake_non_tent_batch_never_waits_on_an_invalid_id(self):
+        b = self._make_backend()
+        op = MagicMock(batch_id=0)
+        b.store.submit_batch_get_into_multi_buffer_ranges.side_effect = [([16], op), ([16], None)]
+        for _ in range(2):
+            self.assertEqual(b.batch_copy_get_on_stream(["k"], [[200]], [[16]], [[32]], 123), ([16], None))
+        op.wait.assert_called_once_with()
+        b._shared_engine.wait_batch_on_stream.assert_not_called()
 
     def test_layerwise_range_methods_are_aligned(self):
         b = self._make_backend()

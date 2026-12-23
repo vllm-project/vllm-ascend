@@ -621,12 +621,11 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
                 thread.raise_if_failed()
 
-    def test_mooncake_range_fences_retire_once_before_session_end(self):
+    def test_mooncake_range_operations_retire_once_before_session_end(self):
         thread, _, _, _ = self._make_thread()
         thread._load_stream_handle = 123
-        async_fence = MagicMock(enqueued=True)
-        sync_fence = MagicMock(enqueued=False)
-        thread.m_store.batch_copy_get_on_stream.side_effect = [([25], async_fence), ([25], sync_fence)]
+        operation = MagicMock()
+        thread.m_store.batch_copy_get_on_stream.side_effect = [([25], operation), ([25], None)]
         meta = LayerRangeReqMeta(
             req_ids=["r1"],
             layer_id=0,
@@ -643,11 +642,10 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
             self.assertTrue(thread._handle_range_request(meta, shared))
         thread.m_store.batch_copy_get.assert_not_called()
         thread.m_store.batch_copy_get_on_stream.assert_called_with(["k0"], [[100]], [[25]], [[1000]], 123)
-        async_fence.wait.assert_not_called()
+        operation.wait.assert_not_called()
         thread.finish_async_gets()
         thread.finish_async_gets()
-        async_fence.wait.assert_called_once_with()
-        sync_fence.wait.assert_not_called()
+        operation.wait.assert_called_once_with()
 
     def test_range_load_submits_complete_segments_and_tracks_failed_blocks(self):
         thread, _, _, _ = self._make_thread()

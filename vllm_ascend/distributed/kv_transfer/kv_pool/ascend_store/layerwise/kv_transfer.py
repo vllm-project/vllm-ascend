@@ -867,8 +867,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._load_stream_handle = load_stream_handle
         self._async_get_flag = async_get_flag
         # Owned under _load_session_lock. The stream orders compute, while
-        # the fences retain scatter callbacks and verify actual completion.
-        self._range_fences = []
+        # the Store operations keep batches alive until completion and lease checks.
+        self._range_operations = []
         self._stream_reads = 0
         self._sync_reads = 0
         self._pending_get_stream: torch.npu.SyncLaunchStream | None = None
@@ -961,11 +961,11 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if self._load_abort_event.is_set():
                     return False
                 if self._load_stream_handle:
-                    batch_results, fence = self.m_store.batch_copy_get_on_stream(
+                    batch_results, operation = self.m_store.batch_copy_get_on_stream(
                         active_keys, buffers, sizes, offsets, self._load_stream_handle
                     )
-                    if fence.enqueued:
-                        self._range_fences.append(fence)
+                    if operation is not None:
+                        self._range_operations.append(operation)
                         self._stream_reads += 1
                     else:
                         self._sync_reads += 1
@@ -1163,19 +1163,19 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
     def finish_range_reads(self) -> None:
         """Caller owns the session lock. Never release a lease on a failed DMA."""
         try:
-            for fence in self._range_fences:
-                if not fence.wait():
+            for operation in self._range_operations:
+                if not operation.wait():
                     abort_npu_load_protocol("Mooncake stream GET completion or lease")
         except Exception:
             abort_npu_load_protocol("Mooncake stream GET retirement")
-        self._range_fences.clear()
+        self._range_operations.clear()
         if self._stream_reads or self._sync_reads:
             logger.info("Mooncake range GET batches on stream=%d synchronous=%d", self._stream_reads, self._sync_reads)
             self._stream_reads = self._sync_reads = 0
 
     def finish_async_gets(self) -> None:
         """Called by the receiver, or by the worker after draining the receive queue."""
-        if self._range_fences or self._sync_reads:
+        if self._range_operations or self._sync_reads:
             with self._load_session_lock:
                 self.finish_range_reads()
         if self._pending_get_stream is None:

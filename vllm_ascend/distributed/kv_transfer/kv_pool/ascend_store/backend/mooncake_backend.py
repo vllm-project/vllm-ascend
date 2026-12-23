@@ -40,6 +40,7 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
+_MOONCAKE_ERR_NOT_IMPLEMENTED = -303  # mooncake-transfer-engine/include/error.h
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -434,6 +435,7 @@ class MooncakeBackend(Backend):
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
         self.store: Any | None = None
+        self._shared_engine: Any | None = None
         # Only device regions registered directly with this store. GlobalTE
         # releases and restores its own registrations in the worker hooks.
         self._device_regions: dict[int, int] = {}
@@ -461,6 +463,7 @@ class MooncakeBackend(Backend):
                 if result not in (None, 0):
                     raise RuntimeError(f"Mooncake store close failed: {result}")
                 self.store = None
+                self._shared_engine = None
                 self.local_seg = None
                 self._store_initialized = False
                 self._device_regions.clear()
@@ -614,6 +617,8 @@ class MooncakeBackend(Backend):
         # ASCEND_GLOBAL_RESOURCE_CONFIG takes the same store-independent-TE setup path as fabric-mem.
         if not self._use_fabric_mem and not self._use_store_independent_te:
             transfer_engine = global_te.get_transfer_engine(local_hostname, device_name=None)
+            # Batch IDs belong to the exact engine passed to Store.setup().
+            self._shared_engine = transfer_engine
             self.local_seg = local_hostname + ":" + str(transfer_engine.get_rpc_port())
             return store.setup(
                 local_hostname=self.local_seg,
@@ -792,7 +797,9 @@ class MooncakeBackend(Backend):
 
     def supports_stream_reads(self) -> bool:
         self.ensure_initialized()
-        return callable(getattr(self.store, "batch_get_into_multi_buffer_ranges_on_stream", None))
+        return callable(getattr(self._shared_engine, "wait_batch_on_stream", None)) and callable(
+            getattr(self.store, "submit_batch_get_into_multi_buffer_ranges", None)
+        )
 
     def batch_copy_get_on_stream(
         self,
@@ -801,8 +808,28 @@ class MooncakeBackend(Backend):
         sizes: list[list[int]],
         offsets: list[list[int]],
         stream: int,
-    ) -> tuple[list[int], Any]:
-        return self.store.batch_get_into_multi_buffer_ranges_on_stream(keys, buffers, sizes, offsets, stream)
+    ) -> tuple[list[int], Any | None]:
+        """Order this session GET before the layer completion on the same stream."""
+        assert self._shared_engine is not None and self.store is not None
+        results, operation = self.store.submit_batch_get_into_multi_buffer_ranges(keys, buffers, sizes, offsets)
+        if operation is None:
+            return results, None
+        try:
+            batch_id = operation.batch_id
+            if batch_id:
+                status = self._shared_engine.wait_batch_on_stream(batch_id, stream)
+                if status == 0:
+                    return results, operation
+                if status != _MOONCAKE_ERR_NOT_IMPLEMENTED:
+                    raise RuntimeError(f"Mooncake wait_batch_on_stream failed with code {status}")
+        except Exception:
+            # A transport may have queued only part of the waits.
+            operation.wait()
+            raise
+        # No TENT batch or unsupported transport. Never submit the same GET twice.
+        if not operation.wait():
+            raise RuntimeError("Mooncake range GET failed or its lease expired")
+        return results, None
 
     def batch_copy_get(
         self,
