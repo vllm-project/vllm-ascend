@@ -1,0 +1,14 @@
+pr: 27991
+entries:
+  - category: feature
+    text: >-
+      Added HiFloat4 (HiF4) quantization support for W4A4_HIF4 and
+      W4A8_HIF4_MXFP8 checkpoints, covering linear and MoE layers on Ascend 960
+      (A6). The checkpoint quantization description selects the scheme, and
+      Modelslim HIFP4 spellings are accepted.
+  - category: config
+    text: >-
+      Added the `additional_config.enable_indexer_cache_hif4` option (default
+      `false`) to store the DeepSeek-V4 indexer K cache as packed HiFloat4 with
+      a float32 scale per 64 values instead of FP8. It requires HiFloat4
+      support in the CANN/torch_npu stack.
