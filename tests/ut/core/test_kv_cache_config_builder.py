@@ -396,7 +396,7 @@ def test_pooled_hisparse_cann_cap_worker_sync_and_validation(monkeypatch):
     model_state.initialize_kv_cache(kv_cfg, None)
     assert model_state.cache_config.mamba_block_size == 8192
 
-    ascend_cfg = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    ascend_cfg = SimpleNamespace()
     _validate_hisparse_config(config, ascend_cfg)
     for bad_idx in ("fp8_e4m3", "int8"):
         config.attention_config.indexer_kv_dtype = bad_idx

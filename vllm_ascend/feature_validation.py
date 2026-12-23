@@ -253,15 +253,14 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         raise ValueError("EPLB is not supported with elastic EP on Ascend.")
 
 
-def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConfig | None = None) -> None:
+    del ascend_config
     from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config, validate_urma_prefetch_config
     from vllm_ascend.hisparse.utils import is_hisparse_enabled
 
     if not is_hisparse_enabled(vllm_config):
         return
     validate_urma_prefetch_config(vllm_config)
-    if ascend_config.sparse_kv_offload_config.enabled:
-        raise ValueError("Sparse KV offload cannot be combined with HiSparse")
     validate_hisparse_auto_host_mem_config(vllm_config)
     text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
     pool_size = getattr(text_config, "index_kpool", None)

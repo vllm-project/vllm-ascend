@@ -408,9 +408,7 @@ def test_only_loop_sfa_selects_the_window_implementation(monkeypatch, model_type
     monkeypatch.setattr(mla, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(sfa_v1, "get_current_vllm_config", lambda: value)
     monkeypatch.setattr(sfa_v1, "enable_sfa_dcp", lambda config: False)
-    monkeypatch.setattr(
-        sfa_v1, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
-    )
+    monkeypatch.setattr(sfa_v1, "get_ascend_config", lambda: SimpleNamespace())
     attention, indexer = MagicMock(), MagicMock()
     monkeypatch.setattr(mla, "AscendMLAAttention", attention)
     monkeypatch.setattr(mla, "IndexerWrapper", indexer)

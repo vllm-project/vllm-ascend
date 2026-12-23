@@ -34,7 +34,7 @@ def runner():
     return NS(
         model_state=object.__new__(AscendQwen4ExpModelState),
         model_config=NS(architecture="Qwen4ExpForCausalLM"),
-        ascend_config=NS(sparse_kv_offload_config=NS(enabled=False)),
+        ascend_config=NS(),
         parallel_config=NS(decode_context_parallel_size=1, prefill_context_parallel_size=1),
         speculator=draft,
         attn_groups=[[group]],
@@ -142,7 +142,6 @@ def test_text_and_ordinary_multimodal_use_device_lengths(runner, architecture, m
         "realtime",
         "dcp",
         "pcp",
-        "offload",
         "empty_target",
         "empty_draft",
     ],
@@ -161,8 +160,6 @@ def test_unsupported_consumers_keep_exact_lengths(runner, unsupported):
         runner.parallel_config.decode_context_parallel_size = 2
     elif unsupported == "pcp":
         runner.parallel_config.prefill_context_parallel_size = 2
-    elif unsupported == "offload":
-        runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported in ("empty_target", "empty_draft"):
         owner = runner if unsupported == "empty_target" else runner.speculator
         owner.attn_groups = []
@@ -175,10 +172,10 @@ def test_unsupported_consumers_keep_exact_lengths(runner, unsupported):
 @pytest.mark.parametrize("eligible", [False, True])
 def test_policy_is_frozen_until_reinitialization(runner, monkeypatch, eligible):
     state = runner.model_state
-    runner.ascend_config.sparse_kv_offload_config.enabled = not eligible
+    runner.parallel_config.decode_context_parallel_size = 1 if eligible else 2
     state.initialize_spec_cpu_length_sync(runner)
     assert state.can_skip_spec_cpu_length_sync() is eligible
-    runner.ascend_config.sparse_kv_offload_config.enabled = eligible
+    runner.parallel_config.decode_context_parallel_size = 2 if eligible else 1
     with monkeypatch.context() as patch:
         patch.setattr(policy, "can_skip_qwen_cpu_length_sync", Mock(side_effect=AssertionError("per-step check")))
         assert state.can_skip_spec_cpu_length_sync() is eligible
@@ -197,7 +194,7 @@ def test_pending_snapshot_is_drained_before_enabling(runner):
     state.initialize_spec_cpu_length_sync(runner)
     runner.num_computed_tokens_stream.synchronize.assert_called_once_with()
     assert state.can_skip_spec_cpu_length_sync() is True
-    runner.ascend_config.sparse_kv_offload_config.enabled = True
+    runner.parallel_config.decode_context_parallel_size = 2
     runner.num_computed_tokens_stream.synchronize.reset_mock()
     state.initialize_spec_cpu_length_sync(runner)
     runner.num_computed_tokens_stream.synchronize.assert_not_called()

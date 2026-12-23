@@ -2039,7 +2039,7 @@ def test_qwen4_dspark_draft_groups_use_private_slots_and_preserve_qsa_owners() -
     )
 
     plan = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
-    assert plan.dspark_draft_only_group_ids == draft_gids
+    assert not hasattr(plan, "dspark_draft_only_group_ids")
     descriptors = {owner: tensor for tensor in plan.kv_cache_tensors for owner in tensor.layers}
     main_offsets = {descriptors[n].offset for n in target_specs if n.endswith(".attn")}
     for name, spec in draft_specs.items():

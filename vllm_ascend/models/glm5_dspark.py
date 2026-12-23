@@ -71,7 +71,7 @@ class Glm5DSparkModel(nn.Module):
 
     This compatibility extension can be replaced by the upstream GLM MLA draft
     implementation once its loader and context-cache interface are available.
-    It intentionally does not inherit target W4A8/SFA quantization or offloading.
+    It intentionally does not inherit target W4A8/SFA quantization.
     """
 
     def __init__(self, *, vllm_config: VllmConfig, start_layer_id: int, prefix: str) -> None:

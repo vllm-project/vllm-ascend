@@ -153,7 +153,6 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
         "HiSparseConnector",
         "AscendStoreConnector",
     )
-    runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)
     host_pool = SimpleNamespace(allocate=MagicMock(return_value=host), registered=host)
@@ -301,7 +300,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
     persistent_tables = MagicMock(name="persistent_block_tables")
     registration_order = []
-    runner._register_sparse_kv_caches.side_effect = lambda _: registration_order.append("offload")
 
     def allocate_caches(*_args, **_kwargs):
         registration_order.append("allocate")
@@ -352,14 +350,13 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
     collect_trackers.assert_not_called()
     assert "replayssm_block_copy_tensors" not in vars(runner)
-    runner._register_sparse_kv_caches.assert_called_once_with(caches)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:
-        assert registration_order == ["allocate", "offload", "model_state"]
+        assert registration_order == ["allocate", "model_state"]
         connector.assert_not_called()
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
-        assert registration_order == ["allocate", "offload", "model_state", "connector"]
+        assert registration_order == ["allocate", "model_state", "connector"]
         connector.assert_called_once_with(runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream)
         assert connector.call_args.args[2] is caches
         assert type(caches["attention"]) is tuple

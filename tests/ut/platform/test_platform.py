@@ -1852,22 +1852,13 @@ class TestNPUPlatform(TestBase):
 
                 self.assertEqual(pass_config.sp_min_token_num, 512)
 
-    def test_check_ascend_config_rejects_combining_hisparse_and_sparse_offload(self):
-        from vllm_ascend.feature_validation import _validate_hisparse_config
+    def test_check_ascend_config_accepts_hisparse(self):
+        from vllm_ascend.feature_validation import validate_features
 
         vllm_config = self.mock_vllm_config()
         ascend_config = self.mock_vllm_ascend_config()
         vllm_config.attention_config = AttentionConfig(hisparse_config=HiSparseConfig())
-        ascend_config.sparse_kv_offload_config.enabled = True
-
-        with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
-            _validate_hisparse_config(vllm_config, ascend_config)
-
-        ascend_config.sparse_kv_offload_config.enabled = False
-        _validate_hisparse_config(vllm_config, ascend_config)
-        vllm_config.attention_config = AttentionConfig()
-        ascend_config.sparse_kv_offload_config.enabled = True
-        _validate_hisparse_config(vllm_config, ascend_config)
+        validate_features(vllm_config, ascend_config)
 
     def _build_hisparse_auto_config(self, kv_transfer_config, *, pcp_size=1, enable_prefix_caching=True):
         build_hisparse = getattr(VllmConfig, "_build_hisparse_kv_transfer_config", None)
@@ -1965,7 +1956,6 @@ class TestNPUPlatform(TestBase):
         self.assertIn("AscendOffloadingConnector", aliased_names)
 
         ascend_config = self.mock_vllm_ascend_config()
-        ascend_config.sparse_kv_offload_config.enabled = False
         for name in aliased_names:
             with self.subTest(connector_name=name):
                 cfg = self._build_hisparse_auto_config(KVTransferConfig(kv_connector=name, kv_role="kv_both"))
@@ -2007,7 +1997,6 @@ class TestNPUPlatform(TestBase):
         from vllm_ascend.hisparse.host_pool import validate_hisparse_pd_order
 
         ascend_config = self.mock_vllm_ascend_config()
-        ascend_config.sparse_kv_offload_config.enabled = False
         for transfer_backend, enable_prefix_caching, expected_names in (
             ("memfabric", True, ["HiSparseConnector", "OffloadingConnector", "MooncakeConnectorV2"]),
             ("memfabric", False, ["HiSparseConnector", "MooncakeConnectorV2"]),

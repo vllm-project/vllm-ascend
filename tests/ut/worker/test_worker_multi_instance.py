@@ -28,12 +28,6 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
     """Tests for determine_available_memory() focusing on the multi-instance
     OOM regression (PR #7427)."""
 
-    def setUp(self):
-        self.ascend_config_patcher = patch("vllm_ascend.worker.worker.get_ascend_config")
-        mock_ascend_config = self.ascend_config_patcher.start()
-        mock_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        self.addCleanup(self.ascend_config_patcher.stop)
-
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
@@ -121,9 +115,8 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
     # Tests
     # ------------------------------------------------------------------ #
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.logger")
-    def test_positive_kv_cache_scenarios(self, mock_logger, mock_get_ascend_config):
+    def test_positive_kv_cache_scenarios(self, mock_logger):
         """Baseline and multi-instance scenarios all yield positive KV cache.
 
         The second-instance cases are the regression tests for PR #7427: the
@@ -138,7 +131,6 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
         )
         for name, total_gib, gpu_util, init_free_gib, non_kv_gib in cases:
             with self.subTest(case=name):
-                mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
                 total = int(total_gib * GiB_bytes)
                 requested_memory = int(total * gpu_util)
                 init_free = int(init_free_gib * GiB_bytes)
@@ -181,9 +173,8 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
 
         self.assertIn("Error in memory profiling", str(ctx.exception))
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.logger")
-    def test_second_instance_tight_memory_still_positive(self, mock_logger, mock_get_ascend_config):
+    def test_second_instance_tight_memory_still_positive(self, mock_logger):
         """
         Edge case: card is almost full when second instance starts.
 
@@ -191,7 +182,6 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
         non_kv_cache_memory (i.e. there is room for at least some KV blocks),
         the result must be positive.
         """
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
         total = int(32 * GiB_bytes)  # smaller card (e.g. 910B1)
         gpu_util = 0.3
         requested_memory = int(total * gpu_util)  # 9.6 GiB
