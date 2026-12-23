@@ -813,24 +813,25 @@ class TestAscendConfig(TestBase):
             f"expected a production warning, got {warnings}",
         )
 
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_validates_mega_moe_max_tokens(self, mock_fix_incompatible_config):
-        # NOTE: pydantic coerces numeric strings (e.g. "65536") to int, and 0 is
-        # now a valid value (let the MegaMoe operator auto-compute), so only
-        # negative values are invalid.
-        invalid_values = [-1]
+    def test_local_constraints_are_checked_without_vllm_config(self):
+        with self.assertRaisesRegex(ValidationError, "mega_moe_max_tokens must be a non-negative integer"):
+            AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), mega_moe_max_tokens=-1)
+        with self.assertRaisesRegex(ValidationError, "mlapo_keep_prefill_weights=True requires enable_mlapo=True"):
+            AscendConfig(
+                sparse_kv_offload_config=SparseKVOffloadConfig(),
+                mlapo_keep_prefill_weights=True,
+                enable_mlapo=False,
+            )
 
-        for invalid_value in invalid_values:
-            clear_ascend_config()
-            test_vllm_config = VllmConfig()
-            test_vllm_config.additional_config = {"mega_moe_max_tokens": invalid_value}
+    def test_validating_an_existing_config_preserves_megamoe_mode(self):
+        from pydantic import TypeAdapter
 
-            with (
-                self.subTest(invalid_value=invalid_value),
-                self.assertRaisesRegex(ValueError, "mega_moe_max_tokens must be"),
-            ):
-                init_ascend_config(test_vllm_config)
+        with patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=object()):
+            config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), enable_fused_mc2=2)
+        # Mode 2 is normalized to 1 during construction. Reinterpreting that 1
+        # as a new user request would silently disable MegaMoE.
+        self.assertEqual(config.enable_fused_mc2, 1)
+        self.assertTrue(TypeAdapter(AscendConfig).validate_python(config)._megamoe_supported)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -2064,7 +2065,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     """Verify @config migration gives top-level AscendConfig switches type validation.
 
     These tests exercise the full ``init_ascend_config`` path (vllm_config +
-    factory + before/after validators), so they require a constructible
+    factory + field validation + ``__post_init__``), so they require a constructible
     VllmConfig. Run on NPU/Linux UT runners (Windows lacks torch_npu).
     """
 
