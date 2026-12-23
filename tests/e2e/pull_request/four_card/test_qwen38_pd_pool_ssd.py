@@ -474,11 +474,21 @@ def _leg_ssd(case_name: str):
         if ssd_root:
             stack.callback(shutil.rmtree, ssd_root, ignore_errors=True)
         pool_p = stack.enter_context(SingleNodeMooncakeManager(p_config, f"{case_name}_p"))
-        pool_d = stack.enter_context(SingleNodeMooncakeManager(d_config, f"{case_name}_d"))
+        # Decoder: config-only client of the SAME master. Entering a second
+        # SingleNodeMooncakeManager would launch another mooncake_master on the
+        # same port and fail to bind, so write D's zero-capacity config to its
+        # own mooncake.json and point the decoder env at it instead.
+        d_config_path = pool_p.runtime_dir / "mooncake_d.json"
+        d_store_config = {**d_config.config, "master_server_address": pool_p.master_address}
+        d_config_path.write_text(json.dumps(d_store_config, indent=2, ensure_ascii=False), encoding="utf-8")
         kv_port = str(get_open_port())
         prefill_port, decode_port = get_open_port(), get_open_port()
         p_env = {**SERVER_ENV, **pool_p.server_envs, **offload_env}
-        d_env = {**SERVER_ENV, **pool_d.server_envs}
+        d_env = {
+            **SERVER_ENV,
+            "MOONCAKE_CONFIG_PATH": str(d_config_path),
+            "MOONCAKE_MASTER": pool_p.master_address,
+        }
         stack.enter_context(
             RemotePDServer(
                 [
