@@ -2718,33 +2718,36 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     assert builder.common_attn_metadata.draft_index == 1
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=["mla", "sfa-c8"])
-def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed):
+@pytest.mark.parametrize(
+    ("packed", "mla_cache_layout"),
+    [
+        (False, None),
+        (True, None),
+        (False, "component_major"),
+        (False, "token_interleaved"),
+    ],
+    ids=["sfa-bf16", "sfa-c8", "dense-mla-component-major", "dense-mla-token-interleaved"],
+)
+def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
     from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 
-    from tests.ut.kvpp_utils import assert_attention_cache_views, make_attention_cache_case, make_cache_config
+    from tests.ut.kvpp_utils import indexer_name, layer_name, make_attention_cache_case, make_cache_config
     from vllm_ascend.core import kv_cache_placement
     from vllm_ascend.patch.worker import patch_attn_utils
-    from vllm_ascend.worker import kvpp_cache
 
-    config, specs, layers = make_attention_cache_case(packed)
+    dense_mla = mla_cache_layout is not None
+    config, specs, layers = make_attention_cache_case(packed, mla_cache_layout=mla_cache_layout)
     # The KVPP fixture uses two-token pages to check byte placement only.
     monkeypatch.setattr(attn_utils, "select_common_block_size", lambda size, backends, specs, **kwargs: size)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: layers)
-    monkeypatch.setattr(kv_cache_placement, "get_layers_from_vllm_config", lambda *_args: layers)
-    for module in (attn_utils, kv_cache_placement):
-        monkeypatch.setattr(module, "enable_sfa", lambda _: packed)
-        monkeypatch.setattr(module, "enable_fa_quant", lambda _: False)
-    monkeypatch.setattr(kvpp_cache, "get_kvpp_group", lambda: SimpleNamespace(rank_in_group=1))
-    raw = {}
-
-    def allocate(*args, **kwargs):
-        result = kvpp_cache.allocate_kvpp_cache(*args, **kwargs)
-        raw.update(result)
-        return result
-
-    monkeypatch.setattr(attn_utils, "allocate_kvpp_cache", allocate)
+    monkeypatch.setattr(
+        attn_utils,
+        "_allocate_kv_cache",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("KVPP must use unified allocator")),
+    )
+    plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=1)
+    worker_config = kv_cache_placement.apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
     config.compilation_config.static_forward_context = layers
@@ -2755,12 +2758,56 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed):
     assert upstream_attn_utils.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
     caches = upstream_model_runner.init_kv_cache(
         forward_context=layers,
-        kv_cache_config=make_cache_config(specs),
+        kv_cache_config=worker_config,
         device=torch.device("cpu"),
         kernel_block_sizes=[2],
         vllm_config=config,
     )
-    assert_attention_cache_views(caches, raw, packed)
+    expected_dims: dict[str, tuple[int, ...]]
+    if mla_cache_layout == "token_interleaved":
+        expected_dims = {
+            layer_name(9): (12,),
+            layer_name(10): (8,),
+            layer_name(11): (12,),
+        }
+    else:
+        expected_dims = {
+            layer_name(9): (16,) if packed else (8, 4),
+            layer_name(10): (24,) if packed else (4, 4),
+            layer_name(11): (16,) if packed else (8, 4),
+        }
+        if not dense_mla:
+            expected_dims[indexer_name(9)] = (4, 1)
+    assert set(caches) == set(expected_dims)
+    storages = {view.untyped_storage().data_ptr() for views in caches.values() for view in views}
+    assert len(storages) == 1
+    backing_base = min(view.data_ptr() for views in caches.values() for view in views)
+    descriptor_offsets = {
+        name: descriptor.offset
+        for descriptor in worker_config.kv_cache_tensors
+        for name in attn_utils.get_kv_cache_tensor_layers(descriptor)
+    }
+    for name, dims in expected_dims.items():
+        views = caches[name]
+        assert len(views) == len(dims)
+        expected_offset = descriptor_offsets[name]
+        for component, (view, dim) in enumerate(zip(views, dims, strict=True)):
+            expected_dtype = torch.int8 if packed else torch.bfloat16
+            if name == indexer_name(9):
+                expected_dtype = torch.int8 if component == 0 else torch.float16
+            assert view.dtype == expected_dtype
+            assert view.shape == (3, 2, 1, dim)
+            assert view.data_ptr() - backing_base == expected_offset
+            expected_offset += view.nbytes
+    # Target layers 9 and 11 are foreign on kvpp_rank=1 and alias scratch 0 and 1,
+    # whereas layer 10 is persistent and isolated from both scratch buffers.
+    assert caches[layer_name(9)][0].data_ptr() != caches[layer_name(10)][0].data_ptr()
+    assert caches[layer_name(9)][0].data_ptr() != caches[layer_name(11)][0].data_ptr()
+    caches[layer_name(10)][0].view(torch.int8).reshape(-1)[-1] = 23
+    assert caches[layer_name(9)][0].view(torch.int8).reshape(-1)[-1].item() == 0
+    assert caches[layer_name(11)][0].view(torch.int8).reshape(-1)[-1].item() == 0
+    if not dense_mla:
+        assert caches[indexer_name(9)][0].view(torch.int8).reshape(-1)[-1].item() == 0
     assert all(layers[name].kv_cache is cache for name, cache in caches.items())
 
 
