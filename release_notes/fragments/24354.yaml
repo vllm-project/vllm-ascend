@@ -1,0 +1,5 @@
+pr: 24354
+entries:
+  - category: bugfix
+    text: >-
+      Fix QuaRot draft alignment when a Hub model declares its rotation matrix in the checkpoint metadata.

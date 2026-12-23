@@ -210,7 +210,7 @@ def test_checkpoint_head_survives_quarot_alignment(draft, monkeypatch, lmhead_tp
     model.has_own_embed_tokens = True
     projection_before = model.model.context_proj.weight.detach().clone()
     rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]])
-    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config: "rotation.safetensors")
+    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config, **_: "rotation.safetensors")
     monkeypatch.setattr(quarot_utils, "get_rotation_matrix", lambda path: rotation)
     target_loader = MagicMock()
     monkeypatch.setattr(quarot_utils, "load_quarot_target_layer", target_loader)

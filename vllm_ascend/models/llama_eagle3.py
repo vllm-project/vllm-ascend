@@ -36,12 +36,13 @@ class AscendEagle3LlamaForCausalLM(Eagle3LlamaForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.target_model_path = Path(vllm_config.model_config.model)
+        self._quarot_config = vllm_config
         self.rotation_path = get_rotation_path(vllm_config)
         self.is_quarot_used = self.rotation_path is not None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         if self.is_quarot_used:
-            Q = get_rotation_matrix(self.rotation_path)
+            Q = get_rotation_matrix(get_rotation_path(self._quarot_config, resolve_remote=True))
             Q3 = compute_rotation_matrix3(Q)
             if isinstance(self.config.dtype, str):
                 embed_dtype = getattr(torch, self.config.dtype)
