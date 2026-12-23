@@ -18,23 +18,23 @@
 
 import json
 import os
-from collections.abc import Sequence
 from contextlib import ExitStack
 from unittest.mock import patch
 
 import pytest
-from vllm.v1.metrics.reader import Counter
 
 from tests.e2e.common.cp_test_utils import (
     CPTopologyProbe,
-    MooncakeReadTracker,
     check_cp_accuracy,
+    check_cp_prefix_cache,
     check_cp_scheduling_and_cache,
-    check_mooncake_pd_transfer,
+    check_cp_spec_decode,
+    check_cp_topology,
+    cp_workload_runner_kwargs,
     start_cp_memcache_pool,
 )
-from tests.e2e.common.multi_node.utils import get_available_port
-from tests.e2e.conftest import RemotePDServer, VllmRunner, wait_until_npu_memory_free
+from tests.e2e.common.mooncake_pd import check_mooncake_pd_transfer, start_mooncake_pd
+from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 
 MTP_MODEL = "wemaster/deepseek_mtp_main_random_bf16"
 MTP_PROMPTS = [
@@ -63,16 +63,41 @@ MLA_GOLDENS = [
     MLA_PROMPTS[1] + "\n\n## 1. Introduction\n\nThe ability to understand and use language",
     MLA_PROMPTS[2] + "\n\n## 1.1.1.1.1.1.",
 ]
+# Keep the 281-token shape with a prompt stable under single-request decoding.
+MLA_TRANSFER_PROMPTS = (MLA_PROMPTS[0], "We study efficient attention for long sequences. " * 35, MLA_PROMPTS[2])
+MLA_PD_ARGS = (
+    "--trust-remote-code",
+    "--dtype",
+    "bfloat16",
+    "--block-size",
+    str(MLA_BLOCK_SIZE),
+    "--max-model-len",
+    "2048",
+    "--max-num-batched-tokens",
+    "512",
+    "--max-num-seqs",
+    "4",
+    "--seed",
+    "0",
+    "--enable-prefix-caching",
+    "--enable-chunked-prefill",
+    "--additional-config",
+    json.dumps({"enable_mlapo": False}),
+    "--compilation-config",
+    json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}),
+)
 
 
-def _check_mla_accuracy(runner: VllmRunner, expected: Sequence[str]) -> tuple[str, ...]:
-    return check_cp_accuracy(runner, prompts=MLA_PROMPTS, max_tokens=16, expected=(expected,))
+class MLACPProbe(CPTopologyProbe):
+    """Inspect MLA-specific Q replication state on each worker."""
 
+    _dcp_impl_attr = "dcp_q_replicate_enabled"
 
-def _counter_value(runner: VllmRunner, name: str) -> int:
-    return sum(
-        metric.value for metric in runner.model.get_metrics() if isinstance(metric, Counter) and metric.name == name
-    )
+    def check_q_replicate(self, *, enabled: bool) -> None:
+        impls = self.get_attention_impls(required_attr=self._dcp_impl_attr)
+        num_layers = self.model_runner.vllm_config.model_config.hf_text_config.num_hidden_layers
+        assert len(impls) == num_layers
+        assert all(impl.dcp_q_replicate_enabled is enabled for impl in impls)
 
 
 # The static coverage report reads literal arguments on function decorators.
@@ -104,31 +129,14 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]},
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
-        drafts = "vllm:spec_decode_num_drafts"
-        before = _counter_value(runner, drafts)
-        check_cp_accuracy(runner, prompts=MTP_PROMPTS, max_tokens=32, output_prefix_tokens=5, expected=(MTP_GOLDENS,))
-        # A random MTP head can propose drafts without accepting any.
-        assert _counter_value(runner, drafts) > before, "No MTP drafts proposed during generation"
-
-
-class MLACPProbe(CPTopologyProbe):
-    """Inspect the MLA implementation selected on each worker."""
-
-    def check_mla_cp(self, *, q_replicate: bool, check_topology: bool = False) -> dict[str, list[int] | int] | None:
-        config = self.model_runner.vllm_config
-        # The MLA wrapper and its attention layer can expose the same backend.
-        implementations = {}
-        for layer in config.compilation_config.static_forward_context.values():
-            impl = getattr(layer, "impl", None)
-            if impl is not None and hasattr(impl, "dcp_q_replicate_enabled"):
-                implementations[id(impl)] = impl
-        assert len(implementations) == config.model_config.hf_text_config.num_hidden_layers
-        groups = self.get_cp_topology() if check_topology else None
-        for impl in implementations.values():
-            assert impl.dcp_q_replicate_enabled is q_replicate
-            if groups is not None:
-                assert impl.dcp_group.ranks == groups["dcp"]
-        return groups
+        check_cp_spec_decode(
+            runner,
+            prompts=MTP_PROMPTS,
+            max_tokens=32,
+            output_prefix_tokens=5,
+            expected=(MTP_GOLDENS,),
+            num_speculative_tokens=3,
+        )
 
 
 @pytest.mark.e2e_model("deepseek-ai/DeepSeek-V2-Lite")
@@ -166,18 +174,14 @@ def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
         seed=0,
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
     ) as runner:
-        runner.model.collective_rpc("check_mla_cp", kwargs={"q_replicate": True})
-
-        cold = _check_mla_accuracy(runner, MLA_GOLDENS)
-        hits = "vllm:prefix_cache_hits"
-        before = _counter_value(runner, hits)
-        _check_mla_accuracy(runner, cold)
-        # APC reuses full virtual blocks, leaving at least the last prompt token for computation.
-        block = MLA_BLOCK_SIZE * DCP_ONLY_SIZE
-        tokenizer = runner.model.get_tokenizer()
-        expected = sum((len(tokenizer.encode(p)) - 1) // block * block for p in MLA_PROMPTS)
-        actual = _counter_value(runner, hits) - before
-        assert actual == expected > 0, f"DCP prefix cache hits: {actual=}, {expected=}"
+        runner.model.collective_rpc("check_q_replicate", kwargs={"enabled": True})
+        check_cp_prefix_cache(
+            runner,
+            prompts=MLA_PROMPTS,
+            max_tokens=16,
+            expected=(MLA_GOLDENS,),
+            virtual_block_size=MLA_BLOCK_SIZE * DCP_ONLY_SIZE,
+        )
 
 
 @pytest.mark.e2e_model("deepseek-ai/DeepSeek-V2-Lite")
@@ -202,7 +206,6 @@ def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str, use_pool: bool) -> None:
     """M3 keeps TP-local heads, M4 gathers distinct heads across TP."""
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    piecewise = graph_mode == "FULL_AND_PIECEWISE"
     with ExitStack() as stack:
         transfer = start_cp_memcache_pool(stack, "mla_pcp2_dcp2") if use_pool else None
         runner = stack.enter_context(
@@ -219,108 +222,23 @@ def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str,
                 max_num_batched_tokens=512,
                 block_size=MLA_BLOCK_SIZE,
                 cp_kv_cache_interleave_size=MLA_BLOCK_SIZE,
-                disable_log_stats=False,
-                enable_logging_iteration_details=True,
-                cudagraph_metrics=True,
                 enable_chunked_prefill=True,
                 enable_prefix_caching=True,
                 kv_transfer_config=transfer,
                 additional_config={"enable_mlapo": False},
                 seed=0,
-                compilation_config={
-                    "cudagraph_mode": graph_mode,
-                    "cudagraph_capture_sizes": [1, 2, 4, 256, 512] if piecewise else [1, 2, 4],
-                },
+                **cp_workload_runner_kwargs(graph_mode),
             )
         )
-        states = runner.model.collective_rpc("check_mla_cp", kwargs={"q_replicate": False, "check_topology": True})
-        pcp_groups = [[0, 2], [1, 3]] * 2
-        assert [s["tp"] for s in states] == [[0, 1], [0, 1], [2, 3], [2, 3]]
-        assert [s["pcp"] for s in states] == pcp_groups
-        assert [s["dcp"] for s in states] == (pcp_groups if dcp == 2 else [[0, 1, 2, 3]] * 4)
-        assert all(s["interleave"] == MLA_BLOCK_SIZE for s in states)
-        _check_mla_accuracy(runner, MLA_GOLDENS)
+        runner.model.collective_rpc("check_q_replicate", kwargs={"enabled": False})
+        check_cp_topology(runner, tp_size=2, pcp_size=2, dcp_size=dcp, interleave=MLA_BLOCK_SIZE)
+        check_cp_accuracy(runner, prompts=MLA_PROMPTS, max_tokens=16, expected=(MLA_GOLDENS,))
         check_cp_scheduling_and_cache(
-            runner, virtual_block_size=MLA_BLOCK_SIZE * dcp, use_pool=use_pool, piecewise=piecewise
+            runner,
+            virtual_block_size=MLA_BLOCK_SIZE * dcp,
+            use_pool=use_pool,
+            piecewise=graph_mode == "FULL_AND_PIECEWISE",
         )
-
-
-class _MLAPDServer(RemotePDServer):
-    def __init__(self, *args, **kwargs):
-        self.reads = MooncakeReadTracker(dcp_size=DCP_ONLY_SIZE, interleave=MLA_BLOCK_SIZE)
-        try:
-            super().__init__(*args, **kwargs)
-        except BaseException:
-            # A failure while starting D happens before the context manager can stop P.
-            self._terminate_server()
-            raise
-
-    def _read_output(self, pipe, prefix):
-        with pipe:
-            for line in pipe:
-                if prefix.strip() == "[PD_1]":
-                    self.reads.record(line)
-                print(f"{prefix}: {line}", end="")
-
-
-def _mla_pd_ports() -> tuple[int, int, int, int]:
-    # Each two-rank engine needs three consecutive KV ports (two workers and a scheduler).
-    ports = []
-    start = 26770
-    while len(ports) < 8:
-        port = get_available_port(start, 28000, host="0.0.0.0")
-        if port != start:
-            ports.clear()
-        ports.append(port)
-        start = port + 1
-    return ports[0], ports[3], ports[6], ports[7]
-
-
-def _mla_pd_args(port: int, kv_port: int, *, producer: bool) -> list[str]:
-    prefill = {"tp_size": 1, "pcp_size": 2, "dcp_size": 1, "dp_size": 1}
-    decode = {"tp_size": 2, "pcp_size": 1, "dcp_size": DCP_ONLY_SIZE, "dp_size": 1}
-    parallel = prefill if producer else decode
-    transfer = {
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_role": "kv_producer" if producer else "kv_consumer",
-        "kv_port": kv_port,
-        "kv_load_failure_policy": "fail",
-        "kv_connector_extra_config": {"prefill": prefill, "decode": decode},
-    }
-    return [
-        MLA_MODEL,
-        "--port",
-        str(port),
-        "--trust-remote-code",
-        "--dtype",
-        "bfloat16",
-        "--tensor-parallel-size",
-        str(parallel["tp_size"]),
-        "--prefill-context-parallel-size",
-        str(parallel["pcp_size"]),
-        "--decode-context-parallel-size",
-        str(parallel["dcp_size"]),
-        "--block-size",
-        str(MLA_BLOCK_SIZE),
-        "--cp-kv-cache-interleave-size",
-        str(MLA_BLOCK_SIZE),
-        "--max-model-len",
-        "2048",
-        "--max-num-batched-tokens",
-        "512",
-        "--max-num-seqs",
-        "4",
-        "--seed",
-        "0",
-        "--enable-prefix-caching",
-        "--enable-chunked-prefill",
-        "--additional-config",
-        json.dumps({"enable_mlapo": False}),
-        "--compilation-config",
-        json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}),
-        "--kv-transfer-config",
-        json.dumps(transfer),
-    ]
 
 
 @pytest.mark.e2e_model("deepseek-ai/DeepSeek-V2-Lite")
@@ -337,18 +255,17 @@ def _mla_pd_args(port: int, kv_port: int, *, producer: bool) -> list[str]:
 def test_mla_pcp_dcp_pd(monkeypatch: pytest.MonkeyPatch) -> None:
     """M5 transfers replicated KV from a PCP2 producer to a DCP2 consumer."""
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    p_kv, d_kv, p_port, d_port = _mla_pd_ports()
-    servers = [_mla_pd_args(p_port, p_kv, producer=True), _mla_pd_args(d_port, d_kv, producer=False)]
-    env = {"LD_LIBRARY_PATH": f"/usr/local/lib:{os.environ.get('LD_LIBRARY_PATH', '')}", "VLLM_LOGGING_LEVEL": "INFO"}
-    with _MLAPDServer(servers, env_dict=env) as server:
+    with start_mooncake_pd(
+        model=MLA_MODEL,
+        prefill={"tp_size": 1, "pcp_size": 2, "dcp_size": 1},
+        decode={"tp_size": 2, "pcp_size": 1, "dcp_size": DCP_ONLY_SIZE},
+        model_args=MLA_PD_ARGS,
+        interleave=MLA_BLOCK_SIZE,
+    ) as cluster:
         check_mooncake_pd_transfer(
-            MLA_MODEL,
-            f"http://127.0.0.1:{p_port}",
-            f"http://127.0.0.1:{d_port}",
-            reads=server.reads,
+            cluster,
             golden_prompts=MLA_PROMPTS,
             expected=MLA_GOLDENS,
-            # Keep the 281-token shape with a prompt stable under single-request decoding.
-            transfer_prompts=[MLA_PROMPTS[0], "We study efficient attention for long sequences. " * 35, MLA_PROMPTS[2]],
+            transfer_prompts=MLA_TRANSFER_PROMPTS,
             max_tokens=16,
         )
