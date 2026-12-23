@@ -156,7 +156,7 @@ Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and
 
 ## 5 Online Service Deployment {: #5-online-service-deployment}
 
-Use 4P+4D for [basic PD](#51-pd-deployment) and [pooled PD](#53-pooled-pd). For [1M long-context PD](#52-long-context), use 4P+4D on A3 and 4P+4D on 950DT Products. For [high-throughput PD](#54-high-throughput-decode), use the complete scripts for your platform in Section 5.4. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in [Section 3.1](#31-model-weights).
+On A3 and 950DT Products, [basic PD](#51-pd-deployment), [1M long-context PD](#52-long-context), and [pooled PD](#53-pooled-pd) each use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), for a total of 8 servers. For [high-throughput PD](#54-high-throughput-decode), use the complete scripts for your platform in Section 5.4. Enable `VLLM_USE_V2_MODEL_RUNNER=1` on every node, use `kimi-k3.1-pro` as the served model name, and fill in model paths as described in [Section 3.1](#31-model-weights).
 
 If startup or a request fails, inspect the relevant engine and Proxy logs, then consult the [public FAQ](../../faqs.md) for environment, installation, and common parameter issues.
 
@@ -356,7 +356,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
@@ -961,13 +961,13 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
 
 ### 5.2 Long-Context and 1M PD Separation Deployment {: #52-long-context}
 
-Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. Decode spans D0–D3 on A3 (4P+4D, 8 nodes) and D0–D3 on 950DT Products (4P+4D, 8 nodes).
+Both 1M examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), for a total of 8 servers. Prefill runs on P0–P3 and Decode runs on D0–D3.
 
 #### 5.2.1 Create the Engine Templates {: #521-create-the-engine-templates}
 
 === "A3 series"
 
-    A3 uses a 4P+4D layout. Prefill uses DP1 / PP4 / PCP16 / TP1 / DCP16 and Decode uses DP4 / TP16 / DCP16. Both roles set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. MooncakeConnectorV2 transfers KV directly between Prefill and Decode.
+    The A3 configuration uses 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes). Prefill uses DP1 / PP4 / PCP16 / TP1 / DCP16 and Decode uses DP4 / TP16 / DCP16. Both roles set `--max-model-len 1048576` and `VLLM_KV_CACHE_LAYOUT=BLHNC`. MooncakeConnectorV2 transfers KV directly between Prefill and Decode.
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
@@ -1139,7 +1139,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
         export HCCL_CONNECT_TIMEOUT=1200
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_KIMI_K3_AUX_ATTN_RES_STREAM=0
@@ -1502,7 +1502,7 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
 
 ### 5.3 Pooled PD Separation Deployment {: #53-pooled-pd}
 
-Both pooled examples use one Prefill instance on P0–P3 and one Decode instance. The Decode instance spans D0–D3 on A3 (4P+4D, 8 model nodes) and D0–D3 on 950DT Products (4P+4D, 8 model nodes).
+Both pooled PD examples use 1 Prefill instance (4 nodes) + 1 Decode instance (4 nodes), for a total of 8 model nodes. Prefill runs on P0–P3 and Decode runs on D0–D3.
 
 A3 uses a separate MetaService, 8 standalone Memcache providers, and zero-capacity engine clients. 950DT Products uses the same MetaService startup procedure without standalone providers. See [Section 5.3.2](#532-prepare-the-memcache-configuration-files) for configuration.
 
@@ -1896,7 +1896,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
         export MMC_LOCAL_CONFIG_PATH='<MEMCACHE_CONFIG_DIR>/mmc-local.conf'
         test -r "$MMC_LOCAL_CONFIG_PATH"
 
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
         export PYTHONHASHSEED=0
         export VLLM_HOST_IP="$local_ip"
         export VLLM_USE_V2_MODEL_RUNNER=1
@@ -2364,7 +2364,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
     | Draft cache / eager | `bfloat16 / true` | `bfloat16 / false` |
     | `enable_shared_expert_dp` | `true` | Not explicitly set |
     | Shared-expert overlap / MLAPO | `false` / not explicitly set | `true / true` |
-    | Allocator expandable segments | `True` | `False` |
+    | Allocator expandable segments | `True` | `True` |
     | Pool backend / layerwise | `memcache / false` | `memcache / false` |
     | Prefix cache | Enabled | Disabled |
     | Pool role | `kv_producer` | `kv_consumer` |
@@ -2413,7 +2413,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
 
 Both platforms use direct KV transfer from Prefill to Decode with a 1M context limit (`--max-model-len 1048576`). The limit includes input and output tokens. Reserve space for the generated response.
 
-Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Select your platform for the [engine templates](#541-create-the-engine-templates) and [startup commands](#542-start-the-engines-and-proxy).
+Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance (8 nodes), for a total of 16 model nodes. The 950DT configuration uses 1 Prefill instance (4 nodes) + 1 Decode instance (8 nodes), for a total of 12 model nodes. Select your platform for the [engine templates](#541-create-the-engine-templates) and [startup commands](#542-start-the-engines-and-proxy).
 
 #### 5.4.1 Create the Engine Templates {: #541-create-the-engine-templates}
 
