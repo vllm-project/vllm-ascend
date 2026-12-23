@@ -110,7 +110,8 @@ def test_synthetic_dataset_config_is_rendered(tmp_path: Path, monkeypatch: pytes
     assert "'RequestCount': 32" in content
     assert "'RequestSize': 16384" in content
     assert "'PrefixLen': 0" in content
-    assert "_synthetic_" not in content
+    assert content.count("synthetic_config = ") == 1
+    assert "config=synthetic_config" in content
 
 
 @pytest.mark.parametrize(
