@@ -1011,6 +1011,9 @@
 #       `load_dspark_model`, then restore it. Self-contained drafts (e.g. Qwen3
 #       DSpark speculators) and Mistral Large 4's same-checkpoint BF16 draft
 #       keep their own quant config.
+#       For HiF4 targets, redirect to a copy of that config without the
+#       checkpoint-wide `group_size`, so a draft mixing formats (e.g. MXFP4
+#       experts and HiF4 shared experts) uses each native scheme's block size.
 #       Mark draft reconstruction for platform validation (PR #20570).
 #       Disabled drafts may inherit the target collection phase; additional_config
 #       and the existing Ascend config initialization behavior remain unchanged.
