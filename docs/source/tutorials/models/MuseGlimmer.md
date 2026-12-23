@@ -129,7 +129,7 @@ For function calling, the startup commands also include
 tool parser converts `to=tool` messages into OpenAI-compatible `tool_calls`.
 Add both tool-calling flags only when requests use `tools`; for PD deployment,
 put them on the API-serving role. See
-[Tool Calling](../../user_guide/support_matrix/supported_features.md#tool-calling)
+[Tool Calling](../../user_guide/feature_guide/tool_calling.md)
 for a request example.
 
 Check readiness from another terminal. If the check fails, inspect the startup log and the

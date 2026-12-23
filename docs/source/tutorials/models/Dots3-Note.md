@@ -341,7 +341,7 @@ vllm serve "$MODEL_PATH" \
 
 Keep this terminal running. After passing the health check in Section 5.6, proceed to Section 6.3.
 
-All three startup commands enable function calling with `--enable-auto-tool-choice --tool-call-parser dots`. The `dots` parser converts Dots3 Note's native XML tool-call format into OpenAI-compatible `tool_calls`. Add these flags only when requests use `tools`. See [Tool Calling](../../user_guide/support_matrix/supported_features.md#tool-calling) for a request example.
+All three startup commands enable function calling with `--enable-auto-tool-choice --tool-call-parser dots`. The `dots` parser converts Dots3 Note's native XML tool-call format into OpenAI-compatible `tool_calls`. Add these flags only when requests use `tools`. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
 
 ### 5.5 Parameter Description
 
