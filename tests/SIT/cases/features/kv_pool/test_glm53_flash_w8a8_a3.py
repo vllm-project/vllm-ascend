@@ -60,22 +60,30 @@ GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 # on non-A5 devices (#25842), which is why the DRAM-only case is not
 # scheduled on A3 (#26417) while this one can be.
 #
-# Planning payload of one 130K prompt per prefill rank: the A2
-# GLM-5.3-Flash anchor measured ~600MB/rank for a 16K prompt (TP8); 130K
-# scales that ~8x while the PD prefill shards across 16 ranks instead of 8,
-# landing at ~2.4GB/rank as the planning constant. It is env-overridable and
-# unmeasured on this deployment: recalibrate it from the first run's
-# master/worker "Mem Storage / SSD Storage" lines, the segment derivation
-# below re-derives automatically. The perf phase shares the 117,504-token
-# prefix plus per-wave unique tails (~2.5 prompt units) and must stay below
-# the 0.9 watermark or it spills and rewarms every wave - the same churn
-# shape PR #24542 calibrated away on the Qwen3.8 tier-3 case; retune the
-# segment if the first run's per-wave hits are not flat.
+# Pool payload of one 130K prompt per prefill rank. Each prefill rank
+# registers its whole unified KV cache with the pool: 67 layer regions at 528
+# bytes per token (the pool worker's startup log on this deployment), about
+# 35 KB per token, so one prompt holds up to 4.4 GiB per rank. That is the
+# default. An earlier planning estimate of 2.4 GB left room for only 1.6
+# prompts per segment: the nightly runs of 2026-12-23 filled the pool during
+# the pressure prompts, evicted most of the shared prefix, and answered
+# wrongly in R2. The default is an upper bound; the run prints the measured
+# payload on its "R1" storage-tier line, so lower the knob to that number if
+# the pool then stays short of the eviction watermark and the storage-tier
+# gate reports that nothing was offloaded. Sixteen prefill ranks mount the
+# segment, about 224 GiB of host memory with the default sizing. After the hit
+# phase the perf phase
+# writes further prompts and the pool evicts by least-recent use; the shared
+# prefix is touched by every wave, so what it evicts then are the old unique
+# tails (PR #24542 saw the same phase stay flat on the Qwen3.8 tier-3 case).
 # The knobs are read, and the segment derived from them, when the case runs
 # (``_pd_ssd_sizing``), not at import: an invalid knob value then fails this case
 # with a message naming the knob instead of aborting the collection of the
 # whole module.
-PD_SSD_PROMPT_MB_PER_RANK_DEFAULT = 2400
+PERCENT = 100
+MB_PER_UNIT = 1024
+PD_SSD_POOL_BYTES_PER_TOKEN = 67 * 528
+PD_SSD_PROMPT_MB_PER_RANK_DEFAULT = -(-GLM53_PROMPT_TOKENS * PD_SSD_POOL_BYTES_PER_TOKEN // (MB_PER_UNIT * MB_PER_UNIT))
 PD_SSD_PRESSURE_PROMPTS_DEFAULT = 2
 # Settle window after the pressure prompts: mooncake queues its SSD offload
 # writes off the put path, so the disk replica needs the window before R2
@@ -86,17 +94,17 @@ PD_SSD_SETTLE_SECONDS_DEFAULT = 30
 # removes what an earlier leg left in those subdirectories before any rank
 # starts. Point it at a host-visible mount to inspect what lands on the device.
 PD_SSD_OFFLOAD_ROOT_DEFAULT = "/tmp/kv_pool_pd_mooncake_ssd"
-# Share of one prefill rank's segment that the hit-phase working set is meant
-# to fill: above the master's 0.9 eviction watermark (a decisive crossing,
-# ~5 points of headroom) but below overflow, so the crossing happens during
-# the last pressure prompt.
-PD_SSD_TARGET_CROSS_PERCENT = 95
+# Share of one prefill rank's mounted segment that the hit-phase working set
+# is meant to fill: the middle of the band between the master's 0.9 eviction
+# watermark and a full segment, so that the pressure prompts cross the
+# watermark during the last one with room on both sides. Segments mount in
+# whole GiB, so the achieved share lies next to this value; the run checks it
+# against PD_SSD_CROSS_PERCENT_RANGE.
+PD_SSD_TARGET_CROSS_PERCENT = 94
 # Crossing band, in percent of the segment, that the sizing is expected to
 # land in: the 0.9 watermark with a point of margin on each side.
 PD_SSD_CROSS_PERCENT_RANGE = (91, 100)
-PERCENT = 100
-MB_PER_UNIT = 1024
-# Mooncake segment units, in MB.
+# Mooncake segment units, in MiB.
 _PD_SSD_SEGMENT_UNIT_MB = (
     ("TB", MB_PER_UNIT * MB_PER_UNIT),
     ("GB", MB_PER_UNIT),
@@ -160,6 +168,17 @@ def _pd_ssd_number(name: str, default: float | int, cast: Callable[[str], Any]) 
         raise ValueError(f"{name}={raw!r} is not a valid number") from exc
 
 
+def _pd_ssd_segment_gb(working_set_mb: int) -> int:
+    """Whole GiB whose mounted size brings the working set closest to the target share.
+
+    The store mounts whole GiB: a 7579MB segment was mounted as 7 GiB (the
+    worker log of the 2026-12-23 runs shows the target and the mounted size),
+    so the segment is chosen in the unit that is actually mounted.
+    """
+    exact_gb = working_set_mb * PERCENT / (PD_SSD_TARGET_CROSS_PERCENT * MB_PER_UNIT)
+    return max(1, int(exact_gb + 0.5))
+
+
 def _pd_ssd_sizing() -> PdSsdSizing:
     """Read the ``KV_POOL_GLM53_PD_SSD_*`` knobs, derive the segment and report the sizing.
 
@@ -169,8 +188,7 @@ def _pd_ssd_sizing() -> PdSsdSizing:
     """
     prompt_mb = _pd_ssd_number(KNOB_PROMPT_MB_PER_RANK, PD_SSD_PROMPT_MB_PER_RANK_DEFAULT, int)
     pressure_prompts = _pd_ssd_number(KNOB_PRESSURE_PROMPTS, PD_SSD_PRESSURE_PROMPTS_DEFAULT, int)
-    # The segment follows from the working set, rounded up to whole MB.
-    derived_segment_mb = -(-prompt_mb * (1 + pressure_prompts) * PERCENT // PD_SSD_TARGET_CROSS_PERCENT)
+    derived_segment_gb = _pd_ssd_segment_gb(prompt_mb * (1 + pressure_prompts))
     try:
         sizing = PdSsdSizing(
             prompt_mb_per_rank=prompt_mb,
@@ -178,7 +196,7 @@ def _pd_ssd_sizing() -> PdSsdSizing:
             settle_seconds=_pd_ssd_number(KNOB_SETTLE_SECONDS, PD_SSD_SETTLE_SECONDS_DEFAULT, float),
             offload_root=os.environ.get(KNOB_OFFLOAD_ROOT) or PD_SSD_OFFLOAD_ROOT_DEFAULT,
             throughput_limit=_pd_ssd_number(KNOB_TPUT_LIMIT, TIER3_THROUGHPUT_LIMIT, float),
-            segment=os.environ.get(KNOB_SEGMENT) or f"{derived_segment_mb}MB",
+            segment=os.environ.get(KNOB_SEGMENT) or f"{derived_segment_gb}GB",
         )
         cross_percent = sizing.cross_percent
     except ValueError as exc:

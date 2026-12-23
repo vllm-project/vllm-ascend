@@ -93,12 +93,37 @@ STORAGE_TIER_READ_METRICS = {
 }
 # Reported for context only: lookups the master served from DRAM.
 STORAGE_TIER_CONTEXT_METRICS = {"mem_cache_hits": r"(?:^|_)mem_cache_hit_nums(?:_total)?$"}
+# Pool state, reported with every window so that a failed run can be read on
+# its own: how full the pool is, and whether writes, evictions, offloads or
+# promotions ran into trouble.
+STORAGE_TIER_USAGE_METRICS = {
+    "allocated_bytes": r"(?:^|_)master_allocated_bytes$",
+    "capacity_bytes": r"(?:^|_)master_total_capacity_bytes$",
+}
+STORAGE_TIER_DIAGNOSTIC_METRICS = {
+    "put_alloc_failures": r"(?:^|_)master_put_start_alloc_failures(?:_total)?$",
+    "put_partial_allocations": r"(?:^|_)master_put_start_partial_allocations(?:_total)?$",
+    "evictions": r"(?:^|_)master_successful_evictions(?:_total)?$",
+    "offloads_enqueued": r"(?:^|_)master_offload_enqueued(?:_total)?$",
+    "offloads_failed": r"(?:^|_)master_offload_failed(?:_total)?$",
+    "offloads_rejected": r"(?:^|_)master_offload_enqueue_rejected(?:_total)?$",
+    "promotions_failed": r"(?:^|_)master_promotion_failed(?:_total)?$",
+}
 STORAGE_TIER_METRICS = {
     **STORAGE_TIER_WRITE_METRICS,
     **STORAGE_TIER_READ_METRICS,
     **STORAGE_TIER_CONTEXT_METRICS,
+    **STORAGE_TIER_USAGE_METRICS,
+    **STORAGE_TIER_DIAGNOSTIC_METRICS,
 }
+# Windows between the marks the hit sequence reports, in order.
+STORAGE_TIER_WINDOWS = (
+    ("baseline", "after_r1", "R1"),
+    ("after_r1", "before_r2", "pressure prompts"),
+    ("before_r2", "after_r3", "R2/R3"),
+)
 MIB = 1024 * 1024
+GIB = 1024 * MIB
 STORAGE_TIER_SCRAPE_TIMEOUT_SECONDS = 30
 
 
@@ -824,19 +849,39 @@ def _growth_text(value: float | None) -> str:
     return "n/a" if value is None else f"+{value:.0f}"
 
 
-class StorageTierEvidence:
-    """Differences a leg's storage-tier counters and gates on the result.
+def _pool_store_ranks(config: ExternalDPConfig) -> int:
+    """Workers that mount a pool segment: one per device of every prefill node."""
+    prefill_nodes = config.routing.groups.get("prefiller", [])
+    return sum(config.nodes[node].devices_per_node for node in prefill_nodes)
 
-    The first window runs from the leg's baseline to the end of the pressure
-    step and must show a write: something was offloaded to the storage tier.
-    The second covers R2 and R3 and must show a read: the master served or
-    promoted SSD objects, so the hit rounds did not come from DRAM alone. A
-    counter that cannot be observed is an environment problem; a window that
-    stayed flat is a sizing problem of the case, not a pool defect.
+
+def _pool_usage_text(snapshot: dict[str, float]) -> str:
+    """Share of the pool's memory that is allocated, if the master reports it."""
+    allocated = snapshot.get("allocated_bytes")
+    capacity = snapshot.get("capacity_bytes")
+    if allocated is None or not capacity:
+        return "occupancy n/a"
+    return f"{allocated / capacity:.0%} full ({allocated / GIB:.1f} of {capacity / GIB:.1f} GiB)"
+
+
+class StorageTierEvidence:
+    """Reports, and gates on, a leg's storage-tier counters taken at the hit sequence's marks.
+
+    Three windows are reported between the leg's baseline and the marks
+    ``after_r1``, ``before_r2`` and ``after_r3``: pool occupancy, failed or
+    partial writes, evictions, offloads and promotions, and the SSD reads of
+    the hit rounds. Two things are then required of a tier-3 leg: an offload
+    completed before R2 (a write), and an SSD object served or promoted by the
+    master during R2/R3 (a read), so the hit rounds did not come from DRAM
+    alone. A counter that cannot be observed is an environment problem; a
+    window that stayed flat is a sizing problem of the case, not a pool defect.
     """
 
-    def __init__(self, probe: MooncakeStorageTierProbe) -> None:
+    def __init__(self, probe: MooncakeStorageTierProbe, *, store_ranks: int = 0) -> None:
         self._probe = probe
+        # Prefill workers that mount a segment; pool-wide bytes are divided by
+        # it to give the payload of one prompt per rank.
+        self._store_ranks = store_ranks
         self.marks: dict[str, dict[str, float]] = {}
 
     def mark(self, phase: str) -> None:
@@ -847,23 +892,42 @@ class StorageTierEvidence:
                 f"cannot read the mooncake master metrics at {self._probe.metrics_url}: {exc}"
             ) from exc
 
+    def report(self, *, tag: str) -> None:
+        """Print every window whose end has been marked, so a failed round still leaves its trace."""
+        snapshots = {"baseline": self._probe.baseline, **self.marks}
+        for start, end, name in STORAGE_TIER_WINDOWS:
+            if end in snapshots:
+                print(
+                    f"[kv_pool_ssd] {tag} {name}: {self._window_text(snapshots[start], snapshots[end], name)}",
+                    flush=True,
+                )
+
+    def _window_text(self, before: dict[str, float], after: dict[str, float], name: str) -> str:
+        growth = _counter_growth(after, before)
+        parts = [f"pool {_pool_usage_text(after)}"]
+        if name == "R1" and "allocated_bytes" in after and self._store_ranks and after["allocated_bytes"] > 0:
+            per_rank_mb = after["allocated_bytes"] / self._store_ranks / MIB
+            parts.append(f"one prompt holds about {per_rank_mb:.0f} MB per prefill rank ({self._store_ranks} ranks)")
+        # Trouble counters are printed even at zero: "no failed write" is a
+        # finding of its own when a run has to be read after the fact.
+        parts += [f"{key}={_growth_text(growth[key])}" for key in STORAGE_TIER_DIAGNOSTIC_METRICS if key in growth]
+        moved = (*STORAGE_TIER_WRITE_METRICS, *STORAGE_TIER_READ_METRICS, *STORAGE_TIER_CONTEXT_METRICS)
+        parts += [f"{key}={_growth_text(growth[key])}" for key in moved if growth.get(key)]
+        if growth.get("offload_dir_bytes"):
+            parts.append(f"offload directory on the driver node +{growth['offload_dir_bytes'] / MIB:.1f} MiB")
+        return ", ".join(parts)
+
     def check(self, *, tag: str) -> None:
-        missing = {"before_r2", "after_r3"} - self.marks.keys()
+        self.report(tag=tag)
+        missing = [end for _, end, _ in STORAGE_TIER_WINDOWS if end not in self.marks]
         if missing:
             raise WatchObservationError(
-                f"[{tag}] the hit sequence reported no {sorted(missing)} storage-tier mark; "
+                f"[{tag}] the hit sequence reported no {missing} storage-tier mark; "
                 "the storage-tier I/O of this leg cannot be verified"
             )
         written = _counter_growth(self.marks["before_r2"], self._probe.baseline)
         read = _counter_growth(self.marks["after_r3"], self.marks["before_r2"])
         read_text = ", ".join(f"{key}={_growth_text(read.get(key))}" for key in STORAGE_TIER_READ_METRICS)
-        print(
-            f"[kv_pool_ssd] {tag} storage tier, this leg: "
-            f"offload_completed={_growth_text(written.get('offload_completed'))}, "
-            f"offload directory +{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB before R2; "
-            f"during R2/R3 {read_text}, mem_cache_hits={_growth_text(read.get('mem_cache_hits'))}",
-            flush=True,
-        )
         if not any(key in read for key in STORAGE_TIER_READ_METRICS):
             raise WatchObservationError(
                 f"[{tag}] the mooncake master at {self._probe.metrics_url} exports none of "
@@ -951,31 +1015,42 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
                     f"[{case.case_name}] requires_storage_tier_io needs a mooncake pool with "
                     "enable_ssd_offload on the pool leg"
                 )
-            evidence = StorageTierEvidence(runner.storage_tier)
-        summary = run_pool_hit_sequence(
-            runner,
-            block_size=case.block_size,
-            prompt_tokens=len(prefix),
-            prompt_ids=prefix,
-            # Prefill affinity pins every copy to one P rank, so hits do not scale.
-            replicas=1,
-            reset_local_cache=case.reset_pool_leg_local_cache,
-            lcm_block_size=case.lcm_block_size,
-            # Spec-decode models expose fewer trailing blocks, so gate the floor.
-            min_hit_tokens=(
-                expected_pool_hit_tokens(len(prefix), case.lcm_block_size) if case.hit_lower_bound else None
-            ),
-            answer_secret=case.secret,
-            # DSpark cold/hit generation is not bit-identical; skip H3 for it.
-            check_output=case.check_output,
-            pressure_prompts=pressure_ids or None,
-            pressure_settle_seconds=case.pressure_settle_seconds,
-            # Tier-3 evidence: difference the storage-tier counters across the
-            # pressure step and the hit rounds, and fail a leg that the
-            # storage tier did not take part in.
-            storage_probe=evidence.mark if evidence is not None else None,
-            tag=case.case_name,
-        )
+            evidence = StorageTierEvidence(runner.storage_tier, store_ranks=_pool_store_ranks(config))
+        try:
+            summary = run_pool_hit_sequence(
+                runner,
+                block_size=case.block_size,
+                prompt_tokens=len(prefix),
+                prompt_ids=prefix,
+                # Prefill affinity pins every copy to one P rank, so hits do not scale.
+                replicas=1,
+                reset_local_cache=case.reset_pool_leg_local_cache,
+                lcm_block_size=case.lcm_block_size,
+                # Spec-decode models expose fewer trailing blocks, so gate the floor.
+                min_hit_tokens=(
+                    expected_pool_hit_tokens(len(prefix), case.lcm_block_size) if case.hit_lower_bound else None
+                ),
+                answer_secret=case.secret,
+                # The checked answer needs the room it has in the accuracy
+                # phase: on a shorter budget an answer that opens with a
+                # preamble is cut off and reads as a wrong number.
+                max_tokens=case.accuracy_max_tokens,
+                # DSpark cold/hit generation is not bit-identical; skip H3 for it.
+                check_output=case.check_output,
+                pressure_prompts=pressure_ids or None,
+                pressure_settle_seconds=case.pressure_settle_seconds,
+                # Tier-3 evidence: difference the storage-tier counters across
+                # the hit sequence and fail a leg that the storage tier did
+                # not take part in.
+                storage_probe=evidence.mark if evidence is not None else None,
+                tag=case.case_name,
+            )
+        except Exception:
+            # A failed round must still leave the storage-tier numbers behind:
+            # they are what tells a sizing problem from a pool one.
+            if evidence is not None:
+                evidence.report(tag=case.case_name)
+            raise
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         if evidence is not None:
             evidence.check(tag=case.case_name)

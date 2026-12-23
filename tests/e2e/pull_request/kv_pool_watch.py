@@ -379,9 +379,10 @@ def run_pool_hit_sequence(
     grows the working set. ``pressure_settle_seconds`` lets an asynchronously
     offloading backend finish its write-back before the hit rounds read the
     prefix back (0 keeps the sequence tight for synchronous tiers).
-    ``storage_probe`` is called with ``"before_r2"`` once the pressure prompts
+    ``storage_probe`` is called with ``"after_r1"`` once the first round has
+    written the shared prefix, with ``"before_r2"`` once the pressure prompts
     have settled and with ``"after_r3"`` right after the third round, so a
-    tier-3 case can difference its storage-tier counters across the hit rounds.
+    tier-3 case can difference its storage-tier counters across those windows.
     """
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
@@ -433,6 +434,8 @@ def run_pool_hit_sequence(
         assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
+    if storage_probe is not None:
+        storage_probe("after_r1")
 
     # Tier-3 pressure (optional): distinct cold prompts between R1 and R2 push
     # the DRAM tier past its eviction watermark, spilling the oldest pages -
