@@ -1,0 +1,123 @@
+diff --git a/vllm_ascend/models/glm54/config.py b/vllm_ascend/models/glm54/config.py
+--- a/vllm_ascend/models/glm54/config.py
++++ b/vllm_ascend/models/glm54/config.py
+@@ -14,3 +14,4 @@
+ from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index
+ from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
++from vllm_ascend.models.glm54_dflash2 import validate_dflash2
+
+@@ -300,5 +301,5 @@
+         raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
+     spec = vllm_config.speculative_config
+     if spec is not None and getattr(spec, "method", None) != "mtp":
+-        raise ValueError("GLM-5.4 supports MTP speculative decoding")
++        validate_dflash2(vllm_config, Glm54Layout.from_config(config))
+     hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
+diff --git a/vllm_ascend/models/glm54/model.py b/vllm_ascend/models/glm54/model.py
+--- a/vllm_ascend/models/glm54/model.py
++++ b/vllm_ascend/models/glm54/model.py
+@@ -8,3 +8,3 @@
+ from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model, DeepseekV2MoE
+-from vllm.model_executor.models.interfaces import SupportsMRoPE
++from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsMRoPE
+ from vllm.model_executor.models.utils import extract_layer_index
+@@ -16,3 +16,4 @@
+ from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
+ from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
++from vllm_ascend.models.glm54_dflash2 import forward_dflash2_coda
+
+@@ -57,3 +58,3 @@
+ @ignore_torch_compile
+-class Glm54Model(DeepseekV2Model):
++class Glm54Model(DeepseekV2Model, EagleModelMixin):
+     def __init__(self, *, vllm_config, prefix=""):
+@@ -179,3 +180,5 @@
+                 hidden_states = gate(inputs, candidate)
++            if getattr(self, "aux_hidden_state_layers", ()):
++                return forward_dflash2_coda(self, positions, hidden_states)
+             hidden_states, residual = self._run_layers(
+                 positions, hidden_states, None, layout.coda_start, self.end_layer
+diff --git a/vllm_ascend/models/glm54/multimodal.py b/vllm_ascend/models/glm54/multimodal.py
+--- a/vllm_ascend/models/glm54/multimodal.py
++++ b/vllm_ascend/models/glm54/multimodal.py
+@@ -7,3 +7,3 @@
+ from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder, Glm4vForConditionalGeneration
+-from vllm.model_executor.models.interfaces import MixtureOfExperts
++from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsEagle3
+ from vllm.model_executor.models.utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
+@@ -57,3 +57,3 @@
+ )
+-class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExperts):
++class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExperts, SupportsEagle3):
+     # Inherit supports_mm_device_do_normalize = True from Glm4vForConditionalGeneration:
+diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54/cache_config.py
+--- a/vllm_ascend/models/glm54/cache_config.py
++++ b/vllm_ascend/models/glm54/cache_config.py
+@@ -6,4 +6,5 @@
+ from vllm.model_executor.models.utils import extract_layer_index
+ from vllm.v1.kv_cache_interface import (
++    AttentionSpec,
+     KVCacheConfig,
+     KVCacheGroupRole,
+@@ -11,5 +12,11 @@
+ )
+
+-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts
++from vllm_ascend.core.kv_cache_compat import (
++    FullAttentionSpec,
++    KVCacheGroupSpec,
++    SlidingWindowSpec,
++    UniformTypeKVCacheSpecs,
++    get_group_layer_layouts,
++)
+ from vllm_ascend.core.kv_cache_interface import (
+     AscendMLAAttentionSpec,
+@@ -59,4 +66,10 @@
+
+
++def _is_dense_draft(spec):
++    # The target only owns MLA, SFA indexers and loop windows. Do not
++    # classify MLA subclasses as dense attention.
++    return type(spec) in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
++
++
+ def glm54_cache_groups(config, specs):
+     if config.scheduler_config.disable_hybrid_kv_cache_manager:
+@@ -71,5 +84,11 @@
+         (name for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)), key=extract_layer_index
+     )
+-    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
++    drafts = defaultdict(list)
++    if getattr(getattr(config, "speculative_config", None), "method", None) == "dflash":
++        for name, spec in specs.items():
++            if _is_dense_draft(spec):
++                drafts[type(spec), getattr(spec, "sliding_window", None)].append(name)
++    draft_count = sum(map(len, drafts.values()))
++    if not main or not window or len(main) + len(indexers) + len(window) + draft_count != len(specs):
+         raise ValueError("Unexpected GLM-5.4 cache roles")
+     if len({spec.block_size for spec in specs.values()}) != 1:
+@@ -87,4 +106,5 @@
+         windows[specs[name].sliding_window].append(name)
+     names = [main + indexers, *(windows[size] for size in sorted(windows))]
++    names.extend(drafts.values())
+     groups = []
+     for group_names in names:
+@@ -101,4 +121,7 @@
+         owner_counts = defaultdict(int)
+         for name, spec in get_group_layer_layouts(group).items():
++            if _is_dense_draft(spec):
++                slots[("draft", spec.page_size_bytes, name, 0)].append(name)
++                continue
+             role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
+             source_index = getattr(spec, "source_layer_index", None)
+@@ -145,5 +168,9 @@
+         name = tensor.layers[0]
+         spec = specs[name]
+-        if getattr(spec, "uses_packed_sfa_main_cache", False):
++        if _is_dense_draft(spec):
++            if spec.head_size != spec.head_size_v or spec.page_size_bytes != spec.real_page_size_bytes:
++                raise ValueError("GLM-5.4 DFlash2 needs equal, unpadded K and V pages")
++            parts = (allocate(slot_bytes // 2), allocate(slot_bytes // 2))
++        elif getattr(spec, "uses_packed_sfa_main_cache", False):
+             parts = allocate(slot_bytes)
+         elif isinstance(spec, AscendSFAIndexerCacheSpec):

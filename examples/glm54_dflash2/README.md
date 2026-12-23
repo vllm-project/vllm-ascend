@@ -1,0 +1,54 @@
+# GLM-5.4 DFlash2 image integration (experimental)
+
+This example needs the GLM-5.4 model shipped in the [Ascend deployment image](../../docs/source/tutorials/models/GLM5.4.md).
+The public source tree currently lacks that target. Keep the image's vLLM and Ascend installation.
+The small patch is temporary until the four target files are available on main.
+It was checked against the ARM64 A5 manifest
+`sha256:2fc4bb1fffc36057961dd758e791707f57318d35b23b2270ee9b4c63d0f6180f`.
+NPU generation and performance are unverified.
+
+## Apply in a disposable container
+
+Mount this PR checkout at `/pr`. Use the editable image source directory and check that Python imports it.
+Run the patch once, before starting the engine or any workers.
+
+```bash
+set -e
+cd /vllm-workspace/vllm-ascend
+python -c 'import pathlib, vllm_ascend; assert pathlib.Path(vllm_ascend.__file__).resolve().parent == pathlib.Path.cwd() / "vllm_ascend"'
+git apply --check /pr/examples/glm54_dflash2/target.patch
+test ! -e vllm_ascend/models/glm54_dflash2.py
+cp /pr/vllm_ascend/models/glm54_dflash2.py vllm_ascend/models/
+git apply /pr/examples/glm54_dflash2/target.patch
+```
+
+The model still uses its original target, indexers, loop windows, quantization and gates.
+DFlash2 requests coda boundaries 82, 88, 94, 100 and 106. The first is the committed second
+cycle output. The last is the residual before the final RMSNorm. The draft owns separate
+dense K/V pages. No auxiliary request takes the original forward path.
+
+## Run the comparison
+
+Use the matched OPD-MXFP8 verifier and the complete Inferact GLM-5.4 DFlash2 draft.
+The candidate selector requires an unquantized LM head. Start with local eager execution,
+PP=PCP=DCP=1 and sufficient HBM. HiSparse and KV transfer are excluded.
+The example uses text prompts and compares greedy outputs, without testing multimodal generation.
+
+The target has 64 query heads. The draft has 96 query heads and 12 KV heads.
+TP1, TP2 and TP4 can partition both directly. For TP8 or TP16, prepare a **new** draft
+directory from the single-file BF16 checkpoint with separate K and V projections.
+Replication preserves each query head's KV assignment while increasing draft projection
+storage and cache use. TP8 expands 12 KV heads to 24 and TP16 expands them to 48.
+Use a fresh output directory. Leave the original checkpoint intact.
+
+```bash
+python /pr/examples/glm54_dflash2/prepare_draft.py /weights/dflash2 /work/dflash2-tp16 --tp 16
+python /pr/examples/offline_glm_loop_dflash2.py \
+    --target /weights/GLM-5.4-OPD-MXFP8 --draft /work/dflash2-tp16 --tp 16
+```
+
+The second command first starts a baseline engine in a separate process and checks for
+nonempty outputs. After it exits, the speculative run requests seven proposals per step
+and checks for nonzero draft and accepted token counts and exact greedy token equality.
+This is a smoke test. Verify the baseline independently against a reference model before
+interpreting parity as evidence of model accuracy.

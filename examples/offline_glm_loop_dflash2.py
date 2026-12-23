@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare two fresh eager engines with the same BF16 GLM Loop checkpoint.
+"""Compare two fresh eager engines with the same GLM-5.4 checkpoint.
 
-Run on an Ascend host with a vLLM build containing GLM Loop:
-python examples/offline_glm_loop_dflash2.py --target /path/to/bf16 --draft /path/to/dflash2 --tp 16
+Requires the experimental image with the integration in examples/glm54_dflash2.
+Choose TP to fit the checkpoint and the draft head counts.
 """
 
 import argparse
@@ -13,16 +13,16 @@ import tempfile
 from pathlib import Path
 
 
-def generate(target, draft, tp):
+def generate(args, draft):
     from vllm import LLM, SamplingParams
 
     spec = {"method": "dflash", "model": draft, "num_speculative_tokens": 7} if draft else None
     llm = LLM(
-        model=target,
+        model=args.target,
         dtype="bfloat16",
         enforce_eager=True,
         max_model_len=4096,
-        tensor_parallel_size=tp,
+        tensor_parallel_size=args.tp,
         disable_log_stats=False,
         speculative_config=spec,
     )
@@ -37,7 +37,10 @@ def generate(target, draft, tp):
             print(f"{name} = {count}")
             if count <= 0:
                 raise RuntimeError(f"No {name} recorded for DFlash2")
-    return [list(output.outputs[0].token_ids) for output in outputs]
+    sequences = [list(output.outputs[0].token_ids) for output in outputs]
+    if len(sequences) != 2 or not all(sequences):
+        raise RuntimeError("Expected two non-empty generations")
+    return sequences
 
 
 def main():
@@ -48,14 +51,14 @@ def main():
     parser.add_argument("--baseline-output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.baseline_output:
-        args.baseline_output.write_text(json.dumps(generate(args.target, None, args.tp)), encoding="utf-8")
+        args.baseline_output.write_text(json.dumps(generate(args, None)), encoding="utf-8")
         return
     # Release all device memory before loading the second engine.
     with tempfile.TemporaryDirectory() as directory:
         baseline = Path(directory) / "baseline.json"
         subprocess.run([sys.executable, __file__, *sys.argv[1:], "--baseline-output", str(baseline)], check=True)
         expected = json.loads(baseline.read_text(encoding="utf-8"))
-    if generate(args.target, args.draft, args.tp) != expected:
+    if generate(args, args.draft) != expected:
         raise RuntimeError("Greedy generated token IDs differ with DFlash2 enabled")
     print("GLM Loop greedy parity passed")
 

@@ -434,9 +434,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.k_cache = self.k_cache
 
         model_type = vllm_config.model_config.hf_config.model_type
-        glm_dsa = model_type in ("glm_moe_dsa", "glm_loop", "glm_loop_text")
-        self.is_rope_neox_style = not glm_dsa
-        self.use_torch_npu_lightning_indexer = glm_dsa or model_type == "kimi_k31"
+        self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
+        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
         # Match the builder's physical PCP setting even for replicated drafts.
         # Step metadata decides whether to gather or trim to the live cache rows.
