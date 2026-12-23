@@ -6,7 +6,7 @@ Tool calling lets the model select a client-defined function and return its argu
 
 ### Working Principle
 
-1. The client sends request parameters to `vllm serve`, including `--enable-auto-tool-choice` and the model-specific `--tool-call-parser`.
+1. The server is started with `vllm serve` and server-side flags including `--enable-auto-tool-choice` and the model-specific `--tool-call-parser`.
 2. When a chat completion request contains `tools`, the model may choose a tool and generate tool-call text.
 3. The configured parser converts the generated text into OpenAI-compatible `tool_calls` entries. The serving process parses tool calls; it does not execute the functions, and the client executes them.
 
@@ -87,9 +87,11 @@ Supported models and parsers:
 
 Parser availability depends on the vLLM version bundled with vLLM Ascend. For example, vLLM v0.22.1 does not register the `dots` parser used by [Dots3 Note](../../tutorials/models/Dots3-Note.md), and vLLM v0.23.0 does not register the `hy_v4` tool or reasoning parsers used by [Hy4-preview](../../tutorials/models/Hy4-preview.md) and the related Hy4 models. Use a vLLM build that provides the parser before passing these flags; vLLM v0.35.0 provides both `dots` and `hy_v4`.
 
-Gemma4 requires an absolute path to the Gemma4 tool chat template from vLLM. Run the template download inside the serving environment (for example, after entering the container, where the prebuilt image mounts the host user cache at `/root/.cache`), then pass the template to the command. The following example uses the `google/gemma-4-31B-it` checkpoint; substitute a local model path if you downloaded the weights, and see the [Gemma4 tutorial](../../tutorials/models/Gemma4.md) for the complete deployment command:
+Gemma4 requires an absolute path to the Gemma4 tool chat template from vLLM. Run the template download inside the serving environment (for example, after entering the container, where the prebuilt image mounts the host user cache at `/root/.cache`), then pass the template to the command. The following example uses the `google/gemma-4-31B-it` checkpoint and the four-NPU deployment settings from the [Gemma4 tutorial](../../tutorials/models/Gemma4.md); substitute a local model path if you downloaded the weights:
 
 ```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+
 curl -fsSL -o /root/.cache/tool_chat_template_gemma4.jinja \
   https://raw.githubusercontent.com/vllm-project/vllm/{{ vllm_version }}/examples/tool_chat_template_gemma4.jinja
 
@@ -98,7 +100,9 @@ vllm serve google/gemma-4-31B-it \
   --trust-remote-code \
   --enable-auto-tool-choice \
   --tool-call-parser gemma4 \
-  --chat-template /root/.cache/tool_chat_template_gemma4.jinja
+  --chat-template /root/.cache/tool_chat_template_gemma4.jinja \
+  --tensor-parallel-size 4 \
+  --max-model-len 32768
 ```
 
 ### Verifying the Feature

@@ -33,7 +33,7 @@ Both MXFP4 checkpoints contain a `quant_model_description.json` file and require
 
 ### 3.2 Tool Calling Chat Template
 
-Gemma4 tool calling requires the Gemma4 tool chat template from vLLM. Download it to an absolute path inside the serving environment so the launch commands work from any working directory, including wheel installations. Run the following command after entering the container in Section 4.1; the prebuilt image mounts the host user cache at `/root/.cache` as described in the [installation guide](../../getting_started/installation.md):
+Gemma4 tool calling requires the Gemma4 tool chat template from vLLM. Download it to an absolute path inside the serving environment so the launch commands work from any working directory, including wheel installations. Run the following command after entering the container in Section 4.1; the prebuilt image mounts the host user cache at `/root/.cache` as described in the [installation guide](../../getting_started/installation.md). For a native installation from Section 4.2, run the command as the user that starts the service and download the template to a writable path such as `${HOME}/.cache/tool_chat_template_gemma4.jinja`, then use that absolute path for `--chat-template` in the launch commands:
 
 ```shell
 curl -fsSL -o /root/.cache/tool_chat_template_gemma4.jinja \
