@@ -252,9 +252,9 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
 def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     """Validate the upstream EPLB switches that do not depend on ``additional_config``.
 
-    The settings under ``additional_config.eplb_config`` are validated and derived
-    in ``AscendConfig.derive_and_validate``. The upstream fixes that depend on the
-    EPLB mode run in ``_fix_upstream_eplb_config``, once the ``AscendConfig`` exists.
+    ``EplbConfig.__post_init__`` validates ``additional_config.eplb_config``.
+    Mode-dependent upstream fixes run in ``_fix_upstream_eplb_config`` once
+    ``AscendConfig`` has been constructed.
     """
     if not vllm_config.parallel_config.enable_eplb:
         return

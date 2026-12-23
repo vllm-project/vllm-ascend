@@ -1079,7 +1079,7 @@ class TestAscendConfig(TestBase):
                 test_vllm_config.additional_config = {
                     "enable_shared_expert_dp": enable_shared_expert_dp,
                     # Keep the explicitly assigned all2all_backend: without an
-                    # explicit flashcomm switch, derive_and_validate forces
+                    # explicit flashcomm switch, _configure_parallelism forces
                     # flashinfer_all2allv and would clobber the SP setup above.
                     "enable_flashcomm1": True,
                 }
@@ -2326,8 +2326,11 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    @patch.object(AscendConfig, "derive_and_validate")
-    def test_deepgemm_uses_mode_3_without_cann(self, _derive, _platform):
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_deepgemm_uses_mode_3_without_cann(self, _profile, _platform):
         for options in ({}, {"enable_fused_mc2": 0}, {"enable_fused_mc2": 3}):
             with self.subTest(options=options):
                 vc = VllmConfig(kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"))
@@ -2942,7 +2945,7 @@ class TestEngramSharedMemoryDefaults(TestBase):
         """dp_shared_memory requires cpu_offload=True (upstream constraint).
 
         When cpu_offload=False (e.g. ETP path with embedding_across_dp=True),
-        derive_and_validate must NOT auto-enable dp_shared_memory, otherwise
+        AscendConfig must not auto-enable dp_shared_memory, otherwise
         the upstream _validate_shared_memory raises ValueError.
         """
         topologies = (

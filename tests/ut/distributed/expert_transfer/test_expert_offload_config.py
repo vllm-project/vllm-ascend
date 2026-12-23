@@ -186,10 +186,12 @@ def test_pool_validation_keeps_native_routing_when_parameters_are_omitted(offloa
     validate_expert_offload_config(config, *make_configs())
 
 
-def test_pool_validation_runs_during_config_derivation():
-    _, vc, ac = make_pool_configs(protected=0)
+def test_pool_validation_runs_during_config_construction():
+    config, vc, _ = make_pool_configs(protected=0)
+    vc.parallel_config.enable_eplb = False
+    vc.compilation_config = None
     with pytest.raises(ValueError, match="protected_positions"):
-        AscendConfig.derive_and_validate(ac, vc)
+        AscendConfig(vllm_config=vc, expert_offload_config=config)
 
 
 @pytest.mark.parametrize(

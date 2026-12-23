@@ -1403,8 +1403,7 @@ class TestNPUPlatform(TestBase):
             vllm_config.additional_config,
             {"eplb_config": {"mode": "static", "unsupported_option": True}},
         )
-        # Forcing asynchronous EPLB is derived from the Ascend EPLB mode, so it
-        # belongs to AscendConfig.derive_and_validate and not to the platform checks.
+        # _fix_upstream_eplb_config selects async EPLB later, once the mode is known.
         self.assertFalse(vllm_config.parallel_config.eplb_config.use_async)
 
     def test_fix_upstream_eplb_config_follows_the_ascend_mode(self):

@@ -1115,12 +1115,9 @@ class AscendConfig:
                 f"(MegaMoE + shared-expert fusion); got {self.enable_fused_mc2}"
             )
 
-        if vllm_config is not None:
-            self.derive_and_validate(vllm_config)
+        if vllm_config is None:
+            return
 
-    # ---- derivations + cross-config downgrades/mutex ----
-    def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
-        """Apply runtime-dependent settings in order, before publishing the config."""
         from vllm_ascend.feature_validation import validate_batch_sharded_sampling, validate_mooncake_c8_kv_cache_quant
         from vllm_ascend.utils import is_hif8_c8_kv_quant
 
@@ -1158,7 +1155,6 @@ class AscendConfig:
             self.megamoe_shared_expert_fusion = False
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
-        return self
 
     def _configure_engram(self, vc: VllmConfig) -> None:
         # Upstream Engram can also run without a shared pool.
@@ -1461,9 +1457,8 @@ class AscendConfig:
         platforms. Where the operators currently differ, the stricter bound is
         applied and the per-platform actuals are documented inline.
         """
-        # Guard against early-init phases where model_config is still None
-        # (derive_and_validate may run before it is populated; other validators
-        # in it check for None as well). Dense models need no extra guard here:
+        # AscendConfig can be constructed before model_config is populated.
+        # Dense models need no extra guard here:
         # a non-MiniMax config without moe_intermediate_size is rejected below,
         # and the MiniMax family has no dense variants.
         model_config = vllm_config.model_config
@@ -2352,9 +2347,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "dump_config",
         "dump_config_path",
         *_RUNTIME_CONFIG_STRIP_KEYS,
-        # pure-derived fields (derive_and_validate computes them; user input would residualize)
-        # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
-        # and the model's sparse-attention support,not additional config.
+        # AscendConfig derives these fields during construction. For example,
+        # enable_sparse_li_c4 depends on attention_config.indexer_kv_dtype
+        # and the model's sparse-attention support.
         "enable_sparse_li_c4",
         "enable_sparse_sfa_turboquant",
         "enable_sp_by_pass",
