@@ -315,3 +315,22 @@ def test_memfabric_dual_role_validation_and_partial_failure():
         manager.get_transfer_engine("127.0.0.1")
     with pytest.raises(RuntimeError, match="has not been initialized"):
         _ = manager.unique_id
+
+
+def test_memfabric_dual_role_register_memory_logs_and_returns_error_code(caplog):
+    prefill_engine = MagicMock()
+    prefill_engine.register_memory.return_value = -2001
+    decode_engine = MagicMock()
+    decode_engine.register_memory.return_value = 0
+    backend = DualRoleMemfabricBackend(prefill_engine, decode_engine, 31001)
+
+    with caplog.at_level("ERROR"):
+        assert backend.register_memory(4096, 128) == -2001
+    assert "Prefill register_memory failed (ret=-2001)" in caplog.text
+
+    caplog.clear()
+    prefill_engine.register_memory.return_value = 0
+    decode_engine.register_memory.return_value = -2002
+    with caplog.at_level("ERROR"):
+        assert backend.register_memory(8192, 256) == -2002
+    assert "Decode register_memory failed (ret=-2002)" in caplog.text

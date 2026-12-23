@@ -94,8 +94,22 @@ class DualRoleMemfabricBackend(MemfabricBackend):
 
     def register_memory(self, ptr: int, size: int) -> int:
         r_prefill = self._engine.register_memory(ptr, size)
+        if r_prefill != 0:
+            logger.error(
+                "MemFabric DualRole Prefill register_memory failed (ret=%s) for ptr=%s, size=%s",
+                r_prefill,
+                ptr,
+                size,
+            )
         r_decode = self._decode_engine.register_memory(ptr, size)
-        return 0 if (r_prefill == 0 and r_decode == 0) else -1
+        if r_decode != 0:
+            logger.error(
+                "MemFabric DualRole Decode register_memory failed (ret=%s) for ptr=%s, size=%s",
+                r_decode,
+                ptr,
+                size,
+            )
+        return r_prefill if r_prefill != 0 else r_decode
 
     def batch_transfer_sync_read(
         self,
