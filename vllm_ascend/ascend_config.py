@@ -33,7 +33,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend.config_utils import config
+from vllm_ascend.config_utils import ConfigT, config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
@@ -47,16 +47,17 @@ _MEGA_MOE_SUPPORTED = None
 
 # InitVars are keyword-only so existing positional construction is unchanged.
 # SkipJsonSchema keeps constructor dependencies out of user-facing schemas.
-def _build_subconfig(config_type: type, options: Any, vllm_config: VllmConfig, **context: Any) -> Any:
+def _build_subconfig(config_type: type[ConfigT], options: Any, vllm_config: VllmConfig, **context: Any) -> ConfigT:
     """Bind InitVars on a fresh config, including for pre-parsed inputs."""
+    context["vllm_config"] = vllm_config
     if isinstance(options, config_type):
-        return dataclasses.replace(options, vllm_config=vllm_config, **context)
+        return dataclasses.replace(options, **context)
     if not isinstance(options, dict):
         raise ValueError(f"{config_type.__name__} requires a dictionary of options.")
-    for key in ("vllm_config", *context):
+    for key in context:
         if key in options:
             raise ValueError(f"{key} is a factory-only input and cannot be set in additional_config.")
-    return config_type(**options, vllm_config=vllm_config, **context)
+    return config_type(**options, **context)
 
 
 @config(config=ConfigDict(frozen=True, extra="forbid"))
@@ -67,11 +68,11 @@ class EngramOffloadConfig:
     through the native ConfigStore at ``store_url``.
     """
 
-    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     store_url: str
     world_size: int
     contribute: bool
     timeout_seconds: int = 1800
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
 
     def __post_init__(self, vllm_config: VllmConfig | None) -> None:
         endpoint = urlparse(self.store_url)
@@ -643,7 +644,6 @@ class SharedEngramConfig:
     """Shared Engram owner and per-rank receive capacity."""
 
     model_config = ConfigDict(extra="forbid")
-    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
     backend: Literal["a2", "a3", "a5"]
     endpoints: list[str]
     capacity: int = 65536
@@ -651,6 +651,7 @@ class SharedEngramConfig:
     listen_port: int | None = None
     local_comm_res: str | None = None
     timeout_seconds: int | None = None
+    vllm_config: dataclasses.InitVar[SkipJsonSchema[Any]] = dataclasses.field(default=None, kw_only=True)
 
     @model_validator(mode="before")
     @classmethod
