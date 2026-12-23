@@ -20,6 +20,7 @@ import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -429,11 +430,15 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # Dummy draft steps must not write KV through stale request block IDs.
         self.idx_mapping.fill_(-1)
 
-        # Capture the prefill routine (model forward + compute_logits +
-        # sample).
-        # For FULL graphs, the entire routine is recorded as one graph.
-        # For PIECEWISE, only the model's compiled regions are captured
-        # and the rest (compute_logits, gumbel_sample) runs eagerly.
+        # A prefill producer can keep a multi-step drafter but verify no drafts.
+        verification_width = (
+            self.num_speculative_steps
+            if vllm_version_is("0.35.0")
+            else self.vllm_config.num_spec_tokens_for_verification
+        )
+        # FULL replay cannot change the sampling branch captured here. Only
+        # omit it for a static zero budget, never for a transient draft-free batch.
+        prefill = partial(self._prefill, skip_sample=True) if verification_width == 0 else self._prefill
         assert self.prefill_cudagraph_manager is not None
         if self.prefill_cudagraph_manager.use_breakable_cg:
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
@@ -442,7 +447,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             build_attn_metadata_wrapper(),
         ):
             self.prefill_cudagraph_manager.capture(
-                self._prefill,
+                prefill,
                 self.model_state,
                 self.target_input_buffers,
                 self.block_tables,
@@ -453,12 +458,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             )
         self.on_prefill_end(self.max_num_reqs)
 
-        # A prefill producer can keep a multi-step drafter but verify no drafts.
-        verification_width = (
-            self.num_speculative_steps
-            if vllm_version_is("0.35.0")
-            else self.vllm_config.num_spec_tokens_for_verification
-        )
         if verification_width <= 1:
             return
 

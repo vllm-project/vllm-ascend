@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU contracts for Mooncake pull layout selection, without the NPU runtime."""
+"""CPU contracts for Mooncake transfer layout selection, without the NPU runtime."""
 
 import ast
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 SOURCE = Path(__file__).resolve().parents[6] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake"
@@ -263,3 +264,75 @@ def test_indexer_replication_uses_explicit_metadata(worker, local_replicas, remo
         1 if local_replicas > 1 else 2,
         1 if remote_replicas > 1 else 4,
     )
+
+
+@pytest.mark.parametrize("depth", [1, 3])
+def test_mamba_asymmetric_prefill_and_decode_blocks(worker, depth):
+    # Both engines configure MTP, but only D reserves verification scratch.
+    scheduler = load_class("base_scheduler.py", "MooncakeBaseConnectorScheduler", {"_get_transfer_block_ids"})
+    producer, consumer = scheduler(), scheduler()
+    p_spec = MambaSpec(num_speculative_blocks=0)
+    d_spec = MambaSpec(num_speculative_blocks=depth)
+    for endpoint, spec in ((producer, p_spec), (consumer, d_spec)):
+        endpoint.num_speculative_tokens = depth
+        endpoint.group_unique_specs = [[spec]]
+        endpoint.group_block_size = [16]
+
+    p_blocks = [17, 91]
+    d_blocks = [19, 87, *[16, 37, 29][:depth]]
+    p_table = producer._get_transfer_block_ids((p_blocks,), 32)
+    d_table = consumer._get_transfer_block_ids((d_blocks,), 32)
+    assert p_table == ([17, 91],)
+    assert d_table == ([19, 87],)
+
+    # Pull receives the trimmed P table but indexes the full D allocation.
+    worker.num_speculative_tokens = depth
+    pairs = worker._compute_group_block_ids(
+        "req",
+        [[0]],
+        1,
+        0,
+        16,
+        16,
+        d_blocks,
+        d_blocks,
+        p_table[0],
+        32,
+        32,
+        0,
+        1,
+        1,
+        d_spec,
+        0,
+        16,
+        local_dcp_size=1,
+    )
+    assert pairs == [(0, [87], [91])]
+
+    # Push receives two trimmed tables. Exercise the actual WRITE request builder.
+    push = load_class(
+        "push_worker.py",
+        "MooncakePushConnectorWorker",
+        {"_build_layer_transfer_request"},
+        {
+            "np": np,
+            "LayerTransferRequest": load_class("push_worker.py", "LayerTransferRequest", set(), {"field": field}),
+        },
+    )()
+    push._layer_indices = push.layer_name_to_spec_index = {"gdn": 0}
+    push.kv_cache_specs = [p_spec]
+    push.transfer_metadata = SimpleNamespace(group_indices=[0])
+    pp = SimpleNamespace(layer_name_to_index={"gdn": 0}, group_indices=[0])
+    state = SimpleNamespace(
+        metadata=SimpleNamespace(local_block_ids=p_table, num_prompt_tokens=32),
+        available_layers={"gdn": (32, None)},
+    )
+    destination = SimpleNamespace(
+        transfer_params=dict(num_computed_tokens=0, num_external_tokens=32, consumer_rank=(0, 0, 0), block_ids=d_table),
+        sent_tokens={},
+    )
+    request, _ = push._build_layer_transfer_request(
+        "req", state, destination, "gdn", SimpleNamespace(metadata_by_pp_rank=[pp])
+    )
+    assert request.local_block_ids.tolist() == [91]
+    assert request.remote_block_ids.tolist() == [87]

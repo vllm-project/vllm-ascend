@@ -955,6 +955,7 @@ def test_capture_multi_step_respects_target_verification(verification_width, sup
     speculator.kv_cache_config = object()
     speculator.pcp_manager = None
     speculator.num_speculative_steps = 3
+    speculator._prefill = MagicMock()
     speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=verification_width)
     speculator._eplb_source_is_padding = torch.zeros(8, dtype=torch.bool)
     with patch(
@@ -965,6 +966,10 @@ def test_capture_multi_step_respects_target_verification(verification_width, sup
     assert speculator._eplb_source_is_padding.all()
     assert speculator.idx_mapping.tolist() == [-1, -1]
     speculator.prefill_cudagraph_manager.capture.assert_called_once()
+    captured_prefill = speculator.prefill_cudagraph_manager.capture.call_args.args[0]
+    captured_prefill(2, 2, {}, {}, None, CUDAGraphMode.FULL)
+    speculator._prefill.assert_called_once()
+    assert speculator._prefill.call_args.kwargs.get("skip_sample", False) is (verification_width == 0)
     if verification_width == 0:
         speculator.decode_cudagraph_manager.capture.assert_not_called()
     else:
