@@ -154,7 +154,7 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     impl.multistream_dsv4_dsa_overlap = True
     impl.role = SimpleNamespace(is_index_source=False)
     hidden = torch.ones(1, 4)
-    q = torch.ones(1, 1, 4)
+    q = torch.ones(1, 64, 4)
     projected = (hidden, hidden) if path == "projected" else None
     swa = SimpleNamespace(num_actual_tokens=1, num_decodes=0, global_metadata=None, positions=None)
     metadata = SimpleNamespace(swa=swa, rope=lambda *_: (None, None))
@@ -168,7 +168,7 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     monkeypatch.setattr(impl, "_prepare_compressed_cache", effects.compress)
     monkeypatch.setattr(impl, "_write_swa_cache", effects.write)
 
-    attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"))
+    attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"), n_local_heads=64)
     if projected is not None:
         stream = Mock()
         monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
