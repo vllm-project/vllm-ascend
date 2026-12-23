@@ -3975,9 +3975,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         flash = metadata.external_flashmla
         rows = metadata.num_input_tokens
         query = flash.query
-        # PrologV3 dynamically quantizes activations. Preserve the checkpoint's
-        # static activation scales and offsets for the native prefill suffix.
         prolog_rows = rows
+        # The W8A8 PrologV3 path quantizes inputs per token. Keep static W8A8
+        # prefill on native projections to preserve the checkpoint's input scales and offsets.
         if metadata.num_prefills and self._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod:
             prolog_rows = metadata.num_decode_tokens
         if prolog_rows:
