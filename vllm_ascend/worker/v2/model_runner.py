@@ -591,7 +591,7 @@ class NPUModelRunner(GPUModelRunner):
                     self.vllm_config,
                     kv_cache_config,
                     self.input_buffers,
-                    balance_prefills=getattr(self.get_model(), "balance_pcp_prefills", False),
+                    capped_attention_split=getattr(self.get_model(), "pcp_capped_attention_split", None),
                 )
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)

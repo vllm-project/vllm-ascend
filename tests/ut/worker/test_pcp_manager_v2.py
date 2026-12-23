@@ -110,16 +110,20 @@ def _make_pcp_config(
     )
 
 
-@pytest.mark.parametrize("lengths", [[4108, 4108], [4108, 4096, 4111]])
-def test_pcp_balanced_prefill_layout(lengths):
-    manager = AscendPCPManager(16, 0, torch.device("cpu"))
-    manager._balance_prefills = True
+@pytest.mark.parametrize("pcp,lengths", [(16, [4108, 4108]), (16, [4108, 4096, 4111]), (2, [17, 17])])
+def test_pcp_balanced_prefill_layout(pcp, lengths):
+    manager = AscendPCPManager(pcp, 0, torch.device("cpu"))
+    manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
     counts = np.array(lengths, dtype=np.int32)
     prefills = np.ones(len(lengths), dtype=np.bool_)
     starts = np.cumsum([0, *lengths])
+    peak = manager.get_num_tokens_for_dispatch(counts, prefills)
     with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
         segments, sizes = manager._build_batch_layout(counts, np.zeros_like(counts), prefills, starts)
-    assert max(sizes) == manager.get_num_tokens_for_dispatch(counts, prefills)
+    assert max(sizes) == peak
+    if pcp == 2:
+        # [5, 5, 5, 2] per request. Each rank receives one short tail.
+        assert sizes == [17, 17]
     # Every token has exactly one KV writer and returns to its original position.
     gathered = manager._padded_gather_idx
     expected = torch.arange(sum(lengths))
@@ -127,16 +131,9 @@ def test_pcp_balanced_prefill_layout(lengths):
     torch.testing.assert_close(gathered[manager._hidden_restore_idx], expected)
 
     # Count visible keys per query for a fresh prefill with index_topk=2048.
-    work = []
-    for rows in segments:
-        assert len(rows) == 2 * len(lengths)
-        work.append(
-            sum(
-                min(pos - starts[row.global_batch_req_idx] + 1, 2048)
-                for row in rows
-                for pos in range(row.global_batch_slice.start, row.global_batch_slice.stop)
-            )
-        )
+    visible = np.minimum(np.arange(sum(lengths)) - np.repeat(starts[:-1], counts) + 1, 2048)
+    assert all(len(rows) == 2 * len(lengths) for rows in segments)
+    work = [sum(visible[row.global_batch_slice].sum() for row in rows) for rows in segments]
     assert max(work) < 1.05 * np.mean(work)
 
 
@@ -146,10 +143,11 @@ def test_pcp_balanced_prefill_layout(lengths):
 )
 def test_pcp_balanced_prefill_fallback(lengths, prefills, dcp):
     manager = AscendPCPManager(16, 0, torch.device("cpu"), dcp_world_size=dcp)
-    args = np.array(lengths), np.array(prefills)
-    expected = [list(manager._iter_rank_chunks(rank, *args)) for rank in range(16)]
-    manager._balance_prefills = True
-    assert [list(manager._iter_rank_chunks(rank, *args)) for rank in range(16)] == expected
+    args = np.array(lengths), np.zeros(len(lengths), dtype=np.int32), np.array(prefills), np.cumsum([0, *lengths])
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        expected = manager._build_batch_layout(*args)
+        manager.set_runner_state(MagicMock(), KVCacheConfig(0, [], []), MagicMock(), capped_attention_split=2048)
+        assert manager._build_batch_layout(*args) == expected
 
 
 def _partition_batch(manager, batch, *, batch_desc=None):
