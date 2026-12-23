@@ -1467,7 +1467,7 @@ def _resolve_union_config(
     for index, name in enumerate(layer_names):
         member = context.get(name)
         cache = getattr(member, "kv_cache", None)
-        if not _qsa_cache_is_bound(cache) or not cache:
+        if cache is None or not _qsa_cache_is_bound(cache) or not cache:
             return None
         if index and _compact_qsa_width(member) - 3 != candidate_slots:
             return None
