@@ -933,6 +933,9 @@ class AscendConfig:
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
+    # Resolved from additional_config.gdn_prefill_backend (None defers to
+    # VLLM_ASCEND_GDN_PREFILL_BACKEND, which defaults to 'fla').
+    gdn_prefill_backend: str | None = None
     enable_shared_expert_dp: bool = False
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
@@ -2293,17 +2296,40 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # CUDA-only values (flashinfer/cutedsl for GDN, flashkda for KDA) have no
     # kernel on Ascend. Strip the keys here so extra="forbid" does not reject
     # them as typos, and warn only when the user requested an unsupported value.
+    # Keep KDA prefill backend validation strictly unchanged.
     _TRITON_COMPATIBLE_VALUES = ("auto", "triton")
-    for _prefill_key in ("gdn_prefill_backend", "kda_prefill_backend"):
-        _prefill_value = additional_config.get(_prefill_key)
-        if _prefill_value is not None and str(_prefill_value).strip().lower() not in _TRITON_COMPATIBLE_VALUES:
+    _kda_value = additional_config.get("kda_prefill_backend")
+    if _kda_value is not None and str(_kda_value).strip().lower() not in _TRITON_COMPATIBLE_VALUES:
+        logger.warning_once(
+            "Ascend does not support %s=%r; only the 'triton' value is "
+            "available on Ascend for GDN/KDA prefill (FLA kernels run via "
+            "triton-ascend). The option is ignored.",
+            "kda_prefill_backend",
+            _kda_value,
+        )
+    # Preserve backward compatibility for additional_config.gdn_prefill_backend:
+    # existing values ('auto', 'triton', 'fla') stay on the default upstream
+    # FLA path. FlashQLA requires explicit opt-in ('flashqla' or 'flashqla_auto')
+    # or setting VLLM_ASCEND_GDN_PREFILL_BACKEND explicitly.
+    _GDN_COMPATIBLE_VALUES = ("auto", "triton", "fla", "flashqla", "flashqla_auto")
+    _raw_gdn_prefill_backend = additional_config.get("gdn_prefill_backend")
+    resolved_gdn_prefill_backend: str | None = None
+    if _raw_gdn_prefill_backend is not None:
+        _norm_gdn = str(_raw_gdn_prefill_backend).strip().lower()
+        if _norm_gdn in ("auto", "triton", "fla"):
+            resolved_gdn_prefill_backend = "fla"
+        elif _norm_gdn == "flashqla_auto":
+            resolved_gdn_prefill_backend = "flashqla_auto"
+        elif _norm_gdn == "flashqla":
+            resolved_gdn_prefill_backend = "flashqla"
+        else:
             logger.warning_once(
-                "Ascend does not support %s=%r; only the 'triton' value is "
-                "available on Ascend for GDN/KDA prefill (FLA kernels run via "
-                "triton-ascend). The option is ignored.",
-                _prefill_key,
-                _prefill_value,
+                "Ascend does not support gdn_prefill_backend=%r; supported "
+                "values are 'auto', 'triton', 'fla', 'flashqla', and "
+                "'flashqla_auto'. Falling back to 'fla'.",
+                _raw_gdn_prefill_backend,
             )
+            resolved_gdn_prefill_backend = "fla"
 
     refresh = validate_additional_config_bool(additional_config.get("refresh", False), "additional_config.refresh")
     raw_rl_config = additional_config.get("rl_config", {})
@@ -2420,6 +2446,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         eplb_config=eplb_config,
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
+        gdn_prefill_backend=resolved_gdn_prefill_backend,
         runtime_config_path=runtime_boot.path,
         runtime_config_hot_reload=runtime_boot.hot_reload,
         runtime_config=runtime_boot.runtime_config,
