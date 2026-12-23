@@ -36,21 +36,29 @@ GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 
 # --- Tier-3 (DRAM + SSD) supplement ----------------------------------------
 # PR #24542's tier-3 pattern, moved onto the two-node PD mooncake pool: the
-# pool keeps the same two-node deployment, engines and oracles, adds
+# pool keeps the same two-node deployment, engines and oracles, and adds
 # mooncake's SSD offload storage tier (mooncake.json ``enable_ssd_offload`` /
 # ``ssd_offload_path`` / ``enable_ssd_prefetch``, master
 # ``--enable_offload=true`` through ``master_extra_args`` - without the
-# master flag every worker's disk-segment mount fails with UNABLE_OFFLOAD),
-# and the hit sequence decodes GLM53_PD_SSD_PRESSURE_PROMPTS distinct 130K
-# cold prompts between R1 and R2. The DRAM segment is sized from the hit-phase
+# master flag every worker's disk-segment mount fails with UNABLE_OFFLOAD).
+# The hit sequence decodes GLM53_PD_SSD_PRESSURE_PROMPTS distinct 130K cold
+# prompts between R1 and R2. The DRAM segment is sized from the hit-phase
 # working set so that R1 plus the pressure prompts cross the master's
 # eviction_high_watermark_ratio (0.9, the harness default) during the last
 # pressure prompt: the shared prefix - the LRU victim set - spills to the SSD
 # tier, and R2/R3 keep the full expected hit count only when the storage tier
-# serves the spilled pages back. A broken tier therefore fails the hit gate
-# instead of passing silently.
+# serves the spilled pages back.
 #
-# Planning payload of one 130K prompt per contributing rank: the A2
+# Pool topology: the SSD case attaches the pool store on the prefill node
+# only and the decode node keeps the P->D push connector alone. A store on
+# the decode node would neither look up nor write (``kv_consumer`` with the
+# lookup disabled), so the pool holds exactly the prefill ranks' segments and
+# the per-rank sizing below describes the whole pool. It also leaves the
+# decode node without the ``kv_consumer`` role that needs HDK 26.1.0 or later
+# on non-A5 devices (#25842), which is why the DRAM-only case is not
+# scheduled on A3 (#26417) while this one can be.
+#
+# Planning payload of one 130K prompt per prefill rank: the A2
 # GLM-5.3-Flash anchor measured ~600MB/rank for a 16K prompt (TP8); 130K
 # scales that ~8x while the PD prefill shards across 16 ranks instead of 8,
 # landing at ~2.4GB/rank as the planning constant. It is env-overridable and
@@ -260,24 +268,24 @@ def _store_connector(role: str) -> dict[str, Any]:
     }
 
 
-def _transfer_config(role: str, kv_port: str) -> str:
-    """Keep the P->D layerwise push connector plus the mooncake pool store."""
+def _transfer_config(role: str, kv_port: str, *, pool_store: bool = True) -> str:
+    """P->D layerwise push connector, plus the mooncake pool store unless ``pool_store`` is off."""
+    connectors: list[dict[str, Any]] = [
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": role,
+            "kv_port": kv_port,
+            "kv_connector_extra_config": {"use_layerwise": True},
+        }
+    ]
+    if pool_store:
+        connectors.append(_store_connector(role))
     return json.dumps(
         {
             "kv_connector": "MultiConnector",
             "kv_role": role,
             "engine_id": "0" if role == "kv_producer" else "1",
-            "kv_connector_extra_config": {
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_role": role,
-                        "kv_port": kv_port,
-                        "kv_connector_extra_config": {"use_layerwise": True},
-                    },
-                    _store_connector(role),
-                ]
-            },
+            "kv_connector_extra_config": {"connectors": connectors},
         }
     )
 
@@ -382,7 +390,9 @@ def _config_mapping(tier_ssd: bool = False) -> dict[str, Any]:
                 "server_cmd_template": [
                     *GLM53_DECODE_ARGS,
                     "--kv-transfer-config",
-                    _transfer_config("kv_consumer", "26580"),
+                    # The tier-3 case pools on the prefill node only; see the
+                    # pool topology note next to the tier-3 constants.
+                    _transfer_config("kv_consumer", "26580", pool_store=not tier_ssd),
                 ],
             },
         ],
@@ -438,14 +448,17 @@ def test_glm53_flash_pd_mooncake_128k() -> None:
 def test_glm53_flash_pd_mooncake_128k_ssd() -> None:
     """The PD mooncake case on the three-level HBM -> DRAM(segment) -> SSD pool.
 
-    Same engines, topology and oracles as ``test_glm53_flash_pd_mooncake_128k``;
-    the pool adds mooncake's SSD offload storage tier (segment sized from the
-    hit-phase working set, ``--enable_offload`` master, SSD -> DRAM prefetch),
-    and the hit sequence decodes two distinct 130K pressure prompts between R1
-    and R2 so R2/R3 only keep the full expected hit count when the storage
-    tier serves the spilled pages back. The runner must provide a Mooncake
-    build with SSD support (>= 0.3.11 plus kvcache-ai/Mooncake#4272 prefetch;
-    older images skip cleanly) and space on the offload root.
+    Same engines, oracles and pool placement as ``test_glm53_flash_pd_mooncake_128k``
+    on the prefill node; the pool adds mooncake's SSD offload storage tier
+    (segment sized from the hit-phase working set, ``--enable_offload`` master,
+    SSD -> DRAM prefetch), and the hit sequence decodes two distinct 130K
+    pressure prompts between R1 and R2 so R2/R3 only keep the full expected hit
+    count when the storage tier serves the spilled pages back. The decode node
+    carries the P->D transfer connector only: the pool lives on the prefill
+    node, where every watched hit, save and perf number is produced. The runner
+    must provide a Mooncake build with SSD support (>= 0.3.11 plus
+    kvcache-ai/Mooncake#4272 prefetch; older images skip cleanly) and space on
+    the offload root.
     """
     config = ExternalDPConfigLoader.from_mapping(_config_mapping(tier_ssd=True))
     case = PoolABCase(
