@@ -8,6 +8,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
@@ -88,7 +89,7 @@ def _store_c8_kv_rows(
             if EVEN_DIM:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride).to(tl.float32)
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
-                k_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(k_val, k_sc))
+                k_q = round_c8_symmetric(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(key_codes + kc_dst + dim, k_q)
                 tl.store(
@@ -103,7 +104,7 @@ def _store_c8_kv_rows(
             else:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride, dmask, other=0).to(tl.float32)
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
-                k_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(k_val, k_sc))
+                k_q = round_c8_symmetric(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(key_codes + kc_dst + dim, k_q, dmask)
                 tl.store(

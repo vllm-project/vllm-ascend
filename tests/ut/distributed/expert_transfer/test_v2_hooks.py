@@ -86,7 +86,6 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "logger": Mock(),
             "CUDAGraphMode": SimpleNamespace(NONE=0),
             "AttentionBackendEnum": SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object()),
-            "C8KVBlockZeroer": type("C8KVBlockZeroer", (), {}),
             "AscendInputBuffers": type("AscendInputBuffers", (), {}),
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             "IntermediateTensors": type("IntermediateTensors", (), {}),
@@ -97,7 +96,8 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             # D2H runner hooks: stubs so the isolated module resolves the import.
             "d2h_retire": lambda runner, ids=None: 0,
             "d2h_record_source_ready": lambda runner: False,
-            "should_skip_allreduce_across_dp_group": lambda _vc, *, includes_draft_vote: False,
+            "requires_collective_draft_step": lambda _: False,
+            "_should_skip_dp_metadata_sync": lambda *_: False,
             "nullcontext": nullcontext,
             "lmhead_tp_enable": lambda: False,
             "is_pd_decode_recompute_scheduler_enabled": lambda _vc: False,

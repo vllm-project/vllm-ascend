@@ -1223,6 +1223,12 @@ class FlashModelState(AscendModelState):
         self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
         self._graph_decode = False
         self._graph_hashes = None
+        layers = vllm_config.compilation_config.static_forward_context
+        self._flashmla_request_slots = (
+            torch.full((vllm_config.scheduler_config.max_num_seqs,), -1, dtype=torch.int32, device=device)
+            if any(getattr(layer, "flashmla_cache", None) is not None for layer in layers.values())
+            else None
+        )
         if model.token_lookback_depth and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs():
             state = self._flash_model.engram_hash
             capacity = min(
@@ -1256,6 +1262,9 @@ class FlashModelState(AscendModelState):
             if layer is not None and hasattr(layer, "decode_index_pages"):
                 layer.decode_index_pages = None
                 layer.decode_index_scales = None
+        slots = getattr(self, "_flashmla_request_slots", None)
+        self._pool_refresh = torch.zeros_like(slots) if slots is not None else None
+        self._pool_requests = set()
         shared: dict[tuple, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for layer in group_layers:
             geometry_fn = getattr(layer, "decode_index_cache_geometry", None)
@@ -1276,6 +1285,11 @@ class FlashModelState(AscendModelState):
                     torch.ones(shape, dtype=scales_dtype, device=cache.device) if scales_dtype is not None else None,
                 )
             layer.decode_index_pages, layer.decode_index_scales = shared[key]
+            if scales_dtype is None:
+                if self._pool_refresh is None:
+                    capacity = self.vllm_config.scheduler_config.max_num_seqs
+                    self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
+                layer.pool_refresh = self._pool_refresh
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Use the common runner's global device-length policy for DFly."""
@@ -1283,6 +1297,21 @@ class FlashModelState(AscendModelState):
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
+        # A PD consumer can enter graph replay without an eager page refresh.
+        # Track request identity across slot reordering, and reseed after a gap.
+        refresh = getattr(self, "_pool_refresh", None)
+        previous_requests = getattr(self, "_pool_requests", ())
+        if refresh is not None:
+            if not self._graph_decode or input_batch.is_dummy:
+                self._pool_requests = set()
+                refresh.zero_()
+            else:
+                ids = input_batch.req_ids[: input_batch.num_reqs]
+                flags = [int(req not in self._pool_requests) for req in ids]
+                self._pool_requests = set(ids)
+                refresh.zero_()
+                if any(flags):
+                    refresh[: len(flags)].copy_(torch.tensor(flags, dtype=torch.int32, device="cpu"))
         if (
             self._decode_optimizations
             and self._graph_decode
@@ -1290,8 +1319,22 @@ class FlashModelState(AscendModelState):
             and not kwargs.get("for_capture", False)
         ):
             with flash_metadata_batch():
-                return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
-        return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+                metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        else:
+            metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        slots = getattr(self, "_flashmla_request_slots", None)
+        if slots is not None:
+            from .flashmla import prepare_request_slots
+
+            prepare_request_slots(
+                metadata,
+                input_batch,
+                slots,
+                sync_lengths=not self._graph_decode and not input_batch.is_dummy,
+                seeded_requests=previous_requests,
+                seed_flags=refresh,
+            )
+        return metadata
 
     def prepare_engram_dummy_inputs(self, num_reqs, num_tokens):
         if self._graph_hashes is None:
@@ -1427,6 +1470,28 @@ class FlashModelState(AscendModelState):
     def _prepare_engram_rows(self, hashes, rows, *, use_uva, packed_hashes=None):
         embeddings = self._engram_embeddings
         if use_uva and rows:
+            if (
+                len(embeddings) == NUM_LAYERS
+                and all(
+                    getattr(e, "int8", False)
+                    and getattr(e, "scale_group", None) == 16
+                    and e.tp_size == 1
+                    and e.head_start == e.vocab_start == 0
+                    and e.head_end == hashes.shape[2]
+                    and isinstance(e._host_buffers.get("weight"), (HostUvaBuffer, SharedUvaBuffer))
+                    and isinstance(e._host_buffers.get("scale"), (HostUvaBuffer, SharedUvaBuffer))
+                    for e in embeddings
+                )
+                and try_gather_decode_engram_rows(
+                    hashes,
+                    tuple(e._host_buffers["weight"].ptrs for e in embeddings),
+                    tuple(e.vocab_end for e in embeddings),
+                    rows,
+                    scale_ptrs=tuple(e._host_buffers["scale"].ptrs for e in embeddings),
+                )
+            ):
+                logger.info_once("HYV4 Decode uses fused four-layer INT8 Engram UVA lookup")
+                return
             if (
                 len(embeddings) == NUM_LAYERS
                 and all(

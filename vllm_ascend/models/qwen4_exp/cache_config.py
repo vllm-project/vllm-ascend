@@ -396,6 +396,7 @@ def build_qwen4_kv_cache_layout(
     }
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
+    missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
         is_draft = getattr(group, "is_eagle_group", False)
         manager_config = getattr(group, "manager_config", None)
@@ -406,7 +407,14 @@ def build_qwen4_kv_cache_layout(
             from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
             is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
-        for layer_name, spec in get_group_layer_layouts(group).items():
+        group_spec = getattr(group, "kv_cache_spec", None)
+        missing = (
+            set(group.layer_names) - group_spec.kv_cache_specs.keys()
+            if isinstance(group_spec, UniformTypeKVCacheSpecs)
+            else set()
+        )
+        missing_member_specs.extend(sorted(missing))
+        for layer_name, spec in get_group_layer_layouts(group, excluded_layers=missing).items():
             owner_group_ids[layer_name] = group_id
             if is_dflash_window and type(spec) is AttentionSpec:
                 role: str | None = HIDDEN
@@ -419,15 +427,17 @@ def build_qwen4_kv_cache_layout(
 
     if not role_members[QSA_RAW]:
         return None
+    if missing_member_specs:
+        raise ValueError(f"Qwen4 QSA hybrid cache layout has group members without cache specs: {missing_member_specs}")
     # PLE belongs to only the pipeline stage that owns the PLE layer, so it is
     # optional in a per-stage layout.  When present it still receives its
     # private allocation and owner mapping below.
     required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN)
     owner_roles = (*required, PLE)
-    missing = [role for role in required if not role_members[role]]
-    if missing or unknown:
+    missing_roles = [role for role in required if not role_members[role]]
+    if missing_roles or unknown:
         details = [(name, type(spec).__name__) for name, spec in unknown]
-        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing}, unsupported={details}")
+        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing_roles}, unsupported={details}")
 
     qsa_by_role: dict[str, dict[str, tuple[str, KVCacheSpec]]] = {}
     for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):

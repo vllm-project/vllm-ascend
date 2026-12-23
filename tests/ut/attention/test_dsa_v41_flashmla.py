@@ -3,6 +3,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
@@ -125,9 +126,10 @@ def test_native_draft_decode_write_uses_published_rows(published):
 
 
 @pytest.mark.parametrize(
-    ("has_weights", "prefills", "eligible"), [(True, 0, True), (True, 1, False), (False, 0, False)]
+    ("has_weights", "prefills", "use_pcp", "eligible"),
+    [(True, 0, False, True), (True, 1, False, False), (False, 0, False, False), (True, 0, True, False)],
 )
-def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weights, prefills, eligible):
+def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weights, prefills, use_pcp, eligible):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     swa = SimpleNamespace(num_actual_tokens=7, num_actual_reqs=1, num_reqs=1, num_decodes=1, num_prefills=prefills)
     monkeypatch.setattr(impl, "_get_layer_metadata", lambda _: SimpleNamespace(swa=swa))
@@ -139,7 +141,7 @@ def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weigh
     decoder = object.__new__(model.DeepseekV41DecoderLayer)
     torch.nn.Module.__init__(decoder)
     decoder.use_sequence_parallel = False
-    decoder.prefill_context_parallel_size = 1
+    decoder.use_pcp = use_pcp
     decoder.self_attn = attn
 
     x = torch.empty(7, 4, dtype=torch.bfloat16)
@@ -209,7 +211,11 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     monkeypatch, backend, pcp, dcp, role, impl_cls, swa_bytes, long_bytes
 ):
     from vllm.config import KVTransferConfig
-    from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+
+    if TYPE_CHECKING or not utils.vllm_version_is("0.35.0"):
+        from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
+    else:
+        from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 
     from vllm_ascend.models.layer.attention import layer as dsa_layer
     from vllm_ascend.ops import dsa

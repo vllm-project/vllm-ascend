@@ -10,8 +10,8 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Ful
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
-    AscendMLAAttentionSpec,
 )
 
 
@@ -62,10 +62,6 @@ def format_indexer_kpool_slot_mapping(
 class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
     """Independently allocated compressed-K cache for the GLM-Next indexer."""
 
-    # Auxiliary caches use the GLM-specific small-page class instead of the
-    # generic attention/Mamba page-size class.
-    align_kv_cache_with_mamba = False
-
     def __init__(
         self,
         *,
@@ -102,9 +98,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         spec = self.get_kv_cache_spec(vllm_config)
         return FullAttentionManager.layer_config(spec)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
         del vllm_config
-        return AscendMLAAttentionSpec(
+        return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
@@ -129,8 +125,6 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
 
 class Glm5NextTailCache(nn.Module, AttentionLayerBase):
     """Fixed per-request FP32 ring containing raw keys and gate scores."""
-
-    align_kv_cache_with_mamba = False
 
     def __init__(
         self,
