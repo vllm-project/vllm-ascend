@@ -255,6 +255,34 @@ def test_compact_c8_keeps_request_tables_order_and_graph_buffers(batch, queries,
     assert torch.isnan(storage[-1].cpu()).all()
 
 
+@torch.inference_mode()
+def test_c8_masked_rows_at_storage_start():
+    # Keep the cache at offset zero in a large allocation. A negative row
+    # offset can otherwise land inside an earlier, mapped allocation.
+    storage = torch.zeros(20 * 1024 * 1024, dtype=torch.uint8, device="npu")
+    cache = storage[: 8192 * 1000].view(8192, 1000)
+    cache[0, 512:640].view(torch.bfloat16).fill_(1)
+    table = torch.zeros(4, dtype=torch.int32, device="npu")
+    positions = torch.full((1, 8), -1, dtype=torch.int32, device="npu")
+    output = gather_c8_rows(cache, table, 64, positions)
+    assert torch.count_nonzero(output.cpu()) == 0
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        gather_c8_rows(cache, table, 64, positions, output=output)
+    for position in (0, -1):
+        with torch.npu.stream(stream):
+            positions[0, 0] = position
+            graph.replay()
+        stream.synchronize()
+        expected = torch.zeros(output.shape, dtype=torch.float32, device="cpu")
+        if position == 0:
+            expected[0, 0, 512:] = 1
+        assert torch.equal(output.cpu(), expected)
+
+
 @pytest.mark.parametrize("batch,candidates", [(8, 512), (32, 512), (2, 8192)])
 @torch.inference_mode()
 def test_compact_c8_graph_replay_reads_changed_pages_and_masks(batch, candidates):
