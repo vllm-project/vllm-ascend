@@ -95,7 +95,15 @@ else:
 _CUSTOM_OP_REGISTERED = False
 # TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
 # Remove once all models finish breakable-graph migration.
-_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset({"Glm5NextForConditionalGeneration"})
+_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
+    {
+        "Glm5NextForConditionalGeneration",
+        "DeepseekV4ForCausalLM",
+        "DeepseekV4ForConditionalGeneration",
+        "DeepSeekV4MTPModel",
+        "DeepseekV41ForCausalLM",
+    }
+)
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForCausalLM",
@@ -897,6 +905,9 @@ class NPUPlatform(Platform):
         if vllm_config.model_config is None:
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
+
+        if not vllm_version_is("0.35.0") and vllm_config.cache_config.kv_cache_host_pinned:
+            raise ValueError("kv_cache_host_pinned is not supported on Ascend.")
 
         _validate_model_config(vllm_config.model_config)
         _validate_speculative_watermarking(vllm_config)
@@ -1916,8 +1927,6 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
-                "vllm::dsa_forward",
-                "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::qwen_gdn_attention_core_norm_with_output",
