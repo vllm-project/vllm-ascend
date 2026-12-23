@@ -248,7 +248,10 @@ class TestMistral4(PytestBase):
         prepare_mistral4_config(SimpleNamespace(model_config=SimpleNamespace(hf_config=config)))
         # This is the rope type DeepseekV2Attention selects for Mistral 4.
         config.rope_parameters["rope_type"] = "deepseek_llama_scaling"
-        with set_current_vllm_config(VllmConfig()):
+        with (
+            set_current_vllm_config(VllmConfig()),
+            patch("vllm_ascend.ops.rotary_embedding.NPUPlatform.device_type", "cpu"),
+        ):
             vllm_rope = get_rope(
                 config.qk_rope_head_dim,
                 max_position=config.max_position_embeddings,
