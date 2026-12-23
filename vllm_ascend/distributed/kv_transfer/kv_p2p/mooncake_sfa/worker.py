@@ -64,6 +64,9 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         remote_metadata: MooncakeTransferMetadataGroups,
         requests: dict[str, ReqMeta],
         selection_index_offset: int = 0,
+        *,
+        remote_tp_rank_groups: dict[int, dict[tuple[int, int], list[list[int]]]] | None = None,
+        remote_layer_index_pairs: dict[int, list[tuple[int, int]]] | None = None,
     ) -> tuple[dict[Future[None], tuple[int, int, int, set[str]]], Exception | None]:
         """Submit SFA buckets with request context retained by each task.
 
@@ -84,8 +87,13 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
             # A queued task can outlive this queue item. Retain its own request
             # mapping instead of borrowing mutable state from the receive loop.
             run_bucket = partial(self._execute_tp_transfer_bucket, requests=dict(requests))
-            tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
-            layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
+            if remote_tp_rank_groups is not None and remote_layer_index_pairs is not None:
+                tp_rank_groups_by_pp_rank = remote_tp_rank_groups
+                layer_pairs_by_pp_rank = remote_layer_index_pairs
+            else:
+                with self.remote_metadata_lock:
+                    tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
+                    layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
             for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
                 pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
                 transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
