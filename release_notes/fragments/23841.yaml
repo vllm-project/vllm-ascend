@@ -1,20 +1,5 @@
 pr: 23841
 entries:
   - category: config
-    text: >-
-      Step-5-Preview now selects BLNHC automatically so compatible attention
-      layers can share one KV cache allocation. If you previously forced
-      another layout, unset `VLLM_KV_CACHE_LAYOUT` or set it to `BLNHC` on
-      all nodes before starting the engine.
+    text: Step 5 Preview now uses the BLNHC KV cache layout.
     model: Step-5-Preview
-  - category: feature
-    text: >-
-      Step-5-Preview on Ascend 950 can now use FlashAttention 3 (FA3) with
-      pipeline parallelism and MTP, allowing compatible layers to share KV
-      cache storage during Prefill.
-    model: Step-5-Preview
-  - category: feature
-    text: >-
-      With `VLLM_KV_CACHE_LAYOUT=BLNHC`, compatible GQA and CANN FlashAttn
-      layers can share a KV cache pool on Ascend 950. Their default layout
-      remains unchanged.
