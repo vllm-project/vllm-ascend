@@ -61,7 +61,7 @@ diff --git a/vllm_ascend/models/glm54/model.py b/vllm_ascend/models/glm54/model.
              hidden_states = self.norm(hidden_states) if residual is None else self.norm(hidden_states, residual)[0]
 -            return self._finish_region(hidden_states, None, num_tokens)
 +            output = self._finish_region(hidden_states, None, num_tokens)
-+            return (output, capture.states) if capture is not None else output
++            return capture.finish(output) if capture is not None else output
          finally:
              for impl in implementations:
 diff --git a/vllm_ascend/models/glm54/multimodal.py b/vllm_ascend/models/glm54/multimodal.py
@@ -108,7 +108,8 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 +    return type(spec) in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
 +
 +
- def glm54_cache_groups(config, specs):
+-def glm54_cache_groups(config, specs):
++def glm54_cache_groups(config, specs, layer_configs=None):
      if config.scheduler_config.disable_hybrid_kv_cache_manager:
          raise ValueError("GLM-5.4 requires the hybrid KV cache manager")
 -    main = sorted(
@@ -136,10 +137,14 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 +    if not main or not window or len(main) + len(indexers) + len(window) + draft_count != len(specs):
          raise ValueError("Unexpected GLM-5.4 cache roles")
      if len({spec.block_size for spec in specs.values()}) != 1:
-@@ -87,4 +110,5 @@
+@@ -87,4 +110,9 @@
          windows[specs[name].sliding_window].append(name)
      names = [main + indexers, *(windows[size] for size in sorted(windows))]
-+    names.extend(drafts.values())
++    if drafts:
++        from vllm_ascend.models.glm54_spec_decode import split_draft_groups
++
++        for draft_names in drafts.values():
++            names.extend(split_draft_groups(draft_names, layer_configs))
      groups = []
      for group_names in names:
 @@ -101,4 +125,7 @@
@@ -161,3 +166,24 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 +        elif getattr(spec, "uses_packed_sfa_main_cache", False):
              parts = allocate(slot_bytes)
          elif isinstance(spec, AscendSFAIndexerCacheSpec):
+diff --git a/vllm_ascend/patch/platform/patch_speculative_config.py b/vllm_ascend/patch/platform/patch_speculative_config.py
+--- a/vllm_ascend/patch/platform/patch_speculative_config.py
++++ b/vllm_ascend/patch/platform/patch_speculative_config.py
+@@ -218,4 +218,9 @@
+         return
+     source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
++    # The pinned Speculators converter drops top-level feature selection.
++    target = getattr(self, "target_model_config", None)
++    if getattr(getattr(target, "hf_text_config", None), "model_type", None) == "glm_loop_text":
++        if source.get("aux_hidden_state") is not None:
++            config.aux_hidden_state = source["aux_hidden_state"]
+     if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
+         return
+diff --git a/vllm_ascend/core/kv_cache_config_builder.py b/vllm_ascend/core/kv_cache_config_builder.py
+--- a/vllm_ascend/core/kv_cache_config_builder.py
++++ b/vllm_ascend/core/kv_cache_config_builder.py
+@@ -212,3 +212,3 @@
+         if is_glm54_model(vllm_config):
+-            groups = glm54_cache_groups(vllm_config, specs)
++            groups = glm54_cache_groups(vllm_config, specs, layer_configs=configs)
+         elif is_step5_kv_cache_spec(specs):

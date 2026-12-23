@@ -2,7 +2,7 @@
 
 This example needs the GLM-5.4 model shipped in the [Ascend deployment image](../../docs/source/tutorials/models/GLM5.4.md).
 The public source tree currently lacks that target. Keep the image's vLLM and Ascend installation.
-The small patch is temporary until the four target files are available on main.
+The small patch is temporary until the target and config files are available on main.
 It was checked against the ARM64 A5 manifest
 `sha256:2fc4bb1fffc36057961dd758e791707f57318d35b23b2270ee9b4c63d0f6180f`.
 NPU generation and performance are unverified.
@@ -68,6 +68,19 @@ and checks for nonzero draft and accepted token counts and exact greedy token eq
 This is a smoke test. Verify the baseline independently against a reference model before
 interpreting parity as evidence of model accuracy.
 
+### Probabilistic DFlash2 smoke test
+
+Add `--probabilistic` to the offline command for the OPD-MXFP8 verifier.
+The script checks seven proposals, the checkpoint's top-16 selector and block
+verification. It uses chat prompts with temperature 1.0, top-p 0.95 and maximum
+reasoning effort. Prefix caching is disabled. Acceptance length includes the
+bonus token and equals `1 + sum(accepted tokens) / sum(drafts)`.
+Zero accepted tokens give a length of one. Stochastic runs skip greedy parity.
+
+This two-prompt smoke test uses Ascend attention and local eager execution.
+The published GB300 benchmark uses a different runtime, parallel layout, cache
+format and workload. Compare results only under matched conditions.
+
 ## DSpark
 
 Supply a separate checkpoint trained for the same GLM-5.4 verifier. The image
@@ -87,6 +100,10 @@ Set `--method dspark --tokens N` on the comparison script, using the positive
 proposal count from that draft. Choose a TP size compatible with both models.
 The preparation tool above only handles DFlash2. DSpark uses the draft's own
 layer list and can request features before, inside and after the repeated block.
+Only use a draft trained on GLM Loop residuals. A checkpoint requesting a
+different feature representation is rejected. Native draft cache groups keep
+different sliding-window policies separate, even for identical tensor shapes.
+
 The script checks the resolved engine method and draft architecture before
 reading the shared speculation counters. It also rejects a speculative baseline.
 

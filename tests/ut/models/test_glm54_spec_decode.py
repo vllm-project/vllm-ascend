@@ -8,7 +8,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from vllm_ascend.models.glm54_spec_decode import ImageAuxCapture, validate_ascend_draft
+from vllm_ascend.models.glm54_spec_decode import ImageAuxCapture, split_draft_groups, validate_ascend_draft
 
 BOUNDARIES = (82, 88, 94, 100, 106)
 LAYOUT = SimpleNamespace(coda_start=82, effective_layers=106)
@@ -157,6 +157,53 @@ def test_glm_mla_dspark_invalid_config(field, value, message):
         validate_ascend_draft(cfg, LAYOUT)
 
 
+def test_draft_tp_is_independent_of_target():
+    cfg = config()
+    cfg.parallel_config.tensor_parallel_size = 16
+    cfg.speculative_config.draft_tensor_parallel_size = 1
+    validate_ascend_draft(cfg, LAYOUT)
+    cfg.speculative_config.draft_tensor_parallel_size = 8
+    with pytest.raises(ValueError, match="TP=8"):
+        validate_ascend_draft(cfg, LAYOUT)
+
+
+def test_dspark_invalid_source_and_override():
+    cfg = mla_config()
+    cfg.speculative_config.draft_model_config.hf_config.aux_hidden_state = "hc_mix"
+    with pytest.raises(ValueError, match="aux_hidden_state"):
+        validate_ascend_draft(cfg, LAYOUT)
+    cfg.speculative_config.draft_model_config.hf_config.aux_hidden_state = None
+    cfg.model_config.hf_overrides = {"aux_hidden_state": "block_input"}
+    with pytest.raises(ValueError, match="aux_hidden_state"):
+        validate_ascend_draft(cfg, LAYOUT)
+
+
+def test_dspark_native_cache_policies():
+    # Dense attention layers can have equal tensor shapes but different managers.
+    configs = {
+        name: SimpleNamespace(manager_config=policy, spec=SimpleNamespace(dcp_sharded=sharded))
+        for name, policy, sharded in [
+            ("a", None, False),
+            ("b", 128, False),
+            ("c", None, False),
+            ("d", 512, False),
+            ("e", 128, True),
+        ]
+    }
+    names = list(configs)
+    assert split_draft_groups(names, configs) == [["a", "c"], ["b"], ["d"], ["e"]]
+    assert split_draft_groups(names, None) == [names]
+
+
+def test_incomplete_capture():
+    capture = ImageAuxCapture(SimpleNamespace(aux_hidden_state_layers=(0,)))
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        capture.finish(torch.ones(2, 4))
+    capture.states.append(torch.ones(1, 4))
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        capture.finish(torch.ones(2, 4))
+
+
 def test_local_eager_only():
     cfg = config()
     cfg.kv_transfer_config = object()
@@ -273,3 +320,22 @@ def test_replicated_kv_preserves_grouped_attention(tmp_path, tp, expanded):
     torch.testing.assert_close(attention(load_file(dest / "model.safetensors"), tp), attention(weights, 1))
     with pytest.raises(FileExistsError):
         prepare(tmp_path, dest, tp)
+
+
+def test_acceptance_includes_bonus_and_sums_counters():
+    script = Path(__file__).resolve().parents[3] / "examples/offline_glm54_spec_decode.py"
+    report = runpy.run_path(str(script))["report_acceptance"]
+    metrics = [
+        SimpleNamespace(name=f"vllm:spec_decode_num_{key}", value=value)
+        for key, value in [("drafts", 2), ("drafts", 3), ("draft_tokens", 35), ("accepted_tokens", 12)]
+    ]
+    assert report(metrics) == pytest.approx(3.4)
+    metrics[-1].value = 0
+    assert report(metrics, require_acceptance=False) == 1
+    with pytest.raises(RuntimeError, match="No accepted"):
+        report(metrics)
+    with pytest.raises(RuntimeError, match="Missing"):
+        report(metrics[:-1])
+    metrics[-1].value = 36
+    with pytest.raises(RuntimeError, match="Invalid"):
+        report(metrics)

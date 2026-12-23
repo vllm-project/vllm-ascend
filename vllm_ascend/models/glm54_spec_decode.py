@@ -20,7 +20,8 @@ def _validate_image_draft(method, draft, end, width, *, glm_mla=False):
     expected = {"dflash": "DFlash2DraftModel", "dspark": "Qwen3DSparkModel"}.get(method)
     if glm_mla:
         expected = "Glm5DSparkForCausalLM"
-    if not expected or expected not in (getattr(draft, "architectures", None) or ()):
+    architectures = getattr(draft, "architectures", None) or ()
+    if not expected or not architectures or expected != architectures[0]:
         raise ValueError("GLM-5.4 requires a matching draft for DFlash2 or DSpark")
     if (getattr(draft, "target_hidden_size", None) or draft.hidden_size) != width:
         raise ValueError("GLM-5.4 draft target width mismatch")
@@ -78,7 +79,14 @@ def validate_ascend_draft(vllm_config, layout):
         or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
     ):
         raise ValueError("GLM-5.4 draft decoding requires a local cache without HiSparse")
-    tp = parallel.tensor_parallel_size
+    overrides = getattr(vllm_config.model_config, "hf_overrides", None)
+    override = overrides.get("aux_hidden_state") if isinstance(overrides, dict) else None
+    for source in (getattr(draft, "aux_hidden_state", None), override):
+        if source not in (None, "residual"):
+            raise ValueError(f"Unsupported GLM Loop aux_hidden_state={source!r}")
+    if getattr(draft, "use_aux_hidden_state", None) is False:
+        raise ValueError("GLM Loop drafts require auxiliary hidden states")
+    tp = getattr(spec, "draft_tensor_parallel_size", None) or parallel.tensor_parallel_size
     if glm_mla:
         # MLA shards query heads and caches a shared latent vector plus RoPE.
         for field in (
@@ -103,6 +111,23 @@ def validate_ascend_draft(vllm_config, layout):
         raise ValueError(f"Draft head layout ({draft.num_attention_heads} Q, {kv} KV) is incompatible with TP={tp}")
 
 
+def split_draft_groups(names, configs):
+    """Native vLLM keeps window policy on the layer config, outside the tensor spec."""
+    if configs is None:
+        return [names]
+    groups = []
+    for name in names:
+        layer = configs[name]
+        for group in groups:
+            first = configs[group[0]]
+            if layer.manager_config == first.manager_config and layer.spec.dcp_sharded == first.spec.dcp_sharded:
+                group.append(name)
+                break
+        else:
+            groups.append([name])
+    return groups
+
+
 class ImageAuxCapture:
     """Collect complete residual streams while preserving the image's sharded layer inputs."""
 
@@ -110,6 +135,11 @@ class ImageAuxCapture:
         self.decoder = decoder
         self.ids = decoder.aux_hidden_state_layers
         self.states = []
+
+    def finish(self, output):
+        if len(self.states) != len(self.ids) or any(state.shape != output.shape for state in self.states):
+            raise RuntimeError("Incomplete GLM-5.4 auxiliary capture")
+        return output, self.states
 
     def run(self, positions, hidden, residual, start, end):
         # Each region owns its input. The next cycle starts after the previous
