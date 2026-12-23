@@ -111,8 +111,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     def __init__(self):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
-        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        # MXFP8 uses the fixed MX-standard 32-element block: exported weight
+        # scales are (out, in//32) and the operators take per-32 scales. The
+        # description-level "group_size" belongs to the weight-quant part of a
+        # mixed checkpoint (e.g. 64 for W4A4_HIF4) and must not leak in here.
+        self.group_size = 32
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def prepare_layer_for_parallel_weight_load(
@@ -449,7 +452,11 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        # Same as the linear scheme: the MXFP8 block is fixed at 32, while the
+        # description-level "group_size" describes the W4A4 part of a mixed
+        # checkpoint (e.g. 64 for W4A4_HIF4) and must not leak into the MXFP8
+        # scale geometry.
+        self.group_size = 32
         self.w13_num_shards = w13_num_shards
         if w13_num_shards == 1:
             self.supported_non_gated_activations = frozenset({MoEActivation.RELU2_NO_MUL.value})
@@ -461,10 +468,13 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         num_shared = getattr(text, "n_shared_experts", None)
         if num_shared is None:
             num_shared = getattr(text, "num_shared_experts", None)
+        # DeepGEMM packing keeps the checkpoint-declared group_size guard: a
+        # description-level value of 64 disables the packed path while the
+        # MXFP8 scale block stays pinned to 32.
         self.deepgemm_packed_weights = (
             DeepGemmPackedWeights(num_shared_experts=int(num_shared or 0), mma_type="fp8xfp8")
             if (
-                self.group_size == 32
+                quant_description.get("group_size", 32) == 32
                 and self.w13_num_shards == 2
                 and self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
             )
