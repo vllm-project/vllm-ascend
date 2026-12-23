@@ -7,7 +7,8 @@ import pytest
 import torch
 from vllm.v1.attention.selector import AttentionSelectorConfig
 
-from vllm_ascend import platform
+from vllm_ascend.attention import backend_selector
+from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
@@ -77,13 +78,13 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         "vllm.config.get_current_vllm_config_or_none", lambda: config if options["has_config"] else None
     )
     monkeypatch.setattr("vllm.compilation.backends.model_tag", options["model_tag"])
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr("vllm_ascend.device.device_config.get_ascend_device_type", lambda: options["device"])
     monkeypatch.setattr(
-        platform, "util", SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None)
+        backend_selector, "util", SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None)
     )
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "_validate_flash_attn_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "_validate_flash_attn_backend", lambda *_: False)
 
     selector = AttentionSelectorConfig(
         head_size=options["head_size"],
@@ -94,5 +95,5 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         use_mla=options["use_mla"],
         use_dcp=options["use_dcp"],
     )
-    backend = platform.NPUPlatform._select_attn_backend_cls(selector)
+    backend = _select_attn_backend_cls(selector)
     assert ("flash_attention_v3" in backend) is expected

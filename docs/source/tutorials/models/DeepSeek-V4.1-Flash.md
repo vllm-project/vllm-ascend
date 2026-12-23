@@ -261,7 +261,9 @@ vLLM Ascend revision.
 
 ### 5.1 Single-Node Colocated Deployment {: #51-single-node-colocated-deployment }
 
-=== "950DT products"
+=== "950 products"
+
+    950PR and 950DT use the same configuration.
 
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`
     to the local checkpoint path.
@@ -3891,7 +3893,7 @@ Select the tab for the target hardware.
     Start the eight DP8/TP1 Decode engines with the launcher command from
     [Section 5.2.2.3](#5223-start-the-decode-node).
 
-    > The Decode script below omits `--async-scheduling`: with the Memcache
+    > The Decode script above omits `--async-scheduling`: with the Memcache
     > `MultiConnector`, the A2 build can finish the KV transfer but stall
     > before decoding when async scheduling is enabled. The non-pooled A2
     > Decode recipe in [Section 5.2](#52-1p1d-pd-disaggregated-deployment)
@@ -4089,7 +4091,7 @@ to enable local prefix reuse for serving.
 
 === "A2 series"
 
-    This two-node colocated configuration uses two Atlas 800 A2 servers with one
+    This two-node colocated configuration uses two Atlas 800I A2 servers with one
     local DP rank per server and a global DP2/TP8/EP16 topology. It uses the
     W4A8 checkpoint and model runner V2 with DSpark speculative decoding and
     `FULL_DECODE_ONLY` ACL Graph. This configuration has been validated for
@@ -4251,7 +4253,7 @@ to evaluate the deployed service.
 ### 7.2 Accuracy Results
 
 The following table lists accuracy results for A3 W4A8 and 950DT MXFP
-deployments of DeepSeek-V4.1-Flash-1017.
+deployments of DeepSeek-V4.1-Flash-1214.
 
 | Dataset | Hardware | Score | generation_kwargs |
 |---------|----------|-------|-------------------|

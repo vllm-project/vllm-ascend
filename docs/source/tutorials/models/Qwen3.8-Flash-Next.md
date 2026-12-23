@@ -110,6 +110,7 @@ Select the image for your target hardware.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /root/.cache:/root/.cache \
       -it $IMAGE bash
     ```
@@ -262,6 +263,7 @@ Verify that all host device and file paths exist before running Docker.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /etc/hccn.conf:/etc/hccn.conf:ro \
       -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
       -v /root/.cache:/root/.cache \
@@ -335,7 +337,7 @@ Before starting:
 - All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
 - `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Use a checkpoint with supported n-gram layers and sufficient host memory.
 - CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
-- `--enable-prefix-caching` enables reuse of aligned GDN and PLE state checkpoints. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
+- `--enable-prefix-caching` enables reuse of aligned GDN and PLE state checkpoints. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification). All launch commands in this guide enable tool calling with `--enable-auto-tool-choice --tool-call-parser qwen3_xml`.
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
 === "A2 series"
@@ -474,7 +476,7 @@ The response should list the configured model name. After startup, use [Section 
 
 ### 5.2 Basic PD Separation Deployment
 
-Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
+Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#4-mooncake-component-preparation). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
 For 950DT products, basic PD, the image-and-text 10k case, and the long-context case use the same Docker container setup from [Section 4.1](#41-docker-image-installation), under the `950DT products` tab.
 
@@ -519,6 +521,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export HCCL_BUFFSIZE=8192
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -571,6 +575,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export HCCL_BUFFSIZE=512
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -695,6 +701,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18347 \
         --served-model-name qwen38-pool-pd-slo \
@@ -741,6 +749,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18348 \
         --served-model-name qwen38-pool-pd-slo \
@@ -875,6 +885,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port "$((28088 + rank))" \
         --served-model-name qwen38-flash-next-a5 \
@@ -941,6 +953,8 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port "$((28092 + rank))" \
         --served-model-name qwen38-flash-next-a5 \
@@ -1055,6 +1069,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_PP_LAYER_PARTITION=24,24
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -1103,6 +1119,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
         vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_xml \
             --host 0.0.0.0 \
             --port "${api_port}" \
             --served-model-name qwen38-flash-next-a2-pd \
@@ -1207,6 +1225,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_PP_LAYER_PARTITION=24,24
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1255,6 +1275,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
         vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_xml \
             --host 0.0.0.0 \
             --port "${api_port}" \
             --served-model-name qwen38-flash-next-a3-pd \
@@ -1343,6 +1365,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 8247 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1378,6 +1402,8 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 8248 \
         --served-model-name qwen38-megamoe-sp-pd \
@@ -1485,6 +1511,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=8192
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -1539,6 +1567,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=512
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -1633,6 +1663,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=8192
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1685,6 +1717,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export HCCL_BUFFSIZE=512
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a3-pd \
@@ -1789,6 +1823,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8088 \
@@ -1862,6 +1898,8 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --api-server-count 1 \
         --host 0.0.0.0 \
         --port 8092 \
@@ -2118,6 +2156,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25568 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -2179,6 +2219,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 0.0.0.0 \
         --port 25569 \
         --served-model-name qwen38-flash-next-a2-pd \
@@ -2312,6 +2354,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18347 \
         --served-model-name qwen38-pool-pd-slo \
@@ -2383,6 +2427,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_xml \
         --host 127.0.0.1 \
         --port 18348 \
         --served-model-name qwen38-pool-pd-slo \
@@ -2527,6 +2573,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 18347 \
       --served-model-name qwen38-a5-pipeline \
@@ -2606,6 +2654,8 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 18348 \
       --served-model-name qwen38-a5-pipeline \
@@ -2761,13 +2811,13 @@ Expected result: the service returns HTTP 200 OK and describes the supplied imag
 
 ### 6.3 Function Calling
 
-To enable Function Calling, use the following options in the model commands for colocated deployment ([Section 5.1](#51-single-node-online-deployment)) or basic PD separation ([Section 5.2](#52-basic-pd-separation-deployment)). For PD separation, add them to both Prefill and Decode commands:
+The launch commands in this guide already enable Function Calling with the following options, including both the Prefill and Decode commands in PD deployments:
 
 ```text
 --enable-auto-tool-choice --tool-call-parser qwen3_xml
 ```
 
-The 950DT products pooling commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool) already enable Function Calling with `qwen3_coder`; retain that parser when verifying this deployment.
+If you adapt an older command or write your own launch command, add both options. `qwen3_coder` is an alias for the same parser and can be used instead of `qwen3_xml`.
 
 Send a request containing the available tools and set `tool_choice` to `auto`:
 

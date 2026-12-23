@@ -15,6 +15,7 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const auto* indices = context->GetInputShape(2);
     const auto* sinks = context->GetInputShape(3);
     const auto* lengths = context->GetOptionalInputShape(4);
+    const auto* draft = context->GetOptionalInputShape(5);
     if (query == nullptr || kv == nullptr || indices == nullptr || sinks == nullptr) {
         return ge::GRAPH_FAILED;
     }
@@ -29,18 +30,31 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const auto batch = q.GetDim(0);
     const auto sq = q.GetDim(1);
     const auto sk = k.GetDim(1);
-    if (q.GetDim(2) != 32 || q.GetDim(3) != 576 || k.GetDim(0) != batch || k.GetDim(2) != 1 ||
-        k.GetDim(3) != 656 || ids.GetDim(0) != batch || ids.GetDim(1) != sq || ids.GetDim(2) != 1 ||
-        ids.GetDim(3) != 2048 || sink.GetDim(0) != 32) {
+    const auto heads = q.GetDim(2);
+    const bool supportedHeads = heads == 32 || (draft && (heads == 4 || heads == 8 || heads == 16));
+    if (!supportedHeads || q.GetDim(3) != 576 || k.GetDim(2) != 1 || sink.GetDim(0) != heads ||
+        ids.GetDim(0) != batch || ids.GetDim(1) != sq || ids.GetDim(2) != 1) {
         return ge::GRAPH_FAILED;
     }
 
-    const bool prefill = lengths == nullptr && batch == 1 && sq >= 512 && sq <= 8192 &&
+    // DFly shares one paged history across requests and prepends a tile of local causal slots.
+    if (draft) {
+        const auto& local = draft->GetStorageShape();
+        if (lengths || batch < 1 || sq < 1 || sq > 128 || batch > 768 / sq ||
+            k.GetDim(0) != 1 || sk < 1 || sk > INT32_MAX || k.GetDim(3) < 656 || k.GetDim(3) > INT32_MAX ||
+            k.GetDim(3) % sizeof(uint32_t) || ids.GetDim(3) != 2048 + 128 ||
+            local.GetDimNum() != 3 || local.GetDim(0) != batch || local.GetDim(1) != sq || local.GetDim(2) != 656) {
+            return ge::GRAPH_FAILED;
+        }
+    } else if (k.GetDim(0) != batch || k.GetDim(3) != 656 || ids.GetDim(3) != 2048) {
+        return ge::GRAPH_FAILED;
+    }
+    const bool prefill = !draft && lengths == nullptr && batch == 1 && sq >= 512 && sq <= 8192 &&
                          sk >= 2048 && sk <= std::numeric_limits<int32_t>::max();
     const bool decode = lengths != nullptr && batch > 0 && batch <= 768 && sq == 1 && sk == 2048 &&
                         lengths->GetStorageShape().GetDimNum() == 1 &&
                         lengths->GetStorageShape().GetDim(0) == batch;
-    if (!prefill && !decode) {
+    if (!prefill && !decode && !draft) {
         OP_LOGE(context->GetNodeName(), "Unsupported HY4 QSFA batch or sequence geometry.");
         return ge::GRAPH_FAILED;
     }
@@ -55,7 +69,7 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     }
 
     auto platform = platform_ascendc::PlatformAscendC(platformInfo);
-    const uint32_t rows = static_cast<uint32_t>(prefill ? sq : batch);
+    const uint32_t rows = static_cast<uint32_t>(batch * sq);
     const uint32_t maximum = std::min({platform.GetCoreNumAic(), 32U, rows});
     if (maximum == 0) {
         return ge::GRAPH_FAILED;
@@ -63,12 +77,13 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const uint32_t waves = (rows + maximum - 1) / maximum;
     const uint32_t cores = (rows + waves - 1) / waves;
     context->SetBlockDim(platform.CalcTschBlockDim(2 * cores, cores, 2 * cores));
-    context->SetTilingKey(decode ? 1 : 0);
+    context->SetTilingKey(draft ? 2 : (decode ? 1 : 0));
     workspace[0] = platform.GetLibApiWorkSpaceSize() + static_cast<uint64_t>(rows) * 64;
     if (prefill && qsfa_a5_bsnd::UseSharedDecodedKv(rows, static_cast<uint32_t>(sk))) {
         workspace[0] += (1 + static_cast<uint64_t>(sk)) * 576 * sizeof(uint16_t);
     }
-    *data = {static_cast<int32_t>(batch), static_cast<int32_t>(sq), static_cast<int32_t>(sk), *scale};
+    *data = {static_cast<int32_t>(batch), static_cast<int32_t>(sq), static_cast<int32_t>(sk), *scale,
+             static_cast<int32_t>(k.GetDim(3)), static_cast<int32_t>(heads)};
     return ge::GRAPH_SUCCESS;
 }
 
