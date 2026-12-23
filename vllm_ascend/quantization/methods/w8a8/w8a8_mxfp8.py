@@ -110,8 +110,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     def __init__(self):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
-        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        # MXFP8 uses the fixed MX-standard 32-element block: exported weight
+        # scales are (out, in//32) and the operators take per-32 scales. The
+        # description-level "group_size" belongs to the weight-quant part of a
+        # mixed checkpoint (e.g. 64 for W4A4_HIF4) and must not leak in here.
+        self.group_size = 32
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def prepare_layer_for_parallel_weight_load(
@@ -438,8 +441,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     def __init__(self):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
-        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        # Same as the linear scheme: the MXFP8 block is fixed at 32, while the
+        # description-level "group_size" describes the W4A4 part of a mixed
+        # checkpoint (e.g. 64 for W4A4_HIF4) and must not leak in here.
+        self.group_size = 32
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
