@@ -12,12 +12,13 @@ Usage:
         --version v0.31.0 \
         --raw-commits output/v0.31.0/0-current-raw-commits.md \
         --output output/v0.31.0/1-fragments-draft.md \
-        [--archive]
+        [--archive] [--release-ref <tag-or-branch>]
 """
 
 import argparse
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,6 +83,133 @@ def resolve_default_fragments() -> str:
         return str(default)
     candidate = repo_root / default
     return str(candidate if candidate.is_dir() else default)
+
+
+def resolve_repo_root() -> Path:
+    """Resolve the repository root from this script's location, falling back to the cwd."""
+    try:
+        candidate = Path(__file__).resolve().parents[4]
+    except IndexError:
+        return Path.cwd()
+    return candidate if (candidate / ".git").exists() else Path.cwd()
+
+
+def resolve_release_ref(repo_root: Path, release_ref: str) -> str | None:
+    """Resolve --release-ref to a local ref name that points at a commit.
+
+    Tries the ref as given and then origin/<ref>, because release branches usually
+    exist only as remote-tracking branches in a normal clone.
+    """
+    for candidate in (release_ref, f"origin/{release_ref}"):
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            return candidate
+    return None
+
+
+def find_merge_commit(repo_root: Path, pr: int) -> str | None:
+    """Find the PR's squash merge commit SHA in the local git history.
+
+    Matches subjects ending in (#<pr>) so that a "(from #<pr>)" reference inside a
+    cherry-pick subject does not count as the PR's own merge commit.
+    """
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "log", "--all", "--format=%H %s", f"--grep=(#{pr})$"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in result.stdout.splitlines():
+        sha, _, subject = line.partition(" ")
+        if subject.rstrip().endswith(f"(#{pr})"):
+            return sha
+    return None
+
+
+def compute_patch_id(repo_root: Path, sha: str) -> str | None:
+    """Compute the stable patch-id of one commit, or None if git cannot produce it."""
+    show = subprocess.run(["git", "-C", str(repo_root), "show", sha], capture_output=True, check=False)
+    if show.returncode != 0:
+        return None
+    patch = subprocess.run(["git", "patch-id", "--stable"], input=show.stdout, capture_output=True, check=False)
+    if patch.returncode != 0 or not patch.stdout:
+        return None
+    first_line = patch.stdout.decode(errors="replace").split("\n")[0]
+    patch_id = first_line.split(" ")[0]
+    return patch_id or None
+
+
+def list_release_only_commits(repo_root: Path, release_ref: str) -> list[str] | None:
+    """List commits reachable from the release ref but not from origin/main.
+
+    Those are the backports a release branch received after the branch cut; a fragment
+    PR missing from the release by commit ancestry may still ship through one of them.
+    Returns None when origin/main is not available.
+    """
+    base = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    args = ["git", "-C", str(repo_root), "log", release_ref, "--format=%H"]
+    if base.returncode == 0:
+        args.append(f"^{base.stdout.strip()}^{{commit}}")
+    else:
+        return None
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return None
+    return result.stdout.split()
+
+
+def verify_release_containment(
+    repo_root: Path,
+    prs: set[int],
+    release_ref: str,
+    release_patch_ids: dict[str, str],
+) -> tuple[dict[int, str], dict[int, str], list[str]]:
+    """Check that every fragment PR's change ships in the release ref.
+
+    A PR counts as contained when its merge commit is an ancestor of the release ref,
+    or when a release-only backport commit carries the same patch. Returns two refusal
+    maps plus lookup errors: `unshipped` holds PRs proven absent from the release, and
+    `unverifiable` holds PRs whose merge commit cannot be found locally, so containment
+    is unknown rather than disproven. Archiving fragments from either set would risk
+    this release's or the next release's notes, so both refuse unless
+    --allow-uncontained is passed.
+    """
+    unshipped: dict[int, str] = {}
+    unverifiable: dict[int, str] = {}
+    errors: list[str] = []
+    for pr in sorted(prs):
+        sha = find_merge_commit(repo_root, pr)
+        if sha is None:
+            unverifiable[pr] = "merge commit not found in the local git history (fetch the default branch first)"
+            continue
+        contained = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", sha, release_ref],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if contained.returncode == 0:
+            continue
+        if contained.returncode != 1:
+            errors.append(f"#{pr}: containment check failed against '{release_ref}': {contained.stderr.strip()}")
+            continue
+        patch_id = compute_patch_id(repo_root, sha)
+        backport = release_patch_ids.get(patch_id) if patch_id else None
+        if backport is not None:
+            continue
+        unshipped[pr] = (
+            f"merge commit {sha[:12]} is not in '{release_ref}' and no patch-equivalent backport was found"
+        )
+    return unshipped, unverifiable, errors
 
 
 def parse_fragment(path: Path, errors: list[str]) -> list[Entry]:
@@ -350,6 +478,7 @@ def render_draft(
 
 
 def main():
+    """Parse arguments, aggregate fragments into a draft, run audits, and optionally archive."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", required=True, help="Release version, e.g. v0.31.0")
     parser.add_argument(
@@ -377,10 +506,23 @@ def main():
         "--archive-dir",
         help="Root directory for archived fragments (default: <fragments parent>/archive)",
     )
+    parser.add_argument(
+        "--release-ref",
+        help="Git ref (tag, branch, or commit) this release ships from; verify every fragment "
+        "PR's merge commit is contained in it before archiving",
+    )
+    parser.add_argument(
+        "--allow-uncontained",
+        action="store_true",
+        help="Proceed with --archive even when fragment PRs are not contained in --release-ref",
+    )
     args = parser.parse_args()
 
     if args.archive_dir and not args.archive:
         parser.error("--archive-dir requires --archive")
+
+    if args.allow_uncontained and not args.release_ref:
+        parser.error("--allow-uncontained requires --release-ref")
 
     if "/" in args.version or "\\" in args.version or args.version.startswith("."):
         parser.error("--version must be a plain version string like v0.31.0 (it is used as a directory name)")
@@ -412,6 +554,67 @@ def main():
         print("  Warning: no fragments found. Did the contributors forget, or is the path wrong?")
 
     merged = merge_entries(entries)
+
+    uncontained: dict[int, str] = {}
+    if args.release_ref:
+        repo_root = resolve_repo_root()
+        resolved_ref = resolve_release_ref(repo_root, args.release_ref)
+        if resolved_ref is None:
+            print(
+                f"Error: --release-ref '{args.release_ref}' does not resolve to a commit in this checkout"
+                f" (tried the ref as given and origin/{args.release_ref}; fetch the release branch first).",
+                file=sys.stderr,
+            )
+            return 1
+        release_commits = list_release_only_commits(repo_root, resolved_ref)
+        release_patch_ids: dict[str, str] = {}
+        if release_commits is None:
+            print(
+                "Warning: origin/main is not available locally; the backport (cherry-pick) equivalence"
+                " check is skipped and containment falls back to commit ancestry only.",
+                file=sys.stderr,
+            )
+        else:
+            for sha in release_commits:
+                patch = compute_patch_id(repo_root, sha)
+                if patch:
+                    release_patch_ids[patch] = sha
+        fragment_prs = {entry.pr for entry in entries}
+        unshipped, unverifiable, lookup_errors = verify_release_containment(
+            repo_root, fragment_prs, resolved_ref, release_patch_ids
+        )
+        for error in lookup_errors:
+            print(f"Warning: {error}", file=sys.stderr)
+        if unshipped:
+            listing = ", ".join(f"#{pr}" for pr in sorted(unshipped))
+            print(
+                f"Error: {len(unshipped)} fragment PR(s) do not ship in {args.release_ref}: {listing}.",
+                file=sys.stderr,
+            )
+            for pr in sorted(unshipped):
+                print(f"  - #{pr}: {unshipped[pr]}", file=sys.stderr)
+            print(
+                "Their changes are not part of this release; archiving their fragments under this version"
+                " would lose the entries from the next release's notes. Move these fragments back to"
+                " release_notes/fragments/, or re-run with --allow-uncontained to archive anyway.",
+                file=sys.stderr,
+            )
+        if unverifiable:
+            listing = ", ".join(f"#{pr}" for pr in sorted(unverifiable))
+            print(
+                f"Error: {len(unverifiable)} fragment PR(s) could not be verified against"
+                f" {args.release_ref} in this checkout: {listing}.",
+                file=sys.stderr,
+            )
+            for pr in sorted(unverifiable):
+                print(f"  - #{pr}: {unverifiable[pr]}", file=sys.stderr)
+            print(
+                "Their containment is unknown, not disproven: fetch the default branch and the release"
+                " ref and re-run before archiving. Re-run with --allow-uncontained to archive anyway.",
+                file=sys.stderr,
+            )
+        if (unshipped or unverifiable) and not args.allow_uncontained:
+            return 1
 
     audit_result = None
     if raw_commits is not None:
