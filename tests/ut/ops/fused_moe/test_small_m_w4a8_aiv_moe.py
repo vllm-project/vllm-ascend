@@ -147,9 +147,7 @@ def test_full_moe_gates_and_dispatch_bypasses_token_dispatch(monkeypatch):
         ({}, 0.0, False, True, False),
     ],
 )
-def test_full_moe_guard_rejects_ineligible_cases(
-    monkeypatch, kwargs, swiglu_limit, weight_list, cap_enabled, has_ops
-):
+def test_full_moe_guard_rejects_ineligible_cases(monkeypatch, kwargs, swiglu_limit, weight_list, cap_enabled, has_ops):
     monkeypatch.setattr(comm, "_get_small_m_w4a8_aiv_ops", lambda: (_fake_ops() if has_ops else None))
     monkeypatch.setattr(
         comm,

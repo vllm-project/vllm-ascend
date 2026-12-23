@@ -140,9 +140,7 @@ def _can_use_small_m_w4a8_aiv_full_moe(comm_impl, fused_experts_input: MoEFusedE
     if swiglu_alpha is not None and swiglu_alpha != 1.0:
         return False
     swiglu_beta = getattr(comm_impl.moe_config, "swiglu_beta", None)
-    if swiglu_beta is not None and swiglu_beta != 0.0:
-        return False
-    return True
+    return swiglu_beta is None or swiglu_beta == 0.0
 
 
 def _can_use_small_m_w4a8_aiv_gmm2_only(
@@ -160,9 +158,7 @@ def _can_use_small_m_w4a8_aiv_gmm2_only(
         return False
     if not quant_method.supports_fused_activation(mlp_compute_input.activation):
         return False
-    if not hasattr(token_dispatch_output.combine_metadata, "expanded_row_idx"):
-        return False
-    return True
+    return hasattr(token_dispatch_output.combine_metadata, "expanded_row_idx")
 
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}

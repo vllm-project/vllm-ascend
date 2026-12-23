@@ -75,7 +75,7 @@ at::Tensor w4a8_small_m_gmm1_swiglu_meta(
     (void)w13_nz;
     auto m = topk_ids.sym_size(0) * topk_ids.sym_size(1);
     auto n_half = w13_scale_i64.sym_size(w13_scale_i64.dim() - 1) / c10::SymInt(2);
-    return at::empty_symint({m, n_half}, x_bf16.options().dtype(at::kFloat));
+    return at::empty_symint(c10::SymDimVector{m, n_half}, x_bf16.options().dtype(at::kFloat));
 }
 
 at::Tensor w4a8_small_m_gmm2_unpermute_f32_meta(
@@ -89,7 +89,7 @@ at::Tensor w4a8_small_m_gmm2_unpermute_f32_meta(
     (void)probs;
     auto t = topk_ids.sym_size(0);
     auto n = w2_scale_i64.sym_size(w2_scale_i64.dim() - 1);
-    return at::empty_symint({t, n}, act_f32.options().dtype(at::kBFloat16));
+    return at::empty_symint(c10::SymDimVector{t, n}, act_f32.options().dtype(at::kBFloat16));
 }
 
 at::Tensor w4a8_small_m_gmm2_unpermute_meta(
@@ -107,7 +107,7 @@ at::Tensor w4a8_small_m_gmm2_unpermute_meta(
     (void)probs;
     auto t = topk_ids.sym_size(0);
     auto n = w2_scale_i64.sym_size(w2_scale_i64.dim() - 1);
-    return at::empty_symint({t, n}, x.options().dtype(at::kBFloat16));
+    return at::empty_symint(c10::SymDimVector{t, n}, x.options().dtype(at::kBFloat16));
 }
 #endif
 
