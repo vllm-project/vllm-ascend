@@ -88,6 +88,8 @@ class DistEnvBuilder:
 
     def build(self) -> dict:
         envs = dict(self.base_envs)
+        if envs.get("NCCL_SOCKET_IFNAME") == "$IFACE_NAME":
+            envs["NCCL_SOCKET_IFNAME"] = self.nic_name
 
         envs.update(
             {

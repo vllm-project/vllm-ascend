@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shlex
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -15,6 +16,7 @@ import yaml
 from tests.e2e.common.glm53flash_comm_res import comm_resource_signature
 from tests.e2e.common.multi_node.external_dp import runtime
 from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
+from tests.e2e.common.multi_node.internal_dp import multi_node_config
 
 HELPER = Path(__file__).resolve().parents[3] / ".github/workflows/scripts/nightly_recipe.py"
 SPEC = importlib.util.spec_from_file_location("nightly_recipe", HELPER)
@@ -94,7 +96,7 @@ class TestNightlyRecipe(unittest.TestCase):
             nightly_recipe.apply_render(self.config, self.render)
 
     def test_unsupported_deploy_type_is_rejected(self) -> None:
-        self.config["recipe"]["deploy_type"] = "multi_node"
+        self.config["recipe"]["deploy_type"] = "unknown"
         with self.assertRaisesRegex(ValueError, "not validated"):
             nightly_recipe.apply_render(self.config, self.render)
 
@@ -118,6 +120,65 @@ class TestNightlyRecipe(unittest.TestCase):
         with patch.dict(os.environ, {"SOME_PATH": "/opt/x"}):
             envs = nightly_recipe.recipe_envs({"SOME_OTHER": "$SOME_PATH/lib"})
         self.assertEqual(envs["SOME_OTHER"], "$SOME_PATH/lib")
+
+
+class TestColocatedRecipe(unittest.TestCase):
+    def setUp(self) -> None:
+        path = HELPER.parents[3] / "tests/SIT/cases/models/configs/GLM/GLM-5.3-Flash-W8A8-A2-2N.yaml"
+        self.config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        recipe = self.config["recipe"]
+        common = shlex.split(
+            f"vllm serve {self.config['model']} --served-model-name glm --port 8010 "
+            "--data-parallel-size 2 --data-parallel-size-local 1 --tensor-parallel-size 8 "
+            "--data-parallel-address $HEAD_IP --data-parallel-rpc-port 12321"
+        )
+        self.render: dict[str, Any] = {
+            **recipe,
+            "strategy": "multi_node_dep",
+            "node_count": 2,
+            "env": {"NCCL_SOCKET_IFNAME": "$IFACE_NAME", "HCCL_IF_IP": "$NODE_IP"},
+            "head_argv": [*common, "--api-server-count", "1"],
+            "worker_argvs": [[*common, "--headless", "--data-parallel-start-rank", "1"]],
+        }
+
+    def test_rendered_commands_run_as_internal_dp(self) -> None:
+        self.assertEqual(
+            nightly_recipe.recipe_url(self.config["recipe"]),
+            "https://recipes.vllm.ai/zai-org/GLM-5.3-Flash/presets/ascend_a2_w8a8_colocated.json",
+        )
+        effective = nightly_recipe.apply_render(self.config, self.render)
+        self.assertEqual(effective["benchmarks"], self.config["benchmarks"])
+        ips = ["192.0.2.10", "192.0.2.11"]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "case.yaml"
+            path.write_text(yaml.safe_dump({**effective, "cluster_hosts": ips}), encoding="utf-8")
+            for index, ip in enumerate(ips):
+                with (
+                    patch.object(multi_node_config, "resolve_current_node_index", return_value=index),
+                    patch.object(multi_node_config, "get_net_interface", return_value=f"eth{index}"),
+                    patch.object(multi_node_config, "get_available_port", return_value=9000),
+                ):
+                    config = multi_node_config.MultiNodeConfigLoader.from_yaml(str(path))
+                argv = shlex.split(config.server_cmd)
+                self.assertEqual(argv[argv.index("--data-parallel-address") + 1], ips[0])
+                self.assertEqual(argv[argv.index("--port") + 1], "8010")
+                self.assertNotIn("--served-model-name", argv)
+                self.assertEqual("--headless" in argv, index == 1)
+                self.assertEqual(config.envs["HCCL_IF_IP"], ip)
+                self.assertEqual(config.envs["NCCL_SOCKET_IFNAME"], f"eth{index}")
+
+    def test_rejects_mismatched_topology(self) -> None:
+        worker = self.render["worker_argvs"][0]
+        for update in (
+            {"node_count": 3},
+            {"preset": "another"},
+            {"worker_argvs": [worker[:-1] + ["0"]]},
+            {"worker_argvs": [worker + ["--data-parallel-external-lb"]]},
+            {"worker_argvs": [["12322" if arg == "12321" else arg for arg in worker]]},
+            {"worker_argvs": [[arg for arg in worker if arg != "--headless"]]},
+        ):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                nightly_recipe.apply_render(self.config, {**self.render, **update})
 
 
 class TestNightlyPDRecipe(unittest.TestCase):
