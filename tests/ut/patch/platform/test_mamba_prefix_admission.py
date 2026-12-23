@@ -14,7 +14,6 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
 )
@@ -130,7 +129,6 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
 )
 def test_dcp8_layerwise_hit_keeps_the_loadable_kda_page(reuse, full_pages, expected):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     attention = FullAttentionSpec(block_size=1152, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     kda = LegacyMambaSpec(block_size=1152, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
     config = KVCacheConfig(
