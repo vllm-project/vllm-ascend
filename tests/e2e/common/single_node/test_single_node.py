@@ -21,7 +21,6 @@ from vllm.utils.network_utils import get_ip
 
 from tests.e2e.common.glm53flash_comm_res import prepare_comm_resources
 from tests.e2e.common.multi_node.utils import get_net_interface
-from tests.e2e.common.single_node.deepseek_1m import prepare_deepseek_1m
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -48,7 +47,7 @@ from tests.e2e.conftest import (
     _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
-from tools.aisbench import maybe_download_from_modelscope, run_aisbench_cases
+from tools.aisbench import run_aisbench_cases
 from tools.profiling.capture import (
     ProfileSpec,
     ServeInstance,
@@ -876,9 +875,6 @@ def _run_benchmarks(config: SingleNodeConfig, port: int) -> None:
 @pytest.mark.parametrize("config,round_number,round_count", TEST_ROUNDS, ids=[round_id(item) for item in TEST_ROUNDS])
 async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int, tmp_path: Path) -> None:
     with preserve_round(config, round_number, round_count, Path.cwd()):
-        if config.extra_config.get("prepare_deepseek_1m"):
-            benchmarks = prepare_deepseek_1m(config.benchmarks, tmp_path / "gsm8k_1m", maybe_download_from_modelscope)
-            config = dataclasses.replace(config, benchmarks=benchmarks)
         if config.extra_config.get("prepare_hixl_comm_resources"):
             if config.service_mode != "pd" or any(config.pd_server_envs):
                 raise ValueError("HIXL pre-generation requires PD servers with a shared communication environment")
