@@ -3320,6 +3320,28 @@ Expect `HTTP 200` and a model entry whose `id` matches `--served-model-name`
 instances; also check `GET /health` on each backend API endpoint to confirm
 readiness. Reuse `SERVICE_URL` for the requests in [Section 6](#6-functional-verification).
 
+### 5.6 Patch for Ascend 950 NPUs with 36 Cube Cores {: #950-36-core-patch }
+
+This patch applies to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
+products in [Section 5.2](#52-1p1d-pd-disaggregated-deployment) and
+[Section 5.3.1](#531-memcache-kv-cache-pool). The core count refers to the
+number of Cube cores per NPU (`cube_core_num`).
+
+**NPUs with 28 Cube cores do not support these configurations.**
+
+On systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
+container on each of the Prefill and Decode nodes. Run the following command
+in each container before starting the workers to install the patched FlashMLA
+and JIT cache packages and update the cache symlink.
+
+```bash
+python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
+  --index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+  "flash-mla-ascend===0.1.0+gbfba1fd.p3.cann9.3.0.20261203200000" \
+  "deep-jit-cache-a5===26.12.0+p3.cann9.3.0.20261203200000.tl0115" && \
+ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache
+```
+
 ## 6 Functional Verification
 
 ### 6.1 Text Request {: #61-text-request }
