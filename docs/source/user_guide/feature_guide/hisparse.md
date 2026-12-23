@@ -41,7 +41,7 @@ across requests.
 | Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
-| Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
+| Host storage | Use eager Host mirroring except for the GLM-5.3-Flash recipe below. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
@@ -49,6 +49,27 @@ across requests.
 If HiSparse Host pool initialization fails, check the MemFabric logs for `Try HalMemCreate failed ret:6`. See [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and recovery commands, including how to check the number of free 2 MB blocks and when to drop caches or compact memory.
 
 ## Feature Usage
+
+### GLM-5.3-Flash on 950DT
+
+Use a PoolKeyIndexer build with the [ops-transformer #9892 fix](https://gitcode.com/cann/ops-transformer/issues/9892).
+KPool uses the same device block pool and stride as the other HiSparse groups.
+Older operators can silently return incorrect TopK indices at byte offsets beyond 4 GiB.
+
+Start from the [950DT single-node deployment](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-5-1-950dt).
+Keep Model Runner V2, FP8 main KV, the hybrid KV cache manager, and one rank
+for each of DP, PP, PCP and DCP. Use single-instance serving with the local
+HiSparse connector. The hybrid layout requires the verified
+vLLM main pin with Mamba cache fitting. Replace the recipe's indexer attention
+option and add the connector:
+
+```bash
+--attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":false}}' \
+--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
+```
+
+The 8 GiB Host pool per tensor-parallel rank stores target DSA pages. The KeyPool index and KDA state stay
+on device and keep the existing MTP5 cache lifecycle.
 
 ### Usage Example
 
@@ -330,7 +351,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | Parameter | Description |
 | --- | --- |
 | `hisparse_config` | Enables Core HiSparse for the supported sparse Attention backend. |
-| `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
+| `eager_host_mirror` | Use `false` for GLM-5.3-Flash, otherwise `true`. Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
