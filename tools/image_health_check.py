@@ -17,6 +17,12 @@ because nothing import-tested the final image:
                          carries exactly such a drift (ledger 3.5.0 vs
                          files 3.2.0) and its entry chain still imports
                          cleanly, so drift alone must not fail the gate.
+                         When the image declares the Ascend backend
+                         (a triton_ascend dist-info ledger is present),
+                         `import triton.backends.ascend` is additionally
+                         required to work; files claimed by both the triton
+                         and triton_ascend ledgers are reported (the fixed
+                         production image carries such an overlap).
   3. editable-survival   every editable (PEP 660) install target still
                          exists: plain path .pth lines, finder-style .pth
                          files (their MAPPING / NAMESPACES dicts) and PEP 610
@@ -40,15 +46,20 @@ import sys
 import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 ENTRY_MODULES = ("vllm", "vllm_ascend", "torch_npu")
 MARKER = "IMAGE_HEALTH_IMPORT_OK"
+BACKEND_MARKER = "IMAGE_HEALTH_BACKEND_OK"
 CANN_ENV_SCRIPTS = (
     "/usr/local/Ascend/ascend-toolkit/set_env.sh",
     "/usr/local/Ascend/nnal/atb/set_env.sh",
 )
 
-FINDER_PTH_RE = re.compile(r"^\s*import\s+([A-Za-z_]\w*)")
+# PEP 660 editable finders always use module names of the form
+# __editable___<name>_finder; other `import ...` lines in .pth files
+# (e.g. distutils-precedence.pth's `import os; ...`) are not editables.
+FINDER_PTH_RE = re.compile(r"^\s*import\s+(__editable__\w+)")
 PATH_IN_QUOTE_RE = re.compile(r"['\"](/[^\s'\"]+)['\"]")
 
 
@@ -71,20 +82,25 @@ def default_site_packages() -> Path:
     return Path(sysconfig.get_paths()["purelib"])
 
 
-def build_import_command() -> list:
-    """Bash command that sources CANN (if present) then imports the entry chain."""
+def _cann_import_command(modules, marker) -> list:
+    """Bash command that sources CANN (if present) then imports the given modules."""
     parts = []
     for script in CANN_ENV_SCRIPTS:
         parts.append("[ -f %s ] && . %s || true" % (script, script))
     parts.append(
-        "%s -c \"import %s; print('%s')\""
-        % (
-            "python3",
-            ", ".join(ENTRY_MODULES),
-            MARKER,
-        )
+        "%s -c \"import %s; print('%s')\"" % (sys.executable, ", ".join(modules), marker)
     )
     return ["bash", "-c", " ; ".join(parts)]
+
+
+def build_import_command() -> list:
+    """Command for check 1: the entry chain must import in this interpreter."""
+    return _cann_import_command(ENTRY_MODULES, MARKER)
+
+
+def build_backend_command() -> list:
+    """Command for the Ascend-backend probe: the backend must import."""
+    return _cann_import_command(("triton.backends.ascend",), BACKEND_MARKER)
 
 
 def run_import_smoke(runner=subprocess.run, **_kwargs) -> CheckResult:
@@ -112,6 +128,32 @@ def _triton_ledgers(site: Path):
     return [(p.name[len("triton-"):-len(".dist-info")], p) for p in ledgers]
 
 
+def _record_owned_paths(record: Path):
+    if not record.exists():
+        return set()
+    owned = set()
+    for line in record.read_text(encoding="utf-8", errors="replace").splitlines():
+        path = line.split(",")[0].strip()
+        if path.startswith("triton/"):
+            owned.add(path)
+    return owned
+
+
+def _triton_record_overlap(site: Path) -> int:
+    """Count of triton/ files claimed by both the triton and triton_ascend ledgers."""
+    ledgers = _triton_ledgers(site)
+    if not ledgers:
+        return 0
+    ascend_ledgers = sorted(site.glob("triton_ascend-*.dist-info"))
+    if not ascend_ledgers:
+        return 0
+    triton_owned = _record_owned_paths(ledgers[0][1] / "RECORD")
+    overlap = set()
+    for ledger in ascend_ledgers:
+        overlap |= triton_owned & _record_owned_paths(ledger / "RECORD")
+    return len(overlap)
+
+
 def check_triton(site: Path, runner=subprocess.run) -> CheckResult:
     """Check 2: a single triton ledger that matches the installed files."""
     ledgers = _triton_ledgers(site)
@@ -119,8 +161,7 @@ def check_triton(site: Path, runner=subprocess.run) -> CheckResult:
     if len(ledgers) > 1:
         return CheckResult(
             "triton-consistency", False, True,
-            "multiple triton dist-info ledgers: %s"
-            % ", ".join(n for n, _ in ledgers),
+            "multiple triton dist-info ledgers: %s" % ", ".join(n for n, _ in ledgers),
         )
     if pkg.exists() and not ledgers:
         return CheckResult(
@@ -137,8 +178,26 @@ def check_triton(site: Path, runner=subprocess.run) -> CheckResult:
             "triton-consistency", True, True,
             "triton not installed; nothing to check",
         )
+    notes = []
+    ascend_ledger = sorted(site.glob("triton_ascend-*.dist-info"))
+    if ascend_ledger:
+        proc = runner(build_backend_command(), capture_output=True, text=True)
+        if proc.returncode != 0 or BACKEND_MARKER not in proc.stdout:
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return CheckResult(
+                "triton-consistency", False, True,
+                "triton_ascend ledger %s present but "
+                "`import triton.backends.ascend` failed: %s"
+                % (ascend_ledger[0].name, (tail[-1] if tail else "unknown error")),
+            )
+        notes.append("ascend backend imports")
+    overlap = _triton_record_overlap(site)
+    if overlap:
+        notes.append("%d triton/ file(s) claimed by both triton and triton_ascend "
+                    "ledgers (reported only; the fixed production image carries "
+                    "this overlap and imports cleanly)" % overlap)
     proc = runner(
-        ["python3", "-c", "import triton; print(triton.__version__)"],
+        [sys.executable, "-c", "import triton; print(triton.__version__)"],
         capture_output=True,
         text=True,
     )
@@ -150,10 +209,11 @@ def check_triton(site: Path, runner=subprocess.run) -> CheckResult:
         )
     ledger_ver = ledgers[0][0]
     attr_ver = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "?"
+    suffix = (" (%s)" % "; ".join(notes)) if notes else ""
     if attr_ver == ledger_ver:
         return CheckResult(
             "triton-consistency", True, True,
-            "ledger and files agree at %s" % ledger_ver,
+            "ledger and files agree at %s%s" % (ledger_ver, suffix),
         )
     # Measured 2026-12-17 on the fixed v0.32.0 production image: ledger
     # 3.5.0 vs triton.__version__ 3.2.0, yet the full entry chain imports
@@ -164,20 +224,17 @@ def check_triton(site: Path, runner=subprocess.run) -> CheckResult:
         "triton-consistency", True, False,
         "ledger says %s but triton.__version__ is %s (reported only; "
         "an importable image may carry out-of-band drift, see "
-        "vllm-project/vllm-ascend#26731)" % (ledger_ver, attr_ver),
+        "vllm-project/vllm-ascend#26731)%s" % (ledger_ver, attr_ver, suffix),
     )
 
 
-def _finder_targets(site: Path, pth_line: str):
-    """Targets recorded by a finder-style editable (.pth doing `import __editable___X_finder`).
+def _finder_targets(site: Path, finder_mod: str):
+    """Targets recorded by a finder-style editable's `__editable___X_finder.py`.
 
     Returns (path, require_py) pairs: MAPPING values are code dirs (must
     contain .py), NAMESPACES values are data dirs (existence only).
     """
-    m = FINDER_PTH_RE.match(pth_line)
-    if not m:
-        return []
-    finder = site / (m.group(1) + ".py")
+    finder = site / (finder_mod + ".py")
     if not finder.exists():
         return []
     out = []
@@ -191,27 +248,43 @@ def _finder_targets(site: Path, pth_line: str):
 
 
 def _editable_targets(site: Path):
-    """All editable (PEP 660) install targets recorded under site-packages."""
+    """All editable (PEP 660) install targets recorded under site-packages.
+
+    Returns (targets, broken): targets maps path -> require_py, broken lists
+    dangling references (e.g. a .pth importing a finder module whose .py
+    file no longer exists) that must fail the gate.
+    """
     targets = {}
+    broken = []
     for pth in sorted(site.glob("*.pth")):
         for line in pth.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             if line.startswith("import "):
-                for path, require_py in _finder_targets(site, line):
+                m = FINDER_PTH_RE.match(line)
+                if not m:
+                    continue
+                finder_mod = m.group(1)
+                if not (site / (finder_mod + ".py")).exists():
+                    broken.append("%s (finder module missing)" % pth.name)
+                    continue
+                for path, require_py in _finder_targets(site, finder_mod):
                     targets[path] = require_py
             else:
-                targets[line] = True
+                target_path = Path(line)
+                if not target_path.is_absolute():
+                    target_path = site / target_path
+                targets[str(target_path.resolve())] = True
     for du in sorted(site.glob("*.dist-info/direct_url.json")):
         try:
             data = json.loads(du.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             continue
         url = data.get("url") or ""
-        if url.startswith("file://") and data.get("dir_info", {}).get("editable"):
-            targets[url[len("file://"):] or "/"] = True
-    return targets
+        if data.get("dir_info", {}).get("editable") and urlparse(url).scheme == "file":
+            targets[unquote(urlparse(url).path) or "/"] = True
+    return targets, broken
 
 
 def check_editables(site: Path) -> CheckResult:
@@ -221,16 +294,19 @@ def check_editables(site: Path) -> CheckResult:
     "installs" cleanly, then dies on first import (the vllm_ascend failure
     in vllm-project/vllm-ascend#26731).
     """
-    targets = _editable_targets(site)
-    if not targets:
+    targets, broken = _editable_targets(site)
+    if not targets and not broken:
         return CheckResult("editable-survival", True, True, "no editable installs found")
-    dead = []
+    dead = list(broken)
     for path, require_py in sorted(targets.items()):
         t = Path(path)
         if not t.exists():
             dead.append("%s (missing)" % path)
-        elif require_py and not any(t.rglob("*.py")):
-            dead.append("%s (no .py files)" % path)
+        elif require_py:
+            if t.is_dir() and not any(t.rglob("*.py")):
+                dead.append("%s (no .py files)" % path)
+            elif t.is_file() and t.suffix != ".py":
+                dead.append("%s (not a .py file)" % path)
     if dead:
         return CheckResult(
             "editable-survival", False, True,
@@ -258,6 +334,11 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     site = Path(args.site_packages) if args.site_packages else default_site_packages()
+    if not site.is_dir():
+        print("site-packages directory %s does not exist; refusing to report "
+              "on a nonexistent target" % site)
+        print("IMAGE_HEALTH_GATE: FAIL")
+        return 1
     if args.verbose:
         print("site-packages: %s" % site)
         print("import command: %s" % " ".join(build_import_command()))
