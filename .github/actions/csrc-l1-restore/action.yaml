@@ -33,9 +33,17 @@ outputs:
   csrc-hash:
     value: ${{ steps.key.outputs.csrc_hash }}
   cache-hit:
-    value: ${{ steps.restore.outputs.cache-hit }}
+    value: ${{ steps.restore-retry.outputs.cache-hit || steps.restore.outputs.cache-hit }}
   cache-matched-key:
-    value: ${{ steps.restore.outputs.cache-matched-key }}
+    value: ${{ steps.restore-retry.outputs.cache-matched-key || steps.restore.outputs.cache-matched-key }}
+  restore-failed:
+    description: >-
+      true when a snapshot exists but could not be downloaded, even after one
+      retry. The local cache is then incomplete, so the caller must not save
+      a snapshot that would become the newest restore-keys match and shadow
+      the existing one.
+    value: >-
+      ${{ steps.probe.outcome == 'success' && steps.restore-retry.outputs.cache-hit == '' }}
 
 runs:
   using: composite
@@ -80,6 +88,67 @@ runs:
         restore-keys: |
           ${{ steps.key.outputs.same_csrc_prefix }}
           ${{ steps.key.outputs.compat_prefix }}
+
+    # The cache action soft-fails a broken download and reports it the same
+    # way as a genuine miss ("Cache not found", step succeeds, cache-hit
+    # unset), so the workflow cannot tell whether a download was attempted.
+    # This lookup-only check is the only way to observe the hit signal.
+    - name: Check for an existing L1 snapshot
+      id: probe
+      if: >-
+        steps.key.outputs.supported == 'true' &&
+        steps.restore.outputs.cache-hit == ''
+      continue-on-error: true
+      uses: runs-on/cache/restore@v5
+      env:
+        RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
+        RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com
+        RUNS_ON_S3_FORCE_PATH_STYLE: "false"
+        AWS_S3_FORCE_PATH_STYLE: "false"
+        AWS_REGION: ap-southeast-1
+        RUNS_ON_RUNNER_NAME: ""
+      with:
+        path: ${{ inputs.cache-dir }}
+        key: ${{ steps.key.outputs.primary_key }}
+        restore-keys: |
+          ${{ steps.key.outputs.same_csrc_prefix }}
+          ${{ steps.key.outputs.compat_prefix }}
+        lookup-only: true
+        fail-on-cache-miss: true
+
+    # Retry the download once with a fresh connection; the observed failure
+    # mode is a stalled transfer that the segment timeout abandons.
+    - name: Retry L1 snapshot restore
+      id: restore-retry
+      if: >-
+        steps.key.outputs.supported == 'true' &&
+        steps.restore.outputs.cache-hit == '' &&
+        steps.probe.outcome == 'success'
+      continue-on-error: true
+      uses: runs-on/cache/restore@v5
+      env:
+        RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
+        RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com
+        RUNS_ON_S3_FORCE_PATH_STYLE: "false"
+        AWS_S3_FORCE_PATH_STYLE: "false"
+        AWS_REGION: ap-southeast-1
+        RUNS_ON_RUNNER_NAME: ""
+      with:
+        path: ${{ inputs.cache-dir }}
+        key: ${{ steps.key.outputs.primary_key }}
+        restore-keys: |
+          ${{ steps.key.outputs.same_csrc_prefix }}
+          ${{ steps.key.outputs.compat_prefix }}
+
+    - name: Report L1 restore failure
+      if: >-
+        steps.key.outputs.supported == 'true' &&
+        steps.restore.outputs.cache-hit == '' &&
+        steps.probe.outcome == 'success' &&
+        steps.restore-retry.outputs.cache-hit == ''
+      shell: bash
+      run: |
+        echo "::warning::Failed to restore the L1 snapshot after one retry. The local cache is incomplete, so save is skipped."
 
     - name: Reset L1 update marker
       if: steps.key.outputs.supported == 'true'

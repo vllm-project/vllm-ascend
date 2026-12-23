@@ -228,6 +228,7 @@ jobs:
         with:
           cache-dir: ${{ steps.incremental-cache-restore.outputs.cache-dir }}
           primary-key: ${{ steps.incremental-cache-restore.outputs.primary-key }}
+          restore-failed: ${{ steps.incremental-cache-restore.outputs.restore-failed }}
           access-key-id: ${{ env.OBS_CACHE_WRITE_ACCESS_KEY_ID }}
           secret-access-key: ${{ env.OBS_CACHE_WRITE_SECRET_ACCESS_KEY }}
 
@@ -248,3 +249,16 @@ jobs:
             vllm_ascend/lib
             vllm_ascend/include
           key: ${{ fromJSON(inputs.target).cache_key }}
+
+      - name: Fail on L1 snapshot restore failure
+        if: steps.incremental-cache-restore.outputs.restore-failed == 'true'
+        shell: bash
+        run: |
+          {
+            echo "### L1 snapshot restore failed"
+            echo "A snapshot exists in OBS but could not be downloaded after one retry."
+            echo "L1 save was skipped so the existing snapshot stays the newest restore-keys match."
+            echo "Re-run this job to retry the download and persist a complete snapshot."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::L1 snapshot download failed after one retry (OBS timeout?). L1 save skipped; L0 was saved. Re-run this job to retry saving a complete L1 snapshot."
+          exit 1

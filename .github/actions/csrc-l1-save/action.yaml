@@ -7,6 +7,14 @@ inputs:
     description: Same workspace-relative transport path used by the restore action.
   primary-key:
     required: true
+  restore-failed:
+    required: false
+    default: 'false'
+    description: >-
+      true when a snapshot exists in the bucket but could not be downloaded
+      even after retry. Saving then would publish an incomplete snapshot
+      under a newer key, which restore-keys prefers over the fuller snapshot
+      still in the bucket.
   access-key-id:
     required: false
     default: ''
@@ -23,9 +31,13 @@ runs:
       env:
         CACHE_DIR: ${{ inputs.cache-dir }}
         PRIMARY_KEY: ${{ inputs.primary-key }}
+        RESTORE_FAILED: ${{ inputs.restore-failed }}
       run: |
         set -euo pipefail
-        if [ -n "$PRIMARY_KEY" ] \
+        if [ "$RESTORE_FAILED" = "true" ]; then
+          echo "present=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::L1 restore failed after retry; skip saving the incomplete local cache."
+        elif [ -n "$PRIMARY_KEY" ] \
           && [ -d "$CACHE_DIR" ] \
           && [ -f "$CACHE_DIR/.updated" ]; then
           echo "present=true" >> "$GITHUB_OUTPUT"
