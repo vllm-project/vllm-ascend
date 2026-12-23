@@ -97,9 +97,10 @@ def _is_mxfp8_dynamic(linear) -> bool:
     return isinstance(inner_method, AscendW8A8MXFP8DynamicLinearMethod)
 
 
-# The indexer K cache dtype each Ascend part implements. A5 quantizes to fp8
+# The C8 indexer K cache dtype each Ascend part implements. A5 quantizes to fp8
 # inside ``indexer_compress_epilog_v2``; A3's scatter
-# (``npu_scatter_nd_update_sk``) only takes int8 updates. Same shape as
+# (``npu_scatter_nd_update_sk``) only takes int8 updates. C4 formats store packed
+# bytes and are resolved separately below. Same shape as
 # ``DSA_INDEXER_KV_DTYPES`` in ``vllm/v1/attention/backends/mla/indexer.py``.
 _A5_INDEXER_KV_DTYPES = ("fp8",)
 _A3_INDEXER_KV_DTYPES = ("int8",)
@@ -111,12 +112,24 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     The indexer K cache has no bf16 write path, so ``indexer_kv_dtype="auto"``
     resolves to the dtype this part implements and any other request is rejected
     up front, instead of failing later with a cryptic ACLNN dtype mismatch.
+    The C4 values (``hif4`` and ``mxfp4``) select packed-byte caches whose
+    geometry is decided by :mod:`vllm_ascend.device.indexer_c4`.
     """
-    if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
+    from vllm_ascend.device import indexer_c4
+
+    supports_compressed_cache = get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
+    if supports_compressed_cache:
         supported, default_kv_dtype, expected_dtype = _A5_INDEXER_KV_DTYPES, "fp8", torch.float8_e4m3fn
     else:
         supported, default_kv_dtype, expected_dtype = _A3_INDEXER_KV_DTYPES, "int8", torch.int8
     indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(default_kv_dtype)
+    if indexer_kv_dtype in indexer_c4.C4_INDEXER_KV_DTYPES:
+        if not supports_compressed_cache:
+            raise ValueError(
+                f"indexer_kv_dtype={indexer_kv_dtype!r} requires the DeepSeek V4 compressed-cache platform"
+            )
+        # C4 stores packed bytes; the cache spec selects the HiF4 or MX geometry.
+        return torch.uint8
     if indexer_kv_dtype not in supported:
         raise ValueError(
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the DeepSeek V4 "
@@ -148,6 +161,23 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
         num_states = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
+        if self.dtype == torch.uint8:
+            # Indexer C4: head_dim 4-bit values packed two per byte, plus the
+            # trailing scale plane -- float32 per 64 values (HiFloat4).
+            from vllm_ascend.device import indexer_c4
+
+            c4_spec = AscendMLAAttentionSpec(
+                block_size=num_states * self.compress_ratio,
+                num_kv_heads=1,
+                head_size=self.head_dim // 2,
+                dtype=torch.uint8,
+                model_version="deepseek_v4",
+                cache_dtype_str=self.cache_config.cache_dtype,
+                scale_dim=indexer_c4.scale_dim(self.head_dim, vllm_config),
+                scale_dtype=indexer_c4.scale_dtype(vllm_config),
+                tokens_per_state=self.compress_ratio,
+            )
+            return c4_spec
         return AscendMLAAttentionSpec(
             block_size=num_states * self.compress_ratio,
             num_kv_heads=1,

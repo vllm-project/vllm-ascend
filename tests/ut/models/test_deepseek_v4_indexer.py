@@ -508,6 +508,8 @@ class TestGetIndexerKDtype:
             ("int8", False, torch.int8),
             ("auto", True, torch.float8_e4m3fn),
             ("fp8", True, torch.float8_e4m3fn),
+            ("hif4", True, torch.uint8),
+            ("mxfp4", True, torch.uint8),
         ],
     )
     def test_resolves_auto_to_platform_default_and_keeps_explicit_values(
