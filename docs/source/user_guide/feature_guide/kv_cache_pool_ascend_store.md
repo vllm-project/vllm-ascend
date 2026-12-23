@@ -49,7 +49,7 @@ KV Cache supports the following three external storage backends, choose the stor
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | Requires `openyuanrong-datasystem` |
+    | Software Dependencies | Requires `openyuanrong-datasystem==0.10.0` |
     | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• Under `P2P_TRANSFER` or FabricMem mode, client-side device memory pre-registration is always skipped regardless of `enable_dev_mem_pregister` value. |
 
 ### Upgrading Pools with Strided MLA Caches
@@ -1394,7 +1394,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 #### Step 1: Install Yuanrong Datasystem
 
 ```bash
-pip install openyuanrong-datasystem
+pip install "openyuanrong-datasystem==0.10.0"
 python -c "import yr.datasystem; print('Yuanrong Datasystem is ready')"
 dscli --version
 ```
@@ -1522,9 +1522,7 @@ dscli start -w \
   --arena_per_tenant 1 \
   --enable_huge_tlb true \
   --enable_fallocate false \
-  --rpc_thread_num 64 \
   --oc_thread_num 64 \
-  --enable_worker_worker_batch_get true \
   --sc_regular_socket_num 0 \
   --sc_stream_socket_num 0
 ```
@@ -1554,9 +1552,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `arena_per_tenant` | int | No default | No | Positive integer | Shared memory arena count per tenant. Conservative starting point: 1. |
 | `enable_huge_tlb` | bool | No default | No | true / false | Use HugeTLB pages for shared memory. Reserve enough 2 MiB huge pages before starting the worker. |
 | `enable_fallocate` | bool | No default | No | true / false | Execute fallocate for shared memory file. Recommended false with HugeTLB. |
-| `rpc_thread_num` | int | No default | No | Positive integer | RPC/ZMQ service concurrency. |
 | `oc_thread_num` | int | No default | No | Positive integer | Object Cache business thread pool size. |
-| `enable_worker_worker_batch_get` | bool | No default | No | true / false | Enable batched Object Cache reads between Workers. |
 | `sc_regular_socket_num` | int | 0 | No | >= 0 | Stream Cache regular socket count. Keep at 0 when KV Pool does not use Stream Cache. |
 | `sc_stream_socket_num` | int | 0 | No | >= 0 | Stream Cache stream socket count. Keep at 0 when KV Pool does not use Stream Cache. |
 | `remote_h2d_device_ids` | str | empty | No | Comma-separated device IDs, e.g., `"0,1,2,3,4,5,6,7"` | Non-empty enables worker-side Remote H2D. Using multiple available NPU device IDs is recommended. |
@@ -1645,9 +1641,7 @@ dscli start -w \
   --arena_per_tenant 1 \
   --enable_huge_tlb true \
   --enable_fallocate false \
-  --rpc_thread_num 64 \
   --oc_thread_num 64 \
-  --enable_worker_worker_batch_get true \
   --sc_regular_socket_num 0 \
   --sc_stream_socket_num 0 \
   --remote_h2d_device_ids "0,1,2,3,4,5,6,7"
@@ -1656,7 +1650,7 @@ dscli start -w \
 For HIXL HCCS links (Atlas A3 with HCCS reachability), set `--remote_h2d_link_type "HCCS"` and the HIXL buffer-pool parameter. The IP in `--worker_address` is also used as the HIXL endpoint IP, so use a reachable address rather than `127.0.0.1` or `0.0.0.0`. HIXL RoCE direct mode is a sub-mode of HCCS selected by `HCCL_INTRA_ROCE_ENABLE=1` on both sides and additionally requires a reachable RoCE link:
 
 ```bash
-dscli start --interleave 0-7 -w \
+dscli start -w \
   --worker_address "${WORKER_IP}:31501" \
   --coordinator_address "${COORDINATOR_ADDRESS}" \
   --log_dir "/var/log/yuanrong/worker" \
@@ -1664,9 +1658,7 @@ dscli start --interleave 0-7 -w \
   --arena_per_tenant 1 \
   --enable_huge_tlb true \
   --enable_fallocate false \
-  --rpc_thread_num 64 \
   --oc_thread_num 64 \
-  --enable_worker_worker_batch_get true \
   --sc_regular_socket_num 0 \
   --sc_stream_socket_num 0 \
   --remote_h2d_device_ids "0,1,2,3,4,5,6,7" \
@@ -1674,6 +1666,7 @@ dscli start --interleave 0-7 -w \
   --remote_h2d_hccs_buffer_pool "4:8"
 ```
 
+- To spread large Worker memory allocations across NUMA nodes, you can specify `--interleave <nodes>` before `-w`. This optional flag uses `numactl` to allocate pages in round-robin order across the selected NUMA nodes. Omit it if the host or container does not support or permit NUMA memory policies.
 - Make sure the NPU driver, firmware, and CANN toolkit required by Yuanrong Remote H2D are installed and visible to the worker process. In containers, mount the Ascend driver path, `npu-smi`, `hccn_tool`, `/etc/hccn.conf`, `/etc/ascend_install.info`, and the required `/dev/davinci*` devices.
 - When the worker uses `--remote_h2d_link_type "HCCS"`, the client process must also export `DS_RH2D_LINK_TYPE=HCCS` before starting vLLM (the backend does not export it automatically); `ROCE` is the datasystem default and needs no env var.
 - Verify the NPU and RoCE environment before enabling the client flag:
@@ -1749,7 +1742,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 #### Yuanrong Worker Parameter Tuning
 
-- Thread counts such as `rpc_thread_num` and `oc_thread_num` are tuning starting points. Adjust them according to available CPU cores and measured request throughput.
+- Adjust `oc_thread_num` based on available CPU cores and measured request throughput.
 - With `shared_memory_size_mb=40960`, reserve at least 20480 2 MiB huge pages:
   
   ```bash
