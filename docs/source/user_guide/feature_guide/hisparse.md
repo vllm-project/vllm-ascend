@@ -198,22 +198,13 @@ page size without block-size scaling.
 
 #### Combining HiSparse with AscendStore
 
-Use this configuration when one instance runs both Prefill and Decode.
-HiSparse maintains the main KV in Host DDR and Indexer K on the NPU.
-AscendStore saves and restores complete blocks from both groups across requests.
+When Prefill and Decode run in one instance, AscendStore can save and restore
+complete blocks of Host KV and NPU Indexer K across requests.
 
-Use the vLLM Core revision pinned by your vLLM Ascend build. Choose one
-backend below. In both examples, `MultiConnector` lists `HiSparseConnector`
-first and `AscendStoreConnector` second. See [AscendStore settings](#ascendstore-settings)
-for the shared options.
-
-##### MemCache
-
-Follow the [MemCache setup](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) and set
-`protocol=host_tcp` in the MemCache local configuration. In the
-[basic example](#usage-example), keep the attention options for your model,
-enable prefix caching and replace the value of `--kv-transfer-config` with
-the following JSON.
+Use the vLLM Core revision pinned by your vLLM Ascend build. Keep the attention
+options from the [basic example](#usage-example), enable prefix caching and
+pass the following JSON to `--kv-transfer-config`. Choose the backend in the
+`AscendStoreConnector` entry.
 
 ```json
 {
@@ -236,71 +227,33 @@ the following JSON.
 }
 ```
 
+See [AscendStore settings](#ascendstore-settings) for the shared options and
+[Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
+for verification.
+
+##### MemCache
+
+Keep `"backend": "memcache"` and set `protocol` to `host_tcp` in the
+[MemCache configuration](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+
 ##### Experimental direct Mooncake Store transfers over HIXL
 
-This example uses BF16 KV on Ascend 950DT. Mooncake Store registers the
-existing Host and Device buffers directly. The connector allocates no
-intermediate KV buffers.
+Change `"backend": "memcache"` to `"backend": "mooncake"`. Follow the
+[Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
+to set `MOONCAKE_CONFIG_PATH` and use `protocol=ascend`. Disable SSD offload,
+SSD prefetch and sleep mode. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
 
-Use an isolated DDR pool. A [timed-out PUT](https://github.com/kvcache-ai/Mooncake/issues/4491)
-can overwrite another object if the Store reuses its destination before the
-transfer finishes. Stop using the affected pool after a timeout and rebuild
-it from trusted data before reuse.
-
-Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
-to start the master and prepare `mooncake.json`. Set `protocol` to `ascend`,
-disable SSD offload and prefetch, and leave sleep mode off.
-
-Replace the two paths below. Use the same environment for the scheduler and
-workers. If you already set `ASCEND_GLOBAL_RESOURCE_CONFIG`, merge the protocol
-setting into your existing configuration, inside `store` if that section exists.
-The example uses eight NPUs and 16 GiB of Host memory per worker for HiSparse.
-Adjust both values and add any weight quantization options your model requires.
+On Ascend 950, configure both endpoints for the scheduler and workers to avoid
+duplicate Host registration. If your configuration has a `store` section,
+set the protocol there.
 
 ```bash
-export MODEL_PATH=/path/to/model
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
-unset ASCEND_ENABLE_USE_FABRIC_MEM
 export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}'
-
-VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
-  --tensor-parallel-size 8 \
-  --block-size 128 \
-  --kv-cache-dtype bfloat16 \
-  --enable-prefix-caching \
-  --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true}}' \
-  --kv-transfer-config '{
-    "kv_connector": "MultiConnector",
-    "kv_role": "kv_both",
-    "kv_connector_extra_config": {
-      "connectors": [
-        {
-          "kv_connector": "HiSparseConnector",
-          "kv_role": "kv_both",
-          "kv_connector_extra_config": {"host_pool_gib": 16}
-        },
-        {
-          "kv_connector": "AscendStoreConnector",
-          "kv_role": "kv_both",
-          "kv_connector_extra_config": {
-            "backend": "mooncake",
-            "load_async": true,
-            "use_layerwise": false,
-            "discard_partial_chunks": true
-          }
-        }
-      ]
-    }
-  }'
 ```
 
-Configure both Host and Device endpoints. With only a Device endpoint, the
-first PUT can fail when HIXL tries to register Host memory that HiSparse
-already mapped. HIXL 9.3.0 on Ascend 950DT also accepts `"ub_ctp"` for both
-endpoints. The connector warns about other settings and leaves link selection
-to HIXL.
-
-After startup, [verify external prefix reuse](#monitoring-ascendstore-prefix-reuse).
+Use an isolated DDR pool. A [timed-out PUT](https://github.com/kvcache-ai/Mooncake/issues/4491)
+can overwrite another object. Stop using the affected pool and rebuild it
+from trusted data before reuse.
 
 #### Qualifying direct Mooncake Store transfers over MemFabric
 
