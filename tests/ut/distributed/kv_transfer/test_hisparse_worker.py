@@ -271,7 +271,7 @@ def test_worker_reuses_core_local_events(monkeypatch):
 
     events = (object(), object())
     manager = NS(is_host_writer=False, shared_region=None)
-    monkeypatch.setattr(worker, "uses_memfabric_pd", lambda transfer: True)
+    monkeypatch.setattr(worker, "shared_host_pd_backend", lambda transfer: "mooncake")
     monkeypatch.setattr(worker.AscendHiSparseOffloadManager, "from_host_pool", lambda pool: manager)
 
     def initialize(state, *args, **kwargs):

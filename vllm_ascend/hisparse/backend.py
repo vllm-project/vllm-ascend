@@ -325,12 +325,31 @@ class AscendHiSparseBackend(HiSparseBackend):
     def _restore_mapped_pages(
         self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
     ) -> None:
-        from memfabric_hybrid import offload
-
         # Followers import a device mapping. Their CPU tensors only describe the owner's offsets.
         device = mapping.device
-        mapped_src = src.to(device=device, non_blocking=True) + (mapping.device_ptr - mapping.host_address)
         device_dst = dst.to(device=device, non_blocking=True)
+        if hasattr(getattr(mapping, "tensor", None), "_mooncake_segment"):
+            from vllm_ascend.ops.triton.batch_memcpy import batch_memcpy_kernel
+
+            mapped_src = mapping.device_address_tensor(src, sizes).to(device=device, non_blocking=True)
+            lengths = sizes.to(device=device, dtype=torch.int64, non_blocking=True)
+            # All descriptors target mapping.device; reuse the existing byte-copy
+            # kernel on Core's restore stream without adding synchronization.
+            if any(
+                t.ndim != 1 or t.dtype != torch.int64 or not t.is_contiguous()
+                for t in (mapped_src, device_dst, lengths)
+            ):
+                raise ValueError("Mapped page copy requires contiguous int64 descriptor vectors")
+            if mapped_src.shape != device_dst.shape or mapped_src.shape != lengths.shape:
+                raise ValueError("Mapped page copy descriptors must have matching shapes")
+            if mapped_src.numel():
+                batch_memcpy_kernel[(mapped_src.numel(),)](mapped_src, device_dst, lengths, BLOCK_SIZE=4096)
+            return
+
+        # Keep the existing MemFabric implementation unchanged for its users.
+        from memfabric_hybrid import offload
+
+        mapped_src = src.to(device=device, non_blocking=True) + (mapping.device_ptr - mapping.host_address)
         lengths = sizes.to(device=device, dtype=torch.int32, non_blocking=True)
         num_descriptors = src.numel()
         count = torch.full((1,), num_descriptors, dtype=torch.int32, device=device)
