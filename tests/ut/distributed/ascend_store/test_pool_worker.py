@@ -5887,7 +5887,9 @@ def test_probe_pool_missing_keys_handles_mixed_failed_codes(review_layerwise_wor
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.require_aligned_batch_results",
         return_value=[0, None, -900],
     ):
-        missing = worker._probe_pool_missing_keys(["a", "b", "c"], lambda keys: [0, None, -900], "Pool", fail_open=False)
+        missing = worker._probe_pool_missing_keys(
+            ["a", "b", "c"], lambda keys: [0, None, -900], "Pool", fail_open=False
+        )
         assert missing == []
 
 
