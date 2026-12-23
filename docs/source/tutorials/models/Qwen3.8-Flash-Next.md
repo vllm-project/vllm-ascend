@@ -110,11 +110,14 @@ Select the image for your target hardware.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /root/.cache:/root/.cache \
       -it $IMAGE bash
     ```
 
 The A2/A3 `/etc/hccn.conf` mount supplies the communication configuration for the PD examples; check that the host file exists, and omit this mount if running only colocated deployment.
+
+For 950DT products PD deployments, prepare the platform-generated `/etc/hccl_rootinfo.json` and `/etc/hixlep/` configuration described in the [950DT container requirements](../features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-container-requirements), and add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json` to the `docker run` command. The example already mounts `/etc/hixlep/`. Add `-v /lib/route.conf:/lib/route.conf:ro` only when required for the selected CANN version and transport, as specified by those requirements. Verify that each host source exists before starting the container.
 
 Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM-Ascend can be imported:
 
@@ -260,6 +263,7 @@ Verify that all host device and file paths exist before running Docker.
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
       -v /etc/hixlep:/etc/hixlep \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
       -v /etc/hccn.conf:/etc/hccn.conf:ro \
       -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
       -v /root/.cache:/root/.cache \
@@ -472,7 +476,7 @@ The response should list the configured model name. After startup, use [Section 
 
 ### 5.2 Basic PD Separation Deployment
 
-Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
+Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#4-mooncake-component-preparation). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
 For 950DT products, basic PD, the image-and-text 10k case, and the long-context case use the same Docker container setup from [Section 4.1](#41-docker-image-installation), under the `950DT products` tab.
 

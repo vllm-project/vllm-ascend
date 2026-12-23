@@ -1,0 +1,233 @@
+test_name: "GLM-5.3-Flash-W8A8C8-A3-3P1D-128K"
+model: "Eco-Tech/GLM-5.3-Flash-w8a8"
+num_nodes: 4
+npu_per_node: 16
+dp_load_balancing: external
+
+routing:
+  type: disaggregated_prefill
+  groups:
+    prefiller: [0, 1, 2]
+    decoder: [3]
+
+config:
+  - node_index: 0
+    port_start: 9081
+    dp_rpc_port: 12325
+    dp_size: 1
+    dp_size_local: 1
+    dp_rank_start: 0
+    tp_size: 1
+    cp_size: 16
+    dp_address: "${NODE_0_IP}"
+
+  - node_index: 1
+    port_start: 9081
+    dp_rpc_port: 12325
+    dp_size: 1
+    dp_size_local: 1
+    dp_rank_start: 0
+    tp_size: 1
+    cp_size: 16
+    dp_address: "${NODE_1_IP}"
+
+  - node_index: 2
+    port_start: 9081
+    dp_rpc_port: 12325
+    dp_size: 1
+    dp_size_local: 1
+    dp_rank_start: 0
+    tp_size: 1
+    cp_size: 16
+    dp_address: "${NODE_2_IP}"
+
+  - node_index: 3
+    port_start: 9900
+    dp_rpc_port: 12325
+    dp_size: 16
+    dp_size_local: 16
+    dp_rank_start: 0
+    tp_size: 1
+    dp_address: "${NODE_3_IP}"
+
+env_common: &env_common
+  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions/glm53"
+  VLLM_USE_MODELSCOPE: "true"
+  VLLM_USE_FASTOKENS: "1"
+  VLLM_SERVER_DEV_MODE: "1"
+  SERVER_PORT: "${PORT}"
+  ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  HCCL_BUFFSIZE: "1024"
+  PYTHONHASHSEED: "0"
+  ACL_OP_INIT_MODE: "1"
+
+templates:
+  - node_index: 0
+    envs:
+      <<: *env_common
+    # Each Prefill node runs one independent DP1 engine.
+    server_cmd_template: &prefill_cmd
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "$SERVER_PORT"
+      - --data-parallel-size
+      - "${DP_SIZE}"
+      - --data-parallel-address
+      - "${DP_ADDRESS}"
+      - --data-parallel-rpc-port
+      - "${DP_RPC_PORT}"
+      - --tensor-parallel-size
+      - "${TP_SIZE}"
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --served-model-name
+      - "${MODEL}"
+      - --safetensors-load-strategy
+      - "prefetch"
+      - --max-model-len
+      - "1048576"
+      - --trust-remote-code
+      - --quantization
+      - "ascend"
+      - --limit-mm-per-prompt
+      - '{"image":7,"video":0}'
+      - --gpu-memory-utilization
+      - "0.92"
+      - --tool-call-parser
+      - "glm47"
+      - --reasoning-parser
+      - "glm47"
+      - --enable-auto-tool-choice
+      - --kv-cache-dtype
+      - "int8"
+      - --mamba-ssm-cache-dtype
+      - "bfloat16"
+      - --use-replayssm
+      - --speculative-config
+      - '{"num_speculative_tokens":5,"method":"deepseek_mtp","enforce_eager":false}'
+      - --prefill-context-parallel-size
+      - "${CP_SIZE}"
+      - --enable-eplb
+      - --eplb-config
+      - '{"window_size":300,"step_interval":300,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}'
+      - --max-num-seqs
+      - "64"
+      - --max-num-batched-tokens
+      - "16384"
+      - --prefix-cache-retention-interval
+      - "None"
+      - --enforce-eager
+      - --enable-prefix-caching
+      - --allowed-local-media-path
+      - "/"
+      - --additional-config
+      - '{"enable_shared_expert_dp":true,"enable_fused_mc2":2}'
+      - --kv-transfer-config
+      - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"36680"}'
+
+  - node_index: 1
+    envs:
+      <<: *env_common
+    server_cmd_template: *prefill_cmd
+
+  - node_index: 2
+    envs:
+      <<: *env_common
+    server_cmd_template: *prefill_cmd
+
+  - node_index: 3
+    envs:
+      <<: *env_common
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "$SERVER_PORT"
+      - --data-parallel-size
+      - "${DP_SIZE}"
+      - --data-parallel-address
+      - "${DP_ADDRESS}"
+      - --data-parallel-rpc-port
+      - "${DP_RPC_PORT}"
+      - --tensor-parallel-size
+      - "${TP_SIZE}"
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --served-model-name
+      - "${MODEL}"
+      - --safetensors-load-strategy
+      - "prefetch"
+      - --max-model-len
+      - "1048576"
+      - --trust-remote-code
+      - --quantization
+      - "ascend"
+      - --limit-mm-per-prompt
+      - '{"image":7,"video":0}'
+      - --gpu-memory-utilization
+      - "0.92"
+      - --tool-call-parser
+      - "glm47"
+      - --reasoning-parser
+      - "glm47"
+      - --enable-auto-tool-choice
+      - --kv-cache-dtype
+      - "int8"
+      - --mamba-ssm-cache-dtype
+      - "bfloat16"
+      - --use-replayssm
+      - --speculative-config
+      - '{"num_speculative_tokens":5,"method":"deepseek_mtp","enforce_eager":false}'
+      - --data-parallel-rank
+      - "${DP_RANK}"
+      - --max-num-seqs
+      - "40"
+      - --max-num-batched-tokens
+      - "240"
+      - --no-enable-prefix-caching
+      - --allowed-local-media-path
+      - "/"
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --additional-config
+      - >-
+        {
+         "multistream_overlap_shared_expert": false,
+         "enable_shared_expert_dp": true,
+         "enable_fused_mc2": 2,
+         "scheduler_config": {"recompute_scheduler_enable":true},
+         "enable_flashcomm1": false,
+         "finegrained_tp_config": {"qkv_iproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":1},
+         "ascend_compilation_config": {"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}
+        }
+      - --kv-transfer-config
+      - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"36680"}'
+
+benchmarks:
+  perf_warmup:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K-in131072-bs500-prefix90-glm51
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 3
+    max_out_len: 1
+    batch_size: 3
+    request_rate: 0
+  perf:
+    case_type: performance
+    # Confirm the source dataset for the 131072-token, 90%-prefix baseline.
+    dataset_path: vllm-ascend/GSM8K-in131072-bs500-prefix90-glm51
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    # Run one full batch when the source does not specify the sample count.
+    num_prompts: 576
+    max_out_len: 1024
+    batch_size: 144
+    request_rate: 0
+    baseline: 5048.76
+    threshold: 0.95

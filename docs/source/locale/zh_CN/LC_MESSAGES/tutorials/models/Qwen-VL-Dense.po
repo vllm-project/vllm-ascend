@@ -495,6 +495,6 @@ msgid "Expected result:"
 msgstr "预期结果："
 
 msgid ""
-"### Container Start Fails with a Glibc Version Error {: #docker-runtime-"
+"### Container Start Fails with a glibc Version Error {: #docker-runtime-"
 "glibc-faq }"
-msgstr "### 容器启动失败并出现 Glibc 版本错误 {: #docker-runtime-glibc-faq }"
+msgstr "### 容器启动失败并提示 glibc 版本错误 {: #docker-runtime-glibc-faq }"
