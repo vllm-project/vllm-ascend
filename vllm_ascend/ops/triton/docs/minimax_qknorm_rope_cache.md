@@ -69,11 +69,16 @@ compact A8C4 views or dense FP8 main K/V with contiguous token, head and
 lane dimensions. Other supported layouts use the cyclic kernel.
 
 Decode assigns Q tiles per KV group and index tiles once per row range.
-Multi-head K/V programs process all local heads of a row together. Targeting
-eight KV vectors per program yields two rows for four heads and four rows
-for two heads. Q tiles grow from four to eight rows when this brings the
-grid back within two waves. One KV group can use spare programs to write
-compact V separately or pair Q and index work for larger batches.
+Multi-head KV programs process all local KV heads of a row together.
+The initial KV tile targets eight vectors. The scheduler checks the
+available vector cores and widens Q from four to eight rows, then KV
+to four rows, when that saves a wave within the first two waves.
+Larger grids retain smaller tiles to keep the work balanced.
+
+A single KV group can split off compact V writes or pair Q and index
+work. With one index head, paired programs can use four-row compact KV
+tiles when they fit in a wave. Six-row Q and index tiles with eight-row
+KV tiles can also avoid a second wave.
 
 Each multi-head KV tile checks the live slots on device. Consecutive valid
 rows can use a bulk write per plane. A C4 tile may not cross a page's
@@ -82,9 +87,13 @@ These cases, partial tiles and scattered slots use masked row stores.
 Replaying a graph rechecks adjacency and the two independent slot maps.
 
 Dense FP8 prefill with one KV head and one index Q head uses a fixed grid.
-Q tiles hold eight rows. Index and KV tiles each hold 32. The cache loops
-distribute remainders from opposite ends of the grid. Long prefills can
-load consecutive RoPE rows together after checking the current positions.
+Q tiles hold eight rows. Index and KV tiles grow from 32 to 64 rows when
+one 32-row tile per core no longer covers the input. The two cache loops
+distribute their remaining tiles from opposite ends of the grid. With
+wide tiles, each core gets a contiguous range of Q tiles. The core
+processing a partial KV tile gets less Q work to offset masked accesses.
+The kernel checks consecutive positions on each KV tile before loading
+RoPE rows in bulk. Changed positions on replay use the same check.
 Other supported prefill layouts use the cyclic kernel.
 
 ### Storage and compilation
@@ -110,7 +119,7 @@ A replay can change tensor contents, but captured scalar bounds are fixed.
 | `INPUT_STRIDE`, `INDEX_INPUT_STRIDE`, `INDEX_OFFSET`, `POSITION_STRIDE`, `COS_SIN_STRIDE` | Select packed or split addressing and RoPE loads |
 | `PK_BLOCK`, `PV_BLOCK`, `SK_BLOCK`, `SV_BLOCK`, `COMPACT_A8C4` | Locate each data and scale plane including page gaps |
 | `EPS`, `INDEX_I32`, `KV_I32` | Fix normalization and select safe address widths from allocation sizes and page strides |
-| `Q_TILE`, `INDEX_TILE`, `KV_TILE`, `LONG_PREFILL`, `PREFILL`, `SPLIT_V`, `PAIR_QI` | Determine local tensor sizes, loops and program roles |
+| `Q_TILE`, `INDEX_TILE`, `KV_TILE`, `PREFILL`, `SPLIT_V`, `PAIR_QI` | Determine local tensor sizes, loops and program roles |
 | Pointer dtypes, alignment classes and scalar types | Affect the Triton signature even when runtime lengths do not specialize |
 | `enable_fp_fusion=False`, `multibuffer=False`, `hfusion_enable_multiple_consumer_fusion=True` | Preserve rounding and the tested buffer and fusion schedule |
 

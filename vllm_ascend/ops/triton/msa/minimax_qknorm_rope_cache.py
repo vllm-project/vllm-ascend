@@ -596,25 +596,23 @@ def _norm_rope_tile(
     rows = tl.load(ptr + tokens[:, None] * STRIDE + cols[None, :], valid[:, None], 0.0)
     x = rows.to(tl.float32).reshape(TILE * HEADS, 128)
     x = x * tl.rsqrt(tl.sum(x * x, 1) / 128 + EPS)[:, None] * scale
-    # All three consumers round the RoPE output to BF16. When compact, keep
-    # the unrotated lanes there, widening only the two rotary slices.
+    # Keep unrotated lanes in BF16. Widen only the rotary slices for arithmetic.
     x = x.to(tl.bfloat16)
     p = tl.load(pos + tokens * POSITION_STRIDE, valid, 0).to(tl.int64)
+    # Only the prefill K loop supplies a start. Recheck positions on every replay.
     if bulk_start is not None and COS_SIN_STRIDE == 64:
-        # The K/V loop always starts inside the input. Check every position on
-        # device since a captured graph can cross different requests on replay.
         first = tl.load(pos + bulk_start * POSITION_STRIDE).to(tl.int64)
-        seq = first + tl.arange(0, TILE)
-        if tl.min(((seq == p) & valid).to(tl.int32), 0) == 1:
-            cs = tl.load(table + first * 64 + tl.arange(0, TILE * 64)).reshape(TILE, 64).to(tl.float32)
-        else:
-            cs = tl.load(table + p[:, None] * COS_SIN_STRIDE + tl.arange(0, 64)[None, :]).to(tl.float32)
+        consecutive = tl.min(((first + tl.arange(0, TILE) == p) & valid).to(tl.int32), 0) == 1
     else:
-        cs = tl.load(table + p[:, None] * COS_SIN_STRIDE + tl.arange(0, 64)[None, :]).to(tl.float32)
+        first, consecutive = 0, False
+    if consecutive:
+        cs = tl.load(table + first * 64 + tl.arange(0, TILE * 64)).reshape(TILE, 64)
+    else:
+        cs = tl.load(table + p[:, None] * COS_SIN_STRIDE + tl.arange(0, 64)[None, :])
     a = extract_slice(x, (0, 0), (TILE * HEADS, 32), (1, 1)).reshape(TILE, HEADS, 32).to(tl.float32)
     b = extract_slice(x, (0, 32), (TILE * HEADS, 32), (1, 1)).reshape(TILE, HEADS, 32).to(tl.float32)
-    co = extract_slice(cs, (0, 0), (TILE, 32), (1, 1))[:, None, :]
-    si = extract_slice(cs, (0, 32), (TILE, 32), (1, 1))[:, None, :]
+    co = extract_slice(cs, (0, 0), (TILE, 32), (1, 1))[:, None, :].to(tl.float32)
+    si = extract_slice(cs, (0, 32), (TILE, 32), (1, 1))[:, None, :].to(tl.float32)
     x = insert_slice(x, (a * co - b * si).to(x.dtype).reshape(TILE * HEADS, 32), (0, 0), (TILE * HEADS, 32), (1, 1))
     x = insert_slice(x, (b * co + a * si).to(x.dtype).reshape(TILE * HEADS, 32), (0, 32), (TILE * HEADS, 32), (1, 1))
     return x
@@ -657,7 +655,7 @@ def _write_query_tile(
         Q_TILE,
         Q_PER_KV,
     )
-    q = q.to(tl.bfloat16).to(tl.float32)
+    q = q.to(tl.float32)
     q = tl.maximum(q, -448.0, propagate_nan=tl.PropagateNan.ALL)
     q = tl.minimum(q, 448.0, propagate_nan=tl.PropagateNan.ALL)
     tl.store(
@@ -804,7 +802,7 @@ def _write_main_cache_tile(
     KV_TILE: tl.constexpr,
     Q_PER_KV: tl.constexpr,
     SPLIT_V: tl.constexpr = False,
-    BULK_ROPE: tl.constexpr = False,
+    PREFILL: tl.constexpr = False,
     GROUPS: tl.constexpr = 1,
     KV_I32: tl.constexpr = False,
 ):
@@ -827,9 +825,9 @@ def _write_main_cache_tile(
         EPS,
         KV_TILE,
         GROUPS,
-        bulk_start=start if BULK_ROPE else None,
+        bulk_start=start if PREFILL else None,
     )
-    k = k.to(tl.bfloat16).to(tl.float32)
+    k = k.to(tl.float32)
     cols = tl.arange(0, GROUPS * 128)
     v = tl.load(
         packed + GROUPS * (Q_PER_KV + 1) * 128 + kt[:, None] * INPUT_STRIDE + cols[None, :], kv[:, None], 0.0
@@ -837,11 +835,18 @@ def _write_main_cache_tile(
     if KV_I32:
         # Keep negative int64 sentinels masked when narrowing.
         slot = tl.maximum(slot, -1).to(tl.int32)
-    if GROUPS > 1 or KV_TILE >= 16:
+    if GROUPS > 1 or PREFILL:
         # Validate the live mapping on every replay. Even consecutive slots
         # cannot cross a C4 page's scale plane or a gap between physical pages.
         first = tl.load(slots + start, start < NUM_SLOTS, -1).to(tl.int64)
-        contiguous = (first >= 0) & (tl.min((slot == first + tl.arange(0, KV_TILE)).to(tl.int32), 0) == 1)
+        if PREFILL:
+            contiguous = (first >= 0) & (tl.min((slot == first + tl.arange(0, KV_TILE)).to(tl.int32), 0) == 1)
+        else:
+            # The short decode tiles need only a few scalar comparisons.
+            contiguous = first >= 0
+            for i in tl.static_range(1, KV_TILE):
+                other = tl.load(slots + start + i, start + i < NUM_SLOTS, -1).to(tl.int64)
+                contiguous = contiguous & (other == first + i)
         if COMPACT_A8C4 or PK_BLOCK != GROUPS * 16384 or PV_BLOCK != GROUPS * 16384:
             contiguous = contiguous & ((first & 127) + KV_TILE <= 128)
     else:
@@ -859,13 +864,17 @@ def _write_main_cache_tile(
 
 
 @triton.jit
-def _prefill_q_start(core, grid, nq, extra):
-    # Price the extra K/V and index tiles as one and four Q tiles on A5.
-    # Subtract their prefix costs from equal shares of the total work.
-    work = nq + 5 * extra
+def _prefill_q_start(core, grid, nq, ni, tail):
+    # Price extra KV and index tiles as one and five Q tiles on A5.
+    extra = ni % grid
+    work = nq + 6 * extra
     kv = tl.minimum(core, extra)
     index = tl.maximum(core - (grid - extra), 0)
-    return core * work // grid - kv - 4 * index
+    # The partial KV tile uses masked loads and stores. Leave enough Q work
+    # for a core that owns both remainders so the boundaries stay monotonic.
+    last = (ni - 1) % grid
+    penalty = tl.where(tail, tl.minimum(work // grid - 6, 6), 0)
+    return core * (work + penalty) // grid - kv - 5 * index - tl.where(core > last, penalty, 0)
 
 
 @triton.jit(do_not_specialize=["NUM_TOKENS", "NUM_SLOTS"])
@@ -909,7 +918,6 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
     INDEX_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     INDEX_I32: tl.constexpr,
-    LONG_PREFILL: tl.constexpr,
     PREFILL: tl.constexpr,
     GROUPS: tl.constexpr,
     Q_PER_KV: tl.constexpr,
@@ -924,13 +932,12 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
 
     if PREFILL:
         nq = (rows + Q_TILE - 1) // Q_TILE
-        # Long prefills reuse a fixed grid across all three sets of tiles.
         grid = tl.num_programs(0).to(tl.int64)
-        if LONG_PREFILL:
-            tl.static_assert(INDEX_TILE == KV_TILE)
-            extra = ni % grid
-            qfirst = _prefill_q_start(pid, grid, nq, extra)
-            qend = _prefill_q_start(pid + 1, grid, nq, extra)
+        tl.static_assert(INDEX_TILE == KV_TILE)
+        if KV_TILE == 64:
+            tail = rows % KV_TILE != 0
+            qfirst = _prefill_q_start(pid, grid, nq, ni, tail)
+            qend = _prefill_q_start(pid + 1, grid, nq, ni, tail)
             qstep = 1
         else:
             qfirst, qend, qstep = pid, nq, grid
@@ -977,57 +984,46 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
                 INDEX_TILE,
                 INDEX_I32,
             )
-        # The long path has at least two complete K/V tiles per core.
-        # Use the second tile as a hint to skip repeated checks on scattered
-        # inputs. Every bulk load still validates its own full tile on device.
-        if LONG_PREFILL and COS_SIN_STRIDE == 64:
-            sample = (pid + grid) * KV_TILE
-            p0 = tl.load(positions + sample * POSITION_STRIDE).to(tl.int64)
-            p = tl.load(positions + (sample + tl.arange(0, KV_TILE)) * POSITION_STRIDE).to(tl.int64)
-            use_bulk = tl.min((p == p0 + tl.arange(0, KV_TILE)).to(tl.int32), 0)
-        else:
-            use_bulk = 0
-        for mode in tl.static_range(2 if LONG_PREFILL and COS_SIN_STRIDE == 64 else 1):
-            if use_bulk == mode:
-                for ki in range(pid, (NUM_TOKENS + KV_TILE - 1) // KV_TILE, grid):
-                    _write_main_cache_tile(
-                        ki,
-                        dim,
-                        packed,
-                        cos_sin,
-                        positions,
-                        k_weight,
-                        key_cache,
-                        value_cache,
-                        packed_k,
-                        packed_v,
-                        scale_k,
-                        scale_v,
-                        slots,
-                        NUM_TOKENS,
-                        NUM_SLOTS,
-                        INPUT_STRIDE,
-                        POSITION_STRIDE,
-                        COS_SIN_STRIDE,
-                        EPS,
-                        PK_BLOCK,
-                        PV_BLOCK,
-                        SK_BLOCK,
-                        SV_BLOCK,
-                        COMPACT_A8C4,
-                        KV_TILE,
-                        Q_PER_KV,
-                        BULK_ROPE=mode == 1,
-                    )
+        for ki in range(pid, ni, grid):
+            _write_main_cache_tile(
+                ki,
+                dim,
+                packed,
+                cos_sin,
+                positions,
+                k_weight,
+                key_cache,
+                value_cache,
+                packed_k,
+                packed_v,
+                scale_k,
+                scale_v,
+                slots,
+                NUM_TOKENS,
+                NUM_SLOTS,
+                INPUT_STRIDE,
+                POSITION_STRIDE,
+                COS_SIN_STRIDE,
+                EPS,
+                PK_BLOCK,
+                PV_BLOCK,
+                SK_BLOCK,
+                SV_BLOCK,
+                COMPACT_A8C4,
+                KV_TILE,
+                Q_PER_KV,
+                PREFILL=True,
+            )
     else:
         # Pair equally sized Q and index tiles only for a single KV group.
         nk = (rows + KV_TILE - 1) // KV_TILE
-        ki = pid - ni if PAIR_QI else pid
         nv = (rows + 7) // 8 if SPLIT_V else 0
-        ii = pid if PAIR_QI else pid - nk - nv
-        qi = ii if PAIR_QI else ii - ni
-        write_k = pid >= ni if PAIR_QI else pid < nk
-        write_index = ii < ni
+        if PAIR_QI:
+            ki, ii, qi = pid - ni, pid, pid
+            write_k = pid >= ni
+        else:
+            ki, ii, qi = pid, pid - nk - nv, pid - nk - nv - ni
+            write_k = pid < nk
         if write_k:
             _write_main_cache_tile(
                 ki,
@@ -1071,7 +1067,7 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
             )
             _store_c4_plane(v.to(tl.float32), packed_v, scale_v, slot, 0, False, PV_BLOCK, SV_BLOCK, 8, 1)
         else:
-            if write_index:
+            if ii < ni:
                 _write_index_tile(
                     ii,
                     dim,
@@ -1097,7 +1093,7 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
                     INDEX_I32,
                     DECODE=True,
                 )
-            if PAIR_QI or not write_index:
+            if PAIR_QI or ii >= ni:
                 _write_query_tile(
                     qi,
                     dim,
@@ -1117,24 +1113,37 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
                 )
 
 
-def _decode_tiles(rows: int, groups: int, cores: int, compact: bool) -> tuple[int, int, int, bool, bool]:
+def _decode_tiles(
+    rows: int, groups: int, index_heads: int, cores: int, compact: bool
+) -> tuple[int, int, int, bool, bool]:
     """Return Q, index and KV tile heights, Q/index pairing and a separate V flag."""
+    q = triton.cdiv(rows, 4)
     if groups > 1:
-        # Keep about eight KV vectors per program. Double the Q tile when
-        # doing so brings the whole grid back within two waves.
+        # Try to keep the grid within one or two waves. Widen Q first, then KV.
         kv = max(2, 8 // groups)
-        other = triton.cdiv(rows, kv) + triton.cdiv(rows, 4)
-        budget = 2 * cores - other
-        widen_q = groups * triton.cdiv(rows, 8) <= budget < groups * triton.cdiv(rows, 4)
-        return 8 if widen_q else 4, 4, kv, False, False
+        nk = triton.cdiv(rows, kv)
+        wide = groups * triton.cdiv(rows, 8)
+        for budget in (cores - q, 2 * cores - q):
+            if groups * q + nk <= budget:
+                break
+            if wide + nk <= budget:
+                return 8, 4, kv, False, False
+            if wide + q <= budget:
+                return 8, 4, 4, False, False
+        return 4, 4, kv, False, False
     # Split C4 K and V only when all four groups fit in a single wave.
     if 2 * triton.cdiv(rows, 6) + triton.cdiv(rows, 2) + triton.cdiv(rows, 8) <= cores:
         return 6, 2, 6 if compact else 8, False, compact
-    q = triton.cdiv(rows, 4)
     if 3 * q <= cores:
         return 4, 4, 4, False, False
-    # Pair Q and index. Widen KV only if doing so removes a whole wave.
+    # Pair equal Q/index tiles. A single index head leaves room to rebalance
+    # compact KV writes or to pull the entire grid back into one wave.
     waves = triton.cdiv(q + triton.cdiv(rows, 10), cores)
+    if index_heads == 1:
+        if compact and 2 * q <= cores:
+            return 4, 4, 4, True, False
+        if waves > 1 and triton.cdiv(rows, 6) + triton.cdiv(rows, 8) <= cores:
+            return 6, 6, 8, True, False
     kv = 8 if q + triton.cdiv(rows, 8) <= waves * cores else 10
     return 4, 4, kv, True, False
 
@@ -1345,9 +1354,11 @@ def minimax_qknorm_rope_cache(
             0 < plane.shape[0] * plane.stride(0) * plane.element_size() <= 2**31 for plane in extras
         )
         if has_prefill:
-            bq, bi, bk, pair_qi, split_v, n = 8, 32, 32, False, False, cores
+            bq, pair_qi, split_v, n = 8, False, False, cores
+            # Widen once one 32-row tile per core no longer covers the input.
+            bi = bk = 64 if num_tokens > cores * 32 else 32
         else:
-            bq, bi, bk, pair_qi, split_v = _decode_tiles(num_tokens, num_kv_heads, cores, compact_a8c4)
+            bq, bi, bk, pair_qi, split_v = _decode_tiles(num_tokens, num_kv_heads, num_index_heads, cores, compact_a8c4)
             n = triton.cdiv(num_tokens, bi) + triton.cdiv(num_tokens, bk)
             if split_v:
                 n += triton.cdiv(num_tokens, 8)
@@ -1387,7 +1398,6 @@ def minimax_qknorm_rope_cache(
             bk,
             # Index K has 64 bytes per slot, its scale only four.
             index_cache.numel() <= 2**31,
-            has_prefill and num_tokens >= 2 * cores * bi,
             has_prefill,
             num_kv_heads,
             num_q_heads // num_kv_heads,
