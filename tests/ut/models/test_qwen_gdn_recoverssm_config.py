@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN configuration and model/layer descriptor contract tests."""
 
-import pickle
 import runpy
+from multiprocessing import Pipe
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any, cast
@@ -155,7 +155,11 @@ def test_gdn_recoverssm_switch_selects_chain_or_tree(monkeypatch, use_tree, use_
         assert config.cache_config.use_kda_recoverssm is chain_recover
         assert helpers["_uses_gdn_recoverssm"](config) is chain_recover
         assert gdn_tree_recoverssm_enabled(config) is tree_recover
-        config.cache_config = pickle.loads(pickle.dumps(config.cache_config))
+        # The worker must receive the resolved private flag with the cache config.
+        receiver, sender = Pipe(duplex=False)
+        with receiver, sender:
+            sender.send(config.cache_config)
+            config.cache_config = receiver.recv()
     assert gdn_tree_recoverssm_enabled(config) is tree_recover
     assert cache_config.use_replayssm is use_replayssm
 
@@ -395,8 +399,6 @@ def test_qwen4exp_descriptors_and_selector_boundaries(architecture, model_type, 
 
 
 def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
-    from vllm.config import CacheConfig
-
     from vllm_ascend.models.qwen4_exp import mtp as qwen4_mtp
 
     cache = CacheConfig(use_replayssm=True)

@@ -768,9 +768,7 @@ def maybe_widen_mamba_spec(spec, configs, layer_name, vllm_config):
         return spec
     # The root uses the running-state page. Reserve the remaining
     # pages for the RecoverSSM ring or for all non-root nodes.
-    tree_blocks = (
-        RECOVERSSM_STATE_RING_BLOCKS if gdn_tree_recoverssm_enabled(vllm_config) else tree_slots
-    ) - 1
+    tree_blocks = (RECOVERSSM_STATE_RING_BLOCKS if gdn_tree_recoverssm_enabled(vllm_config) else tree_slots) - 1
     if vllm_version_is("0.34.0"):
         from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 

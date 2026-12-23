@@ -2,12 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import math
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
 from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
     fused_tree_spec_prep,
     prepare_tree_decode_inputs,
@@ -23,7 +29,8 @@ if TYPE_CHECKING:
 
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+    from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
+    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 
 class AscendTreeSpecManager:
@@ -31,8 +38,6 @@ class AscendTreeSpecManager:
 
     @staticmethod
     def resolve_shape(vllm_config) -> TreeShape | None:
-        from vllm_ascend.attention.tree_attention.common_tree import TreeShape
-
         return TreeShape.from_config(vllm_config)
 
     @classmethod
@@ -41,7 +46,7 @@ class AscendTreeSpecManager:
             return None
         return cls(runner, tree_shape)
 
-    def __init__(self, runner: "NPUModelRunner", shape: "TreeShape") -> None:
+    def __init__(self, runner: NPUModelRunner, shape: TreeShape) -> None:
         self.runner = runner
         self.shape = shape
         tree_layout = runner.req_states.tree_layout
@@ -113,7 +118,7 @@ class AscendTreeSpecManager:
         self,
         idx_mapping: torch.Tensor,
         query_start_loc: torch.Tensor,
-        is_prefilling_np: "np.ndarray",
+        is_prefilling_np: np.ndarray,
     ) -> None:
         runner = self.runner
         buffers = runner.input_buffers
@@ -132,14 +137,14 @@ class AscendTreeSpecManager:
     def requires_exact_host_seq_lens(self) -> bool:
         return self.runner.speculator is not None and not self.runner._can_skip_spec_cpu_length_sync()
 
-    def populate_batch(self, input_batch: "AscendInputBatch", batch_desc: "BatchExecutionDescriptor") -> None:
+    def populate_batch(self, input_batch: AscendInputBatch, batch_desc: BatchExecutionDescriptor) -> None:
         input_batch.tree_target_graph_desc = batch_desc
         input_batch.tree_layout = self.tree_layout.gather(input_batch.idx_mapping)
         input_batch.kv_cache_positions = self.runner.input_buffers.kv_cache_positions[
             : input_batch.num_tokens_after_padding
         ]
 
-    def prepare_attn(self, input_batch: "AscendInputBatch") -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    def prepare_attn(self, input_batch: AscendInputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         """Use unique KV positions for slot mapping and retain RoPE positions."""
         runner = self.runner
         kv_cache_positions = input_batch.kv_cache_positions
@@ -157,7 +162,7 @@ class AscendTreeSpecManager:
         )
         return block_tables, slot_mappings
 
-    def begin_sampling(self, state: "ExecuteModelState | None") -> None:
+    def begin_sampling(self, state: ExecuteModelState | None) -> None:
         # Upstream clears execute_model_state before calling postprocess_sampled.
         self._sample_state = state
 
@@ -182,7 +187,7 @@ class AscendTreeSpecManager:
         )
         sampler.acceptance = None
 
-    def publish_proposal(self, state: "ExecuteModelState | None") -> None:
+    def publish_proposal(self, state: ExecuteModelState | None) -> None:
         runner = self.runner
         if (
             isinstance(runner.speculator, AscendDFlash2TreeSpeculator)
@@ -194,31 +199,6 @@ class AscendTreeSpecManager:
             self.tree_layout.publish(state.input_batch.idx_mapping, runner.speculator.tree)
 
 
-# SPDX-License-Identifier: Apache-2.0
-"""Fused accepted-path commit for the MegaTree step.
-
-
-One Triton kernel (ops/triton/spec_decode/tree/tree_commit.py) runs ⑦ KV
-compaction, ⑥ recurrent-state bookkeeping and ① query-row compaction in a
-single launch, here at postprocess_sampled time: before post_update
-increments num_computed (⑦ reads the pre-increment prefix) and before the
-next propose consumes the compacted rows. ① runs on the target FULL graph's
-persistent output rows; a tree step whose target ran without that graph
-compacts the step's own output rows eagerly instead.
-"""
-
-import math
-from typing import TYPE_CHECKING
-
-from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import MambaSpec
-
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
-
-if TYPE_CHECKING:
-    from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
-
 _TRITON_DTYPE = {
     torch.float16: tl.float16,
     torch.bfloat16: tl.bfloat16,
@@ -228,9 +208,14 @@ _BLOCK = 256
 
 
 class TreeCommitCoordinator:
-    """Commit accepted token caches and recurrent state on one stream."""
+    """Commit accepted token caches and recurrent state on one stream.
 
-    def __init__(self, runner, model_state: "AscendTreeMambaHybridModelState"):
+    Compact KV and query rows before post_update increments num_computed
+    and before the next proposal reads them. FULL graphs use persistent
+    output rows. Eager steps compact their own outputs.
+    """
+
+    def __init__(self, runner, model_state: AscendTreeMambaHybridModelState):
         self.runner = runner
         self.model_state = model_state
         self._kv_tables = None
@@ -242,7 +227,7 @@ class TreeCommitCoordinator:
         acceptance: TreeAcceptance,
         *,
         num_rejected,
-        input_batch: "AscendInputBatch | None" = None,
+        input_batch: AscendInputBatch | None = None,
         hidden_states: torch.Tensor | None = None,
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> None:
@@ -262,7 +247,7 @@ class TreeCommitCoordinator:
 
     def _compact_queries_eager(
         self,
-        input_batch: "AscendInputBatch",
+        input_batch: AscendInputBatch,
         acceptance: TreeAcceptance,
         hidden_states: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None,
@@ -566,12 +551,6 @@ def _compact_accepted_query_rows(
 
 
 def remap_graph_capture_candidates(graph_manager) -> None:
-    from dataclasses import replace
-
-    from vllm.config.compilation import CUDAGraphMode
-
-    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
-
     tree_shape = TreeShape.from_config(graph_manager.vllm_config)
     if tree_shape is None:
         return

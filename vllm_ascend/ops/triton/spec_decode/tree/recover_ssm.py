@@ -69,20 +69,15 @@ def tree_snapshot_branches() -> int:
 _TREE_SNAPSHOT_STATE: dict = {}
 
 
-def get_tree_snapshot_state(
-    rows: int, hv: int, dv: int, dk: int, device: torch.device
-) -> torch.Tensor:
+def get_tree_snapshot_state(rows: int, hv: int, dv: int, dk: int, device: torch.device) -> torch.Tensor:
     """Return the shared ``[rows, B, HV, V, K]`` FP32 snapshot pool view."""
     branches = tree_snapshot_branches()
     key = (device.index, branches, hv, dv, dk)
     buffer = _TREE_SNAPSHOT_STATE.get(key)
     if buffer is None or buffer.shape[0] < rows:
-        buffer = torch.zeros(
-            (rows, branches, hv, dv, dk), dtype=torch.float32, device=device
-        )
+        buffer = torch.zeros((rows, branches, hv, dv, dk), dtype=torch.float32, device=device)
         _TREE_SNAPSHOT_STATE[key] = buffer
     return buffer[:rows]
-
 
 
 @triton.jit
@@ -150,17 +145,11 @@ def _tree_recover_verify_kernel(
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
-    page_base = (
-        checkpoint_ptr
-        + root_page * stride_checkpoint_page
-        + head * stride_checkpoint_head
-    )
+    page_base = checkpoint_ptr + root_page * stride_checkpoint_page + head * stride_checkpoint_head
     # Lazy root: load the checkpoint tile only where an arm consumes it —
     # a persistent third [BV, BK] tile would overflow the UB budget.
     state = tl.load(
-        page_base
-        + offs_v[:, None] * stride_checkpoint_v
-        + offs_k[None, :] * stride_checkpoint_k,
+        page_base + offs_v[:, None] * stride_checkpoint_v + offs_k[None, :] * stride_checkpoint_k,
     ).to(tl.float32)
     prev_slot = tl.full((), -1, tl.int32)
     # Consecutive siblings share a parent: cache the last walk's composed
@@ -186,9 +175,7 @@ def _tree_recover_verify_kernel(
         token_cell = start + local_slot
         src = token_cell.to(tl.int64)
         dst = src
-        parent = tl.load(
-            parent_ptr + row * stride_parent_row + local_slot
-        ).to(tl.int32)
+        parent = tl.load(parent_ptr + row * stride_parent_row + local_slot).to(tl.int32)
 
         # A continuation keeps the previous state; consecutive siblings
         # reuse the last walk's composed parent state.  Anything else
@@ -229,9 +216,7 @@ def _tree_recover_verify_kernel(
                         )
                         cursor = tl.where(has_ancestor, next_cursor, -1)
                     state = tl.load(
-                        page_base
-                        + offs_v[:, None] * stride_checkpoint_v
-                        + offs_k[None, :] * stride_checkpoint_k,
+                        page_base + offs_v[:, None] * stride_checkpoint_v + offs_k[None, :] * stride_checkpoint_k,
                     ).to(tl.float32)
                     for j in range(0, depth):
                         ancestor = tl.load(chain_base + (depth - 1 - j)).to(tl.int64)
@@ -281,87 +266,76 @@ def _tree_recover_verify_kernel(
                     last_walk_parent = parent
                     last_walk_state = state
                 else:
-                        # Forward walk (root -> parent): collect the chain
-                        # into the program-private scratch, apply the records
-                        # in order — one live tile.  The (row, head, tile)
-                        # slice stays private: sharing cells would race.
-                        chain_base = (
-                            chain_scratch_ptr
-                            + row.to(tl.int64) * stride_chain_row
-                            + head.to(tl.int64) * stride_chain_head
-                            + pid_v.to(tl.int64) * stride_chain_split
+                    # Forward walk (root -> parent): collect the chain
+                    # into the program-private scratch, apply the records
+                    # in order — one live tile.  The (row, head, tile)
+                    # slice stays private: sharing cells would race.
+                    chain_base = (
+                        chain_scratch_ptr
+                        + row.to(tl.int64) * stride_chain_row
+                        + head.to(tl.int64) * stride_chain_head
+                        + pid_v.to(tl.int64) * stride_chain_split
+                    )
+                    depth = 0
+                    cursor = parent
+                    for _ in range(0, parent + 1):
+                        has_ancestor = cursor >= 0
+                        safe_cursor = tl.maximum(cursor, 0)
+                        tl.store(chain_base + depth, safe_cursor)
+                        depth += has_ancestor.to(tl.int32)
+                        next_cursor = tl.load(
+                            parent_ptr + row * stride_parent_row + safe_cursor,
+                            mask=has_ancestor,
+                            other=-1,
                         )
-                        depth = 0
-                        cursor = parent
-                        for _ in range(0, parent + 1):
-                            has_ancestor = cursor >= 0
-                            safe_cursor = tl.maximum(cursor, 0)
-                            tl.store(chain_base + depth, safe_cursor)
-                            depth += has_ancestor.to(tl.int32)
-                            next_cursor = tl.load(
-                                parent_ptr + row * stride_parent_row + safe_cursor,
-                                mask=has_ancestor,
-                                other=-1,
-                            )
-                            cursor = tl.where(has_ancestor, next_cursor, -1)
-                        state = tl.load(
-                            page_base
-                            + offs_v[:, None] * stride_checkpoint_v
-                            + offs_k[None, :] * stride_checkpoint_k,
+                        cursor = tl.where(has_ancestor, next_cursor, -1)
+                    state = tl.load(
+                        page_base + offs_v[:, None] * stride_checkpoint_v + offs_k[None, :] * stride_checkpoint_k,
+                    ).to(tl.float32)
+                    for j in range(0, depth):
+                        ancestor = tl.load(chain_base + (depth - 1 - j)).to(tl.int64)
+                        record = (
+                            replay_ptr
+                            + row * stride_replay_page
+                            + head * stride_replay_head
+                            + ancestor * stride_replay_slot
+                        )
+                        ancestor_correction = tl.load(
+                            record + offs_v * stride_replay_dim,
                         ).to(tl.float32)
-                        for j in range(0, depth):
-                            ancestor = tl.load(chain_base + (depth - 1 - j)).to(tl.int64)
-                            record = (
-                                replay_ptr
-                                + row * stride_replay_page
-                                + head * stride_replay_head
-                                + ancestor * stride_replay_slot
-                            )
-                            ancestor_correction = tl.load(
-                                record + offs_v * stride_replay_dim,
+                        if not USE_QK_L2NORM:
+                            # Original BF16 K upcasts to exactly the FP32 bits previously
+                            # round-tripped through replay.
+                            ancestor_key = tl.load(
+                                k_ptr
+                                + (start + ancestor).to(tl.int64) * stride_k_token
+                                + key_head * stride_k_head
+                                + offs_k,
                             ).to(tl.float32)
-                            if not USE_QK_L2NORM:
-                                # Original BF16 K upcasts to exactly the FP32 bits previously
-                                # round-tripped through replay.
-                                ancestor_key = tl.load(
-                                    k_ptr
-                                    + (start + ancestor).to(tl.int64) * stride_k_token
-                                    + key_head * stride_k_head
-                                    + offs_k,
-                                ).to(tl.float32)
-                            else:
-                                ancestor_key = tl.load(
-                                    record + (V + offs_k) * stride_replay_dim,
-                                ).to(tl.float32)
-                            ancestor_decay = tl.load(
-                                record + (V + K) * stride_replay_dim,
+                        else:
+                            ancestor_key = tl.load(
+                                record + (V + offs_k) * stride_replay_dim,
                             ).to(tl.float32)
-                            state = (
-                                state * ancestor_decay
-                                + ancestor_correction[:, None] * ancestor_key[None, :]
-                            )
-                        # The baseline sibling path reloads the parent's checkpoint
-                        # page, which stores BF16; compose to the same boundary
-                        # precision so node logits match the state-page trajectory.
-                        state = state.to(checkpoint_ptr.dtype.element_ty).to(tl.float32)
-                        last_walk_parent = parent
-                        last_walk_state = state
+                        ancestor_decay = tl.load(
+                            record + (V + K) * stride_replay_dim,
+                        ).to(tl.float32)
+                        state = state * ancestor_decay + ancestor_correction[:, None] * ancestor_key[None, :]
+                    # The baseline sibling path reloads the parent's checkpoint
+                    # page, which stores BF16; compose to the same boundary
+                    # precision so node logits match the state-page trajectory.
+                    state = state.to(checkpoint_ptr.dtype.element_ty).to(tl.float32)
+                    last_walk_parent = parent
+                    last_walk_state = state
             else:
                 state = last_walk_state
 
         q = tl.load(
-            q_ptr
-            + src * stride_q_token
-            + key_head * stride_q_head
-            + offs_k,
+            q_ptr + src * stride_q_token + key_head * stride_q_head + offs_k,
             mask=live,
             other=0.0,
         ).to(tl.float32)
         k = tl.load(
-            k_ptr
-            + src * stride_k_token
-            + key_head * stride_k_head
-            + offs_k,
+            k_ptr + src * stride_k_token + key_head * stride_k_head + offs_k,
             mask=live,
             other=0.0,
         ).to(tl.float32)
@@ -398,12 +372,7 @@ def _tree_recover_verify_kernel(
             output,
             mask=live,
         )
-        record = (
-            replay_ptr
-            + row * stride_replay_page
-            + head * stride_replay_head
-            + local_slot * stride_replay_slot
-        )
+        record = replay_ptr + row * stride_replay_page + head * stride_replay_head + local_slot * stride_replay_slot
         tl.store(record + offs_v * stride_replay_dim, correction, mask=live)
         # Replay-K writer count is specialization-dependent. Decay retains
         # the original all-tile self-visibility rule in either case.
@@ -538,16 +507,9 @@ def _tree_recover_commit_kernel(
         record_index = accepted - 1 - reverse_offset
         path_pos = record_index - 1
         safe_path_pos = tl.maximum(path_pos, 0)
-        child_slot = tl.load(
-            path_ptr + row * stride_path_row + safe_path_pos
-        ).to(tl.int64)
+        child_slot = tl.load(path_ptr + row * stride_path_row + safe_path_pos).to(tl.int64)
         slot = tl.where(record_index == 0, 0, child_slot)
-        record = (
-            replay_ptr_base
-            + row * stride_replay_page
-            + head * stride_replay_head
-            + slot * stride_replay_slot
-        )
+        record = replay_ptr_base + row * stride_replay_page + head * stride_replay_head + slot * stride_replay_slot
         correction = tl.load(
             record + offs_v * stride_replay_dim,
             mask=mask_v & live,
@@ -570,9 +532,7 @@ def _tree_recover_commit_kernel(
     )
     state_page_base_addr = tl.load(state_page_base_addrs_ptr + layer)
     state_page_base = state_page_base_addr.to(tl.pointer_type(state_page_ptr.dtype.element_ty))
-    dst_page = tl.load(
-        state_page_base + row * stride_state_page_table + final_slot
-    ).to(tl.int64)
+    dst_page = tl.load(state_page_base + row * stride_state_page_table + final_slot).to(tl.int64)
     dst = state_ptr + dst_page * state_block_stride + head * stride_state_head
     state = initial * decay_product[None, :] + correction_sum
     tl.store(
@@ -667,32 +627,57 @@ def tree_recoverssm_verify(
     grid = (v_tiles, hv, rows)
     dummy = query_start_loc
     if dk != triton.next_power_of_2(dk):
-        raise ValueError(
-            f"RecoverSSM verify requires a power-of-two key head dim, got {dk}"
-        )
+        raise ValueError(f"RecoverSSM verify requires a power-of-two key head dim, got {dk}")
     _tree_recover_verify_kernel[grid](
-        g.reshape(tokens, hv), beta.reshape(tokens, hv),
-        q, k, v, checkpoint_state, replay_cache, query_start_loc,
-        root_state_indices, parent_slots,
+        g.reshape(tokens, hv),
+        beta.reshape(tokens, hv),
+        q,
+        k,
+        v,
+        checkpoint_state,
+        replay_cache,
+        query_start_loc,
+        root_state_indices,
+        parent_slots,
         branch_index if has_snap else dummy,
         snapshot_state if has_snap else replay_cache,
         visit_order if has_order else dummy,
         chain_scratch,
-        out, float(scale),
-        g.stride(-2), g.stride(-1), beta.stride(-2), beta.stride(-1),
-        q.stride(0), q.stride(1), k.stride(0), k.stride(1),
-        v.stride(0), v.stride(1),
-        checkpoint_state.stride(0), checkpoint_state.stride(1),
-        checkpoint_state.stride(2), checkpoint_state.stride(3),
-        replay_cache.stride(0), replay_cache.stride(1), replay_cache.stride(2), replay_cache.stride(3),
-        out.stride(0), out.stride(1), parent_slots.stride(0),
+        out,
+        float(scale),
+        g.stride(-2),
+        g.stride(-1),
+        beta.stride(-2),
+        beta.stride(-1),
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        v.stride(0),
+        v.stride(1),
+        checkpoint_state.stride(0),
+        checkpoint_state.stride(1),
+        checkpoint_state.stride(2),
+        checkpoint_state.stride(3),
+        replay_cache.stride(0),
+        replay_cache.stride(1),
+        replay_cache.stride(2),
+        replay_cache.stride(3),
+        out.stride(0),
+        out.stride(1),
+        parent_slots.stride(0),
         visit_order.stride(0) if has_order else 1,
         chain_scratch.stride(0),
         chain_scratch.stride(1),
         chain_scratch.stride(2),
         snapshot_state.shape[1] if has_snap else 1,
-        num_key_heads=hk, num_value_heads=hv, K=dk, V=dv, MAX_S=max_s,
-        BK=triton.next_power_of_2(dk), BV=block_v,
+        num_key_heads=hk,
+        num_value_heads=hv,
+        K=dk,
+        V=dv,
+        MAX_S=max_s,
+        BK=triton.next_power_of_2(dk),
+        BV=block_v,
         USE_QK_L2NORM=use_qk_l2norm_in_kernel,
         HAS_ORDER=has_order,
         HAS_SNAP=has_snap,
@@ -766,15 +751,36 @@ def tree_recoverssm_commit(
     value_tiles = triton.cdiv(dv, block_v)
     grid = (value_tiles * num_layers * hv * rows,)
     _tree_recover_commit_kernel[grid](
-        checkpoint_state, state_base_addrs, state_block_strides,
-        replay_cache, replay_base_addrs,
-        state_page_base_addrs, root_index_base_addrs, tree_row_base_addrs,
-        state_pages, path_node_ids, accepted_records, tree_rows, root_state_indices,
-        checkpoint_state.stride(1), checkpoint_state.stride(2), checkpoint_state.stride(3),
-        replay_cache.stride(0), replay_cache.stride(1), replay_cache.stride(2), replay_cache.stride(3),
-        state_pages.stride(0), path_node_ids.stride(0), root_state_indices.stride(0),
+        checkpoint_state,
+        state_base_addrs,
+        state_block_strides,
+        replay_cache,
+        replay_base_addrs,
+        state_page_base_addrs,
+        root_index_base_addrs,
+        tree_row_base_addrs,
+        state_pages,
+        path_node_ids,
+        accepted_records,
+        tree_rows,
+        root_state_indices,
+        checkpoint_state.stride(1),
+        checkpoint_state.stride(2),
+        checkpoint_state.stride(3),
+        replay_cache.stride(0),
+        replay_cache.stride(1),
+        replay_cache.stride(2),
+        replay_cache.stride(3),
+        state_pages.stride(0),
+        path_node_ids.stride(0),
+        root_state_indices.stride(0),
         num_layers,
-        num_value_heads=hv, K=dk, V=dv, MAX_S=max_s, BK=triton.next_power_of_2(dk), BV=block_v,
+        num_value_heads=hv,
+        K=dk,
+        V=dv,
+        MAX_S=max_s,
+        BK=triton.next_power_of_2(dk),
+        BV=block_v,
         num_warps=4,
     )
 
@@ -822,9 +828,7 @@ def _tree_visit_order_kernel(
     row = tl.program_id(0)
     offs = tl.arange(0, BS)
     live = offs < S
-    par = tl.load(
-        parent_ptr + row * stride_parent_row + offs, mask=live, other=-1
-    ).to(tl.int32)
+    par = tl.load(parent_ptr + row * stride_parent_row + offs, mask=live, other=-1).to(tl.int32)
 
     # first_child[p] = smallest slot c>0 with parent[c] == p; scratch[:S]
     # holds first_child, scratch[S:2S] holds next_sibling.

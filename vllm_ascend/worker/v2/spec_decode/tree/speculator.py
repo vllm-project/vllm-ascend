@@ -16,11 +16,11 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
 if TYPE_CHECKING:
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM

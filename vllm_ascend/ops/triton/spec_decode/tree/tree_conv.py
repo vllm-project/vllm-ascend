@@ -372,7 +372,7 @@ class GDNTreePageBatch:
         self.rows = []
         self.finalizers = []
 
-    def add(self, columns, src, builder: "AscendGDNHostMetadataBuilder", metadata: "GDNAttentionMetadata") -> bool:
+    def add(self, columns, src, builder: AscendGDNHostMetadataBuilder, metadata: GDNAttentionMetadata) -> bool:
         dst = metadata.spec_state_indices_tensor
         init = metadata.spec_decode_metadata.init_state_indices
         slots = columns.numel()
