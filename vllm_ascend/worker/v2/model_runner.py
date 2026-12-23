@@ -75,6 +75,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -176,6 +177,32 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
     return not requires_lmhead_dp_sync(config)
 
 
+def _active_mm_prefix_span_mask(
+    batch_state: BatchReqState,
+    mm_prefix_ranges: Mapping[str, list[tuple[int, int]]],
+) -> npt.NDArray[np.bool_] | None:
+    """Return a mask of prefilling requests overlapping an image prefix-LM span."""
+    mask: npt.NDArray[np.bool_] | None = None
+    for i, req_id in enumerate(batch_state.req_ids):
+        if not batch_state.is_prefilling_np[i]:
+            continue
+        ranges = mm_prefix_ranges.get(req_id)
+        if not ranges:
+            continue
+        pos_start = int(batch_state.num_computed_prefill_tokens_np[i])
+        num_new = int(batch_state.num_scheduled_tokens[i])
+        if batch_state.num_draft_tokens_np is not None:
+            num_new -= int(batch_state.num_draft_tokens_np[i])
+        if num_new <= 0:
+            continue
+        pos_end = pos_start + num_new - 1
+        if any(pos_start <= span_end and pos_end >= span_start for span_start, span_end in ranges):
+            if mask is None:
+                mask = np.zeros(len(batch_state.req_ids), dtype=np.bool_)
+            mask[i] = True
+    return mask
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -200,6 +227,7 @@ class NPUModelRunner(GPUModelRunner):
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
         self._target_uses_flashmla = False
+        self._target_uses_vision_dsa = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
         parallel_config = vllm_config.parallel_config
@@ -531,6 +559,24 @@ class NPUModelRunner(GPUModelRunner):
             for group in groups
         )
 
+    def _has_target_vision_dsa_attention(self) -> bool:
+        # Only DeepSeek-V4 Vision on AscendDSABackend builds dynamic
+        # vision_swa_indices; other mm_prefix_lm models keep decode graph dispatch.
+        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        if not (
+            int(getattr(hf_config, "vision_n_layers", 0) or 0) > 0
+            and int(getattr(hf_config, "vision_max_n_token", 0) or 0) > 0
+        ):
+            return False
+        draft_layer_names = getattr(self.speculator, "draft_attn_layer_names", ())
+        return any(
+            isinstance(group.backend, type)
+            and issubclass(group.backend, AscendDSABackend)
+            and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
+            for groups in self.attn_groups
+            for group in groups
+        )
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -587,6 +633,7 @@ class NPUModelRunner(GPUModelRunner):
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
             self._target_uses_flashmla = self._has_target_flashmla_attention()
+            self._target_uses_vision_dsa = self._has_target_vision_dsa_attention()
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
@@ -1003,6 +1050,25 @@ class NPUModelRunner(GPUModelRunner):
                     max_query_len,
                     batch_state.decode_graph_eligible,
                 )
+        if (
+            getattr(self, "_target_uses_vision_dsa", False)
+            and batch_state is not None
+            and batch_state.has_prefill
+            and batch_state.decode_graph_eligible
+        ):
+            mm_prefix_ranges = getattr(getattr(self, "model_state", None), "mm_prefix_ranges", None)
+            if mm_prefix_ranges:
+                active_mm_mask = _active_mm_prefix_span_mask(batch_state, mm_prefix_ranges)
+                if active_mm_mask is not None:
+                    # Decode ACL graphs are captured without dynamic vision SWA
+                    # indices; opt out of the decode graph and clear the decode
+                    # override only for requests overlapping an image span.
+                    tail_mask = batch_state.prefill_runs_as_decode_np
+                    batch_state = batch_state._replace(
+                        decode_graph_eligible=False,
+                        prefill_runs_as_decode_np=None if tail_mask is None else tail_mask & ~active_mm_mask,
+                    )
+                    uniform_token_count = None
         # The PD consumer recomputes the last prompt token as decode. A one-token
         # prompt has no computed prefix, so the upstream tail mask misses it.
         # Mark it before FlashMLA orders the batch so decode-only fused WoA/WoB can handle it.

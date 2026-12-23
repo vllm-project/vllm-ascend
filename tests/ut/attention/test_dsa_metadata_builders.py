@@ -567,7 +567,7 @@ class TestDSAMetadataBuilders(TestCase):
         builder.model_config.hf_config.vision_max_n_token = 8
         builder.set_num_actual_tokens = dsa_v1.AscendDSAMetadataBuilder.set_num_actual_tokens.__get__(builder)
 
-        def build(batch: BatchSpec, ranges: dict[int, list[tuple[int, int]]]):
+        def build(batch: BatchSpec, ranges: dict[int, list[tuple[int, int]]], *, causal: bool = True):
             common = create_common_attn_metadata(batch, builder.storage_block_size, torch.device("cpu"))
             n = common.num_actual_tokens
             common = common.replace(
@@ -576,23 +576,42 @@ class TestDSAMetadataBuilders(TestCase):
                 block_table_tensor=torch.tensor([[10, 11, 12], [20, 0, 0]][: batch.batch_size], dtype=torch.int32),
                 slot_mapping=torch.tensor([48, 80, 81][:n], dtype=torch.int32),
                 positions=torch.tensor([8, 0, 1][:n]),
+                causal=causal,
                 mm_req_doc_ranges=ranges,
             )
             return builder.build(0, common, common_ratio_to_sas_metadata={})
 
         solo = BatchSpec(seq_lens=[9], query_lens=[1])
         mixed = BatchSpec(seq_lens=[9, 2], query_lens=[1, 2])
+        expected_in_image = [41, 42, 43, 44, 45, 46, 47, 48, -1]
         with patch.object(dsa_v1, "split_decodes_and_prefills", side_effect=split_decodes_and_prefills):
-            for name, batch, expected_split in (("solo", solo, (1, 0)), ("mixed_text", mixed, (1, 1))):
+            for name, batch, ranges, expected_split in (
+                ("solo", solo, {0: [(1, 8)]}, (1, 0)),
+                ("mixed_text", mixed, {0: [(1, 8)]}, (1, 1)),
+                ("mixed_image", mixed, {0: [(1, 8)], 1: [(0, 1)]}, (1, 1)),
+            ):
                 with self.subTest(case=name):
-                    meta = build(batch, {0: [(1, 8)]})
+                    self.sas_op.reset_mock()
+                    meta = build(batch, ranges)
                     self.assertEqual((meta.num_decodes, meta.num_prefills), expected_split)
-                    self.assertIsNone(meta.req_metadata.vision_swa_indices)
+                    indices = meta.req_metadata.vision_swa_indices
+                    self.assertIsNotNone(indices)
+                    self.assertEqual(indices[0, 0, :9].tolist(), expected_in_image)
+                    self.assertIs(
+                        self.sas_op.call_args.kwargs["cu_seqlens_ori_kv"],
+                        meta.req_metadata.query_start_loc,
+                    )
+                    if name == "mixed_text":
+                        self.assertEqual(indices[1, 0, :2].tolist(), [80, -1])
+                        self.assertEqual(indices[2, 0, :3].tolist(), [80, 81, -1])
+                    elif name == "mixed_image":
+                        self.assertEqual(indices[1, 0, :3].tolist(), [80, 81, -1])
 
-            indices = build(mixed, {0: [(1, 8)], 1: [(0, 1)]}).req_metadata.vision_swa_indices
-            self.assertIsNotNone(indices)
-            self.assertEqual(indices[0, 0, :5].tolist(), [45, 46, 47, 48, -1])
-            self.assertEqual(indices[1, 0, :3].tolist(), [80, 81, -1])
+            # Ordinary post-image decode and non-causal DSpark draft skip vision indices.
+            post_image = build(solo, {0: [(0, 7)]})
+            self.assertEqual((post_image.num_decodes, post_image.num_prefills), (1, 0))
+            self.assertIsNone(post_image.req_metadata.vision_swa_indices)
+            self.assertIsNone(build(solo, {0: [(1, 8)]}, causal=False).req_metadata.vision_swa_indices)
 
     def test_pcp_role_outputs_and_sharing_across_real_builders(self):
         for role, ratio in (("State", 4), ("SWA", 0), ("Attention", 4), ("Attention", 128), ("Indexer", 4)):

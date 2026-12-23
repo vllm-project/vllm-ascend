@@ -782,6 +782,42 @@ def build_vision_bidirectional_swa_indices(
     return slot_ids.unsqueeze(1), visible_lens.to(torch.int32)
 
 
+def _active_vision_mm_ranges(
+    mm_prefix_ranges: dict[int, list[tuple[int, int]]],
+    query_start_loc_cpu: torch.Tensor | None,
+    seq_lens_cpu: torch.Tensor | None,
+    num_decodes: int,
+    num_actual_reqs: int,
+    has_prefill: bool,
+) -> dict[int, list[tuple[int, int]]]:
+    """Select requests needing bidirectional vision SWA indices.
+
+    Keeps prefill-partition image requests and any decode-partition request
+    whose scheduled query tokens still overlap an image span (e.g. a 1-token
+    interior APC hit at the end of an image), while keeping post-image decodes
+    on the causal sliding-window path.
+    """
+    q_locs: list[int] = query_start_loc_cpu.tolist() if query_start_loc_cpu is not None else []
+    seq_lens: list[int] = seq_lens_cpu.tolist() if seq_lens_cpu is not None else []
+    active: dict[int, list[tuple[int, int]]] = {}
+    for req_idx, ranges in mm_prefix_ranges.items():
+        if not ranges or req_idx < 0 or req_idx >= num_actual_reqs:
+            continue
+        if has_prefill and req_idx >= num_decodes:
+            active[req_idx] = ranges
+            continue
+        if req_idx >= len(seq_lens) or req_idx + 1 >= len(q_locs):
+            continue
+        q_len = int(q_locs[req_idx + 1]) - int(q_locs[req_idx])
+        if q_len <= 0:
+            continue
+        pos_end = int(seq_lens[req_idx]) - 1
+        pos_start = pos_end - q_len + 1
+        if any(pos_start <= span_end and pos_end >= span_start for span_start, span_end in ranges):
+            active[req_idx] = ranges
+    return active
+
+
 class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -1847,17 +1883,22 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             > 0
             else 0
         )
-        if has_prefill and max_image_tokens > 0 and mm_ranges:
+        if common_attn_metadata.causal and max_image_tokens > 0 and mm_ranges:
             actual_reqs = num_reqs if num_actual_reqs is None else num_actual_reqs
-            # Match upstream sparse_swa: only expand bidirectional image spans
-            # for requests in the prefill partition so decode/short-extend rows
-            # stay batch-invariant whether scheduled solo or with a prefill.
-            prefill_mm_ranges = {
-                req_idx: ranges
-                for req_idx, ranges in mm_ranges.items()
-                if self.num_decodes <= req_idx < actual_reqs and ranges
-            }
-            if prefill_mm_ranges:
+            seq_lens_cpu = metadata_cache.get("seq_lens_cpu")
+            if seq_lens_cpu is None:
+                seq_lens_cpu = common_attn_metadata._seq_lens_cpu
+            if seq_lens_cpu is None:
+                seq_lens_cpu = common_attn_metadata.seq_lens_cpu
+            active_mm_ranges = _active_vision_mm_ranges(
+                mm_ranges,
+                common_attn_metadata.query_start_loc_cpu,
+                seq_lens_cpu,
+                self.num_decodes,
+                actual_reqs,
+                has_prefill,
+            )
+            if active_mm_ranges:
                 vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
                     block_table=self.block_table[:actual_reqs],
                     window_size=self.model_config.hf_config.sliding_window,
@@ -1865,10 +1906,11 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                     block_size=self.storage_block_size,
                     query_start_loc=query_start_loc[: actual_reqs + 1],
                     seq_lens=seq_lens[:actual_reqs],
-                    mm_prefix_ranges=prefill_mm_ranges,
+                    mm_prefix_ranges=active_mm_ranges,
                     num_tokens=self.num_actual_tokens,
                 )
-        if not has_prefill:
+        use_prefill_ori_kv = has_prefill or vision_swa_indices is not None
+        if not use_prefill_ori_kv:
             cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
                 self.common_ratio_to_sas_metadata,
                 "cu_seqlens_ori_kv",
@@ -1878,7 +1920,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 self.cu_seqlens_ori_kv,
             )
             cu_seqlens_cmp_kv = DeviceOperator.get_dsa_decode_cu_seqlens_cmp_kv(self.cu_seqlens_cmp_kv)
-        elif has_prefill:
+        else:
             cu_seqlens_ori_kv = query_start_loc
         req.cu_cmp_seqlen_list = cu_seqlens_cmp_kv
         req.ori_win_left, req.ori_win_right = ori_win_left, ori_win_right
@@ -2942,7 +2984,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         kv_plan = self.get_kv_plan()
         attn_op = kv_plan.get_dsa_sparse_attn_op()
         attn_kwargs = kv_plan.get_dsa_sparse_attn_base_kwargs()
-        if has_prefill:
+        if has_prefill or swa_req_metadata.vision_swa_indices is not None:
             kv_plan.add_dsa_sparse_attn_extra_kwargs(attn_kwargs, cu_seqlens_ori_kv=actual_seq_lengths_query)
         if self.compress_ratio > 1:
             kv_plan.add_dsa_sparse_attn_extra_kwargs(attn_kwargs, cu_seqlens_cmp_kv=common_metadata.cu_cmp_seqlen_list)
