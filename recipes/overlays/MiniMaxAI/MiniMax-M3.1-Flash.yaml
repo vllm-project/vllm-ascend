@@ -77,7 +77,7 @@ hardware_overrides:
 variants:
   ascend_w4a8:
     hub: modelscope
-    model_id: vllm-ascend/MiniMax-M3.1-Flash-W4A8
+    model_id: Eco-Tech/MiniMax-M3.1-Flash-w4a8c8
     label: A3 W4A8
     precision: int4
     vram_minimum_gb: 316
@@ -117,7 +117,7 @@ variants:
         install: {pip: false}
   ascend_w4a4:
     hub: modelscope
-    model_id: vllm-ascend/MiniMax-M3.1-Flash-W4A4
+    model_id: Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4
     label: 950DT W4A4
     precision: mxfp4
     # Approximate W4A4 checkpoint storage plus 20% headroom.
@@ -139,7 +139,7 @@ variants:
         install: {pip: false}
   ascend_w4a8_a2:
     hub: modelscope
-    model_id: vllm-ascend/MiniMax-M3.1-Flash-W4A8
+    model_id: Eco-Tech/MiniMax-M3.1-Flash-w4a8c8
     label: W4A8 (ASCEND A2)
     precision: int4
     # spec_decoding is not listed: DSpark ships inside the checkpoint and this
@@ -1973,7 +1973,7 @@ presets:
       ## Evidence
 
       Transcribed from the tutorial's Section 5.2 A2 W4A8 two-node colocation
-      deployment with `vllm-ascend/MiniMax-M3.1-Flash-W4A8` from ModelScope.
+      deployment with `Eco-Tech/MiniMax-M3.1-Flash-w4a8c8` from ModelScope.
   ascend_a2_w4a8_pd:
     label: A2 W4A8 PD (2P + 4D)
     hardware: ascend_910b
@@ -2132,7 +2132,7 @@ presets:
       ## Evidence and limits
 
       Transcribed from the tutorial's Section 5.3 A2 six-host PD layout with
-      `vllm-ascend/MiniMax-M3.1-Flash-W4A8` from ModelScope and
+      `Eco-Tech/MiniMax-M3.1-Flash-w4a8c8` from ModelScope and
       MooncakeConnectorV2. The tutorial starts one per-rank Decode process per
       local rank with `--data-parallel-rank`; this preset uses the multi-port
       external load balancer supervisor with the same DP and TP topology, ports
@@ -2153,7 +2153,7 @@ hardware_notes:
   ascend_910b:
     title: Atlas 800I A2 runs the W4A8 build across two or six hosts
     body: >-
-      Runs the `vllm-ascend/MiniMax-M3.1-Flash-W4A8` ModelScope build on Atlas
+      Runs the `Eco-Tech/MiniMax-M3.1-Flash-w4a8c8` ModelScope build on Atlas
       800I A2 (8 x Ascend 910B4, 64 GB HBM per NPU) with
       quay.io/ascend/vllm-ascend:minimax-m3.1-flash. The
       `ascend_a2_w4a8_multinode_dep` preset reproduces the tutorial's two-node
@@ -2188,7 +2188,7 @@ guide_sections:
 
     #### Atlas 800I A3
 
-    The [W4A8 checkpoint](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8)
+    The [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
     runs on 16 logical NPUs per host. Set LOCAL_IP for the single-node preset.
     Four TP4 replicas fill the host and share the API on port 11223.
     The two single-node profiles use the same serving flags. The legacy
@@ -2313,7 +2313,7 @@ guide_sections:
     #### Atlas 950DT (A5)
 
     The [current tutorial](https://github.com/vllm-project/vllm-ascend/blob/ce7b539a4fa141cf5039f8b6e87b86789caa0ade/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#41-docker-image-installation)
-    uses [W4A4](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A4).
+    uses [W4A4](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4).
     The [earlier guide](https://github.com/vllm-project/vllm-ascend/blob/87365b58a38c45efe4123d036a6e406f4f198828/docs/source/tutorials/models/MiniMax-M3.1-Flash.md#41-docker-image-installation)
     uses [W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8).
     Each TP4 rank uses four NPUs, so one host fits two ranks. Use the
