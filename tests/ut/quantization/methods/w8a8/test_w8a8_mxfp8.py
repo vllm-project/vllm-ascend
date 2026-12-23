@@ -25,7 +25,6 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
-from vllm_ascend.quantization.weight_reload import validate_quantized_weight_reload
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ASCEND_QUANTIZATION_METHOD
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
@@ -598,31 +597,6 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         mx_profile.start()
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW8A8MXFP8DSDynamicLinearMethod()
-
-    def test_can_preserve_for_direct_reload(self):
-        model = nn.Module()
-        model.proj = nn.Linear(2, 2, bias=False)
-        model.proj.weight_scale = nn.Parameter(torch.ones(2, 1))
-        model.proj.quant_method = AscendLinearMethod(self.scheme)
-        model._ckpt_param_names = frozenset(dict(model.named_parameters()))
-
-        for projection, quant_method, param, allowed in (
-            ("wq_b", ASCEND_QUANTIZATION_METHOD, "weight", True),
-            ("wq_b", ASCEND_QUANTIZATION_METHOD, "weight_scale", True),
-            ("wq_b", "fp8", "weight", True),
-            ("wq_b", "fp8", "weight_scale", False),
-            ("wo_a", ASCEND_QUANTIZATION_METHOD, "weight", False),
-            ("wo_b", ASCEND_QUANTIZATION_METHOD, "weight_scale", False),
-        ):
-            with self.subTest(projection=projection, quant_method=quant_method, param=param):
-                model.proj.prefix = f"model.layers.0.attn.{projection}"
-                self.scheme.quant_method = quant_method
-                config = SimpleNamespace(sleep_preserve_parameter_names=[f"proj.{param}"])
-                if allowed:
-                    validate_quantized_weight_reload(model, config, is_draft=False)
-                else:
-                    with self.assertRaisesRegex(ValueError, "cannot preserve MXFP8 parameter"):
-                        validate_quantized_weight_reload(model, config, is_draft=False)
 
     def test_dsa_wo_a_3d_layout(self):
         group_size = 32

@@ -39,13 +39,9 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
-from vllm_ascend.quantization.weight_reload import check_layerwise_checkpoint_reload
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-    from vllm.config.weight_transfer import WeightTransferConfig
-
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 
 
@@ -85,16 +81,6 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
     update_info_cls = HCCLWeightTransferUpdateInfo
     # Tests and alternate HCCL transports can swap the group constructor.
     _stateless_init_process_group = staticmethod(hccl_common.stateless_init_process_group)
-
-    def __init__(
-        self,
-        config: "WeightTransferConfig",
-        vllm_config: "VllmConfig",
-        device: torch.device,
-        model: torch.nn.Module,
-    ) -> None:
-        super().__init__(config, vllm_config, device, model)
-        self._missing_checkpoint_weights: list[str] = []
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:  # type: ignore[override]
         """Open the trainer<->worker HCCL group and remember the wire params.
@@ -190,17 +176,8 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
     def update_weights(self, update_info: dict[str, Any]) -> None:
         """Run the inherited wrapper on the worker's assigned NPU."""
         # The inherited wrapper synchronizes the ambient device at the end.
-        # A layer can be processed as soon as a chunk reaches its element count.
-        with (
-            check_layerwise_checkpoint_reload(self._missing_checkpoint_weights, final=False),
-            torch.npu.device(self.device),
-        ):
+        with torch.npu.device(self.device):
             super().update_weights(update_info)
-
-    def finish_weight_update(self) -> None:
-        # Report missing fields before the worker marks this update complete.
-        with check_layerwise_checkpoint_reload(self._missing_checkpoint_weights):
-            super().finish_weight_update()
 
     def shutdown(self) -> None:
         # PyHcclCommunicator releases its comm through `close()`, not `destroy()`.

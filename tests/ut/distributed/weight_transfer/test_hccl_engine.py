@@ -50,7 +50,6 @@ def _make_engine():
     engine.model_config = MagicMock()
     engine.device = torch.device("cpu")
     engine._last_hccl_update_info = {}
-    engine._missing_checkpoint_weights = []
     # Match the upstream constructor's disabled load-plan state.
     engine._plan_metadata = None
     engine._plan_manifest = None
@@ -93,14 +92,9 @@ def test_reinit_closes_previous_session_before_creating_next(_mock_device):
 def test_inherits_upstream_orchestration():
     assert issubclass(HCCLWeightTransferEngine, NCCLWeightTransferEngine)
     assert issubclass(HCCLTrainerWeightTransferEngine, NCCLTrainerWeightTransferEngine)
-    assert HCCLWeightTransferEngine.start_weight_update is NCCLWeightTransferEngine.start_weight_update
+    for name in ("start_weight_update", "finish_weight_update"):
+        assert getattr(HCCLWeightTransferEngine, name) is getattr(NCCLWeightTransferEngine, name)
     assert HCCLTrainerWeightTransferEngine._checked_iter is NCCLTrainerWeightTransferEngine._checked_iter
-
-    engine = _make_engine()
-    with patch("vllm.model_executor.model_loader.reload.finish_reload") as finish_reload:
-        engine.finish_weight_update()
-    finish_reload.assert_called_once_with(engine.model, engine.model_config, engine.device)
-    torch.accelerator.empty_cache.assert_called_once_with()
 
 
 def test_init_info_preserves_upstream_payload_contract():

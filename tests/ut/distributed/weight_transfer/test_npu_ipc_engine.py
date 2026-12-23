@@ -200,7 +200,6 @@ def test_start_weight_update():
 
 def test_finish_weight_update():
     engine = object.__new__(NPUIPCWeightTransferEngine)
-    engine._missing_checkpoint_weights = []
     engine.model = MagicMock()
     engine.model_config = MagicMock()
     engine.device = torch.device("cpu")
