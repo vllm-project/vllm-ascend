@@ -37,7 +37,7 @@ name: PR CI
 #            immediate main2main fan-out)
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
 #     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
-#     ├─> select-tests           (all modes; includes precision-test@v1.1.5 canary in basic)
+#     ├─> select-tests           (all modes; precision-test@v1.1.7 recommends tests)
 #     │     ├─> unit-test
 #     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
@@ -563,15 +563,17 @@ jobs:
 
       - name: Recommend tests for current PR
         id: recommend
+        # Reuses the already-downloaded test_case_map.json and covstub.
+        # The plugin writes recommended_pytest_paths.txt for the later
+        # extra-test merge and selection steps.
         if: ${{ needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
-        run: |
-          set -euo pipefail
-          PR_SPEC="${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}"
-          echo "Selecting tests for PR: ${PR_SPEC}"
-          python3 .github/workflows/scripts/test_selector.py \
-            --github-pr "${PR_SPEC}" \
-            --source-dir ./vllm-ascend/covstub \
-            --map-file test_case_map.json
+        uses: lb-actions/precision-test@v1.1.7
+        with:
+          repo-root: ${{ github.workspace }}
+          repo: vllm_ascend
+          github-pr: ${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}
+          source-dir: ./vllm-ascend/covstub
+          map-file: test_case_map.json
 
       - name: Merge extra tests from YAML
         if: ${{ needs.prepare.outputs.mode != 'main2main' && needs.prepare.outputs.src == 'true' }}
@@ -690,21 +692,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("target_ids=" + json.dumps(target_ids, separators=(",", ":")), file=output)
           PY
-
-      - name: Recommend tests with precision-test plug (basic canary)
-        # Reuses the already-downloaded test_case_map.json and covstub; v1.1.5
-        # fixes the ::add-mask:: bug so no separate isolation job is needed.
-        if: >-
-          ${{ needs.prepare.outputs.mode == 'basic' &&
-              !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
-        continue-on-error: true
-        uses: lb-actions/precision-test@v1.1.5
-        with:
-          operator-repo-root: ${{ github.workspace }}
-          repo: vllm_ascend
-          github-pr: ${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}
-          source-dir: ./vllm-ascend/covstub
-          map-file: test_case_map.json
 
   unit-test:
     name: unit-test (vllm@${{ matrix.vllm }})

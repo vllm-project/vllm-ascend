@@ -143,7 +143,7 @@ def test_kimi_norm_gate_strides_and_direct_output(tokens, dtype, inplace):
         out_dtype=x.dtype,
         is_rms_norm=True,
     )
-    actual = rms_norm_gated(x, gate, weight, None, "sigmoid", out=out)
+    actual = rms_norm_gated(x, gate, weight, None, "sigmoid", None, False, False, 1e-6, out)
     assert actual is out
     torch.testing.assert_close(actual, legacy.reshape(x.shape), rtol=0, atol=0)
     # BF16 rounding at a midpoint may differ by one ULP from the torch FP32

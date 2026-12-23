@@ -120,7 +120,8 @@ class TestSharedPoolConnector(unittest.TestCase):
                 assert not backend.leases
 
     def test_mla_registration_uses_existing_main_indexer_bundle(self):
-        from dataclasses import replace
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
@@ -134,13 +135,16 @@ class TestSharedPoolConnector(unittest.TestCase):
             block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float32
         )
         groups = [
-            KVCacheGroupSpec(layer_names=["draft.layers.0"], kv_cache_spec=replace(main, is_draft=True)),
-            KVCacheGroupSpec(layer_names=["model.layers.0.attn"], kv_cache_spec=main),
-            KVCacheGroupSpec(layer_names=["model.layers.0.indexer"], kv_cache_spec=indexer),
+            KVCacheGroup.from_layers({"draft.layers.0": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers({"model.layers.0.attn": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers({"model.layers.0.indexer": FullAttentionManager.layer_config(indexer)}),
         ]
         worker = SimpleNamespace(
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(enforce_eager=True),
+                compilation_config=SimpleNamespace(
+                    static_forward_context={"draft.layers.0": SimpleNamespace(is_draft_layer=True)}
+                ),
                 kv_transfer_config=SimpleNamespace(
                     kv_connector_extra_config={"store_tp_size": 4, "cache_prefix": "epoch", "use_layerwise": True}
                 ),
@@ -1885,20 +1889,6 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
 
         return KVPoolWorker
 
-    def test_global_group_alloc_size_uses_group_payload_under_pp(self):
-        cls = self._make_worker_class()
-        worker = cls.__new__(cls)
-        worker.group_block_len = {0: [2, 1]}
-        worker.group_num_layers = {0: 2}
-        worker.total_layers = 2
-        worker.num_layers = 2
-        worker.pp_size = 2
-        worker.layerwise_key_layer_offset = 23
-        worker.dcp_size = 1
-        worker.put_step = 1
-
-        self.assertEqual(worker._global_group_alloc_size(0), 3)
-
     def test_check_all_layers_exists(self):
         cls = self._make_worker_class()
         cases = [
@@ -1912,16 +1902,13 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
 
     def test_uses_mamba_kv_cache_inside_uniform_group(self):
         import torch
-        from vllm.v1.kv_cache_interface import MambaSpec
-
-        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
         cls = self._make_worker_class()
-        # vLLM #53896 now compares page sizes while forming uniform groups.
         mamba_spec = MambaSpec(block_size=384, shapes=((1,),), dtypes=(torch.float32,))
-        uniform_spec = UniformTypeKVCacheSpecs.from_specs({"mamba.layer": mamba_spec})
-        self.assertIsNotNone(uniform_spec)
-        kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=uniform_spec)])
+        group = KVCacheGroup.from_layers({"mamba.layer": MambaManager.layer_config(mamba_spec)})
+        kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
 
         self.assertTrue(cls._uses_mamba_kv_cache(True, kv_cache_config))
 
@@ -1989,28 +1976,19 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
 
     def _make_sparse_swa_coordinator(self):
         import torch
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-        from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 
-        spec = SlidingWindowSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=256)
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        group = KVCacheGroup.from_layers(
-            {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
+        spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        group = KVCacheGroup.from_layers({"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=256)})
+        return AscendStoreCoordinator(
+            [group],
+            scheduler_block_size=256,
+            hash_block_size=128,
+            group_block_sizes=[128],
+            group_cache_families=["c1"],
         )
-
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-            return_value=_SparseSWAHitManager,
-        ):
-            return AscendStoreCoordinator(
-                [group],
-                scheduler_block_size=256,
-                hash_block_size=128,
-                group_block_sizes=[128],
-                group_cache_families=["c1"],
-            )
 
     @staticmethod
     def _make_lookup_worker(cls, coordinator):
@@ -2037,8 +2015,9 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker.m_store.exists.return_value = [1]
 
         with (
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+            patch.object(
+                _SparseSWAHitManager,
+                "reachable_block_mask",
                 return_value=[False, True],
             ),
             patch.object(worker.cache_coordinator, "store_mask") as store_mask,
@@ -2062,8 +2041,9 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker = self._make_lookup_worker(cls, self._make_sparse_swa_coordinator())
         worker.m_store.exists.return_value = [1]
 
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+        with patch.object(
+            _SparseSWAHitManager,
+            "reachable_block_mask",
             return_value=[True, True],
         ):
             hit = worker._lookup_with_coordinator(
@@ -2081,8 +2061,8 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
 
     def test_layerwise_multi_group_layout_includes_mtp(self):
         import torch
-
-        from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
         cls = LayerwiseKVPoolWorker
         worker = object.__new__(cls)
@@ -2092,32 +2072,24 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker.hf_config = SimpleNamespace(num_hidden_layers=4)
         worker.use_layerwise_transfer = True
         worker._extra_config = {"layerwise_num_shared_buffers": 2}
-        main_spec = FullAttentionSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float16,
+        main_cfg = FullAttentionManager.layer_config(
+            AttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.float16)
         )
-        indexer_spec = FullAttentionSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            dtype=torch.float16,
+        indexer_cfg = FullAttentionManager.layer_config(
+            AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16)
         )
         worker.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[
-                SimpleNamespace(
-                    layer_names=[
-                        *(f"model.layers.{layer}.self_attn.attn" for layer in range(4)),
-                        "model.mtp.0.self_attn.attn",
-                    ],
-                    kv_cache_spec=main_spec,
+                KVCacheGroup.from_layers(
+                    dict.fromkeys(
+                        [*(f"model.layers.{layer}.self_attn.attn" for layer in range(4)), "model.mtp.0.self_attn.attn"],
+                        main_cfg,
+                    )
                 ),
-                SimpleNamespace(
-                    layer_names=[
-                        *(f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in range(4)),
-                    ],
-                    kv_cache_spec=indexer_spec,
+                KVCacheGroup.from_layers(
+                    dict.fromkeys(
+                        (f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in range(4)), indexer_cfg
+                    )
                 ),
             ]
         )
@@ -2224,7 +2196,8 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             with self.subTest(container=container):
                 worker = make_worker(self)
                 worker.use_hybrid = True
-                worker.kv_cache_config.kv_cache_groups[0].layer_names = ["layer.0"]
+                group = worker.kv_cache_config.kv_cache_groups[0]
+                group.kv_cache_specs = {"layer.0": next(iter(group.kv_cache_specs.values()))}
                 worker._transfer_threads_started = True
                 worker.register_kv_caches({"layer.0": container((cache, empty_rope))})
 

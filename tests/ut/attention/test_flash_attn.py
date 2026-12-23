@@ -15,6 +15,7 @@ from vllm.v1.attention.selector import AttentionSelectorConfig
 
 from vllm_ascend.attention import fa_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.backend_selector import _select_attn_backend_cls, _validate_flash_attn_backend
 from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionBackend,
     AscendFlashAttentionImpl,
@@ -214,6 +215,7 @@ def make_impl(query, *, num_kv_heads=1, window=None, layout="PA_BBND", sinks=Non
 @pytest.fixture
 def select_flash_attn(monkeypatch):
     from vllm_ascend import platform
+    from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware_profile import AttentionBackendFamily
 
     profile = SimpleNamespace(
@@ -221,9 +223,9 @@ def select_flash_attn(monkeypatch):
         attention_backend_family=AttentionBackendFamily.STANDARD,
         flash_attn_npu_3_models=frozenset(),
     )
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: None))
+    monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: None))
 
     def select(config, selector, tag="dflash_head"):
         monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
@@ -309,12 +311,10 @@ def test_flash_attn_is_selected_for_supported_glm53_dflash2_targets(select_flash
 def test_flash_attn_requires_live_dflash_loader_tag(monkeypatch, select_flash_attn, dflash2_config, tag):
     from vllm.compilation import backends
 
-    from vllm_ascend import platform
-
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: dflash2_config)
     monkeypatch.setattr(backends, "model_tag", tag)
     selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert not platform._validate_flash_attn_backend((False, False, False), selector)
+    assert not _validate_flash_attn_backend((False, False, False), selector)
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
@@ -359,7 +359,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     ],
 )
 def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, expected):
-    from vllm_ascend import platform
+    from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -370,11 +370,13 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
     config.speculative_config.draft_model_config.architectures = [draft]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
+    monkeypatch.setattr(
+        backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
-    assert platform.NPUPlatform._select_attn_backend_cls(selector) == expected
+    assert _select_attn_backend_cls(selector) == expected
 
 
 @pytest.mark.parametrize(

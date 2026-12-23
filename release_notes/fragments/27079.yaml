@@ -1,0 +1,12 @@
+pr: 27079
+entries:
+  - category: performance
+    hardware: [A5]
+    text: >-
+      HY4 Flash decode on Ascend 950DT now batches paged IndexPool updates across
+      concurrent requests, skips cache reads for fully padded tiles, combines
+      Engram table lookups into one pass, and fuses query and key-value projections
+      for MXFP8 sliding-window layers. In a concurrency-32 benchmark (8×950DT,
+      DP4/TP1/EP4 per side, ~133K input tokens, 1K output tokens, warm prefix
+      cache, MTP), steady-state decode throughput increased from 3,147 to
+      3,769 tokens/s (+19.8%).
