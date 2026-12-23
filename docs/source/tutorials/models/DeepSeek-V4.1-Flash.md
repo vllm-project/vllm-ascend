@@ -229,8 +229,8 @@ vLLM Ascend revision.
 ### 5.1 Patch for Ascend 950 NPUs with 36 Cube Cores {: #950-36-core-patch }
 
 !!! note "Performance baseline settings"
-    We measured Prefill and Decode separately. To reproduce each baseline,
-    apply the following changes only to the role under test.
+    All Prefill-only and Decode-only performance baselines for DeepSeek-V4.1-Flash
+    use the following fixed settings.
 
     - **Prefill only** — Disable EPLB by removing `--enable-eplb` and the entire
       `--eplb-config` argument. Keep `--enable-expert-parallel` and linear expert
