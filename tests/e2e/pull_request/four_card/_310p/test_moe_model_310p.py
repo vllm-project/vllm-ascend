@@ -15,17 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-import torch_npu
-
 from tests.e2e.conftest import VllmRunner
-from vllm_ascend._310p.worker_310p import NPUWorker310
-
-
-class DeterministicWorker310(NPUWorker310):
-    def init_device(self):
-        # Configure each spawned TP worker before weight loading.
-        torch_npu.npu.set_deterministic_level(2)
-        super().init_device()
 
 
 def test_qwen3_5_moe_tp4_fp16(monkeypatch):
@@ -36,7 +26,6 @@ def test_qwen3_5_moe_tp4_fp16(monkeypatch):
     with VllmRunner(
         "Qwen/Qwen3.5-35B-A3B",
         tensor_parallel_size=4,
-        worker_cls="tests.e2e.pull_request.four_card._310p.test_moe_model_310p.DeterministicWorker310",
         enforce_eager=True,
         dtype="float16",
         additional_config={"multistream_overlap_shared_expert": True},

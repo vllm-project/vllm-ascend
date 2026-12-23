@@ -13,7 +13,7 @@ from enum import Enum, auto
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 QuantType = Enum("QuantType", "W8A8MXFP W8A8 W4A8 W4A8MXFP W8A8FP W4A4MXFP NONE")
 PreparedLinearInput = namedtuple("PreparedLinearInput", "quantized scale output_dtype")
@@ -38,6 +38,8 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "_select_mlp_path",
             "part2",
             "validate_consistency",
+            "_shared_outputs",
+            "_validate_shared_input",
         }
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
         constant_names = {
@@ -367,10 +369,14 @@ class TestSharedMXFPActivation(unittest.TestCase):
         )
 
     def test_consistency_validation_uses_runtime_activation_path(self):
-        self.executor.layer = Mock(return_value=7, **vars(self.executor.layer))
+        output = SimpleNamespace(dtype="bf16")
+        self.executor.layer = Mock(return_value=output, **vars(self.executor.layer))
+        self.executor.layer.down_proj.return_value = (output, None)
         self.executor.shared_expert_input_size = 6144
         self.executor.in_dtype = "bf16"
-        self.torch.rand = Mock(return_value=0.75)
+        self.torch.float16 = "fp16"
+        self.torch.rand = MagicMock()
+        self.torch.rand.return_value.__mul__.return_value.__sub__.return_value.dtype = "bf16"
         self.torch.allclose = Mock(return_value=True)
         for width, should_fuse in ((4096, True), (192, False)):
             with self.subTest(width=width):
@@ -379,7 +385,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.executor.apply_activation.reset_mock()
                 self.torch.allclose.reset_mock()
                 self.executor.validate_consistency()
-                self.torch.allclose.assert_called_once_with(7, 7)
+                self.torch.allclose.assert_called_once_with(output, output)
                 self.assertEqual(self.fused.call_count, int(should_fuse))
                 self.assertEqual(self.executor.apply_activation.call_count, int(not should_fuse))
 
