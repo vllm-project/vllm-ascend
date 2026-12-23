@@ -10,6 +10,7 @@ import torch
 from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention.attention import Attention
+from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import AttentionSelectorConfig
 
@@ -22,6 +23,7 @@ from vllm_ascend.attention.fa_v1 import (
 )
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
+from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -236,31 +238,29 @@ def select_flash_attn(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "architecture,head_size,enforce_eager,capability",
+    "hf_config,head_size,enforce_eager",
     [
-        ("MiniMaxM3SparseForCausalLM", 128, False, False),
-        ("MiniMaxM3SparseForConditionalGeneration", 128, False, False),
-        ("GlmMoeDsaForCausalLM", 128, False, False),
-        ("GlmMoeDsaForCausalLM", 192, True, False),
-        ("GlmMoeDsaForCausalLM", 256, False, False),
-        ("KimiK31ForConditionalGeneration", 64, False, True),
-        ("KimiK31ForConditionalGeneration", 64, True, True),
-        ("OtherCapableTarget", 64, False, True),
+        (SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]), 128, False),
+        (SimpleNamespace(architectures=["MiniMaxM3SparseForConditionalGeneration"]), 128, False),
+        (SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]), 128, False),
+        (SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]), 192, True),
+        (SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]), 256, False),
+        (KimiK31Config(architectures=["KimiK31ForConditionalGeneration"]), 64, False),
+        (KimiK31Config(architectures=["KimiK31ForConditionalGeneration"]), 64, True),
+        (KimiK31Config(architectures=["KimiK3ForConditionalGeneration"]), 64, False),
     ],
 )
 def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
-    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size, capability
+    select_flash_attn, dflash2_config, hf_config, enforce_eager, head_size
 ):
     select, _ = select_flash_attn
     config = dflash2_config
     spec = config.speculative_config
     spec.method = "dspark"
     spec.enforce_eager = enforce_eager
-    if capability:
+    if isinstance(hf_config, KimiK31Config):
         config.parallel_config.decode_context_parallel_size = 8
-    spec.target_model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(architectures=[architecture], supports_dspark_device_length_flash_attn=capability)
-    )
+    spec.target_model_config = SimpleNamespace(hf_config=hf_config)
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=head_size, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
 
@@ -275,14 +275,22 @@ def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
     assert not select(config, selector, "dspark_head")
 
 
-@pytest.mark.parametrize("capability", [False, None])
-def test_dspark_requires_target_capability(select_flash_attn, dflash2_config, capability):
+@pytest.mark.parametrize(
+    "target",
+    [
+        KimiK3Config(architectures=["KimiK3ForConditionalGeneration"]),
+        SimpleNamespace(
+            architectures=["KimiK31ForConditionalGeneration"],
+            model_type="kimi_k31",
+            supports_dspark_device_length_flash_attn=True,
+        ),
+    ],
+    ids=["kimi-k3", "instance-override"],
+)
+def test_dspark_rejects_unsupported_targets(select_flash_attn, dflash2_config, target):
     select, _ = select_flash_attn
     spec = dflash2_config.speculative_config
     spec.method = "dspark"
-    target = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
-    if capability is not None:
-        target.supports_dspark_device_length_flash_attn = capability
     spec.target_model_config = SimpleNamespace(hf_config=target)
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=64, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")

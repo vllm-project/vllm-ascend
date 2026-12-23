@@ -22,6 +22,33 @@ def configure_kv_transfer(config) -> None:
                 return
 
 
+def _is_kimi_k31(hf_config: object) -> bool:
+    # K3 and K3.1 share a model class. Speculative decoding can override
+    # model_type on the instance, so use the original config class.
+    return getattr(type(hf_config), "model_type", None) == "kimi_k31"
+
+
+def supports_dspark_device_lengths(hf_config: object) -> bool:
+    return _is_kimi_k31(hf_config)
+
+
+def uses_packed_sfa_pages(hf_config: object) -> bool:
+    # Match the effective model type used by the KV cache planner.
+    return getattr(hf_config, "model_type", None) == "kimi_k31"
+
+
+def get_kv_transfer_kernel_block_size(hf_config: object, cache_dtype: str, block_size: int) -> int | None:
+    if cache_dtype != "fp8" or not _is_kimi_k31(hf_config):
+        return None
+
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+    # KDA may need larger manager blocks than the FP8 SFA transfer kernel.
+    return select_common_block_size(block_size, [AscendSFABackend])
+
+
 def register_model():
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
