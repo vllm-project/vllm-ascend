@@ -1,0 +1,6 @@
+pr: 27994
+entries:
+  - category: feature
+    text: >-
+      You can now use `--enable-sleep-mode` with expandable segments on Ascend.
+      Set either `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` or `PYTORCH_ALLOC_CONF=expandable_segments:True`.
