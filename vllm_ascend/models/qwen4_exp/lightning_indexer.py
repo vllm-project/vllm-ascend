@@ -209,6 +209,8 @@ def _select_paged_tokens_int8_per_row(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor,
+    *,
+    write_residual: bool = True,
 ) -> torch.Tensor:
     """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when the
     request-batched decode path is unavailable."""
@@ -283,6 +285,11 @@ def _select_paged_tokens_int8_per_row(
         return_value=0,
         **common,
     )
+    pack_out = (
+        out.view(-1)[: rows * block_topk].view(rows, block_topk)
+        if not write_residual and out.is_contiguous()
+        else out[:rows, : block_topk + compress_ratio - 1]
+    )
     pack_qsa_group_indices_npu(
         groups.squeeze(1),
         positions,
@@ -290,7 +297,8 @@ def _select_paged_tokens_int8_per_row(
         token_to_req,
         compress_ratio,
         token_topk,
-        out[:rows, : block_topk + compress_ratio - 1],
+        pack_out,
+        write_residual=write_residual and pack_out.shape[1] != block_topk,
     )
     return out
 
@@ -412,6 +420,7 @@ def qsa_select_paged_tokens_lightning_v2(
     main_source_row_map: torch.Tensor | None = None,
     main_key_scale_cache: torch.Tensor | None = None,
     main_v_scale: torch.Tensor | None = None,
+    write_residual: bool = True,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -455,7 +464,13 @@ def qsa_select_paged_tokens_lightning_v2(
     if int8_quantized and not decode_width:
         assert isinstance(compressed_key_cache, torch.Tensor)
         return _select_paged_tokens_int8_per_row(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+            query,
+            compressed_key_cache,
+            attn_metadata,
+            token_topk,
+            compress_ratio,
+            out,
+            write_residual=write_residual,
         )
 
     # Register CANN Torch operators lazily in the executing worker.
@@ -526,6 +541,12 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
+    use_block_only = not write_residual and (main_key is None or not hotpath) and out.is_contiguous()
+    pack_target = (
+        out.view(-1)[: rows * block_topk].view(rows, block_topk)
+        if use_block_only
+        else out[:rows, :packed_width]
+    )
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],
@@ -533,10 +554,10 @@ def qsa_select_paged_tokens_lightning_v2(
         attn_metadata.token_to_req[:rows],
         compress_ratio,
         token_topk,
-        out[:rows, :packed_width],
+        pack_target,
     )
     if main_key is None or not hotpath:
-        pack_qsa_group_indices_npu(*pack_args)
+        pack_qsa_group_indices_npu(*pack_args, write_residual=not use_block_only)
     else:
         # Only the capability-gated companion wrapper accepts main-KV storage.
         joint_pack = cast(Callable[..., torch.Tensor], pack_qsa_group_indices_npu)

@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import broadcast_union_inputs
+
 from .gbsa import resolve_qsa_kv_layout
 
 UNION_SIZE = 8
@@ -22,8 +24,9 @@ def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[to
     """Translate Qwen compact rows into the CANN UnionSparseGen input contract."""
     from cann_ops_nn import union_sparse_gen
 
-    # The last three columns are saved residual token positions, not block IDs.
-    blocks = compact_indices[:, :-3]
+    # The last three columns are saved residual token positions when present;
+    # pure Union prefill may already pack contiguous block-only rows.
+    blocks = compact_indices if compact_indices.shape[1] % BLOCK_Y == 0 else compact_indices[:, :-3]
     indices = blocks.contiguous().unsqueeze(0)
     # CANN ignores negative IDs. Read the full prefix even when holes precede valid IDs.
     counts = prepared.sparse_counts
@@ -66,7 +69,7 @@ def _run_union_gbsa(
         raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
     if kv_heads > 1:
         # The QSA indexer selects the same blocks for all KV heads.
-        union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
+        union_inputs = broadcast_union_inputs(union_inputs, kv_heads)
     union_idx, union_count, exact = union_inputs
     q_contig = query.contiguous()
     table_contig = block_table.contiguous()

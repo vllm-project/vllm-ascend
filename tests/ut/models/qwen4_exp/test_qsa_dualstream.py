@@ -626,3 +626,33 @@ def test_deferred_c8_union_kv_store_lifecycle_and_separate_gate_fusion(monkeypat
     torch.testing.assert_close(ret, torch.ones(3, 2, 4, dtype=torch.bfloat16))
     torch.testing.assert_close(output[:3], torch.ones(3, 2, 4, dtype=torch.bfloat16))
     torch.testing.assert_close(output[3:], torch.zeros(1, 2, 4, dtype=torch.bfloat16))
+
+
+def test_contiguous_union_blocks_and_broadcast_union_inputs_fallback():
+    from vllm_ascend.models.qwen4_exp.gbsa_union import _cann_union_inputs
+    from vllm_ascend.ops.triton.qwen4_exp.union_cache import broadcast_union_inputs, uses_request_superset_pages
+
+    buf = torch.arange(4 * 515, dtype=torch.int32).reshape(4, 515)
+    layer = SimpleNamespace(
+        topk_indices_buffer=buf,
+        indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
+    )
+    contig_512 = qsa._compact_qsa_indices(layer, 3, contiguous_blocks=True)
+    assert contig_512.shape == (3, 512)
+    assert contig_512.is_contiguous()
+    assert contig_512.data_ptr() == buf.data_ptr()
+
+    strided_515 = qsa._compact_qsa_indices(layer, 3, contiguous_blocks=False)
+    assert strided_515.shape == (3, 515)
+    table = torch.zeros((1, 8), dtype=torch.int32)
+    assert uses_request_superset_pages(contig_512, table, 8) == uses_request_superset_pages(strided_515, table, 8)
+
+    u0 = torch.arange(12, dtype=torch.int32).reshape(1, 3, 4)
+    u1 = torch.arange(3, dtype=torch.int32).reshape(1, 3)
+    u2 = torch.arange(24, dtype=torch.int32).reshape(1, 3, 8)
+    b0, b1, b2 = broadcast_union_inputs((u0, u1, u2), 2)
+    assert torch.equal(b0, u0.expand(2, 3, 4).contiguous())
+    assert torch.equal(b1, u1.expand(2, 3).contiguous())
+    assert torch.equal(b2, u2.expand(2, 3, 8).contiguous())
+    assert broadcast_union_inputs((u0, u1, u2), 1) == (u0, u1, u2)
+    del _cann_union_inputs

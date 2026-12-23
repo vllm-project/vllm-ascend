@@ -116,6 +116,7 @@ def _pack_qsa_group_indices_2d_kernel(
     BLOCK_TOPK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
+    WRITE_RESIDUAL: tl.constexpr = True,
 ) -> None:
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < num_rows
@@ -148,21 +149,24 @@ def _pack_qsa_group_indices_2d_kernel(
         mask=row_mask[:, None],
     )
 
-    RESIDUAL: tl.constexpr = COMPRESS_RATIO - 1
-    tail_cols = tl.arange(0, TAIL_BLOCK)
-    tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-    tail_count = tl.minimum((query_position + 1) - tail_start, RESIDUAL)
-    valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
-    tail_vals = tl.where(
-        tail_cols[None, :] < valid_tail_count[:, None],
-        tail_start.to(tl.int32)[:, None] + tail_cols[None, :],
-        -1,
-    )
-    tl.store(
-        output_ptr + safe_rows[:, None] * stride_output_row + (BLOCK_TOPK + tail_cols)[None, :] * stride_output_column,
-        tail_vals,
-        mask=row_mask[:, None] & (tail_cols < RESIDUAL)[None, :],
-    )
+    if WRITE_RESIDUAL:
+        RESIDUAL: tl.constexpr = COMPRESS_RATIO - 1
+        tail_cols = tl.arange(0, TAIL_BLOCK)
+        tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
+        tail_count = tl.minimum((query_position + 1) - tail_start, RESIDUAL)
+        valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
+        tail_vals = tl.where(
+            tail_cols[None, :] < valid_tail_count[:, None],
+            tail_start.to(tl.int32)[:, None] + tail_cols[None, :],
+            -1,
+        )
+        tl.store(
+            output_ptr
+            + safe_rows[:, None] * stride_output_row
+            + (BLOCK_TOPK + tail_cols)[None, :] * stride_output_column,
+            tail_vals,
+            mask=row_mask[:, None] & (tail_cols < RESIDUAL)[None, :],
+        )
 
 
 @triton.jit(do_not_specialize=("num_rows", "num_blocks"))
@@ -599,6 +603,7 @@ def pack_qsa_group_indices_npu(
     source_row_map: torch.Tensor | None = None,
     key_scale_cache: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    write_residual: bool = True,
 ) -> torch.Tensor:
     """Pack LI-v2 groups and the open-group tail into one fixed buffer.
 
@@ -613,7 +618,7 @@ def pack_qsa_group_indices_npu(
     if token_topk % compress_ratio:
         raise ValueError("QSA token top-k must be divisible by compression ratio")
     block_topk = token_topk // compress_ratio
-    output_width = block_topk + compress_ratio - 1
+    output_width = block_topk + compress_ratio - 1 if write_residual else block_topk
     if block_indices.shape != (query_positions.numel(), block_topk):
         raise ValueError("QSA compressed top-k has an invalid shape")
     if token_to_req.shape != query_positions.shape:
@@ -806,9 +811,12 @@ def pack_qsa_group_indices_npu(
             BLOCK_TOPK=block_topk,
             COMPRESS_RATIO=compress_ratio,
             TAIL_BLOCK=tail_block,
+            WRITE_RESIDUAL=write_residual,
             num_warps=4,
         )
         return out
+    if not write_residual:
+        raise ValueError("Block-only QSA packing requires 2D power-of-two block_topk")
     _pack_qsa_group_indices_kernel[(block_indices.shape[0],)](
         block_indices,
         query_positions,

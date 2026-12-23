@@ -715,6 +715,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        contiguous_union_blocks: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -734,6 +735,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             projected_index_query=projected_index_query,
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
+            contiguous_union_blocks=contiguous_union_blocks,
         )
         if topk is not None:
             for _, select in topk:
@@ -758,6 +760,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
+        contiguous_union_blocks: bool = False,
     ) -> tuple[torch.Tensor, DCPTopK | None]:
         """Defer DCP selection so each main KV gather can overlap its top-k work."""
         metadata = self._metadata()
@@ -816,6 +819,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         if main_key_scale_cache is not None or main_v_scale is not None:
             select_extra["main_key_scale_cache"] = main_key_scale_cache
             select_extra["main_v_scale"] = main_v_scale
+        if contiguous_union_blocks:
+            select_extra["write_residual"] = False
         return (
             self._select(
                 query,
@@ -1070,6 +1075,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         main_source_row_map: torch.Tensor | None = None,
         main_key_scale_cache: torch.Tensor | None = None,
         main_v_scale: torch.Tensor | None = None,
+        write_residual: bool = True,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
@@ -1095,6 +1101,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 main_key_scale_cache=main_key_scale_cache,
                 main_v_scale=main_v_scale,
             )
+        if not write_residual:
+            kwargs["write_residual"] = False
         selected = qsa_select_paged_tokens_lightning_v2(
             query, keys, metadata, self.token_topk, self.compress_ratio, out, **kwargs
         )
@@ -1116,7 +1124,10 @@ def _compact_qsa_width(layer) -> int:
     return min(layer.topk_indices_buffer.shape[1], layer.indexer.token_topk // ratio + ratio - 1)
 
 
-def _compact_qsa_indices(layer, num_tokens: int) -> torch.Tensor:
+def _compact_qsa_indices(layer, num_tokens: int, *, contiguous_blocks: bool = False) -> torch.Tensor:
+    if contiguous_blocks:
+        block_topk = layer.indexer.token_topk // layer.indexer.compress_ratio
+        return layer.topk_indices_buffer.view(-1)[: num_tokens * block_topk].view(num_tokens, block_topk)
     return layer.topk_indices_buffer[:num_tokens, : _compact_qsa_width(layer)]
 
 
@@ -1297,6 +1308,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         dcp_topk: DCPTopK | None = None,
         defer_c8_kv_store: bool = False,
         gate_out: torch.Tensor | None = None,
+        contiguous_union_blocks: bool = False,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1315,6 +1327,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             dcp_topk,
             defer_c8_kv_store=defer_c8_kv_store,
             gate_out=gate_out,
+            contiguous_union_blocks=contiguous_union_blocks,
         )
 
     def _dispatch_qsa(
@@ -1332,6 +1345,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         *,
         defer_c8_kv_store: bool = False,
         gate_out: torch.Tensor | None = None,
+        contiguous_union_blocks: bool = False,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -1353,7 +1367,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if num_tokens == 0 and batches is None:
             output.zero_()
             return output
-        compact_indices = _compact_qsa_indices(layer, num_tokens)
+        compact_indices = _compact_qsa_indices(layer, num_tokens, contiguous_blocks=contiguous_union_blocks)
         key_cache, value_cache = kv_cache[:2]
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
@@ -2897,6 +2911,35 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         fused_v_scale = self.fa_v.scale if (can_fuse_main_store and fuse_c8_decode_store) else None
 
         selected = self.topk_indices_buffer[:num_tokens]
+        native_indexer = type(self.indexer) is AscendQSAIndexer and "forward" not in getattr(
+            self.indexer, "__dict__", {}
+        )
+        native_impl = type(self.impl) is AscendQSAImpl and "forward" not in getattr(self.impl, "__dict__", {})
+        block_topk = (
+            self.indexer.token_topk // self.indexer.compress_ratio
+            if native_indexer and getattr(self.indexer, "compress_ratio", 0) > 0
+            else 0
+        )
+        contiguous_union_blocks = (
+            native_indexer
+            and native_impl
+            and not can_fuse_main_store
+            and use_qsa_hotpath()
+            and not hisparse
+            and not use_dcp
+            and pcp_context is None
+            and not getattr(self, "is_mtp_qsa", False)
+            and not self.indexer.skip_topk
+            and self.topk_indices_buffer.is_contiguous()
+            and self.indexer.compress_ratio == 4
+            and block_topk > 0
+            and self.indexer.token_topk % 4 == 0
+            and (block_topk & (block_topk - 1)) == 0
+            and request_plan is not None
+            and not request_plan.decode_spans
+            and len(request_plan.union_batches) >= 1
+            and query.device.type == "npu"
+        )
         dcp_topk = None
         if use_dcp:
             selected, dcp_topk = self.indexer.prepare_topk(
@@ -2909,6 +2952,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 indexer_pcp_payload=indexer_pcp_payload,
             )
         else:
+            indexer_extra: dict[str, Any] = {}
+            if contiguous_union_blocks:
+                indexer_extra["contiguous_union_blocks"] = True
             selected = self.indexer(
                 hidden_states,
                 positions,
@@ -2926,6 +2972,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 projected_index_query=projected_index_query,
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
+                **indexer_extra,
             )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -2981,6 +3028,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
         if fuse_c8_gate:
             impl_kwargs["gate_out"] = gate
+        if contiguous_union_blocks:
+            impl_kwargs["contiguous_union_blocks"] = True
         with attention_transfer_window():
             impl.forward(
                 self,
