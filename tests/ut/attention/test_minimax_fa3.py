@@ -9,6 +9,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from types import SimpleNamespace as NS
 from typing import Any
 from unittest.mock import Mock, patch
@@ -132,35 +133,35 @@ def selection(monkeypatch, profiles):
     monkeypatch.setitem(sys.modules, "vllm.config", NS(get_current_vllm_config_or_none=lambda: runtime.config))
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backend", NS(AttentionType=NS(DECODER="decoder")))
     monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=NS(model_tag="backbone")))
-    namespace = {
-        "torch": torch,
-        "HardwareCapability": profiles.HardwareCapability,
-        "AttentionBackendFamily": profiles.AttentionBackendFamily,
-        "FlashAttentionNpu3Model": profiles.FlashAttentionNpu3Model,
-        "get_current_hardware_profile": lambda: profiles.get_hardware_profile(runtime.device),
-        "util": NS(find_spec=lambda _: object() if runtime.installed else None),
-        "_MINIMAX_M3_ARCHITECTURES": frozenset(
-            {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.hardware_profile", profiles)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.config",
+        NS(
+            _MINIMAX_M3_ARCHITECTURES=frozenset(
+                {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
+            )
         ),
-        "QWEN_FA3_TARGETS": frozenset(),
+    )
+    module = ModuleType("vllm_ascend.attention.gqa.selector")
+    source = ROOT / "vllm_ascend/attention/gqa/selector.py"
+    exec(compile(source.read_text(), str(source), "exec"), module.__dict__)
+    module.util = NS(find_spec=lambda _: object() if runtime.installed else None)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.attention.fa_v1",
+        NS(AscendFlashAttentionBackend=NS(get_supported_head_sizes=lambda: [128])),
+    )
+    runtime.selector.head_size = 128
+    runtime.backends = sys.modules["vllm.compilation"].backends
+    namespace = {
+        "AttentionBackendFamily": profiles.AttentionBackendFamily,
+        "get_current_hardware_profile": lambda: profiles.get_hardware_profile(runtime.device),
+        "select_gqa_backend": module.select_gqa_backend,
         "_validate_fa3_backend": lambda *args: False,
-        "_validate_flash_attn_backend": lambda *args: False,
     }
     path = ROOT / "vllm_ascend/attention/backend_selector.py"
-    execute_nodes(
-        path,
-        {
-            "_validate_flash_attn_npu_3",
-            "_validate_fa3_common_constraints",
-            "_validate_fa3_global_constraints",
-            "_uses_minimax_fa3",
-            "_uses_step5_fa3",
-            "_uses_qwen_fa3",
-            "_is_supported_flash_attn_draft",
-            "_select_attn_backend_cls",
-        },
-        namespace,
-    )
+    execute_nodes(path, {"_select_attn_backend_cls"}, namespace)
     runtime.select = lambda: namespace["_select_attn_backend_cls"](runtime.selector)
     runtime.profiles = profiles
     return runtime
@@ -263,6 +264,8 @@ def fa3(monkeypatch):
     from vllm.v1.attention.backend import AttentionMetadataBuilder
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from vllm_ascend.attention.gqa.selector import FLASH_DTYPES, FLASH_KV_DTYPES
+
     # Contract tests must stay on CPU even when torch_npu is installed.
     if hasattr(torch, "npu"):
         monkeypatch.setattr(torch.npu, "is_available", lambda: False)
@@ -281,6 +284,8 @@ def fa3(monkeypatch):
         "dataclass": dataclass,
         "field": field,
         "KVCacheLayout": KVCacheLayout,
+        "FLASH_DTYPES": FLASH_DTYPES,
+        "FLASH_KV_DTYPES": FLASH_KV_DTYPES,
         "AttentionBackend": Base,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": AttentionMetadataBuilder,

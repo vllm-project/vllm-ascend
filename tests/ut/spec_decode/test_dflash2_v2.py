@@ -145,7 +145,8 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
     profile = get_hardware_profile(AscendDeviceType[device])
     monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(
-        backend_selector, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None)
+        "vllm_ascend.attention.gqa.selector.util",
+        SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None),
     )
     monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr("vllm.platforms.current_platform", platform.NPUPlatform)

@@ -81,10 +81,10 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr("vllm_ascend.device.device_config.get_ascend_device_type", lambda: options["device"])
     monkeypatch.setattr(
-        backend_selector, "util", SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None)
+        "vllm_ascend.attention.gqa.selector.util",
+        SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None),
     )
     monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(backend_selector, "_validate_flash_attn_backend", lambda *_: False)
 
     selector = AttentionSelectorConfig(
         head_size=options["head_size"],

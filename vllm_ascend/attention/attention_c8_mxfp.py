@@ -20,13 +20,9 @@ Installed per layer by the ModelSlim C8 quantization method
 (quantization/methods/kv_cache/mxfp_c8.py) instead of being resolved through
 the backend registry: create_weights assigns ``layer.attn_backend`` and swaps
 ``layer.impl.__class__``, so importing this module is only required on the
-C8 path. Also carries the KV cache layout primitives (packet-packed page
-layout, scale-cache shapes, PA_NZ scatter/fill, strided view construction)
-shared by the backend and the model runner.
+C8 path. Packet layouts live in gqa.kv_cache.
 """
 
-import math
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -40,10 +36,37 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
-    AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+
+# Keep the historical layout helper imports available to external cache connectors.
+from vllm_ascend.attention.gqa.kv_cache import (  # noqa: F401
+    MXFP8_GROUP_SIZE,
+    MXFP_K_SCALE_NZ_TOKEN_FRAG,
+    MXFP_KV_NZ_DIM_FRAG,
+    MXFP_KV_SCALE_GROUP_SIZE,
+    MXFP_KV_SCALE_VALUES_PER_GROUP,
+    MXFP_SCALE_DTYPE_SIZE,
+    MXFP_V_SCALE_NZ_DIM_FRAG,
+    mxfp_cache_spec,
+    mxfp_cache_views_for_spec,
+    mxfp_k_scale_cache_shape,
+    mxfp_k_scale_page_bytes,
+    mxfp_kv_block_scale_groups,
+    mxfp_kv_page_size_bytes,
+    mxfp_kv_scale_groups,
+    mxfp_packet_section_sizes,
+    mxfp_packet_shapes_and_dtypes,
+    mxfp_packet_size_bytes,
+    mxfp_paged_cache_views,
+    mxfp_v_scale_cache_shape,
+    mxfp_v_scale_page_bytes,
+    validate_mxfp_k_scale_head_dim,
+    validate_mxfp_v_scale_block_size,
+    validate_mxfp_v_scale_head_dim,
+)
+from vllm_ascend.attention.gqa.qfa import QFA_MASK_NO_MASK, AscendQFAImpl, QFAPlan
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
@@ -55,225 +78,6 @@ from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connecto
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import AttentionSpec
-
-
-# KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
-# reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
-# Kscale=[Bn,N,Bs//16,D//64,16,2], Vscale=[Bn,N,D//16,Bs//64,16,2]").
-# Both allocators expose views in packet order [K | K_scale | V | V_scale | padding].
-# All four views share the physical block pitch.
-# The trailing 2 stores even/odd 32-element MX scale groups.
-# K scale token:  [num_tokens, num_kv_heads, head_dim // 64, 2]
-# K scale cache:  [num_blocks, num_kv_heads, block_size // 16, head_dim // 64, 16, 2]
-# V scale token (axis=0 quant): [cdiv(num_tokens, 64), num_kv_heads, head_dim, 2]
-# V scale cache:  [num_blocks, num_kv_heads, head_dim // 16, block_size // 64, 16, 2]
-MXFP_KV_SCALE_GROUP_SIZE = 64
-MXFP_KV_SCALE_VALUES_PER_GROUP = 2
-MXFP_KV_NZ_DIM_FRAG = 32
-MXFP_K_SCALE_NZ_TOKEN_FRAG = 16
-MXFP_V_SCALE_NZ_DIM_FRAG = 16
-# Unified per-block scale bytes: num_kv_heads * block_size * head_dim / MXFP8_GROUP_SIZE (K and V).
-MXFP8_GROUP_SIZE = 32
-# E8M0 scale elements are always 1 byte in KV cache budgeting.
-MXFP_SCALE_DTYPE_SIZE = 1
-
-
-def validate_mxfp_k_scale_head_dim(head_dim: int) -> None:
-    if head_dim % MXFP_KV_SCALE_GROUP_SIZE != 0:
-        raise ValueError(
-            f"C8_MXFP K scale cache requires head_dim divisible by {MXFP_KV_SCALE_GROUP_SIZE}, got {head_dim}."
-        )
-
-
-def validate_mxfp_v_scale_block_size(block_size: int) -> None:
-    if block_size % MXFP_KV_SCALE_GROUP_SIZE != 0:
-        raise ValueError(
-            f"C8_MXFP V scale cache requires block_size divisible by {MXFP_KV_SCALE_GROUP_SIZE}, got {block_size}."
-        )
-
-
-def validate_mxfp_v_scale_head_dim(head_dim: int) -> None:
-    if head_dim <= 0 or head_dim % MXFP_KV_NZ_DIM_FRAG:
-        raise ValueError(f"MXFP V head_dim must be a positive multiple of 32, got {head_dim}.")
-
-
-def mxfp_kv_scale_groups(head_dim: int) -> int:
-    validate_mxfp_k_scale_head_dim(head_dim)
-    return head_dim // MXFP_KV_SCALE_GROUP_SIZE
-
-
-def mxfp_kv_block_scale_groups(block_size: int) -> int:
-    validate_mxfp_v_scale_block_size(block_size)
-    return block_size // MXFP_KV_SCALE_GROUP_SIZE
-
-
-def mxfp_k_scale_page_bytes(num_kv_heads: int, block_size: int, head_dim: int) -> int:
-    """Bytes per block for k_scale cache."""
-    validate_mxfp_k_scale_head_dim(head_dim)
-    return num_kv_heads * block_size * head_dim // MXFP8_GROUP_SIZE
-
-
-def mxfp_v_scale_page_bytes(num_kv_heads: int, block_size: int, head_dim: int) -> int:
-    """Bytes per block for v_scale cache."""
-    validate_mxfp_v_scale_block_size(block_size)
-    return num_kv_heads * block_size * head_dim // MXFP8_GROUP_SIZE
-
-
-def mxfp_k_scale_cache_shape(
-    num_blocks: int,
-    block_size: int,
-    num_kv_heads: int,
-    head_dim: int,
-) -> tuple[int, int, int, int, int, int]:
-    return (
-        num_blocks,
-        num_kv_heads,
-        block_size // MXFP_K_SCALE_NZ_TOKEN_FRAG,
-        mxfp_kv_scale_groups(head_dim),
-        MXFP_K_SCALE_NZ_TOKEN_FRAG,
-        MXFP_KV_SCALE_VALUES_PER_GROUP,
-    )
-
-
-def mxfp_v_scale_cache_shape(
-    num_blocks: int,
-    block_size: int,
-    num_kv_heads: int,
-    head_dim: int,
-) -> tuple[int, int, int, int, int, int]:
-    validate_mxfp_v_scale_head_dim(head_dim)
-    return (
-        num_blocks,
-        num_kv_heads,
-        head_dim // MXFP_V_SCALE_NZ_DIM_FRAG,
-        mxfp_kv_block_scale_groups(block_size),
-        MXFP_V_SCALE_NZ_DIM_FRAG,
-        MXFP_KV_SCALE_VALUES_PER_GROUP,
-    )
-
-
-def mxfp_kv_page_size_bytes(
-    block_size: int,
-    num_kv_heads: int,
-    k_dim: int,
-    v_dim: int,
-    kv_dtype_size: int,
-) -> int:
-    """Bytes per KV cache page for C8_MXFP (FP8 K/V tensors + E8M0 scale caches)."""
-    kv_bytes = block_size * num_kv_heads * (k_dim + v_dim) * kv_dtype_size
-    scale_bytes = (
-        mxfp_k_scale_page_bytes(num_kv_heads, block_size, k_dim)
-        + mxfp_v_scale_page_bytes(num_kv_heads, block_size, v_dim)
-    ) * MXFP_SCALE_DTYPE_SIZE
-    return kv_bytes + scale_bytes
-
-
-def mxfp_packet_section_sizes(num_kv_heads: int, block_size: int, k_dim: int, v_dim: int) -> tuple[int, int, int, int]:
-    """Byte sizes in packet order (K, K_scale, V, V_scale)."""
-    if num_kv_heads <= 0:
-        raise ValueError("MXFP cache requires at least one KV head.")
-    mxfp_v_scale_cache_shape(1, block_size, num_kv_heads, v_dim)
-    return (
-        num_kv_heads * block_size * k_dim,
-        mxfp_k_scale_page_bytes(num_kv_heads, block_size, k_dim),
-        num_kv_heads * block_size * v_dim,
-        mxfp_v_scale_page_bytes(num_kv_heads, block_size, v_dim),
-    )
-
-
-def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim: int) -> int:
-    return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
-
-
-def mxfp_packet_shapes_and_dtypes(
-    num_kernel_blocks: int,
-    num_kv_heads: int,
-    k_dim: int,
-    v_dim: int,
-    block_size: int,
-) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-    """Describe PA_NZ components in physical packet order (K, K_scale, V, V_scale)."""
-    prefix = (num_kernel_blocks, num_kv_heads)
-    shapes = (
-        (*prefix, k_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        mxfp_k_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, k_dim),
-        (*prefix, v_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        mxfp_v_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, v_dim),
-    )
-    return shapes, (torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8)
-
-
-def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
-    """Budget scales through upstream state_content_bytes, preserving real D."""
-    k_dim, v_dim = spec.head_size, spec.head_size_v
-    if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
-        raise ValueError("MXFP cache requires one stored state per token and one slot per KV head.")
-    if spec.num_kv_heads <= 0:
-        raise ValueError("MXFP cache requires at least one KV head.")
-    validate_mxfp_k_scale_head_dim(k_dim)
-    validate_mxfp_v_scale_head_dim(v_dim)
-    # Hybrid page planning first computes the per-token cost with block_size=1.
-    # PA_NZ block dimensions are validated when creating the runtime shapes.
-    result = replace(
-        spec, dtype=torch.float8_e4m3fn, state_content_bytes=k_dim + v_dim + (k_dim + v_dim) // MXFP8_GROUP_SIZE
-    )
-    if result.page_size_padded is not None and result.page_size_padded < result.unpadded_page_size_bytes:
-        raise ValueError("MXFP padded page is smaller than its K/V and scale payload.")
-    return result
-
-
-def mxfp_paged_cache_views(
-    raw_tensor: torch.Tensor,
-    num_kernel_blocks: int,
-    num_kv_heads: int,
-    k_dim: int,
-    v_dim: int,
-    block_size: int,
-    *,
-    page_stride_bytes: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Expose the four PA_NZ views in physical packet order without copying."""
-    if raw_tensor.ndim != 1 or raw_tensor.dtype != torch.int8 or raw_tensor.stride(0) != 1:
-        raise ValueError("MXFP raw cache must be a contiguous 1-D int8 view.")
-    if num_kernel_blocks <= 0:
-        raise ValueError("MXFP cache requires at least one kernel block.")
-    k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim)
-    payload_bytes = k_bytes + ks_bytes + v_bytes + vs_bytes
-    pitch = payload_bytes if page_stride_bytes is None else page_stride_bytes
-    if pitch < payload_bytes or raw_tensor.numel() < num_kernel_blocks * pitch:
-        raise ValueError("MXFP raw cache or physical page pitch is smaller than the payload.")
-    shapes, dtypes = mxfp_packet_shapes_and_dtypes(num_kernel_blocks, num_kv_heads, k_dim, v_dim, block_size)
-    offsets = (0, k_bytes, k_bytes + ks_bytes, k_bytes + ks_bytes + v_bytes)
-    views = []
-    for shape, offset, dtype in zip(shapes, offsets, dtypes, strict=True):
-        # All elements are one byte. as_strided uses an absolute storage offset,
-        # even when raw_tensor is a slice of an aligned/shared allocation.
-        strides = (pitch, *(math.prod(shape[i + 1 :]) for i in range(1, len(shape))))
-        views.append(
-            torch.as_strided(
-                raw_tensor.view(dtype), shape, strides, storage_offset=raw_tensor.storage_offset() + offset
-            )
-        )
-    return tuple(views)
-
-
-def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "AttentionSpec", kernel_block_size: int):
-    """Translate scheduler pages (including padding) into kernel block views."""
-    if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
-        raise ValueError("MXFP scheduler block must contain a whole number of kernel blocks.")
-    ratio = spec.block_size // kernel_block_size
-    page_bytes = spec.page_size_bytes
-    if page_bytes % ratio or raw_tensor.numel() % page_bytes:
-        raise ValueError("MXFP raw allocation and physical pitch must contain whole pages.")
-    return mxfp_paged_cache_views(
-        raw_tensor,
-        raw_tensor.numel() // page_bytes * ratio,
-        spec.num_kv_heads,
-        spec.head_size,
-        spec.head_size_v,
-        kernel_block_size,
-        page_stride_bytes=page_bytes // ratio,
-    )
 
 
 def scatter_mxfp_pa_nz_kv_cache(
@@ -473,11 +277,8 @@ class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
 
 
 QFA_QUANT_MODE_MXFP8 = 1
-QFA_MASK_MODE_NO_MASK = 0
-QFA_MASK_MODE_CAUSAL = 3
 QFA_LAYOUT_TND = "TND"
 QFA_LAYOUT_N2TGD = "N2TGD"
-QFA_LAYOUT_PA_NZ = "PA_NZ"
 # MXFP8 takes the q scale in one of two layouts, and the choice selects the
 # kernel: TND (Q_T, Q_N, D/64, 2) compiles the prefill template, N2TGD
 # (KV_N, Q_T, G, D/64, 2) the decode one, which merges the S1 and G axes.
@@ -487,7 +288,7 @@ QFA_LAYOUT_PA_NZ = "PA_NZ"
 QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 80
 
 
-class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
+class AscendC8MXFPAttentionBackendImpl(AscendQFAImpl):
     """MXFP8 KV cache backend computed by the QFA dual-operator interface.
 
     forward() quantizes Q/K dynamically (``npu_dynamic_mx_quant``, FP8 E4M3 +
@@ -526,35 +327,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     # required for objects that predate the class swap.
     enable_hamming_sparse: bool = False
 
-    def _qfa_step_cache(self, attn_metadata: AscendMetadata) -> dict:
-        cache = getattr(attn_metadata, "qfa_metadata_cache", None)
-        if cache is None:
-            cache = {}
-            attn_metadata.qfa_metadata_cache = cache
-        return cache
-
-    def _qfa_step_lengths(self, attn_metadata: AscendMetadata, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return this step's (cu_seqlens_q, seqused_kv), derived once.
-
-        Derived in-graph by the first full-attention layer; every other layer
-        consumes the recorded tensors, and each replay re-executes that one
-        derivation against the refreshed buffers.
-        """
-        cache = self._qfa_step_cache(attn_metadata)
-        lengths = cache.get("lengths")
-        if lengths is None:
-            # Clamp sanitizes the tail: unused query_start_loc slots carry -1
-            # (FIA padding convention) and may hold stale entries from larger
-            # earlier steps; cummax restores monotonicity, turning the tail
-            # into zero-length requests. seq_lens clamp(min=1) matches the
-            # dummy-request convention (block 0, one token).
-            lengths = (
-                attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values,
-                attn_metadata.seq_lens_gpu.clamp(min=1),
-            )
-            cache["lengths"] = lengths
-        return lengths
-
     def _qfa_k_scale_slot_index(
         self, attn_metadata: AscendMetadata, slot_mapping: torch.Tensor, block_size: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -565,68 +337,22 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         replay re-derives them exactly once.
         """
         cache = self._qfa_step_cache(attn_metadata)
-        slot_index = cache.get("k_scale_slots")
+        slot_index = cache.get(("k_scale_slots", block_size))
         if slot_index is None:
             slot_index = mxfp_k_scale_slot_index(slot_mapping, block_size)
-            cache["k_scale_slots"] = slot_index
+            cache["k_scale_slots", block_size] = slot_index
         return slot_index
 
-    def _get_qfa_metadata(
-        self,
-        attn_metadata: AscendMetadata,
-        *,
-        cu_seqlens_q: torch.Tensor,
-        seqused_kv: torch.Tensor,
-        max_seqlen_q: int,
-        mask_mode: int,
-        layout_q_descale: str,
-    ):
-        """Return the QFA metadata plan (AICPU op output), derived once a step.
+    def _build_qfa_plan(self, options: dict) -> QFAPlan:
+        from cann_ops_transformer.ops import quant_flash_attn_metadata
 
-        The plan's inputs are all non-layer-specific (head counts, lengths,
-        mask mode, layouts), so one plan serves every full-attention layer of
-        a step. Sharing is safe under graph capture for the same reason as
-        _qfa_step_lengths: the deriving call runs inside the captured region,
-        ahead of every QFA call that reads its output, and the main operator
-        treats ``metadata`` as a read-only input.
-        """
-        cache = self._qfa_step_cache(attn_metadata)
-        plan_key = (
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_size,
-            max_seqlen_q,
-            mask_mode,
-            layout_q_descale,
+        # TND + PA uses seqused_kv and block_table. CANN takes the quantization
+        # mode positionally and rejects a batch_size argument for this layout.
+        options.update(cu_seqlens_kv=None, seqused_q=None, max_seqlen_kv=-1, win_left=-1, win_right=-1)
+        metadata = quant_flash_attn_metadata(
+            self.num_heads, self.num_kv_heads, self.head_size, QFA_QUANT_MODE_MXFP8, **options
         )
-        metadata = cache.get(plan_key)
-        if metadata is None:
-            # TND + PA: pass cu_seqlens_q only; the KV side is addressed via
-            # block_table + seqused_kv. batch_size must NOT be passed with a
-            # TND layout_q (the checker rejects it).
-            from cann_ops_transformer.ops import quant_flash_attn_metadata
-
-            metadata = quant_flash_attn_metadata(
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_size,
-                QFA_QUANT_MODE_MXFP8,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_kv=None,
-                seqused_q=None,
-                seqused_kv=seqused_kv,
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_kv=-1,
-                mask_mode=mask_mode,
-                win_left=-1,
-                win_right=-1,
-                layout_q=QFA_LAYOUT_TND,
-                layout_q_descale=layout_q_descale,
-                layout_kv=QFA_LAYOUT_PA_NZ,
-                layout_out=QFA_LAYOUT_TND,
-            )
-            cache[plan_key] = metadata
-        return metadata
+        return QFAPlan(metadata, options)
 
     def _qfa_int8_mask(self, attn_metadata: AscendMetadata) -> torch.Tensor | None:
         """QFA's attn_mask is INT8/UINT8/bool; the shared builder already
@@ -675,12 +401,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
         *,
-        cu_seqlens_q: torch.Tensor,
-        seqused_kv: torch.Tensor,
-        qfa_metadata,
-        max_seqlen_q: int,
-        mask_mode: int,
-        layout_q_descale: str,
+        plan: QFAPlan,
         num_tokens: int,
         output: torch.Tensor,
     ) -> torch.Tensor:
@@ -710,25 +431,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             QFA_QUANT_MODE_MXFP8,
             block_table=attn_metadata.block_tables,
             p_scale=None,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_kv=None,
-            seqused_q=None,
-            seqused_kv=seqused_kv,
             sinks=None,
-            # The doc forbids attn_mask under NO_MASK and requires it under
-            # CAUSAL, so the two travel together.
-            attn_mask=(None if mask_mode == QFA_MASK_MODE_NO_MASK else self._qfa_int8_mask(attn_metadata)),
-            metadata=qfa_metadata,
+            attn_mask=None if plan.options["mask_mode"] == QFA_MASK_NO_MASK else self._qfa_int8_mask(attn_metadata),
+            metadata=plan.metadata,
             softmax_scale=self.scale,
-            mask_mode=mask_mode,
-            win_left=-1,
-            win_right=-1,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_kv=-1,
-            layout_q=QFA_LAYOUT_TND,
-            layout_q_descale=layout_q_descale,
-            layout_kv=QFA_LAYOUT_PA_NZ,
-            layout_out=QFA_LAYOUT_TND,
+            **plan.options,
             return_softmax_lse=False,
         )
         # return_softmax_lse=False yields an empty LSE tensor in the
@@ -773,49 +480,27 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if num_tokens <= 0:
             return output
 
-        qsl_gpu = attn_metadata.query_start_loc_gpu
-        seq_lens_gpu = attn_metadata.seq_lens_gpu
-        if qsl_gpu is None or seq_lens_gpu is None:
-            raise RuntimeError(
-                "C8_MXFP attention requires the GPU-side length sources "
-                "(query_start_loc_gpu / seq_lens_gpu) on AscendMetadata."
-            )
-        cu_seqlens_q, seqused_kv = self._qfa_step_lengths(attn_metadata, num_tokens)
-        # The longest single query in the batch -- NOT the batch token total.
-        # The metadata op seeds querySeqSize with this attr and only ever
-        # raises it, so an inflated value is never walked back.
-        max_seqlen_q = attn_metadata.max_query_len or num_tokens
-
-        # Drop the mask entirely when every request contributes a single query
-        # row. hasAttenMask is one of the tiling-key axes, so NO_MASK selects
-        # a kernel template that never reads the mask; at Q_S == 1 that is
-        # exactly equivalent to CAUSAL (the KV range is bounded by seqused_kv).
-        # MTP verify steps (Q_S = 1 + num_spec) keep CAUSAL.
-        mask_mode = QFA_MASK_MODE_NO_MASK if max_seqlen_q == 1 else QFA_MASK_MODE_CAUSAL
+        cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode = self._qfa_inputs(attn_metadata, num_tokens)
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
         query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
 
-        qfa_metadata = self._get_qfa_metadata(
+        plan = self._get_qfa_metadata(
             attn_metadata,
             cu_seqlens_q=cu_seqlens_q,
             seqused_kv=seqused_kv,
             max_seqlen_q=max_seqlen_q,
             mask_mode=mask_mode,
             layout_q_descale=layout_q_descale,
+            num_tokens=num_tokens,
         )
         return self._run_qfa(
             quant_query,
             query_scale,
             kv_cache,
             attn_metadata,
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_kv=seqused_kv,
-            qfa_metadata=qfa_metadata,
-            max_seqlen_q=max_seqlen_q,
-            mask_mode=mask_mode,
-            layout_q_descale=layout_q_descale,
+            plan=plan,
             num_tokens=num_tokens,
             output=output,
         )

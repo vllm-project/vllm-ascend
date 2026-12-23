@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
+from vllm_ascend.attention.gqa.selector import FLASH_DTYPES, FLASH_KV_DTYPES
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -64,9 +65,9 @@ class AscendFlashAttentionBackend(AttentionBackend):
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True
-    supported_dtypes = [torch.float16, torch.bfloat16]
+    supported_dtypes = list(FLASH_DTYPES)
     # FA3 reads FP16/BF16 KV caches on both target and draft models. C8 is unsupported.
-    supported_kv_cache_dtypes = ["auto", "float16", "bfloat16"]
+    supported_kv_cache_dtypes = list(FLASH_KV_DTYPES)
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so FA3 drafts
     # remain compatible with heterogeneous DCP/DSpark and BLHNC layouts.
