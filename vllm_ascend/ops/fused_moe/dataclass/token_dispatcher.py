@@ -47,7 +47,7 @@ class MoEMC2CombineMetadata:
 
 @dataclass(frozen=True, slots=True)
 class MoEAllGatherCombineMetadata:
-    topk_weights: torch.Tensor
+    topk_weights: torch.Tensor | None
     expanded_row_idx: torch.Tensor
     restore_shape: torch.Size
 

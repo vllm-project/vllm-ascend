@@ -786,6 +786,132 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
     assert output.dynamic_scale is None
 
 
+@pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
+def test_allgather_apply_router_weight_on_input_skips_output_probs(apply_router_weight_on_input):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2, num_local_experts=2)
+    hidden_states = torch.full((4, 16), 4.0, dtype=torch.float16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.float16)
+    topk_ids = torch.tensor([[1], [0], [1], [0]], dtype=torch.int32)
+    expanded_row_idx = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+    )
+    module = "vllm_ascend.ops.fused_moe.token_dispatcher"
+    expected_input = hidden_states * topk_weights if apply_router_weight_on_input else hidden_states
+    expected_output = torch.zeros_like(hidden_states)
+
+    with (
+        patch(
+            f"{module}.DeviceOperator.npu_moe_init_routing",
+            return_value=(expected_input, expanded_row_idx, torch.tensor([2, 2], dtype=torch.int32), None),
+        ) as mock_init_routing,
+        patch(
+            f"{module}.DeviceOperator.npu_moe_token_unpermute",
+            return_value=expected_output,
+        ) as mock_unpermute,
+    ):
+        dispatch_out = dispatcher.token_dispatch(token_dispatch_input)
+        combined = dispatcher.token_combine(dispatch_out.hidden_states, dispatch_out.combine_metadata)
+
+    torch.testing.assert_close(mock_init_routing.call_args.args[0], expected_input, rtol=0, atol=0)
+    assert combined is expected_output
+    if apply_router_weight_on_input:
+        assert dispatch_out.combine_metadata.topk_weights is None
+        assert mock_unpermute.call_args.kwargs["probs"] is None
+    else:
+        assert dispatch_out.combine_metadata.topk_weights is topk_weights
+        torch.testing.assert_close(
+            mock_unpermute.call_args.kwargs["probs"],
+            topk_weights.to(dispatch_out.hidden_states.dtype),
+            rtol=0,
+            atol=0,
+        )
+
+
+@pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
+def test_allgather_apply_router_weight_on_input_with_expert_map_keeps_local_mask(apply_router_weight_on_input):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.full((4, 16), 4.0, dtype=torch.float16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.float16)
+    topk_ids = torch.tensor([[1], [2], [0], [3]], dtype=torch.int32)
+    expert_map = torch.tensor([0, 1, -1, -1], dtype=torch.int32)
+    expanded_row_idx = torch.tensor([1, -1, 0, -1], dtype=torch.int32)
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+    )
+    module = "vllm_ascend.ops.fused_moe.token_dispatcher"
+    mask = expert_map[topk_ids] != -1
+    expected_weights = mask.to(topk_weights.dtype) if apply_router_weight_on_input else topk_weights * mask
+
+    with (
+        patch(f"{module}.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch(
+            f"{module}.DeviceOperator.npu_moe_init_routing",
+            return_value=(hidden_states[:2], expanded_row_idx, torch.tensor([1, 1], dtype=torch.int32), None),
+        ),
+        patch(
+            f"{module}.DeviceOperator.npu_moe_token_unpermute",
+            return_value=torch.zeros_like(hidden_states),
+        ) as mock_unpermute,
+    ):
+        dispatch_out = dispatcher.token_dispatch(token_dispatch_input)
+        dispatcher.token_combine(dispatch_out.hidden_states, dispatch_out.combine_metadata)
+
+    assert dispatch_out.combine_metadata.topk_weights is not None
+    torch.testing.assert_close(dispatch_out.combine_metadata.topk_weights, expected_weights, rtol=0, atol=0)
+    torch.testing.assert_close(mock_unpermute.call_args.kwargs["probs"], expected_weights, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("with_expert_map", [False, True])
+def test_allgather_310p_apply_router_weight_on_input_combine_weights(with_expert_map):
+    from vllm_ascend._310p.fused_moe.token_dispatcher import TokenDispatcherWithAllGather310
+
+    num_experts = 4 if with_expert_map else 2
+    dispatcher = TokenDispatcherWithAllGather310(top_k=1, num_experts=num_experts, num_local_experts=2)
+    hidden_states = torch.full((4, 16), 4.0, dtype=torch.float16)
+    topk_weights = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.float16)
+    topk_ids = torch.tensor([[1], [2], [0], [3]] if with_expert_map else [[1], [0], [1], [0]], dtype=torch.int32)
+    expert_map = torch.tensor([0, 1, -1, -1], dtype=torch.int32) if with_expert_map else None
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        apply_router_weight_on_input=True,
+    )
+    module = "vllm_ascend._310p.fused_moe.token_dispatcher"
+
+    with (
+        patch(f"{module}.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch(
+            f"{module}.torch_npu.npu_moe_init_routing_v2",
+            return_value=(
+                hidden_states,
+                torch.arange(4, dtype=torch.int32),
+                torch.tensor([2, 2], dtype=torch.int32),
+                None,
+            ),
+        ) as mock_init_routing,
+    ):
+        dispatch_out = dispatcher.token_dispatch(token_dispatch_input)
+
+    torch.testing.assert_close(mock_init_routing.call_args.args[0], hidden_states * topk_weights, rtol=0, atol=0)
+    if with_expert_map:
+        assert expert_map is not None
+        expected_mask = (expert_map[topk_ids] != -1).to(topk_weights.dtype)
+        assert dispatch_out.combine_metadata.topk_weights is not None
+        torch.testing.assert_close(dispatch_out.combine_metadata.topk_weights, expected_mask, rtol=0, atol=0)
+    else:
+        assert dispatch_out.combine_metadata.topk_weights is None
+
+
 class TestTokenDispatcherWithAll2AllV(TestBase):
     def setUp(self):
         # Patch properties

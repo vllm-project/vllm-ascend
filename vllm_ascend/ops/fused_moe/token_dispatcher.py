@@ -440,10 +440,13 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
             mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
+            combine_weights: torch.Tensor | None = (
+                mask.to(topk_weights.dtype) if apply_router_weight_on_input else topk_weights * mask
+            )
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
+            combine_weights = None if apply_router_weight_on_input else topk_weights
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
@@ -468,17 +471,20 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             group_list=expert_tokens,
             group_list_type=group_list_type,
             combine_metadata=MoEAllGatherCombineMetadata(
-                topk_weights=topk_weights,
+                topk_weights=combine_weights,
                 expanded_row_idx=expanded_row_idx,
                 restore_shape=restore_shape,
             ),
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
+        probs = (
+            combine_metadata.topk_weights.to(hidden_states.dtype) if combine_metadata.topk_weights is not None else None
+        )
         final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
             permuted_tokens=hidden_states,
             sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+            probs=probs,
         )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
