@@ -121,8 +121,8 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
 class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
     """Replicate selected checkpoint shards across the effective projection group.
 
-    Sharded FP8 checkpoint tensors use rank-aligned blocks, or a single
-    output scale shared by all ranks when ``replicate_small_block_scales`` is enabled.
+    With ``replicate_small_block_scales``, match upstream Kimi by loading rank 0's
+    scale slice when there are fewer output scale blocks than projection ranks.
     """
 
     tp_rank: int
@@ -153,19 +153,15 @@ class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
         self._load_replicated_shard(super().weight_loader_v2, param, loaded_weight, loaded_shard_id)
 
     def _load_replicated_shard(self, loader, param, loaded_weight, shard_id) -> None:
-        if shard_id not in self.replicated_shard_ids:
-            if not self.replicate_small_block_scales or not isinstance(param, BlockQuantScaleParameter):
-                loader(param, loaded_weight, shard_id)
-                return
-            blocks = loaded_weight.shape[param.output_dim]
-            if blocks > 0 and blocks % self.tp_size == 0:
-                loader(param, loaded_weight, shard_id)
-                return
-            if blocks != 1:
-                raise ValueError(
-                    f"FP8 shard {shard_id} has {blocks} output scale blocks for {self.tp_size} ranks. "
-                    "Expected one shared block or an equal number of blocks per rank."
-                )
+        replicate_block_scale = (
+            self.replicate_small_block_scales
+            and isinstance(param, BlockQuantScaleParameter)
+            and loaded_weight.shape[param.output_dim] < self.tp_size
+        )
+        if shard_id not in self.replicated_shard_ids and not replicate_block_scale:
+            loader(param, loaded_weight, shard_id)
+            return
+
         # Read the shared checkpoint slice into the current rank's parameter.
         rank = self.tp_rank
         param_rank = getattr(param, "tp_rank", None)

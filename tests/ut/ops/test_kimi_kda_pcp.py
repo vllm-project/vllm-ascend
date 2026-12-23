@@ -131,8 +131,11 @@ def test_kda_input_projection_replicates_small_block_scales(loader):
     torch.testing.assert_close(scale[5:], beta_scale)
     assert projection.tp_rank == scale.tp_rank == 7
 
-    with pytest.raises(ValueError, match="2 output scale blocks for 8 ranks"):
-        load_weight(scale, q_scale[:2], 0)
+    # Upstream Kimi uses rank 0's slice for any block count below the group size.
+    small_scale = q_scale[1:3]
+    load_weight(scale, small_scale, 0)
+    torch.testing.assert_close(scale[:1], small_scale[:1])
+    assert projection.tp_rank == scale.tp_rank == 7
 
     beta_weight = torch.arange(96, dtype=projection.weight.dtype)[:, None].expand(-1, block_size)
     load_weight(projection.weight, beta_weight, 5)
