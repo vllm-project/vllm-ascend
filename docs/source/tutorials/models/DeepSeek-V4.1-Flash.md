@@ -645,7 +645,6 @@ vLLM Ascend revision.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --no-enable-prefix-caching \
         --no-swa-bounded-replay \
         --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
@@ -750,7 +749,6 @@ vLLM Ascend revision.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --enable-prefix-caching \
         --swa-bounded-replay \
         --enforce-eager \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
@@ -843,12 +841,12 @@ vLLM Ascend revision.
 
     ##### Replay Configuration Notes {: #950dt-replay-configuration-notes }
 
-    - On Prefill, enable local prefix caching and `--swa-bounded-replay`.
+    - On Prefill, use `--swa-bounded-replay`.
       After a prefix hit, the engine reuses cached non-SWA blocks and
       recomputes the trailing SWA window.
-    - On Decode, disable local prefix caching and set
-      `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
-      scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
+    - On Decode, set `scheduler_config.recompute_scheduler_enable` to `true`.
+      The recompute scheduler cannot perform bounded replay, so use
+      `--no-swa-bounded-replay`.
     - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
     - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
       to `86` so that graph capture covers the maximum number of concurrent requests.
@@ -856,9 +854,8 @@ vLLM Ascend revision.
       pass `--data-parallel-size-local 1`, while the launcher starts eight
       children with `--dp-size-local 8`.
 
-    Verify generation and an actual Prefill prefix-cache hit on the selected
-    build. See the [Public FAQs](../../faqs.md) for startup and environment
-    troubleshooting.
+    Verify generation on the selected build. See the [Public FAQs](../../faqs.md)
+    for startup and environment troubleshooting.
 
     ##### Deployment Extensions {: #950dt-deployment-extensions }
 
@@ -871,9 +868,8 @@ vLLM Ascend revision.
     - Remove `--attention-backend`, `--linear-backend`, `--sparse-indexer-topk-backend`
       and `--kernel-config`. In `--additional-config`, set `enable_fused_mc2: 3`
       and `multistream_overlap_shared_expert: false`.
-    - On Decode, replace `--no-enable-prefix-caching` with `--enable-prefix-caching`.
-      Remove `multistream_engram_overlap` from `--additional-config` and `mode`
-      from `--compilation-config`. Keep the other graph settings.
+    - On Decode, remove `multistream_engram_overlap` from `--additional-config`
+      and `mode` from `--compilation-config`. Keep the other graph settings.
 
     ###### 950DT PCP Prefill (Experimental)
 
@@ -1851,11 +1847,10 @@ Select the tab for the target hardware.
 
     Both roles retain the backends and renderer settings from
     ordinary PD deployment. Prefill uses the same EPLB settings. Keep
-    `--max-num-batched-tokens` at `8192`, enable local prefix caching and
-    `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
+    `--max-num-batched-tokens` at `8192`, use `--swa-bounded-replay`, and
+    keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-    `86`. Enable the recompute scheduler and disable both local prefix
-    caching and SWA bounded replay.
+    `86`. Enable the recompute scheduler and disable SWA bounded replay.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
@@ -2016,7 +2011,6 @@ Select the tab for the target hardware.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --no-enable-prefix-caching \
         --no-swa-bounded-replay \
         --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
@@ -2132,7 +2126,6 @@ Select the tab for the target hardware.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --enable-prefix-caching \
         --swa-bounded-replay \
         --enforce-eager \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
@@ -2225,12 +2218,9 @@ Select the tab for the target hardware.
     contain `dsv41`. Reuse `SERVICE_URL` for the text request in
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
-    Send a long prompt to populate the pool, then reuse its prefix with a
-    different suffix. Local prefix caching is enabled on Prefill, so an
-    HBM cache hit alone does not demonstrate Memcache reuse. For an external-pool
-    validation run, start all Prefill ranks with `--no-enable-prefix-caching`,
-    populate the pool, and then repeat the prefix. Restore
-    `--enable-prefix-caching` for the serving configuration after validation.
+    Send a long prompt to populate the pool. Reuse its prefix with a
+    different suffix on a Prefill rank that does not have the prefix in HBM.
+    An HBM hit alone does not demonstrate Memcache reuse.
 
     Check Prefill external prefix-cache hits and MetaService DRAM get hits:
 
