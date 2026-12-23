@@ -18,13 +18,16 @@ from collections.abc import Callable, Iterable
 from itertools import islice
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 from typing_extensions import Self
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
+from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -114,6 +117,85 @@ upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
 upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
+
+
+def _hc_delayed_moe_add_enabled() -> bool:
+    """Gate for the delayed MoE add (opt item 7).
+
+    When enabled, the MoE runner may return the (shared_output, fused_output)
+    addend pair instead of materializing ``torch._foreach_add``; the next
+    layer's HC combine kernel (``hc_combine_final2``) fuses the residual add.
+    """
+    return os.environ.get("VLLM_ASCEND_HC_DELAYED_MOE_ADD", "0") in ("1", "true", "True")
+
+
+def _delayed_pair_moe_forward(
+    self,
+    hidden_states: torch.Tensor,
+    already_sequence_parallel: bool = False,
+):
+    """Qwen3NextSparseMoeBlock.forward with delayed-addend support.
+
+    Replicates the upstream forward step by step. When the Ascend MoE runner
+    returns the delayed (shared_output, fused_output) addend pair (via the
+    baseline's native ``can_defer_add`` under ``VLLM_ASCEND_HC_DELAYED_MOE_ADD``),
+    the pair is passed through unchanged so the next layer's HC combine kernel
+    fuses the residual add; the runner has already validated all
+    reduction/transform preconditions. Batches that need a materialized
+    tensor (replicated shared expert or sequence-parallel all-gather) fall
+    back to the original combine.
+    """
+    orig_shape = hidden_states.shape
+    num_tokens, hidden_dim = hidden_states.shape
+    hidden_states = hidden_states.view(-1, hidden_dim)
+
+    if self.is_sequence_parallel and not already_sequence_parallel:
+        hidden_states = sequence_parallel_chunk(hidden_states)
+
+    replicated_shared_output = (
+        self.shared_expert(hidden_states)
+        if self.replicate_shared_expert and self.shared_expert is not None
+        else None
+    )
+    if _hc_delayed_moe_add_enabled():
+        final_hidden_states = self.experts(
+            hidden_states=hidden_states, router_logits=hidden_states, can_defer_add=True
+        )
+    else:
+        final_hidden_states = self.experts(
+            hidden_states=hidden_states, router_logits=hidden_states
+        )
+    if isinstance(final_hidden_states, tuple):
+        shared_output, fused_output = final_hidden_states
+        if replicated_shared_output is not None or (
+            self.is_sequence_parallel and not already_sequence_parallel
+        ):
+            # Materialize the original ForeachAddList result so the shared
+            # add / all-gather below keep their exact reference semantics.
+            final_hidden_states = torch._foreach_add([shared_output], [fused_output])[0]
+            if replicated_shared_output is not None:
+                final_hidden_states += replicated_shared_output
+        else:
+            # Delayed pair: the HC combine kernel performs the residual add.
+            # The pair rows are 2-D [tokens, hidden], i.e. exactly the tensor
+            # the upstream .view(orig_shape) would have produced.
+            return shared_output, fused_output
+    elif replicated_shared_output is not None:
+        final_hidden_states += replicated_shared_output
+
+    if self.is_sequence_parallel and not already_sequence_parallel:
+        final_hidden_states = tensor_model_parallel_all_gather(
+            final_hidden_states, 0
+        )
+        final_hidden_states = final_hidden_states[:num_tokens]
+
+    return final_hidden_states.view(orig_shape)
+
+
+# Only the Qwen4Exp MoE block takes the delayed pair; the base
+# Qwen3NextSparseMoeBlock stays untouched for other models. The gate is
+# checked per call, so the default (off) matches upstream behavior exactly.
+upstream_model.Qwen4ExpSparseMoeBlock.forward = _delayed_pair_moe_forward
 
 
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
