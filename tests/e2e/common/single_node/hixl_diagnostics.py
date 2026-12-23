@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from tempfile import mkdtemp
 
+SYSTEMD_DETECT_VIRT = "/usr/bin/systemd-detect-virt"
 _PROC = Path("/proc")
 _MAX_PROCESSES = 8
 
@@ -33,7 +34,7 @@ def _log_container(env: dict[str, str]) -> None:
         print(f"[HIXL] /proc/self/cgroup docker_marker={marker}", flush=True)
     except OSError as error:
         print(f"[HIXL] Cannot read cgroup: {error}", flush=True)
-    detector = "/usr/bin/systemd-detect-virt"
+    detector = SYSTEMD_DETECT_VIRT
     print(f"[HIXL] {detector} -c executable={os.access(detector, os.X_OK)}", flush=True)
     _diagnose([detector, "-c"], env)
 

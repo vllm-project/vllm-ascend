@@ -13,24 +13,29 @@ from tempfile import TemporaryDirectory
 
 import regex as re
 
-from tests.e2e.common.single_node.hixl_diagnostics import run_hixl_tool
+from tests.e2e.common.single_node.hixl_diagnostics import SYSTEMD_DETECT_VIRT, run_hixl_tool
 
 # Pin the official 9.3.0 branch. Older CLIs lack --comm_resource_config.
 _HIXL_REVISION = "cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a"
 
 
-def _ensure_hixl_build_tools(env: dict[str, str]) -> None:
+def _ensure_hixl_dependencies(env: dict[str, str], *, build: bool) -> None:
+    # DCMI forks and execs this absolute path during container detection. If exec fails,
+    # the child can hang in CANN teardown while the parent waits for it to exit.
+    tools = {"pkg-config": "pkg-config", "unzip": "unzip"} if build else {}
+    tools["systemd"] = SYSTEMD_DETECT_VIRT
     path = env.get("PATH")
-    missing = [name for name in ("pkg-config", "unzip") if not shutil.which(name, path=path)]
+    missing = [package for package, command in tools.items() if not shutil.which(command, path=path)]
     if not missing:
         return
 
-    print(f"Installing missing HIXL build tools: {' '.join(missing)}", flush=True)
+    print(f"Installing missing HIXL dependencies: {' '.join(missing)}", flush=True)
     subprocess.run(["apt-get", "update"], env=env, check=True, timeout=300)
     subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", *missing], env=env, check=True, timeout=300)
-    for name in missing:
-        if not shutil.which(name, path=path):
-            raise FileNotFoundError(f"{name} is still missing from PATH after apt-get install")
+    for package in missing:
+        command = tools[package]
+        if not shutil.which(command, path=path):
+            raise FileNotFoundError(f"{command} is missing or not executable after installing {package}")
 
 
 @contextmanager
@@ -38,6 +43,7 @@ def _hixl_tool(env: dict[str, str]) -> Iterator[str]:
     """Use the runner's CLI or build a matching CLI/library pair for this invocation."""
     tool = shutil.which("hixl_tool", path=env.get("PATH"))
     if tool:
+        _ensure_hixl_dependencies(env, build=False)
         yield tool
         return
 
@@ -60,7 +66,7 @@ def _hixl_tool(env: dict[str, str]) -> Iterator[str]:
         ):
             subprocess.run(["git", *args], cwd=source, env=build_env, check=True, timeout=180)
 
-        _ensure_hixl_build_tools(build_env)
+        _ensure_hixl_dependencies(build_env, build=True)
 
         # The nightly runs with CANN loaded. Also support a bare Toolkit installation.
         build = ["bash", "build.sh", "--examples"]

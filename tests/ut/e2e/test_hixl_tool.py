@@ -25,6 +25,12 @@ class TestHixlTool(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tool = Path(tmp.name) / "hixl_tool"
         self.tool.touch(mode=0o755)
+        self.detector = Path(tmp.name) / "usr/bin/systemd-detect-virt"
+        self.detector.parent.mkdir(parents=True)
+        self.detector.touch(mode=0o755)
+        detector = patch.object(pd_hixl_tool, "SYSTEMD_DETECT_VIRT", str(self.detector))
+        detector.start()
+        self.addCleanup(detector.stop)
         self.output = Path(tmp.name) / "tables"
         config = Path(__file__).parents[2] / "SIT/cases/models/configs/DeepSeek/DeepSeek_V4_Flash_A5.yaml"
         (case,) = yaml.safe_load(config.read_text())["test_cases"]
@@ -104,6 +110,9 @@ class TestHixlTool(unittest.TestCase):
                 for name in ("pkg-config", "unzip"):
                     if name in command:
                         (Path(env["PATH"]) / name).touch(mode=0o755)
+                if "systemd" in command:
+                    self.detector.touch()
+                    self.detector.chmod(0o755)
             return
         if command[0] == "bash":
             self.assertEqual(command, ["bash", "build.sh", "--examples"])
@@ -131,14 +140,15 @@ class TestHixlTool(unittest.TestCase):
 
     def test_installs_only_missing_tools_before_build(self):
         self._without_cli()
-        for missing in ([], ["pkg-config"], ["unzip"], ["pkg-config", "unzip"]):
+        for missing in ([], ["pkg-config"], ["unzip"], ["systemd"], ["pkg-config", "unzip", "systemd"]):
             with (
                 self.subTest(missing=missing),
                 patch("subprocess.run", side_effect=self._simulate_build) as run,
                 patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=self.generate),
             ):
                 for name in missing:
-                    (self.output.parent / name).unlink(missing_ok=True)
+                    path = self.detector if name == "systemd" else self.output.parent / name
+                    path.unlink()
                 output = self.output / ("-".join(missing) or "ready")
                 prepare_pd_commands(output, self.commands, self.env, 8)
                 commands = [call.args[0] for call in run.call_args_list if call.args[0][0] in ("apt-get", "bash")]
@@ -149,6 +159,25 @@ class TestHixlTool(unittest.TestCase):
                         ["apt-get", "install", "-y", "--no-install-recommends", *missing],
                     ]
                 self.assertEqual(commands, [*expected, ["bash", "build.sh", "--examples"]])
+
+    def test_preinstalled_cli_requires_executable_at_dcmi_path(self):
+        # A copy on PATH cannot satisfy DCMI's absolute execvp target.
+        (self.output.parent / "systemd-detect-virt").touch(mode=0o755)
+        self.detector.chmod(0o644)
+        with (
+            patch("subprocess.run", side_effect=partial(self._simulate_build, fault="unavailable")),
+            patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=self.generate),
+            self.assertRaisesRegex(FileNotFoundError, "systemd-detect-virt"),
+        ):
+            prepare_pd_commands(self.output, self.commands, self.env, 8)
+        self.assertFalse(self.output.exists())
+        with (
+            patch("subprocess.run", side_effect=self._simulate_build) as run,
+            patch.object(pd_hixl_tool, "run_hixl_tool", side_effect=self.generate),
+        ):
+            prepare_pd_commands(self.output, self.commands, self.env, 8)
+        self.assertTrue(os.access(self.detector, os.X_OK))
+        self.assertEqual(run.call_args.args[0], ["apt-get", "install", "-y", "--no-install-recommends", "systemd"])
 
     def test_missing_cli_builds_matching_pair_and_keeps_serving_env(self):
         self._without_cli()
