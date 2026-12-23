@@ -1834,7 +1834,6 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
         prepare_weights.assert_not_called()
 
 
-@pytest.mark.parametrize("row_store", [True, False])
 @pytest.mark.parametrize(
     "cache_dtype,pcp_size,rank,num_decode_tokens,num_tokens",
     [
@@ -1847,9 +1846,7 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
         (torch.int8, 8, 0, 4, 7),  # Rank-zero decode with PCP8 padding.
     ],
 )
-def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(
-    cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens, row_store
-):
+def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
@@ -1895,7 +1892,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(
             return_value=output,
         ) as preprocess,
         patch("vllm_ascend.attention.sfa_v1.copy_pcp_kv_cache", return_value=packed) as read,
-        patch("vllm_ascend.attention.sfa_v1.DeviceOperator.try_scatter_cache", return_value=row_store) as scatter,
+        patch("vllm_ascend.attention.sfa_v1.DeviceOperator.scatter_cache") as scatter,
         patch("vllm_ascend.attention.sfa_v1.DeviceOperator.reshape_and_cache") as write,
     ):
         _run_fused_forward(impl, hidden, cache, slots.flatten(), metadata)
@@ -1919,29 +1916,21 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(
     torch.testing.assert_close(local_slots, slots[rank, num_decode_tokens:])
     group.all_gather.assert_called_once_with(packed, dim=0)
     if c8:
+        write.assert_not_called()
         scatter.assert_called_once()
         dest, indices, updates = scatter.call_args.args
         assert dest.data_ptr() == cache[0].data_ptr()
         assert dest.dtype == torch.int8 and dest.shape == (cache_blocks * 8, width)
         torch.testing.assert_close(indices, slots[:, num_decode_tokens:].reshape(-1, 1))
         assert updates is gathered
-        if row_store:
-            write.assert_not_called()
-            return
-    else:
-        scatter.assert_not_called()
+        return
+    scatter.assert_not_called()
     write.assert_called_once()
     args = write.call_args.kwargs
     torch.testing.assert_close(args["slot_mapping"], slots[:, num_decode_tokens:].flatten())
-    if c8:
-        assert args["key"] is args["value"] and args["key_cache"] is args["value_cache"]
-        assert args["key_cache"].dtype == torch.int8
-        assert args["key_cache"].data_ptr() == cache[0].data_ptr()
-        torch.testing.assert_close(args["key"], gathered.unsqueeze(1), rtol=0, atol=0)
-    else:
-        assert args["key_cache"] is cache[0] and args["value_cache"] is cache[1]
-        torch.testing.assert_close(args["key"], gathered[:, :3].unsqueeze(1))
-        torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
+    assert args["key_cache"] is cache[0] and args["value_cache"] is cache[1]
+    torch.testing.assert_close(args["key"], gathered[:, :3].unsqueeze(1))
+    torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
 
 
 def _make_sfa_split_builder(threshold: int = 1) -> AscendSFAMetadataBuilder:
