@@ -12,6 +12,7 @@ test_cases:
       - "--tensor-parallel-size"
       - "8"
       - "--enable-expert-parallel"
+      - "--enable-prefix-caching"
       - "--quantization"
       - "ascend"
       - "--config-format"
@@ -32,6 +33,10 @@ test_cases:
       - '{"indexer_kv_dtype":"fp8"}'
       - "--compilation-config"
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - "--speculative-config"
+      - '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":false}'
+      - "--additional-config"
+      - '{"enable_flashcomm1":false,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true}'
     benchmarks:
       acc_aime2026:
         case_type: accuracy
