@@ -87,7 +87,7 @@ Select an image for the deployment platform and host operating system, and start
     === "Ubuntu"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3"
+        export IMAGE="quay.io/ascend/vllm-ascend:v0.34.0-a3"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
@@ -101,7 +101,7 @@ Select an image for the deployment platform and host operating system, and start
     === "openEuler"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler"
+        export IMAGE="quay.io/ascend/vllm-ascend:v0.34.0-a3-openeuler"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
@@ -119,7 +119,7 @@ Select an image for the deployment platform and host operating system, and start
     === "Ubuntu"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5"
+        export IMAGE="quay.io/ascend/vllm-ascend:v0.34.0-a5"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name kimi-k31 \
@@ -133,7 +133,7 @@ Select an image for the deployment platform and host operating system, and start
     === "openEuler"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5-openeuler"
+        export IMAGE="quay.io/ascend/vllm-ascend:v0.34.0-a5-openeuler"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name kimi-k31 \
