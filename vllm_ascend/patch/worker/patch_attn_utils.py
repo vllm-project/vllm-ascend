@@ -1,17 +1,21 @@
+from collections.abc import Iterable
 from functools import cache
+from typing import Any
 
 import torch
 import vllm
 import vllm.v1.worker.utils as v1_worker_utils
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu import attn_utils as core_attn
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
-from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
+from vllm_ascend.worker.v2.attn_utils import _ascend_cache_view, _runtime_cache_groups, get_kv_cache_layer_configs
 
 
 def _get_ascend_sfa_indexer_backend(self):
@@ -88,11 +92,40 @@ DeepseekV32IndexerCache.get_attn_backend = _get_ascend_sfa_indexer_backend
 # split, so correct the selection before `init_attn_backend` consumes it.
 vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel_block_sizes
 
-# HiSparse prepares Indexer tuples before Core binds the cache. The
-# upstream Indexer hook calls squeeze() on a single tensor.
-vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
+
+def bind_kv_caches(
+    kv_caches: dict[str, Any],
+    forward_context: dict[str, Any],
+    kv_cache_config: KVCacheConfig,
+    vllm_config: VllmConfig,
+    attn_groups: Iterable[v1_worker_utils.AttentionGroup] = (),
+) -> dict[str, Any]:
+    """Expose the same component views to Ascend layers and KV connectors."""
+    shared = core_attn.get_shared_kv_cache_layers(vllm_config)
+    hisparse = vllm_config.attention_config.hisparse_config is not None
+    if not hisparse:
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        sizes = getattr(kv_caches, "kernel_block_sizes", None)
+        if sizes is None:  # v0.35 returns a plain dictionary.
+            sizes = [group.block_size for group in kv_cache_config.kv_cache_groups]
+        for group, kernel_size in _runtime_cache_groups(attn_groups, sizes):
+            specs = kv_cache_config.kv_cache_groups[group.kv_cache_group_id].kv_cache_specs
+            for name in group.layer_names:
+                if name not in shared:
+                    kv_caches[name] = _ascend_cache_view(
+                        kv_caches[name], specs[name], group.backend, layout, kv_cache_config.num_blocks, kernel_size
+                    )
+    for name, target in shared.items():
+        kv_caches[name] = kv_caches[target]
+    views = {name: cache for name, cache in kv_caches.items() if name in forward_context}
+    if hisparse:
+        # The HiSparse backend has already prepared Indexer tuples.
+        views = v1_worker_utils.map_kv_caches_to_kernel_blocks(views, attn_groups)
+    bind_kv_cache_to_layers(views, forward_context)
+    return kv_caches
 
 
+core_attn.bind_kv_caches = bind_kv_caches
 vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs = get_kv_cache_layer_configs
 
 

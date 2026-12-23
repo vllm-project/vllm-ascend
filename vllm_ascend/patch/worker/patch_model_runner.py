@@ -5,16 +5,17 @@ from contextlib import AbstractContextManager, nullcontext
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.gpu import model_runner as upstream
-from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_placement import prepare_kv_cache_placement
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
-from vllm_ascend.worker.v2.attn_utils import allocate_ascend_kv_cache
+from vllm_ascend.worker.v2 import attn_utils
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -37,6 +38,51 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             get_ascend_config().enable_shared_expert_dp,
         )
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+
+
+def _init_kv_cache(self, allocation_context):
+    """Use Core initialization whenever the planner describes a single backing."""
+    context = self.compilation_config.static_forward_context
+    config = self.kv_cache_config
+    groups = [group for group_list in self.attn_groups for group in group_list]
+    allocate = None
+    if self.vllm_config.attention_config.hisparse_config is not None:
+        # HiSparse prepares Indexer tuples itself. Only map the remaining tensor views.
+        groups.extend(group for group_list in getattr(self.speculator, "attn_groups", []) for group in group_list)
+        groups = [g for g in groups if not isinstance(g.kv_cache_spec, AscendSFAIndexerCacheSpec)]
+    elif groups:
+        # Core includes draft owners even when the speculator builds their metadata.
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        if not attn_utils._can_use_unified_kv_cache(self.vllm_config, config, layout, groups):
+            allocation_scope = allocation_context if allocation_context is not None else nullcontext()
+            with allocation_scope:
+                caches = attn_utils.allocate_split_kv_cache(
+                    config,
+                    self.device,
+                    self.kernel_block_sizes,
+                    groups,
+                    core_attn.get_shared_kv_cache_layers(self.vllm_config),
+                )
+            bind_kv_cache_to_layers({name: view for name, view in caches.items() if name in context}, context)
+            return caches
+        config = prepare_kv_cache_placement(config)
+
+        def allocate_buffer(size):
+            return attn_utils._allocate_int8_cache_tensor(size, attn_utils.KV_CACHE_BUFFER_ALIGNMENT, self.device)
+
+        allocate = allocate_buffer
+
+    return upstream.init_kv_cache(
+        context,
+        config,
+        self.device,
+        self.kernel_block_sizes,
+        self.vllm_config,
+        kv_cache_allocation_context=allocation_context,
+        block_tables=self.block_tables,
+        attn_groups=groups,
+        allocate=allocate,
+    )
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -198,39 +244,8 @@ def initialize_kv_cache(
         # to its own attention support.
         self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-    # Core prepares HiSparse views and maps both target and draft builders.
-    # Its Indexer is already a tuple of physical kernel pages.
     with self.jit_warmup_registry.activate():
-        context = self.compilation_config.static_forward_context
-        if self.vllm_config.attention_config.hisparse_config is not None or not self.attn_groups:
-            kv_caches_dict = upstream.init_kv_cache(
-                context,
-                self.kv_cache_config,
-                self.device,
-                self.kernel_block_sizes,
-                self.vllm_config,
-                kv_cache_allocation_context=kv_cache_allocation_context,
-                block_tables=self.block_tables,
-                attn_groups=(
-                    group
-                    for groups in self.attn_groups + getattr(self.speculator, "attn_groups", [])
-                    for group in groups
-                    if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
-                ),
-            )
-        else:
-            # init_attn_backend includes draft owners even when their metadata
-            # is built by the speculator. Only the owner allocates a cache.
-            with kv_cache_allocation_context or nullcontext():
-                kv_caches_dict = allocate_ascend_kv_cache(
-                    self.kv_cache_config,
-                    self.device,
-                    self.cache_config.get_resolved_kv_cache_layout(),
-                    self.kernel_block_sizes,
-                    attn_groups=[group for groups in self.attn_groups for group in groups],
-                    shared_layers=get_shared_kv_cache_layers(self.vllm_config),
-                )
-            bind_kv_cache_to_layers({name: cache for name, cache in kv_caches_dict.items() if name in context}, context)
+        kv_caches_dict = _init_kv_cache(self, kv_cache_allocation_context)
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
         register_sparse_kv_caches(kv_caches_dict)

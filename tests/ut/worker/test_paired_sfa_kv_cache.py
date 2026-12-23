@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     compute_layout_strides,
 )
+from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import allocate_cache
@@ -208,8 +209,8 @@ def test_k31_unified_paired_cache_mooncake_registration(monkeypatch, vllm_config
         **{name: SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend) for name in kda},
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    core_allocate = Mock(wraps=attn_utils.allocate_kv_cache)
-    monkeypatch.setattr(attn_utils, "allocate_kv_cache", core_allocate)
+    core_allocate = Mock(wraps=core_attn.allocate_kv_cache)
+    monkeypatch.setattr(core_attn, "allocate_kv_cache", core_allocate)
     caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups))
     core_allocate.assert_called_once()
     (packed,) = caches[main]
