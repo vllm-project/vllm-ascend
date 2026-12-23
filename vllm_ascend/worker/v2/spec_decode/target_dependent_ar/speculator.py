@@ -555,6 +555,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         num_speculative_steps: int | None = None,
     ) -> None:
         """Run upstream decode with the Ascend LM head padding context."""
+        if attn_metadata is not None:
+            self._clear_single_query_fia_metadata(attn_metadata)
         with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
             super()._decode(
                 num_reqs,
@@ -718,13 +720,38 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 if metadata is None:
                     continue
                 metadata.attn_state = AscendAttentionState.DecodeOnly
-            # Only draft decode steps (step > 0) update CPU-side lengths.
-            # Step 0 is draft prefill and skips this decode update.
-            if step > 0 and not self.supports_decode_metadata_update:
-                self._update_decode_attn_metadata(attn_metadata, step, num_reqs)
+            # Only draft decode steps (step > 0) clear stale single-query FIA
+            # state and update CPU-side lengths. Step 0 is draft prefill.
+            if step > 0:
+                self._clear_single_query_fia_metadata(attn_metadata)
+                if not self.supports_decode_metadata_update:
+                    self._update_decode_attn_metadata(attn_metadata, step, num_reqs)
         if step > 0 and batch_desc.cg_mode == CUDAGraphMode.FULL:
             self.draft_graph_replay_metadata = attn_metadata
         return attn_metadata
+
+    @staticmethod
+    def _clear_single_query_fia_metadata(attn_metadata: dict[str, Any] | None) -> None:
+        if attn_metadata is None:
+            return
+        for metadata in attn_metadata.values():
+            if metadata is None:
+                continue
+            for target in (metadata, getattr(metadata, "decode", None)):
+                if target is not None and hasattr(target, "fia_single_query"):
+                    target.fia_max_expand_width = 0
+                    if hasattr(target, "fia_num_real_reqs"):
+                        target.fia_num_real_reqs = None
+                    target.fia_single_query = None
+                    target.fia_single_query_graph = None
+
+    def _update_draft_decode_metadata(
+        self,
+        attn_metadata: dict[str, Any],
+        num_reqs: int,
+    ) -> None:
+        super()._update_draft_decode_metadata(attn_metadata, num_reqs)
+        self._clear_single_query_fia_metadata(attn_metadata)
 
     def _update_decode_attn_metadata(
         self, attn_metadata: dict[str, Any] | None, step: int, num_reqs: int | None = None
@@ -758,6 +785,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 decode_metadata = metadata
             decode_metadata.seq_lens_list = seq_lens_list
             decode_metadata.actual_seq_lengths_q = query_lens_list
+            for target in (metadata, decode_metadata):
+                if target is not None and hasattr(target, "fia_single_query"):
+                    target.fia_max_expand_width = 0
+                    if hasattr(target, "fia_num_real_reqs"):
+                        target.fia_num_real_reqs = None
+                    target.fia_single_query = None
+                    target.fia_single_query_graph = None
             if dcp_local_seq_lens_cpu is not None:
                 assert self.dcp_manager is not None
                 parallel_config = self.draft_vllm_config.parallel_config
