@@ -100,6 +100,21 @@ ensure_a5_cannbot_ops() {
   fi
 }
 
+ensure_container_dockerenv_marker() {
+  if [ "${npu_type}" = "cpu" ]; then
+    return
+  fi
+  if [ -e /.dockerenv ]; then
+    echo "Container marker /.dockerenv already exists"
+    return
+  fi
+  # HIXL/DCMI detects containers by forking a shell for `docker`/`systemd-detect-virt`
+  # when /.dockerenv is missing; on the A5 pod that probe hangs in wait4 and blocks
+  # adxl initialization for tens of minutes (vllm-ascend#27342).
+  echo "Creating /.dockerenv so HIXL/DCMI skips the fork-based container probe"
+  touch /.dockerenv || true
+}
+
 terminate_process_group() {
   local process_group="$1"
   if ! kill -0 -- "-${process_group}" 2>/dev/null; then
@@ -363,6 +378,7 @@ print_timing_json() {
 
 print_test_info
 setup_vllm_cache_root
+ensure_container_dockerenv_marker
 ensure_a5_cannbot_ops
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
