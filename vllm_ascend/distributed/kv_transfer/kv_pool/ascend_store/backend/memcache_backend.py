@@ -102,15 +102,6 @@ def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
     )
 
 
-def require_hisparse_host_tcp() -> None:
-    protocol = _get_memcache_protocol(reject_duplicates=True)
-    if protocol != "host_tcp":
-        raise ValueError(
-            f"HiSparse with AscendStore requires {_MEMCACHE_PROTOCOL_KEY}=host_tcp "
-            f"in MMC_LOCAL_CONFIG_PATH, got {protocol!r}."
-        )
-
-
 MEMCACHE_THREAD_START_WAIT_S = 0.1
 _HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
 
@@ -479,7 +470,15 @@ class MemcacheBackend(Backend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        require_hisparse_host_tcp()
+        from vllm.distributed.parallel_state import get_node_count
+
+        protocol = _get_memcache_protocol(reject_duplicates=True)
+        allowed = ("host_tcp", "device_sdma", "device_urma") if get_node_count() > 1 else ("host_tcp",)
+        if protocol not in allowed:
+            raise ValueError(
+                f"HiSparse with AscendStore requires {_MEMCACHE_PROTOCOL_KEY}={' or '.join(allowed)} "
+                f"in MMC_LOCAL_CONFIG_PATH, got {protocol!r}."
+            )
 
     def _get_registered(
         self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], *, memory_location: MemoryLocation

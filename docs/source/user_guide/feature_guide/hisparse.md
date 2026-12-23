@@ -29,7 +29,7 @@ and native C8 (E4M3FN values with FP32 scales), with independent Main and
 Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
 serving path or change the existing non-HiSparse BF16 path.
 
-On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you can
+With colocated Prefill and Decode on A3 or Ascend 950PR&950DT, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
 to offload historical KV to local DDR and reuse full KV blocks from MemCache
 across requests.
@@ -305,7 +305,7 @@ a persistent pool. Use a versioned directory when replacing local weights.
 
 Use the AscendStore configuration above and set `--prefill-context-parallel-size`
 greater than 1.
-Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
+Use DCP=1 and PP=1 with KVPP disabled.
 The `FULL` graph mode is unsupported.
 Reuse existing external cache entries with PCP=1, and warm the cache after enabling PCP or changing TP or PCP size.
 
@@ -338,16 +338,17 @@ A request served from the local prefix cache may leave both counters unchanged.
 
 ### AscendStore settings
 
-For whole-block caching in a single Prefill/Decode instance, use the following settings.
-
 | Parameter | Description |
 | --- | --- |
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
 | `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `backend=memcache` and `load_async=true`. |
 | `use_layerwise` / `discard_partial_chunks` | For whole-block caching, set `use_layerwise=false` and `discard_partial_chunks=true` on `AscendStoreConnector`. |
-| `protocol` | Set to `host_tcp` in the MemCache local configuration. |
+| `protocol` | Use `host_tcp` on one node. Across nodes, MemCache also supports `device_sdma` and `device_urma`. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
 | `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
+
+For `device_urma`, set `"transfer_backend": "memfabric"` in
+`HiSparseConnector`'s `kv_connector_extra_config`.
 
 To fall back to local computation after an external load fails, set
 `kv_load_failure_policy=recompute` in `--kv-transfer-config`.
