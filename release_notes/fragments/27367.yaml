@@ -1,0 +1,8 @@
+pr: 27367
+entries:
+  - category: feature
+    text: >-
+      Users can now serve Muse Glimmer on Ascend and use
+      `--reasoning-parser muse_glimmer` to separate private recipient
+      reasoning from final user content.
+    model: Muse-Glimmer-1.5-30B

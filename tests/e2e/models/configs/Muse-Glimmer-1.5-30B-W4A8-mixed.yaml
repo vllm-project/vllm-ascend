@@ -1,0 +1,23 @@
+model_name: "meta-models/Muse-Glimmer-1.5-30B-W4A8-mixed-Ascend"
+model_type: "vllm"
+hardware: "Atlas A3 Series"
+
+serve:
+  tensor_parallel_size: 1
+  dtype: auto
+  max_model_len: 32768
+  gpu_memory_utilization: 0.9
+  trust_remote_code: true
+  quantization: ascend
+  reasoning_parser: muse_glimmer
+
+tasks:
+- name: "gsm8k"
+  metrics:
+  - name: "accuracy"
+    value: 0.5433
+
+num_fewshot: 0
+apply_chat_template: true
+fewshot_as_multiturn: false
+batch_size: 16
