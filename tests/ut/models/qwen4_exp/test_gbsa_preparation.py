@@ -272,3 +272,59 @@ def test_request_layout_reuses_pages_and_preserves_per_token_tail():
     torch.testing.assert_close(idx, old[0])
     torch.testing.assert_close(count, old[1])
     assert kv_lens is lengths and cu_q is boundaries and pages is table
+
+
+def test_verify_overlap_prepared_rows():
+    from benchmarks.qwen4_verify_kv_reuse import analyze
+
+    compact = torch.tensor(
+        [[1, 3, 16, -1, -1], [2, 3, 16, 17, -1], [-1, -1, 16, 17, 18], [1, -1, -1, -1, -1], [3, 3, -1, -1, -1]]
+    )
+    lengths = torch.tensor([19, 16], dtype=torch.int32)
+    owners = torch.tensor([0, 0, 0, -1, 1])
+    table = torch.tensor([[7], [9]], dtype=torch.int32)
+    positions = torch.tensor([16, 17, 18, 15, 15])
+    idx, counts, visible, _, _ = load_cpu_preparation()(compact, positions, lengths, owners, table, 2)
+    counts[1].zero_()
+    args = (idx, counts, visible, torch.tensor([0, 3, 5]), owners, torch.tensor([True] * 4 + [False]), table)
+    report = analyze(*args, ratio=4, page_size=128, head_dim=256)
+    first, empty, other, _ = report["records"]
+    assert (first["M"], first["U"], first["potential"]) == (4, 3, 0.25)
+    assert first["pairwise"] == [1 / 3, 0, 0]
+    assert first["residual_tokens"] == 6
+    assert empty["potential"] is None
+    assert other["U"] == 1
+    assert (report["M"], report["U"]) == (5, 4)
+    assert report["potential"] == pytest.approx(0.2)
+    assert report["kv_bytes"] == 5 * 4 * 2 * 256 * 2
+    idx[0, 0, 1] = 1
+    with pytest.raises(ValueError, match="Duplicate"):
+        analyze(*args, ratio=4, page_size=128, head_dim=256)
+    idx[0, 0, 1] = 4
+    with pytest.raises(ValueError, match="future"):
+        analyze(*args, ratio=4, page_size=128, head_dim=256)
+
+
+@pytest.mark.parametrize("q", [1, 2, 4, 6, 8])
+def test_verify_matched_workloads(q):
+    from benchmarks.qwen4_verify_kv_reuse import CASES, analyze, synthetic
+
+    for case, fraction in zip(CASES, [1, 0.5, 0]):
+        compact, visible, table, owners, starts = synthetic(case, q, 2048, 2)
+        lengths = torch.full((2,), 2048, dtype=torch.int32)
+        idx, counts, _, _, _ = reference_prepare(compact, visible - 1, lengths, owners, table, 1)
+        result = analyze(
+            idx,
+            counts,
+            visible,
+            starts,
+            owners,
+            torch.ones(2 * q, dtype=torch.bool),
+            table,
+            ratio=4,
+            page_size=128,
+            head_dim=256,
+        )
+        assert result["M"] == 2 * q * 60
+        assert result["potential"] == pytest.approx(fraction * (1 - 1 / q))
+        assert [record["pages"] for record in result["records"]] == [15, 15]
