@@ -8,6 +8,7 @@ import torch
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import (
+    attach_kvpp_backends,
     indexer_name,
     layer_name,
     make_cache_config,
@@ -23,49 +24,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_B
 from vllm_ascend.worker.v2 import attn_utils
 
 
-def _attach_kvpp_backends(layers, specs, *, drafts=()):
-    for name, spec in specs.items():
-        layer = layers.get(name)
-        if layer is None:
-            layer = SimpleNamespace(prefix=name)
-            layers[name] = layer
-        if not hasattr(layer, "get_attn_backend"):
-
-            def _get_shapes(_spec, num_blocks, layout=None, kernel_block_size=None, s=spec):
-                return ((num_blocks, s.page_size_bytes),), (torch.int8,)
-
-            common_backend_attrs = dict(
-                get_supported_kernel_block_sizes=lambda _spec=None: [2],
-                get_supported_kernel_block_sizes_for_layers=lambda _spec=None, _names=None: [2],
-                uses_contiguous_cache_components=True,
-            )
-            if name in drafts:
-                backend = SimpleNamespace(
-                    full_cls_name=lambda n=name: f"mock.KVPPDraftBackend.{n}",
-                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
-                        ((num_blocks, sp.page_size_bytes // 2), (num_blocks, sp.page_size_bytes // 2)),
-                        (torch.int8, torch.int8),
-                    ),
-                    **common_backend_attrs,
-                )
-            elif name.endswith("indexer.k_cache"):
-                backend = SimpleNamespace(
-                    full_cls_name=lambda n=name: f"mock.KVPPIndexerBackend.{n}",
-                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
-                        ((num_blocks, sp.head_size * sp.block_size), (num_blocks, sp.scale_dim * sp.block_size * 2)),
-                        (torch.int8, torch.int8),
-                    ),
-                    **common_backend_attrs,
-                )
-            else:
-                backend = SimpleNamespace(
-                    full_cls_name=lambda n=name: f"mock.KVPPMainBackend.{n}",
-                    get_runtime_shapes_and_dtypes=_get_shapes,
-                    **common_backend_attrs,
-                )
-            layer.get_attn_backend = lambda b=backend: b
-
-
 class TestKVPPAllocation(TestCase):
     def test_physical_allocations_and_scratch_aliases(self):
         for with_transfer in (False, True):
@@ -79,7 +37,7 @@ class TestKVPPAllocation(TestCase):
         if with_transfer:
             config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
         layers: dict[str, Any] = config.compilation_config.static_forward_context
-        _attach_kvpp_backends(layers, specs)
+        attach_kvpp_backends(layers, specs)
         plan = create_kvpp_cache_allocation_plan(config, specs, 1)
         worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs, num_blocks), plan)
         with (
@@ -123,7 +81,7 @@ class TestKVPPAllocation(TestCase):
     def check_draft_storage(self, rank, draft_names):
         config, specs, drafts = make_dspark_kvpp_case(draft_names=draft_names)
         context = config.compilation_config.static_forward_context
-        _attach_kvpp_backends(context, specs, drafts=drafts)
+        attach_kvpp_backends(context, specs, drafts=drafts)
         plan = create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=rank)
         worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
         with (

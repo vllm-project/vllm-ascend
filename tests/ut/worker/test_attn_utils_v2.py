@@ -1395,10 +1395,16 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
     group = KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)
     plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
     attn_groups = [AttentionGroup(AscendMLABackend, ["layer"], spec, 0)]
-    assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
-    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, attn_groups)
+    assert attn_utils.can_use_unified_kv_cache(
+        config, plan.kv_cache_groups, kv_cache_config=plan, layout=KVCacheLayout.LBNHC, attn_groups=attn_groups
+    )
+    assert not attn_utils.can_use_unified_kv_cache(
+        config, plan.kv_cache_groups, kv_cache_config=plan, layout=KVCacheLayout.BLHNC, attn_groups=attn_groups
+    )
     plan.kv_cache_groups = [replace(group, kv_cache_spec=replace(spec, store_on_host=True))]
-    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
+    assert not attn_utils.can_use_unified_kv_cache(
+        config, plan.kv_cache_groups, kv_cache_config=plan, layout=KVCacheLayout.LBNHC, attn_groups=attn_groups
+    )
 
 
 @pytest.mark.parametrize(
@@ -2718,21 +2724,29 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     assert builder.common_attn_metadata.draft_index == 1
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=["mla", "sfa-c8"])
-def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed):
+@pytest.mark.parametrize(
+    ("packed", "mla_cache_layout"),
+    [
+        (False, None),
+        (True, None),
+        (False, "component_major"),
+        (False, "token_interleaved"),
+    ],
+    ids=["sfa-bf16", "sfa-c8", "dense-mla-component-major", "dense-mla-token-interleaved"],
+)
+def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
     from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 
     from tests.ut.kvpp_utils import indexer_name, layer_name, make_attention_cache_case, make_cache_config
     from vllm_ascend.core import kv_cache_placement
     from vllm_ascend.patch.worker import patch_attn_utils
 
-    config, specs, layers = make_attention_cache_case(packed)
+    dense_mla = mla_cache_layout is not None
+    config, specs, layers = make_attention_cache_case(packed, mla_cache_layout=mla_cache_layout)
     # The KVPP fixture uses two-token pages to check byte placement only.
     monkeypatch.setattr(attn_utils, "select_common_block_size", lambda size, backends, specs, **kwargs: size)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: layers)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: packed)
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
     monkeypatch.setattr(
         attn_utils,
         "_allocate_kv_cache",
@@ -2755,17 +2769,50 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed):
         kernel_block_sizes=[2],
         vllm_config=config,
     )
-    expected_dims = {
-        layer_name(9): (16,) if packed else (8, 4),
-        layer_name(10): (24,) if packed else (4, 4),
-        layer_name(11): (16,) if packed else (8, 4),
-        indexer_name(9): (4, 1),
-    }
+    if mla_cache_layout == "token_interleaved":
+        expected_dims = {
+            layer_name(9): (12,),
+            layer_name(10): (8,),
+            layer_name(11): (12,),
+        }
+    else:
+        expected_dims = {
+            layer_name(9): (16,) if packed else (8, 4),
+            layer_name(10): (24,) if packed else (4, 4),
+            layer_name(11): (16,) if packed else (8, 4),
+        }
+        if not dense_mla:
+            expected_dims[indexer_name(9)] = (4, 1)
     assert set(caches) == set(expected_dims)
     storages = {view.untyped_storage().data_ptr() for views in caches.values() for view in views}
     assert len(storages) == 1
+    backing_base = min(view.data_ptr() for views in caches.values() for view in views)
+    descriptor_offsets = {
+        name: descriptor.offset
+        for descriptor in worker_config.kv_cache_tensors
+        for name in attn_utils.get_kv_cache_tensor_layers(descriptor)
+    }
     for name, dims in expected_dims.items():
-        assert len(caches[name]) == len(dims)
+        views = caches[name]
+        assert len(views) == len(dims)
+        expected_offset = descriptor_offsets[name]
+        for component, (view, dim) in enumerate(zip(views, dims, strict=True)):
+            expected_dtype = torch.int8 if packed else torch.bfloat16
+            if name == indexer_name(9):
+                expected_dtype = torch.int8 if component == 0 else torch.float16
+            assert view.dtype == expected_dtype
+            assert view.shape == (3, 2, 1, dim)
+            assert view.data_ptr() - backing_base == expected_offset
+            expected_offset += view.nbytes
+    # Target layers 9 and 11 are foreign on kvpp_rank=1 and alias scratch 0 and 1,
+    # whereas layer 10 is persistent and isolated from both scratch buffers.
+    assert caches[layer_name(9)][0].data_ptr() != caches[layer_name(10)][0].data_ptr()
+    assert caches[layer_name(9)][0].data_ptr() != caches[layer_name(11)][0].data_ptr()
+    caches[layer_name(10)][0].view(torch.int8).reshape(-1)[-1] = 23
+    assert caches[layer_name(9)][0].view(torch.int8).reshape(-1)[-1].item() == 0
+    assert caches[layer_name(11)][0].view(torch.int8).reshape(-1)[-1].item() == 0
+    if not dense_mla:
+        assert caches[indexer_name(9)][0].view(torch.int8).reshape(-1)[-1].item() == 0
     assert all(layers[name].kv_cache is cache for name, cache in caches.items())
 
 
@@ -3592,7 +3639,16 @@ def test_qwen_allocator_checks_backend_capability(monkeypatch, model_type, pcp_s
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", get_layers)
 
     # Context-parallel compatibility is validated before allocation.
-    assert attn_utils._can_use_unified_kv_cache(config, cache_config, KVCacheLayout.LBNHC, attn_groups) is expected
+    assert (
+        attn_utils.can_use_unified_kv_cache(
+            config,
+            cache_config.kv_cache_groups,
+            kv_cache_config=cache_config,
+            layout=KVCacheLayout.LBNHC,
+            attn_groups=attn_groups,
+        )
+        is expected
+    )
     get_layers.assert_not_called()
 
 

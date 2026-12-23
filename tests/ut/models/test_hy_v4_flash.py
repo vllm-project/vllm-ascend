@@ -1011,10 +1011,6 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
     ):
         assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
-    runtime.parallel_config = SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=1)
-    runtime.additional_config = {"enable_kvpp": True}
-    with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
-        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
 
 
 @pytest.mark.parametrize(

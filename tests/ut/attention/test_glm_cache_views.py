@@ -705,13 +705,17 @@ def test_main_cache_upstream_placement_uses_physical_heads(layout, expected_page
     assert (layer_stride, block_stride) == tuple(pages * page_bytes for pages in expected_pages)
 
 
-def _register_mooncake_worker(config, caches, monkeypatch, kvpp_size=1):
+def _register_mooncake_worker(config, caches, monkeypatch, kvpp_size=1, *, vllm_config=None, pcp_rank=0):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 
     worker = base_worker.MooncakeBaseConnectorWorker.__new__(base_worker.MooncakeBaseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
+    worker.vllm_config = (
+        vllm_config
+        if vllm_config is not None
+        else SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
+    )
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp_size))
-    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = pcp_rank, 0, 1
     worker.dcp_size = 1
     worker.kv_cache_config = config
     worker.engine_id, worker.te_rpc_port = "test", 9000
@@ -1200,7 +1204,6 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
         apply_kvpp_kv_cache_plan,
         create_kvpp_cache_allocation_plan,
     )
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import collect_configured_register_regions
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
@@ -1343,17 +1346,9 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     assert len(regions.ptrs) == 1
     assert regions.lengths == [backing_size]
 
-    worker = base_worker.MooncakeBaseConnectorWorker.__new__(base_worker.MooncakeBaseConnectorWorker)
-    worker.vllm_config = runtime
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=2))
-    worker.pcp_rank, worker.tp_rank, worker.tp_size = kvpp_rank, 0, 1
-    worker.dcp_size = 1
-    worker.kv_cache_config = worker_config
-    worker.engine_id, worker.te_rpc_port = "kvpp-prefill", 9000
-    worker.block_size, worker.side_channel_host, worker.handshake_port = 4, "127.0.0.1", 5000
-    monkeypatch.setattr(base_worker, "global_te", MagicMock())
-    worker.register_kv_caches(caches)
-    prefill_meta = worker.xfer_handshake_metadata
+    prefill_meta = _register_mooncake_worker(
+        worker_config, caches, monkeypatch, kvpp_size=2, vllm_config=runtime, pcp_rank=kvpp_rank
+    )
     assert set(prefill_meta.layer_names) == {owned_main, owned_indexer, "model.layers.2.self_attn.attn"}
 
     # Fill owned main and indexer block 1 and verify byte-exact PD transfer to a unified decode peer.
@@ -1413,7 +1408,8 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     assert torch.equal(dec_key[0], pref_key[1])
     assert torch.equal(dec_scale[0], pref_scale[1])
 
-    # AscendStore segment metadata matches between KVPP unified prefill and non-KVPP unified decode.
+    # AscendStore segment metadata matches between KVPP unified prefill and non-KVPP unified decode,
+    # and register_kv_caches merges owned + draft persistent views into one 2 MiB-aligned region (excluding scratch).
     pool_worker = KVPoolWorker.__new__(KVPoolWorker)
     pool_worker.num_blocks = 2
     decode_pool_segments = [pool_worker._get_cache_transfer_segments(p) for p in decode_caches[owned_indexer]]
@@ -1421,3 +1417,31 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     prefill_pool_segments = [pool_worker._get_cache_transfer_segments(p) for p in caches[owned_indexer]]
     assert [seg[1:] for seg in prefill_pool_segments[0]] == [seg[1:] for seg in decode_pool_segments[0]]
     assert [seg[1:] for seg in prefill_pool_segments[1]] == [seg[1:] for seg in decode_pool_segments[1]]
+
+    pool_worker.shared_pool = None
+    pool_worker.use_recoverssm = False
+    pool_worker.kv_cache_config = worker_config
+    pool_worker.vllm_config = runtime
+    pool_worker.use_kvpp = True
+    pool_worker.kvpp_rank = kvpp_rank
+    pool_worker.use_layerwise = True
+    pool_worker.physical_layer_to_group_layers = {}
+    pool_worker._global_to_local_layer = {}
+    pool_worker.num_kv_cache_groups = len(worker_config.kv_cache_groups)
+    pool_worker.kv_cache_group_families = {}
+    pool_worker.use_mla = True
+    pool_worker.use_sparse = True
+    pool_worker.use_hybrid = True
+    pool_worker.num_layers = 2
+    pool_worker.tp_mismatch = False
+    pool_worker.block_size = 4
+    pool_worker.token_database = MagicMock()
+    pool_worker.m_store = MagicMock()
+    pool_worker._transfer_threads_started = True
+    pool_worker.register_kv_caches(caches)
+    assert set(pool_worker.kv_caches) == {owned_main, owned_indexer, "model.layers.2.self_attn.attn"}
+    registered = pool_worker.m_store.register_buffer.call_args.args[0]
+    assert len(registered) == 1
+    assert registered[0].address == allocations[0].data_ptr()
+    assert registered[0].address % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
+    assert registered[0].size_bytes == expected_bundle_bytes + num_blocks * main_spec.page_size_bytes
