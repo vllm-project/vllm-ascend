@@ -5893,6 +5893,23 @@ def test_probe_pool_missing_keys_handles_mixed_failed_codes(review_layerwise_wor
         assert missing == []
 
 
+def test_probe_pool_missing_keys_propagates_errors_when_raise_on_error_enabled(review_layerwise_worker):
+    worker = review_layerwise_worker
+    worker.m_store = SimpleNamespace(
+        requires_exists_before_put=True,
+        exists=lambda keys: (_ for _ in ()).throw(RuntimeError("store unreachable")),
+    )
+    with pytest.raises(RuntimeError, match="store unreachable"):
+        worker._filter_pool_existing_keys(["a"], raise_on_error=True)
+
+    worker.m_store = SimpleNamespace(requires_exists_before_put=True, exists=lambda keys: [1, -900])
+    with pytest.raises(RuntimeError, match="existence check failed"):
+        worker._filter_pool_existing_keys(["a", "b"], raise_on_error=True)
+
+    worker.m_store = SimpleNamespace(requires_exists_before_put=True, exists=lambda keys: [1, 1])
+    assert worker._filter_pool_existing_keys(["a", "b"], raise_on_error=True) == []
+
+
 @pytest.mark.parametrize(
     "path,saved_tokens,pool_tokens,store_skip_tokens",
     [("tasks", 32, 16, None), ("gva", 16, 32, None), ("block-key", 32, 16, 48)],

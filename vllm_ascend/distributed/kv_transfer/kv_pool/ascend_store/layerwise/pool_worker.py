@@ -950,6 +950,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         error_context: str,
         *,
         fail_open: bool = True,
+        raise_on_error: bool = False,
     ) -> list[str]:
         """Batched existence probe returning the keys not yet in the pool.
 
@@ -962,8 +963,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         treated as missing so an unreadable pool costs transfer bandwidth
         rather than dropping blocks. When ``fail_open`` is False (used by
         pre-PUT block-key paths), any failed or invalid probe returns ``[]``
-        so callers skip saving instead of risking a write over a committed
-        object.
+        by default so optional public writes skip saving instead of risking a
+        write over a committed object; when ``raise_on_error`` is True, probe
+        failures are propagated so callers tracking required private snapshots
+        can abort before publishing snapshot metadata.
         """
         if not keys:
             return []
@@ -986,6 +989,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     exc,
                 )
                 return keys
+            if raise_on_error:
+                logger.warning(
+                    "%s existence check failed keys=%d error=%s; propagating failure",
+                    error_context,
+                    len(keys),
+                    exc,
+                )
+                raise
             logger.warning(
                 "%s existence check failed keys=%d error=%s; skipping save",
                 error_context,
@@ -995,17 +1006,29 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return []
         failed = [code for code in results if code not in (0, 1)]
         if failed:
+            codes = sorted({str(code) for code in failed})
+            if raise_on_error:
+                logger.warning(
+                    "%s existence check failed for %d/%d keys (codes=%s); propagating failure",
+                    error_context,
+                    len(failed),
+                    len(keys),
+                    codes,
+                )
+                raise RuntimeError(
+                    f"{error_context} existence check failed for {len(failed)}/{len(keys)} keys (codes={codes})"
+                )
             logger.warning(
                 "%s existence check failed for %d/%d keys (codes=%s); skipping save",
                 error_context,
                 len(failed),
                 len(keys),
-                sorted({str(code) for code in failed}),
+                codes,
             )
             return []
         return [key for key, state in zip(keys, results, strict=True) if state == 0]
 
-    def _filter_pool_existing_keys(self, keys: list[str]) -> list[str]:
+    def _filter_pool_existing_keys(self, keys: list[str], *, raise_on_error: bool = False) -> list[str]:
         """Drop keys whose block is already readable in the pool.
 
         A block-key backend may reject overwriting a committed object: the put
@@ -1015,9 +1038,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         Like ``KVTransferThread.check_keys_exist``, this check is fail-closed:
         if the existence probe raises, returns malformed or misaligned results,
-        or reports status codes outside ``{0, 1}``, it returns ``[]`` so
-        callers skip starting PUT sessions for this step rather than risking a
-        write over an already committed object.
+        or reports status codes outside ``{0, 1}``, it returns ``[]`` when
+        ``raise_on_error`` is False so optional writes skip PUTs instead of
+        risking a write over a committed object, and raises when
+        ``raise_on_error`` is True so callers with required snapshots can abort.
         """
         if not keys:
             return []
@@ -1031,7 +1055,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 exists = getattr(store, "batch_is_exist", None)
         if not callable(exists):
             return keys
-        return self._probe_pool_missing_keys(keys, exists, "Block-key pool", fail_open=False)
+        return self._probe_pool_missing_keys(
+            keys, exists, "Block-key pool", fail_open=False, raise_on_error=raise_on_error
+        )
 
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
         if not keys:
