@@ -1395,16 +1395,10 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
     group = KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)
     plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
     attn_groups = [AttentionGroup(AscendMLABackend, ["layer"], spec, 0)]
-    assert attn_utils.can_use_unified_kv_cache(
-        config, plan.kv_cache_groups, kv_cache_config=plan, layout=KVCacheLayout.LBNHC, attn_groups=attn_groups
-    )
-    assert not attn_utils.can_use_unified_kv_cache(
-        config, plan.kv_cache_groups, kv_cache_config=plan, layout=KVCacheLayout.BLHNC, attn_groups=attn_groups
-    )
+    assert attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLHNC, attn_groups)
     plan.kv_cache_groups = [replace(group, kv_cache_spec=replace(spec, store_on_host=True))]
-    assert not attn_utils.can_use_unified_kv_cache(
-        config, plan.kv_cache_groups, kv_cache_config=plan, layout=KVCacheLayout.LBNHC, attn_groups=attn_groups
-    )
+    assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
 
 
 @pytest.mark.parametrize(
@@ -2769,6 +2763,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
         kernel_block_sizes=[2],
         vllm_config=config,
     )
+    expected_dims: dict[str, tuple[int, ...]]
     if mla_cache_layout == "token_interleaved":
         expected_dims = {
             layer_name(9): (12,),
@@ -3639,16 +3634,7 @@ def test_qwen_allocator_checks_backend_capability(monkeypatch, model_type, pcp_s
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", get_layers)
 
     # Context-parallel compatibility is validated before allocation.
-    assert (
-        attn_utils.can_use_unified_kv_cache(
-            config,
-            cache_config.kv_cache_groups,
-            kv_cache_config=cache_config,
-            layout=KVCacheLayout.LBNHC,
-            attn_groups=attn_groups,
-        )
-        is expected
-    )
+    assert attn_utils._can_use_unified_kv_cache(config, cache_config, KVCacheLayout.LBNHC, attn_groups) is expected
     get_layers.assert_not_called()
 
 

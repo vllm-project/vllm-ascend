@@ -1588,45 +1588,33 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
 )
 
 
+def _has_compatible_unified_cache_layout(
+    kv_cache_groups: Sequence["KVCacheGroup"],
+    layout: KVCacheLayout,
+) -> bool:
+    if not (layout.is_layer_compact and layout.is_block_compact):
+        return False
+    return not any(
+        getattr(spec, "store_on_host", False)
+        for group in kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+    )
+
+
 def can_use_unified_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_groups: Sequence["KVCacheGroup"],
     *,
-    kv_cache_config: KVCacheConfig | None = None,
     layout: KVCacheLayout | None = None,
     attn_groups: Sequence[AttentionGroup] | None = None,
 ) -> bool:
-    """Return whether allocation and budget admission can share one unified KV backing."""
+    """Return whether cache owners declare unified KV backing compatibility."""
     names = [name for group in kv_cache_groups for name in group.layer_names]
     if not names:
         return False
     resolved_layout = layout if layout is not None else vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if (
-        not resolved_layout.is_layer_compact
-        or not resolved_layout.is_block_compact
-        or getattr(resolved_layout, "is_block_outermost", False)
-    ):
+    if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
         return False
-    if any(
-        getattr(spec, "store_on_host", False)
-        for group in kv_cache_groups
-        for spec in get_group_layer_layouts(group).values()
-    ):
-        return False
-    model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    is_kvpp = kv_cache_config is not None and get_kvpp_allocation_plan(kv_cache_config) is not None
-    if (
-        kv_cache_config is not None
-        and attn_groups is not None
-        and (model_type in _UNIFIED_KV_CACHE_MODEL_TYPES or is_kvpp)
-    ):
-        if not all(
-            _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
-            for group in attn_groups
-            for name in group.layer_names
-        ):
-            return False
-        return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
     if attn_groups is not None:
         return bool(attn_groups) and all(
             getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups
@@ -1635,11 +1623,37 @@ def can_use_unified_kv_cache(
     if getattr(vllm_config, "compilation_config", None) is None:
         return False
     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    for name in names:
-        layer = attn_layers.get(name)
-        if layer is None or getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is not True:
-            return False
-    return True
+    return all(
+        (layer := attn_layers.get(name)) is not None
+        and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
+        for name in names
+    )
+
+
+def _can_use_unified_kv_cache(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    layout: KVCacheLayout,
+    attn_groups: Sequence[AttentionGroup],
+) -> bool:
+    """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
+    model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
+        return can_use_unified_kv_cache(
+            vllm_config,
+            kv_cache_config.kv_cache_groups,
+            layout=layout,
+            attn_groups=attn_groups,
+        )
+    if not _has_compatible_unified_cache_layout(kv_cache_config.kv_cache_groups, layout):
+        return False
+    if not all(
+        _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
+        for group in attn_groups
+        for name in group.layer_names
+    ):
+        return False
+    return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
 
 
 def allocate_kv_cache_main(
@@ -1661,13 +1675,7 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
-    if can_use_unified_kv_cache(
-        vllm_config,
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config=kv_cache_config,
-        layout=layout,
-        attn_groups=attn_groups,
-    ):
+    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,
