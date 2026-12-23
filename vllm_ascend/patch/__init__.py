@@ -57,6 +57,23 @@
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------
+# * worker/patch_mx_quant_policy.py:
+#   Target: vllm.model_executor.model_loader.utils.initialize_model (and its
+#           model_loader module aliases).
+#   Why: Model-owned MX quantization scale policies (such as Qwen3.5 CEIL on A5
+#        and MiniMax-M3 CEIL) must be scoped to each model constructed during
+#        load without mutating shared quant_config or ModelConfig objects
+#        (for example, target and draft/MTP models sharing one quant_config).
+#   How: Wrap initialize_model to bind the loaded model class's
+#        mx_quant_scale_policy into a ContextVar for the duration of model
+#        construction and reset it in a finally block. Models without a policy
+#        or without quant_config keep the default MAX_EXPONENT policy.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/22688
+#               (no upstream per-model MX scale policy hook exists yet).
+#   Future plan: Remove this wrapper once upstream vLLM exposes a native
+#                per-model quantization policy context hook around model
+#                construction.
+# --------------------------------
 # * worker/patch_qwen3_5.py (RecoverSSM):
 #   Target: QwenGatedDeltaNetAttention descriptors/forward and Qwen3.5/Qwen3-Next text model descriptors.
 #   Why: Qwen GDN has scalar gates and grouped Q/K heads, unlike KDA.

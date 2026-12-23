@@ -716,7 +716,10 @@ class NPUPlatform(Platform):
             should_run_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
-        from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
+        from vllm_ascend.quantization.utils import (
+            MXFP4_DYNAMIC_MX_QUANT_DTYPE,
+            get_dynamic_mx_quant_scale_alg,
+        )
         from vllm.distributed import get_dp_group, get_tensor_model_parallel_world_size
 
         # NOTE(Ronald1995): avoid circular import, cudagraph_runtime_mode is
@@ -730,6 +733,10 @@ class NPUPlatform(Platform):
         # V2's forward context carries the additional fields (is_draft_model,
         # prefetch flags, ...) consumed by the FIA/MoE graph paths.
         dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
+        dynamic_mx_quant_fp4_scale_alg = get_dynamic_mx_quant_scale_alg(
+            vllm_config,
+            dst_type=MXFP4_DYNAMIC_MX_QUANT_DTYPE,
+        )
 
         # is_draft_model will be removed later, so we set it to False temporarily.
         is_draft_model = False
@@ -742,7 +749,10 @@ class NPUPlatform(Platform):
         except AssertionError:
             # Kernel / precision tests call set_forward_context without
             # initializing TP. Keep the minimal extras there.
-            return {"dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg}
+            return {
+                "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
+                "dynamic_mx_quant_fp4_scale_alg": dynamic_mx_quant_fp4_scale_alg,
+            }
 
         # NOTE: This cannot be set using set_forward_context
         # due to multiple warmups before actual capturing.
@@ -806,6 +816,7 @@ class NPUPlatform(Platform):
             "in_profile_run": in_profile_run,
             "padded_num_tokens": padded_num_tokens,
             "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
+            "dynamic_mx_quant_fp4_scale_alg": dynamic_mx_quant_fp4_scale_alg,
         }
         if draft_moe_comm_types:
             extras["draft_moe_comm_types"] = draft_moe_comm_types

@@ -175,3 +175,77 @@ def test_maybe_fused_rms_norm_quant(monkeypatch, reason):
     assert result is fallback
     fused.assert_not_called()
     norm.assert_called_once_with(hidden, weight, epsilon=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("profile_kind", "expected_scale_alg"),
+    [
+        ("a5", 1),
+        ("generic_mx_without_qwen_cap", 0),
+    ],
+)
+def test_qwen3_5_mxfp8_policy_propagates_scale_alg_to_explicit_fused_add_norm_quant(
+    monkeypatch,
+    profile_kind: str,
+    expected_scale_alg: int,
+):
+    from types import SimpleNamespace
+
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+    from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
+
+    profile = (
+        get_hardware_profile(AscendDeviceType.A5)
+        if profile_kind == "a5"
+        else SimpleNamespace(supports=lambda cap: cap == HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE)
+    )
+    qwen_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        fp4_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        required_capability=HardwareCapability.QWEN3_5_MXFP8_CEIL_SCALE,
+    )
+    qwen_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(mx_quant_scale_policy=qwen_policy),
+        quant_config=SimpleNamespace(quant_description={"group_size": 32}),
+    )
+
+    with (
+        patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.require_mx_weight_format"),
+        patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config", return_value=qwen_cfg),
+        patch("vllm_ascend.quantization.utils.get_current_hardware_profile", return_value=profile),
+    ):
+        scheme = AscendW8A8MXFP8DynamicLinearMethod()
+
+    assert scheme.dynamic_mx_quant_scale_alg == expected_scale_alg
+
+    hidden = torch.zeros(4, 64, dtype=torch.bfloat16)
+    residual = torch.zeros_like(hidden)
+    linear = SimpleNamespace(
+        requires_unquantized_input=False,
+        custom_op=None,
+        mxfp8_tp_padding=(0, 0),
+        quant_method=SimpleNamespace(quant_method=scheme),
+    )
+    norm = MagicMock(return_value=(hidden, residual), variance_epsilon=1e-6, bias=None)
+    norm.weight = torch.ones(64, dtype=torch.bfloat16)
+    ascend_cfg = SimpleNamespace(ascend_compilation_config=SimpleNamespace(fuse_norm_quant=True))
+
+    fq._fused_add_norm_quant_producers.cache_clear()
+    monkeypatch.setattr(fq, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(fq, "get_ascend_config", lambda: ascend_cfg)
+    monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", False)
+
+    data = torch.zeros_like(hidden, dtype=torch.float8_e4m3fn)
+    scale = torch.ones(4, 2, dtype=torch.uint8)
+    with patch.object(fq.torch, "ops") as ops:
+        ops.npu.npu_add_rms_norm_dynamic_mx_quant.return_value = (data, residual, scale)
+        quantized, _ = fq.maybe_fused_add_norm_quant(hidden, residual, norm, linear)
+
+    fq._fused_add_norm_quant_producers.cache_clear()
+    assert isinstance(quantized, QuantizedActivation)
+    assert quantized.quant_key is kMxfp8Dynamic
+    ops.npu.npu_add_rms_norm_dynamic_mx_quant.assert_called_once()
+    assert ops.npu.npu_add_rms_norm_dynamic_mx_quant.call_args.kwargs["scale_alg"] == expected_scale_alg
