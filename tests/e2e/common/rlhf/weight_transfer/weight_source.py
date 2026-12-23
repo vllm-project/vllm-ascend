@@ -25,7 +25,7 @@ import struct
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -468,11 +468,11 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 # DeepSeek-V4.1: geometry from the published checkpoint's safetensors headers
 # ---------------------------------------------------------------------------
 
-# Header cache and the checkpoint it is read from.  ``HF_ENDPOINT`` is honoured
-# so a mirror needs no bespoke plumbing.
+# Header cache and the checkpoint it is read from.  The readers below never
+# hardcode one host: ``HF_ENDPOINT`` (a mirror or an offline proxy) comes first,
+# then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
-_DSV41_HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 
 # The layout comes from the V4.1 export the cluster already synced, resolved the way
 # `kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py` resolves its model: a local
@@ -627,20 +627,31 @@ def _read_safetensors_header(path: Path) -> dict:
     return header
 
 
-def _dsv41_text_config(case: Any) -> dict[str, Any]:
-    """The reduced model's own ``text_config``.
+@cache
+def _read_model_config(model: str) -> dict[str, Any]:
+    """The model's ``config.json`` as a dict, read once per model."""
+    path = _model_file(model, "config.json")
+    if path is None:
+        # Reuse the V4 asset resolution: ModelScope or HF ``snapshot_download`` with
+        # the asset-only patterns, so resolving a config never pulls weights.
+        path = _resolve_checkpoint_asset_dir(model) / "config.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"could not read config.json from {model!r}")
+    return json.loads(path.read_text())
 
-    The case's ``hf_overrides`` deliberately is *not* the authority.  vLLM's
-    ``DeepseekV41Config`` flattens the released ``text_config`` onto the
-    top-level config object, so a nested ``{"text_config": {...}}`` override
-    replaces that sub-config instead of merging into it, dropping every field it
-    does not restate — ``num_attention_heads`` among them, which ``ModelConfig``
-    then rejects: "The text_config extracted from the model config does not have
-    ``num_attention_heads``".  Reading the directory the lane is actually served
-    from keeps this source and the server in agreement by construction.
+
+def _dsv41_text_config(case: Any) -> dict[str, Any]:
+    """The case's effective ``text_config``: the released one, then its overrides.
+
+    Overrides are flat because ``DeepseekV41Config`` flattens ``text_config`` before
+    ``get_config`` applies them; a nested override would replace the sub-config.
     """
-    config = json.loads((Path(case.model) / "config.json").read_text())
-    return config.get("text_config", config)
+    config = _read_model_config(case.model)
+    text = dict(config.get("text_config") or config)
+    for key, value in (case.hf_overrides or {}).items():
+        if key in text:
+            text[key] = value
+    return text
 
 
 def _dsv41_engram_table_shapes(text_config: dict[str, Any]) -> dict[str, tuple[int, int]]:
@@ -664,33 +675,63 @@ def _dsv41_engram_table_shapes(text_config: dict[str, Any]) -> dict[str, tuple[i
     return shapes
 
 
-def _dsv41_http_get(
-    url: str,
+def _dsv41_endpoints() -> list[str]:
+    """Base URLs to read the checkpoint from, in the order they are tried.
+
+    ``HF_ENDPOINT`` wins when it is set, because that is where the caller wants
+    the bytes to come from.  ``hf-mirror.com`` comes before ``huggingface.co``:
+    CI runners reach the mirror but not the primary, and a 5xx from the primary
+    there is what turned this lane red.
+    """
+    configured = os.environ.get("HF_ENDPOINT", "").rstrip("/")
+    candidates = [configured] if configured else []
+    candidates += ["https://hf-mirror.com", "https://huggingface.co"]
+    endpoints: list[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in endpoints:
+            endpoints.append(candidate)
+    return endpoints
+
+
+def _checkpoint_http_get(
+    path: str,
     *,
+    endpoints: list[str] | None = None,
     headers: dict[str, str] | None = None,
     timeout: int = 180,
     limit: int | None = None,
 ) -> bytes:
-    """GET ``url``, reading at most ``limit`` bytes when one is given.
+    """GET ``path`` from the first endpoint that answers.
 
     ``stream=True`` matters even though a range request is what we send: a mirror
     that ignores ``Range`` answers 200 with the whole shard, and a non-streaming
     ``response.content`` would then pull a multi-gigabyte file into memory.
+
+    Each endpoint gets one attempt. The failures are collected so a lane that
+    cannot reach any of them reports which hosts were tried and why each failed,
+    instead of only the last error.
     """
     import requests
 
-    with requests.get(url, headers=headers, timeout=timeout, stream=True) as response:
-        response.raise_for_status()
-        if limit is None:
-            return response.content
-        chunks: list[bytes] = []
-        read = 0
-        for chunk in response.iter_content(chunk_size=1 << 16):
-            chunks.append(chunk)
-            read += len(chunk)
-            if read >= limit:
-                break
-        return b"".join(chunks)
+    failures: list[str] = []
+    for endpoint in endpoints or _dsv41_endpoints():
+        url = f"{endpoint}/{path}"
+        try:
+            with requests.get(url, headers=headers, timeout=timeout, stream=True) as response:
+                response.raise_for_status()
+                if limit is None:
+                    return response.content
+                chunks: list[bytes] = []
+                read = 0
+                for chunk in response.iter_content(chunk_size=1 << 16):
+                    chunks.append(chunk)
+                    read += len(chunk)
+                    if read >= limit:
+                        break
+                return b"".join(chunks)
+        except Exception as exc:  # noqa: BLE001 - reported after every endpoint failed
+            failures.append(f"{endpoint}: {type(exc).__name__}: {exc}")
+    raise RuntimeError(f"could not read {path!r} from any checkpoint host: " + "; ".join(failures))
 
 
 def _dsv41_fetch_weight_map(model: str) -> dict[str, str]:
@@ -717,9 +758,9 @@ def _dsv41_fetch_weight_map(model: str) -> dict[str, str]:
 
     failures: list[str] = []
     for name in _DSV41_INDEX_FILES:
-        url = f"{_DSV41_HF_ENDPOINT}/{model}/resolve/main/{name}"
+        path = f"{model}/resolve/main/{name}"
         try:
-            weight_map = json.loads(_dsv41_http_get(url))["weight_map"]
+            weight_map = json.loads(_checkpoint_http_get(path))["weight_map"]
         except Exception as exc:  # noqa: BLE001 - reported after every name failed
             failures.append(f"{name}: {type(exc).__name__}: {exc}")
             continue
@@ -752,10 +793,10 @@ def _dsv41_fetch_header(shard: str, model: str) -> dict:
     if Path(model).is_dir():
         raise FileNotFoundError(f"{model}: shard {shard} is missing from the checkpoint directory")
 
-    url = f"{_DSV41_HF_ENDPOINT}/{model}/resolve/main/{shard}"
+    path = f"{model}/resolve/main/{shard}"
     header_len = 0
     for limit in (1 << 20, 8 << 20, 64 << 20):
-        raw = _dsv41_http_get(url, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
+        raw = _checkpoint_http_get(path, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
         if len(raw) < 8:
             raise RuntimeError(f"{shard}: short range response ({len(raw)} bytes)")
         header_len = struct.unpack("<Q", raw[:8])[0]
@@ -779,10 +820,10 @@ class DeepseekV41WeightSource(WeightSource):
     checkpoint's safetensors headers instead of a Transformers meta model, which
     V4.1 does not have.
 
-    The lane keeps every layer and the released ``hidden_size`` / ``head_dim`` /
+    The lane keeps a prefix of layers and the released ``hidden_size`` / ``head_dim`` /
     ``moe_intermediate_size``, so a surviving tensor has the shape the checkpoint
-    gives it; only counts shrink (experts, Engram vocabulary, MTP stages, vision
-    blocks), and that reduction lives in the model directory's own ``config.json``.
+    gives it; only counts shrink (layers, experts, Engram vocabulary, MTP stages, vision
+    blocks), and that reduction comes from the case's flat ``hf_overrides``.
     Two deliberate exceptions to "headers are the truth":
 
     * the Engram table's row count is derived from the real ``EngramLayout``
@@ -806,13 +847,8 @@ class DeepseekV41WeightSource(WeightSource):
         self._engram_layer_ids = tuple(text.get("engram_layer_ids") or ())
         self._engram_shapes = _dsv41_engram_table_shapes(text) if self._engram_layer_ids else {}
         self._num_vision_blocks = int(
-            json.loads((Path(case.model) / "config.json").read_text())
-            .get("vision_config", {})
-            .get("num_hidden_layers", 2)
+            _read_model_config(case.model).get("vision_config", {}).get("num_hidden_layers", 2)
         )
-        # The model directory also carries the config and tokenizer the reference
-        # startup-load checkpoint has to reproduce.
-        self._model_dir = Path(case.model)
         self._specs = self._read_layout()
 
     # -- layout -------------------------------------------------------------
@@ -959,7 +995,7 @@ class DeepseekV41WeightSource(WeightSource):
 
         Unlike ``FixedRandomWeightSource`` this shards the tensors behind a
         ``model.safetensors.index.json``: the config and tokenizer come from the
-        lane's own model directory, and a single ``model.safetensors`` is not
+        lane's model repository or local cache, and a single ``model.safetensors`` is not
         enough once engram is enabled, because the engram preflight rejects
         anything that is not an *indexed* checkpoint — "Engram table
         'layers.N.engram.embed.weight' is not in an indexed safetensors
@@ -972,13 +1008,13 @@ class DeepseekV41WeightSource(WeightSource):
         """
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(self._model_dir, target)
-        # A few GiB per shard, so the 49 GiB payload never has to sit in host
+        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+        # A few GiB per shard, so the payload never has to sit in host
         # memory all at once.
         _write_sharded_safetensors(target, iter(self), _DSV41_SHARD_BYTES, filename_prefix="model")
         # Every tensor above was materialised on the NPU and then copied to CPU.
-        # The caching allocator keeps those blocks, and at 40 layers the retained
-        # total is enough to starve the server that starts next on the same chip
+        # The caching allocator keeps those blocks, and the retained
+        # total can starve the server that starts next on the same chip
         # ("Free memory on device ... is less than desired GPU memory
         # utilization"), so hand the memory back explicitly.
         _release_device_cache(self._device)

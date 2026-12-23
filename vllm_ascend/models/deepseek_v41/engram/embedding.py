@@ -236,7 +236,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
     def process_weights_after_loading(self) -> None:
         """Discard layerwise metadata for tables whose host storage is retained."""
-        if self._skip_layerwise_reload:
+        if getattr(self, "_skip_layerwise_reload", False):
             # The upstream loader records metadata before the post-load hook.
             # Exclude host tables from the device reload memory estimate.
             get_layerwise_info(self).restore_metadata = ({}, {})
