@@ -807,7 +807,7 @@ def test_mxfp4_qk_grid_boundary(rows):
     x[-1, 0, :4] = torch.tensor([1.875, 0.125, -0.625, 1.25])
     packed, scales = quantize_qsa_mxfp4(x.npu())
     expected = torch.full(packed.shape, 0x66, dtype=torch.uint8)
-    expected[-2, 0, 0] = 0x17
+    expected[-2, 0, 0] = 0x17  # E2M1 codes for 6 (low nibble) and 0.5 (high nibble).
     expected[-1, 0, : MX_CHANNELS_PER_SCALE // 2] = 0x44
     expected[-1, 0, :2] = torch.tensor([0x16, 0x5B], dtype=torch.uint8)
     expected_scales = torch.full(scales.shape, E8M0_BIAS - 2, dtype=torch.uint8)

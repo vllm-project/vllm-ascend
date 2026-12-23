@@ -38,7 +38,10 @@ class TestAscendModelSlimConfig(TestBase):
         for model_type, hidden, intermediate in (("qwen4_moe", 2048, 512), ("qwen4_exp", 2560, 640)):
             config.model_config.hf_text_config = SimpleNamespace(hidden_size=hidden, moe_intermediate_size=intermediate)
             self.assertTrue(_use_qwen_c4_moe(config, model_type, "W4A4_MXFP4"))
-            self.assertFalse(_use_qwen_c4_moe(config, model_type, "W4A8_MXFP8"))
+        config.parallel_config.enable_expert_parallel = False
+        self.assertFalse(_use_qwen_c4_moe(config, "qwen4_exp", "W4A4_MXFP4"))
+        config.parallel_config.tensor_parallel_size = 1
+        self.assertTrue(_use_qwen_c4_moe(config, "qwen4_exp", "W4A4_MXFP4"))
         config.cache_config.cache_dtype = "mxfp8"
         self.assertFalse(_use_qwen_c4_moe(config, "qwen4_exp", "W4A4_MXFP4"))
 

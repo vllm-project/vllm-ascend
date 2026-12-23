@@ -18,6 +18,7 @@ from .qsa_layout import (
 )
 
 _KV_HEAD_DIMS = (192, 256)
+_QUERY_HEAD_DIMS = (INDEXER_HEAD_DIM, *_KV_HEAD_DIMS)
 
 # Keep the kernel offsets in sync with the host-side cache layout.
 _CHANNELS_PER_SCALE = tl.constexpr(MX_GROUP_SIZE)
@@ -106,8 +107,8 @@ def _pack_qk_row(
 def quantize_qsa_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack queries as E2M1 bytes with two E8M0 scales per 64 elements."""
     dim = x.shape[-1]
-    if dim not in (INDEXER_HEAD_DIM, *_KV_HEAD_DIMS):
-        raise ValueError("QSA MXFP4 query requires head dimension 128, 192, or 256")
+    if dim not in _QUERY_HEAD_DIMS:
+        raise ValueError(f"QSA MXFP4 query head dimension must be one of {_QUERY_HEAD_DIMS}, got {dim}")
     packed, scales = quantize_qwen_mxfp4(x)
     return packed, scales.view(torch.float8_e8m0fnu)
 

@@ -4,13 +4,12 @@
 import torch
 import torch_npu
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import MX_GROUP_SIZE, MX_SCALE_PACK_SIZE, MXFP4_VALUES_PER_BYTE
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
-_MX_BLOCK_SIZE = 32
-_FP4_VALUES_PER_BYTE = 2
-_SCALES_PER_PAIR = 2
-# The Qwen C4 recipe clips to 7/8 of the next power of two.
-_QWEN_FP4_MAX = 7.0
+# Qwen C4 clips at 7/8 of the next power of two. CANN uses this threshold
+# to choose the shared exponent. The largest representable E2M1 value is 6.
+_QWEN_MXFP4_SCALE_THRESHOLD = 7.0
 
 
 def quantize_qwen_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -18,15 +17,15 @@ def quantize_qwen_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if not x.numel():
         # Empty expert batches and empty queries must retain their leading dimensions.
         width = x.shape[-1]
-        packed = x.new_empty((*x.shape[:-1], width // _FP4_VALUES_PER_BYTE), dtype=torch.uint8)
-        pairs = width // (_MX_BLOCK_SIZE * _SCALES_PER_PAIR)
-        scales = x.new_empty((*x.shape[:-1], pairs, _SCALES_PER_PAIR), dtype=torch.uint8)
+        packed = x.new_empty((*x.shape[:-1], width // MXFP4_VALUES_PER_BYTE), dtype=torch.uint8)
+        pairs = width // (MX_GROUP_SIZE * MX_SCALE_PACK_SIZE)
+        scales = x.new_empty((*x.shape[:-1], pairs, MX_SCALE_PACK_SIZE), dtype=torch.uint8)
         return packed, scales
     return torch_npu.npu_dynamic_mx_quant(
         x.contiguous(),
         dst_type=torch_npu.float4_e2m1fn_x2,
-        block_size=_MX_BLOCK_SIZE,
+        block_size=MX_GROUP_SIZE,
         scale_alg=DynamicMXQuantScaleAlg.FP4_CEIL,
-        dst_type_max=_QWEN_FP4_MAX,
+        dst_type_max=_QWEN_MXFP4_SCALE_THRESHOLD,
         round_mode="round",
     )

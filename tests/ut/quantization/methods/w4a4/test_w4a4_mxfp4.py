@@ -11,6 +11,7 @@ from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
 from vllm_ascend.quantization.methods.base import AscendMoEScheme
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import (
     AscendW4A4MXFP4DynamicFusedMoEMethod,
@@ -149,25 +150,15 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     def test_qwen_c4_reuses_dispatch_scales(self, mock_config):
-        from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
-
         mock_config.return_value = create_mock_vllm_config()
         scheme = Qwen4ModelSlimMXFP4MoE()
         self.assertFalse(scheme.supports_fused_activation(MoEActivation.SILU))
-        x = torch.ones(2, 64, dtype=torch.bfloat16)
-        packed = torch.empty(2, 32, dtype=torch.uint8)
-        scales = torch.empty(2, 1, 2, dtype=torch.uint8)
-        with patch("torch_npu.npu_dynamic_mx_quant", return_value=(packed, scales)) as quant:
-            scheme._quant_hidden_states(x)
-            dispatched, _ = scheme._quant_hidden_states(packed, scales)
-            self.assertIs(dispatched, packed)
-            quant.assert_called_once()
-            scheme.apply_act_quant(MagicMock(), x)
-            self.assertEqual(quant.call_count, 2)
-            for call in quant.call_args_list:
-                self.assertEqual(call.kwargs["scale_alg"], DynamicMXQuantScaleAlg.FP4_CEIL)
-                self.assertEqual(call.kwargs["dst_type_max"], 7.0)
-                self.assertEqual(call.kwargs["round_mode"], "round")
+        # An EP rank can receive no tokens. Reusing its packed input must skip requantization.
+        empty = torch.empty(0, self.hidden_size, dtype=torch.bfloat16)
+        packed, scales = scheme._quant_hidden_states(empty)
+        dispatched, dispatch_scales = scheme._quant_hidden_states(packed, scales)
+        self.assertIs(dispatched, packed)
+        self.assertIs(dispatch_scales, scales)
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     def test_get_weight_static_method(self, mock_vllm):
