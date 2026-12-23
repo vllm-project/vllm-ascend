@@ -19,7 +19,7 @@ test_cases:
       - "--safetensors-load-strategy"
       - "lazy"
       - "--max-model-len"
-      - "134096"  # Reserve 4096 tokens for the formatted AIME prompt.
+      - "134096"
       - "--max-num-batched-tokens"
       - "4096"
       - "--max-num-seqs"
