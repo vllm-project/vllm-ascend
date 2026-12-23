@@ -16,7 +16,12 @@ from vllm.models.mistral.mistral5.nvidia.gdp import (  # type: ignore[import-not
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
-from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    export_gdn_checkpoint,
+    initialize_gdn_checkpoints,
+)
+from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule, chunk_gated_delta_rule_checkpoint
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
@@ -26,6 +31,17 @@ from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_
 
 class NanoGDP(MistralGDPAttention):
     _conv_filter_t: torch.Tensor | None = None
+    # The arch22 chunk_fwd_o_vllm scheduler uses V // 128 tiles, so V=64
+    # schedules no work. The prefill pads its 64-wide values and states up to
+    # this; the extra value channels evolve independently and stay zero, and
+    # the cache and its checkpoints keep only the real rows.
+    prefill_state_v_dim = 128
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Upstream exports prefill checkpoints from cuDNN only. The Triton
+        # recurrence snapshots the same chunk starts, so enable them here.
+        initialize_gdn_checkpoints(self)
 
     def get_attn_backend(self):
         return NanoGDPBackend
@@ -42,13 +58,6 @@ class NanoGDP(MistralGDPAttention):
         return create_conv_temporal_state_spec(
             spec, {"q": self.q_dim // self.tp_size, "k": self.k_dim // self.tp_size, "v": self.v_dim // self.tp_size}
         )
-
-    def get_cache_checkpoint_alignment(self):
-        # Prefill stores the recurrent state only at the end of its chunk, so
-        # the scheduler has to keep splitting prefills on the mamba block
-        # boundaries the cached states belong to. Advertising an alignment
-        # here would stop it, and nothing would write the skipped boundaries.
-        return None
 
     def _conv_filter(self):
         """The filter as [inputs, dim], the layout both convolution kernels read.
@@ -77,26 +86,54 @@ class NanoGDP(MistralGDPAttention):
             head_num=0,
         )
 
-    def _prefill(self, q, k, v, decay, beta, initial_state, step_offsets, step_chunks):
+    def _prefill(
+        self,
+        q,
+        k,
+        v,
+        decay,
+        beta,
+        initial_state,
+        step_offsets,
+        step_chunks,
+        snapshots=None,
+        checkpoint_offsets=None,
+    ):
+        """Run the expanded recurrence, snapshotting each checkpoint's chunk start."""
         q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
-        # The arch22 chunk_fwd_o_vllm scheduler uses V // 128 tiles, so V=64 schedules no work.
-        # Extra value channels evolve independently. Keep cache storage at V=64.
         value_dim = v.size(-1)
-        if value_dim == 64 and k.size(-1) == 128:
-            v = torch.nn.functional.pad(v, (0, 64))
-            initial_state = torch.nn.functional.pad(initial_state, (0, 0, 0, 64))
-        output, state = chunk_gated_delta_rule(
-            q=q,
-            k=k,
-            v=v,
-            g=decay,
-            beta=beta,
-            initial_state=initial_state.transpose(-1, -2).contiguous(),
-            output_final_state=True,
-            cu_seqlens=step_offsets,
-            prebuilt_meta=step_chunks,
-            use_qk_l2norm_in_kernel=True,
-        )
+        if value_dim < self.prefill_state_v_dim:
+            padding = self.prefill_state_v_dim - value_dim
+            v = torch.nn.functional.pad(v, (0, padding))
+            initial_state = torch.nn.functional.pad(initial_state, (0, 0, 0, padding))
+        initial_state = initial_state.transpose(-1, -2).contiguous()
+        if snapshots is None:
+            output, state = chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=decay,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=step_offsets,
+                prebuilt_meta=step_chunks,
+                use_qk_l2norm_in_kernel=True,
+            )
+        else:
+            output, state = chunk_gated_delta_rule_checkpoint(
+                q,
+                k,
+                v,
+                decay,
+                beta,
+                initial_state,
+                step_offsets,
+                step_chunks,
+                snapshots,
+                checkpoint_offsets,
+                checkpoint_state_dtype=self.kv_cache[1].dtype,
+            )
         output = output[0, self.num_householder - 1 :: self.num_householder, :, :value_dim]
         return output, state[..., :value_dim].transpose(-1, -2)
 
@@ -139,6 +176,8 @@ class NanoGDP(MistralGDPAttention):
         return output
 
     def forward(self, positions, hidden_states, *, qkv_gate_input=None):
+        if getattr(self, "_ascend_internal_checkpoint_enabled", False):
+            ensure_gdn_checkpoint_workspace(self, hidden_states)
         metadata = self._metadata()
         if metadata is None:
             if get_forward_context().attn_metadata is not None:
@@ -157,8 +196,10 @@ class NanoGDP(MistralGDPAttention):
             qkv_gate_input = qkv_gate_input[:num_tokens]
         mixed, gate, decay, beta = self._project(hidden_states[:num_tokens], qkv_gate_input)
 
-        # Both convolution kernels take the token history as [blocks, inputs, dim].
-        conv_cache = self._conv_state_and_weight()[0].transpose(1, 2)
+        # The convolution pages hold [blocks, channels, inputs]; both kernels
+        # read them transposed, and the checkpoint exporter as they are.
+        conv_pages = self._conv_state_and_weight()[0]
+        conv_cache = conv_pages.transpose(1, 2)
         state_cache = self.kv_cache[1]
         output = mixed.new_empty(num_tokens, self.local_v_heads, self.head_v_dim)
         if num_decodes:
@@ -184,16 +225,35 @@ class NanoGDP(MistralGDPAttention):
             # previous request, so a prompt without prior state ignores both caches.
             rows = slice(num_decodes, None)
             prefill = metadata.non_spec_prefill_metadata
-            prefill_slots = slots[num_decodes:]
+            # Not a slice of the decode slots: a checkpoint build drops the
+            # padding rows from every per-request prefill tensor.
+            prefill_slots = metadata.prefill_state_indices
             has_state = metadata.prefill_has_initial_state
             filtered = self._prefill_conv(
                 mixed[rows], conv_cache, metadata.prefill_query_start_loc, prefill_slots, has_state
             )
             q, k, v = self._split_qkv(filtered)
             state = gather_ssm_states(state_cache, prefill_slots, has_state)
+            # A checkpoint stores the state and history of a block boundary the
+            # prefill runs past, so the scheduler need not split the prompt there.
+            checkpoint = metadata.checkpoint if self._exports_checkpoints else None
+            snapshots = None if checkpoint is None else self._ascend_checkpoint_workspace[: state.size(0)]
             output[rows], state = self._prefill(
-                q, k, v, decay[rows], beta[rows], state, prefill.step_offsets, prefill.step_chunks
+                q,
+                k,
+                v,
+                decay[rows],
+                beta[rows],
+                state,
+                prefill.step_offsets,
+                prefill.step_chunks,
+                snapshots,
+                prefill.step_checkpoint_offsets,
             )
+            if checkpoint is not None:
+                export_gdn_checkpoint(
+                    self, checkpoint, mixed[rows], conv_pages, metadata.prefill_query_start_loc, snapshots
+                )
             scatter_ssm_states_(state_cache, prefill_slots, state.contiguous())
         output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
         padding = hidden_states.size(0) - num_tokens

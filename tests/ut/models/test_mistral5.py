@@ -62,6 +62,32 @@ class TestMistral5Nano(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
                 Mistral5NanoConfig.verify_and_update_config(config)
 
+    def _gdp_layer_stub(self, cache_config):
+        """A built GDP layer as the checkpoint helpers read it."""
+        layer = torch.nn.Module()
+        layer.vllm_config = SimpleNamespace(
+            cache_config=cache_config,
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=2048, max_num_seqs=4),
+            compilation_config=SimpleNamespace(static_forward_context={}),
+            kv_transfer_config=None,
+        )
+        layer.head_k_dim, layer.head_v_dim = 128, 64
+        layer.prefill_state_v_dim = 128
+        layer.num_v_heads, layer.tp_size = 24, 4
+        layer.conv_kernel_size = 4
+        layer._checkpoint_alignment = None
+        return layer
+
+    def _initialize_checkpoints(self, layer, enabled):
+        from vllm_ascend.ops import gdn_checkpoint
+
+        flag = SimpleNamespace(gdn_internal_prefill_checkpoints=enabled)
+        with patch.object(gdn_checkpoint, "get_ascend_config", lambda: flag):
+            gdn_checkpoint.initialize_gdn_checkpoints(layer)
+        return gdn_checkpoint
+
     def test_prefix_caching_leaves_prefill_splits_to_the_scheduler(self):
         attention = self._import_nano("attention")
         config = SimpleNamespace(
@@ -73,15 +99,47 @@ class TestMistral5Nano(unittest.TestCase):
         )
         Mistral5NanoConfig.verify_and_update_config(config)
         self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
-        # Prefill stores the recurrent state only at the end of its chunk, and
-        # every chunk length is exact, so Nano asks the scheduler for no chunk
-        # alignment and advertises no in-prefill checkpoint. Advertising one
-        # would stop the mamba block-aligned splits the cached states need.
-        self.assertIsNone(attention.NanoGDP.get_cache_checkpoint_alignment(SimpleNamespace()))
+        # Every prefill chunk length is exact, so Nano asks for no chunk
+        # alignment. Without the opt-in flag it takes no internal checkpoint
+        # either: a prefill then stores its state only at the end of its chunk,
+        # and the scheduler has to keep splitting prompts on block boundaries.
         self.assertEqual(attention.NanoGDP.get_prefill_chunk_alignment(SimpleNamespace()), 1)
+        layer = self._gdp_layer_stub(config.cache_config)
+        self._initialize_checkpoints(layer, enabled=False)
+        self.assertIsNone(attention.NanoGDP.get_cache_checkpoint_alignment(layer))
+        self.assertFalse(getattr(layer, "_ascend_internal_checkpoint_enabled", False))
         config.speculative_config = SimpleNamespace()
         with self.assertRaisesRegex(ValueError, "speculative"):
             Mistral5NanoConfig.verify_and_update_config(config)
+
+    def test_gdp_checkpoints_snapshot_padded_values_and_store_cache_rows(self):
+        attention = self._import_nano("attention")
+        layer = self._gdp_layer_stub(CacheConfig(enable_prefix_caching=True))
+        gdn_checkpoint = self._initialize_checkpoints(layer, enabled=True)
+        # 64-wide value heads export; a 64-token grid is whole 64-step chunks.
+        self.assertEqual(attention.NanoGDP.get_cache_checkpoint_alignment(layer), 64)
+        self.assertTrue(layer._ascend_internal_checkpoint_enabled)
+
+        layer._exports_checkpoints = True
+        gdn_checkpoint.ensure_gdn_checkpoint_workspace(layer, torch.zeros(1))
+        # The Triton store writes the value dimension in two 64-wide halves.
+        self.assertEqual(tuple(layer._ascend_checkpoint_workspace.shape), (4, 6, 128, 128))
+
+        snapshots = layer._ascend_checkpoint_workspace[:2]
+        snapshots[:, :, :64] = 1.0
+        snapshots[:, :, 64:] = 7.0
+        layer.kv_cache = [None, torch.zeros(3, 6, 64, 128)]
+        stored = {}
+        layer._checkpoint_exporter = SimpleNamespace(export=lambda checkpoint, **kwargs: stored.update(kwargs))
+        gdn_checkpoint.export_gdn_checkpoint(
+            layer, object(), torch.zeros(5, 8), torch.zeros(3, 8, 3), torch.tensor([0, 5]), snapshots
+        )
+        rows = stored["recurrent_checkpoint"]
+        # Each row must be the contiguous block of one cache page, with the
+        # padded value channels left behind.
+        self.assertEqual(rows[0].numel(), layer.kv_cache[1][0].numel())
+        self.assertTrue(rows.is_contiguous())
+        torch.testing.assert_close(rows, torch.ones_like(rows))
 
     def test_prefill_chunks_follow_householder_steps_per_request(self):
         builder = object.__new__(NanoGDPMetadataBuilder)
@@ -97,6 +155,7 @@ class TestMistral5Nano(unittest.TestCase):
             prefill_query_start_loc=torch.tensor(starts),
             has_initial_state=None,
             non_spec_prefill_metadata=None,
+            checkpoint=None,
         )
         builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.arange(4))
         prefill = meta.non_spec_prefill_metadata
@@ -104,10 +163,19 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertEqual(prefill.step_offsets.tolist(), [0, 30, 60, 126])
         self.assertEqual(prefill.step_chunks.cu_seqlens_host, (0, 30, 60, 126))
         self.assertEqual(prefill.step_chunks.chunk_indices_chunk64.tolist(), [[0, 0], [1, 0], [2, 0], [2, 1]])
+        self.assertIsNone(prefill.step_checkpoint_offsets)
+
+        # The planner's token offsets become whole 64-step kernel chunks.
+        meta.non_spec_prefill_metadata = None
+        meta.checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([0, 0, 64], dtype=torch.int32))
+        builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.arange(4))
+        step_checkpoints = meta.non_spec_prefill_metadata.step_checkpoint_offsets.tolist()
+        self.assertEqual(step_checkpoints, [0, 0, 192])
+        self.assertEqual([offset % 64 for offset in step_checkpoints], [0, 0, 0])
 
     def test_gdp_prefill_pads_kernel_values_only(self):
         attention = self._import_nano("attention")
-        layer = SimpleNamespace(num_householder=3)
+        layer = SimpleNamespace(num_householder=3, prefill_state_v_dim=128)
         q = torch.randn(2, 1, 128)
         k = torch.randn(2, 1, 3, 128)
         v = torch.randn(2, 1, 3, 64)
@@ -195,11 +263,14 @@ class TestMistral5Nano(unittest.TestCase):
             num_householder=3,
             local_v_heads=1,
             head_v_dim=1,
+            # Narrow synthetic heads, with the kernels patched out: no padding.
+            prefill_state_v_dim=1,
             kv_cache=(conv, state),
             _project=lambda x, qkv_gate_input=None: (x, None, -x[:, :1].abs(), x[:, None, :3].sigmoid()),
             _split_qkv=split,
             conv1d=SimpleNamespace(weight=weight),
             _conv_filter_t=None,
+            _exports_checkpoints=False,
             _conv_state_and_weight=lambda: (conv, weight),
             o_norm=lambda x, _: x,
             o_proj=lambda x: (x, None),
@@ -221,11 +292,15 @@ class TestMistral5Nano(unittest.TestCase):
                 num_decode_tokens=decodes,
                 num_prefills=len(spans) - decodes,
                 num_actual_tokens=starts[-1],
-                non_spec_prefill_metadata=SimpleNamespace(step_offsets=3 * prefill_starts, step_chunks=None),
+                non_spec_prefill_metadata=SimpleNamespace(
+                    step_offsets=3 * prefill_starts, step_chunks=None, step_checkpoint_offsets=None
+                ),
                 non_spec_query_start_loc=starts,
                 non_spec_state_indices_tensor=torch.tensor([slot for *_, slot in spans]),
                 prefill_query_start_loc=prefill_starts,
+                prefill_state_indices=torch.tensor([slot for *_, slot in spans[decodes:]]),
                 prefill_has_initial_state=torch.tensor([start > 0 for start, _, _ in spans[decodes:]]),
+                checkpoint=None,
             )
             layer._metadata = lambda: meta
             positions = torch.cat([torch.arange(start, end) for start, end, _ in spans])
