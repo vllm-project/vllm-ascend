@@ -281,12 +281,181 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     @lru_cache(maxsize=1)
-    def _load_cann_partial_rotary_op():
+    def _load_cann_transformer_op(op_name: str):
         try:
             import_module("cann_ops_transformer")
         except ImportError:
             return None
-        return getattr(torch.ops.cann_ops_transformer, "inplace_partial_rotary_mul", None)
+        return getattr(torch.ops.cann_ops_transformer, op_name, None)
+
+    @staticmethod
+    def mhc_pre(
+        x: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        hc_mult: int,
+        sinkhorn_iters: int,
+        norm_eps: float,
+        hc_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dispatch mHC pre-layer Sinkhorn to CANN delivered op or in-tree custom op."""
+        if get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
+            op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_pre_sinkhorn")
+            if op is None:
+                raise RuntimeError("cann_ops_transformer.mhc_pre_sinkhorn is required when MHC_DELIVERED is enabled.")
+            # CANN mhc_pre_sinkhorn schema (aligned with #24409):
+            #   (x, phi, alpha, bias, hcMult, numIters, hcEps, normEps, outFlag, pre_mix)
+            # Note: hcEps precedes normEps (reversed vs in-tree npu_hc_pre_v2),
+            # outFlag=False returns 8 tensors whose first 3 are (hin, h_post, h_res),
+            # and h_res has flattened trailing dim (hc_mult * hc_mult).
+            hin, h_post, h_res = op(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                hc_mult,
+                sinkhorn_iters,
+                hc_eps,
+                norm_eps,
+                False,
+                None,
+            )[:3]
+            return hin, h_post, h_res.unflatten(-1, (hc_mult, hc_mult))
+        return torch.ops._C_ascend.npu_hc_pre_v2(x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps)
+
+    @staticmethod
+    def mhc_post(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        """Dispatch mHC post-layer residual update to CANN delivered op or in-tree custom op."""
+        if get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
+            op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_post")
+            if op is None:
+                raise RuntimeError("cann_ops_transformer.mhc_post is required when MHC_DELIVERED is enabled.")
+            # CANN mhc_post schema (aligned with #24409): (x=residual, h_res=comb, h_out=x, h_post=post).
+            return op(residual, comb, x, post)
+        y = torch.ops._C_ascend.npu_hc_post(
+            x.unsqueeze(dim=0),
+            residual.unsqueeze(dim=0),
+            post.unsqueeze(dim=0),
+            comb.unsqueeze(dim=0),
+        )
+        return y.squeeze(dim=0)
+
+    @staticmethod
+    def dsa_compressor(
+        hidden_states: torch.Tensor,
+        wkv_weight: torch.Tensor,
+        wgate_weight: torch.Tensor,
+        state_cache: torch.Tensor,
+        ape: torch.Tensor,
+        norm_weight: torch.Tensor,
+        rope_sin: torch.Tensor,
+        rope_cos: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        *,
+        state_block_table: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        start_pos: torch.Tensor,
+        rope_head_dim: int,
+        compress_ratio: int,
+        coff: int,
+        norm_eps: float,
+        storage_block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dispatch DeepSeek-V4 compressor to CANN delivered op or in-tree custom op."""
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            op = BaseDeviceAdaptor._load_cann_transformer_op("compressor")
+            if op is None:
+                raise RuntimeError("cann_ops_transformer.compressor is required when COMPRESSOR_DELIVERED is enabled.")
+            compressed_kv = op(
+                hidden_states,
+                wkv_weight,
+                wgate_weight,
+                state_cache,
+                ape,
+                compress_ratio,
+                state_block_table=state_block_table,
+                cu_seqlens=cu_seqlens,
+                seqused=None,
+                start_pos=start_pos,
+                coff=coff,
+                cache_mode=1,
+            )
+            if compressed_kv.numel() > 0:
+                if norm_weight.dtype != torch.float32 and norm_weight.dtype != compressed_kv.dtype:
+                    norm_weight = norm_weight.to(compressed_kv.dtype)
+                compressed_kv, _ = torch_npu.npu_rms_norm(compressed_kv, norm_weight, norm_eps)
+                if rope_head_dim > 0:
+                    rows = compressed_kv.shape[0]
+                    head_dim = compressed_kv.shape[-1]
+                    BaseDeviceAdaptor.apply_partial_rotary_inplace(
+                        compressed_kv,
+                        rope_cos.reshape(rows, 1, 1, rope_head_dim),
+                        rope_sin.reshape(rows, 1, 1, rope_head_dim),
+                        start=head_dim - rope_head_dim,
+                        end=head_dim,
+                    )
+            # Block 0 is reserved as the null/padding block in vLLM Ascend KV cache
+            # (valid allocations start at block 1). Mask dummy decode positions
+            # targeting block 0 to -1 across the entire slot row (1D or 2D [block, offset]).
+            if slot_mapping.ndim == 1:
+                if storage_block_size > 0:
+                    in_null_block = (slot_mapping >= 0) & (slot_mapping < storage_block_size)
+                    slot_mapping = slot_mapping.masked_fill(in_null_block, -1)
+            else:
+                slot_mapping = torch.where(slot_mapping[:, :1] == 0, -1, slot_mapping)
+            return compressed_kv, slot_mapping
+
+        compressed_kv = torch.ops._C_ascend.compressor(
+            hidden_states,
+            wkv_weight,
+            wgate_weight,
+            state_cache,
+            ape,
+            norm_weight,
+            rope_sin,
+            rope_cos,
+            state_block_table=state_block_table,
+            cu_seqlens=cu_seqlens,
+            seqused=None,
+            start_pos=start_pos,
+            rope_head_dim=rope_head_dim,
+            cmp_ratio=compress_ratio,
+            coff=coff,
+            norm_eps=norm_eps,
+            rotary_mode=2,
+            cache_mode=1,
+        )
+        return compressed_kv, slot_mapping
+
+    @staticmethod
+    def moe_gating_top_k_hash(
+        *,
+        bias_vl: torch.Tensor | None,
+        image_sentinel_lo: int,
+        image_sentinel_count: int,
+        expert_replica_routing_table: torch.Tensor | None,
+        **hash_kwargs,
+    ):
+        """Dispatch DeepSeek-V4 hash gating to PTA (text-only) or in-tree custom op."""
+        if (
+            get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
+            and bias_vl is None
+            and expert_replica_routing_table is None
+        ):
+            return torch_npu.npu_moe_gating_top_k(**hash_kwargs)
+        return torch.ops._C_ascend.moe_gating_top_k_hash(
+            **hash_kwargs,
+            bias_vl=bias_vl,
+            image_sentinel_lo=image_sentinel_lo,
+            image_sentinel_count=image_sentinel_count,
+            expert_replica_routing_table=expert_replica_routing_table,
+        )
 
     @staticmethod
     def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
@@ -300,7 +469,7 @@ class BaseDeviceAdaptor:
             sin = -sin if inverse else sin
             same_dtype = work.dtype == cos.dtype == sin.dtype
             if same_dtype and work.is_contiguous() and cos.is_contiguous() and sin.is_contiguous():
-                op = BaseDeviceAdaptor._load_cann_partial_rotary_op()
+                op = BaseDeviceAdaptor._load_cann_transformer_op("inplace_partial_rotary_mul")
                 if op is not None:
                     op(work, cos, sin, rotary_mode="interleave", partial_slice=[start, end])
                     return x
