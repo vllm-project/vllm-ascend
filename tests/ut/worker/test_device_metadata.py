@@ -436,6 +436,25 @@ def prepare(state, builder, full=False, fail=False):
     assert not builder.enabled
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_static_kernel_metadata_waits_do_not_cross_capture(executor_env, full):
+    _, calls, _ = executor_env
+    owner = device_metadata.TargetDeviceMetadata()
+    prepare(owner, Builder(), full=full)
+    owner.wait_for_pending_metadata()
+
+    def model_waits():
+        return sum(stream == "model" and op == "wait" for stream, op, _ in calls)
+
+    assert model_waits() == (0 if full else 1)
+    owner.begin_forward()
+    owner.executor.wait(DeviceMetadataStage.ATTENTION, 1)
+    assert owner.executor.submission_in_flight
+    owner.finish()
+    assert model_waits() == 1
+    assert not owner.executor.submission_in_flight
+
+
 def test_eager_lifecycle(state):
     with execution(state):
         prepare(state, Builder())
