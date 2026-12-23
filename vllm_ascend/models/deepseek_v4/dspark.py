@@ -35,6 +35,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
@@ -555,6 +556,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                         quant_config=self.model.vllm_config.quant_config,
                         prefix=maybe_prefix(self._vocab_prefix, "model.embed_tokens"),
                     )
+                    record_metadata_for_reloading(self.model.embed_tokens)
             self.has_own_embed_tokens = True
             return
 
@@ -565,6 +567,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
                     self.config.hidden_size,
                     prefix=maybe_prefix(self._vocab_prefix, "lm_head"),
                 )
+                record_metadata_for_reloading(self.lm_head)
         self.has_own_lm_head = True
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
