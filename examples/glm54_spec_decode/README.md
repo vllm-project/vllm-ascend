@@ -50,8 +50,7 @@ PP=PCP=DCP=1 and sufficient HBM. HiSparse and KV transfer are excluded.
 The example uses text prompts and compares greedy outputs, without testing multimodal generation.
 
 The target has 64 query heads. For the original BF16 DFlash2 weights (96 query
-heads, 12 KV heads, head dimension 64), the loader now repeats whole K and V heads
-before the normal TP weight loader slices them. The checkpoint stays unchanged.
+heads, 12 KV heads, head dimension 64), the upstream DFlash loader selects the K and V rows needed by each TP rank. The checkpoint stays unchanged.
 The five attention layers each use three local KV heads on TP8 and TP16. Each
 layer requires 768 bytes per cached token per rank for unpadded BF16 K and V.
 The sliding window is 2,048 tokens. Cache allocation also depends on block size
@@ -62,8 +61,9 @@ and retention policy.
 | 8 | 12 | 24 | 2 |
 | 16 | 6 | 48 | 4 |
 
-Use the original draft with either TP degree. The host loader materializes
-the repeated projections before partitioning. To prepare them once offline,
+Use the original draft with either TP degree. On the pinned image without upstream `DFlashKVLayout`, the compatibility loader
+materializes repeated projections before partitioning. On newer builds the adapter
+passes the original configuration and weights through unchanged. To prepare them once offline,
 `prepare_dflash2.py` remains available for single-file checkpoints with
 separate BF16 K/V projections. Already expanded heads bypass runtime expansion.
 

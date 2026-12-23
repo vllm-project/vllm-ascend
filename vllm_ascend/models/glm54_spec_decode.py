@@ -17,6 +17,15 @@ except ModuleNotFoundError as exc:
     validate_glm_loop_draft = None
 
 
+try:
+    from vllm.v1.worker.gpu.spec_decode.dflash.kv_sharding import DFlashKVLayout
+except ModuleNotFoundError as exc:
+    # Old images predate rank-local DFlash projection loading.
+    if not exc.name or not ("vllm.v1.worker.gpu.spec_decode.dflash.kv_sharding.").startswith(exc.name + "."):
+        raise
+    DFlashKVLayout = None
+
+
 def _validate_image_draft(method, draft, end, width, *, glm_mla=False):
     # The experimental image predates upstream GLM Loop registration.
     expected = {"dflash": "DFlash2DraftModel", "dspark": "Qwen3DSparkModel"}.get(method)
@@ -63,7 +72,9 @@ def _kv_copies(draft, tp):
 
 
 def shard_dflash2_config(config, tp):
-    """Give the draft constructor its physical head count without changing the checkpoint config."""
+    """Only expand on old vLLM builds. New DFlash attention selects its own local rows."""
+    if DFlashKVLayout is not None:
+        return config, 1
     spec = config.speculative_config
     draft = spec.draft_model_config.hf_config
     copies = _kv_copies(draft, tp)
@@ -174,8 +185,14 @@ def validate_ascend_draft(vllm_config, layout):
         if draft.num_attention_heads % tp:
             raise ValueError(f"GLM MLA DSpark query heads must be divisible by TP={tp}")
         return
-    # The Qwen3 attention layer shards KV heads, or replicates whole heads.
-    # The 12-KV-head GLM draft cannot use the usual target-only TP8/16.
+    if DFlashKVLayout is not None and method == "dflash":
+        layout = DFlashKVLayout(draft.num_attention_heads, draft.num_key_value_heads, tp)
+        if layout.projection_heads != draft.num_key_value_heads and (
+            getattr(spec.draft_model_config, "quantization", None) or getattr(draft, "quantization_config", None)
+        ):
+            raise ValueError("Uneven DFlash KV partitioning requires unquantized draft projections")
+        return
+    # Older images only expand the known GLM-5.4 BF16 draft geometry.
     kv = draft.num_key_value_heads * (_kv_copies(draft, tp) if method == "dflash" else 1)
     if draft.num_attention_heads % tp or (kv % tp and tp % kv):
         raise ValueError(f"Draft head layout ({draft.num_attention_heads} Q, {kv} KV) is incompatible with TP={tp}")

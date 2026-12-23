@@ -8,6 +8,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from vllm_ascend.models import glm54_spec_decode as glm_spec
 from vllm_ascend.models.glm54_spec_decode import (
     ImageAuxCapture,
     check_dflash2_runtime,
@@ -78,7 +79,8 @@ def test_incompatible_draft(field, value, message):
 
 
 @pytest.mark.parametrize("tp", [8, 16])
-def test_incompatible_target_tp(tp):
+def test_incompatible_target_tp(tp, monkeypatch):
+    monkeypatch.setattr(glm_spec, "DFlashKVLayout", None)
     cfg = config()
     cfg.parallel_config.tensor_parallel_size = tp
     with pytest.raises(ValueError, match="12 KV"):
@@ -164,7 +166,8 @@ def test_glm_mla_dspark_invalid_config(field, value, message):
         validate_ascend_draft(cfg, LAYOUT)
 
 
-def test_draft_tp_is_independent_of_target():
+def test_draft_tp_is_independent_of_target(monkeypatch):
+    monkeypatch.setattr(glm_spec, "DFlashKVLayout", None)
     cfg = config()
     cfg.parallel_config.tensor_parallel_size = 16
     cfg.speculative_config.draft_tensor_parallel_size = 1
@@ -349,7 +352,8 @@ def test_acceptance_includes_bonus_and_sums_counters():
 
 
 @pytest.mark.parametrize(("tp", "copies"), [(8, 2), (16, 4)])
-def test_dflash2_load_time_sharding(tp, copies):
+def test_dflash2_load_time_sharding(tp, copies, monkeypatch):
+    monkeypatch.setattr(glm_spec, "DFlashKVLayout", None)
     cfg = config()
     cfg.parallel_config.tensor_parallel_size = tp
     model = cfg.speculative_config.draft_model_config
@@ -438,3 +442,25 @@ def test_block_acceptance_prefix():
     metrics[-1].values = [3, 1, 2, 0, 0, 0, 0]
     with pytest.raises(RuntimeError, match="prefix"):
         report(metrics, steps=7)
+
+
+@pytest.mark.parametrize("tp", [8, 16])
+def test_dflash2_native_loader_keeps_original_kv(tp, monkeypatch):
+    cfg = config()
+    cfg.parallel_config.tensor_parallel_size = tp
+    draft = cfg.speculative_config.draft_model_config
+    draft.hf_config.head_dim = 64
+    if glm_spec.DFlashKVLayout is None:
+        # Model an upgraded core while testing on the pinned release.
+        def layout(q, kv, degree):
+            assert (q, kv, degree) == (96, 12, tp)
+            return SimpleNamespace(projection_heads=3 * degree)
+
+        monkeypatch.setattr(glm_spec, "DFlashKVLayout", layout)
+    validate_ascend_draft(cfg, LAYOUT)
+    local, copies = shard_dflash2_config(cfg, tp)
+    assert local is cfg and copies == 1
+    assert draft.hf_config.num_key_value_heads == 12
+    draft.quantization = "fp8"
+    with pytest.raises(ValueError, match="unquantized"):
+        validate_ascend_draft(cfg, LAYOUT)
