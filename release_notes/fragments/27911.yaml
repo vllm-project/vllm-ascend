@@ -1,0 +1,12 @@
+pr: 27911
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup error when using fine-grained tensor parallelism for shared
+      experts with `enable_shared_expert_dp` set to `"false"` or `"0"`.
+  - category: bugfix
+    text: >-
+      Qwen3.5 dense models now enable sequence parallelism for
+      `enable_flashcomm1="yes"` or `"on"` under the same conditions as `true`.
+      Setting `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` also works when the configuration
+      contains `enable_flashcomm1="false"`.
