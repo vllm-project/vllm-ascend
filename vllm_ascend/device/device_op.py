@@ -264,15 +264,24 @@ class BaseDeviceAdaptor:
 
     @classmethod
     def init_dsv41_mhc(cls, layer, config, vllm_config, is_draft_layer):
-        from vllm_ascend.ascend_config import get_ascend_config
-
         layer.hc_post_pre_norm_op = None
+        # Use the split path on both sides of a disaggregated deployment.
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        if transfer is not None:
+            pd_roles = ("kv_producer", "kv_consumer")
+            if transfer.kv_role in pd_roles or transfer.kv_connector == "DecodeBenchConnector":
+                return
+            # MultiConnector can expose kv_both while a child handles P/D transfer.
+            if transfer.kv_connector == "MultiConnector" and any(
+                child.get("kv_role") in pd_roles for child in transfer.kv_connector_extra_config.get("connectors", [])
+            ):
+                return
+
         if (
             (not is_draft_layer or layer._supports_draft_hc_post_pre_norm)
             and config.hc_mult == cls._HC_POST_PRE_NORM_HC_MULT
             and config.hidden_size == cls._HC_POST_PRE_NORM_HIDDEN_SIZE
             and config.hc_sinkhorn_iters >= 1
-            and get_ascend_config().mega_mHC_A2A3
         ):
             layer.hc_post_pre_norm_op = cls.get_hc_post_pre_norm_op()
 

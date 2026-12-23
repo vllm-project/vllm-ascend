@@ -2,8 +2,8 @@ pr: 23403
 entries:
   - category: performance
     text: >-
-      Set `mega_mHC_A2A3` to `true` in `--additional-config` to enable
-      DeepSeek V4.1 Flash fusion on Ascend A2/A3. The operator fuses mHC Post,
+      DeepSeek V4.1 Flash on Ascend A2/A3 keeps the unfused path for
+      disaggregated prefill and decode. Colocated deployments fuse mHC Post,
       mHC Pre and RMSNorm at eligible Attention-to-FFN and FFN-to-Attention
       boundaries, including DSpark draft and target layers. The fused path
       produces an FP32 activation only when the MoE router uses it.
