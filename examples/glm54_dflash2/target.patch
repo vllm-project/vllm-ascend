@@ -99,7 +99,7 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 +)
  from vllm_ascend.core.kv_cache_interface import (
      AscendMLAAttentionSpec,
-@@ -59,4 +66,10 @@
+@@ -59,10 +66,18 @@
 
 
 +def _is_dense_draft(spec):
@@ -110,12 +110,25 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 +
  def glm54_cache_groups(config, specs):
      if config.scheduler_config.disable_hybrid_kv_cache_manager:
-@@ -71,5 +84,11 @@
+         raise ValueError("GLM-5.4 requires the hybrid KV cache manager")
+-    main = sorted(
+-        (name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)), key=extract_layer_index
+-    )
++    method = getattr(getattr(config, "speculative_config", None), "method", None)
++    mla = [name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)]
++    # Draft MLA has its own block table and cannot own target loop windows.
++    draft_mla = [name for name in mla if method == "dspark" and specs[name].is_draft]
++    main = sorted(set(mla).difference(draft_mla), key=extract_layer_index)
+     indexers = sorted(
+         (name for name, spec in specs.items() if isinstance(spec, AscendSFAIndexerCacheSpec)), key=extract_layer_index
+@@ -71,5 +86,13 @@
          (name for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)), key=extract_layer_index
      )
 -    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
 +    drafts = defaultdict(list)
-+    if getattr(getattr(config, "speculative_config", None), "method", None) in ("dflash", "dspark"):
++    if draft_mla:
++        drafts[AscendMLAAttentionSpec, None] = sorted(draft_mla, key=extract_layer_index)
++    if method in ("dflash", "dspark"):
 +        for name, spec in specs.items():
 +            if _is_dense_draft(spec):
 +                drafts[type(spec), getattr(spec, "sliding_window", None)].append(name)
@@ -123,21 +136,21 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 +    if not main or not window or len(main) + len(indexers) + len(window) + draft_count != len(specs):
          raise ValueError("Unexpected GLM-5.4 cache roles")
      if len({spec.block_size for spec in specs.values()}) != 1:
-@@ -87,4 +106,5 @@
+@@ -87,4 +110,5 @@
          windows[specs[name].sliding_window].append(name)
      names = [main + indexers, *(windows[size] for size in sorted(windows))]
 +    names.extend(drafts.values())
      groups = []
      for group_names in names:
-@@ -101,4 +121,7 @@
+@@ -101,4 +125,7 @@
          owner_counts = defaultdict(int)
          for name, spec in get_group_layer_layouts(group).items():
-+            if _is_dense_draft(spec):
++            if _is_dense_draft(spec) or (isinstance(spec, AscendMLAAttentionSpec) and spec.is_draft):
 +                slots[("draft", spec.page_size_bytes, name, 0)].append(name)
 +                continue
              role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
              source_index = getattr(spec, "source_layer_index", None)
-@@ -145,5 +168,9 @@
+@@ -145,5 +172,9 @@
          name = tensor.layers[0]
          spec = specs[name]
 -        if getattr(spec, "uses_packed_sfa_main_cache", False):

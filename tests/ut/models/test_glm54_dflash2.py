@@ -93,6 +93,53 @@ def test_dspark_layer_ids(key):
         validate_ascend_draft(cfg, LAYOUT)
 
 
+def mla_config():
+    cfg = config()
+    cfg.speculative_config.method = "dspark"
+    cfg.parallel_config.tensor_parallel_size = 16
+    cfg.speculative_config.draft_model_config.hf_config = SimpleNamespace(
+        architectures=["Glm5DSparkForCausalLM"],
+        hidden_size=2048,
+        target_hidden_size=6144,
+        num_hidden_layers=2,
+        num_attention_heads=32,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        dspark_target_layer_ids=[0, 25, 53, 81, 105],
+    )
+    return cfg
+
+
+def test_glm_mla_dspark_without_gqa_heads():
+    cfg = mla_config()
+    validate_ascend_draft(cfg, LAYOUT)
+    cfg.speculative_config.method = "dflash"
+    with pytest.raises(ValueError, match="matching draft"):
+        validate_ascend_draft(cfg, LAYOUT)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("num_attention_heads", 24, "TP=16"),
+        ("num_hidden_layers", 0, "num_hidden_layers"),
+        ("kv_lora_rank", None, "kv_lora_rank"),
+        ("qk_rope_head_dim", False, "qk_rope_head_dim"),
+        ("target_hidden_size", 4096, "width"),
+        ("dspark_target_layer_ids", [81, 106], "boundaries"),
+        ("eagle_aux_hidden_state_layer_ids", [1, 26, 54, 83, 106], "disagree"),
+    ],
+)
+def test_glm_mla_dspark_invalid_config(field, value, message):
+    cfg = mla_config()
+    setattr(cfg.speculative_config.draft_model_config.hf_config, field, value)
+    with pytest.raises(ValueError, match=message):
+        validate_ascend_draft(cfg, LAYOUT)
+
+
 def test_local_eager_only():
     cfg = config()
     cfg.kv_transfer_config = object()

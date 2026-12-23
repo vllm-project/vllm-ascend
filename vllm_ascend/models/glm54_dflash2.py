@@ -15,11 +15,13 @@ except ModuleNotFoundError as exc:
     validate_glm_loop_draft = None
 
 
-def _validate_image_draft(method, draft, end, width):
+def _validate_image_draft(method, draft, end, width, *, glm_mla=False):
     # The experimental image predates upstream GLM Loop registration.
     expected = {"dflash": "DFlash2DraftModel", "dspark": "Qwen3DSparkModel"}.get(method)
+    if glm_mla:
+        expected = "Glm5DSparkForCausalLM"
     if not expected or expected not in (getattr(draft, "architectures", None) or ()):
-        raise ValueError("GLM-5.4 requires a matching draft for DFlash2 or Qwen3 DSpark")
+        raise ValueError("GLM-5.4 requires a matching draft for DFlash2 or DSpark")
     if (getattr(draft, "target_hidden_size", None) or draft.hidden_size) != width:
         raise ValueError("GLM-5.4 draft target width mismatch")
     ids = tuple(getattr(draft, "eagle_aux_hidden_state_layer_ids", None) or ())
@@ -49,8 +51,11 @@ def validate_ascend_draft(vllm_config, layout):
     draft = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
     parallel = vllm_config.parallel_config
     width = vllm_config.model_config.hf_text_config.hidden_size
-    if validate_glm_loop_draft is None:
-        _validate_image_draft(method, draft, layout.effective_layers, width)
+    # The image restores the GLM MLA architecture after Speculators conversion.
+    # Upstream only recognizes the Qwen3 DSpark backbone.
+    glm_mla = method == "dspark" and (getattr(draft, "architectures", None) or [])[:1] == ["Glm5DSparkForCausalLM"]
+    if validate_glm_loop_draft is None or glm_mla:
+        _validate_image_draft(method, draft, layout.effective_layers, width, glm_mla=glm_mla)
     else:
         validate_glm_loop_draft(
             method,
@@ -73,9 +78,26 @@ def validate_ascend_draft(vllm_config, layout):
         or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
     ):
         raise ValueError("GLM-5.4 draft decoding requires a local cache without HiSparse")
+    tp = parallel.tensor_parallel_size
+    if glm_mla:
+        # MLA shards query heads and caches a shared latent vector plus RoPE.
+        for field in (
+            "num_hidden_layers",
+            "num_attention_heads",
+            "q_lora_rank",
+            "kv_lora_rank",
+            "qk_nope_head_dim",
+            "qk_rope_head_dim",
+            "v_head_dim",
+        ):
+            value = getattr(draft, field, None)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"GLM MLA DSpark requires positive {field}")
+        if draft.num_attention_heads % tp:
+            raise ValueError(f"GLM MLA DSpark query heads must be divisible by TP={tp}")
+        return
     # The Qwen3 attention layer shards KV heads, or replicates whole heads.
     # The 12-KV-head GLM draft cannot use the usual target-only TP8/16.
-    tp = parallel.tensor_parallel_size
     kv = draft.num_key_value_heads
     if draft.num_attention_heads % tp or (kv % tp and tp % kv):
         raise ValueError(f"Draft head layout ({draft.num_attention_heads} Q, {kv} KV) is incompatible with TP={tp}")

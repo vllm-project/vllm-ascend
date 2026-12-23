@@ -25,7 +25,7 @@ git apply /pr/examples/glm54_dflash2/target.patch
 The model still uses its original target, indexers, loop windows, quantization and gates.
 DFlash2 requests coda boundaries 82, 88, 94, 100 and 106. The first is the committed second
 cycle output. The last is the residual before the final RMSNorm. The draft owns separate
-dense K/V pages. Plain decoding and MTP retain the original forward path.
+dense K/V pages or MLA latent and RoPE pages. Plain decoding and MTP retain the original forward path.
 
 The plugin uses the shared GLM Loop draft validator when installed. The
 image's pinned vLLM lacks that module, so a local validator supports the
@@ -59,9 +59,21 @@ and checks for nonzero draft and accepted token counts and exact greedy token eq
 This is a smoke test. Verify the baseline independently against a reference model before
 interpreting parity as evidence of model accuracy.
 
-## Qwen3 DSpark
+## DSpark
 
-Supply a separate `Qwen3DSparkModel` trained for the same GLM-5.4 verifier.
+Supply a separate checkpoint trained for the same GLM-5.4 verifier. The image
+supports two draft backbones. `Qwen3DSparkModel` uses dense K/V heads.
+`Glm5DSparkForCausalLM` uses the image's GLM MLA model and DSpark context
+writer. It needs positive Q/KV LoRA ranks and head dimensions, and its query
+head count must divide evenly across TP ranks. Its cache group is independent
+of the target's MLA and loop windows. The image-specific validator handles
+this architecture even when the shared Qwen3 validator is installed.
+
+```bash
+python /pr/examples/offline_glm_loop_dflash2.py --method dspark \
+    --target "$TARGET" --draft "$DSPARK_DRAFT" --tp "$TP" --tokens "$PROPOSALS"
+```
+
 Set `--method dspark --tokens N` on the comparison script, using the positive
 proposal count from that draft. Choose a TP size compatible with both models.
 The preparation tool above only handles DFlash2. DSpark uses the draft's own
