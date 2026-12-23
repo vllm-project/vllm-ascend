@@ -112,8 +112,14 @@ def deepseek_dspark(request, monkeypatch, eagle_utils):
             self.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
             self.model.num_dspark_layers = layers
             self.model.get_expert_mapping = lambda **kwargs: []
-            self.model.embed_tokens = torch.nn.Embedding(2, 2)
-            self.lm_head = torch.nn.Linear(2, 2, bias=False)
+            self.model.embed_tokens = None
+            self.lm_head = None
+
+        def _ensure_own_vocab_module(self, name):
+            if name == "model.embed_tokens.weight" and self.model.embed_tokens is None:
+                self.model.embed_tokens = torch.nn.Embedding(2, 2)
+            if name == "lm_head.weight" and self.lm_head is None:
+                self.lm_head = torch.nn.Linear(2, 2, bias=False)
 
     for name in definitions:
         setattr(DraftModel, name, namespace[name])
@@ -144,13 +150,13 @@ def test_deepseek_v4_mapper_preserves_nested_embeddings(deepseek_dspark, name, e
         ({"mtp.0.embed.weight"}, "rotation", 3, (True, False)),
         ({"mtp.2.head.weight"}, "rotation", 3, (False, True)),
         ({"unrelated.weight"}, "rotation", 3, (False, False)),
-        ({"embed.weight", "head.weight"}, None, 3, (True, True)),
+        ({"embed.weight", "head.weight"}, None, 3, (False, False)),
         ({"embed.weight", "head.weight"}, "rotation", 3, (False, False)),
         ({"mtp.0.embed.weight", "mtp.3.head.weight"}, "rotation", 4, (True, True)),
         ({"mtp.1.embed.weight", "mtp.1.head.weight"}, "rotation", 3, (False, False)),
         (_DEEPSEEK_DSPARK_CHECKPOINT_WITHOUT_OWN_HEADS, "rotation", 3, (False, False)),
-        (_DEEPSEEK_DSPARK_CHECKPOINT_WITHOUT_OWN_HEADS, None, 3, (True, True)),
-        (_DEEPSEEK_DSPARK_CHECKPOINT_WITHOUT_OWN_HEADS - {"embed.weight"}, None, 3, (False, True)),
+        (_DEEPSEEK_DSPARK_CHECKPOINT_WITHOUT_OWN_HEADS, None, 3, (False, False)),
+        (_DEEPSEEK_DSPARK_CHECKPOINT_WITHOUT_OWN_HEADS - {"embed.weight"}, None, 3, (False, False)),
         (
             _DEEPSEEK_DSPARK_CHECKPOINT_WITHOUT_OWN_HEADS | {"mtp.0.embed.weight", "mtp.2.head.weight"},
             "rotation",
@@ -164,6 +170,8 @@ def test_deepseek_dspark_preparation_matches_local_loading(
 ):
     local = deepseek_dspark(rotation, layers)
     receiver = deepseek_dspark(rotation, layers)
+    receiver.register_parameter("sentinel", torch.nn.Parameter(torch.zeros(1)))
+    local.register_parameter("sentinel", torch.nn.Parameter(torch.zeros(1)))
     before = {name: param.detach().clone() for name, param in receiver.named_parameters()}
     local.load_weights((name, torch.ones(2, 2)) for name in names)
     monkeypatch.setattr(rfork_helpers.loader, "_get_checkpoint_weight_names", lambda *args: names)
@@ -172,8 +180,10 @@ def test_deepseek_dspark_preparation_matches_local_loading(
 
     assert (local.has_own_embed_tokens, local.has_own_lm_head) == expected
     assert (receiver.has_own_embed_tokens, receiver.has_own_lm_head) == expected
-    for name, param in receiver.named_parameters():
-        torch.testing.assert_close(param, before[name])
+    assert (receiver.model.embed_tokens is not None, receiver.lm_head is not None) == expected
+    assert set(dict(receiver.named_parameters())) == set(dict(local.named_parameters()))
+    for name, value in before.items():
+        torch.testing.assert_close(dict(receiver.named_parameters())[name], value)
 
 
 def test_deepseek_dspark_preparation_reads_selected_checkpoint_index(
