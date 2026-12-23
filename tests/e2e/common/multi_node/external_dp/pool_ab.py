@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import regex as re
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
@@ -34,6 +35,7 @@ from tests.e2e.common.multi_node.external_dp.external_dp_config import (
     resolve_current_node_index,
 )
 from tests.e2e.common.multi_node.external_dp.runtime import (
+    ExternalDPMooncakeManager,
     ExternalDPProxyLauncher,
     ExternalDPServerManager,
     build_proxy_server_cmd,
@@ -48,6 +50,8 @@ from tests.e2e.pull_request.kv_pool_watch import (
     LOAD_KEYS_METRIC,
     PREFIX_HITS_METRIC,
     QUERIES_METRIC,
+    WatchObservationError,
+    WatchSetupError,
     build_pool_accuracy_prompt,
     expected_pool_hit_tokens,
     extract_pool_answer,
@@ -58,6 +62,9 @@ from tests.e2e.pull_request.kv_pool_watch import (
 
 BLOCK_SIZE = 128
 POOL_SECRET = "7391"
+# Pressure prompts of a tier-3 case take their secrets from this range, one
+# index per prompt. Five digits keep them clear of the four-digit POOL_SECRET.
+PRESSURE_SECRET_BASE = 55000
 SECRET_ACC_MAX_TOKENS = 32
 
 # Shared with runtime.py so both waits stay inside the nightly job budget.
@@ -74,6 +81,25 @@ POOL_METRICS = (
     DELAYED_BLOCKS_METRIC,
     PREFIX_HITS_METRIC,
 )
+# Mooncake master counters that move when the SSD offload tier is in use: one
+# per completed offload (DRAM -> SSD), and one per lookup the master serves
+# from the SSD tier or promotes SSD -> DRAM. The patterns match the exported
+# metric family names regardless of their prefix.
+STORAGE_TIER_WRITE_METRICS = {"offload_completed": r"(?:^|_)master_offload_completed(?:_total)?$"}
+STORAGE_TIER_READ_METRICS = {
+    "file_cache_hits": r"(?:^|_)file_cache_hit_nums(?:_total)?$",
+    "promotions_completed": r"(?:^|_)master_promotion_completed(?:_total)?$",
+    "promotions_admitted": r"(?:^|_)master_promotion_admitted(?:_total)?$",
+}
+# Reported for context only: lookups the master served from DRAM.
+STORAGE_TIER_CONTEXT_METRICS = {"mem_cache_hits": r"(?:^|_)mem_cache_hit_nums(?:_total)?$"}
+STORAGE_TIER_METRICS = {
+    **STORAGE_TIER_WRITE_METRICS,
+    **STORAGE_TIER_READ_METRICS,
+    **STORAGE_TIER_CONTEXT_METRICS,
+}
+MIB = 1024 * 1024
+STORAGE_TIER_SCRAPE_TIMEOUT_SECONDS = 30
 
 
 LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_LOG_ERROR_TAIL_LINES", "200"))
@@ -148,6 +174,10 @@ class PoolABCase:
     # the storage tier, which costs throughput without being a pool defect.
     # None keeps the DRAM-only AB_THROUGHPUT_LIMIT.
     throughput_limit: float | None = None
+    # Fail the pool leg unless the storage tier took part in this run: the
+    # master must have completed an offload before R2 and served or promoted
+    # SSD objects during R2/R3 (a mooncake pool with SSD offload).
+    require_storage_tier_io: bool = False
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -398,6 +428,8 @@ class _PDWatchClient:
     served_model_name: str
     metrics_prefill: list[RankInfo]
     reset_ranks: list[RankInfo]
+    # Set for a pool leg whose mooncake pool has the SSD offload tier.
+    storage_tier: MooncakeStorageTierProbe | None = None
 
     def _completion(self, prompt_ids: list[int], *, max_tokens: int, min_tokens: int = 1) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -570,6 +602,22 @@ def _driver_leg(
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
                         time.sleep(settle_seconds)
+                    storage_tier = None
+                    mooncake_manager = pool_manager if isinstance(pool_manager, ExternalDPMooncakeManager) else None
+                    ssd_pool = _mooncake_ssd_config(config) if mooncake_manager is not None else None
+                    if mooncake_manager is not None and ssd_pool is not None:
+                        # The master runs on the driver node. Its counters,
+                        # taken from here, tell a three-tier leg from one that
+                        # stayed in DRAM.
+                        try:
+                            storage_tier = MooncakeStorageTierProbe(
+                                metrics_url=f"http://127.0.0.1:{mooncake_manager.mooncake_config.metrics_port}/metrics",
+                                offload_root=str(ssd_pool["ssd_offload_path"]),
+                            )
+                        except requests.RequestException as exc:
+                            raise WatchObservationError(
+                                f"[{case_name}] cannot read the mooncake master metrics on the driver node: {exc}"
+                            ) from exc
                     print(
                         f"[kv_pool_pd] leg={case_name} pool={int(use_pool)} all nodes ready, "
                         f"proxy={config.routing.proxy_host}:{config.routing.proxy_port}",
@@ -584,6 +632,7 @@ def _driver_leg(
                         reset_ranks=[
                             rank for rank in ranks if not rank.is_headless and (use_pool or rank.role == "decoder")
                         ],
+                        storage_tier=storage_tier,
                     )
     finally:
         body_failed = sys.exc_info()[0] is not None
@@ -667,10 +716,12 @@ def _run_follower_legs(
         channel.close()
 
 
-def _mooncake_ssd_offload_enabled(config: ExternalDPConfig) -> bool:
-    """True when the case's mooncake pool carries the SSD offload storage tier."""
+def _mooncake_ssd_config(config: ExternalDPConfig) -> dict[str, Any] | None:
+    """The pool config of a case whose mooncake pool carries the SSD offload storage tier, else ``None``."""
     kv_pool = config.kv_pool
-    return kv_pool is not None and kv_pool.type == "mooncake" and bool(kv_pool.config.get("enable_ssd_offload"))
+    if kv_pool is None or kv_pool.type != "mooncake" or not kv_pool.config.get("enable_ssd_offload"):
+        return None
+    return kv_pool.config
 
 
 def _require_mooncake_ssd_offload(config: ExternalDPConfig) -> None:
@@ -688,7 +739,7 @@ def _require_mooncake_ssd_offload(config: ExternalDPConfig) -> None:
     the prefetch the SSD read path is unusable and the tier-3 leg would be a
     false coverage entry rather than a protection case.
     """
-    if not _mooncake_ssd_offload_enabled(config):
+    if _mooncake_ssd_config(config) is None:
         return
     try:
         from mooncake.store import ExistOptions, MooncakeDistributedStore  # type: ignore
@@ -705,9 +756,12 @@ def _require_mooncake_ssd_offload(config: ExternalDPConfig) -> None:
             "mooncake tier-3 needs Mooncake >= 0.3.11 (enable_ssd_offload/ssd_offload_path in "
             "MooncakeDistributedStore.setup); upgrade the runner image or drop the *_ssd nightly entry"
         )
+    # A pybind11 binding can expose the option on instances only, so probe one
+    # as the backend does. What the constructor raises on another Mooncake
+    # build is not knowable here, so any failure means "no prefetch".
     try:
         has_prefetch = hasattr(ExistOptions(), "prefetch_to_memory")
-    except (TypeError, AttributeError):
+    except Exception:  # noqa: BLE001 - the constructor is opaque on other Mooncake builds
         has_prefetch = False
     if not has_prefetch:
         pytest.skip(
@@ -717,35 +771,127 @@ def _require_mooncake_ssd_offload(config: ExternalDPConfig) -> None:
         )
 
 
-def _report_ssd_offload_usage(config: ExternalDPConfig, *, tag: str) -> None:
-    """Report the driver node's mooncake SSD offload footprint after the hit phase.
+class MooncakeStorageTierProbe:
+    """This leg's storage-tier I/O of a mooncake pool with SSD offload.
 
-    Evidence only, never a gate: the follower node's offload root is not
-    visible from the driver, and the master/worker logs carry the authoritative
-    "Mem Storage / SSD Storage" lines. A near-zero footprint after a pressure
-    run means the DRAM segment never crossed its eviction watermark - the
-    tier stayed armed but idle and the segment sizing needs recalibration from
-    that run's storage lines.
+    The master counts every offload it completes and every lookup it serves
+    from the SSD tier, so the growth of its counters over a window shows
+    whether the storage tier was written to and read from in that window. The
+    size of this node's offload directory is kept alongside as a second write
+    signal, for masters that do not export the offload counter.
     """
-    kv_pool = config.kv_pool
-    if kv_pool is None or kv_pool.type != "mooncake":
-        return
-    root = kv_pool.config.get("ssd_offload_path")
-    if not root:
-        return
-    total_bytes = 0
-    files = 0
-    for dirpath, _dirnames, filenames in os.walk(str(root)):
-        for filename in filenames:
-            try:
-                total_bytes += os.path.getsize(os.path.join(dirpath, filename))
-                files += 1
-            except OSError:
-                continue
-    print(
-        f"[kv_pool_ssd] {tag} offload dir (driver node) {root}: {files} files, {total_bytes / 1024 / 1024:.1f} MiB",
-        flush=True,
-    )
+
+    def __init__(self, *, metrics_url: str, offload_root: str) -> None:
+        self.metrics_url = metrics_url
+        self.offload_root = offload_root
+        # Taken before the first request: the manager has just cleared the
+        # directory and the master counters start from this leg's traffic.
+        self.baseline = self.snapshot()
+
+    def snapshot(self) -> dict[str, float]:
+        """Master counters and the offload-directory size; metrics the master does not export are left out."""
+        values = self._master_counters()
+        values["offload_dir_bytes"] = float(self._offload_dir_bytes())
+        return values
+
+    def _master_counters(self) -> dict[str, float]:
+        response = requests.get(self.metrics_url, timeout=STORAGE_TIER_SCRAPE_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        values: dict[str, float] = {}
+        for family in text_string_to_metric_families(response.text):
+            # prometheus_client drops ``_total`` from a counter's family name.
+            sample_names = {family.name, f"{family.name}_total"}
+            for key, pattern in STORAGE_TIER_METRICS.items():
+                if key not in values and re.search(pattern, family.name.lower()):
+                    values[key] = sum(sample.value for sample in family.samples if sample.name in sample_names)
+        return values
+
+    def _offload_dir_bytes(self) -> int:
+        total = 0
+        for dirpath, _dirnames, filenames in os.walk(self.offload_root):
+            for filename in filenames:
+                with contextlib.suppress(OSError):
+                    total += os.path.getsize(os.path.join(dirpath, filename))
+        return total
+
+
+def _counter_growth(after: dict[str, float], before: dict[str, float]) -> dict[str, float]:
+    """Growth of every counter present in both snapshots."""
+    return {key: after[key] - before[key] for key in after.keys() & before.keys()}
+
+
+def _growth_text(value: float | None) -> str:
+    return "n/a" if value is None else f"+{value:.0f}"
+
+
+class StorageTierEvidence:
+    """Differences a leg's storage-tier counters and gates on the result.
+
+    The first window runs from the leg's baseline to the end of the pressure
+    step and must show a write: something was offloaded to the storage tier.
+    The second covers R2 and R3 and must show a read: the master served or
+    promoted SSD objects, so the hit rounds did not come from DRAM alone. A
+    counter that cannot be observed is an environment problem; a window that
+    stayed flat is a sizing problem of the case, not a pool defect.
+    """
+
+    def __init__(self, probe: MooncakeStorageTierProbe) -> None:
+        self._probe = probe
+        self.marks: dict[str, dict[str, float]] = {}
+
+    def mark(self, phase: str) -> None:
+        try:
+            self.marks[phase] = self._probe.snapshot()
+        except requests.RequestException as exc:
+            raise WatchObservationError(
+                f"cannot read the mooncake master metrics at {self._probe.metrics_url}: {exc}"
+            ) from exc
+
+    def check(self, *, tag: str) -> None:
+        missing = {"before_r2", "after_r3"} - self.marks.keys()
+        if missing:
+            raise WatchObservationError(
+                f"[{tag}] the hit sequence reported no {sorted(missing)} storage-tier mark; "
+                "the storage-tier I/O of this leg cannot be verified"
+            )
+        written = _counter_growth(self.marks["before_r2"], self._probe.baseline)
+        read = _counter_growth(self.marks["after_r3"], self.marks["before_r2"])
+        read_text = ", ".join(f"{key}={_growth_text(read.get(key))}" for key in STORAGE_TIER_READ_METRICS)
+        print(
+            f"[kv_pool_ssd] {tag} storage tier, this leg: "
+            f"offload_completed={_growth_text(written.get('offload_completed'))}, "
+            f"offload directory +{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB before R2; "
+            f"during R2/R3 {read_text}, mem_cache_hits={_growth_text(read.get('mem_cache_hits'))}",
+            flush=True,
+        )
+        if not any(key in read for key in STORAGE_TIER_READ_METRICS):
+            raise WatchObservationError(
+                f"[{tag}] the mooncake master at {self._probe.metrics_url} exports none of "
+                f"{sorted(STORAGE_TIER_READ_METRICS)}, so the storage-tier read-back during R2/R3 "
+                "cannot be verified; upgrade Mooncake or give the master its metrics port"
+            )
+        if written.get("offload_completed", 0.0) <= 0 and written.get("offload_dir_bytes", 0.0) <= 0:
+            raise WatchSetupError(
+                f"[{tag}] nothing reached the storage tier before R2 "
+                f"(offload_completed={_growth_text(written.get('offload_completed'))}, offload directory "
+                f"+{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB): the pressure prompts did not cross "
+                "the eviction watermark and R2/R3 were served from DRAM. Resize the DRAM segment, the "
+                "pressure prompts or their count so that the working set crosses the watermark."
+            )
+        if not any(read[key] > 0 for key in STORAGE_TIER_READ_METRICS if key in read):
+            offloads = written.get("offload_completed")
+            spill_text = (
+                f"{offloads:.0f} offloads completed"
+                if offloads is not None
+                else f"{written.get('offload_dir_bytes', 0.0) / MIB:.1f} MiB landed in the offload directory"
+            )
+            raise WatchSetupError(
+                f"[{tag}] the master served no SSD object during R2/R3 ({read_text}) although {spill_text} "
+                f"before R2. Either the eviction never reached the shared prefix (add pressure prompts so "
+                f"that it does), or this Mooncake build does not count SSD reads in "
+                f"{sorted(STORAGE_TIER_READ_METRICS)}. Compare the offload volume with the shared prefix's "
+                "pool payload before trusting the hit count."
+            )
 
 
 def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
@@ -773,7 +919,10 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     # differently and each pressure round is a real cold write. The pool leg
     # decodes them between R1 and R2 to push the shared prefix past the pool's
     # eviction watermark into the storage tier; their answers are never checked.
-    pressure_secrets = ("5501", "5602", "5703", "5804")[: max(0, case.pressure_prompts)]
+    # There is one secret per requested prompt, so a count above a fixed table
+    # is never truncated behind the case's sizing, which assumes that count.
+    pressure_secrets = [str(PRESSURE_SECRET_BASE + index) for index in range(max(0, case.pressure_prompts))]
+    assert case.secret not in pressure_secrets, "a pressure prompt must not carry the shared prefix's secret"
     pressure_ids = [
         build_pool_accuracy_prompt(tokenizer, case.prompt_tokens, max_model_len, secret=secret)
         for secret in pressure_secrets
@@ -795,6 +944,14 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
+        evidence = None
+        if case.require_storage_tier_io:
+            if runner.storage_tier is None:
+                raise WatchSetupError(
+                    f"[{case.case_name}] requires_storage_tier_io needs a mooncake pool with "
+                    "enable_ssd_offload on the pool leg"
+                )
+            evidence = StorageTierEvidence(runner.storage_tier)
         summary = run_pool_hit_sequence(
             runner,
             block_size=case.block_size,
@@ -813,12 +970,15 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             check_output=case.check_output,
             pressure_prompts=pressure_ids or None,
             pressure_settle_seconds=case.pressure_settle_seconds,
+            # Tier-3 evidence: difference the storage-tier counters across the
+            # pressure step and the hit rounds, and fail a leg that the
+            # storage tier did not take part in.
+            storage_probe=evidence.mark if evidence is not None else None,
             tag=case.case_name,
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]
-        # Driver-node SSD footprint evidence: the storage tier must have
-        # received the pressure spills for the R2/R3 hits to mean anything.
-        _report_ssd_offload_usage(config, tag=case.case_name)
+        if evidence is not None:
+            evidence.check(tag=case.case_name)
         return summary
 
     with _ControlServer(case.control_port, expected_clients=config.num_nodes - 1) as control:

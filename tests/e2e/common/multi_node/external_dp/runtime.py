@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -231,7 +232,21 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
                 f"mooncake tier-3 SSD offload root {root!r} is not writable on this node ({exc}); "
                 "point kv_pool.config.ssd_offload_path at a writable host directory"
             ) from exc
-        logger.info("Mooncake SSD offload root ready on node %d: %s", self.current_node_index, root)
+        # Offloaded data outlives the engine that wrote it, so a root reused
+        # across legs or runs still holds what an earlier one left in the
+        # connector's rank_<id> directories. Drop those: a tier-3 watch measures
+        # what the current leg writes to and reads from the storage tier, and
+        # stale files would pass for this leg's spill. Nothing else under the
+        # root is touched.
+        stale_rank_dirs = [path for path in Path(root).glob("rank_*") if path.is_dir()]
+        for path in stale_rank_dirs:
+            shutil.rmtree(path, ignore_errors=True)
+        logger.info(
+            "Mooncake SSD offload root ready on node %d: %s (%d stale rank directories removed)",
+            self.current_node_index,
+            root,
+            len(stale_rank_dirs),
+        )
 
     def _start_service(self) -> None:
         cmd = [
