@@ -888,6 +888,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend._use_store_independent_te = False
             backend._prefetch_conf = SsdPrefetchConf.disabled()
             backend._store_init_lock = MagicMock()
+            backend._logged_put_success = False
+            backend._logged_get_success = False
             backend.local_seg = None
             return backend
 
@@ -1013,6 +1015,72 @@ class TestMooncakeBackendMethods(unittest.TestCase):
                     if operation == "put":
                         expected = [True] if result == [0] else [False] if result == [-1] else False
                         self.assertEqual(transfer_result, expected)
+
+    def test_bulk_success_logs_once_with_matching_bounded_key_samples(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend"
+        writer, reader = self._make_backend(), self._make_backend()
+        keys = [f"private-model-key-{i}" for i in range(12)]
+        buffers, sizes = [[100]] * len(keys), [[10]] * len(keys)
+        writer.store.batch_put_from_multi_buffers.return_value = [0] * len(keys)
+        reader.store.batch_get_into_multi_buffers.return_value = [10] * len(keys)
+        sha256 = mooncake_module.hashlib.sha256
+        with patch(f"{module}.logger") as logger, patch(f"{module}.hashlib.sha256", wraps=sha256) as digest:
+            for _ in range(2):
+                self.assertEqual(writer.put(keys, buffers, sizes), [True] * len(keys))
+                self.assertEqual(reader.get(list(reversed(keys)), buffers, sizes), [0] * len(keys))
+            self.assertEqual(logger.info.call_count, 2)
+            self.assertEqual(digest.call_count, 12)  # Six samples on each first transfer only.
+            messages = [_format_log_call(call) for call in logger.info.call_args_list]
+        self.assertIn("PUT_SUCCESS", messages[0])
+        self.assertIn("GET_SUCCESS", messages[1])
+        for key in keys[:3] + keys[-3:]:
+            fingerprint = sha256(key.encode()).hexdigest()[:16]
+            self.assertTrue(all(fingerprint in message for message in messages))
+        self.assertTrue(all(key not in message for key in keys for message in messages))
+        self.assertEqual(writer.store.batch_put_from_multi_buffers.call_count, 2)
+        self.assertEqual(reader.store.batch_get_into_multi_buffers.call_count, 2)
+        writer.store.batch_is_exist.assert_not_called()
+        reader.store.batch_is_exist.assert_not_called()
+        # The existing init lock is only entered for the first log, not subsequent transfers.
+        writer._store_init_lock.__enter__.assert_called_once()
+        reader._store_init_lock.__enter__.assert_called_once()
+
+    def test_bulk_success_log_waits_for_nonempty_complete_success(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend"
+        for operation, method in [("put", "batch_put_from_multi_buffers"), ("get", "batch_get_into_multi_buffers")]:
+            for result in ([0, -1], [], [0], None, RuntimeError("backend fail")):
+                with self.subTest(operation=operation, result=result):
+                    backend = self._make_backend()
+                    transfer = getattr(backend, operation)
+                    sdk = getattr(backend.store, method)
+                    if isinstance(result, Exception):
+                        sdk.side_effect = result
+                    else:
+                        sdk.return_value = result
+                    with patch(f"{module}.logger") as logger:
+                        transfer(["k1", "k2"], [[100], [200]], [[10], [10]])
+                        logger.info.assert_not_called()
+                        self.assertFalse(getattr(backend, f"_logged_{operation}_success"))
+                        sdk.side_effect = None
+                        sdk.return_value = []
+                        self.assertEqual(transfer([], [], []), [])
+                        logger.info.assert_not_called()
+                        sdk.return_value = [0, 0]
+                        transfer(["k1", "k2"], [[100], [200]], [[10], [10]])
+                        logger.info.assert_called_once()
+
+    def test_bulk_success_logging_failure_preserves_transfer_results(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend"
+        backend = self._make_backend()
+        backend.store.batch_put_from_multi_buffers.return_value = [0]
+        backend.store.batch_get_into_multi_buffers.return_value = [10]
+        with patch(f"{module}.logger") as logger:
+            logger.info.side_effect = RuntimeError("logging unavailable")
+            for _ in range(2):
+                self.assertEqual(backend.put(["k1"], [[100]], [[10]]), [True])
+                self.assertEqual(backend.get(["k1"], [[100]], [[10]]), [0])
+            self.assertEqual(logger.info.call_count, 2)
+            logger.error.assert_not_called()
 
     def test_register_buffer(self):
         b = self._make_backend()
