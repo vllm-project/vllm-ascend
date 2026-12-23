@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor, MambaSpec
 
@@ -86,6 +87,38 @@ def test_default_layout_keeps_native_buffers():
     names = [f"model.layers.{index}.self_attn" for index in range(27)]
     config = _native_config([_group(names, _attention_spec())])
     assert plan_layerwise_cache_reuse(config, _runtime(27, None)) is None
+
+
+def test_qwen3_5_dense_prefill_reuses_attention_and_gdn_but_keeps_draft_resident():
+    gdn = MambaSpec(
+        block_size=2,
+        shapes=((2, 4), (1, 2, 2)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    attention_names = [f"model.layers.{i}.self_attn" for i in (3, 7)]
+    gdn_names = [f"model.layers.{i}.linear_attn" for i in (0, 1, 2, 4, 5, 6)]
+    draft = "mtp.layers.0.self_attn"
+    gdn_group = _group(gdn_names, gdn, MambaManager, enable_prefix_caching=True, num_speculative_blocks=3)
+    config = _native_config([_group([*attention_names, draft], _attention_spec()), gdn_group])
+    runtime = _runtime(8, 1, model_type="qwen3_5_text")
+    layout = plan_layerwise_cache_reuse(config, runtime)
+    assert layout is not None
+    assert layout.reused_cache_names == set(attention_names + gdn_names[1:])
+    assert layout.draft_entry_names == {draft}
+    assert 3 in layout.prefetch_layer_map[7]
+    assert 1 in layout.prefetch_layer_map[2]
+
+    config.kv_cache_groups[1] = _group(
+        gdn_names,
+        gdn,
+        MambaManager,
+        enable_prefix_caching=True,
+        num_speculative_blocks=3,
+        num_prefill_checkpoint_blocks=1,
+    )
+    with pytest.raises(NotImplementedError, match="unsupported state semantics"):
+        plan_layerwise_cache_reuse(config, runtime)
 
 
 def test_reuse_layout_matches_round_robin_buffer_assignments():

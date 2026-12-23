@@ -32,6 +32,7 @@ CACHE_REUSE_POLICIES = MappingProxyType(
         "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
         "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
         "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_CACHE_REUSE_POLICY",
+        "qwen3_5_text": "vllm_ascend.models.qwen3_5_cache_reuse.QWEN3_5_CACHE_REUSE_POLICY",
         "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
         "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
     }
