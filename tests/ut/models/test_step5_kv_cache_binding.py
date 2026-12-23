@@ -3,7 +3,6 @@
 """CPU coverage for Step5 planning, shared KV allocation, and layer binding."""
 
 import sys
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,7 +11,6 @@ import torch
 from vllm.models.step5.common.csa_tail_ring import Step5CSATailRing  # type: ignore[import-not-found]
 from vllm.models.step5.common.sparse_summary_cache import Step5SparseSummaryCacheLayer  # type: ignore[import-not-found]
 from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
-from vllm.v1.kv_cache_interface import KVQuantMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
@@ -26,7 +24,6 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, QSAIndexerBackend
 from vllm_ascend.models.step5.sparse_attention import AscendStep5DSABackend
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
@@ -53,14 +50,10 @@ SUMMARY0 = f"{L0}.sparse_summary_cache"
 SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
-class _UnverifiedBackend(AscendAttentionBackend):
-    pass
-
-
-def _specs(*, block_size: int = BLOCK):
+def _specs():
     dsa = AscendStep5DSABackend.customize_spec(
         FullAttentionSpec(
-            block_size=block_size,
+            block_size=BLOCK,
             num_kv_heads=NUM_KV_HEADS,
             head_size=HEAD_DIM,
             head_size_v=HEAD_DIM,
@@ -68,7 +61,7 @@ def _specs(*, block_size: int = BLOCK):
         )
     )
     swa = SlidingWindowSpec(
-        block_size=block_size,
+        block_size=BLOCK,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_DIM,
         head_size_v=HEAD_DIM,
@@ -76,18 +69,17 @@ def _specs(*, block_size: int = BLOCK):
         sliding_window=512,
     )
     summary = FullAttentionSpec(
-        block_size=block_size,
+        block_size=BLOCK,
         num_kv_heads=1,
         head_size=256,
         head_size_v=0,
         dtype=torch.uint8,
         tokens_per_state=8,
     )
-    ring_page = 2 * block_size * NUM_KV_HEADS * HEAD_DIM * torch.bfloat16.itemsize
     ring = CircularBufferSpec(
-        block_size=block_size,
+        block_size=BLOCK,
         num_kv_heads=1,
-        head_size=ring_page // (block_size * torch.bfloat16.itemsize),
+        head_size=RING_PAGE // (BLOCK * torch.bfloat16.itemsize),
         head_size_v=0,
         dtype=torch.bfloat16,
         block_stride_alignment=RING_ALIGNMENT,
@@ -118,7 +110,7 @@ def _attn_layers(*, swa_backend=AscendFlashAttentionBackend):
     return layers
 
 
-def _vllm_config(*, layout: KVCacheLayout = KVCacheLayout.BLNHC, kv_transfer_config=None, additional_config=None):
+def _vllm_config(*, layout: KVCacheLayout = KVCacheLayout.BLNHC, kv_transfer_config=None):
     return SimpleNamespace(
         model_config=SimpleNamespace(
             max_model_len=8192,
@@ -142,7 +134,7 @@ def _vllm_config(*, layout: KVCacheLayout = KVCacheLayout.BLNHC, kv_transfer_con
             cache_dtype="auto",
         ),
         quant_config=None,
-        additional_config={} if additional_config is None else additional_config,
+        additional_config={},
         kv_transfer_config=kv_transfer_config,
         speculative_config=None,
     )
@@ -273,43 +265,20 @@ def test_step5_blnhc_views_bind_to_upstream_ring_and_summary_layers(monkeypatch)
     assert ring_layer_2.rows.storage_offset() - ring_layer.rows.storage_offset() == RING_PAGE // 2
 
 
-def test_block_outermost_eligibility_rejects_unverified_layouts_backends_and_splits(monkeypatch) -> None:
-    vllm_config = _vllm_config(layout=KVCacheLayout.BLNHC)
-    builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs()))
-
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: _attn_layers())
-    assert attn_utils_v2.can_use_unified_kv_cache(vllm_config, groups, layout=KVCacheLayout.BLNHC)
-    # Only BLNHC is enabled; BLHNC and LBNHC are rejected.
-    assert not attn_utils_v2.can_use_unified_kv_cache(vllm_config, groups, layout=KVCacheLayout.BLHNC)
-    assert not attn_utils_v2.can_use_unified_kv_cache(vllm_config, groups, layout=KVCacheLayout.LBNHC)
-
-    # Unverified backend (does not support block-outermost views) is rejected.
+def test_blnhc_uses_negotiated_layout_without_probing_shapes(monkeypatch):
+    config = _vllm_config()
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs(_specs()))
+    layers = _attn_layers(swa_backend=AscendAttentionBackend)
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(
-        attn_utils_v2,
-        "get_layers_from_vllm_config",
-        lambda *_: _attn_layers(swa_backend=_UnverifiedBackend),
+        AscendAttentionBackend, "get_runtime_shapes_and_dtypes", Mock(side_effect=AssertionError("shape probe"))
     )
-    assert not attn_utils_v2.can_use_unified_kv_cache(vllm_config, groups, layout=KVCacheLayout.BLNHC)
-
-    # Mismatched manager block_size requiring kernel-block splitting is rejected.
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: _attn_layers())
-    split_groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs(block_size=256)))
-    assert not attn_utils_v2.can_use_unified_kv_cache(vllm_config, split_groups, layout=KVCacheLayout.BLNHC)
-
-    # KVPP and layerwise offload are rejected identically by the shared gate.
-    kvpp_config = _vllm_config(layout=KVCacheLayout.BLNHC, additional_config={"enable_kvpp": True})
-    kvpp_config.parallel_config.tensor_parallel_size = 2
-    assert not attn_utils_v2.can_use_unified_kv_cache(kvpp_config, groups, layout=KVCacheLayout.BLNHC)
-
-    layerwise_transfer = SimpleNamespace(
-        kv_connector="AscendStoreConnector",
-        kv_role="kv_producer",
-        kv_connector_extra_config={"use_layerwise": True, "layerwise_num_shared_buffers": 2},
-        has_connector=lambda name: name == "AscendStoreConnector",
-    )
-    layerwise_config = _vllm_config(layout=KVCacheLayout.BLNHC, kv_transfer_config=layerwise_transfer)
-    assert not attn_utils_v2.can_use_unified_kv_cache(layerwise_config, groups, layout=KVCacheLayout.BLNHC)
+    assert attn_utils_v2.can_use_unified_kv_cache(config, groups)
+    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLHNC)
+    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.LBNHC)
+    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, attn_groups=[])
+    del layers[L0]
+    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups)
 
 
 @pytest.mark.parametrize("swa_backend", [AscendAttentionBackend, AscendFlashAttentionBackend], ids=["gqa", "fa3"])
@@ -330,26 +299,19 @@ def test_worker_budget_and_blnhc_allocator_share_eligibility_gate(monkeypatch, s
     monkeypatch.setattr(worker, "get_kv_cache_layer_configs", lambda: make_layer_cache_configs(specs))
     monkeypatch.setattr(worker_mod, "get_kv_cache_groups", lambda *_: groups)
 
-    monkeypatch.setattr(attn_utils_v2, "build_qwen4_kv_cache_layout", Mock(side_effect=AssertionError("QSA probe")))
-    # Verified BLNHC backends preserve the full shared-backing budget.
+    # BLNHC runtime views preserve the full shared-backing budget.
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: _attn_layers(swa_backend=swa_backend))
     assert worker._scale_kv_cache_memory_for_multi_group(100_000) == 100_000
 
-    # Unverified backend fails the shared gate, so worker scales the budget down
-    # instead of over-committing memory for a fallback per-layer allocation.
-    monkeypatch.setattr(
-        attn_utils_v2,
-        "get_layers_from_vllm_config",
-        lambda *_: _attn_layers(swa_backend=_UnverifiedBackend),
-    )
+    # Backends without runtime views keep the per-layer budget.
+    monkeypatch.delattr(swa_backend, "get_runtime_shapes_and_dtypes")
     assert worker._scale_kv_cache_memory_for_multi_group(100_000) < 100_000
 
 
 def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
     def reject_legacy(*args, **kwargs):
-        pytest.fail("BLNHC must use the unified allocator without probing QSA")
+        pytest.fail("BLNHC must use the unified allocator")
 
-    monkeypatch.setattr(attn_utils_v2, "build_qwen4_kv_cache_layout", reject_legacy)
     monkeypatch.setattr(attn_utils_v2, "_allocate_kv_cache", reject_legacy)
     _, caches = _plan_and_allocate(monkeypatch)
     # A physical ID belongs to just one group at a time. Exercise DSA with
@@ -372,54 +334,15 @@ def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
         assert torch.all(page == value)
 
 
-@pytest.mark.parametrize("condition", ["host", "quantized", "padded", "packed", "hisparse", "unregistered"])
-def test_blnhc_rejects_unsupported_owners(condition):
-    config = _vllm_config()
-    specs = _specs()
-    layers = _attn_layers()
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs(specs))
-    group = next(g for g in groups if L0 in g.layer_names)
-    if condition == "host":
-        group.host_resident = True
-    elif condition == "hisparse":
-        config.attention_config.hisparse_config = object()
-    elif condition == "unregistered":
-        del layers[L0]
-    else:
-        change = {
-            "packed": {"num_head_slots": 2},
-            "quantized": {"kv_quant_mode": KVQuantMode.FP8_PER_TENSOR},
-            "padded": {"page_size_padded": MAIN_PAGE * 2},
-        }[condition]
-        group.kv_cache_specs[L0] = replace(specs[L0], **change)
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, attn_layers=layers)
-
-
-def test_step5_unverified_backend_falls_back_to_separate_pages(monkeypatch):
-    _, caches = _plan_and_allocate(monkeypatch, swa_backend=_UnverifiedBackend)
+def test_backend_without_runtime_views_falls_back_to_separate_pages(monkeypatch):
+    monkeypatch.delattr(AscendAttentionBackend, "get_runtime_shapes_and_dtypes")
+    _, caches = _plan_and_allocate(monkeypatch, swa_backend=AscendAttentionBackend)
     if not attn_utils_v2.vllm_version_is("0.35.0"):
         assert isinstance(caches, attn_utils_v2._SplitKVCacheViews)
     assert caches[L0][0].shape == caches[L1][0].shape == (3, BLOCK, NUM_KV_HEADS, HEAD_DIM)
     assert caches[SUMMARY0].shape == (3, 1, BLOCK // 8, 256)
     assert caches[RING0].shape == (3, 1, BLOCK, RING_PAGE // (BLOCK * 2))
     assert caches[L0][0].untyped_storage().data_ptr() != caches[L1][0].untyped_storage().data_ptr()
-
-
-@pytest.mark.parametrize(
-    ("owner", "backend"),
-    [(L0, AscendQSABackend), (RING0, QSAIndexerBackend), (SUMMARY0, QSAIndexerBackend)],
-)
-def test_blnhc_rejects_incompatible_owners_without_probing_qsa(monkeypatch, owner, backend):
-    config = _vllm_config()
-    builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(_specs()))
-    layers = _attn_layers()
-    layers[owner] = SimpleNamespace(get_attn_backend=lambda: backend)
-    monkeypatch.setattr(attn_utils_v2, "build_qwen4_kv_cache_layout", Mock(side_effect=AssertionError("QSA probe")))
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, attn_layers=layers)
-    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
-    attn_groups = attn_utils_v2._get_cache_attention_groups(plan, layers, {}, [BLOCK] * len(groups))
-    assert not attn_utils_v2._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLNHC, attn_groups, layers)
 
 
 def test_blnhc_uses_padded_flash_attention_views(monkeypatch):
@@ -441,21 +364,8 @@ def test_dense_attention_keeps_default_layout_and_accepts_explicit_blnhc(monkeyp
     spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, make_layer_cache_configs({L0: spec, L1: spec}))
     layers = {name: SimpleNamespace(get_attn_backend=lambda: backend) for name in (L0, L1)}
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
     default = get_supported_kv_cache_layouts([backend])[0]
     assert default is KVCacheLayout.LBNHC
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=default, attn_layers=layers)
-    assert attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLNHC, attn_layers=layers)
-
-    monkeypatch.setattr(attn_utils_v2, "requires_contiguous_pa_kv_cache", lambda *_: True)
-    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLNHC, attn_layers=layers)
-
-
-def test_blnhc_requires_nonempty_groups_without_kernel_block_splits():
-    config = _vllm_config()
-    builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(_specs()))
-    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
-    layers = _attn_layers()
-    assert not attn_utils_v2._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLNHC, [], layers)
-    attn_groups = attn_utils_v2._get_cache_attention_groups(plan, layers, {}, [BLOCK // 2] * len(groups))
-    assert not attn_utils_v2._can_use_unified_kv_cache(config, plan, KVCacheLayout.BLNHC, attn_groups, layers)
+    assert not attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=default)
+    assert attn_utils_v2.can_use_unified_kv_cache(config, groups, layout=KVCacheLayout.BLNHC)

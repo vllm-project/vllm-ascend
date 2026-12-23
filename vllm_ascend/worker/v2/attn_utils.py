@@ -59,7 +59,7 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -88,9 +88,6 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
-    get_layerwise_offload_config,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
     get_layerwise_reuse_layout,
@@ -855,7 +852,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     if parallel_config.decode_context_parallel_size != 1 or parallel_config.prefill_context_parallel_size != 1:
         return False
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if not (layout.is_layer_compact and layout.is_block_compact):
+    if layout is not KVCacheLayout.BLNHC and not (layout.is_layer_compact and layout.is_block_compact):
         return False
     return len({spec.page_size_bytes for spec in specs}) == 1 and all(
         spec.dtype in (torch.float16, torch.bfloat16)
@@ -1619,35 +1616,13 @@ def _has_compatible_unified_cache_layout(
     kv_cache_groups: Sequence["KVCacheGroup"],
     layout: KVCacheLayout,
 ) -> bool:
-    is_blnhc = layout is KVCacheLayout.BLNHC
-    if not is_blnhc and not (layout.is_layer_compact and layout.is_block_compact):
+    if layout is not KVCacheLayout.BLNHC and not (layout.is_layer_compact and layout.is_block_compact):
         return False
-    has_kv_owner = False
-    for group in kv_cache_groups:
-        if is_blnhc and group.host_resident:
-            return False
-        for spec in get_group_layer_layouts(group).values():
-            if getattr(spec, "store_on_host", False):
-                return False
-            if not is_blnhc:
-                continue
-            if type(spec) not in (FullAttentionSpec, SlidingWindowSpec, CircularBufferSpec):
-                return False
-            if spec.page_size_padded is not None:
-                return False
-            if _uses_native_single_tensor_view(spec):
-                continue
-            if (
-                spec.kv_quant_mode != KVQuantMode.NONE
-                or spec.num_head_slots is not None
-                or spec.state_content_bytes is not None
-                or spec.head_size_v <= 0
-                or spec.dtype not in (torch.float16, torch.bfloat16)
-                or spec.tokens_per_state != 1
-            ):
-                return False
-            has_kv_owner = True
-    return not is_blnhc or has_kv_owner
+    return not any(
+        getattr(spec, "store_on_host", False)
+        for group in kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+    )
 
 
 def can_use_unified_kv_cache(
@@ -1656,62 +1631,30 @@ def can_use_unified_kv_cache(
     *,
     layout: KVCacheLayout | None = None,
     attn_groups: Sequence[AttentionGroup] | None = None,
-    attn_layers: Mapping[str, AttentionLayerBase] | None = None,
 ) -> bool:
-    """Use the same owner checks for KV cache budgeting and allocation."""
-    names = [name for group in kv_cache_groups for name in group.layer_names]
-    if not names or (attn_groups is not None and not attn_groups):
+    """Use the same layout and backend checks for budgeting and allocation."""
+    if not any(group.layer_names for group in kv_cache_groups):
         return False
     resolved_layout = layout if layout is not None else vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
         return False
-    if resolved_layout is not KVCacheLayout.BLNHC and attn_groups is not None:
-        return all(getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups)
-    if attn_layers is None:
-        if getattr(vllm_config, "compilation_config", None) is None:
-            return False
-        attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    if resolved_layout is not KVCacheLayout.BLNHC:
-        return all(
-            (layer := attn_layers.get(name)) is not None
-            and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
-            for name in names
-        )
 
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    if (
-        (additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1)
-        or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
-        or get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is not None
-        or enable_sfa(vllm_config)
-        or enable_fa_quant(vllm_config)
-        or is_c8_mxfp_kv_quant(vllm_config)
-    ):
+    def supports(backend: Any, spec: KVCacheSpec) -> bool:
+        if resolved_layout is KVCacheLayout.BLNHC:
+            return _supports_kv_cache_runtime_views(backend, spec) or _uses_native_single_tensor_view(spec)
+        return getattr(backend, "supports_unified_kv_cache", False) is True
+
+    if attn_groups is not None:
+        return bool(attn_groups) and all(supports(group.backend, group.kv_cache_spec) for group in attn_groups)
+    # Without registered owners there is no backend declaration to trust.
+    if getattr(vllm_config, "compilation_config", None) is None:
         return False
-    for group in kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
-            layer = attn_layers.get(name)
-            if layer is None:
-                return False
-            backend = layer.get_attn_backend()
-            get_shapes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
-            if _uses_native_single_tensor_view(spec):
-                if get_shapes is not None or not callable(getattr(layer, "bind_kv_cache", None)):
-                    return False
-                continue
-            if get_shapes is None or _uses_contiguous_cache_components(backend, spec):
-                return False
-            if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
-                return False
-            try:
-                if select_common_block_size(spec.block_size, [backend], [spec], [[name]]) != spec.block_size:
-                    return False
-                # Check the same view contract as allocation before budgeting
-                # the shared pool. Its block count is not known yet.
-                get_shapes(spec, 1, layout=resolved_layout, kernel_block_size=spec.block_size)
-            except (NotImplementedError, ValueError):
-                return False
-    return True
+    attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+    return all(
+        (layer := attn_layers.get(name)) is not None and supports(layer.get_attn_backend(), spec)
+        for group in kv_cache_groups
+        for name, spec in get_group_layer_layouts(group).items()
+    )
 
 
 def _can_use_unified_kv_cache(
@@ -1719,25 +1662,15 @@ def _can_use_unified_kv_cache(
     kv_cache_config: KVCacheConfig,
     layout: KVCacheLayout,
     attn_groups: Sequence[AttentionGroup],
-    attn_layers: Mapping[str, AttentionLayerBase] | None = None,
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    kvpp_plan = get_kvpp_allocation_plan(kv_cache_config)
-    # A split kernel block cannot span two interleaved manager pages.
-    if layout is KVCacheLayout.BLNHC and (
-        kvpp_plan is not None
-        or get_layerwise_reuse_layout(kv_cache_config) is not None
-        or any(group.kernel_block_size not in (None, group.kv_cache_spec.block_size) for group in attn_groups)
-    ):
-        return False
-    if layout is KVCacheLayout.BLNHC or (model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and kvpp_plan is None):
+    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
         return can_use_unified_kv_cache(
             vllm_config,
             kv_cache_config.kv_cache_groups,
             layout=layout,
             attn_groups=attn_groups,
-            attn_layers=attn_layers,
         )
     if not _has_compatible_unified_cache_layout(kv_cache_config.kv_cache_groups, layout):
         return False
@@ -1768,10 +1701,8 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
-    attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
-        vllm_config, kv_cache_config, kernel_block_sizes
-    )
-    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups, attn_layers):
+    _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
+    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,
