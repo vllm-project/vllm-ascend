@@ -13,6 +13,7 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -148,7 +149,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         "_reshape_kv_cache_v2",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
     )
-    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     (backing,) = allocations
     assert backing.numel() == expected_bytes
     assert all(view.untyped_storage().data_ptr() == backing.data_ptr() for views in caches.values() for view in views)
@@ -183,9 +184,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     decode_config = builder.get_kv_cache_config_from_groups(decode_runtime, groups, num_blocks=5)
     with monkeypatch.context() as decode_patch:
         decode_patch.setattr(attn_utils, "get_current_vllm_config", lambda: decode_runtime)
-        decode_caches = attn_utils.allocate_kv_cache_main(
-            decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128]
-        )
+        decode_caches = allocate_cache(decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
 
     monkeypatch.setattr(base_worker.global_te, "register_buffer", lambda *_: None)
     producer = _register_push_worker(runtime, worker_config, caches, "p")

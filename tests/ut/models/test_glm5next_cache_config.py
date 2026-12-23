@@ -11,6 +11,7 @@ from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.kv_cache_utils import create_kv_cache_runtime_views
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.core.kv_cache_compat import (
@@ -27,7 +28,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
-from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 @pytest.mark.parametrize("pool", [4, 16])

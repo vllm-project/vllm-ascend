@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
+from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.v2.attn_utils import allocate_ascend_kv_cache
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -195,32 +198,39 @@ def initialize_kv_cache(
         # to its own attention support.
         self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-    # Capture warmup providers that depend on allocated KV-cache strides.
-    # Ascend allocates the backend's kernel-block views directly.
-    # Keep native mapping for HiSparse tensor views. The Ascend HiSparse
-    # backend prepares Indexer tuples and handles their physical page stride.
-    attn_groups = (
-        (
-            group
-            for groups in self.attn_groups + getattr(self.speculator, "attn_groups", [])
-            for group in groups
-            if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
-        )
-        if self.vllm_config.attention_config.hisparse_config is not None
-        else ()
-    )
+    # Core prepares HiSparse views and maps both target and draft builders.
+    # Its Indexer is already a tuple of physical kernel pages.
     with self.jit_warmup_registry.activate():
-        kv_caches_dict = upstream.init_kv_cache(
-            self.compilation_config.static_forward_context,
-            self.kv_cache_config,
-            self.device,
-            self.kernel_block_sizes,
-            self.vllm_config,
-            kv_cache_allocation_context=kv_cache_allocation_context,
-            block_tables=self.block_tables,
-            attn_groups=attn_groups,
-            allocate=None,
-        )
+        context = self.compilation_config.static_forward_context
+        if self.vllm_config.attention_config.hisparse_config is not None or not self.attn_groups:
+            kv_caches_dict = upstream.init_kv_cache(
+                context,
+                self.kv_cache_config,
+                self.device,
+                self.kernel_block_sizes,
+                self.vllm_config,
+                kv_cache_allocation_context=kv_cache_allocation_context,
+                block_tables=self.block_tables,
+                attn_groups=(
+                    group
+                    for groups in self.attn_groups + getattr(self.speculator, "attn_groups", [])
+                    for group in groups
+                    if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
+                ),
+            )
+        else:
+            # init_attn_backend includes draft owners even when their metadata
+            # is built by the speculator. Only the owner allocates a cache.
+            with kv_cache_allocation_context or nullcontext():
+                kv_caches_dict = allocate_ascend_kv_cache(
+                    self.kv_cache_config,
+                    self.device,
+                    self.cache_config.get_resolved_kv_cache_layout(),
+                    self.kernel_block_sizes,
+                    attn_groups=[group for groups in self.attn_groups for group in groups],
+                    shared_layers=get_shared_kv_cache_layers(self.vllm_config),
+                )
+            bind_kv_cache_to_layers({name: cache for name, cache in kv_caches_dict.items() if name in context}, context)
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
         register_sparse_kv_caches(kv_caches_dict)

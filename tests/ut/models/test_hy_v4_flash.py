@@ -34,6 +34,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 
+from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
@@ -896,15 +897,19 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         )
         for index, (spec, names) in enumerate(((full, ["a", "b"]), (sliding, ["c"])))
     ]
-    monkeypatch.setattr(
-        attn_utils, "_resolve_cache_attention_groups", lambda *args: (layers, {"alias": "a"}, runtime_groups)
-    )
 
     def reject_legacy_reshape(*args, **kwargs):
         raise AssertionError("Packed cache allocation must produce final shared runtime views")
 
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reject_legacy_reshape)
-    views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [kernel_size] * 2)
+    views = attn_utils.allocate_ascend_kv_cache(
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBHNC,
+        [kernel_size] * 2,
+        attn_groups=runtime_groups,
+        shared_layers={"alias": "a"},
+    )
     assert views["alias"] is views["a"]
     for name in ("a", "b", "c"):
         layers[name].bind_kv_cache(views[name])
@@ -921,8 +926,17 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     for descriptor in descriptors:
         descriptor.size = 4 * region
     descriptors[0].block_stride = 2 * page
-    with pytest.raises(ValueError, match="require dense unpadded layer blocks"):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [kernel_size] * 2)
+    with pytest.raises(
+        ValueError, match="require dense unpadded layer blocks|does not store blocks as contiguous pages"
+    ):
+        attn_utils.allocate_ascend_kv_cache(
+            config,
+            torch.device("cpu"),
+            KVCacheLayout.LBHNC,
+            [kernel_size] * 2,
+            attn_groups=runtime_groups,
+            shared_layers={"alias": "a"},
+        )
 
 
 @pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
@@ -998,7 +1012,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
 
     runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [64] * 7)
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBHNC, [64] * 7)
     for name, cache in caches.items():
         layers[name].bind_kv_cache(cache)
     base = layers["layer.0"].kv_cache.data_ptr()

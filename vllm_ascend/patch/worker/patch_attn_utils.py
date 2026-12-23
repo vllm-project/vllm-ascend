@@ -11,10 +11,7 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
-from vllm_ascend.worker.v2.attn_utils import (
-    allocate_kv_cache_main,
-    get_kv_cache_layer_configs,
-)
+from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 
 
 def _get_ascend_sfa_indexer_backend(self):
@@ -85,16 +82,14 @@ if _VLLM_ATTENTION_IMPL in ALL_ATTENTION_FUNCTIONS:
     ALL_ATTENTION_FUNCTIONS.register(_VLLM_ATTENTION_IMPL, ALL_ATTENTION_FUNCTIONS[_VLLM_ATTENTION_IMPL])
 
 DeepseekV32IndexerCache.get_attn_backend = _get_ascend_sfa_indexer_backend
-# vLLM #51718 made this the live allocation symbol used by init_kv_cache.
-vllm.v1.worker.gpu.attn_utils.allocate_kv_cache = allocate_kv_cache_main
 
 # vLLM #57169's packed-KV heuristic reads Ascend layerwise alias layouts
 # (`layer_stride == 0`) as block-outermost packing and drops the kernel-block
 # split, so correct the selection before `init_attn_backend` consumes it.
 vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel_block_sizes
 
-# vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers,
-# which Ascend overrides with direct raw-allocation binding.
+# HiSparse prepares Indexer tuples before Core binds the cache. The
+# upstream Indexer hook calls squeeze() on a single tensor.
 vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
 
 

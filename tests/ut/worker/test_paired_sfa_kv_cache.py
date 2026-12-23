@@ -19,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
@@ -147,7 +148,7 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
         indexer_name: SimpleNamespace(get_attn_backend=lambda: AscendSFAIndexerBackend),
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE])
+    caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE])
     components = caches[main_name]
     assert len(components) == (1 if packed else 2)
     if not packed:
@@ -180,9 +181,7 @@ def test_k31_unified_allocation_with_empty_attention_group(monkeypatch, vllm_con
     monkeypatch.setattr(
         attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("unexpected legacy allocation"))
     )
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
-    )
+    caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups))
     assert caches.keys() == specs.keys()
     first, shared, separate = (caches[f"model.layers.{i}.linear_attn"][0] for i in range(3))
     assert first.data_ptr() == shared.data_ptr()
@@ -209,12 +208,10 @@ def test_k31_unified_paired_cache_mooncake_registration(monkeypatch, vllm_config
         **{name: SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend) for name in kda},
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    unified = Mock(wraps=attn_utils.unified_allocate_kv_cache)
-    monkeypatch.setattr(attn_utils, "unified_allocate_kv_cache", unified)
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
-    )
-    unified.assert_called_once()
+    core_allocate = Mock(wraps=attn_utils.allocate_kv_cache)
+    monkeypatch.setattr(attn_utils, "allocate_kv_cache", core_allocate)
+    caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups))
+    core_allocate.assert_called_once()
     (packed,) = caches[main]
     key, scale = caches[indexer]
     nope, rope = caches[draft]

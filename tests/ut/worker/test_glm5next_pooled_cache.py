@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
@@ -146,10 +147,10 @@ def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
     monkeypatch.setattr(
         attn_utils,
         "_allocate_kv_cache",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GLM-Next must use unified_allocate_kv_cache")),
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GLM-Next must use Core allocation")),
     )
 
-    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [8, 2, 8])
+    caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [8, 2, 8])
 
     expected_backing_size = plan.kv_cache_tensors[0].size
     assert allocated_sizes == [(expected_backing_size, 2 * 1024 * 1024)]
@@ -206,7 +207,7 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
 
-    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_size, 2, 8])
+    caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_size, 2, 8])
     key, scale = caches[INDEXER]
     descriptor = next(d for d in plan.kv_cache_tensors if INDEXER in get_kv_cache_tensor_layers(d))
     page_bytes = descriptor.block_stride
