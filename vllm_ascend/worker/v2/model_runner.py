@@ -358,7 +358,8 @@ class NPUModelRunner(GPUModelRunner):
             with track_host_offload_owners() as owners:
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
-                    if getattr(self.speculative_config, "custom_method", None) == "loopmax":
+                    speculative_config = getattr(self.vllm_config, "speculative_config", None)
+                    if getattr(speculative_config, "custom_method", None) == "loopmax":
                         before_drafter = torch.npu.memory_allocated(self.device)
                         self.speculator.bind_model(self.model)
                         self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_drafter

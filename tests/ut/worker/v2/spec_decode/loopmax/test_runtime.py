@@ -67,14 +67,17 @@ class TestLoopMaxRuntime(TestCase):
             )
             for method, scale, greedy, width in (("greedy", None, True, None), ("probabilistic", 0.5, False, 47)):
                 with self.subTest(method=method):
-                    options = {} if width is None else {"num_speculative_tokens": width}
+                    options: dict[str, int | float] = {}
+                    if width is not None:
+                        options["num_speculative_tokens"] = width
+                    if scale is not None and "draft_temperature_scale" in SpeculativeConfig.__dataclass_fields__:
+                        options["draft_temperature_scale"] = scale
                     config.speculative_config = SpeculativeConfig(
                         method="loopmax",
                         model="local-drafter",
                         target_model_config=model,
                         target_parallel_config=parallel,
                         draft_sample_method=method,
-                        draft_temperature_scale=scale,
                         **options,
                     )
                     speculator = init_speculator(config, torch.device("cpu"))
