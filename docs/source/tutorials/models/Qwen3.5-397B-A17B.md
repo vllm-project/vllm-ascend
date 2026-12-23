@@ -1994,7 +1994,7 @@ ock.mmc.local_service.storage.enabled = false
 **Example: DRAM and SSD pool:** update the DRAM-only provider configuration with the following values:
 
 ```ini
-ock.mmc.local_service.dram.size = 40GB
+ock.mmc.local_service.dram.size = 30GB
 ock.mmc.local_service.storage.enabled = true
 ubsio.disk.path = <DEDICATED_SSD_DEVICE>
 ubsio.mem.size_in_gb = 600
