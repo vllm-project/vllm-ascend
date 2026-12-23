@@ -18,12 +18,11 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
-from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import (
-    prepare_gbsa_and_quantize_qsa_query,
-    quantize_qsa_query,
-)
+from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 C8_PROBABILITY_QUANT_SCALE = 127.0
+_MAX_FUSED_C8_QUERY_ROWS = 256
+_MIN_SORTED_GROUPS = 32
 
 # The reused native library may expose the out variant before the Python
 # wrapper gains its keyword. Both ABIs must support it; decide outside capture.
@@ -185,41 +184,29 @@ def qsa_gbsa_attention(
     fuse_c8_q = (
         is_int8
         and query.device.type == "npu"
-        and 0 < query.shape[0] <= 256
-        and (compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS) >= 32
+        and 0 < query.shape[0] <= _MAX_FUSED_C8_QUERY_ROWS
+        and (compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS) >= _MIN_SORTED_GROUPS
         and compact_indices.stride(1) == 1
     )
+    prep_kwargs: dict[str, object] = {}
+    if saved_row_lengths:
+        prep_kwargs["saved_row_lengths"] = True
+    if fused_used_q is not None:
+        prep_kwargs["used_q_out"] = fused_used_q
     if fuse_c8_q:
-        sparse_idx, sparse_count, kv_lengths, cu_q, page_table, q_input, q_scale = (
-            prepare_gbsa_and_quantize_qsa_query(
-                compact_indices,
-                logical_positions,
-                seq_lens,
-                token_to_req,
-                block_table,
-                num_kv_heads,
-                query,
-                query_start_loc,
-                saved_row_lengths=saved_row_lengths,
-                used_q_out=fused_used_q,
-            )
-        )
-    else:
-        prep_kwargs: dict[str, object] = {}
-        if saved_row_lengths:
-            prep_kwargs["saved_row_lengths"] = True
-        if fused_used_q is not None:
-            prep_kwargs["used_q_out"] = fused_used_q
-        sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
-            compact_indices,
-            logical_positions,
-            seq_lens,
-            token_to_req,
-            block_table,
-            num_kv_heads,
-            query_start_loc,
-            **prep_kwargs,
-        )
+        q_input = torch.empty(query.shape, dtype=torch.int8, device=query.device)
+        q_scale = torch.empty(query.shape[:2], dtype=torch.float32, device=query.device)
+        prep_kwargs.update(c8_query=query, q_codes_out=q_input, q_scales_out=q_scale)
+    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
+        compact_indices,
+        logical_positions,
+        seq_lens,
+        token_to_req,
+        block_table,
+        num_kv_heads,
+        query_start_loc,
+        **prep_kwargs,
+    )
     if fused_used_q is not None:
         used_q = fused_used_q
     # FULL graph slots can reserve more queries than a padded request has KV.

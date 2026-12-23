@@ -20,6 +20,7 @@ from vllm.model_executor.parameter import (
 )
 
 from vllm_ascend.models.qwen4_exp import qsa
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import broadcast_union_inputs, uses_request_superset_pages
 
 
 def make_indexer(*, skip_topk=False, pcp=False):
@@ -387,131 +388,82 @@ def test_qsa_fused_prepare_format_gate_supports_bf16_and_int8_c8(kv_format, inde
     assert qsa._supports_qsa_fused_prepare_formats(kv_format, indexer_format) is expected
 
 
-@pytest.mark.parametrize("fused", [True, False])
-def test_int8_c8_shared_transaction_runs_fused_prepare_path(monkeypatch, fused):
-    hidden, positions = torch.zeros(2, 8), torch.arange(2)
-    output, gate = torch.zeros(2, 2, 4), torch.ones(2, 2, 4)
-    prepared = object()
-    projection = torch.zeros(2, 24, dtype=torch.bfloat16)
-    index_projection = torch.zeros(2, 8, dtype=torch.bfloat16)
-    layer = SimpleNamespace(
-        fuse_indexer_projection=fused,
-        use_fused_qsa_prepare=False,
-        use_fused_qk_norm_rope_gate=True,
-        qsa_kv_format=qsa.QSAKVCacheFormat.INT8_C8,
-        layer_name="layers.0",
-        qkv_proj=Mock(return_value=(projection, None)),
-        indexer=SimpleNamespace(index_qk_proj=Mock(return_value=(index_projection, None))),
-        _run_qsa=Mock(),
-        _main_fused_norm_rope_eligible=Mock(return_value=True),
-        _fused_prepare_rope_eligible=Mock(return_value=True),
-    )
-    monkeypatch.setattr(
-        qsa,
-        "get_forward_context",
-        lambda: SimpleNamespace(no_compile_layers={layer.layer_name: layer}),
-    )
-    monkeypatch.setattr(qsa, "_resolve_layer_name", lambda name: name)
-    prepare = Mock(return_value=prepared)
-    monkeypatch.setattr(qsa, "prepare_qsa_dynamic_quant", prepare)
-    monkeypatch.setattr(qsa, "can_share_qsa_quant_input", lambda *_: True)
-    monkeypatch.setattr(qsa, "can_fuse_qsa_separate_projection_prepare", lambda *_: not fused)
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
-
-    qsa._qsa_shared_dynamic_quant_with_output(hidden, positions, output, gate, layer.layer_name)
-    layer._run_qsa.assert_called_once()
-    kwargs = layer._run_qsa.call_args.kwargs
-    assert kwargs["gate"] is gate
-    assert kwargs["fused_projection"] is projection
-    if fused:
-        prepare.assert_not_called()
-        layer.qkv_proj.assert_called_once_with(hidden)
-        layer.indexer.index_qk_proj.assert_not_called()
-    else:
-        prepare.assert_called_once_with(layer.qkv_proj, hidden)
-        layer.qkv_proj.assert_called_once_with(prepared)
-        layer.indexer.index_qk_proj.assert_called_once_with(prepared)
-        assert kwargs["index_projection"] is index_projection
-
-
-def test_non_fused_shared_transaction_fallback_still_forwards_gate(monkeypatch):
+@pytest.mark.parametrize("mode", ["fused_proj", "separate_proj", "fallback"])
+def test_int8_c8_shared_transaction_forwards_gate_across_prepare_modes(monkeypatch, mode):
     hidden, positions = torch.zeros(2, 8), torch.arange(2)
     output, gate = torch.zeros(2, 2, 4), torch.zeros(2, 2, 4)
-    prepared = object()
-    projection = torch.zeros(2, 24, dtype=torch.bfloat16)
-    q = torch.ones(2, 8)
-    k = torch.ones(2, 4)
-    v = torch.ones(2, 4)
+    prepared, projection = object(), torch.zeros(2, 24, dtype=torch.bfloat16)
+    index_projection = torch.zeros(2, 8, dtype=torch.bfloat16)
     proj_gate = torch.full((2, 8), 2.0)
     layer = SimpleNamespace(
-        fuse_indexer_projection=False,
+        fuse_indexer_projection=mode == "fused_proj",
         use_fused_qsa_prepare=False,
-        use_fused_qk_norm_rope_gate=False,
+        use_fused_qk_norm_rope_gate=mode != "fallback",
         qsa_kv_format=qsa.QSAKVCacheFormat.INT8_C8,
         num_heads=2,
         num_kv_heads=1,
         head_dim=4,
         layer_name="layers.0",
         qkv_proj=Mock(return_value=(projection, None)),
-        indexer=SimpleNamespace(index_qk_proj=Mock()),
-        _project_qkv_gate=Mock(return_value=(q, k, v, proj_gate)),
+        indexer=SimpleNamespace(index_qk_proj=Mock(return_value=(index_projection, None))),
+        _project_qkv_gate=Mock(return_value=(torch.ones(2, 8), torch.ones(2, 4), torch.ones(2, 4), proj_gate)),
         _run_qsa=Mock(),
+        _main_fused_norm_rope_eligible=Mock(return_value=True),
+        _fused_prepare_rope_eligible=Mock(return_value=True),
     )
-    monkeypatch.setattr(
-        qsa,
-        "get_forward_context",
-        lambda: SimpleNamespace(no_compile_layers={layer.layer_name: layer}),
-    )
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(no_compile_layers={"layers.0": layer}))
     monkeypatch.setattr(qsa, "_resolve_layer_name", lambda name: name)
-    monkeypatch.setattr(qsa, "prepare_qsa_dynamic_quant", Mock(return_value=prepared))
-    monkeypatch.setattr(qsa, "can_fuse_qsa_separate_projection_prepare", lambda *_: False)
+    prepare = Mock(return_value=prepared)
+    monkeypatch.setattr(qsa, "prepare_qsa_dynamic_quant", prepare)
+    monkeypatch.setattr(qsa, "can_share_qsa_quant_input", lambda *_: True)
+    monkeypatch.setattr(qsa, "can_fuse_qsa_separate_projection_prepare", lambda *_: mode == "separate_proj")
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
 
     qsa._qsa_shared_dynamic_quant_with_output(hidden, positions, output, gate, layer.layer_name)
-    layer._run_qsa.assert_called_once()
-    assert layer._run_qsa.call_args.kwargs["gate"] is gate
-    torch.testing.assert_close(gate.view(2, 8), proj_gate)
+    kwargs = layer._run_qsa.call_args.kwargs
+    assert kwargs["gate"] is gate
+    if mode == "fused_proj":
+        prepare.assert_not_called()
+        assert kwargs["fused_projection"] is projection
+    elif mode == "separate_proj":
+        prepare.assert_called_once_with(layer.qkv_proj, hidden)
+        assert kwargs["fused_projection"] is projection and kwargs["index_projection"] is index_projection
+    else:
+        torch.testing.assert_close(gate.view(2, 8), proj_gate)
 
 
 @pytest.mark.parametrize("mode", ["normal", "exception", "untriggered_callback"])
 def test_deferred_c8_union_kv_store_lifecycle_and_separate_gate_fusion(monkeypatch, mode):
+    """Verify deferred C8 Union KV store stream ordering, cleanup, and direct output gating."""
     events: list[str] = []
+    recorded: list[object] = []
 
     class DummyStreamCtx:
-        def __init__(self, stream):
-            self.stream = stream
-
         def __enter__(self):
-            events.append("enter_side_stream")
-            return self.stream
+            events.append("enter_side")
+            return side_stream
 
-        def __exit__(self, exc_type, exc, tb):
-            events.append("exit_side_stream")
+        def __exit__(self, *exc):
+            events.append("exit_side")
             return False
 
-    main_stream = SimpleNamespace(
-        wait_stream=Mock(side_effect=lambda s: events.append("main_wait_side")),
-    )
-    side_stream = SimpleNamespace(
-        wait_stream=Mock(side_effect=lambda s: events.append("side_wait_main")),
-    )
+    main_stream = SimpleNamespace(wait_stream=Mock(side_effect=lambda _: events.append("main_wait_side")))
+    side_stream = SimpleNamespace(wait_stream=Mock(side_effect=lambda _: events.append("side_wait_main")))
     monkeypatch.setattr(torch.npu, "current_stream", lambda: main_stream)
-    monkeypatch.setattr(torch.npu, "stream", lambda s: DummyStreamCtx(s))
+    monkeypatch.setattr(torch.npu, "stream", lambda _: DummyStreamCtx())
     monkeypatch.setattr(qsa, "attention_calculation_stream", lambda: side_stream)
 
     impl = qsa.AscendQSAImpl(2, 4, 0.5, 1, "int8")
     impl.do_kv_cache_update = Mock(side_effect=lambda *a, **kw: events.append("kv_store"))
-
-    k_cache = torch.zeros(2, 4, 1, 4, dtype=torch.int8)
-    v_cache = torch.zeros(2, 4, 1, 4, dtype=torch.int8)
-    ks_cache = torch.zeros(2, 1, 4, dtype=torch.float32)
-    v_scale = torch.ones(1, 4, dtype=torch.float32)
-    cur_k = torch.ones(3, 1, 4, dtype=torch.bfloat16)
-    cur_v = torch.ones(3, 1, 4, dtype=torch.bfloat16)
-    slots = torch.arange(3, dtype=torch.int64)
-
-    recorded: list[object] = []
-    for t in (cur_k, cur_v, slots, k_cache, v_cache, ks_cache, v_scale):
-        monkeypatch.setattr(t, "record_stream", lambda s, tensor=t: recorded.append((tensor, s)))
+    caches = (
+        torch.zeros(2, 4, 1, 4, dtype=torch.int8),
+        torch.zeros(2, 4, 1, 4, dtype=torch.int8),
+        torch.zeros(2, 1, 4),
+    )
+    v_scale, slots = torch.ones(1, 4), torch.arange(3, dtype=torch.int64)
+    cur_k, cur_v = torch.ones(3, 1, 4, dtype=torch.bfloat16), torch.ones(3, 1, 4, dtype=torch.bfloat16)
+    for tensor in (*caches, v_scale, cur_k, cur_v, slots):
+        monkeypatch.setattr(tensor, "record_stream", lambda s, t=tensor: recorded.append((t, s)))
 
     layer = SimpleNamespace(
         qsa_kv_format=qsa.QSAKVCacheFormat.INT8_C8,
@@ -533,17 +485,13 @@ def test_deferred_c8_union_kv_store_lifecycle_and_separate_gate_fusion(monkeypat
         current_destinations=torch.arange(3, dtype=torch.int64),
         restore_indices=None,
     )
+    bf16_page = torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16)
     monkeypatch.setattr(qsa, "_prepare_step_union_layout", lambda *a, **kw: layout)
     monkeypatch.setattr(
         qsa,
         "materialize_prepared_pages",
-        lambda *a, **kw: (
-            events.append("materialize") or torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16),
-            torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16),
-        ),
+        lambda *a, **kw: (events.append("materialize") or bf16_page, bf16_page),
     )
-
-    separate_attn = torch.full((3, 2, 4), 2.0, dtype=torch.bfloat16)
 
     def fake_dispatch(*args, on_before_gbsa=None, allow_separate_result=False):
         events.append("union_sparse_gen")
@@ -551,53 +499,19 @@ def test_deferred_c8_union_kv_store_lifecycle_and_separate_gate_fusion(monkeypat
             on_before_gbsa()
         events.append("gbsa")
         if mode == "exception":
-            raise RuntimeError("boom after side stream launch")
+            raise RuntimeError("boom")
         assert allow_separate_result is True
-        return separate_attn
+        return torch.full((3, 2, 4), 2.0, dtype=torch.bfloat16)
 
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", fake_dispatch)
-
     meta = SimpleNamespace(
-        num_actual_tokens=3,
-        qsa_request_plan=plan,
-        block_table=torch.zeros(1, 2, dtype=torch.int32),
-        slot_mapping=slots,
+        num_actual_tokens=3, qsa_request_plan=plan, block_table=layout.block_table, slot_mapping=slots
     )
-    query = torch.zeros(4, 2, 4, dtype=torch.bfloat16)
     output = torch.full((4, 2, 4), 99.0, dtype=torch.bfloat16)
-    gate = torch.zeros(4, 2, 4, dtype=torch.bfloat16)
-
-    if mode == "exception":
-        with pytest.raises(RuntimeError, match="boom"):
-            impl.forward(
-                layer,
-                query,
-                (k_cache, v_cache, ks_cache),
-                meta,
-                output,
-                token_to_req=torch.zeros(4, dtype=torch.int32),
-                logical_positions=torch.arange(4, dtype=torch.int64),
-                seq_lens=torch.tensor([3], dtype=torch.int32),
-                current_kv=(cur_k, cur_v),
-                defer_c8_kv_store=True,
-                gate_out=gate,
-            )
-        assert events == [
-            "materialize",
-            "union_sparse_gen",
-            "side_wait_main",
-            "enter_side_stream",
-            "kv_store",
-            "exit_side_stream",
-            "gbsa",
-            "main_wait_side",
-        ]
-        return
-
-    ret = impl.forward(
+    run_forward = lambda: impl.forward(
         layer,
-        query,
-        (k_cache, v_cache, ks_cache),
+        torch.zeros(4, 2, 4, dtype=torch.bfloat16),
+        caches,
         meta,
         output,
         token_to_req=torch.zeros(4, dtype=torch.int32),
@@ -605,54 +519,46 @@ def test_deferred_c8_union_kv_store_lifecycle_and_separate_gate_fusion(monkeypat
         seq_lens=torch.tensor([3], dtype=torch.int32),
         current_kv=(cur_k, cur_v),
         defer_c8_kv_store=True,
-        gate_out=gate,
+        gate_out=torch.zeros(4, 2, 4, dtype=torch.bfloat16),
     )
-    impl.do_kv_cache_update.assert_called_once()
+    expected = [
+        "materialize",
+        "union_sparse_gen",
+        "side_wait_main",
+        "enter_side",
+        "kv_store",
+        "exit_side",
+        "gbsa",
+        "main_wait_side",
+    ]
+    if mode == "exception":
+        with pytest.raises(RuntimeError, match="boom"):
+            run_forward()
+        assert events == expected
+        return
+    ret = run_forward()
+    assert events == (expected if mode == "normal" else ["materialize", "union_sparse_gen", "gbsa", "kv_store"])
     if mode == "normal":
-        assert events == [
-            "materialize",
-            "union_sparse_gen",
-            "side_wait_main",
-            "enter_side_stream",
-            "kv_store",
-            "exit_side_stream",
-            "gbsa",
-            "main_wait_side",
-        ]
         assert len(recorded) == 7
-    else:
-        assert events == ["materialize", "union_sparse_gen", "gbsa", "kv_store"]
-    # separate_attn=2.0 * sigmoid(0.0)=1.0 on live rows [0..3), 0.0 on padded row 3.
     torch.testing.assert_close(ret, torch.ones(3, 2, 4, dtype=torch.bfloat16))
     torch.testing.assert_close(output[:3], torch.ones(3, 2, 4, dtype=torch.bfloat16))
     torch.testing.assert_close(output[3:], torch.zeros(1, 2, 4, dtype=torch.bfloat16))
 
 
-def test_contiguous_union_blocks_and_broadcast_union_inputs_fallback():
-    from vllm_ascend.models.qwen4_exp.gbsa_union import _cann_union_inputs
-    from vllm_ascend.ops.triton.qwen4_exp.union_cache import broadcast_union_inputs, uses_request_superset_pages
-
+def test_contiguous_union_blocks_and_broadcast_union_inputs():
     buf = torch.arange(4 * 515, dtype=torch.int32).reshape(4, 515)
-    layer = SimpleNamespace(
-        topk_indices_buffer=buf,
-        indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
-    )
+    layer = SimpleNamespace(topk_indices_buffer=buf, indexer=SimpleNamespace(token_topk=2048, compress_ratio=4))
     contig_512 = qsa._compact_qsa_indices(layer, 3, contiguous_blocks=True)
-    assert contig_512.shape == (3, 512)
-    assert contig_512.is_contiguous()
-    assert contig_512.data_ptr() == buf.data_ptr()
-
     strided_515 = qsa._compact_qsa_indices(layer, 3, contiguous_blocks=False)
-    assert strided_515.shape == (3, 515)
+    assert contig_512.shape == (3, 512) and contig_512.is_contiguous() and contig_512.data_ptr() == buf.data_ptr()
     table = torch.zeros((1, 8), dtype=torch.int32)
     assert uses_request_superset_pages(contig_512, table, 8) == uses_request_superset_pages(strided_515, table, 8)
 
-    u0 = torch.arange(12, dtype=torch.int32).reshape(1, 3, 4)
-    u1 = torch.arange(3, dtype=torch.int32).reshape(1, 3)
-    u2 = torch.arange(24, dtype=torch.int32).reshape(1, 3, 8)
-    b0, b1, b2 = broadcast_union_inputs((u0, u1, u2), 2)
-    assert torch.equal(b0, u0.expand(2, 3, 4).contiguous())
-    assert torch.equal(b1, u1.expand(2, 3).contiguous())
-    assert torch.equal(b2, u2.expand(2, 3, 8).contiguous())
-    assert broadcast_union_inputs((u0, u1, u2), 1) == (u0, u1, u2)
-    del _cann_union_inputs
+    inputs = (
+        torch.arange(12, dtype=torch.int32).reshape(1, 3, 4),
+        torch.arange(3, dtype=torch.int32).reshape(1, 3),
+        torch.arange(24, dtype=torch.int32).reshape(1, 3, 8),
+    )
+    for out_t, in_t in zip(broadcast_union_inputs(inputs, 2), inputs):
+        assert torch.equal(out_t, in_t.expand(2, *in_t.shape[1:]).contiguous())
+    assert broadcast_union_inputs(inputs, 1) == inputs

@@ -1159,6 +1159,12 @@ def _prepare_step_union_layout(
     )
 
 
+_MAX_FUSED_GATE_WIDTH = 8192
+_C8_DECODE_FUSED_STORE_MAX_TOKENS = 256
+_C8_PREFILL_DEFER_MIN_TOKENS = 256
+_VALID_COMPRESS_MIN_ROWS = 256
+
+
 def _apply_qsa_gate_out(
     output: torch.Tensor,
     gate_out: torch.Tensor | None,
@@ -1171,31 +1177,20 @@ def _apply_qsa_gate_out(
     rows = output.shape[0]
     live_rows = min(max(int(num_tokens), 0), rows)
     separate_src = src is not None and (live_rows == 0 or src.data_ptr() != output.data_ptr())
-    if output.device.type != "npu":
-        if separate_src and src is not None and live_rows > 0:
-            output[:live_rows].copy_(src[:live_rows].view_as(output[:live_rows]))
-        if live_rows > 0:
-            gated = (
-                output[:live_rows].to(torch.float32)
-                * torch.sigmoid(gate_out[:live_rows].view_as(output[:live_rows]).to(torch.float32))
-            ).to(output.dtype)
-            output[:live_rows].copy_(gated)
-        if rows > live_rows:
-            output[live_rows:].zero_()
-        return
-    if separate_src and src is not None:
-        _qsa_gate.qsa_sigmoid_mul_out(
-            src.view(src.shape[0], -1),
-            gate_out.view(rows, -1),
-            output.view(rows, -1),
-            live_rows,
-        )
-    else:
+    if output.device.type == "npu" and not separate_src:
         torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
             output.view(rows, -1),
             gate_out.view(rows, -1),
             live_rows,
         )
+        return
+    src_tensor = src if (separate_src and src is not None) else output
+    _qsa_gate.qsa_sigmoid_mul_out(
+        src_tensor.view(src_tensor.shape[0], -1),
+        gate_out.view(rows, -1),
+        output.view(rows, -1),
+        live_rows,
+    )
 
 
 def _can_fuse_c8_output_gate(layer: Any) -> bool:
@@ -1208,7 +1203,7 @@ def _can_fuse_c8_output_gate(layer: Any) -> bool:
         and layer_kv_format(layer, kv_dtype) is QSAKVCacheFormat.INT8_C8
         and getattr(layer, "hisparse_cache", None) is None
         and getattr(layer, "o_rot", None) is None
-        and 0 < width <= 8192
+        and 0 < width <= _MAX_FUSED_GATE_WIDTH
         and native_impl
     )
 
@@ -1436,6 +1431,10 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 else:
                     logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
 
+            def _store_current_c8_kv() -> None:
+                assert current_kv is not None
+                self.do_kv_cache_update(layer, current_kv[0], current_kv[1], kv_cache, attn_metadata.slot_mapping)
+
             def _launch_deferred_c8_kv_store() -> None:
                 nonlocal c8_store_stream, c8_kv_stored
                 if c8_kv_stored or main_stream is None or current_kv is None:
@@ -1449,13 +1448,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     fa_v = getattr(layer, "fa_v", None)
                     if fa_v is not None and getattr(fa_v, "scale", None) is not None:
                         fa_v.scale.record_stream(c8_store_stream)
-                    self.do_kv_cache_update(
-                        layer,
-                        current_kv[0],
-                        current_kv[1],
-                        kv_cache,
-                        attn_metadata.slot_mapping,
-                    )
+                    _store_current_c8_kv()
 
             allow_separate_result = bool(
                 gate_out is not None
@@ -1484,23 +1477,12 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 )
                 if main_stream is not None and not c8_kv_stored and current_kv is not None:
                     c8_kv_stored = True
-                    self.do_kv_cache_update(
-                        layer,
-                        current_kv[0],
-                        current_kv[1],
-                        kv_cache,
-                        attn_metadata.slot_mapping,
-                    )
+                    _store_current_c8_kv()
             finally:
                 if c8_store_stream is not None and main_stream is not None:
                     main_stream.wait_stream(c8_store_stream)
             if gate_out is not None:
-                _apply_qsa_gate_out(
-                    output,
-                    gate_out,
-                    num_tokens,
-                    src=result if allow_separate_result else None,
-                )
+                _apply_qsa_gate_out(output, gate_out, num_tokens, src=result if allow_separate_result else None)
                 return output[:num_tokens]
             return result
 
@@ -1741,16 +1723,16 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         compressed_metadata.qsa_score_weights = buffers["score_weights"]
         compressed_metadata.qsa_valid_compress_rows = None
         if (
-            rows >= 256
+            rows >= _VALID_COMPRESS_MIN_ROWS
             and device.type == "npu"
             and not torch.npu.is_current_stream_capturing()
             and getattr(layer.indexer, "qsa_indexer_format", None) is QSAIndexerFormat.INT8_DYNAMIC
-            and int(layer.indexer.compress_ratio) == 4
+            and int(layer.indexer.compress_ratio) == GBSA_COMPRESS_RATIO
             and compressed_metadata.slot_mapping.shape[0] >= rows
             and rows <= buffers["token_arange"].shape[0]
         ):
             cslots = compressed_metadata.slot_mapping[:rows]
-            k = min(rows // 4 + max(requests, 1) + 4, rows)
+            k = min(rows // GBSA_COMPRESS_RATIO + max(requests, 1) + GBSA_COMPRESS_RATIO, rows)
             if k < rows:
                 keys = torch.where(cslots >= 0, rows - buffers["token_arange"][:rows], -1)
                 _, top_idx = torch.topk(keys.float(), k=k, sorted=False)
@@ -2465,8 +2447,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
         flat_output = output.view(rows, -1)
         if _can_fuse_c8_output_gate(self):
-            gated = flat_output
-        elif use_qsa_hotpath():
+            result, _ = self.o_proj(flat_output)
+            return result
+        if use_qsa_hotpath():
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
@@ -2768,6 +2751,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
     ) -> None:
+        """Prepare QKV/Indexer inputs, select sparse blocks, update KV cache, and dispatch QSA."""
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
@@ -2869,7 +2853,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and source_row_map is None
             and pcp_context is None
             and rotated is None
-            and num_tokens <= 256
+            and num_tokens <= _C8_DECODE_FUSED_STORE_MAX_TOKENS
             and len(self.kv_cache) == 3
             and getattr(self, "fa_v", None) is not None
         )
@@ -2931,9 +2915,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and not getattr(self, "is_mtp_qsa", False)
             and not self.indexer.skip_topk
             and self.topk_indices_buffer.is_contiguous()
-            and self.indexer.compress_ratio == 4
+            and self.indexer.compress_ratio == GBSA_COMPRESS_RATIO
             and block_topk > 0
-            and self.indexer.token_topk % 4 == 0
+            and self.indexer.token_topk % GBSA_COMPRESS_RATIO == 0
             and (block_topk & (block_topk - 1)) == 0
             and request_plan is not None
             and not request_plan.decode_spans
@@ -3001,7 +2985,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and effective_kv_format is QSAKVCacheFormat.INT8_C8
             and request_plan is not None
             and not request_plan.decode_spans
-            and num_tokens >= 256
+            and num_tokens >= _C8_PREFILL_DEFER_MIN_TOKENS
             and query.device.type == "npu"
             and not torch.npu.is_current_stream_capturing()
         )

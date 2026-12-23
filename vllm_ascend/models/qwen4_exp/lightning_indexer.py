@@ -557,10 +557,18 @@ def qsa_select_paged_tokens_lightning_v2(
         pack_target,
     )
     if main_key is None or not hotpath:
-        pack_qsa_group_indices_npu(*pack_args, write_residual=not use_block_only)
+        if use_block_only:
+            pack_qsa_group_indices_npu(*pack_args, write_residual=False)
+        else:
+            pack_qsa_group_indices_npu(*pack_args)
     else:
         # Only the capability-gated companion wrapper accepts main-KV storage.
         joint_pack = cast(Callable[..., torch.Tensor], pack_qsa_group_indices_npu)
+        c8_kwargs = (
+            {"key_scale_cache": main_key_scale_cache, "v_scale": main_v_scale}
+            if (main_key_scale_cache is not None or main_v_scale is not None)
+            else {}
+        )
         joint_pack(
             *pack_args,
             key=main_key,
@@ -569,7 +577,6 @@ def qsa_select_paged_tokens_lightning_v2(
             value_cache=main_value_cache,
             slot_mapping=main_slot_mapping,
             source_row_map=main_source_row_map,
-            key_scale_cache=main_key_scale_cache,
-            v_scale=main_v_scale,
+            **c8_kwargs,
         )
     return out
