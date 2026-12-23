@@ -1761,7 +1761,7 @@ def test_qwen4_dspark_draft_groups_once_shares_r0_and_falls_back_cleanly(monkeyp
 
 
 def test_collect_cache_layouts_keeps_qwen4_draft_specs_unpadded(monkeypatch) -> None:
-    """_collect_cache_layouts must pad target QSA layers to Mamba size while keeping draft layers unpadded."""
+    """Collection tags draft layers and defers target padding to Qwen4 cache grouping."""
     from tests.ut.kvpp_utils import make_layer_cache_configs
 
     qsa_backend = SimpleNamespace(
@@ -1820,7 +1820,8 @@ def test_collect_cache_layouts_keeps_qwen4_draft_specs_unpadded(monkeypatch) -> 
     collected, _ = attn_utils_v2._collect_cache_layouts(vllm_config)
     assert collected["draft_model.layers.0.self_attn.attn"].page_size_padded is None
     assert collected["draft_model.layers.0.self_attn.attn"].is_draft is True
-    assert collected["model.layers.3.self_attn.attn"].page_size_padded == mamba_spec.page_size_bytes
+    assert collected["model.layers.3.self_attn.attn"].page_size_bytes == main_spec.page_size_bytes
+    assert collected["model.layers.0.linear_attn"].page_size_bytes == mamba_spec.page_size_bytes
 
 
 @pytest.mark.parametrize(
