@@ -21,10 +21,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch._dynamo.backends.common import aot_autograd
+from vllm import envs
 from vllm.config.vllm import set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.distributed import parallel_state
+from vllm_ascend.ops import vocab_parallel_embedding as vocab
 from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendLogitsProcessor,
     AscendParallelLMHead,
@@ -45,8 +51,6 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     ],
 )
 def test_optional_head_projection(monkeypatch, has_hook, tp_size, has_bias, accepted):
-    from vllm.model_executor.layers.logits_processor import LogitsProcessor
-
     hidden = torch.empty((4, 8), device="meta")
     bias = torch.empty(16, device="meta") if has_bias else None
     head = SimpleNamespace(tp_size=tp_size)
@@ -86,6 +90,71 @@ def test_draft_projection_uses_local_shard_without_changing_target():
     assert processor._apply_head(head, hidden, None) is project.return_value
     project.assert_called_once_with(head, hidden, processor.head_dtype)
     head.projection_hook.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "local_shard",
+        "linear",
+        "default_bf16",
+        "empty",
+        "nz",
+        "noncontiguous",
+        "quantized",
+        "custom",
+        "bias",
+        "compatibility",
+        "batch_invariant",
+    ],
+)
+def test_fp32_head_keeps_eligible_vocab_shard_in_bf16(monkeypatch, case):
+    class NpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu:0")
+
+    hidden = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4).as_subclass(NpuTensor)
+    weight = torch.arange(20, dtype=torch.bfloat16).reshape(5, 4).as_subclass(NpuTensor)
+    head = SimpleNamespace(tp_size=8, quant_method=UnquantizedEmbeddingMethod(), weight=weight)
+    if case == "linear":
+        head.quant_method = UnquantizedLinearMethod()
+    elif case == "empty":
+        hidden = hidden[:0]
+    elif case == "noncontiguous":
+        head.weight = weight.t().contiguous().t()
+    elif case == "quantized":
+        head.quant_method = object()
+        del head.weight  # Packed heads need not expose a dense weight.
+    elif case == "custom":
+        head.projection_hook = MagicMock(return_value=None)
+    config = MagicMock()
+    config.model_config.head_dtype = torch.bfloat16 if case == "default_bf16" else torch.float32
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(40)
+    family = DeviceAdaptorFamily.COMPATIBILITY if case == "compatibility" else DeviceAdaptorFamily.STANDARD
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", case == "batch_invariant")
+    monkeypatch.setattr(vocab, "get_current_hardware_profile", lambda: SimpleNamespace(device_adaptor_family=family))
+    monkeypatch.setattr(vocab, "is_internal_npu_format", lambda t: case == "nz" and t is weight)
+    fallback = MagicMock()
+    monkeypatch.setattr(LogitsProcessor, "_apply_head", fallback)
+    mm = MagicMock(
+        side_effect=lambda x, w, *, out_dtype: x.as_subclass(torch.Tensor).float() @ w.as_subclass(torch.Tensor).float()
+    )
+    monkeypatch.setattr(torch, "mm", mm)
+    bias = torch.zeros(5) if case == "bias" else None
+    actual = processor._apply_head(head, hidden, bias)
+    if case in ("local_shard", "linear"):
+        expected = hidden.as_subclass(torch.Tensor).float() @ weight.as_subclass(torch.Tensor).float().t()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert mm.call_args.args[0].dtype == mm.call_args.args[1].dtype == torch.bfloat16
+        assert mm.call_args.kwargs["out_dtype"] == torch.float32
+        assert mm.call_args.args[1].data_ptr() == weight.data_ptr()
+        fallback.assert_not_called()
+    else:
+        assert actual is fallback.return_value
+        fallback.assert_called_once_with(head, hidden, bias)
+        mm.assert_not_called()
 
 
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 128

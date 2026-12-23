@@ -25,6 +25,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -54,6 +56,7 @@ from vllm_ascend.utils import (
     embedding_tp_enable,
     enable_pcp_embedding_lmhead_weight_sharding,
     get_potential_max_tokens,
+    is_internal_npu_format,
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
@@ -652,8 +655,21 @@ class AscendLogitsProcessor(LogitsProcessor):
         projection_hook = self.projection_hook
         if projection_hook is None:
             projection_hook = getattr(lm_head, "projection_hook", None)
-            if projection_hook is not None and lm_head.tp_size != 1:
-                projection_hook = None
+            if projection_hook is not None:
+                if lm_head.tp_size != 1:
+                    projection_hook = None
+            elif (
+                self.head_dtype == torch.float32
+                and hidden_states.device.type == "npu"
+                and get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.STANDARD
+                # Batch-invariant matmul overrides do not cover aten::mm.dtype.
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                # Project the local shard directly. The upstream NPU fallback
+                # casts the entire vocabulary weight to FP32 on every step.
+                weight = getattr(lm_head, "weight", None)
+                if isinstance(weight, torch.Tensor) and weight.ndim == 2 and not is_internal_npu_format(weight):
+                    projection_hook = project_fp32_lm_head
         if projection_hook is not None and embedding_bias is None:
             logits = projection_hook(lm_head, hidden_states, self.head_dtype)
             if logits is not None:
