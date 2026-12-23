@@ -28,11 +28,9 @@ test_cases:
       TEST_MF_TRANSPORT_FULL_MESH: "1"
     pd_server_envs:
       # Prefill
-      - HCCL_NPU_SOCKET_PORT_RANGE: "61400-61499"
-        HCCL_BUFFSIZE: "1024"
+      - VLLM_ENGINE_READY_TIMEOUT_S: "2400"
       # Decode
-      - HCCL_NPU_SOCKET_PORT_RANGE: "61500-61599"
-        HCCL_BUFFSIZE: "1024"
+      - VLLM_ENGINE_READY_TIMEOUT_S: "4800"
     pd_server_cmds:
       # Prefill (TP1, PIECEWISE, prefix caching)
       - - *model
