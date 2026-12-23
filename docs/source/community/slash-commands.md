@@ -31,7 +31,7 @@ Tests are run against both the community vLLM version and the latest release.
 
 ### /ci nightly
 
-Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `.github/workflows/configs/nightly_config.yaml`.
+Trigger specific nightly test cases on A2 and A3, or on the A3-560T cluster with `--a3-560t`. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `.github/workflows/configs/nightly_config.yaml`.
 
 > **Merge blocking:** a PR-triggered `/ci nightly` run is a pre-merge validation. When the **newest** non-presmoke run of a triggered workflow concludes `failure`, `cancelled`, `timed_out`, or `startup_failure`, it sets the `nightly-failure` label, and `ci-gate` blocks merging until the latest run of every triggered workflow succeeds. A run superseded by a newer run of the same workflow, and a newest run cancelled by the scheduled drain, carry no verdict and do not set the label. `/ci nightly --presmoke` runs do not affect the label, and `/ci weekly` is not part of this gate. See [Merge Blocking](../developer_guide/contribution/nightly_ci_test.md#merge-blocking).
 
@@ -45,6 +45,7 @@ Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Tes
 | `/ci nightly <test_cases> --log-path <path>` | Upload a test file or directory as a downloadable artifact |
 | `/ci nightly <test_cases> --profile` | Capture profiling traces during selected YAML-driven AISBench performance benchmarks |
 | `/ci nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vllm |
+| `/ci nightly <test_cases> --a3-560t` | Run on the A3-560T cluster (`Nightly-A3-560T`) instead of the regular A2 / A3 runners. Only test cases listed under the `a3-560t` section of `nightly_config.yaml` are dispatched; the other clusters are not requested |
 
 Use `--branch <name>` to specify a target branch. Without `--branch`, all arguments are treated as test cases (separated by commas or spaces) and the branch defaults to `main`.
 
@@ -134,6 +135,9 @@ continues to use the requested node mapping.
 
 # Enable AOP bisect for all tests
 /ci nightly all --aop_enabled
+
+# Run one test case on the A3-560T cluster
+/ci nightly DeepSeek-V4-Flash-W8A8-A3 --a3-560t
 
 # Run specific test with AOP on a release branch
 /ci nightly test_custom_op --branch releases/v0.24.0 --aop_enabled
