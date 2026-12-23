@@ -724,6 +724,19 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_rl_allocator_config(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.additional_config = {"rl_config": {"enabled": True}}
+        rounding = "max_non_split_rounding_mb:64"
+        conf = f"expandable_segments:True,{rounding}"
+        for sleep, expected in ((True, conf), (False, rounding)):
+            with self.subTest(sleep=sleep), patch.dict(os.environ, {"PYTORCH_NPU_ALLOC_CONF": conf}, clear=True):
+                config.model_config.enable_sleep_mode = sleep
+                init_ascend_config(config)
+                self.assertEqual(os.environ["PYTORCH_NPU_ALLOC_CONF"], expected)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_rl_config_enabled_refreshes_cached_config(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {"rl_config": {"enabled": True}}

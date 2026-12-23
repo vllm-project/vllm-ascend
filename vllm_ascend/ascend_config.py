@@ -441,7 +441,7 @@ class RlConfig:
     enable_training_consistency: bool = False
     enable_batch_invariant: bool = False
 
-    def apply(self, ascend_config: AscendConfig) -> None:
+    def apply(self, ascend_config: AscendConfig, *, enable_sleep_mode: bool = False) -> None:
         if not self.enabled:
             return
 
@@ -452,7 +452,8 @@ class RlConfig:
             )
         ascend_config.weight_nz_mode = 0
 
-        RlConfig._disable_expandable_segments()
+        if not enable_sleep_mode:
+            RlConfig._disable_expandable_segments()
 
         if self.enable_batch_invariant:
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
@@ -461,7 +462,7 @@ class RlConfig:
 
     @staticmethod
     def _disable_expandable_segments() -> None:
-        """Remove the allocator option that conflicts with sleep mode."""
+        """Keep the existing RL allocator defaults outside sleep mode."""
         npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "")
         if not npu_alloc_configs:
             return
@@ -2432,7 +2433,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # fields at their sentinel defaults.
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
-    new_config.rl_config.apply(new_config)
+    new_config.rl_config.apply(
+        new_config, enable_sleep_mode=getattr(vllm_config.model_config, "enable_sleep_mode", False)
+    )
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:

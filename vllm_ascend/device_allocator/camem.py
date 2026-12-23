@@ -18,7 +18,6 @@
 #
 import atexit
 import mmap
-import os
 from collections.abc import Collection
 from contextlib import contextmanager
 
@@ -111,16 +110,6 @@ class CaMemAllocator(CuMemAllocator):
             instance.release_pools()
         except Exception:
             logger.exception("CaMemAllocator singleton shutdown failed")
-
-    def __init__(self):
-        conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
-        assert "expandable_segments:True" not in conf, (
-            "Expandable segments are not compatible with memory pool. "
-            "Please track https://github.com/pytorch/pytorch/issues/147851 "
-            "for the latest updates."
-        )
-        super().__init__()
-        self.current_tag: str = CaMemAllocator.default_tag
 
     @staticmethod
     def _create_and_map(allocation_handle: HandleType) -> None:

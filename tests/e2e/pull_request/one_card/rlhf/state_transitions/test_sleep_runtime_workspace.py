@@ -6,10 +6,14 @@ from __future__ import annotations
 
 import os
 
+import pytest
 import torch
 from vllm import LLM, SamplingParams
 
 from tests.e2e.common.rlhf.common import MODEL_NAME
+from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper import (
+    run_in_spawned_process,
+)
 
 # The offline engine starts a separate core process. Spawn is required for a
 # clean process tree on Ascend and for the probe RPCs below.
@@ -98,6 +102,41 @@ def _grow_workspace(worker):
         "tag": data.tag,
         "bytes": view.numel() * view.element_size(),
     }
+
+
+def _check_expandable_pool_config():
+    import torch_npu  # noqa: F401
+
+    torch.npu.set_device(0)
+    allocator = _allocator()
+    default = torch.empty(4 << 20, device="npu", dtype=torch.uint8)
+    assert any(
+        s["is_expandable"] and s["address"] <= default.data_ptr() < s["address"] + s["total_size"]
+        for s in torch.npu.memory_snapshot()
+    )
+
+    # Pool entry and exit must preserve changes made after startup.
+    torch.npu.memory._set_allocator_settings("max_non_split_rounding_mb:96")
+    with allocator.use_memory_pool("runtime"):
+        tensor = torch.full((1 << 20,), 13, device="npu", dtype=torch.uint8)
+        assert _allocation_for_tensor(allocator, tensor)[1].tag == "runtime"
+        assert torch.npu.memory._snapshot()["allocator_settings"]["expandable_segments"]
+
+    allocator.sleep(offload_tags=("runtime",))
+    allocator.wake_up()
+    assert (tensor == 13).all().item()
+    settings = torch.npu.memory._snapshot()["allocator_settings"]
+    assert settings["expandable_segments"]
+    assert settings["max_non_split_rounding_size"] == 96 << 20
+
+
+@pytest.mark.parametrize("key", ["PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"])
+def test_expandable_pool_config(key, monkeypatch):
+    # Start torch_npu with exactly one allocator variable in a fresh process.
+    for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(key, "expandable_segments:True,max_non_split_rounding_mb:64")
+    run_in_spawned_process(_check_expandable_pool_config)
 
 
 def test_runtime_and_workspace_pools_survive_sleep():
