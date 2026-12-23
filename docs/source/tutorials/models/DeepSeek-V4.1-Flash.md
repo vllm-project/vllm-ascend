@@ -3225,23 +3225,36 @@ Select the tab for the target hardware.
     Decode nodes:
 
     ```python
+    import sys
     import time
 
     from memcache_hybrid import DistributedObjectStore
 
+    _TAG = "MEMCACHE-STANDALONE"
+    _LINE = "=" * 78
 
+
+    def _banner(msg, *, error=False):
+        stream = sys.stderr if error else sys.stdout
+        print(f"\n{_LINE}\n[{_TAG}] {msg}\n{_LINE}", file=stream, flush=True)
+
+
+    _banner("Initializing Memcache; initialization logs follow ...")
     store = DistributedObjectStore()
     result = store.init(0)
     if result != 0:
-        raise RuntimeError(f"Failed to initialize Memcache: {result}")
-    print("Successfully initialized Memcache")
+        _banner("FAILED: Memcache initialization failed", error=True)
+        print(f"Failed to initialize Memcache: {result}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+
+    _banner("SUCCESS: Memcache initialized and ready")
 
     while True:
         time.sleep(1)
     ```
 
     After MetaService is ready, start the standalone Memcache process on both
-    Prefill and Decode nodes and wait for successful initialization:
+    Prefill and Decode nodes and wait for the `[MEMCACHE-STANDALONE] SUCCESS` marker:
 
     ```shell
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"

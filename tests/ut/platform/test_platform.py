@@ -402,6 +402,56 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     assert config.use_sequence_parallel_moe is expected
 
 
+@pytest.mark.parametrize(
+    ("pcp_size", "lmhead_tp_size", "on_950", "error"),
+    [
+        (2, 1, True, "Set --prefill-context-parallel-size to 1"),
+        (1, 2, True, r"Set finegrained_tp_config\.lmhead_tensor_parallel_size to 1"),
+        (1, 1, False, "requires an Ascend 950DT NPU"),
+    ],
+)
+def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp_size, on_950, error):
+    from transformers import DiffusionGemmaConfig
+
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = DiffusionGemmaConfig()
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+    ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size = lmhead_tp_size
+    with (
+        patch.object(platform, "init_ascend_config", return_value=ascend_config),
+        patch.object(platform, "is_950", return_value=on_950),
+        pytest.raises(ValueError, match=error),
+    ):
+        NPUPlatform.check_and_update_config(config)
+
+
+def test_validate_model_config_accepts_supported_diffusion_gemma():
+    from transformers import DiffusionGemmaConfig
+
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = DiffusionGemmaConfig()
+    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+    ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size = 1
+    with patch.object(platform, "is_950", return_value=True):
+        NPUPlatform.validate_model_config(config, ascend_config)
+
+
+def test_diffusion_gemma_restrictions_skip_other_models():
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = SimpleNamespace()
+    config.parallel_config.prefill_context_parallel_size = 2
+    NPUPlatform.validate_model_config(config, TestNPUPlatform.mock_vllm_ascend_config())
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Host-pinned KV cache was introduced in vLLM #60843")
+def test_platform_rejects_host_pinned_kv_cache():
+    config = TestNPUPlatform.mock_vllm_config()
+    config.cache_config.kv_cache_host_pinned = True
+    with pytest.raises(ValueError, match="kv_cache_host_pinned"):
+        NPUPlatform.check_and_update_config(config)
+
+
 @pytest.mark.parametrize("method", ["dflash", "dspark", "eagle", "eagle3", "mtp"])
 def test_platform_rejects_probabilistic_speculative_watermarking(method):
     config = TestNPUPlatform.mock_vllm_config()
@@ -1115,7 +1165,7 @@ class TestNPUPlatform(TestBase):
             use_async=True,
             communicator=None,
         )
-        mock_vllm_config.cache_config = MagicMock()
+        mock_vllm_config.cache_config = MagicMock(kv_cache_host_pinned=False)
         mock_vllm_config.attention_config.hisparse_config = None
         mock_vllm_config.scheduler_config = MagicMock(
             max_num_batched_tokens=4096,
