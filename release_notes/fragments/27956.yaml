@@ -1,0 +1,4 @@
+pr: 27956
+entries:
+  - category: feature
+    text: Set VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT=1 to quantize BF16 inputs after MoE AllGather routing for MXFP8 models using maximum-exponent scaling. The option is off by default.
