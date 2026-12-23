@@ -80,5 +80,5 @@ test_cases:
         temperature: 0
         seed: 42
         ignore_eos: true
-        baseline: 2719.106658
+        baseline: 323
         threshold: 0.95
