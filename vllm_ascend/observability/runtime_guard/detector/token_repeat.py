@@ -168,6 +168,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self.refresh_from_config()
 
     def _invalidate_windows(self) -> None:
+        # Keep _consumed_len so check_all splits prior history from new tokens.
+        # Clear _alerted too so requests re-evaluate under the new config.
         self._states.clear()
         self._alerted.clear()
 
@@ -182,8 +184,6 @@ class TokenRepeatDetector(ConfigBackedDetector):
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
         new_window = max(1, int(getter("window", self._window)))
         if new_window != self._window:
-            # B12 fix: also clear _alerted — a req already alerted under the
-            # old window would never be re-evaluated under the new window.
             self._invalidate_windows()
         self._window = new_window
         self._repeat_sum_threshold = max(0, int(getter("repeat_sum_threshold", self._repeat_sum_threshold)))
@@ -248,6 +248,9 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 continue
             skipped = req_id in self._alerted or bool(skip_req_ids and req_id in skip_req_ids)
             needs_rebuild = not skipped and consumed > 0 and req_id not in self._states
+            # Rebuild from 0: tail replay miscounts content_tokens_seen under
+            # ignore_token_ids changes (re-arming min_tokens) and drops
+            # prior-window frequencies for repeat_sum; skipped reqs stay O(new).
             start = 0 if needs_rebuild else consumed
             total, fetched_ids = io_mgr.cumulative_output_since(req_id, start, end)
             if consumed > total:
