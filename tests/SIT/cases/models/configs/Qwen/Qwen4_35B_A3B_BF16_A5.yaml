@@ -1,8 +1,8 @@
-# Each case uses two ranks (TP2 x DP1) with expert parallelism across both.
+# Both benchmarks share one TP2 x DP1 server with expert parallelism.
 test_cases:
-  - name: Qwen4-35B-A3B-BF16-A5-Throughput-GSM8K
+  - name: Qwen4-35B-A3B-BF16-A5
     model: Qwen/Qwen4-35B-A3B
-    envs: &perf_envs
+    envs:
       ASCEND_RT_VISIBLE_DEVICES: "0,1"
       SERVER_PORT: DEFAULT_PORT
       VLLM_USE_MODELSCOPE: "true"
@@ -14,7 +14,7 @@ test_cases:
       HCCL_BUFFSIZE: "1024"
       TASK_QUEUE_ENABLE: "1"
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:False
-    server_cmd: &perf_server
+    server_cmd:
       - --host
       - 0.0.0.0
       - --port
@@ -59,15 +59,6 @@ test_cases:
         # Calibrate on A5 CI before merge, then set threshold to 0.95.
         baseline: null
         threshold: null
-
-  # Launch a fresh server for the long-input benchmark.
-  - name: Qwen4-35B-A3B-BF16-A5-Throughput-16K
-    model: Qwen/Qwen4-35B-A3B
-    envs:
-      <<: *perf_envs
-      SERVER_PORT: DEFAULT_PORT
-    server_cmd: *perf_server
-    benchmarks:
       perf_16k_2k:
         case_type: performance
         request_conf: vllm_api_stream_chat
