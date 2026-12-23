@@ -138,6 +138,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DEEPGEMM_MEGA_MHC,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
+            HardwareCapability.QWEN3_5_MXFP8_CEIL_SCALE,
             HardwareCapability.FLA_GDN_PREFILL,
             HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.GDN_RECOVERSSM_WIDE_TILES,

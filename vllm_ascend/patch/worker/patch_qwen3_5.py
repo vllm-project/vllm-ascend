@@ -27,6 +27,17 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedD
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextForCausalLM, Qwen3NextSparseMoeBlock
 
+try:
+    import vllm.model_executor.models.qwen3_5_mtp as _qwen3_5_mtp
+
+    Qwen3_5MTP = getattr(_qwen3_5_mtp, "Qwen3_5MTP", None)
+    Qwen3_5MoeMTP = getattr(_qwen3_5_mtp, "Qwen3_5MoeMTP", None)
+    Qwen3_5MultiTokenPredictor = getattr(_qwen3_5_mtp, "Qwen3_5MultiTokenPredictor", None)
+except ImportError:
+    Qwen3_5MTP = None
+    Qwen3_5MoeMTP = None
+    Qwen3_5MultiTokenPredictor = None
+
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -37,6 +48,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -353,6 +365,16 @@ def _patch_gdn_model_state_classmethods(target):
 # devices that exclude this patch (310P wires its GDN stack through
 # patch_idex_310 instead).
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+    _qwen3_5_mx_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        fp4_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        required_capability=HardwareCapability.QWEN3_5_MXFP8_CEIL_SCALE,
+    )
+    for _qwen3_5_mtp_cls in (Qwen3_5MTP, Qwen3_5MoeMTP, Qwen3_5MultiTokenPredictor):
+        if _qwen3_5_mtp_cls is not None:
+            _qwen3_5_mtp_cls.mx_quant_scale_policy = _qwen3_5_mx_policy
+
     Qwen3NextAttention.forward = AscendQwen3NextAttention.forward
     # Sequence-parallel decoder layout (upstream SP-MoE contract plus the dense
     # Qwen3.5-family FlashComm SP extension) and the dense-SP layer wiring.
@@ -361,6 +383,8 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
 
     for _model_cls in (Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, Qwen3NextForCausalLM):
         _patch_gdn_model_state_classmethods(_model_cls)
+    for _qwen3_5_cls in (Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM):
+        _qwen3_5_cls.mx_quant_scale_policy = _qwen3_5_mx_policy
 
     _GDN_PATCH_TARGET._split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
     _GDN_PATCH_TARGET.get_state_shape = AscendGatedDeltaNetAttention.get_state_shape

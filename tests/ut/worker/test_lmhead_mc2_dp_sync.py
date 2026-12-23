@@ -30,7 +30,7 @@ def mc2_context(monkeypatch):
     monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", lambda _: None)
-    monkeypatch.setattr("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", lambda *_: 0)
+    monkeypatch.setattr("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", lambda *_, **__: 0)
 
     def build(local_tokens, *, graph=False):
         # Eager keeps local input rows; a graph already has the global bucket.
