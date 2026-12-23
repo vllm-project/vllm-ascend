@@ -463,9 +463,7 @@ class TestGlobalTE(unittest.TestCase):
         self.assertIn("engine-p", endpoints)
 
         # Matching snapshot atomically evicts primary + all companion caches.
-        self.assertTrue(
-            self.mte.invalidate_cached_metadata(meta, "engine-p", snap_old, lock, endpoints, groups, pairs)
-        )
+        self.assertTrue(self.mte.invalidate_cached_metadata(meta, "engine-p", snap_old, lock, endpoints, groups, pairs))
         self.assertNotIn("engine-p", meta)
         self.assertNotIn("engine-p", endpoints)
         self.assertNotIn("engine-p", groups)
