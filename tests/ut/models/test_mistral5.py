@@ -201,6 +201,7 @@ class TestMistral5Nano(unittest.TestCase):
 
         layer = SimpleNamespace(
             num_householder=3,
+            num_spec=0,
             local_v_heads=1,
             head_v_dim=1,
             kv_cache=(conv, state),
@@ -244,7 +245,29 @@ class TestMistral5Nano(unittest.TestCase):
             num_accepted_tokens=torch.tensor([2]),
         )
         x, _, decay, beta = layer._project(hidden[1:3])
-        with patch.object(attention, "write_decode_states") as write:
+
+        def gather(cache, packed, slots, *args, write_back):
+            self.assertFalse(write_back)
+            packed[: slots.numel()].copy_(cache[slots])
+
+        def recurrent(*, q, k, v, g, beta, o, h0, ht, ssm_state_indices, num_accepted_tokens, **kwargs):
+            slots = ssm_state_indices[0]
+            current = h0[slots[num_accepted_tokens.item() - 1]]
+            for i, slot in enumerate(slots):
+                key = k.flatten(0, 1)[i]
+                current = current * g.flatten(0, 1)[i].exp()
+                error = v.flatten(0, 1)[i] - (current * key).sum(-1)
+                current = current + beta.flatten(0, 1)[i] * error.unsqueeze(-1) * key
+                o.flatten(0, 1)[i] = (current * q.flatten(0, 1)[i]).sum(-1)
+                if slot:
+                    ht[slot] = current
+
+        with (
+            patch.object(attention, "write_decode_states") as write,
+            patch("vllm_ascend.models.mistral5.ops.fused_recurrent_gated_delta_rule_fwd_kernel") as kernel,
+            patch("vllm_ascend.models.mistral5.ops.copy_conv_state", gather),
+        ):
+            kernel.__getitem__.return_value.side_effect = recurrent
             out = attention.NanoGDP._verify(layer, meta, (conv, state, weight), x, decay, beta)
         self.assertEqual(write.call_args.args[4].tolist(), [0, 1, -1])
         expected = torch.cat([run(i, i + 1, 1) for i in (1, 2)])

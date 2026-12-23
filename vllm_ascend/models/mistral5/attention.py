@@ -17,7 +17,7 @@ from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefi
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
-from .ops import batch_causal_conv, gdp_decode, write_decode_states
+from .ops import batch_causal_conv, gdp_decode, read_gdp_states, verify_gdp_window, write_decode_states
 from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
 
 
@@ -144,9 +144,8 @@ class NanoGDP(MistralGDPAttention):
         # The count includes the sampled token. Both caches must resume
         # from the same column, including after a partial rejection.
         accepted = metadata.num_accepted_tokens[:rows].long().clamp(1, width)
-        source = slots.gather(1, (accepted - 1)[:, None]).flatten().long().clamp_min(0)
-        history = conv_cache.index_select(0, source)
-        state = state_cache.index_select(0, source)
+        source = slots.gather(1, (accepted - 1)[:, None]).flatten()
+        history, state = read_gdp_states(conv_cache, state_cache, source, starts)
         n = mixed.size(0)
         if n != rows * width:
             # A partial window can occur at the request's length limit.
@@ -156,27 +155,22 @@ class NanoGDP(MistralGDPAttention):
             take = indices.flatten().clamp_max(n - 1)
             mixed, decay, beta = (x.index_select(0, take) for x in (mixed, decay, beta))
 
-        inputs = torch.cat((history.transpose(1, 2), mixed.view(rows, width, -1)), dim=1)
+        inputs = torch.cat((history, mixed.view(rows, width, -1)), dim=1)
         windows = inputs.unfold(1, weight.size(1), 1)
         filtered = torch.nn.functional.silu((windows.float() * weight.float()).sum(-1)).to(mixed.dtype)
         q, k, v = self._split_qkv(filtered.flatten(0, 1))
-        outputs, snapshots = [], []
-        for i in range(width):
-            step = slice(i, None, width)
-            out, state = gdp_decode(q[step], k[step], v[step], decay[step], beta[step], state)
-            outputs.append(out)
-            snapshots.append(state)
+        updates = _expand_householder_updates(q, k, v, decay, beta)
+        output, snapshots = verify_gdp_window(*updates, state, width)
         dest = slots.flatten().long()
         offsets = torch.arange(dest.numel() + 1, device=dest.device, dtype=torch.int32)
         write_decode_states(
             conv_cache,
             state_cache,
             windows[..., 1:].flatten(0, 1),
-            torch.stack(snapshots, 1).flatten(0, 1),
+            snapshots,
             dest,
             offsets,
         )
-        output = torch.stack(outputs, 1).flatten(0, 1)
         if n == rows * width:
             return output
         restored = output.new_zeros(n + 1, *output.shape[1:])
@@ -188,8 +182,14 @@ class NanoGDP(MistralGDPAttention):
         num_decodes = metadata.num_decodes
         offsets = metadata.non_spec_query_start_loc
         slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1].long()
-        history = conv_cache.index_select(0, slots)
-        state = state_cache.index_select(0, slots)
+        # MTP reserves extra convolution columns even for a prefill-only
+        # batch. Copy only active rows from the sliced cache.
+        if self.num_spec:
+            history, state = read_gdp_states(conv_cache, state_cache, slots, offsets)
+            history = history.transpose(1, 2)
+        else:
+            history = conv_cache.index_select(0, slots)
+            state = state_cache.index_select(0, slots)
         # Recycled slots can contain a previous request, even for one-token prompts.
         fresh = positions.index_select(0, offsets[:-1].long()) == 0
         history.masked_fill_(fresh[:, None, None], 0)
@@ -216,7 +216,7 @@ class NanoGDP(MistralGDPAttention):
                 prefill.step_chunks,
             )
         # Use the same masked stores during graph warmup, which runs in eager mode.
-        if (
+        if self.num_spec or (
             not metadata.num_prefills
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
         ):
