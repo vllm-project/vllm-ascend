@@ -702,6 +702,7 @@ class AscendConfig:
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
+            "disable_heterogeneous_kv_align": false,
             "enable_force_eplb": false,
             "force_eplb_peak_to_mean": 1.0,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -840,6 +841,13 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
+    # Skip the heterogeneous KV block-size alignment hook (Phase 3 of
+    # update_block_size_for_backend) when --kv-cache-dtype-skip-layers is
+    # used. Ascend's C8-packed MLA quantization yields a padded page smaller
+    # than the bf16 skip-layer page, which breaks the upstream Phase 3
+    # shared-page asserts; true skips the hook so the native unify/fallback
+    # path handles the skip layers.
+    disable_heterogeneous_kv_align: bool = False
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True
