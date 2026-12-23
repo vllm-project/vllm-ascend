@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 /*!
  * \file matmul_swiglu_def.cpp
- * \brief Operator definition for fused Matmul(gate_up) + SwiGLU (Ascend 950 only).
+ * \brief Operator definition for fused Matmul(gate_up) + SwiGLU (Ascend 950).
  *
  *   Y = silu(X @ gateW^T) * (X @ upW^T)
  *   x      : [M, K]      bf16 ND
- *   weight : [N, K]      bf16 ND (gate;up tile-interleaved, N = 2 * Y.width)
+ *   weight : [N, K]      bf16 ND or canonical FRACTAL_NZ [N/16,K/16,16,16]
+ *                        (gate;up tile-interleaved, N = 2 * Y.width)
  *   y      : [M, N/2]    bf16 ND
+ *
+ *   Registration mirrors the ascend950 production NZ swiglu op (gmm_swiglu_oai_mx_quant):
+ *   only DynamicCompileStaticFlag + DynamicShapeSupportFlag (NO DynamicFormatFlag), so a
+ *   FRACTAL_NZ weight does not fork the runtime simplifiedKey (avoids ACLNN_ERR_FIND_KERNEL).
  */
 
 #include "register/op_def_registry.h"
@@ -22,10 +27,10 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
         this->Input("weight")
-            .ParamType(REQUIRED)
+            .ParamType(DYNAMIC)
             .DataType({ge::DT_BF16})
-            .Format({ge::FORMAT_ND})
-            .UnknownShapeFormat({ge::FORMAT_ND});
+            .Format({ge::FORMAT_ND, ge::FORMAT_FRACTAL_NZ})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_FRACTAL_NZ});
         this->Output("y")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
@@ -34,8 +39,6 @@ public:
 
         OpAICoreConfig cfg;
         cfg.DynamicCompileStaticFlag(true)
-            .DynamicFormatFlag(true)
-            .DynamicRankSupportFlag(false)
             .DynamicShapeSupportFlag(true)
             .ExtendCfgInfo("opFile.value", "matmul_swiglu");
         this->AICore().AddConfig("ascend950", cfg);

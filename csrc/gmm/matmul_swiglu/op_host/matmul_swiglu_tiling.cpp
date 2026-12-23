@@ -8,6 +8,7 @@
  * blockDim = mIter * nIter <= GetCoreNumAic(). N (the wide, gate/up-interleaved
  * dim) is split first; leftover cores split M. K is never split (singleCoreK=K).
  * The kernel derives all loop bounds from M,K,N,singleCore* at runtime.
+ * Weight format (ND vs canonical FRACTAL_NZ) selects the B-load path.
  */
 
 #include <algorithm>
@@ -61,6 +62,25 @@ ge::graphStatus Tiling4MatmulSwiglu(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
 
+    // Weight format selects the kernel's B-load path: ND does a runtime ND2NZ;
+    // canonical FRACTAL_NZ (pre-packed by the caller) gathers 16x16 fractals
+    // directly into K-outer L1 B1, skipping the MTE2 format conversion.
+    ge::Format wFormat = ge::FORMAT_ND;
+    const auto* wt = context->GetInputTensor(INPUT_WEIGHT_INDEX);
+    if (wt != nullptr) {
+        wFormat = wt->GetStorageFormat();
+    }
+    // NZ delivery: either the storage format is FRACTAL_NZ, or the caller declares
+    // ND with rank-4 storageDims {N/16,K/16,16,16} (keeps the 20-byte simplifiedKey
+    // hitting the ND bin while carrying canonical NZ storage).
+    const bool weightNz = (wFormat == ge::FORMAT_FRACTAL_NZ) ||
+                          (wt != nullptr && wt->GetStorageShape().GetDimNum() == 4u);
+    if (weightNz && ((k % 16) != 0 || (n % 16) != 0)) {
+        OP_LOGE(context->GetNodeName(),
+                "[matmul_swiglu_tiling] FAIL: FRACTAL_NZ weight needs K,N %% 16 == 0 (K=%lu N=%lu)", k, n);
+        return ge::GRAPH_FAILED;
+    }
+
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const uint64_t coreNum = std::max<uint64_t>(1, platform.GetCoreNumAic());
 
@@ -95,6 +115,8 @@ ge::graphStatus Tiling4MatmulSwiglu(gert::TilingContext* context)
     tiling.singleCoreM = static_cast<uint32_t>(singleCoreM);
     tiling.singleCoreK = static_cast<uint32_t>(k);
     tiling.singleCoreN = static_cast<uint32_t>(singleCoreN);
+    tiling.weightNz = weightNz ? 1u : 0u;
+    tiling.reserved = 0u;
 
     auto* rawTiling = context->GetRawTilingData();
     if (rawTiling == nullptr || rawTiling->Append(tiling) != ge::GRAPH_SUCCESS) {
@@ -103,12 +125,12 @@ ge::graphStatus Tiling4MatmulSwiglu(gert::TilingContext* context)
     }
 
     OP_LOGI(context->GetNodeName(),
-            "[matmul_swiglu_tiling] OK: M=%lu K=%lu N=%lu cores=%lu sM=%lu sN=%lu sK=%lu mIter=%lu nIter=%lu blockDim=%lu",
-            m, k, n, coreNum, singleCoreM, singleCoreN, k, mIter, nIter, blockDim);
+            "[matmul_swiglu_tiling] OK: M=%lu K=%lu N=%lu cores=%lu sM=%lu sN=%lu sK=%lu mIter=%lu nIter=%lu blockDim=%lu wNz=%u",
+            m, k, n, coreNum, singleCoreM, singleCoreN, k, mIter, nIter, blockDim, tiling.weightNz);
 
     context->SetBlockDim(static_cast<uint32_t>(blockDim));
     context->SetTilingKey(0);
-    context->GetWorkspaceSizes(1)[0] = 0;  // SCENARIO2: L0C->UB direct, no GM scratch
+    context->GetWorkspaceSizes(1)[0] = 0;  // L0C->UB direct, no GM scratch
     return ge::GRAPH_SUCCESS;
 }
 

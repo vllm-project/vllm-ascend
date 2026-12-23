@@ -5,7 +5,8 @@
  *
  *   torch.ops._C_ascend.matmul_swiglu(x, weight) -> y
  *     x      : (M, K)     bf16 ND
- *     weight : (N, K)     bf16 ND, gate/up tile-interleaved (N = 2 * Y.width)
+ *     weight : (N, K)     bf16 ND or canonical FRACTAL_NZ [N/16,K/16,16,16],
+ *                         gate/up tile-interleaved (N = 2 * Y.width)
  *     y      : (M, N/2)   bf16 ND,  y = silu(x @ gate^T) * (x @ up^T)
  *
  * Down projection is a separate aclnn MatMul by the caller (not fused here).
@@ -39,12 +40,9 @@ at::Tensor matmul_swiglu(const at::Tensor& x, const at::Tensor& weight)
     if (m == 0) {
         return y;
     }
-    if (!x.is_contiguous()) {
-        TORCH_CHECK(false, "matmul_swiglu: x must be contiguous");
-    }
-    if (!weight.is_contiguous()) {
-        TORCH_CHECK(false, "matmul_swiglu: weight must be contiguous");
-    }
+    TORCH_CHECK(x.is_contiguous(), "matmul_swiglu: x must be contiguous");
+    // Weight may be ND [N,K] contiguous or canonical FRACTAL_NZ [N/16,K/16,16,16]
+    // (4-D NZ storage). Format detection and validation happen in op_host tiling.
 
     EXEC_NPU_CMD(aclnnMatmulSwiglu, x, weight, y);
     return y;

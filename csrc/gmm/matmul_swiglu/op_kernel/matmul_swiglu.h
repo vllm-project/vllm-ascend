@@ -7,6 +7,19 @@
  * N = 2*N_OUT).  fp32 CO1 accum, fp32 SwiGLU in UB, single fp32->bf16 Cast at Y exit.
  * SCENARIO 2 form: L0C -> xUB direct via dualDstCtl=0b01 (M-split across the 2 AIV).
  * Down projection is a SEPARATE aclnn MatMul by the caller (NOT fused here).
+ *
+ * Weight input supports both ND [N,K] (runtime ND2NZ) and canonical FRACTAL_NZ
+ * [N/16, K/16, 16, 16] (batched fractal gather directly into K-outer L1 B1,
+ * avoiding the runtime ND2NZ conversion that made decode bandwidth-bound).
+ *
+ * M tile height adapts to the valid rows of each mBlock (minimum kMinAlignedM=32,
+ * aligned to 16) so small-M / decode avoids wasted 256-row MMA compute. For
+ * dualDstCtl=0b01 (SPLIT_M) Fixpipe, srcStride MUST track mSize (CeilAlign(mSize,16));
+ * keeping the fixed kBaseN=256 L0C pitch when mSize<256 deadlocks the AIC<->AIV
+ * cross-core handshake. Valid rows are selected at WriteY so arbitrary M works.
+ * The ND weight path uses runtime ND2NZ; the canonical FRACTAL_NZ path gathers
+ * 16x16 fractals directly into K-outer L1 B1 (DataCopyParams strides are GAPS
+ * in 32B units: srcStride=(K/16-1)*blk, dstStride=0).
  */
 
 #ifndef MATMUL_SWIGLU_KERNEL_H_
@@ -29,6 +42,9 @@ constexpr uint32_t kStepKa = 2;
 constexpr uint32_t kStepKb = 2;
 constexpr uint32_t kCubeBlock = 16;
 constexpr uint32_t kHalf = kBaseN / 2;  // 128: gate/up split inside one baseN tile
+// Minimum M tile height (2 M-fractals = 32). Smaller ma (<32) regresses badly on
+// dav-3510, so clamp to 32; paired with fp.srcStride = ma this avoids the deadlock.
+constexpr uint32_t kMinAlignedM = 2 * kCubeBlock;
 
 // L0C -> UB Fixpipe: ROW_MAJOR, isFixPixelMerge=true (UB-direct path).
 constexpr FixpipeConfig kCfgRowMajorUb = {CO2Layout::ROW_MAJOR, true};
@@ -51,6 +67,7 @@ public:
         singleCoreM_ = tiling->singleCoreM;
         singleCoreK_ = tiling->singleCoreK;
         singleCoreN_ = tiling->singleCoreN;
+        weightNz_ = (tiling->weightNz != 0u);
 
         xGMOri_.SetGlobalBuffer((__gm__ inT*)xMatrix);
         wGMOri_.SetGlobalBuffer((__gm__ inT*)wMatrix);
@@ -206,12 +223,14 @@ private:
         CopyOutAic(cLocal, mBlockIdx, nBlockIdx);
     }
 
-    // SwiGLU on one tile already resident in xUB_ ([halfM, baseN], fp32):
+    // SwiGLU on one tile already resident in xUB_ ([each, baseN], fp32):
     //   gate cols [0, bw2), up cols [bw2, baseN);  out[c] = silu(gate[c]) * up[c].
-    __aicore__ inline void SwigluCompute(uint32_t halfM, uint32_t curN)
+    // Rows are independent; a single PIPE_V barrier before the cross-core release
+    // suffices (no per-row barrier needed).
+    __aicore__ inline void SwigluCompute(uint32_t rows, uint32_t curN)
     {
         uint32_t bw2 = curN / 2;
-        for (uint32_t r = 0; r < halfM; ++r) {
+        for (uint32_t r = 0; r < rows; ++r) {
             LocalTensor<float> g = xUB_[r * kBaseN];
             LocalTensor<float> u = xUB_[r * kBaseN + bw2];
             LocalTensor<float> d = swiUB_[r * bw2];
@@ -235,9 +254,19 @@ private:
         }
         uint32_t mIterIdx = logicCoreId % mIter;
         uint32_t nIterIdx = logicCoreId / mIter;
+        nIterIdx_ = nIterIdx;
 
         uint64_t gmOffsetA = (uint64_t)mIterIdx * singleCoreM_ * K_;
-        uint64_t gmOffsetB = (uint64_t)nIterIdx * K_ * singleCoreN_;
+        // ND: weight[N,K] row-major, core N-slice starts at element nIterIdx*singleCoreN*K.
+        // NZ: canonical FRACTAL_NZ is row-fractal-major; core first row-fractal is
+        // (nIterIdx*singleCoreN/16) and each row-fractal spans (K/16)*256 elements.
+        uint64_t gmOffsetB;
+        if (weightNz_) {
+            uint64_t fr0 = (uint64_t)nIterIdx * singleCoreN_ / kCubeBlock;
+            gmOffsetB = fr0 * (K_ / kCubeBlock) * (kCubeBlock * kCubeBlock);
+        } else {
+            gmOffsetB = (uint64_t)nIterIdx * K_ * singleCoreN_;
+        }
         uint64_t gmOffsetY = (uint64_t)mIterIdx * singleCoreM_ * N_OUT_ +
                              (uint64_t)nIterIdx * (singleCoreN_ / 2);
         xGM_ = xGMOri_[gmOffsetA];
@@ -264,16 +293,34 @@ private:
         tailNAlign_ = Std::ceil_division(tailN_, kCubeBlock) * kCubeBlock;
     }
 
+    // Row count (unaligned, valid rows) and aligned tile height of the mBlock.
+    // Adaptive M tile (min 32, aligned to 16) keeps small-M / decode bandwidth-bound
+    // instead of wasting 256-row MMA. Fixpipe srcStride tracks ma (see CopyOutAic).
+    __aicore__ inline uint32_t CurM(uint32_t mBlockIdx) const
+    {
+        return (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
+    }
+    __aicore__ inline uint32_t AlignedM(uint32_t mBlockIdx) const
+    {
+        uint32_t curM = CurM(mBlockIdx);
+        if (curM == kBaseM) {
+            return kBaseM;
+        }
+        uint32_t ma = Std::ceil_division(curM, kCubeBlock) * kCubeBlock;
+        return (ma < kMinAlignedM) ? kMinAlignedM : ma;
+    }
+
     __aicore__ inline void DataCopyInA(LocalTensor<inT> a1Local, uint32_t kChunkIdx, uint32_t mBlockIdx)
     {
-        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;
+        uint32_t curM = CurM(mBlockIdx);
+        uint32_t ma = AlignedM(mBlockIdx);
         Nd2NzParams nd2nzParams;
         nd2nzParams.ndNum = 1;
         nd2nzParams.nValue = curM;
         nd2nzParams.dValue = kBaseK * kStepKa;
         nd2nzParams.srcNdMatrixStride = 0;
         nd2nzParams.srcDValue = K_;
-        nd2nzParams.dstNzC0Stride = kBaseM;
+        nd2nzParams.dstNzC0Stride = ma;
         nd2nzParams.dstNzNStride = 1;
         nd2nzParams.dstNzMatrixStride = 0;
         DataCopy(a1Local, xGM_[kChunkIdx * kBaseK + mBlockIdx * K_ * kBaseM], nd2nzParams);
@@ -282,6 +329,34 @@ private:
     __aicore__ inline void DataCopyInB(LocalTensor<inT> b1Local, uint32_t kChunkIdx, uint32_t nBlockIdx)
     {
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
+        if (weightNz_) {
+            // Canonical FRACTAL_NZ [N/16, K/16, 16, 16] (row-fractal-major,
+            // row-major inside each fractal).  One b1 buffer is [rn=16 N-fractals
+            // x rd=8 K-fractals] in K-outer order (matching the ND2NZ layout that
+            // DataLoadB expects): for each K-fractal fk, gather all rn N-fractals
+            // with one batched DataCopy (16 x 512B).  8 MTE2 commands / 64KB tile,
+            // no runtime ND2NZ transpose conversion.
+            constexpr uint32_t fSz = kCubeBlock * kCubeBlock;  // 256 elems / fractal
+            constexpr uint32_t blk = (fSz * sizeof(inT)) / 32; // 16 (512B in 32B units)
+            uint32_t rn = kBaseN / kCubeBlock;                 // 16
+            uint32_t rd = (kBaseK * kStepKb) / kCubeBlock;     // 8
+            uint32_t gkf = K_ / kCubeBlock;                    // global K-fractals
+            uint32_t rowBand0 = nIterIdx_ * (singleCoreN_ / kCubeBlock) + nBlockIdx * rn;
+            uint32_t fc0 = kChunkIdx * (kBaseK / kCubeBlock);
+            DataCopyParams d;
+            d.blockCount = rn;
+            d.blockLen = blk;
+            // DataCopyParams strides are GAPS in 32B units (hardware pitch = gap*32 + blockLen*32).
+            // Canonical NZ: consecutive N-fractals of one K-fractal are gkf*fSz elements apart,
+            // so gap = (gkf-1)*blk. K-outer L1: consecutive N-fractals are adjacent (gap=0).
+            d.srcStride = static_cast<uint16_t>((gkf - 1) * blk);
+            d.dstStride = 0;
+            for (uint32_t fk = 0; fk < rd; ++fk) {
+                uint64_t src = ((uint64_t)rowBand0 * gkf + fc0 + fk) * fSz;
+                DataCopy(b1Local[fk * rn * fSz], wGMOri_[src], d);
+            }
+            return;
+        }
         Nd2NzParams nd2nzParams;
         nd2nzParams.ndNum = 1;
         nd2nzParams.nValue = curN;
@@ -297,18 +372,16 @@ private:
     __aicore__ inline void DataLoadA(
         LocalTensor<inT> a1Local, LocalTensor<inT> a2Local, uint32_t mBlockIdx, uint32_t kOffsetInChunkA)
     {
-        uint32_t srcAddr = kOffsetInChunkA * kBaseK * kBaseM;
-        // Always load the full base-M tile. The last (partial) tile's rows beyond
-        // tailM read stale L1 and produce garbage C rows that are simply dropped at
-        // the Y write; keeping L0A/L0C/Fixpipe geometry identical to the validated
-        // full-tile path is what makes arbitrary M work.
+        uint32_t ma = AlignedM(mBlockIdx);
+        uint32_t srcAddr = kOffsetInChunkA * kBaseK * ma;
+        uint32_t maFrac = Std::ceil_division(ma, kCubeBlock);
         LoadData2DParamsV2 loadDataParams;
         loadDataParams.mStartPosition = 0;
         loadDataParams.kStartPosition = 0;
-        loadDataParams.mStep = Std::ceil_division(kBaseM, kCubeBlock);
+        loadDataParams.mStep = maFrac;
         loadDataParams.kStep = Std::ceil_division(kBaseK, kCubeBlock);
-        loadDataParams.srcStride = Std::ceil_division(kBaseM, kCubeBlock);
-        loadDataParams.dstStride = Std::ceil_division(kBaseM, kCubeBlock);
+        loadDataParams.srcStride = maFrac;  // L1 A1 C0 pitch = ma/16
+        loadDataParams.dstStride = maFrac;  // L0A dense pitch = ma/16
         loadDataParams.sid = 0;
         loadDataParams.ifTranspose = false;
         LoadData(a2Local, a1Local[srcAddr], loadDataParams);
@@ -338,7 +411,7 @@ private:
         WaitFlag<HardEvent::MTE1_M>(mte1DBFlag_);
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
         MmadParams mmadParams;
-        mmadParams.m = kBaseM;  // full tile; partial-tile rows dropped at WriteY
+        mmadParams.m = AlignedM(mBlockIdx);
         mmadParams.n = curN;
         mmadParams.k = kBaseK;
         mmadParams.cmatrixInitVal = (kBlockIdx == 0);
@@ -354,35 +427,37 @@ private:
     __aicore__ inline void CopyOutAic(LocalTensor<float> cLocal, uint32_t mBlockIdx, uint32_t nBlockIdx)
     {
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
+        uint32_t ma = AlignedM(mBlockIdx);
 
         if (fixIter_ > 0) {
             CrossCoreWaitFlag<0x2>(0x9);
         }
-        FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> fixpipeParams;
-        // Full-tile geometry: mSize=256 (even, required by dualDstCtl=0b01 split-by-M),
-        // srcStride=kBaseM (= CeilAlign(baseM,16), the fixed L0C M-row pitch). Valid-row
-        // filtering for the partial tile happens at WriteY, not here.
-        fixpipeParams.mSize = kBaseM;
-        fixpipeParams.nSize = curN;
-        fixpipeParams.srcStride = kBaseM;
-        fixpipeParams.dstStride = curN;
-        fixpipeParams.dualDstCtl = 0b01;
-        fixpipeParams.unitFlag = 3;
-        Fixpipe<float, float, kCfgRowMajorUb>(xUB_, cLocal, fixpipeParams);
+        // SPLIT_M: hardware splits mSize rows evenly across the 2 AIVs, writing
+        // mSize/2 rows to each AIV's own xUB at offset 0 (AIV0 <- L0C rows
+        // [0,ma/2), AIV1 <- rows [ma/2,ma)).  srcStride = L0C physical N pitch.
+        FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> fp;
+        fp.mSize = ma;
+        fp.nSize = curN;
+        // srcStride = CeilAlign(mSize,16) (the L0C M-row pitch), NOT fixed kBaseN:
+        // a stale 256 pitch with mSize<256 deadlocks the cross-core handshake.
+        fp.srcStride = ma;
+        fp.dstStride = curN;
+        fp.dualDstCtl = 1;
+        fp.unitFlag = 3;
+        Fixpipe<float, float, kCfgRowMajorUb>(xUB_, cLocal, fp);
         fixIter_++;
 
         CrossCoreSetFlag<0x2, PIPE_FIX>(0x8);
     }
 
-    // Final Y write-out: swiUB_ holds fp32 [halfM, bw2]; round fp32->bf16 once then GM.
-    __aicore__ inline void WriteY(uint32_t halfM, uint32_t bw2, uint32_t yOffset)
+    __aicore__ inline void WriteY(uint32_t rows, uint32_t bw2, uint32_t yOffset)
     {
         DataCopyExtParams copyParams;
-        copyParams.blockCount = halfM;
+        copyParams.blockCount = rows;
         copyParams.blockLen = bw2 * sizeof(outT);
         copyParams.srcStride = 0;
         copyParams.dstStride = (N_OUT_ - bw2) * sizeof(outT);
-        Cast<outT, float>(outUB_, swiUB_, RoundMode::CAST_RINT, (uint32_t)halfM * bw2);
+        Cast<outT, float>(outUB_, swiUB_, RoundMode::CAST_RINT, rows * bw2);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopyPad<outT>(yGM_[yOffset], outUB_, copyParams);
@@ -392,30 +467,33 @@ private:
     {
         CrossCoreWaitFlag<0x2>(0x8);
 
-        uint32_t curM = (mBlockIdx != baseMCount_) ? kBaseM : tailM_;  // valid rows in this tile
+        uint32_t curM = CurM(mBlockIdx);
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
-        uint32_t halfM = kBaseM / 2;   // xUB_ holds full-tile rows split 128/128 across the 2 AIV
         uint32_t bw2 = curN / 2;
         uint32_t localSubIdx = GetSubBlockIdx() % 2;
+        uint32_t ma = AlignedM(mBlockIdx);
+        uint32_t each = ma / 2;
+        uint32_t start = localSubIdx * each;
+        uint32_t rowsHere = 0;
+        if (curM > start) {
+            rowsHere = (curM - start) < each ? (curM - start) : each;
+        }
 
-        SwigluCompute(halfM, curN);
+        if (rowsHere > 0) {
+            SwigluCompute(rowsHere, curN);
+        }
 
         // xUB_ fully consumed -> release for next AIC Fixpipe. Both AIVs post 0x9,
         // merged into a single cross-core event; AIC waits it exactly once.
         PipeBarrier<PIPE_V>();
         CrossCoreSetFlag<0x2, PIPE_V>(0x9);
 
-        // This AIV sub-block covers tile rows [localSubIdx*halfM, +halfM); commit only
-        // the rows that exist in the (possibly partial) tile.
-        int32_t remain = static_cast<int32_t>(curM) - static_cast<int32_t>(localSubIdx * halfM);
-        if (remain <= 0) {
+        if (rowsHere == 0) {
             return;
         }
-        uint32_t validM = (static_cast<uint32_t>(remain) < halfM) ? static_cast<uint32_t>(remain) : halfM;
-
         uint32_t yOffset = mBlockIdx * kBaseM * N_OUT_ + nBlockIdx * (kBaseN / 2) +
-                           localSubIdx * (kBaseM / 2) * N_OUT_;
-        WriteY(validM, bw2, yOffset);
+                           start * N_OUT_;
+        WriteY(rowsHere, bw2, yOffset);
     }
 
 private:
@@ -431,6 +509,8 @@ private:
     uint32_t singleCoreM_ = 0;
     uint32_t singleCoreK_ = 0;
     uint32_t singleCoreN_ = 0;
+    bool weightNz_ = false;
+    uint32_t nIterIdx_ = 0;
 
     // sliced global tensors for this core
     GlobalTensor<inT> xGM_;
