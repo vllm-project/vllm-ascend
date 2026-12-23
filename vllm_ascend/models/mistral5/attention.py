@@ -2,6 +2,7 @@
 from itertools import accumulate
 
 import torch
+from fla_npu.ops.ascendc import causal_conv1d_fn  # type: ignore[import-not-found]
 from torch import nn
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
@@ -12,17 +13,20 @@ from vllm.models.mistral.mistral5.nvidia.gdp import (  # type: ignore[import-not
     _expand_householder_updates,
     gated_delta_net_decode,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
+from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 from .gdp_metadata import NanoGDPBackend
-from .ops import batch_causal_conv
 from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
 
 
 class NanoGDP(MistralGDPAttention):
+    _conv_filter_t: torch.Tensor | None = None
+
     def get_attn_backend(self):
         return NanoGDPBackend
 
@@ -37,6 +41,33 @@ class NanoGDP(MistralGDPAttention):
         spec = MambaBase.get_kv_cache_spec(self, vllm_config)
         return create_conv_temporal_state_spec(
             spec, {"q": self.q_dim // self.tp_size, "k": self.k_dim // self.tp_size, "v": self.v_dim // self.tp_size}
+        )
+
+    def _conv_filter(self):
+        """The filter as [inputs, dim], the layout both convolution kernels read.
+
+        The projection stores it as [dim, inputs]. Nano never reloads weights,
+        so transpose once instead of on every layer of every step.
+        """
+        if self._conv_filter_t is None:
+            self._conv_filter_t = self.conv1d.weight.T.contiguous()
+        return self._conv_filter_t
+
+    def _prefill_conv(self, mixed, conv_cache, offsets, slots, has_state):
+        """Filter each prompt and update its token history in the given slots."""
+        return causal_conv1d_fn(
+            mixed,
+            self._conv_filter(),
+            None,
+            conv_states=conv_cache,
+            query_start_loc=offsets,
+            cache_indices=slots,
+            has_initial_state=has_state,
+            activation="silu",
+            pad_slot_id=PAD_SLOT_ID,
+            null_block_id=NULL_BLOCK_ID,
+            # GDP's key and value heads differ in width, so the channels stay flat.
+            head_num=0,
         )
 
     def _prefill(self, q, k, v, decay, beta, initial_state, step_offsets, step_chunks):
@@ -83,16 +114,19 @@ class NanoGDP(MistralGDPAttention):
             lengths[0] = longest
             length, extra = divmod(num_tokens - longest, num_reqs - 1)
             lengths.extend(length + (i < extra) for i in range(num_reqs - 1))
-        offsets = tuple(accumulate(lengths, initial=0))
-        steps_cpu = torch.tensor(offsets, device="cpu", dtype=torch.int32) * self.num_householder
-        step_chunks = _build_non_spec_chunked_prefill_metadata(self, steps_cpu, hidden_states.device)
-        step_offsets = steps_cpu.to(hidden_states.device)
+        starts_cpu = torch.tensor(tuple(accumulate(lengths, initial=0)), device="cpu", dtype=torch.int32)
+        step_chunks = _build_non_spec_chunked_prefill_metadata(
+            self, starts_cpu * self.num_householder, hidden_states.device
+        )
+        starts = starts_cpu.to(hidden_states.device)
+        step_offsets = starts * self.num_householder
         mixed, gate, decay, beta = self._project(hidden_states)
-        weight = self.conv1d.weight
         conv_dtype, state_dtype = self.get_state_dtype()
-        history = mixed.new_zeros((num_reqs, mixed.size(1), weight.size(1) - 1), dtype=conv_dtype)
+        rows = torch.arange(num_reqs, device=hidden_states.device, dtype=torch.int32)
+        history = mixed.new_zeros((num_reqs, self.conv1d.weight.size(1) - 1, mixed.size(1)), dtype=conv_dtype)
         state = mixed.new_zeros((num_reqs, self.local_v_heads, self.head_v_dim, self.head_k_dim), dtype=state_dtype)
-        q, k, v = self._split_qkv(batch_causal_conv(mixed, history, weight, offsets))
+        filtered = self._prefill_conv(mixed, history, starts, rows, torch.zeros_like(rows, dtype=torch.bool))
+        q, k, v = self._split_qkv(filtered)
         output, _ = self._prefill(q, k, v, decay, beta, state, step_offsets, step_chunks)
         output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
         return output
@@ -116,7 +150,8 @@ class NanoGDP(MistralGDPAttention):
             qkv_gate_input = qkv_gate_input[:num_tokens]
         mixed, gate, decay, beta = self._project(hidden_states[:num_tokens], qkv_gate_input)
 
-        conv_cache, weight = self._conv_state_and_weight()
+        # Both convolution kernels take the token history as [blocks, inputs, dim].
+        conv_cache = self._conv_state_and_weight()[0].transpose(1, 2)
         state_cache = self.kv_cache[1]
         output = mixed.new_empty(num_tokens, self.local_v_heads, self.head_v_dim)
         if num_decodes:
@@ -125,8 +160,8 @@ class NanoGDP(MistralGDPAttention):
             decode_offsets = offsets[: num_decodes + 1]
             filtered = causal_conv1d_update_varlen(
                 mixed[rows],
-                conv_cache.transpose(1, 2),
-                weight.T,
+                conv_cache,
+                self._conv_filter(),
                 conv_state_indices=slots[rows],
                 num_accepted_tokens=decode_offsets.new_ones(num_decodes),
                 query_start_loc=decode_offsets,
@@ -138,22 +173,21 @@ class NanoGDP(MistralGDPAttention):
                 q, k, v, decay[rows], beta[rows], state_cache, slots[rows, None], decode_offsets
             )
         if metadata.num_prefills:
+            # Prefills read and write their own slots. A recycled slot holds a
+            # previous request, so a prompt without prior state ignores both caches.
             rows = slice(num_decodes, None)
-            prefill_slots = slots[num_decodes:].long()
-            history = conv_cache.index_select(0, prefill_slots)
-            state = state_cache.index_select(0, prefill_slots)
-            # Recycled slots can contain a previous request, even for one-token prompts.
-            fresh = positions.index_select(0, offsets[num_decodes:-1].long()) == 0
-            history.masked_fill_(fresh[:, None, None], 0)
-            state.masked_fill_(fresh[:, None, None, None], 0)
             prefill = metadata.non_spec_prefill_metadata
-            filtered = batch_causal_conv(mixed[rows], history, weight, prefill.chunk.cu_seqlens_host)
+            prefill_slots = slots[num_decodes:]
+            has_state = metadata.prefill_has_initial_state
+            filtered = self._prefill_conv(
+                mixed[rows], conv_cache, metadata.prefill_query_start_loc, prefill_slots, has_state
+            )
             q, k, v = self._split_qkv(filtered)
+            state = gather_ssm_states(state_cache, prefill_slots, has_state)
             output[rows], state = self._prefill(
                 q, k, v, decay[rows], beta[rows], state, prefill.step_offsets, prefill.step_chunks
             )
-            conv_cache.index_copy_(0, prefill_slots, history)
-            state_cache.index_copy_(0, prefill_slots, state)
+            scatter_ssm_states_(state_cache, prefill_slots, state.contiguous())
         output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
         padding = hidden_states.size(0) - num_tokens
         if padding:

@@ -12,24 +12,6 @@ def routed_clamped_relu2(x, limit):
     return F.relu(clamped).square()
 
 
-def causal_conv(x, history, weight):
-    """Filter real tokens before expanding the Householder steps."""
-    inputs = torch.cat((history.T, x))
-    width = weight.size(1)
-    windows = inputs.unfold(0, width, 1)
-    output = (windows.float() * weight.float()).sum(-1)
-    return F.silu(output).to(x.dtype), inputs[1 - width :].T
-
-
-def batch_causal_conv(x, history, weight, offsets):
-    """Filter each prompt and update its raw token history in place."""
-    output = torch.empty_like(x)
-    for row, (start, end) in enumerate(zip(offsets, offsets[1:])):
-        output[start:end], tail = causal_conv(x[start:end], history[row], weight)
-        history[row].copy_(tail)
-    return output
-
-
 def copy_expert_shard(tensor, projection, rank, tp_size):
     """Keep only this rank's packed rows (W1) or MX groups (W2)."""
     if projection not in ("w1", "w2"):
