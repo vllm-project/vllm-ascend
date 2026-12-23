@@ -1,0 +1,12 @@
+pr: 26542
+entries:
+  - category: breaking
+    text: >-
+      Upgrade the Yuanrong SDK and Worker together and set `--ascend_device_ids`
+      and `--ascend_transfer_type` on each Worker to enable KV cache reads and writes.
+      In `yuanrong.json`, keep `worker_addr`,
+      rename `request_timeout_ms` to `req_timeout_ms` and remove `enable_remote_h2d`,
+      `remote_h2d_transport_backend`, `enable_fabric_mem`, `enable_dev_mem_pregister`,
+      `use_layerwise` and `get_sub_timeout_ms` to avoid startup failures.
+      For HCCS, set `data_placement_policy` to
+      `PREFERRED_META_OWNER` to route reads to the metadata owner and prefer it for writes.

@@ -160,6 +160,32 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                     countsStride == nullptr || byteMissMask == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
+    const bool emitPlan = *byteMissMask == kRefillPlanMode;
+    if (emitPlan) {
+        // The overlap compaction reuses the union scratch for two TopK rows.
+        OP_CHECK_IF(arch22 || *attentionCapacity <= 0 || topk > *unionRows,
+                    OP_LOGE(context->GetNodeName(), "overlap requires A5 compact attention and union capacity >= TopK."),
+                    return ge::GRAPH_FAILED);
+        const auto* resolved = context->GetOutputShape(kResolvedOutput);
+        OP_CHECK_IF(resolved == nullptr || resolved->GetOriginShape().GetDimNum() != 2 ||
+                        resolved->GetOriginShape().GetDim(0) != rows,
+                    OP_LOGE(context->GetNodeName(), "overlap plan must have one output row per TopK row."),
+                    return ge::GRAPH_FAILED);
+        const int64_t width = resolved->GetOriginShape().GetDim(1);
+        OP_CHECK_IF(!is_overlap_bitmap_width(topk, width),
+                    OP_LOGE(context->GetNodeName(), "overlap requires a K + 8 bitmap plan."),
+                    return ge::GRAPH_FAILED);
+        const auto* table = context->GetInputShape(kHotTableInput);
+        const auto requestCount = states ? states->GetOriginShape().GetDim(0) : tagShape.GetDim(0);
+        OP_CHECK_IF(table == nullptr || table->GetOriginShape().GetDimNum() != 2 ||
+                        table->GetOriginShape().GetDim(0) < requestCount ||
+                        table->GetOriginShape().GetDim(1) < (hot - 1) / *hotBlockSize + 1 ||
+                        *hotTableStride < table->GetOriginShape().GetDim(1) ||
+                        *attentionBlockStride > INT32_MAX || *sourceBlockSize > INT32_MAX ||
+                        *residentBlockSize > INT32_MAX,
+                    OP_LOGE(context->GetNodeName(), "invalid overlap block table or stride."),
+                    return ge::GRAPH_FAILED);
+    }
     OP_CHECK_IF(*logicalStride <= 0 || *hotTableStride <= 0 ||
                     *attentionStride < topk || *countsStride <= 0,
                 OP_LOGE(context->GetNodeName(), "invalid input or output strides."),
@@ -232,7 +258,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_hotTableStride(*hotTableStride);
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
-    tiling.set_byteMissMask(*byteMissMask);
+    tiling.set_byteMissMask(emitPlan ? 0 : *byteMissMask);
 
     const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     const auto* physical = context->GetOutputShape(kPhysicalOutput);
@@ -244,6 +270,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const bool hasErrors = errors != nullptr && errors->GetOriginShape().GetDimNum() != 0;
     const bool hasAttention = attention != nullptr && attention->GetOriginShape().GetDimNum() != 0;
     const bool hasMissMask = missMask != nullptr && missMask->GetOriginShape().GetDimNum() != 0;
+    OP_CHECK_IF(emitPlan && hasMissMask,
+                OP_LOGE(context->GetNodeName(), "a refill plan cannot be combined with a miss mask."),
+                return ge::GRAPH_FAILED);
     const int64_t srcCols = source ? source->GetOriginShape().GetDim(1) : 0;
     const int64_t resCols = resident ? resident->GetOriginShape().GetDim(1) : 0;
     const int64_t p1ColsAligned = (srcCols + 7) & ~7LL;
@@ -316,7 +345,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetTilingKey(0);
+    context->SetTilingKey(emitPlan ? 2 : 0);
     context->SetBlockDim(static_cast<uint32_t>(rows));
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;

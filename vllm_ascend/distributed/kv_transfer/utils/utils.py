@@ -65,6 +65,13 @@ def inject_qos(extra_config: dict[str, Any]) -> None:
     )
 
 
+def align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
+    data_ptr = tensor.data_ptr()
+    aligned_addr = (data_ptr + alignment - 1) // alignment * alignment
+    offset = (aligned_addr - data_ptr) // tensor.element_size()
+    return tensor[int(offset) :]
+
+
 def get_transfer_timeout_value():
     ascend_transfer_timeout = os.getenv("ASCEND_TRANSFER_TIMEOUT", "")
     if len(ascend_transfer_timeout) > 0:

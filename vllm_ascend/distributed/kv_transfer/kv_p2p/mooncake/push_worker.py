@@ -636,9 +636,19 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return (0, 0, 1) if local_group == owner else None
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
             raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__}")
-        if local_dcp_size > 1 or remote_dcp_size > 1:
-            raise ValueError(f"Push DCP does not support cache spec {type(spec).__name__}")
-        if self.pcp_rank != rank[1] % self.pcp_size:
+        # Sliding-window suffix alignment does not intersect DCP stripes.
+        if isinstance(spec, SlidingWindowSpec) and (local_dcp_size > 1 or remote_dcp_size > 1):
+            raise ValueError("Push DCP does not support cache spec SlidingWindowSpec")
+        # TP partitions heads. Within a fixed TP rank, PCP peers are either
+        # replicas or the sequence shards of one complete DCP group.
+        if local_dcp_size not in (1, self.pcp_size) or remote_dcp_size not in (1, remote.pcp_size):
+            raise ValueError("GQA Push requires DCP to span exactly the PCP axis on each sharded peer")
+        if local_dcp_size > 1 and self.dcp_rank != self.pcp_rank:
+            raise ValueError("GQA Push requires matching DCP and PCP rank order")
+        # Select one source replica group. map_push_blocks intersects its
+        # sequence stripes with the destination after TP head selection.
+        local_groups = self.pcp_size // local_dcp_size
+        if self.pcp_rank // local_dcp_size != (rank[1] // remote_dcp_size) % local_groups:
             return None
         local_heads = self.transfer_metadata.block_shapes[local_index][0][0]
         remote_heads = pp.block_shapes[remote_index][0][0]
@@ -683,9 +693,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote = np.asarray(remote_blocks[first:last], dtype=np.uint64)
             local_inner = remote_inner = 0
         else:
-            index = np.arange(first, last, dtype=np.int64)
+            index: npt.NDArray[np.int64] = np.arange(first, last, dtype=np.int64)
             indices = []
-            owned = np.ones(index.size, dtype=bool)
+            owned: npt.NDArray[np.bool_] = np.ones(index.size, dtype=bool)
             for size, rank, interleave in (local_dcp, remote_dcp):
                 if size == 1:
                     indices.append(index)
@@ -770,7 +780,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_scale = pp.block_size_scales[remote_index][0]
             if local_scale != remote_scale:
                 raise ValueError("Circular Push requires equal P/D physical block counts")
-            offsets = np.arange(local_scale, dtype=np.uint64)
+            offsets: npt.NDArray[np.uint64] = np.arange(local_scale, dtype=np.uint64)
             local_ids = np.uint64(local_blocks[0] * local_scale) + offsets
             remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
         elif isinstance(spec, SlidingWindowSpec):
@@ -914,6 +924,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return local_offsets + src_base, remote_offsets + dst_base, lengths
         # Write into the final batch arrays instead of allocating per-request
         # addresses and then copying them again during concatenation.
+        src: npt.NDArray[np.uint64]
+        dst: npt.NDArray[np.uint64]
         src, dst, lengths = (np.empty(num_ranges, dtype=np.uint64) for _ in range(3))
         start = 0
         for src_base, dst_base, local_offsets, remote_offsets, sizes in ranges:

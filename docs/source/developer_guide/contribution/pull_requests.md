@@ -104,16 +104,16 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 
 - **The welcome comment** lists the commands you can use and the labels that control the test scope.
 - **The description is rewritten on every push.** The bot removes all HTML comments and every line that starts with `- vLLM`, then appends the `- vLLM main:` line. If you edit the description through the API or the command line, keep that line.
-- **The gate comment** reports why `ci-gate` failed and what is missing. It is updated in place on each new failure and marked as resolved when the gate passes.
+- **The gate comment** reports the current `ci-gate` verdict, why it failed, and what is missing. It is edited in place on each evaluation and updates to a success note when the gate passes.
 - **The coverage comment** reports which lines of your change are covered by tests.
 
 ### Start CI
 
 CI runs when the pull request is opened. Pushing a new commit does not start it again, so that intermediate commits do not occupy the NPU runners. Comment on the pull request to run it:
 
-- `/run` runs the PR gate on the latest commit, with the test scope that the labels of the pull request select. Do this after each push.
-- `/rerun` reruns only the failed jobs, for example after a flaky failure.
-- `/e2e <test path>` runs only the named E2E tests while you are iterating on one of them. See [Run E2E tests on a PR](./e2e_ci_test.md).
+- `/ci run` runs the PR gate on the latest commit, with the test scope that the labels of the pull request select. Do this after each push.
+- `/ci rerun` reruns only the failed jobs, for example after a flaky failure.
+- `/ci e2e <test path>` runs only the named E2E tests while you are iterating on one of them. See [Run E2E tests on a PR](./e2e_ci_test.md).
 
 The PR author and users with triage permission or above can use these commands. [Slash Commands](../../community/slash-commands.md) lists every command with its syntax and who may use it.
 
@@ -126,7 +126,6 @@ Whether the E2E suite runs on your pull request depends on a label. Only users w
 | None | The pre-commit checks and the recommended unit tests. E2E tests do not run. |
 | `ready-precise` | The E2E tests that cover the changed lines, on NPU runners. |
 | `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag. |
-| `ready-a5` | Adds the curated A5 tests to the run. On its own it does not start the recommended E2E suite. A5 capacity is limited, so this is opt-in. |
 
 A pull request that changes source code cannot merge until a labeled run has passed. Source code means `vllm_ascend/`, `csrc/`, the build files, `tools/`, and the PR E2E tests under `tests/e2e/pull_request/`. A pull request that only changes the unit tests under `tests/ut/` needs no label: pre-commit and the CPU unit tests are enough. If nobody has added a label, ask for `ready-precise` in a comment. [How CI works](./ci.md) explains what each label selects and which paths count as source.
 
@@ -151,7 +150,7 @@ Alongside the DCO and the CI gate, every changed file must be approved by at lea
 - The gate comment is posted by a bot that runs in the base repository, so it also works for pull requests from forks. Its **Missing owner approvals** section lists the files and the owners who can approve each one.
 - The gate also checks that `.github/CODEOWNERS` is healthy. An entry that points to a deleted or renamed path fails the gate for everyone. Files without an owner yet are reported as warnings that do not block. Maintainers claim unclaimed modules over time.
 - Paths marked `SKIP(owner)` in the file, for example `tests/ut/`, are deliberately unowned and do not need an approval.
-- A maintainer with write permission or above can waive the approval for files with an `/ignore-owner [path ...]` comment. The argument names the files to waive by path, directory, or glob, not an owner's handle. A bare `/ignore-owner` waives the whole pull request, and `/ignore-owner-clear` revokes it. The newest valid command replaces earlier ones, and a command from a user without write permission is ignored. The waiver persists for the lifetime of the pull request, and each waived file is reported in the gate comment. The health check cannot be waived. A waived file gets no owner review at all, so use this for small changes that a maintainer can judge directly.
+- A maintainer with write permission or above can waive the approval for files with an `/ci ignore-owner [path ...]` comment. The argument names the files to waive by path, directory, or glob, not an owner's handle. A bare `/ci ignore-owner` waives the whole pull request, and `/ci ignore-owner clear` revokes it. The newest valid command replaces earlier ones, and a command from a user without write permission is ignored. The waiver persists for the lifetime of the pull request, and each waived file is reported in the gate comment. The health check cannot be waived. A waived file gets no owner review at all, so use this for small changes that a maintainer can judge directly.
 - If an owner is unresponsive, contact the module's other owners or a maintainer. Maintainers can merge with an admin override in exceptional cases.
 
 The check logic lives in [`.github/workflows/scripts/codeowner_gate.py`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/codeowner_gate.py), with its tests in `test_codeowner_gate.py` next to it. Run them with `pytest .github/workflows/scripts/test_codeowner_gate.py`. The `cpu-ut` CI partition only covers `tests/ut`.
@@ -164,5 +163,5 @@ The check logic lives in [`.github/workflows/scripts/codeowner_gate.py`](https:/
 - [ ] The description answers the release note question and reports the tests that were run.
 - [ ] A new test file is registered as described in [Write and run tests](./testing.md).
 - [ ] `.github/CODEOWNERS` is updated if the change renames or deletes a file.
-- [ ] `/run` was commented after the last push.
+- [ ] `/ci run` was commented after the last push.
 - [ ] A maintainer has been asked for a test label if the change touches source code.

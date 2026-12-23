@@ -4,6 +4,7 @@
 """Ascend communicators for asynchronous EPLB."""
 
 import contextlib
+import json
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -24,13 +25,24 @@ from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.quantization.nz import NzCastSpec
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    ACL_FORMAT_FRACTAL_NZ,
+    empty_like_preserving_npu_format,
+    is_internal_npu_format,
+)
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
 _TRANSFER_TIMEOUT_SECONDS = 300
 _STATUS_POLL_SECONDS = 0.0005
+# Disable the HIXL relay buffer pool (default "4:8"): EPLB transfers large
+# registered expert-weight blocks, which gain nothing from the relay path and
+# only pay extra registration and teardown for the pool segments. Requires the
+# same value on all engines, so it must be a fixed module-level option.
+_HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
@@ -45,28 +57,44 @@ class _HixlTransferTiming:
 
 
 def _resolve_hixl_module() -> Any:
-    """Prefer the official CANN hixl package; fall back to the ctypes binding.
+    """Return the official ``hixl`` Python package shipped with CANN.
 
-    The fallback drives ``libcann_hixl.so`` directly so environments that ship
-    the toolkit library without the Python package (for example CANN 9.1.0)
-    keep the default HIXL transfer path.
+    Ranks without it are degraded to torch_gloo by the group consensus in
+    ``patch_eplb`` before any HIXL session is built.
     """
     try:
         import hixl  # type: ignore[import-not-found]
-    except ImportError:
-        pass
-    else:
-        return hixl
+    except ImportError as error:
+        raise RuntimeError("HIXL EPLB requires the official hixl Python package shipped with CANN") from error
+    return hixl
 
-    from vllm_ascend.distributed.eplb import hixl_compat
 
+def _derive_hixl_init_options(device: torch.device) -> dict[str, str]:
+    """Auto-derive HIXL engine ``initialize`` options for this hardware.
+
+    Starts from ``_HIXL_INIT_OPTIONS`` (which disables the relay buffer pool).
+    On Ascend 950, also prefers ``PEER2PEER`` (fullmesh direct links) via
+    ``GlobalResourceConfig``: CANN 9.3.0 flipped the HIXL default D2D link
+    preference to ``PEER2NET`` (switch-fabric routing through the switch
+    plane), and single-node Ascend 950 systems may leave that switch plane
+    unprovisioned. In that case the auto-generated switch-plane edge still
+    matches at the config level, but its link never comes up, so every
+    cross-device ``connect`` hangs in CONNECTING and times out with error
+    103901 while same-device HCCS links keep working. Preferring ``PEER2PEER``
+    restores the pre-9.3.0 behaviour and stays safe on 950 multi-node
+    superpods because the endpoint matcher falls back to switch-plane edges
+    when no direct edge exists. See vllm-ascend PR #22496 for the same finding
+    on Atlas 850.
+    """
+    options = dict(_HIXL_INIT_OPTIONS)
     try:
-        hixl_compat.ensure_available()
-    except Exception as error:
-        raise RuntimeError(
-            "HIXL EPLB requires the official hixl Python package or a CANN toolkit providing libcann_hixl.so"
-        ) from error
-    return hixl_compat
+        if not is_950():
+            return options
+    except Exception:
+        return options
+    options["GlobalResourceConfig"] = json.dumps({"comm_resource_config.link_priority": "PEER2PEER"})
+    logger.info("HIXL EPLB derived init options for Ascend 950 (device %s): %s", device, options)
+    return options
 
 
 def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
@@ -74,7 +102,7 @@ def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
 
 
 def _npu_storage_format(tensor: Any) -> int | None:
-    """Return the NPU ACL storage format when the runtime can report one.
+    """Return the NPU format used to compare EPLB transfer layouts.
 
     CPU-only runs (unit tests) and non-NPU tensors have no format identity;
     ``None`` then keeps the layout key purely structural.
@@ -83,10 +111,16 @@ def _npu_storage_format(tensor: Any) -> int | None:
     if device is None or device.type != "npu":
         return None
     try:
-        return torch_npu.get_npu_format(tensor)
+        fmt = torch_npu.get_npu_format(tensor)
     except (RuntimeError, TypeError) as error:
         logger.debug("Cannot query the NPU storage format of %s: %s", tensor, error)
         return None
+
+    # Flattened expert weights can retain NCHW (0) or NCDHW (30) even
+    # though their contiguous rows match an ND receive buffer.
+    if fmt in (0, 30) and tensor.ndim == 2 and tensor.is_contiguous() and tensor.storage_offset() == 0:
+        return ACL_FORMAT_FRACTAL_ND
+    return fmt
 
 
 def _view_layout(view: Any) -> tuple[Any, ...]:
@@ -131,14 +165,8 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     bare ``empty_like`` silently converts internal formats to ND. The layout
     check below turns a silent mismatch into an error at registration.
     """
-    # Lazy import: importing eplb_state must not load the ops package
-    # (see test_eplb_imports_in_fresh_process).
-    from vllm_ascend.ops.fused_moe.routed_experts import (
-        _empty_like_preserving_npu_format,
-    )
-
     buffer = [
-        _empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
+        empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
         for view in layer_views
     ]
     allocated = tuple(_view_layout(tensor) for tensor in buffer)
@@ -374,6 +402,7 @@ class _HixlSession:
         self._error: Exception | None = None
         self._engine: Any | None = None
         self._acl_context: Any = None
+        self._init_options: dict[str, str] = {}
         self._registered_handles: list[int] = []
         self._storage_refs: list[Any] = []
         self._requests: list[int] = []
@@ -395,6 +424,7 @@ class _HixlSession:
             self._device = next(iter(communicators.values()))._device
             if any(c._device != self._device for c in communicators.values()):
                 raise ValueError("HIXL EPLB models must share one NPU device")
+            self._init_options = _derive_hixl_init_options(self._device)
 
         def initialize_engine() -> None:
             import acl  # type: ignore[import-not-found, import-untyped]  # NPU worker runtime.
@@ -405,7 +435,7 @@ class _HixlSession:
             self._check_status(status, "get ACL context")
             self._engine = self._hixl.Hixl()
             local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, {}), "initialize")
+            self._check_status(self._engine.initialize(local_engine, self._init_options), "initialize")
 
         self._initializing = True
         for communicator in communicators.values():

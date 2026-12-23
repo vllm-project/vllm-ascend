@@ -12,19 +12,20 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
 
 import torch
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import layout as store_layout
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.34.0"):
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import layout as store_layout
-else:
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import layout as store_layout
+
+def is_plain_attention_spec(spec: object) -> bool:
+    """Whether ``spec`` is a plain HND attention layout (not MLA or a custom subclass)."""
+    # Accept FullAttentionSpec until bridge_attention_layout() is removed in final cleanup.
+    return type(spec) in (AttentionSpec, FullAttentionSpec)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,8 +109,6 @@ class RequestStateLayout:
     """
 
     def __init__(self, metadata, specs, caches, num_blocks, cache_prefix, writer_rank):
-        from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-
         if not specs or num_blocks <= 0 or not cache_prefix:
             raise ValueError("Request state requires owners, blocks and a model namespace")
         self.specs = specs
@@ -120,8 +119,6 @@ class RequestStateLayout:
         self._components = []
         schema = []
         for owner, spec in specs.items():
-            if not is_circular_kv_cache_spec(spec):
-                raise ValueError("Request state layout only accepts circular cache specs")
             descriptors = []
             for cache in caches[owner]:
                 if cache.ndim < 2 or cache.shape[0] != num_blocks or not cache[0].is_contiguous():
@@ -251,7 +248,7 @@ def _mla_components(spec, caches, num_blocks):
         if kernels * cache.shape[1] * tokens_per_state != spec.block_size:
             raise ValueError("MLA kernel pages do not cover one scheduler block")
         width = cache.shape[3]
-        component = FullAttentionSpec(
+        component = AttentionSpec(
             block_size=spec.block_size,
             num_kv_heads=1,
             head_size=width,
@@ -280,7 +277,7 @@ class SharedPoolLayout:
     def __init__(
         self,
         metadata: KeyMetadata,
-        specs: Mapping[str, FullAttentionSpec | MambaSpec],
+        specs: Mapping[str, AttentionSpec | MambaSpec],
         *,
         local_tp: int,
         store_tp: int,
@@ -305,7 +302,7 @@ class SharedPoolLayout:
         limits = {
             min(store_tp, spec.max_tp_shards) if spec.max_tp_shards is not None else store_tp
             for spec in specs.values()
-            if type(spec) is FullAttentionSpec
+            if is_plain_attention_spec(spec)
         }
         if len(limits) > 1:
             raise ValueError("A Store object requires the same head shard ownership across its layers")
@@ -323,7 +320,7 @@ class SharedPoolLayout:
             raise ValueError("Each group needs a common block size divisible by its Store chunk")
         self.block_size = next(iter(blocks))
         self.state = all(isinstance(spec, MambaSpec) for spec in specs.values())
-        self.component_views: dict[str, list[tuple[FullAttentionSpec | MambaSpec, torch.Tensor]]] = {}
+        self.component_views: dict[str, list[tuple[AttentionSpec | MambaSpec, torch.Tensor]]] = {}
         self.num_blocks = 0
         self._refs: list[torch.Tensor] = []
         if self.state:
@@ -335,7 +332,7 @@ class SharedPoolLayout:
             # Actual Ascend views carry split and mixed-dtype component sizes.
             self.layout_cls = store_layout.HeadMajorStoreLayout
             return
-        elif all(type(spec) is FullAttentionSpec for spec in specs.values()):
+        elif all(is_plain_attention_spec(spec) for spec in specs.values()):
             layout_cls = store_layout.HeadMajorStoreLayout
             # This schema includes both components, even before tensor registration.
             layout_specs = tuple(
@@ -393,7 +390,7 @@ class SharedPoolLayout:
     def _make_layout(self, specs):
         # Mooncake computes addresses for this group. SharedPoolLayout.key
         # builds the external keys, so the layer range is local to the group.
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             metadata = store_layout.KeyMetadata(
                 self.metadata.model_name, self.rank, 0, 0, layer_range=(0, len(self.specs))
             )
