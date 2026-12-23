@@ -161,6 +161,94 @@ def _can_use_small_m_w4a8_aiv_gmm2_only(
     return hasattr(token_dispatch_output.combine_metadata, "expanded_row_idx")
 
 
+def _run_small_m_w4a8_aiv_full_moe(fused_experts_input: MoEFusedExpertsInput, quant_method) -> FusedExpertsResult:
+    assert _EXTRA_CTX.moe_comm_method is not None, "Missing communication context"
+    before_dispatch_evt = maybe_record_event()
+    ascend_ops = _get_small_m_w4a8_aiv_ops()
+    assert ascend_ops is not None
+    w1_list, w1_scale_list, w2_list, w2_scale_list = quant_method._get_mlp_weights(fused_experts_input.layer)
+    x_in = fused_experts_input.hidden_states
+    orig_shape = x_in.shape
+    x_2d = x_in if x_in.ndim == 2 else x_in.reshape(-1, orig_shape[-1])
+    topk_ids = fused_experts_input.topk_ids
+    if topk_ids.dtype != torch.int32:
+        topk_ids = topk_ids.to(torch.int32)
+    topk_ids = topk_ids.contiguous()
+    act_f32 = ascend_ops.w4a8_small_m_gmm1_swiglu(x_2d.contiguous(), w1_list[0], w1_scale_list[0], topk_ids)
+    before_gmm2_evt = maybe_record_event()
+    routed_out = ascend_ops.w4a8_small_m_gmm2_unpermute_f32(
+        act_f32, w2_list[0], w2_scale_list[0], topk_ids, fused_experts_input.topk_weights
+    )
+    if len(orig_shape) != 2:
+        routed_out = routed_out.view(orig_shape)
+    before_combine_evt = maybe_record_event()
+    return FusedExpertsResult(
+        routed_out=routed_out,
+        before_dispatch_evt=before_dispatch_evt,
+        before_gmm2_evt=before_gmm2_evt,
+        before_combine_evt=before_combine_evt,
+        shared_activation_overlap_start_evt=before_gmm2_evt,
+        group_list_type=1,
+        expert_tokens=None,
+    )
+
+
+def _run_small_m_w4a8_aiv_gmm2_only(
+    comm_impl: AllGatherCommImpl, fused_experts_input: MoEFusedExpertsInput, quant_method
+) -> FusedExpertsResult:
+    assert _EXTRA_CTX.moe_comm_method is not None, "Missing communication context"
+    before_dispatch_evt = maybe_record_event()
+    token_dispatch_input = build_token_dispatch_input(fused_experts_input=fused_experts_input)
+    token_dispatch_output = comm_impl.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+    mlp_compute_input = build_mlp_compute_input(
+        fused_experts_input=fused_experts_input,
+        token_dispatch_output=token_dispatch_output,
+        moe_config=comm_impl.moe_config,
+    )
+    if _can_use_small_m_w4a8_aiv_gmm2_only(
+        comm_impl, fused_experts_input, token_dispatch_output, mlp_compute_input, quant_method
+    ):
+        ascend_ops = _get_small_m_w4a8_aiv_ops()
+        assert ascend_ops is not None
+        gmm1_out, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)
+        before_gmm2_evt = maybe_record_event()
+        _, _, w2_list, w2_scale_list = quant_method._get_mlp_weights(mlp_compute_input.layer)
+        topk_ids = fused_experts_input.topk_ids
+        if topk_ids.dtype != torch.int32:
+            topk_ids = topk_ids.to(torch.int32)
+        expanded_row_idx = token_dispatch_output.combine_metadata.expanded_row_idx
+        if expanded_row_idx.dtype != torch.int32:
+            expanded_row_idx = expanded_row_idx.to(torch.int32)
+        routed_out = ascend_ops.w4a8_small_m_gmm2_unpermute(
+            gmm1_out,
+            act_out_scale,
+            w2_list[0],
+            w2_scale_list[0],
+            topk_ids.contiguous(),
+            expanded_row_idx.contiguous(),
+            token_dispatch_output.combine_metadata.topk_weights,
+        )
+        if len(token_dispatch_output.combine_metadata.restore_shape) == 3:
+            routed_out = routed_out.view(token_dispatch_output.combine_metadata.restore_shape)
+        before_combine_evt = maybe_record_event()
+    else:
+        mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
+        before_combine_evt = maybe_record_event()
+        routed_out = comm_impl.token_dispatcher.token_combine(
+            hidden_states=mlp_output,
+            combine_metadata=token_dispatch_output.combine_metadata,
+        )
+    return FusedExpertsResult(
+        routed_out=routed_out,
+        before_dispatch_evt=before_dispatch_evt,
+        before_gmm2_evt=before_gmm2_evt,
+        before_combine_evt=before_combine_evt,
+        shared_activation_overlap_start_evt=before_gmm2_evt,
+        group_list_type=token_dispatch_output.group_list_type,
+        expert_tokens=token_dispatch_output.group_list,
+    )
+
+
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
 
 
@@ -285,44 +373,6 @@ class MoECommMethod(ABC):
 
         before_dispatch_evt = maybe_record_event()
 
-        if _can_use_small_m_w4a8_aiv_full_moe(self, fused_experts_input, quant_method):
-            ascend_ops = _get_small_m_w4a8_aiv_ops()
-            assert ascend_ops is not None
-            w1_list, w1_scale_list, w2_list, w2_scale_list = quant_method._get_mlp_weights(fused_experts_input.layer)
-            x_in = fused_experts_input.hidden_states
-            orig_shape = x_in.shape
-            x_2d = x_in if x_in.ndim == 2 else x_in.reshape(-1, orig_shape[-1])
-            topk_ids = fused_experts_input.topk_ids
-            if topk_ids.dtype != torch.int32:
-                topk_ids = topk_ids.to(torch.int32)
-            topk_ids = topk_ids.contiguous()
-            act_f32 = ascend_ops.w4a8_small_m_gmm1_swiglu(
-                x_2d.contiguous(),
-                w1_list[0],
-                w1_scale_list[0],
-                topk_ids,
-            )
-            before_gmm2_evt = maybe_record_event()
-            routed_out = ascend_ops.w4a8_small_m_gmm2_unpermute_f32(
-                act_f32,
-                w2_list[0],
-                w2_scale_list[0],
-                topk_ids,
-                fused_experts_input.topk_weights,
-            )
-            if len(orig_shape) != 2:
-                routed_out = routed_out.view(orig_shape)
-            before_combine_evt = maybe_record_event()
-            return FusedExpertsResult(
-                routed_out=routed_out,
-                before_dispatch_evt=before_dispatch_evt,
-                before_gmm2_evt=before_gmm2_evt,
-                before_combine_evt=before_combine_evt,
-                shared_activation_overlap_start_evt=before_gmm2_evt,
-                group_list_type=1,
-                expert_tokens=None,
-            )
-
         token_dispatch_input = build_token_dispatch_input(
             fused_experts_input=fused_experts_input,
         )
@@ -333,45 +383,18 @@ class MoECommMethod(ABC):
             token_dispatch_output=token_dispatch_output,
             moe_config=self.moe_config,
         )
-        if _can_use_small_m_w4a8_aiv_gmm2_only(
-            self, fused_experts_input, token_dispatch_output, mlp_compute_input, quant_method
-        ):
-            ascend_ops = _get_small_m_w4a8_aiv_ops()
-            assert ascend_ops is not None
-            gmm1_out, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)
-            before_gmm2_evt = maybe_record_event()
-            _, _, w2_list, w2_scale_list = quant_method._get_mlp_weights(mlp_compute_input.layer)
-            topk_ids = fused_experts_input.topk_ids
-            if topk_ids.dtype != torch.int32:
-                topk_ids = topk_ids.to(torch.int32)
-            expanded_row_idx = token_dispatch_output.combine_metadata.expanded_row_idx
-            if expanded_row_idx.dtype != torch.int32:
-                expanded_row_idx = expanded_row_idx.to(torch.int32)
-            routed_out = ascend_ops.w4a8_small_m_gmm2_unpermute(
-                gmm1_out,
-                act_out_scale,
-                w2_list[0],
-                w2_scale_list[0],
-                topk_ids.contiguous(),
-                expanded_row_idx.contiguous(),
-                token_dispatch_output.combine_metadata.topk_weights,
-            )
-            if len(token_dispatch_output.combine_metadata.restore_shape) == 3:
-                routed_out = routed_out.view(token_dispatch_output.combine_metadata.restore_shape)
-            before_combine_evt = maybe_record_event()
+        if quant_method is None:
+            # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
+            # its own MLP implementation.
+            mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
         else:
-            if quant_method is None:
-                # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
-                # its own MLP implementation.
-                mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
-            else:
-                mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
+            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
 
-            before_combine_evt = maybe_record_event()
-            routed_out = self.token_dispatcher.token_combine(
-                hidden_states=mlp_output,
-                combine_metadata=token_dispatch_output.combine_metadata,
-            )
+        before_combine_evt = maybe_record_event()
+        routed_out = self.token_dispatcher.token_combine(
+            hidden_states=mlp_output,
+            combine_metadata=token_dispatch_output.combine_metadata,
+        )
 
         return FusedExpertsResult(
             routed_out=routed_out,
@@ -418,6 +441,28 @@ class AllGatherCommImpl(MoECommMethod):
     use `torch_npu.npu_moe_token_unpermute` instead.
     This is a workaround and should be removed after the issue is fixed.
     """
+
+    def fused_experts(
+        self,
+        fused_experts_input: MoEFusedExpertsInput,
+        quant_method=None,
+    ):
+        # Delegate immediately when the W4A8 small-M AIV path is inactive so
+        # non-W4A8 callers (and AST-isolated unit tests) stay on MoECommMethod.
+        if not getattr(fused_experts_input.quant, "use_w4a8_per_channel_gmm_swiglu", False):
+            return super().fused_experts(fused_experts_input, quant_method=quant_method)
+
+        if _can_use_small_m_w4a8_aiv_full_moe(self, fused_experts_input, quant_method):
+            return _run_small_m_w4a8_aiv_full_moe(fused_experts_input, quant_method)
+
+        if not (
+            _SMALL_M_W4A8_AIV_GMM2_MAX_TOKENS > 0
+            and _small_m_w4a8_aiv_common_ok(self, fused_experts_input, quant_method)
+            and fused_experts_input.topk_ids.shape[0] <= _SMALL_M_W4A8_AIV_GMM2_MAX_TOKENS
+        ):
+            return super().fused_experts(fused_experts_input, quant_method=quant_method)
+
+        return _run_small_m_w4a8_aiv_gmm2_only(self, fused_experts_input, quant_method)
 
     def _get_token_dispatcher(self):
         return TokenDispatcherWithAllGather(
