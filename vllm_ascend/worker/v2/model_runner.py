@@ -785,6 +785,14 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 size = super().capture_model(profile_only=profile_only)
         if not profile_only:
+            if (
+                getattr(self, "adaptive_verification", None) is not None
+                and not vllm_version_is("0.35.0")
+                and getattr(getattr(self, "speculative_config", None), "method", None) == "dflash"
+            ):
+                validate = getattr(self.model_state, "validate_adaptive_calibration", None)
+                if validate is not None:
+                    validate(self)
             self._zero_null_block()
         return size
 
@@ -1003,6 +1011,17 @@ class NPUModelRunner(GPUModelRunner):
                         single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
                     ),
                 )
+        if (
+            batch_state is not None
+            and batch_state.has_prefill
+            and getattr(self, "adaptive_verification", None) is not None
+            and not vllm_version_is("0.35.0")
+            and batch_state.num_draft_tokens_np is not None
+            and getattr(getattr(self, "speculative_config", None), "method", None) == "dflash"
+        ):
+            prepare = getattr(self.model_state, "prepare_adaptive_batch", None)
+            if prepare is not None:
+                batch_state, uniform_token_count = prepare(batch_state, uniform_token_count, self.adaptive_verification)
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             req_ids = batch_state.req_ids

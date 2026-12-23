@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
@@ -29,6 +30,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, prepare_decode_first_batch_req_state
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
@@ -90,6 +92,46 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 if isinstance(embedding, AscendPLEHostEmbedding):
                     embedding.bind_preparation()
                     self._remote_ple_layers.append(layer)
+
+    @staticmethod
+    def prepare_adaptive_batch(batch, uniform, manager):
+        """Preserve the verification prefix before TP graph dispatch and compaction."""
+        phases = apply_prefill_as_decode_mask(batch.is_prefilling_np, batch.prefill_runs_as_decode_np)
+        drafts = batch.num_draft_tokens_np
+        if drafts is None:
+            return batch, uniform
+        verification = drafts > 0
+        if np.any(phases & verification) or np.any(~verification[:-1] & verification[1:]):
+            raise ValueError("Qwen4 adaptive verification requires a verification prefix before the prefill boundary")
+        ordered, uniform = prepare_decode_first_batch_req_state(batch, uniform)
+        if ordered.req_ids != batch.req_ids:
+            # get_num_tokens already selected and broadcast a scalar budget.
+            # Keep that decision and apply the same permutation to both arrays.
+            capacities = ordered.num_draft_tokens_np
+            _, _, budget = manager._batch_budget
+            manager._batch_budget = (capacities, ordered.num_scheduled_tokens - capacities, budget)
+        return ordered, uniform
+
+    @staticmethod
+    def validate_adaptive_calibration(runner):
+        """Check the upstream cost profile once after target and draft capture."""
+        manager = runner.adaptive_verification
+        estimator = getattr(runner.speculator, "acceptance_estimator", None)
+        if estimator is None or estimator.num_speculative_steps != manager.num_speculative_steps:
+            raise RuntimeError("Qwen4 DFlash2 requires an online estimator matching the verification window")
+        sizes = runner.cudagraph_manager.captured_token_counts()
+        if not sizes or manager.cost_tables is None:
+            raise RuntimeError("Qwen4 adaptive verification requires calibrated FULL decode graphs")
+        draft, verify = manager.cost_tables
+        if (
+            len(draft) <= runner.max_num_reqs
+            or len(verify) <= max(max(sizes), manager.req_states.max_num_batched_tokens)
+            or not np.isfinite(draft).all()
+            or not np.isfinite(verify).all()
+            or np.any(draft[1:] <= 0)
+            or np.any(verify[1:] <= 0)
+        ):
+            raise RuntimeError("Qwen4 adaptive verification received invalid draft or target timings")
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
