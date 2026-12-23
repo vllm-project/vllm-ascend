@@ -389,9 +389,10 @@ vLLM Ascend revision.
     DeepGEMM for linear layers and DeepSelect for sparse indexing. Set
     `OMP_NUM_THREADS=1` and `multistream_engram_overlap: false` on both nodes.
     Prefill uses `deep_gemm_mega_moe` and runs the target and draft models in
-    eager mode. Decode uses `deep_gemm_mega_moe_opt` for A4W4 routed experts,
-    disables JIT warmup, and enables the recompute scheduler. The target model
-    uses `FULL_DECODE_ONLY`. For MC2 combine communication,
+    eager mode. For A4W4 routed experts, Decode uses `deep_gemm_mega_moe` on
+    Server and `deep_gemm_mega_moe_opt` on POD. Decode disables JIT warmup
+    and enables the recompute scheduler. The target model uses
+    `FULL_DECODE_ONLY`. For MC2 combine communication,
     `combine_quant_mode: 4` selects MXFP (`float8_e4m3`) quantization.
 
     `--renderer-num-workers 4` starts four input-rendering workers per API
@@ -578,6 +579,12 @@ vLLM Ascend revision.
     launcher runs in the foreground; keep its terminal open.
 
     ##### Start the Decode Node {: #start-the-950dt-decode-node }
+
+    !!! note "NOTE — Decode node MoE backend"
+
+        - **Server** — In `--kernel-config`, set `moe_backend` to `deep_gemm_mega_moe`.
+          **Server does not support `deep_gemm_mega_moe_opt`.**
+        - **POD** — Keep `moe_backend` set to `deep_gemm_mega_moe_opt` as shown below.
 
     On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
@@ -1938,6 +1945,12 @@ Select the tab for the target hardware.
     Prefill and Decode can start concurrently in separate terminals.
 
     ##### 5.3.1.2 Start the Decode Node with Pooling
+
+    !!! note "NOTE — Decode node MoE backend"
+
+        - **Server** — In `--kernel-config`, set `moe_backend` to `deep_gemm_mega_moe`.
+          **Server does not support `deep_gemm_mega_moe_opt`.**
+        - **POD** — Keep `moe_backend` set to `deep_gemm_mega_moe_opt` as shown below.
 
     On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
