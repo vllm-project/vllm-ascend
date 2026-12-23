@@ -49,10 +49,11 @@ def _fake_dist(monkeypatch, *, world_size: int, min_free_bytes: int | None = Non
     "free_bytes,max_tokens,max_seqs,tokens_per_req,expected_tokens",
     [
         (HEADROOM, 8192, 256, 5, 8192),
-        (HEADROOM - 1, 8192, 256, 5, 128 * 5),
+        (HEADROOM - 1, 8192, 256, 5, 255 * 5),
         (8 << 30, 8192, 256, 5, 128 * 5),
-        ((8 << 30) - 1, 8192, 256, 5, 64 * 5),
-        (5600 << 20, 8192, 256, 5, 64 * 5),  # MTP3, sequence limited
+        ((8 << 30) - 1, 8192, 256, 5, 127 * 5),
+        (5704 << 20, 8192, 256, 5, 89 * 5),  # scaling 8192 to 2852 tokens still admitted all 256 prompts
+        (2_483_011_584, 1024, 256, 5, 29 * 5),  # token-limited MTP3 run from #25902
         (4 << 30, 8192, 192, 5, 48 * 5),
         (4 << 30, 1024, 256, 5, 51 * 5),  # token limited
         (2 << 30, 8192, 65, 2, 8 * 2),  # odd batch, no speculation
@@ -93,9 +94,9 @@ def test_min_free_bytes_reduces_across_ranks(monkeypatch):
 
 
 def test_all_ranks_derive_the_same_budget(monkeypatch):
-    """Ranks on opposite sides of a tier boundary must run the same batch."""
+    """All ranks must use the same request count even when local rounding differs."""
     readings = [(8 << 30) - 1, 8 << 30, 9 << 30, 16 << 30]
     _fake_dist(monkeypatch, world_size=len(readings), min_free_bytes=min(readings))
 
     budgets = {_warmup_token_budget(_min_free_bytes_across_ranks(read), HEADROOM, 8192, 256, 5) for read in readings}
-    assert budgets == {64 * 5}
+    assert budgets == {127 * 5}
