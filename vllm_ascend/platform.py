@@ -101,8 +101,6 @@ _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
         "DeepseekV41ForCausalLM",
         "KimiK3ForConditionalGeneration",
         "KimiK3MTPModel",
-        "KimiK31ForConditionalGeneration",
-        "KimiLinearForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4MoeForConditionalGeneration",
