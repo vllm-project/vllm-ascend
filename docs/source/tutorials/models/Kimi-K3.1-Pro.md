@@ -532,8 +532,8 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$API_PORT" \
-            --data-parallel-size "1" \
-            --tensor-parallel-size "1" \
+            --data-parallel-size 1 \
+            --tensor-parallel-size 1 \
             --prefill-context-parallel-size 8 \
             --decode-context-parallel-size 8 \
             --nnodes 4 \
@@ -1319,8 +1319,8 @@ Both 1M examples use one Prefill instance on P0–P3 and one Decode instance. De
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$API_PORT" \
-            --data-parallel-size "1" \
-            --tensor-parallel-size "1" \
+            --data-parallel-size 1 \
+            --tensor-parallel-size 1 \
             --prefill-context-parallel-size 8 \
             --decode-context-parallel-size 8 \
             --nnodes 4 \
@@ -2107,8 +2107,8 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
             --use-replayssm \
             --host 0.0.0.0 \
             --port "$API_PORT" \
-            --data-parallel-size "1" \
-            --tensor-parallel-size "1" \
+            --data-parallel-size 1 \
+            --tensor-parallel-size 1 \
             --prefill-context-parallel-size 8 \
             --decode-context-parallel-size 8 \
             --nnodes 4 \
@@ -2800,8 +2800,8 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
             --port "$API_PORT" \
             --distributed-executor-backend mp \
             --data-parallel-backend mp \
-            --data-parallel-size "1" \
-            --tensor-parallel-size "1" \
+            --data-parallel-size 1 \
+            --tensor-parallel-size 1 \
             --prefill-context-parallel-size 8 \
             --decode-context-parallel-size 8 \
             --nnodes 4 \
