@@ -1515,63 +1515,6 @@ def _uses_native_single_tensor_view(spec: KVCacheSpec) -> bool:
     )
 
 
-def _supports_blnhc_views(
-    vllm_config: VllmConfig,
-    groups: Sequence["KVCacheGroup"],
-    attn_layers: Mapping[str, AttentionLayerBase],
-) -> bool:
-    """Require every cache consumer, including draft layers, to opt into strided pages."""
-    if (
-        getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
-        or get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is not None
-        or enable_sfa(vllm_config)
-        or enable_fa_quant(vllm_config)
-        or is_c8_mxfp_kv_quant(vllm_config)
-    ):
-        return False
-    has_kv_owner = False
-    for group in groups:
-        if group.host_resident:
-            return False
-        for name, spec in get_group_layer_layouts(group).items():
-            if (
-                type(spec) not in (FullAttentionSpec, SlidingWindowSpec, CircularBufferSpec)
-                or spec.page_size_padded is not None
-                or spec.kv_quant_mode != KVQuantMode.NONE
-                or spec.num_head_slots is not None
-                or spec.state_content_bytes is not None
-            ):
-                return False
-            layer = attn_layers.get(name)
-            if layer is None:
-                return False
-            backend = layer.get_attn_backend()
-            # Native single tensors are consumed by the layer, split K/V by the backend.
-            single_tensor = _uses_native_single_tensor_view(spec)
-            consumer = layer if single_tensor else backend
-            if getattr(consumer, "supports_block_outermost_views", False) is not True:
-                return False
-            if single_tensor:
-                if hasattr(backend, "get_runtime_shapes_and_dtypes"):
-                    return False
-                continue
-            if (
-                not hasattr(backend, "get_runtime_shapes_and_dtypes")
-                or spec.head_size_v <= 0
-                or spec.dtype not in (torch.float16, torch.bfloat16)
-                or spec.tokens_per_state != 1
-            ):
-                return False
-            # Adjacent kernel blocks cannot span an interleaved manager page.
-            try:
-                if select_common_block_size(spec.block_size, [backend], [spec], [[name]]) != spec.block_size:
-                    return False
-            except ValueError:
-                return False
-            has_kv_owner = True
-    return has_kv_owner
-
-
 if not vllm_version_is("0.35.0"):
     from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
     from vllm.v1.worker.utils import layer_kernel_block_size
@@ -1676,13 +1619,35 @@ def _has_compatible_unified_cache_layout(
     kv_cache_groups: Sequence["KVCacheGroup"],
     layout: KVCacheLayout,
 ) -> bool:
-    if layout is not KVCacheLayout.BLNHC and not (layout.is_layer_compact and layout.is_block_compact):
+    is_blnhc = layout is KVCacheLayout.BLNHC
+    if not is_blnhc and not (layout.is_layer_compact and layout.is_block_compact):
         return False
-    return not any(
-        getattr(spec, "store_on_host", False)
-        for group in kv_cache_groups
-        for spec in get_group_layer_layouts(group).values()
-    )
+    has_kv_owner = False
+    for group in kv_cache_groups:
+        if is_blnhc and group.host_resident:
+            return False
+        for spec in get_group_layer_layouts(group).values():
+            if getattr(spec, "store_on_host", False):
+                return False
+            if not is_blnhc:
+                continue
+            if type(spec) not in (FullAttentionSpec, SlidingWindowSpec, CircularBufferSpec):
+                return False
+            if spec.page_size_padded is not None:
+                return False
+            if _uses_native_single_tensor_view(spec):
+                continue
+            if (
+                spec.kv_quant_mode != KVQuantMode.NONE
+                or spec.num_head_slots is not None
+                or spec.state_content_bytes is not None
+                or spec.head_size_v <= 0
+                or spec.dtype not in (torch.float16, torch.bfloat16)
+                or spec.tokens_per_state != 1
+            ):
+                return False
+            has_kv_owner = True
+    return not is_blnhc or has_kv_owner
 
 
 def can_use_unified_kv_cache(
@@ -1693,7 +1658,7 @@ def can_use_unified_kv_cache(
     attn_groups: Sequence[AttentionGroup] | None = None,
     attn_layers: Mapping[str, AttentionLayerBase] | None = None,
 ) -> bool:
-    """Return whether cache owners declare unified KV backing compatibility."""
+    """Use the same owner checks for KV cache budgeting and allocation."""
     names = [name for group in kv_cache_groups for name in group.layer_names]
     if not names or (attn_groups is not None and not attn_groups):
         return False
@@ -1703,20 +1668,48 @@ def can_use_unified_kv_cache(
     if resolved_layout is not KVCacheLayout.BLNHC and attn_groups is not None:
         return all(getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups)
     if attn_layers is None:
-        # Without registered owners there is no backend declaration to trust.
         if getattr(vllm_config, "compilation_config", None) is None:
             return False
         attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    if resolved_layout is KVCacheLayout.BLNHC:
-        additional_config = getattr(vllm_config, "additional_config", None) or {}
-        if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
-            return False
-        return _supports_blnhc_views(vllm_config, kv_cache_groups, attn_layers)
-    return all(
-        (layer := attn_layers.get(name)) is not None
-        and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
-        for name in names
-    )
+    if resolved_layout is not KVCacheLayout.BLNHC:
+        return all(
+            (layer := attn_layers.get(name)) is not None
+            and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
+            for name in names
+        )
+
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if (
+        (additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1)
+        or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        or get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is not None
+        or enable_sfa(vllm_config)
+        or enable_fa_quant(vllm_config)
+        or is_c8_mxfp_kv_quant(vllm_config)
+    ):
+        return False
+    for group in kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group).items():
+            layer = attn_layers.get(name)
+            if layer is None:
+                return False
+            backend = layer.get_attn_backend()
+            # Native tensors bind directly to the layer. Backends consume split K/V.
+            uses_backend = not _uses_native_single_tensor_view(spec)
+            if hasattr(backend, "get_runtime_shapes_and_dtypes") != uses_backend:
+                return False
+            consumer = backend if uses_backend else layer
+            if getattr(consumer, "supports_block_outermost_views", False) is not True:
+                return False
+            if not uses_backend:
+                continue
+            # Budgeting must reject a kernel block split before attention groups exist.
+            try:
+                if select_common_block_size(spec.block_size, [backend], [spec], [[name]]) != spec.block_size:
+                    return False
+            except ValueError:
+                return False
+    return True
 
 
 def _can_use_unified_kv_cache(
