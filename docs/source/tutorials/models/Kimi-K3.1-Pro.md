@@ -2855,8 +2855,6 @@ Atlas 800I A3 uses 16 model nodes (8P+8D) and 950DT Products uses 12 (4P+8D). Se
 
         Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode master IP, and model-path placeholders. Use the same master address and RPC port on all eight hosts. Each process sees one NPU and serves one global DP rank. Each rank reserves 4 GiB of host memory for preemption offload (32 GiB per host).
 
-        Keep `enable_force_eplb=false` for inference and accuracy checks. Set it to `true` only for synthetic routing benchmarks, since it replaces the model's routing decisions.
-
         ```bash
         #!/usr/bin/env bash
         set -euo pipefail
