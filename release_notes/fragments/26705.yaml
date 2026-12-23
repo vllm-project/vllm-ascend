@@ -1,0 +1,7 @@
+pr: 26705
+entries:
+  - category: performance
+    text: >-
+      With MooncakeConnectorV2 in disaggregated serving, successive single-request
+      pulls now rotate across available prefill replicas in both request and batch
+      modes. This spreads KV reads across replicas even when requests arrive one at a time.
