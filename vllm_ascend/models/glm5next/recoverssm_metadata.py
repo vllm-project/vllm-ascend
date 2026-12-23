@@ -202,6 +202,28 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        self._capturing = False
+        self._megakdn_tracker = None
+        from vllm_ascend.models.glm5next.megakdn import (
+            WatermarkPendingTracker,
+            can_use_watermark_lazy_commit,
+            clamp_watermark,
+        )
+
+        if can_use_watermark_lazy_commit(vllm_config):
+            from vllm_ascend.ascend_config import get_ascend_config
+
+            num_spec = int(vllm_config.speculative_config.num_speculative_tokens)
+            safe_wm = clamp_watermark(num_spec, int(get_ascend_config().megakdn_commit_watermark))
+            max_recs = max(
+                int(vllm_config.scheduler_config.max_num_seqs),
+                int(getattr(self, "spec_state_indices_tensor", torch.empty(0)).shape[0]),
+            )
+            self._megakdn_tracker = WatermarkPendingTracker(
+                max_records=max(1, max_recs),
+                device=device,
+                commit_watermark=safe_wm,
+            )
 
     def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
         if self.recoverssm_context is not None:
@@ -216,5 +238,62 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         )
         return self.recoverssm_context
 
+    def _get_megakdn_group_state(self):
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = tuple(forward_context[name] for name in self.layer_names if name in forward_context)
+        if not layers:
+            return layers, None, 1
+        bindings = [getattr(layer, "_megakdn", None) for layer in layers]
+        if any(b is None for b in bindings):
+            return layers, None, 1
+        eff_wm = min(int(getattr(b, "effective_commit_watermark", 1)) for b in bindings)
+        tracker = getattr(self, "_megakdn_tracker", None)
+        if tracker is not None and eff_wm >= 1 and tracker.watermark_value != eff_wm:
+            tracker.set_watermark(eff_wm)
+        return layers, bindings[0], eff_wm
+
+    def _attach_megakdn_metadata(self, metadata):
+        tracker = getattr(self, "_megakdn_tracker", None)
+        if tracker is None:
+            return metadata
+        layers, binding, eff_wm = self._get_megakdn_group_state()
+        if binding is None or eff_wm <= 1:
+            if tracker._has_unflushed and layers:
+                tracker.flush_active(layers)
+            return metadata
+
+        metadata._megakdn_tracker = tracker
+        metadata._megakdn_group_layers = layers
+        metadata._megakdn_binding = binding
+        metadata._megakdn_eff_wm = eff_wm
+        metadata._megakdn_step_window = int(getattr(self, "num_spec", 5)) + 1
+        metadata._megakdn_deferred_commit = False
+
+        if getattr(self, "_capturing", False):
+            num_spec = int(getattr(metadata, "num_spec_decodes", 0) or 0)
+            num_prefills = int(getattr(metadata, "num_prefills", 0) or 0)
+            num_decodes = int(getattr(metadata, "num_decodes", 0) or 0)
+            if self.use_full_cuda_graph and num_spec > 0 and num_prefills == 0 and num_decodes == 0:
+                spec_pages = getattr(metadata, "spec_state_indices_tensor", None)
+                padded_bs = int(spec_pages.shape[0]) if (spec_pages is not None and spec_pages.ndim >= 1) else num_spec
+                rec_rows, conv_acc = tracker.prepare_capture(padded_bs)
+                metadata.record_rows = rec_rows
+                metadata.pending = tracker.pending
+                metadata.commit_watermark = tracker.commit_watermark
+                metadata.num_accepted_tokens = conv_acc
+                spec_meta = getattr(metadata, "spec_decode_metadata", None)
+                conv_meta = getattr(spec_meta, "spec_causal_conv1d", None) if spec_meta is not None else None
+                if conv_meta is not None:
+                    conv_meta.num_accepted_tokens = conv_acc
+        return metadata
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        self._capturing = True
+        try:
+            return super().build_for_cudagraph_capture(common_attn_metadata)
+        finally:
+            self._capturing = False
+
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
+        return self._attach_megakdn_metadata(metadata)

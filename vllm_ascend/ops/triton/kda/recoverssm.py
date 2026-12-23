@@ -115,6 +115,7 @@ def _kda_recoverssm_verify_kernel(
     decay_cache_ptr,
     normalized_key_cache_ptr,
     SPEC_QUERY_LEN: tl.constexpr = 0,
+    RECORD_WINDOW: tl.constexpr = 0,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
@@ -231,7 +232,8 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
-            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            record_stride = RECORD_WINDOW if RECORD_WINDOW > 0 else SPEC_QUERY_LEN
+            record = (pid_b * tl.num_programs(1) + pid_h) * record_stride + token_offset
             tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
             tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
             kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
@@ -295,7 +297,8 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
-            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            record_stride = RECORD_WINDOW if RECORD_WINDOW > 0 else SPEC_QUERY_LEN
+            record = (pid_b * tl.num_programs(1) + pid_h) * record_stride + token_offset
             tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
             tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
             kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
@@ -390,6 +393,10 @@ def _commit_kda_state_kernel(
     normalized_key_base_addrs_ptr,
     VERIFY_RECORD_DTYPE: tl.constexpr,
     batch=None,
+    RECORD_WINDOW: tl.constexpr = 0,
+    record_rows_ptr=None,
+    max_record_rows=0,
+    HAS_RECORD_ROWS: tl.constexpr = False,
 ):
     program = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
@@ -415,7 +422,13 @@ def _commit_kda_state_kernel(
         final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
         boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
         boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
-        if (commit_len > 0) & (source_state_idx > null_block_id) & (final_state_idx > null_block_id):
+        row_active = (commit_len > 0) & (source_state_idx > null_block_id) & (final_state_idx > null_block_id)
+        if HAS_RECORD_ROWS:
+            rec_row = tl.load(record_rows_ptr + pid_b).to(tl.int64)
+            row_active = row_active & (rec_row >= 0) & (rec_row < max_record_rows)
+        else:
+            rec_row = pid_b
+        if row_active:
             state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
             state_block_stride = tl.load(state_block_strides_ptr + pid_l)
             state_ptr = state_base_addr.to(tl.pointer_type(state_ref_ptr.dtype.element_ty))
@@ -426,7 +439,7 @@ def _commit_kda_state_kernel(
             correction_cache_ptr = correction_cache_base_addr.to(
                 tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty)
             )
-            correction_cache_ptr += pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
+            correction_cache_ptr += rec_row * correction_cache_block_stride + pid_h * stride_correction_cache_head
 
             offs_k = tl.arange(0, BK)
             offs_v = pid_v * BV + tl.arange(0, BV)
@@ -441,15 +454,16 @@ def _commit_kda_state_kernel(
             else:
                 mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
             state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
+            record_stride = RECORD_WINDOW if RECORD_WINDOW > 0 else SPEC_QUERY_LEN
             decay_base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(VERIFY_RECORD_DTYPE))
-            decay_ptr = decay_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            decay_ptr = decay_base_addr + (rec_row * NUM_HEADS + pid_h) * record_stride * K
             final_decay = tl.full([BK], 1.0, tl.float32)
             final_correction = tl.zeros([BV, BK], tl.float32)
             boundary_decay = tl.full([BK], 1.0, tl.float32)
             boundary_correction = tl.zeros([BV, BK], tl.float32)
 
             key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(VERIFY_RECORD_DTYPE))
-            normalized_key_ptr = key_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            normalized_key_ptr = key_base_addr + (rec_row * NUM_HEADS + pid_h) * record_stride * K
             if batch is not None and not ALIGN_MODE:
                 for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
                     if reverse_offset < commit_len:
@@ -585,15 +599,20 @@ def kda_recoverssm_verify(
     if correction_cache.ndim != 4 or correction_cache.shape[0] < batch:
         raise ValueError("KDA RecoverSSM records must cover every speculative request")
     record_capacity = correction_cache.shape[0]
+    record_window = correction_cache.shape[2]
+    if record_window < spec_query_len:
+        raise ValueError(
+            f"KDA RecoverSSM record window ({record_window}) must be >= spec_query_len ({spec_query_len})"
+        )
     expected_correction_shape = (
         record_capacity,
         num_heads,
-        spec_query_len,
+        record_window,
         value_dim,
     )
     if correction_cache.shape != expected_correction_shape:
         raise ValueError(f"KDA RecoverSSM correction buffer needs shape {expected_correction_shape}")
-    expected_kg_shape = (record_capacity, num_heads, spec_query_len, 2 * key_dim)
+    expected_kg_shape = (record_capacity, num_heads, record_window, 2 * key_dim)
     if kg_cache.shape != expected_kg_shape:
         raise ValueError(f"KDA RecoverSSM key/gate buffer needs shape {expected_kg_shape}")
     if correction_cache.dtype != torch.float32:
@@ -602,8 +621,8 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM key/gate buffer must match activation dtype")
     if decay_cache.dtype not in (torch.bfloat16, torch.float32) or normalized_key_cache.dtype != decay_cache.dtype:
         raise ValueError("KDA RecoverSSM decay and normalized key buffers must share a bfloat16 or float32 dtype")
-    # Verify and commit both index the record buffers as dense [R, H, Q, K].
-    expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
+    # Verify and commit both index the record buffers as dense [R, H, W_buf, K].
+    expected_record_shape = (record_capacity, num_heads, record_window, key_dim)
     for name, record_cache in (("decay", decay_cache), ("normalized key", normalized_key_cache)):
         if record_cache.shape != expected_record_shape:
             raise ValueError(f"KDA RecoverSSM {name} buffer needs shape {expected_record_shape}")
@@ -647,6 +666,7 @@ def kda_recoverssm_verify(
 
     if (
         chunked_workspace is not None
+        and record_window == spec_query_len
         and lower_bound is not None
         and chunked_workspace.supports(q, k, v, checkpoint_state, batch, spec_query_len, lower_bound)
     ):
@@ -726,6 +746,7 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         SPEC_QUERY_LEN=spec_query_len,
+        RECORD_WINDOW=record_window,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,
@@ -762,6 +783,12 @@ class KDARecoverSSMCommitContext:
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
+    record_window: int = 0
+    _step_record_rows: torch.Tensor | None = None
+
+    def set_step_record_rows(self, record_rows: torch.Tensor | None) -> None:
+        """Bind optional per-row record slot mapping for the next commit() call."""
+        self._step_record_rows = record_rows
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
         """Detect cache or scratch-buffer replacement between worker bindings."""
@@ -826,10 +853,15 @@ class KDARecoverSSMCommitContext:
         if correction_ref.ndim != 4 or correction_ref.shape[0] < max_num_reqs:
             raise ValueError("KDA RecoverSSM record capacity is smaller than max_num_reqs")
         record_capacity = correction_ref.shape[0]
+        record_window = correction_ref.shape[2]
+        if record_window < spec_query_len:
+            raise ValueError(
+                f"KDA RecoverSSM record window ({record_window}) must be >= spec_query_len ({spec_query_len})"
+            )
         expected_correction_shape = (
             record_capacity,
             num_heads,
-            spec_query_len,
+            record_window,
             value_dim,
         )
         for correction_cache in correction_caches:
@@ -840,7 +872,7 @@ class KDARecoverSSMCommitContext:
                 or correction_cache.stride()[1:] != correction_ref.stride()[1:]
             ):
                 raise ValueError(f"KDA RecoverSSM correction buffers need float32 shape {expected_correction_shape}")
-        expected_kg_shape = (record_capacity, num_heads, spec_query_len, 2 * key_dim)
+        expected_kg_shape = (record_capacity, num_heads, record_window, 2 * key_dim)
         kg_ref = kg_caches[0]
         for kg_cache in kg_caches:
             if (
@@ -889,7 +921,7 @@ class KDARecoverSSMCommitContext:
         verify_dtype = decay_caches[0].dtype
         if verify_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("KDA RecoverSSM record buffers need bfloat16 or float32")
-        expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
+        expected_record_shape = (record_capacity, num_heads, record_window, key_dim)
         for record_cache in (*decay_caches, *normalized_key_caches):
             if (
                 record_cache.shape != expected_record_shape
@@ -940,6 +972,7 @@ class KDARecoverSSMCommitContext:
                 conv_ref.stride(1) if all(state.stride(1) == conv_ref.stride(1) for state in conv_states) else None
             ),
             cache_bindings=tuple(tuple(layer.kv_cache) for layer in layers),
+            record_window=record_window,
         )
 
     def commit(
@@ -1070,9 +1103,17 @@ class KDARecoverSSMCommitContext:
             normalized_key_base_addrs_ptr=self.normalized_key_base_addrs,
             VERIFY_RECORD_DTYPE=tl.float32 if self.decay_caches[0].dtype == torch.float32 else tl.bfloat16,
             SPEC_QUERY_LEN=self.spec_query_len,
+            RECORD_WINDOW=self.record_window or self.spec_query_len,
             num_warps=4,
             num_stages=2,
         )
+        step_rec_rows = self._step_record_rows
+        if step_rec_rows is not None:
+            if step_rec_rows.ndim != 1 or step_rec_rows.shape[0] < batch or step_rec_rows.device != device:
+                raise ValueError("KDA RecoverSSM record_rows is incompatible")
+            commit_meta["record_rows_ptr"] = step_rec_rows[:batch].contiguous()
+            commit_meta["max_record_rows"] = int(correction_ref.shape[0])
+            commit_meta["HAS_RECORD_ROWS"] = True
         ordinary_options = {}
         ordinary_meta = commit_meta
         if is_a5:

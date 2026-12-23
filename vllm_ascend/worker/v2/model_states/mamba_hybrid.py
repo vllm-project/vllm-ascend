@@ -142,6 +142,46 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._megakdn_trackers: list[Any] = []
+        self._megakdn_reset_slots: list[int] = []
+        self._active_megakdn_deferred: list[
+            tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]
+        ] = []
+        self._active_megakdn_boundary_ctxs: list[Any] = []
+        self._megakdn_req_id_to_index: dict[str, int] | None = None
+
+    def add_request(self, req_index: int, *args, **kwargs) -> None:
+        super().add_request(req_index, *args, **kwargs)
+        if getattr(self, "_megakdn_trackers", None):
+            if isinstance(req_index, int):
+                self._megakdn_reset_slots.append(int(req_index))
+            elif (req_map := getattr(self, "_megakdn_req_id_to_index", None)) is not None:
+                mapped = req_map.get(req_index)
+                if isinstance(mapped, int):
+                    self._megakdn_reset_slots.append(mapped)
+
+    def remove_request(self, req_id: str) -> None:
+        if getattr(self, "_megakdn_trackers", None):
+            req_map = getattr(self, "_megakdn_req_id_to_index", None)
+            if req_map is not None:
+                req_idx = req_map.get(req_id)
+                if isinstance(req_idx, int):
+                    self._megakdn_reset_slots.append(req_idx)
+        super().remove_request(req_id)
+
+    def _drain_megakdn_reset_slots(self) -> None:
+        slots = getattr(self, "_megakdn_reset_slots", None)
+        if not slots:
+            return
+        self._megakdn_reset_slots = []
+        for tracker in getattr(self, "_megakdn_trackers", ()):
+            tracker.reset_slots(slots)
+
+    def _megakdn_live_slots(self) -> set[int] | None:
+        req_map = getattr(self, "_megakdn_req_id_to_index", None)
+        if req_map is None:
+            return None
+        return {int(v) for v in req_map.values()}
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         if kv_cache_config.hisparse_host_num_blocks is not None:
@@ -339,6 +379,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         loads and read half-loaded state. Non-layerwise connectors can opt in
         to a bulk copy after the runner connector completes pre_forward.
         """
+        self._drain_megakdn_reset_slots()
         if not self.mamba_prefix_caching:
             return
         pcp_manager = getattr(self, "pcp_manager", None)
@@ -405,9 +446,56 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         )
 
     def finish_execution(self, *, failed: bool) -> None:
+        active_deferred = getattr(self, "_active_megakdn_deferred", [])
+        self._active_megakdn_deferred = []
+        boundary_ctxs = getattr(self, "_active_megakdn_boundary_ctxs", [])
+        self._active_megakdn_boundary_ctxs = []
         if failed:
             self._pending_bulk_copy = None
+            for md, tracker, rec_rows, *_ in active_deferred:
+                if getattr(md, "_megakdn_deferred_commit", False):
+                    md._megakdn_deferred_commit = False
+                    tracker.reset_slots(rec_rows)
+            for ctx in boundary_ctxs:
+                if callable(getattr(ctx, "set_step_record_rows", None)):
+                    ctx.set_step_record_rows(None)
         super().finish_execution(failed=failed)
+
+    def postprocess_state(self, *args, **kwargs):
+        result = super().postprocess_state(*args, **kwargs)
+        active_deferred = getattr(self, "_active_megakdn_deferred", [])
+        self._active_megakdn_deferred = []
+        if active_deferred:
+            num_sampled = args[1] if len(args) > 1 else kwargs.get("num_sampled")
+            for md, tracker, rec_rows, full_pages, q_starts, req_indices, step_window in active_deferred:
+                if not getattr(md, "_megakdn_deferred_commit", False):
+                    continue
+                md._megakdn_deferred_commit = False
+                if isinstance(num_sampled, int):
+                    const_acc = torch.full(
+                        (int(rec_rows.numel()),),
+                        max(int(num_sampled), 1),
+                        dtype=torch.int32,
+                        device=tracker.device,
+                    )
+                    tracker.advance(
+                        rec_rows,
+                        const_acc,
+                        full_pages,
+                        query_start_loc=q_starts,
+                        request_indices=req_indices,
+                        max_step_window=step_window,
+                    )
+                elif isinstance(num_sampled, torch.Tensor):
+                    tracker.advance(
+                        rec_rows,
+                        num_sampled,
+                        full_pages,
+                        query_start_loc=q_starts,
+                        request_indices=req_indices,
+                        max_step_window=step_window,
+                    )
+        return result
 
     def _uses_global_mamba_pcp(self) -> bool:
         model_config = self.vllm_config.model_config
@@ -508,9 +596,219 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             )
         else:
             self.attn_metadata = build_metadata()
+        AscendMambaHybridModelState._prepare_megakdn_watermark(
+            self, input_batch, cudagraph_mode, pcp_context, for_capture
+        )
         if self.recoverssm is not None:
             self.recoverssm.record_step(self.attn_metadata, attn_groups, for_capture=for_capture)
         return self.attn_metadata
+
+    def _prepare_megakdn_watermark(
+        self,
+        input_batch: AscendInputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        pcp_context: "AscendPCPAttentionContext | None",
+        for_capture: bool,
+    ) -> None:
+        """Stage per-group fixed-address watermark metadata or flush lazy records before fallback."""
+        self._active_megakdn_deferred = []
+        self._active_megakdn_boundary_ctxs = []
+        attn_metadata = getattr(self, "attn_metadata", None)
+        if not isinstance(attn_metadata, dict):
+            return
+        groups: list[Any] = []
+        seen: set[int] = set()
+        trackers = getattr(self, "_megakdn_trackers", None)
+        if trackers is None:
+            trackers = []
+            self._megakdn_trackers = trackers
+        for md in attn_metadata.values():
+            if id(md) in seen or getattr(md, "_megakdn_tracker", None) is None:
+                continue
+            seen.add(id(md))
+            groups.append(md)
+            tracker = md._megakdn_tracker
+            if all(t is not tracker for t in trackers):
+                trackers.append(tracker)
+        self._drain_megakdn_reset_slots()
+        if not groups or for_capture:
+            return
+
+        from vllm_ascend.models.glm5next.megakdn import compute_may_cross_boundary
+
+        batch = getattr(pcp_context, "global_batch", None) if pcp_context is not None else None
+        if batch is None:
+            batch = input_batch
+        num_live_batch_reqs = int(getattr(batch, "num_reqs", 0) or 0)
+        is_dummy = bool(getattr(batch, "is_dummy", False)) or num_live_batch_reqs <= 0
+        is_full_graph = cudagraph_mode == CUDAGraphMode.FULL
+        padded_tokens = int(getattr(batch, "num_tokens_after_padding", 0) or getattr(batch, "num_tokens", 0) or 0)
+        idx_mapping = getattr(batch, "idx_mapping", None)
+        live_slots = self._megakdn_live_slots()
+        max_concurrent_batches = getattr(getattr(self, "vllm_config", None), "max_concurrent_batches", 1)
+
+        for md in groups:
+            tracker = md._megakdn_tracker
+            group_layers = getattr(md, "_megakdn_group_layers", ())
+            binding = getattr(md, "_megakdn_binding", None)
+            eff_wm = int(getattr(md, "_megakdn_eff_wm", 1))
+            step_window = int(getattr(md, "_megakdn_step_window", 6))
+            ctx = getattr(md, "recoverssm_context", None)
+            spec_pages = getattr(md, "spec_state_indices_tensor", None)
+            padded_bs = (
+                int(spec_pages.shape[0])
+                if (spec_pages is not None and spec_pages.ndim >= 1)
+                else int(getattr(batch, "num_reqs_after_padding", 0) or 0)
+            )
+            if is_dummy:
+                if is_full_graph and padded_bs > 0:
+                    tracker.prepare_capture(padded_bs)
+                if ctx is not None and callable(getattr(ctx, "set_step_record_rows", None)):
+                    ctx.set_step_record_rows(None)
+                md._megakdn_deferred_commit = False
+                continue
+
+            num_spec = int(getattr(md, "num_spec_decodes", 0) or 0)
+            num_prefills = int(getattr(md, "num_prefills", 0) or 0)
+            num_decodes = int(getattr(md, "num_decodes", 0) or 0)
+            can_replay_megakdn = bool(
+                is_full_graph
+                and binding is not None
+                and eff_wm > 1
+                and num_spec > 0
+                and num_prefills == 0
+                and num_decodes == 0
+                and spec_pages is not None
+                and idx_mapping is not None
+                and 0 < padded_bs <= tracker.max_records
+                and binding.has_captured_shape(padded_bs, padded_tokens)
+            )
+            if not can_replay_megakdn:
+                if tracker._has_unflushed and group_layers:
+                    tracker.flush_active(group_layers, live_slots=live_slots)
+                if ctx is not None and callable(getattr(ctx, "set_step_record_rows", None)):
+                    ctx.set_step_record_rows(None)
+                md._megakdn_deferred_commit = False
+                continue
+
+            commit = getattr(md, "recoverssm_commit", None)
+            align = getattr(commit, "align", None)
+            req_indices = getattr(commit, "request_indices", None)
+            live_reqs = min(num_spec, num_live_batch_reqs, int(spec_pages.shape[0]))
+            if req_indices is not None:
+                req_idx_dev = req_indices[:live_reqs].to(device=idx_mapping.device, dtype=torch.long)
+                live_idx_mapping = idx_mapping.index_select(0, req_idx_dev)
+            else:
+                live_idx_mapping = idx_mapping[:live_reqs]
+            live_pages = spec_pages[:live_reqs, 0] if spec_pages.ndim == 2 else spec_pages[:live_reqs]
+            full_pages = spec_pages[:padded_bs, 0] if spec_pages.ndim == 2 else spec_pages[:padded_bs]
+
+            may_cross = False
+            if align is not None:
+                seq_lens_np = getattr(batch, "seq_lens_np", None)
+                seq_lens_cpu = (
+                    torch.from_numpy(seq_lens_np[:num_live_batch_reqs]) if seq_lens_np is not None else None
+                )
+                req_idx_cpu = req_indices.detach().to("cpu") if req_indices is not None else None
+                may_cross = compute_may_cross_boundary(
+                    seq_lens_cpu,
+                    live_reqs,
+                    getattr(align, "block_size", None),
+                    step_window,
+                    request_indices_cpu=req_idx_cpu,
+                    max_concurrent_batches=max_concurrent_batches,
+                )
+
+            spec_meta = getattr(md, "spec_decode_metadata", None)
+            conv_meta = getattr(spec_meta, "spec_causal_conv1d", None) if spec_meta is not None else None
+            orig_commit = getattr(md, "commit_recoverssm_state", None)
+            q_starts = getattr(md, "spec_query_start_loc", None)
+
+            if may_cross:
+                # Flush lazy state before a potential block-boundary step so megakdn runs with pending=0
+                # and post-sampling Triton commit creates exact boundary snapshots via record_rows.
+                if tracker._has_unflushed and group_layers:
+                    tracker.flush_active(group_layers, live_slots=live_slots)
+                rec_rows, conv_acc = tracker.prepare_step(
+                    live_idx_mapping,
+                    live_pages,
+                    padded_batch_size=padded_bs,
+                )
+                md.record_rows = rec_rows
+                md.pending = tracker.pending
+                md.commit_watermark = tracker.commit_watermark
+                md.num_accepted_tokens = conv_acc
+                if conv_meta is not None:
+                    conv_meta.num_accepted_tokens = conv_acc
+                md._megakdn_deferred_commit = False
+                if ctx is not None and callable(getattr(ctx, "set_step_record_rows", None)):
+                    ctx.set_step_record_rows(rec_rows)
+                    self._active_megakdn_boundary_ctxs.append(ctx)
+
+                def _commit_boundary(
+                    accepted_tokens: torch.Tensor,
+                    *,
+                    _tracker=tracker,
+                    _rec_rows=rec_rows,
+                    _ctx=ctx,
+                    _orig=orig_commit,
+                ):
+                    try:
+                        return _orig(accepted_tokens) if callable(_orig) else None
+                    finally:
+                        if _ctx is not None and callable(getattr(_ctx, "set_step_record_rows", None)):
+                            _ctx.set_step_record_rows(None)
+                        _tracker.reset_slots(_rec_rows)
+
+                md.commit_recoverssm_state = _commit_boundary
+                continue
+
+            rec_rows, conv_acc = tracker.prepare_step(
+                live_idx_mapping,
+                live_pages,
+                padded_batch_size=padded_bs,
+            )
+            md.record_rows = rec_rows
+            md.pending = tracker.pending
+            md.commit_watermark = tracker.commit_watermark
+            md.num_accepted_tokens = conv_acc
+            if conv_meta is not None:
+                conv_meta.num_accepted_tokens = conv_acc
+            md._megakdn_deferred_commit = True
+            if ctx is not None and callable(getattr(ctx, "set_step_record_rows", None)):
+                ctx.set_step_record_rows(None)
+
+            def _commit_with_megakdn_watermark(
+                accepted_tokens: torch.Tensor,
+                *,
+                _md=md,
+                _tracker=tracker,
+                _rec_rows=rec_rows,
+                _full_pages=full_pages,
+                _q_starts=q_starts,
+                _req_indices=req_indices,
+                _step_window=step_window,
+                _orig=orig_commit,
+            ):
+                if getattr(_md, "_megakdn_deferred_commit", False):
+                    _md._megakdn_deferred_commit = False
+                    _tracker.advance(
+                        _rec_rows,
+                        accepted_tokens,
+                        _full_pages,
+                        query_start_loc=_q_starts,
+                        request_indices=_req_indices,
+                        max_step_window=_step_window,
+                    )
+                    return None
+                res = _orig(accepted_tokens) if callable(_orig) else None
+                _tracker.reset_slots(_rec_rows)
+                return res
+
+            md.commit_recoverssm_state = _commit_with_megakdn_watermark
+            self._active_megakdn_deferred.append(
+                (md, tracker, rec_rows, full_pages, q_starts, req_indices, step_window)
+            )
 
     def _build_attn_metadata_for_batch(
         self,
