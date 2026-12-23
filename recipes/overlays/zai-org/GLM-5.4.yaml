@@ -10,7 +10,7 @@ hardware_notes:
     body: >-
       Select the 950DT MXFP8 1M PD preset and keep Ascend Store · Memcache selected.
       This is a reference deployment. For production, use MindIE Motor with vLLM Ascend.
-      Baseline and Simple do not use the required Ascend PD configuration.
+      Baseline, Simple and Off do not use the required Ascend PD configuration.
     link:
       label: Open the 950DT MXFP8 1M PD preset
       href: '?hardware=ascend_950dt&strategy=pd_cluster&preset=ascend_950dt_mxfp8_1m_pd'
@@ -19,7 +19,7 @@ hardware_notes:
     body: >-
       Select the A3 W8A8 1M PD preset and keep Ascend Store · Memcache selected.
       This is a reference deployment. For production, use MindIE Motor with vLLM Ascend.
-      Baseline and Simple do not use the required Ascend PD configuration.
+      Baseline, Simple and Off do not use the required Ascend PD configuration.
       Export LOCAL_MEDIA_DIR on all four hosts before starting Docker.
     link:
       label: Open the A3 W8A8 1M PD preset
@@ -62,27 +62,27 @@ variants:
         install:
           pip: false
           docker:
-            note: Planned ARM64 tag. Check availability or supply a compatible GLM-5.4 image for this hardware.
+            note: For the experimental 950DT image, see the GLM-5.4 tutorial linked in the Guide.
 
   ascend_w8a8:
     model_id: Eco-Tech/GLM-5.4-w8a8
     hub: modelscope
     label: W8A8 (Ascend)
-    description: Use the ModelScope W8A8 QuaRot checkpoint with INT8 KV and indexer caches. Check the ModelScope checkpoint availability at release.
+    description: Use the ModelScope W8A8 QuaRot checkpoint with INT8 KV and indexer caches.
     precision: int8
     # Estimate for 754B parameters at one byte each plus 20% headroom.
     vram_minimum_gb: 905
     supported_hardware: [ascend_910c]
     supported_frontends: [python]
     supported_features: [spec_decoding]
+    install:
+      pip: false
+      docker:
+        note: For the experimental A3 image, see the GLM-5.4 tutorial linked in the Guide.
     hardware_overrides:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:glm5.4-a3
         docker_serve_command: vllm serve
-        install:
-          pip: false
-          docker:
-            note: Planned ARM64 tag. Check availability or supply a compatible GLM-5.4 image for this hardware.
 
 presets:
   ascend_950dt_mxfp8_1m_pd:
@@ -92,7 +92,7 @@ presets:
     variants: [default]
     workload: Two Prefill and two Decode hosts with 8 NPUs each, plus a separate layerwise proxy.
     runbook: >-
-      Run Container on P0, P1, D0 and D1 only. Skip the proxy host.
+      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
       For production, use MindIE Motor with vLLM Ascend.
       Follow the Guide to load the runtime in each shell before starting the DRAM pool.
       Run one multi-port vLLM command on each Decode host for eight local ranks on ports 8000 to 8007.
@@ -106,15 +106,17 @@ presets:
     pd_launch:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
-      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L246-L313
       memcache_storage: dram
       container:
         name: glm54-1m
         shm_size: 1g
         note: >-
-          Run only on P0, P1, D0 and D1. Skip the NPU container on the separate proxy host.
+          Run only on P0, P1, D0 and D1. Skip the separate proxy host.
+          If a compatible glm54-1m container is running, skip docker run and use docker exec -it glm54-1m bash.
+          Keep any existing pool services running.
           Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
-          If this tag is unavailable, replace IMAGE with a GLM-5.4 image built for 950DT.
+          For the experimental 950DT image, replace only the IMAGE value as described in the Guide.
           Check the UB devices and mounts. Follow the Guide to initialize each container shell.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
@@ -398,7 +400,7 @@ presets:
     variants: [ascend_w8a8]
     workload: Two Prefill and two Decode hosts with 16 NPUs each, plus a separate layerwise proxy.
     runbook: >-
-      Run Container on P0, P1, D0 and D1 only. Skip the proxy host.
+      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
       For production, use MindIE Motor with vLLM Ascend.
       Follow the Guide to load the runtime in each shell before starting the DRAM pool.
       Export LOCAL_MEDIA_DIR before starting Docker.
@@ -414,17 +416,19 @@ presets:
     pd_launch:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
-      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#Memcache-and-vLLM-Separated-Deployment
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L1072-L1142
       memcache_storage: dram
       memcache_client_only: true
       container:
         name: glm54-1m
         shm_size: 1g
         note: >-
-          Run only on P0, P1, D0 and D1. Skip the NPU container on the separate proxy host.
+          Run only on P0, P1, D0 and D1. Skip the separate proxy host.
+          If a compatible glm54-1m container is running, skip docker run and use docker exec -it glm54-1m bash.
+          Keep any existing pool services running.
           Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
           Export LOCAL_MEDIA_DIR on the host before running Docker.
-          If this tag is unavailable, replace IMAGE with a GLM-5.4 image built for A3.
+          For the experimental A3 image, replace only the IMAGE value as described in the Guide.
           Follow the Guide to initialize each container shell.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
@@ -568,8 +572,6 @@ presets:
       PYTHONUNBUFFERED: '1'
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONHASHSEED: '0'
-      HF_HUB_OFFLINE: '1'
-      TRANSFORMERS_OFFLINE: '1'
       TMPDIR: $RUN_DIR/tmp
       VLLM_RPC_BASE_PATH: $RUN_DIR/rpc
       XDG_CACHE_HOME: $RUN_DIR/cache
@@ -731,7 +733,8 @@ guide_sections:
   ascend: |
     ## GLM-5.4 on Ascend
 
-    **Reference deployment.** For production, use
+    **Experimental support.** See the [GLM-5.4 deployment tutorial](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md)
+    for prerequisites and verification. For production, use
     [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md)
     with vLLM Ascend. These examples use the Ascend layerwise proxy.
 
@@ -740,17 +743,26 @@ guide_sections:
     require two Prefill hosts (P0/P1), two Decode hosts (D0/D1) and a
     separate proxy. Selecting the hardware alone leaves Baseline active.
     Choose the named preset before copying commands. Switching to Simple
-    or Off clears the preset and restores the generic NIXL commands.
+    or Off clears the preset. The generic NIXL commands shown with Baseline,
+    Simple or Off are incompatible with these deployments.
 
     ### Prepare the engine hosts
 
-    Run **Container** on P0, P1, D0 and D1 only. Skip the generated Docker
-    command for the separate proxy. Use the Router environment below.
+    Run **Container** only on engine hosts that need a new container.
+    Skip the generated NPU container on the separate proxy host.
+    On P0, P1, D0 and D1, check for a running `glm54-1m` with the required
+    image, mounts and environment. If it matches, skip `docker run`, keep
+    the pool services running and open a shell with
+    `docker exec -it glm54-1m bash`. Initialize each shell as described below.
 
-    The planned ARM64 tags are `quay.io/ascend/vllm-ascend:glm5.4-a5` for
-    950DT and `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3. Check that the
-    tag for your hardware is available before starting. If needed, replace
-    the `export IMAGE` line in **Container** with a compatible GLM-5.4 image.
+    The ARM64 image tags are `quay.io/ascend/vllm-ascend:glm5.4-a5` for
+    950DT and `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3. To evaluate
+    the experimental images in section 4 of the tutorial, copy only the
+    `export IMAGE` line for [950DT](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L58-L78)
+    or [A3](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L80-L99)
+    into **Container**. Keep the generated container name, mounts and
+    environment. Run the generated `docker run` command only once.
+
     Use matching builds of vLLM and vLLM Ascend across all hosts. The
     reference configuration uses `memcache-hybrid` and `memfabric-hybrid`
     version `1.5.0.dev20261201`. Keep both packages aligned with your image.
@@ -760,8 +772,19 @@ guide_sections:
     creates this directory. Choose unused file paths. **Use existing pool**
     expects the directory and files to exist already.
 
-    - **950DT (4 × 8 NPUs).** Stage `zai-org/GLM-5.4` in the Hugging Face
-      cache on each host. This preset serves the model ID. Check the UB devices
+    The [tutorial](https://github.com/vllm-project/vllm-ascend/blob/f1dfb24b52e556eaeb4c2a9dee0b6f8c5ab05744/docs/source/tutorials/models/GLM5.4.md#L25-L37) uses local checkpoint paths.
+    Both presets load weights by model ID. For online downloads, allow direct
+    access to the corresponding hub from all four engine containers. The
+    launch scripts clear proxy variables. If your environment sets offline
+    flags, unset `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` before launch.
+    For offline use, pre-download the same complete snapshot and cache
+    metadata on every host and verify that the model ID resolves in each
+    container.
+
+    - **950DT (4 × 8 NPUs).** Use the MXFP8 checkpoint
+      [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4).
+      Docker mounts `~/.cache/huggingface` at `/root/.cache/huggingface`.
+      Check the UB devices
       `/dev/ummu` and `/dev/uburma` and the read-only mounts for
       `/etc/hccl_rootinfo.json`, `/etc/hixlep`, `/usr/local/sbin`,
       `/usr/bin/urma_admin` and `/lib/route.conf`. On each Decode host,
@@ -770,9 +793,8 @@ guide_sections:
       of host memory per Decode rank (480 GiB per host).
     - **A3 (4 × 16 NPUs).** Prefill and Decode use the W8A8 QuaRot model ID
       [Eco-Tech/GLM-5.4-w8a8](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8).
-      After publication, allow ModelScope access or pre-download the checkpoint
-      into the default ModelScope cache on each host. Docker mounts
-      `~/.cache/modelscope` at `/root/.cache/modelscope`. Export `LOCAL_MEDIA_DIR`
+      Docker mounts `~/.cache/modelscope` at `/root/.cache/modelscope`.
+      Export `LOCAL_MEDIA_DIR`
       **on the host before Docker**. Use an absolute path to a read-only
       media directory containing only files the service may read.
       Check `/etc/hccn.conf` and
@@ -826,9 +848,10 @@ guide_sections:
       the indicated hosts in **Pool Config**. Start MetaService on P0 using
       `mmc-meta.conf` in **Pool Service**. Wait for the metadata and
       configuration store ports below. Keep each service running.
-    - **Use existing pool.** Run the file and endpoint checks. Also verify
-      provider registration and capacity with the pool operator. A successful
-      TCP connection alone does not establish available capacity.
+    - **Use existing pool.** A fresh engine host still needs a container
+      when connecting to an external pool. Keep existing services running.
+      Check the configuration files and endpoints, then verify provider
+      registration and capacity with the pool operator.
     - **950DT** uses [embedded services](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend).
       Use ports 39100 and 39101 for metadata and configuration, respectively,
       and `device_urma` for the pool. Each embedded Prefill LocalService
@@ -878,8 +901,13 @@ guide_sections:
     matching vLLM and vLLM Ascend packages, `fastapi`, `httpx`, `regex` and
     `uvicorn`. Export `HOST_PROXY`, `HOST_P0` and `HOST_D0` in the proxy
     shell. For 950DT also export `HOST_D1`. Set `HOST_PROXY` to a local
-    IPv4 address that both Decode hosts can reach at
-    `http://${HOST_PROXY}:8000/v1/metaserver`.
+    IPv4 address reachable from both Decode hosts.
+
+    Clients use TCP port 8000. The [layerwise proxy](https://github.com/vllm-project/vllm-ascend/blob/ee0869830497d557f0e251f1932b05de80f66ac3/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py#L1267-L1272)
+    defaults to four workers. Reserve ports 8000–8004 on the proxy host and
+    allow D0 and D1 to reach `/v1/metaserver` on ports 8001–8004.
+    With a single worker, callbacks use port 8000. Check the callback ports
+    if your image ships a different proxy version or worker count.
 
     Run the Ascend Router command once the following HTTP endpoints are ready.
 
