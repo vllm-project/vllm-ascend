@@ -422,6 +422,7 @@ def _launch_track_f_group(strategy: FusedDecodeLayerStrategy, model: Any, group_
     if built is None:
         return None
     entries, id_tuple, body_front = built
+    base_id_tuple = id_tuple
     has_inline_c1 = stage1_kinds is not None and any(k == 1 for k in stage1_kinds)
     consumer_weights = c1_ctx = c1_meta_id = None
     if has_inline_c1:
@@ -433,6 +434,8 @@ def _launch_track_f_group(strategy: FusedDecodeLayerStrategy, model: Any, group_
     desc_gm = _get_or_build_group_desc(model, desc_attr, desc_key, entries, id_tuple, x.device, stage1_kinds=stage1_kinds if has_inline_c1 else None, consumer_weights=consumer_weights)
     if desc_gm is None:
         return None
+    if has_inline_c1 and not torch.npu.is_current_stream_capturing() and isinstance(desc_key, tuple) and len(desc_key) == 4:
+        _get_or_build_group_desc(model, desc_attr, (desc_key[0], desc_key[1], desc_key[2], False), entries, base_id_tuple, x.device)
 
     if rows == 6:
         if head_impl.role.is_kv_source:
@@ -509,7 +512,13 @@ def try_forward_target_group(strategy: FusedDecodeLayerStrategy, model: Any, sta
         if (c_impl.role.compress_ratio if c_impl.role.has_long_context else 0) != head_ratio or c_attn.shared_state is not head_attn.shared_state or c_impl.long_kv_source_prefix != head_impl.long_kv_source_prefix or c_cos.data_ptr() != head_cos.data_ptr() or c_sin.data_ptr() != head_sin.data_ptr():
             break
         front_kind = select_layer_front(c_impl.role, upper_int, short_graph=short_graph)
-        if front_kind == "r21_mla":
+        if front_kind == "r21_mla" or (
+            front_kind == "consumer_short"
+            and short_graph
+            and head_impl.role.is_kv_source
+            and head_impl.role.is_candidate_source
+            and head_ratio == 1
+        ):
             s1_kind = 0
         elif allow_inline_c1 and _is_inline_c1_consumer(cand, metadata, upper_int, short_graph=short_graph):
             s1_kind = 1
@@ -545,7 +554,8 @@ def try_forward_target_group(strategy: FusedDecodeLayerStrategy, model: Any, sta
                 context=context, cos=head_cos, sin=head_sin, image_mask=mhc_state.image_token_mask,
             )
             if built is not None:
-                c1_weights, id_tup = None, built[1]
+                c1_weights, base_id_tup = None, built[1]
+                id_tup = base_id_tup
                 if has_inline_c1:
                     c1_bound = _bind_inline_c1_consumers(group_layers, stage1_kinds, metadata)
                     if c1_bound is None:
@@ -553,6 +563,8 @@ def try_forward_target_group(strategy: FusedDecodeLayerStrategy, model: Any, sta
                     c1_weights, weight_ids, _, _ = c1_bound
                     id_tup = id_tup + (tuple(stage1_kinds), weight_ids)
                 _get_or_build_group_desc(model, "_tp8_group_descs", desc_key, built[0], id_tup, dev, stage1_kinds=stage1_kinds if has_inline_c1 else None, consumer_weights=c1_weights)
+                if has_inline_c1:
+                    _get_or_build_group_desc(model, "_tp8_group_descs", (start_idx, n_layers, tail_boundary_moe, False), built[0], base_id_tup, dev)
         return None
 
     res = _launch_track_f_group(strategy, model, group_layers, next_for, hidden_states, mhc_state, context, metadata, rows=6, desc_attr="_tp8_group_descs", desc_key=desc_key, tail_boundary_moe=tail_boundary_moe, short_graph=short_graph, stage1_kinds=stage1_kinds if has_inline_c1 else None)
