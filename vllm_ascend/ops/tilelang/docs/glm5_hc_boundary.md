@@ -43,6 +43,8 @@ All tensors are contiguous on the current NPU. M counts local token rows after p
 
 Eligible Ascend 950 workers use TileLang automatically. The implementation requires the Ascend TileLang backend, JIT warmup, BF16 activations, four streams, hidden size 4096, 20 Sinkhorn iterations and post multiplier 2. Batch-invariant execution uses native HC operators. KV producers with prefill context parallel size greater than one keep native HCPost and HCPre to preserve the HCPre reduction order. Standalone HCPre at the first layer, final HCPost and draft layers are unchanged.
 
+At a pipeline boundary, a decoder layer that receives `post` and `comb` fuses the deferred HCPost with its attention HCPre. If the sender has already applied HCPost, the receiver runs only HCPre on the completed streams. A stage without decoder layers forwards the incoming state. The attention-to-FFN boundary remains eligible for fusion in either case.
+
 Quantized dense FFNs that pass a projection to `maybe_fused_rms_norm_quant` keep RMSNorm outside the operator. This preserves the explicit MXFP8 activation and scale output consumed by the linear layer. Other eligible boundaries fuse RMSNorm.
 
 | Local rows M | Fused boundary dispatch on eligible workers |
@@ -72,10 +74,11 @@ The two TileLang kernels implement the GLM-5.3-Flash equations used by `npu_hc_p
 
 ## Test Cases
 
-The CPU tests cover dispatch, explicit norm-quant handoff and JIT registry behavior. The single-card test compares eager execution and ACL Graph replay after changing the input against the three native operators. It checks the residual bitwise and applies the [operator accuracy thresholds](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md) to all four outputs.
+The CPU tests cover dispatch, explicit norm-quant handoff and JIT registry behavior. The pipeline test checks the order of fused and standalone calls and the final output with one stage, two stages and empty stages. The single-card test compares eager execution and ACL Graph replay after changing the input against the three native operators. It checks the residual bitwise and applies the [operator accuracy thresholds](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md) to all four outputs.
 
 ```bash
 pytest -q tests/ut/models/test_glm5next_mhc.py tests/ut/model_executor/warmup/test_glm5_hc_warmup.py
+pytest -q tests/ut/models/test_glm5next_pp.py::test_tilelang_mhc_across_pipeline_stages
 pytest -q tests/e2e/pull_request/one_card/test_glm5_hc_boundary.py
 ```
 
