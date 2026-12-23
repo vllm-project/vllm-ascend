@@ -340,7 +340,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
       --attention_config.indexer_kv_dtype int8 \
       --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
       --quantization ascend \
-      --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+      --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{
         "ascend_compilation_config": {
@@ -404,7 +404,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
       --attention_config.indexer_kv_dtype int8 \
       --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
       --quantization ascend \
-      --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+      --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{
         "ascend_compilation_config": {
@@ -480,8 +480,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
       --quantization ascend \
       --speculative-config '{
          "num_speculative_tokens": 1,
-         "method": "mtp",
-         "enforce_eager": true
+         "method": "mtp"
        }' \
       --compilation-config '{
          "cudagraph_mode":"FULL_DECODE_ONLY"
@@ -571,8 +570,7 @@ All three examples use internal DP load balancing. Send requests to Node0, which
       --quantization ascend \
       --speculative-config '{
          "num_speculative_tokens": 1,
-         "method": "mtp",
-         "enforce_eager": true
+         "method": "mtp"
        }' \
       --compilation-config '{
          "cudagraph_mode":"FULL_DECODE_ONLY"
@@ -712,7 +710,7 @@ Select the tab that matches the deployment hardware.
                 --max-num-seqs 16 \
                 --no-disable-hybrid-kv-cache-manager \
                 --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-                --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
                 --trust-remote-code \
                 --block-size 32 \
                 --kv-cache-dtype fp8 \
@@ -794,7 +792,7 @@ Select the tab that matches the deployment hardware.
             --enable-auto-tool-choice \
             --reasoning-parser deepseek_v4 \
             --gpu-memory-utilization 0.92 \
-            --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":false}' \
+            --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --kv-transfer-config '{
                 "kv_connector":"MooncakeConnectorV2",
@@ -953,7 +951,7 @@ Select the tab that matches the deployment hardware.
                 --trust-remote-code \
                 --seed 1024 \
                 --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-                --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+                --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
                 --additional-config '{"enable_cpu_binding":true,"enable_flashcomm1":true,"enable_fused_mc2":1}' \
                 --kv-transfer-config \
                 '{
@@ -1148,7 +1146,7 @@ Select the tab that matches the deployment hardware.
                 --trust-remote-code \
                 --quantization ascend \
                 --enforce-eager \
-                --speculative-config '{"num_speculative_tokens": 7, "method":"dspark", "enforce_eager": true}' \
+                --speculative-config '{"num_speculative_tokens": 7, "method":"dspark"}' \
                 --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_fused_mc2":1}' \
                 --kv-transfer-config \
                 '{"kv_connector": "MooncakeHybridConnector",
@@ -1222,7 +1220,7 @@ Select the tab that matches the deployment hardware.
                 --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
                 --trust-remote-code \
                 --quantization ascend \
-                --speculative-config '{"num_speculative_tokens": 7, "method":"dspark", "enforce_eager": true}' \
+                --speculative-config '{"num_speculative_tokens": 7, "method":"dspark"}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false}, "enable_cpu_binding":true, "multistream_overlap_shared_expert":true, "scheduler_config":{"recompute_scheduler_enable":true}}' \
                 --kv-transfer-config \
@@ -1319,7 +1317,7 @@ Select the tab that matches the deployment hardware.
 - `--kv-transfer-config` configures KV cache transfer between the prefill producer and decode consumer in PD separation.
 - `kv_connector_extra_config.prefill.dp_size/tp_size` and `decode.dp_size/tp_size` must match the actual parallel layout on the prefill and decode sides.
 - `scheduler_config.recompute_scheduler_enable: true`: enables the recomputation scheduler. When the KV Cache of the Decode node is insufficient, requests are sent to Prefill for KV Cache recomputation. Enable it only on PD Decode nodes; the legacy top-level key is deprecated.
-- `--speculative-config`: Prefill and Decode must use the same DSpark `num_speculative_tokens` value. Use the value declared by the checkpoint; the 950DT and A3 examples use `5`, while the A2 example uses `7`. The nested `enforce_eager` applies to DSpark draft execution, while the top-level `--enforce-eager` keeps the Prefill target model in eager mode.
+- `--speculative-config`: Prefill and Decode must use the same DSpark `num_speculative_tokens` value. Use the value declared by the checkpoint; the 950DT and A3 examples use `5`, while the A2 example uses `7`. Drafts follow each role's runner graph mode: top-level `--enforce-eager` keeps the Prefill target and draft in eager mode, and Decode's graph mode applies to both target and draft.
 - `ascend_compilation_config.enable_npugraph_ex: true` enables the extended NPU graph mode on Decode for graph compilation (Prefill runs eager mode instead); `enable_static_kernel: false` keeps dynamic-shape kernels instead of static-shape kernels for ACL graph execution.
 - `--prefill-context-parallel-size` configures prefill context parallelism (PCP). Besides speeding up long-context prefill, enabling PCP also shards the o_proj weights across the PCP group, providing partial tensor parallelism even when `--tensor-parallel-size` is `1` and relieving memory pressure. Each hardware tab configures PCP differently; see the tab-specific descriptions.
 - `--quantization ascend` enables Ascend quantization for the W4A8 model used in the A2 and A3 configurations. The original DeepSeek-V4-Pro-0813 weights used on 950DT products do not require this option.
@@ -1578,7 +1576,7 @@ Select the tab that matches the deployment hardware.
             --max-num-seqs 16 \
             --no-disable-hybrid-kv-cache-manager \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+            --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
             --trust-remote-code \
             --block-size 32 \
             --kv-cache-dtype fp8 \
@@ -1687,7 +1685,7 @@ Select the tab that matches the deployment hardware.
         --enable-auto-tool-choice \
         --reasoning-parser deepseek_v4 \
         --gpu-memory-utilization 0.92 \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":false}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
             "kv_connector":"MultiConnector",
@@ -2013,7 +2011,7 @@ Select the tab that matches the deployment hardware.
             --trust-remote-code \
             --seed 1024 \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+            --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
             --additional-config '{"enable_cpu_binding":true,"enable_flashcomm1":true,"enable_fused_mc2":1}' \
             --kv-transfer-config \
             '{
@@ -2331,7 +2329,7 @@ Select the tab that matches the deployment hardware.
       --quantization ascend \
       --block-size 32 \
       --enforce-eager \
-      --speculative-config '{"num_speculative_tokens": 7, "method": "dspark","enforce_eager": true}' \
+      --speculative-config '{"num_speculative_tokens": 7, "method": "dspark"}' \
       --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 1, "enable_flashcomm1":true}' \
       --kv-transfer-config \
       '{"kv_connector": "MultiConnector",
@@ -2445,7 +2443,7 @@ Select the tab that matches the deployment hardware.
         --no-disable-hybrid-kv-cache-manager \
         --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 128}' \
         --trust-remote-code \
-        --speculative-config '{"num_speculative_tokens": 7,"method": "dspark","enforce_eager": true}' \
+        --speculative-config '{"num_speculative_tokens": 7,"method": "dspark"}' \
         --gpu-memory-utilization 0.92 \
         --quantization ascend \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \

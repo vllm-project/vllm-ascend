@@ -51,7 +51,6 @@ def test_glm_dspark_kvpp_outputs():
                 "method": "dspark",
                 "model": maybe_model_redirect(DRAFT_MODEL),
                 "num_speculative_tokens": 7,
-                "enforce_eager": True,
             },
             additional_config={"enable_kvpp": enabled, "enable_fused_mc2": 0},
         ) as runner:

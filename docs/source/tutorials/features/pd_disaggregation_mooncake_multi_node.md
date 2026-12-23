@@ -1095,7 +1095,7 @@ vllm serve /path/to/DeepSeek-V4-Flash-0731-w4a4c8 \
     --quantization ascend \
     --attention_config.indexer_kv_dtype fp8 \
     --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-    --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+    --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
     --enforce-eager \
     --kv-transfer-config \
     '{
@@ -1178,7 +1178,7 @@ vllm serve /path/to/DeepSeek-V4-Flash-0731-w4a4c8 \
     --quantization ascend \
     --attention_config.indexer_kv_dtype fp8 \
     --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-    --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+    --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
     --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
     --kv-transfer-config \
     '{

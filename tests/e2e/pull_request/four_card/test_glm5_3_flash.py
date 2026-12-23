@@ -223,19 +223,12 @@ def test_glm53flash_tp4(tmp_path, monkeypatch, enforce_eager, use_replayssm, pre
         enforce_eager=enforce_eager,
         # TODO: Current dummy weights cannot validate meaningful acceptance rates.
         # Add a real-weight e2e or suitable new weights before checking acceptance.
-        speculative_config={
-            "method": "deepseek_mtp",
-            "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
-            "enforce_eager": enforce_eager,
-        },
+        speculative_config={"method": "deepseek_mtp", "num_speculative_tokens": NUM_SPECULATIVE_TOKENS},
         use_replayssm=use_replayssm,
         additional_config={"enable_cpu_binding": False, "enable_fused_mc2": 0, "enable_flashcomm1": True},
     )
     if not enforce_eager:
-        settings["compilation_config"] = {
-            "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [6, 12, 24],
-        }
+        settings["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12, 24]}
     with VllmRunner(str(model), **settings) as runner:
         assert runner.model.collective_rpc("check_flash_paths") == [True] * TP_SIZE
         params = SamplingParams(temperature=0, max_tokens=OUTPUT_TOKENS, ignore_eos=True, detokenize=False)
@@ -297,11 +290,7 @@ def _pool_leg(use_pool: bool, case_name: str, model):
             # `PythonMod` (engine init fails), so both legs run without graph
             # capture. Graph mode stays covered by test_glm53flash_tp4[graph].
             compilation_config={"cudagraph_mode": "NONE"},
-            speculative_config={
-                "method": "deepseek_mtp",
-                "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
-                "enforce_eager": True,
-            },
+            speculative_config={"method": "deepseek_mtp", "num_speculative_tokens": NUM_SPECULATIVE_TOKENS},
             additional_config={"enable_cpu_binding": False, "enable_fused_mc2": 0, "enable_flashcomm1": True},
         )
         if use_pool:

@@ -45,11 +45,7 @@ MAX_MODEL_LEN = POOL_MAX_MODEL_LEN
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
     "kv_role": "kv_both",
-    "kv_connector_extra_config": {
-        "backend": "memcache",
-        "lookup_rpc_port": "1",
-        "use_layerwise": False,
-    },
+    "kv_connector_extra_config": {"backend": "memcache", "lookup_rpc_port": "1", "use_layerwise": False},
 }
 
 
@@ -149,7 +145,7 @@ def _leg(use_pool: bool, case_name: str):
             enable_chunked_prefill=True,
             async_scheduling=True,
             seed=1024,
-            speculative_config={"method": "mtp", "num_speculative_tokens": 3, "enforce_eager": True},
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3},
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
         )
         if use_pool:

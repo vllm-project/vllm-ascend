@@ -244,7 +244,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
-      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
       --additional-config '{
           "enable_cpu_binding": true,
           "enable_flashcomm1": true,
@@ -293,7 +293,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --gpu-memory-utilization 0.92 \
       --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_qknorm_rope":false,"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
-      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16"}' \
       --safetensors-load-strategy prefetch > "${LOG_PATH}" 2>&1 &
     ```
 
@@ -350,7 +350,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -390,7 +390,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -432,7 +432,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -473,7 +473,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -731,7 +731,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --reasoning-parser minimax_m3 \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MooncakeConnectorV1",
@@ -811,7 +811,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --gpu-memory-utilization 0.92 \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MooncakeConnectorV1",
@@ -998,7 +998,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --kv-cache-dtype fp8 \
         --reasoning-parser minimax_m3 \
         --safetensors-load-strategy prefetch \
-        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16"}' \
         --enforce-eager \
         --enable-chunked-prefill \
         --enable-prefix-caching \
@@ -1084,7 +1084,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --dtype bfloat16 \
         --quantization mxfp8 \
         --kv-cache-dtype fp8 \
-        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16"}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
         --kv-transfer-config \
         '{
@@ -1261,12 +1261,12 @@ Key Parameter Descriptions:
 - `--max-num-batched-tokens` (A3 Prefill: `8192`): For better prefill performance, use `8192` when the input length is at least 8192 tokens; for shorter inputs, set it to the input token length. This recommendation also applies to A3 Prefill with KV Cache Pool in Section 5.3.2.
 - `--enforce-eager`: Prefill nodes retain eager execution without graph capture.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`: The ordinary-context Decode examples and the single-node examples in Section 5.4.1 use full graph capture for decode-only batches. Section 5.4.2 uses eager execution for its 1M-context PD layout.
-- `--speculative-config '{"method":"dspark", ...}'`: Enables the standalone `MiniMax-M3-DSpark` draft model. Set `"enforce_eager":true` inside this JSON to keep draft execution eager; the target model retains its configured graph mode. For 950DT FP8 KV-cache serving, keep the draft `"kv_cache_dtype":"bfloat16"`.
+- `--speculative-config '{"method":"dspark", ...}'`: Enables the standalone `MiniMax-M3-DSpark` draft model. Draft execution follows the target's configured `cudagraph_mode`; the nested `enforce_eager` field is ignored by Ascend drafters. Use `cudagraph_mode=NONE` or global `--enforce-eager` to run both target and draft eagerly. For 950DT FP8 KV-cache serving, keep the draft `"kv_cache_dtype":"bfloat16"`.
 
 **Decode node-specific configurations:**
 
 - `--language-model-only` (optional): For text-only tests, add this flag as needed based on the available KV cache capacity to avoid reserving memory for multimodal processing.
-- `"max_cudagraph_capture_size"` (optional, omitted by default): Limits the maximum decode batch size covered by ACL graph capture and the graph memory reserved for it; the program default is `512`. With DSpark speculative decoding, each request is expanded to `1 + num_speculative_tokens` tokens in one target verification step (`8` tokens when `num_speculative_tokens=7`). Size graph capture for the actual requests on each DP rank: for example, 128 concurrent requests evenly distributed across `DP2` give 64 requests per rank, producing `8 × 64 = 512` tokens per step. At 129 concurrent requests, one rank can receive 65 requests, giving `8 × 65 = 520 > 512`; batches above the capture limit fall back to eager execution. Set `"max_cudagraph_capture_size":1024` in `--compilation-config` when the per-rank verification batch requires it (for example, `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}'`). A larger capture size reserves additional NPU memory, so tune it for the workload. This limit describes the target verification graph; the draft remains eager with `"enforce_eager":true`.
+- `"max_cudagraph_capture_size"` (optional, omitted by default): Limits the maximum decode batch size covered by ACL graph capture and the graph memory reserved for it; the program default is `512`. With DSpark speculative decoding, each request is expanded to `1 + num_speculative_tokens` tokens in one target verification step (`8` tokens when `num_speculative_tokens=7`). Size graph capture for the actual requests on each DP rank: for example, 128 concurrent requests evenly distributed across `DP2` give 64 requests per rank, producing `8 × 64 = 512` tokens per step. At 129 concurrent requests, one rank can receive 65 requests, giving `8 × 65 = 520 > 512`; batches above the capture limit fall back to eager execution. Set `"max_cudagraph_capture_size":1024` in `--compilation-config` when the per-rank verification batch requires it (for example, `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}'`). A larger capture size reserves additional NPU memory, so tune it for the workload. This limit also bounds the graph capture sizes of a draft following decode graph mode.
 - `--max-num-seqs 256`: Decode concurrency used by the verified 950DT products 1P1D launch. A3 uses `128`.
 
 **Mooncake KV transfer configuration (`--kv-transfer-config`):**
@@ -1533,7 +1533,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --reasoning-parser minimax_m3 \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MultiConnector",
@@ -1640,7 +1640,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --gpu-memory-utilization 0.92 \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MultiConnector",
@@ -1750,7 +1750,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
       --kv-cache-dtype fp8 \
       --reasoning-parser minimax_m3 \
       --safetensors-load-strategy prefetch \
-      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16"}' \
       --enforce-eager \
       --enable-chunked-prefill \
       --enable-prefix-caching \
@@ -1861,7 +1861,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --dtype bfloat16 \
         --quantization mxfp8 \
         --kv-cache-dtype fp8 \
-        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16"}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
         --kv-transfer-config \
         '{

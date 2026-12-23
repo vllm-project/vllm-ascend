@@ -112,8 +112,6 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Mirror the upstream mode selection: piecewise is unsupported for
         # the multi-module loop.
-        if self.speculative_config.enforce_eager:
-            cudagraph_mode = CUDAGraphMode.NONE
         if cudagraph_mode.has_piecewise_cudagraphs():
             cudagraph_mode = (
                 CUDAGraphMode.FULL_DECODE_ONLY if cudagraph_mode.has_full_cudagraphs() else CUDAGraphMode.NONE

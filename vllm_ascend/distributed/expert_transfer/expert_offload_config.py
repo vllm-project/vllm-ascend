@@ -38,9 +38,12 @@ def validate_expert_offload_config(
         return
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
         raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
-    if not vllm_config.model_config.enforce_eager:
-        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
+    draft_eager = (
+        vllm_config.model_config.enforce_eager or vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    )
+    if not vllm_config.model_config.enforce_eager:
         compilation_config = vllm_config.compilation_config
         if compilation_config.mode != CompilationMode.NONE or compilation_config.cudagraph_mode not in (
             CUDAGraphMode.NONE,
@@ -101,13 +104,14 @@ def validate_expert_offload_config(
         if (
             draft_model_config is None
             or draft_model_config.model != vllm_config.model_config.model
-            or not speculative_config.enforce_eager
+            or not draft_eager
             or speculative_config.enable_adaptive_verification
             or not (is_dspark or is_glm_mtp)
         ):
             raise ValueError(
                 "expert offload speculative_config supports only checkpoint-native DeepSeek V4 DSpark "
-                "or GLM-5.3-Flash MTP, with eager drafting and fixed verification"
+                "or GLM-5.3-Flash MTP, with eager drafting (cudagraph_mode=NONE or global --enforce-eager) "
+                "and fixed verification"
             )
     weight_offload_config = vllm_config.offload_config
     if weight_offload_config.uva.cpu_offload_gb or weight_offload_config.prefetch.offload_group_size:

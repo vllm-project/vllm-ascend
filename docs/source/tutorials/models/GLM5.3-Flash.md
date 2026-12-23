@@ -280,7 +280,7 @@ are not interchangeable.
       --enable-auto-tool-choice \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}'
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}'
     ```
 
 === "A3 series"
@@ -320,7 +320,7 @@ are not interchangeable.
       --mamba-ssm-cache-dtype bfloat16 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --gpu-memory-utilization 0.92 \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --additional-config '{"multistream_overlap_shared_expert": true}' \
       --api-server-count 1
@@ -402,7 +402,7 @@ Only the key parameters specific to this model/scenario are described below. `ma
         --quantization ascend \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --gpu-memory-utilization 0.85 \
-        --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
+        --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp"}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}' \
         --api-server-count 1
     ```
@@ -453,7 +453,7 @@ Only the key parameters specific to this model/scenario are described below. `ma
         --quantization ascend \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --gpu-memory-utilization 0.85 \
-        --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
+        --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp"}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}'
     ```
 
@@ -910,7 +910,7 @@ For DP>1, the launcher executes the role script without filtering.
       --use-replayssm \
       --enable-prefix-caching \
       --mamba-ssm-cache-dtype bfloat16 \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
       --additional-config '{"enable_fused_mc2":2}' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "engine_id": "0", "kv_port": "36680"}'
@@ -990,7 +990,7 @@ For DP>1, the launcher executes the role script without filtering.
       --enable-prefix-caching \
       --mamba-ssm-cache-dtype bfloat16 \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
       --additional-config '{
         "multistream_overlap_shared_expert": false,
         "scheduler_config": {"recompute_scheduler_enable": true},
@@ -1218,7 +1218,7 @@ For DP>1, the launcher executes the role script without filtering.
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}' \
       --enforce-eager \
       --additional-config '{"enable_flashcomm1": false}' \
       --kv-transfer-config '{
@@ -1332,7 +1332,7 @@ For DP>1, the launcher executes the role script without filtering.
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --additional-config '{
         "enable_shared_expert_dp": true,
@@ -2027,7 +2027,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}' \
       --enforce-eager \
       --additional-config '{"enable_flashcomm1": false}' \
       --kv-transfer-config '{
@@ -2132,7 +2132,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --additional-config '{
         "enable_shared_expert_dp": true,

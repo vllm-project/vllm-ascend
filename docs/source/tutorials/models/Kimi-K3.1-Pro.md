@@ -265,7 +265,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
@@ -312,7 +312,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
         The `vllm serve` command above includes the following DSpark option. Use the same draft checkpoint and three speculative tokens on both roles.
 
         ```bash
-        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}'
+        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
         ```
 
     === "Decode"
@@ -398,7 +398,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
             --gpu-memory-utilization 0.92 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
@@ -457,7 +457,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
         The `vllm serve` command above includes the following DSpark option. Use the same draft checkpoint and three speculative tokens on both roles.
 
         ```bash
-        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}'
+        --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
         ```
 
 === "950DT Products"
@@ -470,7 +470,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
 
     The current TP1 configuration does not meet the TP > 1 requirement for shared-expert DP, so `enable_shared_expert_dp=true` does not imply that this path is active; check startup logs for the matching version. All 950DT Products templates configure MLAPO through `--additional-config`: `enable_mlapo=false` on Prefill and `enable_mlapo=true` on Decode.
 
-    The 950DT Products basic and 1M templates enable DSpark with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
+    The 950DT Products basic and 1M templates enable DSpark with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, and `kv_cache_dtype=auto`. Drafts follow each role's runner graph mode: the Prefill target retains `--enforce-eager` (eager draft), while Decode uses `FULL_DECODE_ONLY`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
     The templates configure `--tokenizer-mode kimi_k3`, `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together for reasoning parsing and tool calling. See [Section 10](#10-faq).
 
@@ -527,7 +527,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -659,7 +659,7 @@ On Atlas 800I A3, P0–P3 and P4–P7 form two independent Prefill instances tha
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -864,7 +864,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | Model Runner | V2 | V2 |
     | KV connectors in `MultiConnector` | `MooncakeConnectorV2` | `MooncakeConnectorV2` and `PreemptOffloadConnector` |
     | Draft TP (optional DSpark) | `1` | `1` |
-    | Draft `enforce_eager` (optional DSpark) | `true` | `false` |
+    | Draft execution (optional DSpark) | Eager (follows Prefill eager mode) | Graph (follows `FULL_DECODE_ONLY`) |
     | Draft KV dtype (optional DSpark) | `bfloat16` | `bfloat16` |
     | `num_speculative_tokens` (optional DSpark) | `3` | `3` |
 
@@ -970,7 +970,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
     | `HCCL_OP_EXPANSION_MODE` / `HCCL_BUFFSIZE` | `CCU_SCHED / 2000` | `CCU_SCHED / 800` |
     | Graph mode | Eager | `FULL_DECODE_ONLY` |
     | Draft TP / num_speculative_tokens | `1 / 3` | `8 / 3` |
-    | Draft enforce_eager / kv_cache_dtype | `false / auto` | `false / auto` |
+    | Draft `kv_cache_dtype` | `auto` | `auto` |
     | `--tokenizer-mode` | `kimi_k3` | `kimi_k3` |
 
 ### 5.2 Long-Context and 1M PD Separation Deployment {: #52-long-context}
@@ -1068,7 +1068,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment) for each
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
@@ -1193,7 +1193,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment) for each
             --gpu-memory-utilization 0.92 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
@@ -1253,7 +1253,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment) for each
 
     The 1M limit includes both input and output tokens. Reserve space for the generated response.
 
-    The 950DT Products basic and 1M templates enable DSpark with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. The Prefill target model retains `--enforce-eager`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
+    The 950DT Products basic and 1M templates enable DSpark with the same draft checkpoint on both roles, draft TP `1/8` on Prefill/Decode matching the target TP on each role, three speculative tokens, and `kv_cache_dtype=auto`. Drafts follow each role's runner graph mode: the Prefill target retains `--enforce-eager` (eager draft), while Decode uses `FULL_DECODE_ONLY`. Replace `<YOUR_DRAFT_MODEL_PATH>` with the local directory of a draft checkpoint compatible with the target model on this platform.
 
     The templates configure `--tokenizer-mode kimi_k3`, `--reasoning-parser kimi_k3`, `--tool-call-parser kimi_k3`, and `--enable-auto-tool-choice` together for reasoning parsing and tool calling. See [Section 10](#10-faq).
 
@@ -1310,7 +1310,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment) for each
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1442,7 +1442,7 @@ The 1M examples use the same layout as [Section 5.1](#51-pd-deployment) for each
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1707,7 +1707,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
     Both A3 templates use lookup identifier `0` and Mooncake KV ports `33100` (Prefill) and `33500` (Decode). Set the Prefill HCCL base port to `45000` with range `45000-45511`. Avoid service-port conflicts on the same host.
 
-    The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 1 on both roles. The Prefill draft uses eager execution and the Decode draft uses `enforce_eager=false`. Fill in the local directory of a draft checkpoint compatible with the A3 target model.
+    The reference uses the same compatible DSpark draft checkpoint on both roles, with three speculative tokens and BF16 draft caches. Draft TP is 1 on both roles. Both drafts follow their role's runner graph mode (eager on Prefill and graph execution on Decode). Fill in the local directory of a draft checkpoint compatible with the A3 target model.
 
 
 
@@ -1790,7 +1790,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --block-size 768 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":true}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
             --skip-mm-profiling \
@@ -1924,7 +1924,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
             --gpu-memory-utilization 0.92 \
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
-            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}' \
+            --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --mm-encoder-tp-mode data \
             --mm-processor-cache-gb 1 \
@@ -1997,7 +1997,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
         The 950DT Products pooled launch commands use DP1 / PP4 / PCP8 / DCP8 / TP1 on Prefill and DP4 / TP8 / DCP8 on Decode, with matching connector topology and maximum length `1048576` on both roles. All four PP4 Prefill nodes use `LOOKUP_RPC_PORT=0` for their local pool IPC endpoints. Decode has no pool lookup identifier because its connector list contains only Mooncake. Lookup identifiers are not PP ranks or Memcache registration ranks.
 
-    The 950DT Products pooled templates enable DSpark. Fill in the local directory of a draft checkpoint compatible with the target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, draft `enforce_eager=false`, and `kv_cache_dtype=auto`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates), including eager Prefill and MegaMoE. The pooled scripts use `HCCL_BUFFSIZE=800` and `VLLM_SSM_CONV_STATE_LAYOUT=SD` on both roles. The templates include the `kimi_k3` reasoning and tool-call parsers.
+    The 950DT Products pooled templates enable DSpark. Fill in the local directory of a draft checkpoint compatible with the target model. Use the same draft checkpoint on both roles, with draft TP `1/8` on Prefill/Decode matching each target TP, three speculative tokens, and `kv_cache_dtype=auto`. Model, cache, quantization, and scheduling settings follow [Section 5.1.1](#511-create-the-engine-templates), including eager Prefill and MegaMoE. The pooled scripts use `HCCL_BUFFSIZE=800` and `VLLM_SSM_CONV_STATE_LAYOUT=SD` on both roles. The templates include the `kimi_k3` reasoning and tool-call parsers.
 
     !!! note "Synthetic Performance Tests"
 
@@ -2054,7 +2054,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -2209,7 +2209,7 @@ This guide uses `ock.mmc.local_service.dram.size=1GB` by default. It specifies t
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -2458,7 +2458,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
     SPECULATIVE_CONFIG="$(
       printf \
-      '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+      '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
       "$DRAFT_MODEL_PATH"
     )"
 
@@ -2579,7 +2579,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
     SPECULATIVE_CONFIG="$(
         printf \
-        '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}' \
+        '{"method":"dspark","model":"%s","num_speculative_tokens":3,"draft_tensor_parallel_size":1,"draft_sample_method":"greedy","kv_cache_dtype":"auto"}' \
         "$DRAFT_MODEL_PATH"
     )"
 

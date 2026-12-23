@@ -99,7 +99,6 @@ def test_qwen38_lilicorr_tp2(draft_sample_method, temperature, greedy_reference,
         "model": draft_model_path,
         "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
         "draft_tensor_parallel_size": 2,
-        "enforce_eager": True,
         "draft_sample_method": draft_sample_method,
     }
     with VllmRunner(

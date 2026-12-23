@@ -773,7 +773,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
@@ -1692,7 +1692,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --gpu-memory-utilization 0.97 \
         --kv-cache-memory-bytes 4600000000 \
         --quantization ascend \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
             "kv_connector":"MooncakeConnectorV2",
@@ -2152,7 +2152,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
@@ -2994,7 +2994,7 @@ Select the tab for the target hardware.
         --gpu-memory-utilization 0.97 \
         --kv-cache-memory-bytes 4600000000 \
         --quantization ascend \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
             "kv_connector":"MultiConnector",
@@ -3300,7 +3300,7 @@ to enable local prefix reuse for serving.
       --safetensors-load-strategy lazy \
       --gpu-memory-utilization 0.9 \
       --quantization ascend \
-      --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+      --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
       --additional-config '{

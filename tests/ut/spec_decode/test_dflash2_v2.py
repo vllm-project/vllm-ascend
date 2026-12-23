@@ -499,10 +499,13 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         ),
     ],
 )
-def test_eager_speculator_keeps_target_compilation_and_graph_config(upstream_class, speculator_path):
+@pytest.mark.parametrize("enforce_eager", [None, True, False])
+def test_speculator_keeps_target_compilation_and_graph_config(upstream_class, speculator_path, enforce_eager):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(
-            method="dflash", enforce_eager=True, speculator_config=SimpleNamespace(speculator_class=upstream_class)
+            method="dflash",
+            enforce_eager=enforce_eager,
+            speculator_config=SimpleNamespace(speculator_class=upstream_class),
         ),
         compilation_config=SimpleNamespace(
             mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
@@ -511,9 +514,8 @@ def test_eager_speculator_keeps_target_compilation_and_graph_config(upstream_cla
     with patch(f"vllm_ascend.worker.v2.spec_decode.{speculator_path}") as draft:
         init_speculator(config, torch.device("cpu"))
     draft_config = draft.call_args.args[0]
-    assert draft_config is not config
-    assert draft_config.compilation_config is not config.compilation_config
-    assert draft_config.compilation_config.mode == CompilationMode.NONE
+    assert draft_config is config
+    assert draft_config.compilation_config is config.compilation_config
     assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
 
@@ -632,18 +634,24 @@ def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_m
         assert speculator.target_embeddings is embedding
 
 
-@pytest.mark.parametrize("context_only,enforce_eager", [(False, True), (True, False), (False, False)])
-def test_lilicorr_requires_enforce_eager(context_only, enforce_eager):
+@pytest.mark.parametrize("context_only", [False, True])
+@pytest.mark.parametrize(
+    "cudagraph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.PIECEWISE]
+)
+@pytest.mark.parametrize("enforce_eager", [None, True, False, "omitted"])
+def test_lilicorr_graph_guard_uses_runner_cudagraph_mode(context_only, cudagraph_mode, enforce_eager):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
     speculator.context_kv_only = context_only
-    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
+    speculator.speculative_config = SimpleNamespace()
+    if enforce_eager != "omitted":
+        speculator.speculative_config.enforce_eager = enforce_eager
     with patch.object(AscendDFlashSpeculator, "init_cudagraph_manager") as init:
-        if context_only or enforce_eager:
-            speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+        if context_only or cudagraph_mode == CUDAGraphMode.NONE:
+            speculator.init_cudagraph_manager(cudagraph_mode)
             init.assert_called_once_with(CUDAGraphMode.NONE)
         else:
             with pytest.raises(NotImplementedError, match="graph mode"):
-                speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+                speculator.init_cudagraph_manager(cudagraph_mode)
             init.assert_not_called()
 
 

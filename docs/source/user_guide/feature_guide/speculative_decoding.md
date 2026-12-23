@@ -386,7 +386,9 @@ Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the
 trained block size minus one. Both plain and convolutional checkpoints support
 greedy and probabilistic drafting with standard TP.
 
-Set `"enforce_eager": true` in `speculative_config`.
+LiLiCorr scoring requires eager execution. Set `cudagraph_mode` to `"NONE"`
+in `--compilation-config` or pass global `--enforce-eager` (which also keeps
+the target eager).
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
 
@@ -436,7 +438,6 @@ vllm serve /path/to/Qwen3-8B \
     "model": "/path/to/Qwen3-8B-XPress-b16",
     "num_speculative_tokens": 15,
     "draft_sample_method": "greedy",
-    "enforce_eager": false,
     "enable_adaptive_verification": true
   }'
 ```
@@ -835,6 +836,18 @@ upstream vLLM.
 
 ### Other Speculative Decoding Settings
 
+#### Draft Graph Execution and `enforce_eager` Migration
+
+Ascend drafters follow the runner's resolved `cudagraph_mode` from `--compilation-config`, subject to each drafter's supported graph modes. The nested `enforce_eager` field inside `--speculative-config` is accepted by upstream's configuration schema, but Ascend draft execution ignores it: it does not force eager drafting and does not modify the target's `compilation_config`. Global `--enforce-eager` (offline `enforce_eager=True`) still disables graph execution for both target and draft together.
+
+| Previous configuration | Behavior now | Recommended migration |
+| --- | --- | --- |
+| Graphed target (`cudagraph_mode=FULL_DECODE_ONLY`) with `"enforce_eager": true` in `--speculative-config` | Both target and draft use decode graphs. | Remove `enforce_eager` from `--speculative-config` if decode-graph drafting is desired. |
+| Graphed target with an intentionally eager draft | Both target and draft use decode graphs. | To keep the draft eager, set `--compilation-config '{"cudagraph_mode":"NONE"}'` or global `--enforce-eager`; the target also runs in eager mode. There is no draft-only eager override on Ascend. |
+| Global `--enforce-eager` with any nested `enforce_eager` value | Both target and draft run eagerly. | Remove the redundant nested `enforce_eager` field. |
+
+Drafter-specific graph constraints still apply. Multi-module MTP falls back to `FULL_DECODE_ONLY` when full graphs are unavailable and to `NONE` otherwise. DFly keeps its full-decode-only and DP layout checks. LiLiCorr scoring still requires eager execution (`cudagraph_mode=NONE` or global `--enforce-eager`) unless it runs in context-KV-only mode. Configuration checks that depend on eager drafting, such as expert offload with speculative decoding and static-kernel draft TP validation, now inspect the effective execution mode (`model_config.enforce_eager` or `cudagraph_mode=NONE`).
+
 #### P/D Separation
 
 Set `num_speculative_tokens` on the prefill and decode roles when speculative decoding is enabled.
@@ -1027,3 +1040,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
+| `enforce_eager` | `bool` | `None` | No | Ignored by Ascend drafters; drafts follow the runner `cudagraph_mode`. Use `--enforce-eager` or `cudagraph_mode=NONE` for eager drafting. |

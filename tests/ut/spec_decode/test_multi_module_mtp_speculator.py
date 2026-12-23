@@ -36,10 +36,12 @@ def _make_speculator(**attrs):
         (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
         (CUDAGraphMode.NONE, CUDAGraphMode.NONE),
         (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY),
+        (CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE),
     ],
 )
+@pytest.mark.parametrize("enforce_eager", [None, False, True])
 @pytest.mark.parametrize("query_len", [4, 1])
-def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, query_len):
+def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, query_len, enforce_eager):
     query_shapes = {query_len: 8}
     config = SimpleNamespace(
         uniform_decode_query_len=query_len,
@@ -49,7 +51,7 @@ def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, qu
         vllm_config=config,
         device="cpu",
         num_speculative_steps=3,
-        speculative_config=SimpleNamespace(enforce_eager=False),
+        speculative_config=SimpleNamespace(enforce_eager=enforce_eager),
         update_stream=object(),
         attn_groups=[],
     )

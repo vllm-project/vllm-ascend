@@ -58,11 +58,7 @@ def test_deepseek_v4_dspark_acceptance_tp4(
 ):
     _run_speculative_decoding(
         model_name=model_name,
-        speculative_config={
-            "method": "dspark",
-            "num_speculative_tokens": num_speculative_tokens,
-            "enforce_eager": True,
-        },
+        speculative_config={"method": "dspark", "num_speculative_tokens": num_speculative_tokens},
         expected_acceptance_length=expected_acceptance_length,
         runner_kwargs={
             "tensor_parallel_size": 4,

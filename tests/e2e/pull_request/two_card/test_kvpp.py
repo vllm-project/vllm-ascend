@@ -57,7 +57,7 @@ def test_kvpp_combined_features():
             gpu_memory_utilization=0.8,
             seed=42,
             disable_log_stats=False,
-            speculative_config={"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True},
+            speculative_config={"method": "mtp", "num_speculative_tokens": 1},
             additional_config={"enable_kvpp": enabled},
         ) as runner:
             tokenizer = runner.model.get_tokenizer()

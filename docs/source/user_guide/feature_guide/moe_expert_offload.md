@@ -34,7 +34,8 @@ memory on a single Ascend 950PR or 950DT.
 - If you reuse an existing launch command, check for [incompatible options](#incompatible-options).
 - Speculative decoding is optional. Expert offload supports checkpoint-native
   DeepSeek V4 DSpark and GLM-5.3-Flash MTP. Both require eager drafting
-  (set `"enforce_eager": true` in `--speculative-config`) and fixed verification.
+  (`cudagraph_mode=NONE` or global `--enforce-eager`, which also keeps the target eager)
+  and fixed verification. Draft-only eager overrides are unsupported.
   Only DSpark supports the optional expert pool.
 
 ## Feature Usage
@@ -70,12 +71,12 @@ vllm serve "$MODEL" \
     --max-num-batched-tokens 4096 \
     --max-num-seqs 2 \
     --enable-prefix-caching \
-    --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+    --compilation-config '{"mode":"NONE","cudagraph_mode":"NONE"}' \
+    --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
     --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
 ```
 
-- `--compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY"}'` disables compilation and enables full graph replay for decode. Expert offload skips graph capture if `padded_tokens × top_k` exceeds `num_device_experts` in any layer. With DSpark 5, two requests verify `2 × (5 + 1) = 12` tokens. At `top_k=6`, the graph requires `12 × 6 = 72` slots per layer, within the configured 84.
+- `--compilation-config '{"mode":"NONE","cudagraph_mode":"NONE"}'` disables compilation and ACL graph capture on both target and draft so DSpark drafting runs eagerly as required when combining expert offload with speculative decoding.
 - `--max-model-len 131072` sets a 128K context limit per request. For example, a 120K prompt leaves up to 8K tokens for output. To run two full-length requests, check the startup log for a `Maximum concurrency` estimate of at least `2.0x` at 131,072 tokens per request. If KV cache capacity is insufficient, lower the context limit or reduce the number of resident experts.
 - `--enable-prefix-caching` lets requests reuse cached KV blocks for identical prompt prefixes, reducing prefill work on a cache hit.
 
