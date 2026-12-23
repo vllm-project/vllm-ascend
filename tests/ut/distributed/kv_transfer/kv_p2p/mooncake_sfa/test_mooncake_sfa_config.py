@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import vllm.envs
+from pydantic import ValidationError
 
 from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
@@ -236,7 +237,7 @@ def test_decode_pipeline_parallel_remains_rejected():
 def test_producer_role_remains_rejected_without_keep_device_kv_cache():
     vllm_config = config()
     vllm_config.kv_transfer_config.is_kv_consumer = False
-    with pytest.raises(AssertionError, match="PD disaggregate"):
+    with pytest.raises(ValidationError, match="PD disaggregate"):
         SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True})
 
 

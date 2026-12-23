@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import ValidationError
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
 from vllm_ascend import ascend_config
@@ -58,7 +59,7 @@ def test_unified_entry_selects_exactly_one_implementation_before_initialization(
     facade.engine_id = "engine"
     caches = object()
     if enabled and not consumer:
-        with pytest.raises(AssertionError, match="can only be used in D node"):
+        with pytest.raises(ValidationError, match="can only be used in D node"):
             getattr(facade, "_create_" + component)(config, caches)
         original.assert_not_called()
         specialized.assert_not_called()
