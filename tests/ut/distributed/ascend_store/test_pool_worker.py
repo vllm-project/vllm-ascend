@@ -120,7 +120,8 @@ class TestSharedPoolConnector(unittest.TestCase):
                 assert not backend.leases
 
     def test_mla_registration_uses_existing_main_indexer_bundle(self):
-        from dataclasses import replace
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
@@ -134,13 +135,16 @@ class TestSharedPoolConnector(unittest.TestCase):
             block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float32
         )
         groups = [
-            KVCacheGroupSpec(layer_names=["draft.layers.0"], kv_cache_spec=replace(main, is_draft=True)),
-            KVCacheGroupSpec(layer_names=["model.layers.0.attn"], kv_cache_spec=main),
-            KVCacheGroupSpec(layer_names=["model.layers.0.indexer"], kv_cache_spec=indexer),
+            KVCacheGroup.from_layers({"draft.layers.0": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers({"model.layers.0.attn": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers({"model.layers.0.indexer": FullAttentionManager.layer_config(indexer)}),
         ]
         worker = SimpleNamespace(
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(enforce_eager=True),
+                compilation_config=SimpleNamespace(
+                    static_forward_context={"draft.layers.0": SimpleNamespace(is_draft_layer=True)}
+                ),
                 kv_transfer_config=SimpleNamespace(
                     kv_connector_extra_config={"store_tp_size": 4, "cache_prefix": "epoch", "use_layerwise": True}
                 ),
