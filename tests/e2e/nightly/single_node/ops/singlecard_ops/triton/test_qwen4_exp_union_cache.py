@@ -25,6 +25,22 @@ MX_CHANNELS_PER_SCALE = 32
 E8M0_BIAS = 127
 
 
+def test_sparse_union_marks_last_three_direct_candidates():
+    # Only the last three LI slots reference pages 1-3. The open tail needs page 16.
+    plan = build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
+    table = torch.arange(17, dtype=torch.int32, device="npu")[None, :]
+    lengths = torch.tensor([2050], dtype=torch.int32, device="npu")
+    prepared = prepare_qsa_union_batches(plan, lengths, table, candidate_slots=512)
+    indices = torch.full((2, 512), -1, dtype=torch.int32, device="npu")
+    indices[:, 0] = 0
+    indices[:, -3:] = torch.tensor([32, 64, 96], dtype=torch.int32, device="npu")
+    positions = torch.tensor([2048, 2049], device="npu")
+    owners = torch.zeros(2, dtype=torch.int32, device="npu")
+    layout = prepare_union_layout(17, positions, indices, positions, lengths, owners, table, prepared, None)
+    assert layout.pages.tolist() == [0, 1, 2, 3, 16]
+    assert layout.current_destinations.tolist() == [512, 513]
+
+
 @pytest.mark.parametrize("rows", [1, ASCEND_MAX_CORE_DIM + 1])
 def test_sparse_union_marks_strided_groups(rows):
     # Keep the sparse path even when the row count exceeds the launch limit.

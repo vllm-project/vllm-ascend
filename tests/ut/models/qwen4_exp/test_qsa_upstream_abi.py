@@ -96,6 +96,7 @@ def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
         main_value_cache=None,
         main_slot_mapping=None,
         main_source_row_map=None,
+        union_only=False,
     )
     torch.testing.assert_close(gate, torch.full_like(gate, 7.0))
 
