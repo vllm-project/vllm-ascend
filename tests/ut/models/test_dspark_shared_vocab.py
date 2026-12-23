@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
 
 from vllm_ascend.models.deepseek_v4 import dspark as dspark_v4_module
 from vllm_ascend.models.deepseek_v4.dspark import DSparkDeepseekV4ForCausalLM
@@ -147,3 +148,8 @@ def test_draft_specific_vocab_weights_lazily_create_own_modules(monkeypatch, mod
 
     names = set(dict(draft.named_parameters()))
     assert {"model.embed_tokens.weight", "lm_head.weight"} <= names
+
+    # Lazy modules miss the metadata snapshot taken at model construction.
+    for layer in (first_embed, draft.lm_head):
+        initialize_layerwise_reload(layer)
+        assert "weight" in dict(layer.named_parameters())
