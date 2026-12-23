@@ -112,6 +112,15 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     resolves to the dtype this part implements and any other request is rejected
     up front, instead of failing later with a cryptic ACLNN dtype mismatch.
     """
+    # HiFloat4 indexer C4 is selected by the Ascend switch, not by
+    # ``indexer_kv_dtype``: vLLM's IndexerKVDType literal has no "hif4" value.
+    # The cache still stores packed bytes, so the spec sees uint8.
+    from vllm_ascend.device import indexer_c4
+
+    if indexer_c4.hif4_enabled():
+        if not get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
+            raise ValueError("enable_indexer_cache_hif4 requires the DeepSeek V4 compressed-cache platform")
+        return torch.uint8
     if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
         supported, default_kv_dtype, expected_dtype = _A5_INDEXER_KV_DTYPES, "fp8", torch.float8_e4m3fn
     else:
@@ -148,6 +157,24 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
         num_states = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
+        if self.dtype == torch.uint8:
+            # Indexer C4: head_dim 4-bit values packed two per byte, plus the
+            # trailing scale plane -- float32 per 64 values (HiFloat4).
+            from vllm_ascend.device import indexer_c4
+
+            c4_spec = AscendMLAAttentionSpec(
+                block_size=num_states * self.compress_ratio,
+                num_kv_heads=1,
+                head_size=self.head_dim // 2,
+                dtype=torch.uint8,
+                model_version="deepseek_v4",
+                cache_dtype_str=self.cache_config.cache_dtype,
+                scale_dim=indexer_c4.scale_dim(self.head_dim),
+                scale_dtype=indexer_c4.scale_dtype(),
+                tokens_per_state=self.compress_ratio,
+            )
+            indexer_c4.log_spec(self.head_dim, c4_spec.block_size, c4_spec.page_size_bytes)
+            return c4_spec
         return AscendMLAAttentionSpec(
             block_size=num_states * self.compress_ratio,
             num_kv_heads=1,

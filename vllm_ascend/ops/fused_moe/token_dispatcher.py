@@ -175,10 +175,20 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         comm_quant_mode = token_dispatch_input.quant.comm_quant_mode
 
         assert expert_map is not None, "expert_map is required for MC2 token dispatch."
+        hif4_comm_quant = token_dispatch_input.quant.uses_local_activation_quant
         # NOTE: quant_mode differs by quant feature:
         # - Legacy int communication quantization uses quant_mode=2.
         # - A5 MXFP communication uses quant_mode=4.
-        if comm_quant_mode is not None:
+        # - HiFloat4 is dispatched unquantized and quantized by the MLP.
+        # HiFloat4 must NOT quantize inside the MC2 dispatcher, exactly as in
+        # TokenDispatcherWithAll2AllV: the dispatch-produced activation scale
+        # does not survive the round trip into aclnnGroupedMatmulV4, whose
+        # 64-block weight scale wants a 3-D perTokenScale ("the dim num of
+        # perTokenScale[1] should be 3 in mx or hif4 quant mode"). Keep the
+        # tokens bf16 and let the HiFloat4 MLP quantize locally.
+        if hif4_comm_quant:
+            quant_mode = 0
+        elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
         elif token_dispatch_input.quant.dispatch_with_quant:
             quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp else 2
@@ -219,6 +229,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # Only dispatch-enabled MXFP paths pass y_dtype through MC2.
         if (
             self.need_shared_expert_args
+            and not hif4_comm_quant
             and (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
             and token_dispatch_input.quant.dispatch_with_quant
         ):
@@ -229,6 +240,10 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             ):
                 y_dtype = token_dispatch_input.quant.mxfp.act_quant_type
             stage1_kwargs.update({"tp_world_size": 1, "tp_rank_id": 0, "y_dtype": y_dtype})
+        elif hif4_comm_quant:
+            # No y_dtype: the unquantized HiFloat4 MLP expects bf16 expand_x
+            # and runs hif4_dynamic_quant itself.
+            pass
         if self.need_expert_scale:
             stage1_kwargs.update(
                 {
@@ -269,6 +284,10 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             expand_scales,
         ) = output[0:7]
 
+        if token_dispatch_input.quant.quant_type in (QuantType.W4A4HIF4, QuantType.W4A8HIF4MXFP8):
+            # Unquantized HiFloat4 dispatch: the MLP quantizes locally and must
+            # not be handed a communication scale (see get_dispatch_mc2_kwargs).
+            dynamic_scale = None
         group_list_type = kwargs_mc2["expert_token_nums_type"]
         return MoETokenDispatchOutput(
             hidden_states=expand_x,
@@ -302,10 +321,12 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         assert expert_map is not None
         # NOTE: quant_mode differs by quant features:
         # - additional_config.combine_quant_mode, when non-zero, forces quant_mode
-        #   to that value regardless of quant_type
+        #   to that value except for locally quantized HiFP4
         # - A5 MXFP communication uses quant_mode=4 only for W8A8MXFP currently.
         combine_quant_mode = get_ascend_config().combine_quant_mode
-        if combine_quant_mode:
+        if combine_metadata.quant.uses_local_activation_quant:
+            quant_mode = 0
+        elif combine_quant_mode:
             quant_mode = combine_quant_mode
         elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
@@ -382,7 +403,15 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
     ):
         quant_type = token_dispatch_input.quant.quant_type
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
-        unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
+        if token_dispatch_input.quant.uses_local_activation_quant:
+            dynamic_scale = None
+        unquantized_mxfp4_dispatch = (quant_type == QuantType.W4A4MXFP and dynamic_scale is None) or (
+            token_dispatch_input.quant.uses_local_activation_quant
+        )
+        # Without prepare-stage scales, MXFP4 stays unquantized in dispatch and
+        # is quantized again inside the MLP path. HiFloat4 always stays
+        # unquantized here: the HiFloat4 activation quant runs inside the MLP
+        # path, so no dispatch-side quant or act dtype is advertised.
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
             validate_quant_moe_lora_activation_input(
@@ -556,6 +585,15 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
     ):
         use_mxfp_quant = token_dispatch_input.quant.is_mxfp
         with_quant = token_dispatch_input.quant.dispatch_with_quant
+        # HiFloat4 always stays unquantized here, exactly as in
+        # TokenDispatcherWithAllGather: the HiFloat4 activation quant runs inside
+        # the MLP path. Quantizing in this dispatcher does not survive the
+        # round trip -- the activation scale is handed to npu_moe_init_routing_v2,
+        # which hands back a per-token 1-D scale, and aclnnGroupedMatmulV4 then
+        # rejects it against the 64-block weight scale ("the dim num of
+        # perTokenScale[1] should be 3 in mx or hif4 quant mode").
+        if token_dispatch_input.quant.quant_type in (QuantType.W4A4HIF4, QuantType.W4A8HIF4MXFP8):
+            with_quant = False
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
             validate_quant_moe_lora_activation_input(
                 quant_type=token_dispatch_input.quant.quant_type,

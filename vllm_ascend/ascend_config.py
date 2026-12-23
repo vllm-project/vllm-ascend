@@ -737,6 +737,7 @@ class AscendConfig:
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
+            "enable_indexer_cache_hif4": false,
             "ascend_compilation_config": {
                 "enable_npugraph_ex": true,
                 "enable_static_kernel": false,
@@ -938,6 +939,10 @@ class AscendConfig:
     enable_sparse_sfa_c8: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
+    #: Store the DeepSeek-V4 indexer K cache as packed HiFloat4 with float32
+    #: block scales (quant_lightning_indexer mode 6). Independent of
+    #: ``indexer_kv_dtype``, whose literal cannot express HiFloat4.
+    enable_indexer_cache_hif4: bool = False
     pd_tp_ratio: int = 1
     pd_head_ratio: int = 1
     num_head_replica: int = 1

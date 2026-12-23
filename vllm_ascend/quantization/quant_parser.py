@@ -1,6 +1,8 @@
 import torch
 import torch_npu
 
+from vllm_ascend.quantization.utils import HIFLOAT4_SCALE_DTYPE, HIFLOAT4_X2_DTYPE
+
 
 class QuantTypeMapping:
     quant_configs = {
@@ -16,10 +18,22 @@ class QuantTypeMapping:
             "scale_dtype": torch_npu.float8_e8m0fnu,
             "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
         },
+        "W4A4_HIF4": {
+            "act_quant_type": HIFLOAT4_X2_DTYPE,
+            "weight_quant_type": HIFLOAT4_X2_DTYPE,
+            "scale_dtype": HIFLOAT4_SCALE_DTYPE,
+            "per_token_scale_dtype": HIFLOAT4_SCALE_DTYPE,
+        },
         "W4A8_MXFP": {
             "act_quant_type": torch.float8_e4m3fn,
             "weight_quant_type": torch_npu.float4_e2m1fn_x2,
             "scale_dtype": torch_npu.float8_e8m0fnu,
+            "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
+        },
+        "W4A8_HIFP4_MXFP8": {
+            "act_quant_type": torch.float8_e4m3fn,
+            "weight_quant_type": HIFLOAT4_X2_DTYPE,
+            "scale_dtype": HIFLOAT4_SCALE_DTYPE,
             "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
         },
         "W4A16_MXFP4": {
@@ -53,9 +67,13 @@ def parse_mxfp_quant_params(**kwargs):
 
 
 def parse_quant_moe_down_proj_params(rollback_quant_type, parsed_round_mode):
+    # TODO(hif4): modelslim spells the quant type "W4A4_HIFP4"; normalize to
+    # the framework-side "W4A4_HIF4" until modelslim aligns.
+    if rollback_quant_type == "W4A4_HIFP4":
+        rollback_quant_type = "W4A4_HIF4"
     quant_type_mapping = QuantTypeMapping.get_quant_settings()
     cur_rollback_quant_config = quant_type_mapping[rollback_quant_type]
-    if rollback_quant_type in ["W4A4_MXFP4"]:  # w4a4mxfp4 round mode support round、rint
+    if rollback_quant_type in ["W4A4_MXFP4", "W4A4_HIF4"]:  # w4a4mxfp4/w4a4hif4 round mode support round、rint
         round_mode = parsed_round_mode
     else:  # mxfp8 only support rint
         round_mode = "rint"

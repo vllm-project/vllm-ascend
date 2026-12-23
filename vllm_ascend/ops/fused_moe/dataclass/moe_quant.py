@@ -26,7 +26,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 
 @dataclass(frozen=True, slots=True)
 class MoEMxfpParams:
-    """Internal MXFP-only precision settings used by fused_moe runtime."""
+    """Internal MXFP/HiFloat4 precision settings used by fused_moe runtime."""
 
     act_quant_type: torch.dtype | None = None
     weight_quant_type: torch.dtype | None = None
@@ -50,7 +50,14 @@ class MoEQuantParams:
 
     @property
     def is_mxfp(self) -> bool:
-        return self.quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP, QuantType.W4A16MXFP)
+        return self.quant_type in (
+            QuantType.W8A8MXFP,
+            QuantType.W4A4MXFP,
+            QuantType.W4A8MXFP,
+            QuantType.W4A16MXFP,
+            QuantType.W4A4HIF4,
+            QuantType.W4A8HIF4MXFP8,
+        )
 
     @property
     def is_w4a4_mxfp(self) -> bool:
@@ -69,6 +76,10 @@ class MoEQuantParams:
         return self.quant_type == QuantType.W4A8 and self.is_per_channel_weight
 
     @property
+    def uses_local_activation_quant(self) -> bool:
+        return self.quant_type in (QuantType.W4A4HIF4, QuantType.W4A8HIF4MXFP8)
+
+    @property
     def dispatch_with_quant(self) -> bool:
         return self.quant_type in (
             QuantType.W8A8,
@@ -81,7 +92,9 @@ class MoEQuantParams:
 
     @property
     def get_dst_type(self):
-        if self.is_w4a4_mxfp:
+        if self.uses_local_activation_quant:
+            return None
+        elif self.is_w4a4_mxfp:
             return torch_npu.float4_e2m1fn_x2
         elif self.is_mxfp or self.is_fp8:
             return torch.float8_e4m3fn
@@ -92,7 +105,9 @@ class MoEQuantParams:
 
     @property
     def get_scale_type(self):
-        if self.is_mxfp:
+        if self.uses_local_activation_quant:
+            return None
+        elif self.is_mxfp:
             return torch.float8_e8m0fnu
         elif self.dispatch_with_quant:
             return torch.float32
@@ -109,7 +124,14 @@ def _build_mxfp_params(
     mxfp_per_token_scale_dtype: torch.dtype | None = None,
     mxfp_use_bf16: bool | None = None,
 ) -> MoEMxfpParams | None:
-    if quant_type not in [QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP, QuantType.W4A16MXFP]:
+    if quant_type not in [
+        QuantType.W8A8MXFP,
+        QuantType.W4A4MXFP,
+        QuantType.W4A8MXFP,
+        QuantType.W4A16MXFP,
+        QuantType.W4A4HIF4,
+        QuantType.W4A8HIF4MXFP8,
+    ]:
         return None
 
     has_explicit_mxfp_args = any(
