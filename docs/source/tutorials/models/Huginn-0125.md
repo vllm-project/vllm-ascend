@@ -154,8 +154,8 @@ python tests/e2e/models/huginn_continuous_probe.py
 
 LoopMax uses a trained drafter with Huginn's shared weights, a shallow
 eight-step target pass to extend proposals, and the native 32-step target
-to verify them. This configuration supports eager execution and proposal
-ACLGraph replay with one BF16 sequence on one Ascend 910B3. Keep
+to verify them. This configuration supports BF16 eager execution and proposal
+ACLGraph replay on one Ascend 910B3. Keep
 asynchronous scheduling, prefix caching, and
 continuous compute disabled on the LoopMax engine. Each request uses 32
 recurrence steps. Requests with sampling options the drafter cannot handle
@@ -163,7 +163,7 @@ use regular generation on the same engine.
 
 With AscendC [batch-invariant kernels](../../user_guide/feature_guide/batch_invariance.md)
 installed, use batch-invariant verification and decode-only ACLGraphs for
-the optimised configuration.
+the optimised configuration. Multi-request LoopMax requires these kernels.
 
 ```bash
 VLLM_BATCH_INVARIANT=1 vllm serve "$MODEL" --served-model-name huginn-0125 \
@@ -178,8 +178,13 @@ VLLM_BATCH_INVARIANT=1 vllm serve "$MODEL" --served-model-name huginn-0125 \
 
 The worker logs 'LoopMax uses batched target verification' when AscendC
 batch-invariant verification is active. It replays proposal graphs sized
-by the number of KV pages and a 32-row target graph for full verification
-windows. The drafter and shallow check use C220 kernels when the device
+by the number of KV pages. For concurrent requests, raise `--max-num-seqs`,
+set `decode_cudagraph_capture_request_sizes` to the intended batch sizes,
+and allow 32 target rows per request in
+`max_decode_cudagraph_capture_tokens` for the default draft window. For a
+[wider draft window](../../user_guide/feature_guide/speculative_decoding.md#loopmax), allow
+`num_speculative_tokens + 1` target rows per request. Size the KV cache for the
+active requests. The drafter and shallow check use C220 kernels when the device
 and library checks pass.
 
 The drafter model can be a local checkpoint directory. Use `temperature=0`

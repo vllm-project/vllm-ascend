@@ -521,7 +521,8 @@ def test_depth_graph_capture_and_dispatch(monkeypatch, profile_limit, runner_sta
     assert manager.dispatch(1, 2, None, 0) == shapes[0]
 
 
-def test_short_greedy_loopmax_proposals_reuse_the_wide_target_graph(monkeypatch):
+@pytest.mark.parametrize("width, partial_sizes", [(32, (2, 16)), (64, (2, 16, 32, 61))])
+def test_short_greedy_loopmax_proposals_reuse_the_wide_target_graph(monkeypatch, width, partial_sizes):
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
@@ -529,12 +530,15 @@ def test_short_greedy_loopmax_proposals_reuse_the_wide_target_graph(monkeypatch)
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 
     full = CUDAGraphMode.FULL
-    original = BatchExecutionDescriptor(full, 32, 1, max_query_len=32)
+    original = BatchExecutionDescriptor(full, width, 1, max_query_len=width)
 
     def init(manager):
         manager.vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(hf_config=HuginnConfig()),
-            speculative_config=SimpleNamespace(custom_method="loopmax", draft_sample_method="greedy"),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=width),
+            speculative_config=SimpleNamespace(
+                custom_method="loopmax", draft_sample_method="greedy", num_speculative_tokens=width - 1
+            ),
         )
         manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
         manager._capture_descs = {full: [original]}
@@ -546,17 +550,19 @@ def test_short_greedy_loopmax_proposals_reuse_the_wide_target_graph(monkeypatch)
         ModelAclGraphManager,
         "dispatch",
         lambda _, n, tokens, *args: original
-        if tokens > 16
+        if tokens == width
         else BatchExecutionDescriptor(CUDAGraphMode.NONE, tokens, n),
     )
     manager = huginn_graph.HuginnGraphManager()
     (wide,) = manager._capture_descs[full]
     manager.graphs = {wide: object()}
-    for count in (2, 16, 17, 32):
+    for count in (*partial_sizes, width):
         assert manager.dispatch(1, count, count, 0, max_query_len=count) == wide
     assert manager.dispatch(1, 16, None, 0).cg_mode == CUDAGraphMode.NONE
     manager.graphs.clear()
-    assert manager.dispatch(1, 16, 16, 0, max_query_len=16).cg_mode == CUDAGraphMode.NONE
+    eager = manager.dispatch(1, 16, 16, 0, max_query_len=16)
+    assert eager.cg_mode == CUDAGraphMode.NONE
+    assert eager.num_tokens == (width if width > 32 else 16)
 
 
 @pytest.mark.parametrize("flag", [2, -1, 0.5, "true", None])

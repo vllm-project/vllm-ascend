@@ -35,7 +35,12 @@ from .config import (
     use_batch_invariant_verification,
     validate_loopmax_runner,
 )
-from .graph import LoopMaxConditionalProposalGraph, LoopMaxProposalGraph
+from .graph import (
+    LoopMaxConditionalProposalGraph,
+    LoopMaxExtendedBlockGraph,
+    LoopMaxExtendedPrefix,
+    LoopMaxProposalGraph,
+)
 from .verification import shallow_extension
 
 if TYPE_CHECKING:
@@ -167,7 +172,7 @@ class PrefixAttention:
         *,
         causal: bool,
         staged: tuple[torch.Tensor, torch.Tensor] | None = None,
-        staged_rows: torch.Tensor | None = None,
+        staged_rows: torch.Tensor | int | None = None,
     ) -> torch.Tensor:
         key_cache, value_cache = layer.kv_cache
         if key_cache.ndim != 4 or key_cache.shape[-2:] != (self.heads, self.head_dim):
@@ -188,8 +193,8 @@ class PrefixAttention:
         if staged is not None:
             assert staged_rows is not None
             keep = torch.arange(staged[0].shape[0], device=query.device) < staged_rows
-            keys.insert(1, staged[0].view_as(key))
-            values.insert(1, staged[1].view_as(value))
+            keys.insert(1, staged[0].view(-1, self.heads, self.head_dim))
+            values.insert(1, staged[1].view(-1, self.heads, self.head_dim))
             mask.insert(1, keep.expand(rows, -1))
         keys_tensor, values_tensor = torch.cat(keys), torch.cat(values)
         visible = torch.cat(mask, dim=1)
@@ -234,11 +239,13 @@ class LoopMaxSpeculator(BaseSpeculator):
         self.requests: dict[int, LoopMaxRequest] = {}
         self.draft_token_limits: dict[str, int] = {}
         self.offsets = torch.arange(BLOCK_SIZE, device=device)
-        self.window_offsets = torch.arange(MAX_DRAFT_TOKENS, device=device)
+        self.window_offsets = torch.arange(vllm_config.speculative_config.num_speculative_tokens, device=device)
         self.proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
         self.sampled_proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
         self.nucleus_proposal_graphs: dict[int, LoopMaxProposalGraph] = {}
         self.nucleus_first_block_graphs: dict[int, LoopMaxProposalGraph] = {}
+        self.extended_proposal_graphs: dict[tuple[int, bool], LoopMaxExtendedBlockGraph] = {}
+        self.extended_prefix: LoopMaxExtendedPrefix | None = None
         self._sampling_cache: DraftLogitsCache | None = None
         self.graph_enabled = False
         self.batch_invariant_verification = use_batch_invariant_verification()
@@ -270,16 +277,17 @@ class LoopMaxSpeculator(BaseSpeculator):
         self.sampled_proposal_graphs.clear()
         self.nucleus_proposal_graphs.clear()
         self.nucleus_first_block_graphs.clear()
+        self.extended_proposal_graphs.clear()
         self.graph_enabled = self.device.type == "npu" and cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
 
     def capture(self) -> None:
         if not self.graph_enabled:
             return
         assert self.model is not None
-        page_size = self.model.cache_layers[0].kv_cache[0].shape[1]
-        max_pages = ceil(self.max_context / page_size)
-        page_counts = [1 << index for index in range((max_pages - 1).bit_length())]
-        page_counts.append(max_pages)
+        page_counts = self._proposal_page_counts()
+        if self.window_offsets.numel() > MAX_DRAFT_TOKENS:
+            self._capture_extended_blocks(page_counts)
+            return
         pool = torch.npu.graph_pool_handle()
         conditional_refill = self.greedy_draft and self.batch_invariant_verification
         refill_pool = torch.npu.graph_pool_handle() if conditional_refill or not self.greedy_draft else None
@@ -322,6 +330,53 @@ class LoopMaxSpeculator(BaseSpeculator):
                     nucleus=True,
                 )
         logger.info("Captured Huginn LoopMax proposal ACLGraphs for page counts %s", page_counts)
+
+    def _proposal_page_counts(self) -> list[int]:
+        assert self.model is not None
+        page_size = self.model.cache_layers[0].kv_cache[0].shape[1]
+        max_pages = ceil(self.max_context / page_size)
+        return [*(1 << index for index in range((max_pages - 1).bit_length())), max_pages]
+
+    def _get_extended_prefix(self) -> LoopMaxExtendedPrefix:
+        if self.extended_prefix is not None:
+            return self.extended_prefix
+        assert self.model is not None
+        stage_shape = (self.window_offsets.numel() + 1 - BLOCK_SIZE, self.heads, self.head_dim)
+        dtype = self.model.transformer.wte.weight.dtype
+        shallow_layers = [*range(2 + 4 * SHALLOW_DEPTH), self.model.shallow_coda, self.model.shallow_coda + 1]
+        shallow_prefix = {
+            index: (
+                torch.zeros(stage_shape, dtype=dtype, device=self.device),
+                torch.zeros(stage_shape, dtype=dtype, device=self.device),
+            )
+            for index in shallow_layers
+        }
+        draft_prefix = shallow_prefix.copy()
+        self._stage_shallow_prefix(draft_prefix)
+        self.extended_prefix = LoopMaxExtendedPrefix(shallow_prefix, draft_prefix)
+        return self.extended_prefix
+
+    def _capture_extended_blocks(self, page_counts: list[int]) -> None:
+        draft_pool = torch.npu.graph_pool_handle()
+        shallow_pool = torch.npu.graph_pool_handle()
+        prefix = self._get_extended_prefix()
+
+        def make_attention(pages, prefix_length):
+            return PrefixAttention(pages, prefix_length, self.heads, self.head_dim)
+
+        for count in page_counts:
+            for sampled in (False,) if self.greedy_draft else (False, True):
+                self.extended_proposal_graphs[count, sampled] = LoopMaxExtendedBlockGraph(
+                    self._run_blocks,
+                    make_attention,
+                    count,
+                    self.device,
+                    prefix,
+                    draft_pool,
+                    shallow_pool,
+                    sampled=sampled,
+                )
+        logger.info("Captured Huginn LoopMax extended draft and shallow ACLGraphs for page counts %s", page_counts)
 
     def _propose_window(
         self,
@@ -391,6 +446,7 @@ class LoopMaxSpeculator(BaseSpeculator):
             self.sampled_proposal_graphs.clear()
             self.nucleus_proposal_graphs.clear()
             self.nucleus_first_block_graphs.clear()
+            self.extended_proposal_graphs.clear()
             self.max_context = max_model_len
 
     def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
@@ -435,7 +491,8 @@ class LoopMaxSpeculator(BaseSpeculator):
         *,
         draft: bool,
         staged: dict[int, tuple[torch.Tensor, torch.Tensor]],
-        staged_rows: torch.Tensor | None = None,
+        staged_rows: torch.Tensor | int | None = None,
+        shallow_prefix: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
         return_logits: bool = False,
     ) -> torch.Tensor:
         # Target and draft reuse the same MLPs, adapter, and coda weights. Only
@@ -448,6 +505,7 @@ class LoopMaxSpeculator(BaseSpeculator):
         # Pass the optional kernel only through proposal calls. These blocks
         # share weights with the full-depth verifier.
         rms_ops = self.proposal_rms_ops
+        prefix = staged if draft else shallow_prefix
 
         def block(layer, index, weight, hidden, save=False):
             def attend(q, k, v):
@@ -459,7 +517,7 @@ class LoopMaxSpeculator(BaseSpeculator):
                     k,
                     v,
                     causal=not draft,
-                    staged=staged.get(index) if draft else None,
+                    staged=prefix.get(index) if prefix is not None else None,
                     staged_rows=staged_rows,
                 )
 
@@ -475,7 +533,11 @@ class LoopMaxSpeculator(BaseSpeculator):
             logical_depth = FULL_DEPTH - 1 if draft else depth
             for i, layer in enumerate(layers.core_block):
                 hidden = block(
-                    layer, 2 + 4 * logical_depth + i, weights[2 + i], hidden, save=depth == SHALLOW_DEPTH - 1
+                    layer,
+                    2 + 4 * logical_depth + i,
+                    weights[2 + i],
+                    hidden,
+                    save=depth == SHALLOW_DEPTH - 1 or shallow_prefix is not None,
                 )
         hidden = layers.ln_f(hidden, rms_ops=rms_ops)
         first = model.final_coda if draft else model.shallow_coda
@@ -613,6 +675,149 @@ class LoopMaxSpeculator(BaseSpeculator):
         stop = (tokens[:, None] == stops).any(dim=-1)
         return torch.where(stop.cumsum(0) - stop.to(torch.long) == 0, tokens, -1)
 
+    def _sampled_extension(self, draft, draft_logits, shallow_logits, positions, temperature, seed) -> torch.Tensor:
+        draft_log_probs = (draft_logits.float() / temperature).log_softmax(-1).gather(1, draft[:, None])
+        shallow_log_probs = (shallow_logits[:-1].float() / temperature).log_softmax(-1).gather(1, draft[:, None])
+        log_accept = (shallow_log_probs - draft_log_probs).clamp_max(0)
+        accept_logits = torch.cat((torch.log1p(-log_accept.exp()), log_accept), dim=1)
+        return (
+            self._draw(
+                accept_logits, positions[1:], temperature, seed ^ SHALLOW_ACCEPTANCE_SALT, apply_temperature=False
+            )
+            .bool()
+            .all()
+        )
+
+    def _propose_extended_window(
+        self,
+        anchor: torch.Tensor,
+        prefix_length: torch.Tensor,
+        pages: torch.Tensor,
+        stops: torch.Tensor,
+        request: LoopMaxRequest,
+        *,
+        temperature: torch.Tensor | None = None,
+        seed: torch.Tensor | None = None,
+        first_block_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Retain shallow KV for each refill and return proposals to the native verifier."""
+        width = self.window_offsets.numel()
+        start = int(prefix_length)
+        limit = width if request.token_limit is None else min(width, request.token_limit - start - 1)
+        if limit <= 0 or start + BLOCK_SIZE > self.max_context:
+            return anchor[:0], None
+
+        top_p = None if temperature is None or request.top_p >= 1 else temperature.new_full((1,), request.top_p)
+        probabilistic = temperature is not None and top_p is None
+        if probabilistic:
+            assert seed is not None
+            seed = seed ^ ((prefix_length + 1) * ROUND_SEED_STRIDE)
+
+        graph = next(
+            (
+                candidate
+                for (page_count, sampled), candidate in self.extended_proposal_graphs.items()
+                if page_count >= pages.numel() and sampled == (temperature is not None)
+            ),
+            None,
+        )
+        if graph is not None:
+            graph.begin(pages, prefix_length)
+            logger.info_once("Replaying Huginn LoopMax extended draft and shallow ACLGraphs")
+        else:
+            # Replay buckets add masked pages. Match their layout in eager mode
+            # so the drafter uses identical arithmetic for seeded sampling.
+            page_count = next(
+                (count for count in self._proposal_page_counts() if count >= pages.numel()), pages.numel()
+            )
+            padded_pages = F.pad(pages, (0, page_count - pages.numel()))
+            attention = PrefixAttention(padded_pages, prefix_length, self.heads, self.head_dim)
+        prefix = self._get_extended_prefix()
+        mask_ids = torch.zeros_like(self.offsets[1:])
+        blocks = 1 if first_block_only else (width + 1) // BLOCK_SIZE
+        retained = 0
+        tokens = []
+        logits = []
+        for block in range(blocks):
+            positions = prefix_length + retained + self.offsets
+            masked_ids = torch.cat((anchor, mask_ids))
+            if graph is not None:
+                draft_output = graph.draft(masked_ids, positions, retained)
+            else:
+                draft_output = self._run_blocks(
+                    masked_ids,
+                    positions,
+                    attention,
+                    draft=True,
+                    staged=prefix.draft,
+                    staged_rows=retained,
+                    return_logits=temperature is not None,
+                )
+            if temperature is None:
+                draft = draft_output
+            elif top_p is None:
+                draft = self._draw(draft_output, positions[1:], temperature, seed)
+            else:
+                draft = self._draw_nucleus(draft_output, positions[:-1], temperature, temperature, seed, top_p)
+
+            rows_to_keep = 0
+            if block + 1 < blocks and retained + BLOCK_SIZE - 1 < limit:
+                ids = torch.cat((anchor, draft))
+                if graph is not None:
+                    shallow = graph.shallow(ids)
+                else:
+                    current_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                    shallow = self._run_blocks(
+                        ids,
+                        positions,
+                        attention,
+                        draft=False,
+                        staged=current_kv,
+                        staged_rows=retained,
+                        shallow_prefix=prefix.shallow,
+                        return_logits=temperature is not None,
+                    )
+                if temperature is None:
+                    rows, next_anchor, extend = shallow_extension(ids, shallow, stops, MIN_MATCH)
+                elif top_p is None:
+                    rows = positions.new_full((), BLOCK_SIZE)
+                    extend = self._sampled_extension(draft, draft_output, shallow, positions, temperature, seed)
+                    next_anchor = self._draw(shallow[-1:], positions[-1:] + 1, temperature, seed ^ SHALLOW_ANCHOR_SALT)
+                else:
+                    rows = positions.new_full((), BLOCK_SIZE)
+                    predictions = self._draw_nucleus(shallow, positions, temperature, temperature, seed, top_p)
+                    extend = (predictions[:-1] == draft).all()
+                    next_anchor = predictions[-1:]
+
+                stop = (draft[:, None] == stops).any() | (next_anchor == stops).any()
+                extend = extend & ~stop & (start + retained + rows + BLOCK_SIZE <= self.max_context)
+                rows_to_keep = int(torch.where(extend, rows, 0))
+
+            if not rows_to_keep:
+                tokens.append(draft)
+                if probabilistic:
+                    logits.append(draft_output)
+                break
+
+            # Copy block outputs before the next replay reuses its buffers.
+            tokens.append(torch.cat((draft[: rows_to_keep - 1], next_anchor)))
+            if probabilistic:
+                # Each proposal and the refill anchor keep their own distributions.
+                logits.append(torch.cat((draft_output, shallow[-1:])))
+            if graph is not None:
+                graph.retain_shallow_kv(retained, rows_to_keep)
+            else:
+                prefix.retain(current_kv, retained, rows_to_keep)
+            retained += rows_to_keep
+            anchor = next_anchor
+
+        output = torch.cat(tokens)[:limit]
+        if stops.numel():
+            stop = (output[:, None] == stops).any(dim=-1)
+            valid = stop.cumsum(0) - stop.to(torch.long) == 0
+            output = output[: int(valid.sum())]
+        return output, torch.cat(logits)[: output.numel()] if logits else None
+
     def _sampled_window(self, anchor, prefix_length, pages, stops, temperature, seed):
         """Sample a draft window, with cached logits for probability-ratio verification."""
         # A discarded suffix may be drafted again from a later anchor.
@@ -628,13 +833,7 @@ class LoopMaxSpeculator(BaseSpeculator):
         shallow_logits = self._run_blocks(
             torch.cat((anchor, first)), positions, attention, draft=False, staged=staged, return_logits=True
         )
-        draft_log_probs = (first_logits.float() / temperature).log_softmax(-1).gather(1, first[:, None])
-        shallow_log_probs = (shallow_logits[:-1].float() / temperature).log_softmax(-1).gather(1, first[:, None])
-        log_accept = (shallow_log_probs - draft_log_probs).clamp_max(0)
-        accept_logits = torch.cat((torch.log1p(-log_accept.exp()), log_accept), dim=1)
-        accepted = self._draw(
-            accept_logits, positions[1:], temperature, seed ^ SHALLOW_ACCEPTANCE_SALT, apply_temperature=False
-        ).bool()
+        accepted = self._sampled_extension(first, first_logits, shallow_logits, positions, temperature, seed)
 
         # Preserve the first block regardless of the shallow decisions. Conditional
         # correction inside that block would change the cached proposal distributions.
@@ -655,7 +854,7 @@ class LoopMaxSpeculator(BaseSpeculator):
         second = self._draw(second_logits, next_positions[1:], temperature, seed)
         tokens = torch.cat((first, bonus, second))
         stop = (tokens[:, None] == stops).any(dim=-1)
-        extend = accepted.all() & (prefix_length + 2 * BLOCK_SIZE <= self.max_context)
+        extend = accepted & (prefix_length + 2 * BLOCK_SIZE <= self.max_context)
         valid = (prefix_length + BLOCK_SIZE <= self.max_context) & ((self.window_offsets < BLOCK_SIZE - 1) | extend)
         # A rejected stop can still be corrected by the target. The token itself
         # is a proposal; positions after a proposed stop are unnecessary.
@@ -763,8 +962,9 @@ class LoopMaxSpeculator(BaseSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
+        width = self.window_offsets.numel()
         if dummy_run or is_profile or not num_speculative_tokens:
-            return self.window_offsets.new_full((input_batch.num_reqs, MAX_DRAFT_TOKENS), -1)
+            return self.window_offsets.new_full((input_batch.num_reqs, width), -1)
         assert self.model is not None
         # Draft distributions and logical widths survive scheduler steps
         # that skip their request.
@@ -775,9 +975,9 @@ class LoopMaxSpeculator(BaseSpeculator):
             )
             if tokens is not None:
                 return tokens.unsqueeze(0)
-            return self.window_offsets.new_full((1, MAX_DRAFT_TOKENS), -1)
+            return self.window_offsets.new_full((1, width), -1)
 
-        result = self.window_offsets.new_empty((input_batch.num_reqs, MAX_DRAFT_TOKENS))
+        result = self.window_offsets.new_empty((input_batch.num_reqs, width))
         for row in range(input_batch.num_reqs):
             tokens = self._propose_request(
                 input_batch, attn_metadata, row, num_sampled, num_rejected, last_sampled, temperature, seeds
@@ -817,31 +1017,36 @@ class LoopMaxSpeculator(BaseSpeculator):
         prefix_length = input_batch.seq_lens[row] - num_rejected[row]
         anchor = last_sampled[slot].reshape(1).long().clamp_min(0)
         pages = self._pages(input_batch, attn_metadata, row)
-        if request.sampled and not self.greedy_draft and request.top_p >= 1.0:
+        sampled = request.sampled and not self.greedy_draft
+        nucleus = sampled and request.top_p < 1.0
+        # Shallow verification only helps decide a refill. Probe again
+        # once this request's last draft reached the extension threshold.
+        first_block_only = nucleus and drafts > 0 and int(num_sampled[row]) <= MIN_MATCH
+        width = self.window_offsets.numel()
+        logits = None
+        if width > MAX_DRAFT_TOKENS:
+            tokens, logits = self._propose_extended_window(
+                anchor,
+                prefix_length,
+                pages,
+                stops,
+                request,
+                temperature=temperature[slot : slot + 1] if sampled else None,
+                seed=seeds[slot : slot + 1] if sampled else None,
+                first_block_only=first_block_only,
+            )
+            self.draft_token_limits[req_id] = tokens.numel()
+            tokens = F.pad(tokens, (0, width - tokens.numel()), value=-1)
+        elif sampled and not nucleus:
             tokens, logits = self._propose_window(
                 anchor, prefix_length, pages, stops, temperature[slot : slot + 1], seeds[slot : slot + 1]
             )
-            if self._sampling_cache is None:
-                self._sampling_cache = DraftLogitsCache(
-                    self.max_num_reqs,
-                    MAX_DRAFT_TOKENS,
-                    logits.shape[-1],
-                    dtype=logits.dtype,
-                    fill=0.0,
-                    device=self.device,
-                )
-            self._sampling_cache.values[slot].copy_(logits)
-            self.draft_logits = self._sampling_cache
         else:
-            nucleus = request.sampled and not self.greedy_draft
             sampling_inputs = (
                 (temperature[slot : slot + 1], seeds[slot : slot + 1], temperature.new_full((1,), request.top_p))
                 if nucleus
                 else ()
             )
-            # Shallow verification only helps decide a refill. Probe again
-            # once this request's last draft reached the extension threshold.
-            first_block_only = nucleus and drafts > 0 and int(num_sampled[row]) <= MIN_MATCH
             tokens = self._propose_window(
                 anchor,
                 prefix_length,
@@ -853,4 +1058,11 @@ class LoopMaxSpeculator(BaseSpeculator):
                 req_id=request.req_id,
                 expect_refill=drafts > BLOCK_SIZE - 1,
             )
+        if logits is not None:
+            if self._sampling_cache is None:
+                self._sampling_cache = DraftLogitsCache(
+                    self.max_num_reqs, width, logits.shape[-1], dtype=logits.dtype, fill=0.0, device=self.device
+                )
+            self._sampling_cache.values[slot, : logits.shape[0]].copy_(logits)
+            self.draft_logits = self._sampling_cache
         return torch.where(num_sampled[row] > 0, tokens, -1)

@@ -11,6 +11,7 @@ SHALLOW_DEPTH = 8
 FULL_DEPTH = 32
 MIN_MATCH = 8
 MAX_DRAFT_TOKENS = 2 * BLOCK_SIZE - 1
+MAX_EXTENDED_DRAFT_TOKENS = 10 * BLOCK_SIZE - 1
 
 
 def is_loopmax(spec: SpeculativeConfig | None) -> bool:
@@ -46,9 +47,14 @@ class LoopMaxSpeculatorConfig(SpeculatorConfig):
             raise ValueError("LoopMax performs its own shallow window extension")
         if not spec.model:
             raise ValueError("Set speculative_config.model to the Huginn-0125 LoopMax drafter directory or Hub ID")
-        if spec.num_speculative_tokens not in (None, MAX_DRAFT_TOKENS):
-            raise ValueError(f"LoopMax requires num_speculative_tokens={MAX_DRAFT_TOKENS}")
-        spec.num_speculative_tokens = MAX_DRAFT_TOKENS
+        if spec.num_speculative_tokens is None:
+            spec.num_speculative_tokens = MAX_DRAFT_TOKENS
+        width = spec.num_speculative_tokens
+        if not MAX_DRAFT_TOKENS <= width <= MAX_EXTENDED_DRAFT_TOKENS or (width + 1) % BLOCK_SIZE:
+            raise ValueError(
+                "LoopMax num_speculative_tokens must be 16 × the number of draft blocks minus 1 "
+                f"(between {MAX_DRAFT_TOKENS} and {MAX_EXTENDED_DRAFT_TOKENS})"
+            )
         super().configure(spec)
 
 

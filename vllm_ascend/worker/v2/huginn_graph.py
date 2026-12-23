@@ -3,7 +3,7 @@
 
 """Huginn decode graphs share weights, input buffers and per-layer KV pages."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
@@ -26,6 +26,10 @@ class HuginnGraphManager(ModelAclGraphManager):
         spec = getattr(self.vllm_config, "speculative_config", None)
         self.loopmax = is_loopmax(spec)
         self.serial_loopmax = self.loopmax and not use_batch_invariant_verification()
+        self.loopmax_graph_width = spec.num_speculative_tokens + 1 if self.loopmax else 0
+        self.loopmax_padding_limit = (
+            self.loopmax_graph_width if self.loopmax_graph_width > MAX_DRAFT_TOKENS + 1 else BLOCK_SIZE
+        )
         self.variants = {}
         shapes = self._capture_descs.get(CUDAGraphMode.FULL)
         if not shapes or self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
@@ -84,24 +88,33 @@ class HuginnGraphManager(ModelAclGraphManager):
                 self.loopmax
                 and not self.serial_loopmax
                 and num_reqs == 1
-                and 1 < num_tokens <= BLOCK_SIZE
+                and 1 < num_tokens <= self.loopmax_padding_limit
                 and max_query_len is not None
-                and max_query_len <= BLOCK_SIZE
+                and max_query_len <= self.loopmax_padding_limit
             ):
                 # The base dispatch table keys uniform graphs by query
                 # width. Keep the original target graph's BF16 arithmetic
                 # even when the scheduler omits invalid draft slots.
                 for candidate in self.variants.values():
                     if (
-                        candidate.num_tokens == MAX_DRAFT_TOKENS + 1
+                        candidate.num_tokens == self.loopmax_graph_width
                         and candidate.num_reqs == num_reqs
                         and candidate.num_active_loras == num_active_loras
                         and candidate.num_ubatches == num_ubatches
                         and candidate.steps == self.batch_steps
                         and candidate in self.graphs
                     ):
-                        logger.info_once("Padding short Huginn LoopMax proposals to the 32-row target ACLGraph")
+                        logger.info_once(
+                            "Padding short Huginn LoopMax proposals to the %d-row target ACLGraph", candidate.num_tokens
+                        )
                         return candidate
+                if (
+                    self.loopmax_graph_width > MAX_DRAFT_TOKENS + 1
+                    and self.loopmax_graph_width <= self.vllm_config.scheduler_config.max_num_batched_tokens
+                ):
+                    # Use the same physical width for eager verification. Padding
+                    # must not add scheduler-visible draft tokens or KV writes.
+                    return replace(desc, num_tokens=self.loopmax_graph_width)
             return desc
         if not self.variants and self.batch_steps == self.default_steps:
             return desc

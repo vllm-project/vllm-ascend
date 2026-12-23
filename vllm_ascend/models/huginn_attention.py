@@ -37,8 +37,8 @@ class HuginnPagedAttentionBackend(AscendAttentionBackend):
 
 
 class HuginnLoopMaxAttentionBuilder(AscendAttentionMetadataBuilder):
-    # LoopMax can verify 32 query rows. The TND decode kernel supports at
-    # most 16, so use the causal chunked prefill path for multi-row windows.
+    # LoopMax can verify more than the TND decode kernel's 16 query rows.
+    # Use the causal chunked prefill path for multi-row verification.
     speculative_rows_as_prefill = True
 
     def build_for_graph_capture(self, common_attn_metadata, attn_state=AscendAttentionState.DecodeOnly):

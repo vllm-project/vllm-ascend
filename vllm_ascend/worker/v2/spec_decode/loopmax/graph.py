@@ -7,6 +7,8 @@ from collections.abc import Callable
 
 import torch
 
+from .config import BLOCK_SIZE
+
 
 class LoopMaxProposalGraph:
     def __init__(
@@ -76,3 +78,102 @@ class LoopMaxConditionalProposalGraph(LoopMaxProposalGraph):
             self.refill_graph.replay()
             return self.refilled, True
         return first, False
+
+
+class LoopMaxExtendedPrefix:
+    """Fixed-layout shallow KV buffers shared by eager and replayed proposal blocks."""
+
+    def __init__(
+        self,
+        shallow: dict[int, tuple[torch.Tensor, torch.Tensor]],
+        draft: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    ):
+        self.shallow = shallow
+        self.draft = draft
+
+    def retain(self, current_kv: dict[int, tuple[torch.Tensor, torch.Tensor]], offset: int, rows: int) -> None:
+        for index, (keys, values) in current_kv.items():
+            prefix_keys, prefix_values = self.shallow[index]
+            key_span = prefix_keys[offset : offset + rows]
+            value_span = prefix_values[offset : offset + rows]
+            key_span.copy_(keys[:rows].view_as(key_span))
+            value_span.copy_(values[:rows].view_as(value_span))
+
+
+class LoopMaxExtendedBlockGraph:
+    """Replay one block at a time over the request's retained shallow KV."""
+
+    def __init__(
+        self,
+        run_blocks: Callable,
+        make_attention: Callable,
+        page_count: int,
+        device: torch.device,
+        prefix: LoopMaxExtendedPrefix,
+        draft_pool,
+        shallow_pool,
+        *,
+        sampled: bool,
+    ):
+        self.pages = torch.zeros(page_count, dtype=torch.long, device=device)
+        self.prefix_length = torch.zeros((), dtype=torch.long, device=device)
+        self.retained = torch.zeros((), dtype=torch.long, device=device)
+        self.positions = torch.arange(BLOCK_SIZE, device=device)
+        self.ids = torch.zeros_like(self.positions)
+        self.prefix = prefix
+        attention = make_attention(self.pages, self.prefix_length)
+
+        def draft():
+            return run_blocks(
+                self.ids,
+                self.positions,
+                attention,
+                draft=True,
+                staged=prefix.draft,
+                staged_rows=self.retained,
+                return_logits=sampled,
+            )
+
+        def shallow():
+            current_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            predictions = run_blocks(
+                self.ids,
+                self.positions,
+                attention,
+                draft=False,
+                staged=current_kv,
+                staged_rows=self.retained,
+                shallow_prefix=prefix.shallow,
+                return_logits=sampled,
+            )
+            return predictions, current_kv
+
+        draft()
+        shallow()
+        torch.npu.synchronize(device)
+        self.draft_graph = torch.npu.NPUGraph()
+        with torch.npu.graph(self.draft_graph, pool=draft_pool):
+            self.draft_output = draft()
+        self.shallow_graph = torch.npu.NPUGraph()
+        with torch.npu.graph(self.shallow_graph, pool=shallow_pool):
+            self.shallow_output, self.current_kv = shallow()
+
+    def begin(self, pages: torch.Tensor, prefix_length: torch.Tensor) -> None:
+        self.pages[: pages.numel()].copy_(pages)
+        self.pages[pages.numel() :].zero_()
+        self.prefix_length.copy_(prefix_length)
+
+    def draft(self, ids: torch.Tensor, positions: torch.Tensor, retained: int) -> torch.Tensor:
+        self.ids.copy_(ids)
+        self.positions.copy_(positions)
+        self.retained.fill_(retained)
+        self.draft_graph.replay()
+        return self.draft_output
+
+    def shallow(self, ids: torch.Tensor) -> torch.Tensor:
+        self.ids.copy_(ids)
+        self.shallow_graph.replay()
+        return self.shallow_output
+
+    def retain_shallow_kv(self, offset: int, rows: int) -> None:
+        self.prefix.retain(self.current_kv, offset, rows)
