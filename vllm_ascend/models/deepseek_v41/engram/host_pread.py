@@ -11,6 +11,7 @@ from the mapping falls back to the existing copy path.
 import mmap
 import os
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -21,6 +22,16 @@ _PREAD_THREADS = 8
 _PAGEMAP_PRESENT = 1 << 63
 _PAGEMAP_SWAPPED = 1 << 62
 _PAGEMAP_FILE = 1 << 61
+
+
+class _Region(NamedTuple):
+    low: int
+    high: int
+    offset: int
+    major: int
+    minor: int
+    inode: int
+    path: str
 
 
 def _pages_unwritten(lo: int, hi: int) -> bool:
@@ -47,7 +58,7 @@ def _open_file_backing(tensor: torch.Tensor) -> tuple[int, int] | None:
         return None
     lo = tensor.data_ptr()
     hi = lo + tensor.numel() * tensor.element_size()
-    regions: list[list[object]] = []
+    regions: list[_Region] = []
     try:
         # Path names are bytes. surrogateescape preserves non-UTF-8 names for os.open.
         with open("/proc/self/maps", errors="surrogateescape") as maps:
@@ -60,36 +71,36 @@ def _open_file_backing(tensor: torch.Tensor) -> tuple[int, int] | None:
                     continue
                 major, minor = (int(part, 16) for part in fields[3].split(":"))
                 path = fields[5] if len(fields) > 5 else ""
-                regions.append([low, high, int(fields[2], 16), major, minor, int(fields[4]), path])
+                regions.append(_Region(low, high, int(fields[2], 16), major, minor, int(fields[4]), path))
     except (OSError, ValueError):
         return None
-    if not regions or regions[0][0] > lo or regions[-1][1] < hi:
+    if not regions or regions[0].low > lo or regions[-1].high < hi:
         return None
     first = regions[0]
     for previous, current in zip(regions, regions[1:]):
         if (
-            current[0] != previous[1]
-            or current[2] - previous[2] != current[0] - previous[0]
-            or current[3:6] != first[3:6]
+            current.low != previous.high
+            or current.offset - previous.offset != current.low - previous.low
+            or (current.major, current.minor, current.inode) != (first.major, first.minor, first.inode)
         ):
             return None
-    if first[5] == 0 or not first[6]:
+    if first.inode == 0 or not first.path:
         return None
     try:
-        fd = os.open(str(first[6]), os.O_RDONLY)
+        fd = os.open(first.path, os.O_RDONLY)
     except OSError:
         return None
     success = False
     try:
         stat = os.fstat(fd)
         same_file = (stat.st_ino, os.major(stat.st_dev), os.minor(stat.st_dev)) == (
-            first[5],
-            first[3],
-            first[4],
+            first.inode,
+            first.major,
+            first.minor,
         )
         if same_file and _pages_unwritten(lo, hi):
             success = True
-            return fd, int(first[2]) + (lo - int(first[0]))
+            return fd, first.offset + (lo - first.low)
     except Exception:
         pass
     finally:
