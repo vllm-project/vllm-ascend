@@ -12,6 +12,7 @@ import torch
 from vllm import SamplingParams
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
+from tests.ut.worker.v2.spec_decode.loopmax.test_verification import reference_draft_extension
 from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendMetadata
 from vllm_ascend.models import register_model
 from vllm_ascend.models.huginn_config import HuginnConfig
@@ -32,10 +33,7 @@ from vllm_ascend.worker.v2.spec_decode.loopmax.speculator import (
     PrefixAttention,
     _nucleus_logits,
 )
-from vllm_ascend.worker.v2.spec_decode.loopmax.verification import (
-    extend_draft_window,
-    shallow_extension,
-)
+from vllm_ascend.worker.v2.spec_decode.loopmax.verification import shallow_extension
 
 
 class TestLoopMaxRuntime(TestCase):
@@ -125,7 +123,7 @@ class TestLoopMaxRuntime(TestCase):
                     torch.tensor(stops, dtype=torch.long),
                     MIN_MATCH,
                 )
-                result = extend_draft_window(
+                result = reference_draft_extension(
                     draft,
                     predicted,
                     set(stops),

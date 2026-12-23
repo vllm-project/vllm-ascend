@@ -8,17 +8,18 @@ weights across passes. Each attention step needs its own paged KV cache.
 
 ## Supported features
 
-This adapter targets BF16 autoregressive text generation on one Ascend 910B3.
-It requires tensor and pipeline parallel sizes of one. Quantization is
-unsupported. Keep prefix caching disabled with the default random
+This guide covers BF16 autoregressive text generation with Model Runner V2
+on one Ascend 910B3. The adapter requires unquantized weights and tensor and
+pipeline parallel sizes of one. Keep prefix caching disabled with the default random
 initialization to prevent different requests from sharing a sampled state.
 LoopMax is available as an opt-in for greedy decoding and sampling.
 
 ## Environment preparation
 
 Use a matching vLLM and vLLM Ascend installation. Set `MODEL` to a local
-[Huginn-0125](https://huggingface.co/tomg-group-umd/huginn-0125) checkpoint directory containing the tokenizer, configuration
-and all four safetensors shards. The adapter registers the model and config
+[Huginn-0125](https://huggingface.co/tomg-group-umd/huginn-0125) checkpoint
+directory containing the tokenizer, configuration, and all four safetensors
+shards. The adapter registers the model and config
 locally. No remote code or separate Huginn plugin is needed.
 
 A2 builds with custom kernels enabled compile and install
@@ -43,7 +44,7 @@ For full decode ACLGraph capture at batch sizes one and two, replace
 `--enforce-eager` with these options. Prefill stays eager.
 
 ```bash
---compilation-config '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2]}' \
+--compilation-config '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}' \
 --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 ```
 
@@ -214,15 +215,13 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 ## Accuracy evaluation
 
-For reproducible greedy comparisons, add
-`--hf-overrides '{"huginn_init_scale":0}'` to the serve command.
+For reproducible greedy comparisons, add `--hf-overrides '{"huginn_init_scale":0}'`
+to the native Huginn command under [Deployment](#deployment).
 Use the same input IDs and set `num_steps=32` and `init_scale=0` in the
 reference model. Temperature zero alone leaves the initial state random.
 Zero initialization selects the standard operators. Fused reductions and
 split projections change floating-point rounding, which can change a greedy
-token when logits are close. In a zero-initialized test with the accelerated
-path, "most" and "largest" tied after "The capital of France is Paris. It is
-the". The reference selected "largest".
+token when logits are close.
 
 Run the regression probe from the repository root against the deterministic
 server. It checks eight reference tokens per prompt, individually and in a

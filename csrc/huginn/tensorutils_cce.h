@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Generated with Ascriptor 8222cd12 for Huginn-0125 on dav-c220.
-// ascriptor cce backend support header (a5 / dav-c310).
+// Ascriptor CCE backend support for dav-c220 and dav-c310.
 //
 // The thin wrapper layer the cce backend prints against: every kernel-level op of the Lowered IR
 // is one call of one function here, and every function here is one compiler intrinsic (plus the
