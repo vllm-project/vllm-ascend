@@ -21,6 +21,21 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_fp import (
+    enabled as kv_fp_enabled,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_fp import (
+    on_save as kv_fp_on_save,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_verify import (
+    enabled as kv_verify_enabled,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_verify import (
+    hash_sampled,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_verify import (
+    log as kv_verify_log,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -643,6 +658,123 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # the normal Decode path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
+    def _kv_verify_on_save(self, req_id, keys, addrs, sizes) -> None:
+        if not kv_verify_enabled():
+            return
+        try:
+
+            def _diag(reason, **extra):
+                if not getattr(self, "_kv_verify_diag_logged", False):
+                    self._kv_verify_diag_logged = True
+                    kv_verify_log(
+                        "save_diag",
+                        getattr(self, "tp_rank", 0),
+                        {"req": req_id, "reason": reason, **extra},
+                    )
+
+            reader = getattr(self, "kv_verify_reader", None)
+            if reader is None:
+                worker = getattr(self, "worker", None)
+                reader = getattr(worker, "_kv_verify_reader", None) if worker is not None else None
+            if reader is None:
+                worker = getattr(self, "worker", None)
+                _diag(
+                    "no_reader",
+                    worker_type=type(worker).__name__ if worker is not None else None,
+                    worker_has_reader=worker is not None and hasattr(worker, "_kv_verify_reader"),
+                )
+                return
+            if not keys:
+                _diag("no_keys")
+                return
+            if not getattr(self, "_kv_verify_shape_logged", False):
+                self._kv_verify_shape_logged = True
+                kv_verify_log(
+                    "save_shape",
+                    getattr(self, "tp_rank", 0),
+                    {"req": req_id, "n": len(keys), "a0": repr(addrs[0])[:200], "s0": repr(sizes[0])[:200]},
+                )
+            n = len(keys)
+            out = {}
+            for i in sorted({0, n // 2}):
+                h = hash_sampled(reader, addrs[i], sizes[i])
+                if h is not None:
+                    out[str(i)] = h
+            if not out and not getattr(self, "_kv_verify_nocover_logged", False):
+                self._kv_verify_nocover_logged = True
+                kv_verify_log(
+                    "save_nocover",
+                    getattr(self, "tp_rank", 0),
+                    {
+                        "req": req_id,
+                        "addr0": repr(addrs[0])[:120] if addrs else None,
+                        "ranges": len(reader._ranges),
+                        "range0": hex(reader._ranges[0][0]) if reader._ranges else None,
+                    },
+                )
+            if out:
+                kv_verify_log(
+                    "save",
+                    getattr(self, "tp_rank", 0),
+                    {
+                        "req": req_id,
+                        "n": n,
+                        "keys": [keys[0], keys[n // 2] if n // 2 != 0 else None],
+                        "h": out,
+                    },
+                )
+        except Exception as e:
+            import traceback as _tb
+
+            kv_verify_log(
+                "save_exc",
+                getattr(self, "tp_rank", 0),
+                {"req": req_id, "err": repr(e), "tb": _tb.format_exc()[-1200:]},
+            )
+
+    def _kv_fp_pre_exist(self, keys) -> list[int] | None:
+        """Probe pool existence BEFORE the content put (window-4 guard)."""
+        if not kv_fp_enabled() or not keys:
+            return None
+        try:
+            st = self.m_store.exists(list(keys))
+            if st is None or len(st) != len(keys):
+                logger.warning("KV fp pre-exist probe returned %r for %d keys", st, len(keys))
+                return None
+            return [1 if x else 0 for x in st]
+        except Exception as e:
+            logger.warning("KV fp pre-exist probe failed: %r", e)
+            return None
+
+    def _kv_fp_on_save(self, req_id, keys, addrs, sizes, put_result, pre_exist: list[int] | None) -> None:
+        if not kv_fp_enabled():
+            return
+        reader = getattr(self, "kv_fp_reader", None)
+        if reader is None:
+            worker = getattr(self, "worker", None)
+            reader = getattr(worker, "_kv_fp_reader", None) if worker is not None else None
+        if reader is None:
+            if not getattr(self, "_kv_fp_noreader_logged", False):
+                self._kv_fp_noreader_logged = True
+                worker = getattr(self, "worker", None)
+                logger.warning(
+                    "KV fp on_save skipped: no reader attached (req=%s worker=%s)",
+                    req_id,
+                    type(worker).__name__ if worker is not None else None,
+                )
+            return
+        kv_fp_on_save(
+            self.m_store,
+            reader,
+            getattr(self, "tp_rank", 0),
+            req_id,
+            keys,
+            addrs,
+            sizes,
+            put_result,
+            pre_exist,
+        )
+
     def lookup_store_keys(
         self,
         keys: list[str],
@@ -1261,6 +1393,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             # legacy callers that do not provide a session.
             affinity_id = req_meta.affinity_session_id
             session_ids = [affinity_id] * len(keys)
+            self._kv_verify_on_save(req_id, keys, addrs, sizes)
+            fp_pre_exist = self._kv_fp_pre_exist(keys)
             put_result: bool | list[bool] | None
             if self.host_memory_group_ids:
                 memory_location = (
@@ -1272,6 +1406,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                     return False
             else:
                 put_result = self.m_store.put(keys, addrs, sizes, session_ids)
+            self._kv_fp_on_save(req_id, keys, addrs, sizes, put_result, fp_pre_exist)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
