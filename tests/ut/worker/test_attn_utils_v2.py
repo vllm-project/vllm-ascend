@@ -4706,18 +4706,17 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
     assert hidden.data_ptr() - base == offsets["hidden.0"]
     _assert_runtime_views_isolated(backing, (conv, ssm, ring, hidden))
 
-    mla_cfg, mla_backing, mla_groups, _ = _build_runtime_view_fixture(
-        [("mla_single.0", mla_single_spec, GDNAttentionBackend)]
-    )
-    with pytest.raises(NotImplementedError, match="does not implement get_runtime_shapes_and_dtypes"):
-        attn_utils.create_kv_cache_runtime_views(
-            mla_cfg,
-            mla_backing,
-            mla_groups,
-            [128],
-            {},
-            layout=KVCacheLayout.LBNHC,
-        )
+    # A zero V width can describe a latent vector or a packed state. Those
+    # layouts still need a backend hook to interpret their pages.
+    for spec, layout in (
+        (mla_single_spec, KVCacheLayout.LBNHC),
+        (mla_single_spec, KVCacheLayout.BLNHC),
+        (replace(_step5_summary_spec(), num_head_slots=2), KVCacheLayout.BLNHC),
+        (replace(_step5_summary_spec(), state_content_bytes=128), KVCacheLayout.BLNHC),
+    ):
+        config, backing, groups, _ = _build_runtime_view_fixture([("custom.0", spec, GDNAttentionBackend)])
+        with pytest.raises(NotImplementedError, match="does not implement get_runtime_shapes_and_dtypes"):
+            attn_utils.create_kv_cache_runtime_views(config, backing, groups, [128], {}, layout=layout)
 
 
 def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():

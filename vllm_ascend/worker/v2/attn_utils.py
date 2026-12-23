@@ -1109,7 +1109,7 @@ def _allocate_kv_cache(
             continue
 
         # Single-tensor auxiliary states have no V plane to split on fallback.
-        if _is_single_tensor_attention(example_spec):
+        if _uses_native_single_tensor_view(example_spec):
             for name in shared_names:
                 kv_cache_raw_tensors[name] = _allocate_int8_cache_tensor(
                     kv_cache_config.num_blocks * layer_kv_cache_spec[name].page_size_bytes, alignment, device
@@ -1425,7 +1425,7 @@ def create_kv_cache_runtime_views(
                 uses_contiguous = False
             elif (
                 isinstance(layer_spec, CircularBufferSpec)
-                or (layout is KVCacheLayout.BLNHC and _is_single_tensor_attention(layer_spec))
+                or (layout is KVCacheLayout.BLNHC and _uses_native_single_tensor_view(layer_spec))
                 or is_hidden_state_cache_spec(layer_spec)
                 or getattr(backend, "uses_upstream_cache_view", False)
             ):
@@ -1500,9 +1500,19 @@ def _resolve_cache_attention_groups(
     return attn_layers, shared_layers, attn_groups
 
 
-def _is_single_tensor_attention(spec: KVCacheSpec) -> bool:
-    """Native K-only pages (e.g. a summary or circular state) use Core's tensor view."""
-    return type(spec) in (FullAttentionSpec, CircularBufferSpec) and spec.head_size_v == 0
+def _uses_native_single_tensor_view(spec: KVCacheSpec) -> bool:
+    """Select the dense single-tensor view for a summary or circular state.
+
+    A zero V width means there is no separate V component. MLA and packed
+    pages can also have zero V width and require their own view logic.
+    """
+    return (
+        type(spec) in (FullAttentionSpec, CircularBufferSpec)
+        and spec.head_size_v == 0
+        and spec.num_head_slots is None
+        and spec.state_content_bytes is None
+        and spec.kv_quant_mode == KVQuantMode.NONE
+    )
 
 
 def _supports_blnhc_views(
@@ -1537,7 +1547,7 @@ def _supports_blnhc_views(
                 return False
             backend = layer.get_attn_backend()
             # Native single tensors are consumed by the layer, split K/V by the backend.
-            single_tensor = _is_single_tensor_attention(spec)
+            single_tensor = _uses_native_single_tensor_view(spec)
             consumer = layer if single_tensor else backend
             if getattr(consumer, "supports_block_outermost_views", False) is not True:
                 return False
@@ -1685,15 +1695,13 @@ def can_use_unified_kv_cache(
 ) -> bool:
     """Return whether cache owners declare unified KV backing compatibility."""
     names = [name for group in kv_cache_groups for name in group.layer_names]
-    if not names:
+    if not names or (attn_groups is not None and not attn_groups):
         return False
     resolved_layout = layout if layout is not None else vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
         return False
     if resolved_layout is not KVCacheLayout.BLNHC and attn_groups is not None:
-        return bool(attn_groups) and all(
-            getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups
-        )
+        return all(getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups)
     if attn_layers is None:
         # Without registered owners there is no backend declaration to trust.
         if getattr(vllm_config, "compilation_config", None) is None:
@@ -1721,15 +1729,13 @@ def _can_use_unified_kv_cache(
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     kvpp_plan = get_kvpp_allocation_plan(kv_cache_config)
-    if layout is KVCacheLayout.BLNHC:
-        # A split kernel block cannot span two interleaved manager pages.
-        if (
-            not attn_groups
-            or kvpp_plan is not None
-            or get_layerwise_reuse_layout(kv_cache_config) is not None
-            or any(group.kernel_block_size not in (None, group.kv_cache_spec.block_size) for group in attn_groups)
-        ):
-            return False
+    # A split kernel block cannot span two interleaved manager pages.
+    if layout is KVCacheLayout.BLNHC and (
+        kvpp_plan is not None
+        or get_layerwise_reuse_layout(kv_cache_config) is not None
+        or any(group.kernel_block_size not in (None, group.kv_cache_spec.block_size) for group in attn_groups)
+    ):
+        return False
     if layout is KVCacheLayout.BLNHC or (model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and kvpp_plan is None):
         return can_use_unified_kv_cache(
             vllm_config,
@@ -2073,7 +2079,7 @@ def _reshape_kv_cache_v2(
                 continue
 
             # Native single-tensor states carry their geometry in the spec.
-            if _is_single_tensor_attention(kv_cache_spec):
+            if _uses_native_single_tensor_view(kv_cache_spec):
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Single-tensor cache for {layer_name} must use one raw tensor.")
                 page_bytes = kv_cache_spec.page_size_bytes

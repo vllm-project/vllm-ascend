@@ -69,8 +69,9 @@ from vllm_ascend.ops.triton.step5.summary_update import (
 
 class AscendStep5DSABackend(AttentionBackend):
     accept_output_buffer: bool = True
-    # Verified on A5: GBSA and npu_scatter_pa_kv_cache consume page-internal
-    # [K_block | V_block] NHD views over a BLNHC shared backing zero-copy.
+    # Ascend's budget and allocation checks require every consumer to opt in.
+    # GBSA and npu_scatter_pa_kv_cache accept K/V views whose block stride
+    # spans other layers' pages in the shared BLNHC allocation.
     supports_block_outermost_views: ClassVar[bool] = True
 
     @staticmethod
