@@ -109,7 +109,22 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
+#
+# ** File: platform/patch_torchcodec_probe.py **
+# Targets the optional-dependency probe in `vllm.utils.import_utils._has_module`.
+# When `torchcodec.decoders` is probed without the package installed (the normal
+# case on Ascend), `importlib.util.find_spec` raises and vLLM logs the exception
+# with `exc_info=True`, so startup prints a "ModuleNotFoundError: No module named
+# 'torchcodec'" traceback even though vLLM falls back to soundfile/PyAV/OpenCV.
+# The patch filters that single warning template for `torchcodec`/`torchcodec.*`
+# and leaves every other record untouched; return values and fallbacks are
+# unchanged. It is skipped when torchcodec is installed but broken, because then
+# the warning carries actionable information.
+# Upstream plan: remove once vLLM probes optional modules with `find_spec` only
+# or downgrades the missing-package case to a debug message.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+
+import vllm_ascend.patch.platform.patch_torchcodec_probe  # noqa: F401,E402

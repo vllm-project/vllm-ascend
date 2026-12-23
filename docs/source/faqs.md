@@ -434,3 +434,33 @@ run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
 ### 28. Why does the container fail to start with a Glibc version error? {: #faq-glibc-version-error }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 29. Why does startup print `ModuleNotFoundError: No module named 'torchcodec'`? {: #faq-torchcodec-warning }
+
+`torchcodec` is an optional dependency of vLLM. When it is not installed, vLLM
+falls back to soundfile/PyAV for audio decoding and to OpenCV for video
+decoding. Some vLLM code paths still probe `torchcodec.decoders` while importing
+media or model modules, and the probe logs the `ModuleNotFoundError` with a full
+traceback:
+
+```text
+Module torchcodec.decoders was found but failed to import
+Traceback (most recent call last):
+  File ".../vllm/utils/import_utils.py", line 413, in _has_module
+    if importlib.util.find_spec(module_name) is None:
+ModuleNotFoundError: No module named 'torchcodec'
+```
+
+Ascend images do not install `torchcodec` because its decoders are FFmpeg-backed
+CPU/CUDA helpers that NPU deployments do not use, so this message is expected
+and not a failure. vllm-ascend suppresses this specific traceback and leaves the
+fallbacks unchanged. No action is required.
+
+If you do want the torchcodec backend (for example to decode audio on CPU with
+FFmpeg instead of libsndfile), install both the package and the system FFmpeg
+shared libraries in the container:
+
+```bash
+pip install "torchcodec"
+# openEuler: yum install -y ffmpeg / Ubuntu: apt-get install -y ffmpeg
+```
