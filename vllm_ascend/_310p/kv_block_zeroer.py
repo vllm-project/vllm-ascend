@@ -108,11 +108,9 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
             spec = group.kv_cache_spec
             if not isinstance(spec, AttentionSpec):
                 continue
-            if group.kv_cache_group_id >= len(kernel_block_sizes):
+            kernel_bs = self._get_kernel_block_size(group, kernel_block_sizes)
+            if kernel_bs is None:
                 continue
-            # Always use the runner-adjusted kernel_block_sizes (allocator source of truth),
-            # not group.kernel_block_size which can hold the pre-adjustment metadata value.
-            kernel_bs = kernel_block_sizes[group.kv_cache_group_id][0]
             ratio = spec.block_size // kernel_bs
 
             for layer_name in group.layer_names:
@@ -127,6 +125,11 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
                     seen_ptrs.add(dp)
                     can_memset, block_bytes = _can_use_direct_memset(kv)
                     self._kv_meta.append((kv, ratio, dp, block_bytes, can_memset))
+
+    def _get_kernel_block_size(self, group: "AttentionGroup", kernel_block_sizes: list[list[int]]) -> int | None:
+        if group.kv_cache_group_id >= len(kernel_block_sizes):
+            return None
+        return kernel_block_sizes[group.kv_cache_group_id][0]
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
         if not block_ids or not self._kv_meta:

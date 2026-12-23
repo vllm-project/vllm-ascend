@@ -13,9 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.utils import select_common_block_size
 
 from tests.ut.base import TestBase
 from vllm_ascend._310p.attention.attention_v1 import (
@@ -53,6 +56,25 @@ class TestAscendAttentionBackend310(TestBase):
         self.assertEqual(AscendAttentionBackend310.get_preferred_block_size(16), 128)
         self.assertEqual(AscendAttentionBackend310.get_preferred_block_size(64), 128)
         self.assertEqual(AscendAttentionBackend310.get_preferred_block_size(128), 128)
+
+    def test_kernel_block_sizes_respect_each_attention_spec(self):
+        for block_size, head_size, expected in (
+            (64, 128, 64),
+            (128, 128, 128),
+            (128, 256, 64),
+            (256, 128, 128),
+        ):
+            with self.subTest(block_size=block_size, head_size=head_size):
+                spec = SimpleNamespace(block_size=block_size, head_size=head_size)
+                self.assertEqual(select_common_block_size(block_size, [AscendAttentionBackend310], [spec]), expected)
+        with self.assertRaisesRegex(ValueError, "No common block size"):
+            select_common_block_size(96, [AscendAttentionBackend310], [SimpleNamespace(block_size=96, head_size=128)])
+        with self.assertRaisesRegex(ValueError, "head_size <= 256"):
+            AscendAttentionBackend310.get_supported_kernel_block_sizes(SimpleNamespace(block_size=128, head_size=512))
+
+    def test_kernel_block_sizes_accept_mamba_spec_without_head_size(self):
+        spec = MambaSpec(block_size=128, shapes=((2, 8), (2, 8)), dtypes=(torch.float16, torch.float16))
+        self.assertEqual(select_common_block_size(128, [AscendAttentionBackend310], [spec]), 128)
 
 
 class TestAscendAttentionBackendImpl310(TestBase):

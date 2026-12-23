@@ -856,13 +856,14 @@
 #
 #   5. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
 #    Why:
-#       310P V2 already supplies kernel block IDs.
+#       Sharded MiniMax M3 indexers perform their own block-table mapping.
 #    How:
-#       Skip expansion for groups marked as kernel-granular.
+#       Skip expansion for builders marked as kernel-granular. 310P uses the
+#       standard AttentionGroup mapping and no longer sets this flag.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/57169
 #    Future Plan:
-#       Remove when 310P target and draft paths supply manager block IDs.
+#       Remove when indexer-specific mapping is exposed through a backend hook.
 #
 # ** 23. File: worker/patch_block_table.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

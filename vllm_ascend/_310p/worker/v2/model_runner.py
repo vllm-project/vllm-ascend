@@ -61,7 +61,10 @@ from vllm_ascend.utils import (
     shared_experts_calculation_stream,
     vllm_version_is,
 )
-from vllm_ascend.worker.v2.attn_utils import build_attn_state
+from vllm_ascend.worker.v2.attn_utils import (
+    build_attn_state,
+    initialize_kernel_block_table_buffers,
+)
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -69,8 +72,6 @@ if vllm_version_is("0.35.0"):
     from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 else:
     from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
-
-_ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
 
 
 def _post_update_cpu(
@@ -805,14 +806,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         self.attn_groups, attn_cg_support, self.kernel_block_sizes = init_attn_backend(
             kv_cache_config, self.vllm_config, self.device
         )
-        self._adjust_kernel_block_sizes(kv_cache_config)
         self.block_tables = Ascend310PBlockTables(
             block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
             device=self.device,
-            kernel_block_sizes=self.kernel_block_sizes,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
@@ -849,11 +848,11 @@ class NPUModelRunner310V2(NPUModelRunner):
             )
             metadata_groups.extend(self.speculator.attn_groups)
 
-        # Skip remapping to preserve 310P's existing block table expansion.
-        for groups in metadata_groups:
-            for attn_group in groups:
-                for builder in attn_group.metadata_builders:
-                    builder.block_table_is_kernel_granular = True
+        initialize_kernel_block_table_buffers(
+            (group for groups in metadata_groups for group in groups),
+            self.max_num_reqs,
+            [table.shape[1] for table in self.block_tables.block_tables_cpu],
+        )
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
@@ -889,30 +888,6 @@ class NPUModelRunner310V2(NPUModelRunner):
             kv_cache_config.has_mamba_layers and uses_eagle_speculator and spec_config.num_speculative_tokens > 1
         )
 
-    def _adjust_kernel_block_sizes(self, kv_cache_config: KVCacheConfig) -> None:
-        for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-            specs = kv_cache_group.kv_cache_specs.values()
-            attention_specs = [spec for spec in specs if isinstance(spec, AttentionSpec)]
-            # Hybrid groups may be pure MambaSpec; skip kernel-block sizing.
-            if not attention_specs:
-                continue
-            max_head_size = max(spec.head_size for spec in attention_specs)
-            if max_head_size > 256:
-                raise NotImplementedError(f"310P paged attention requires head_size <= 256, got {max_head_size}.")
-            backend = self.attn_groups[group_id][0].backend
-            supported_sizes = [
-                block_size
-                for block_size in backend.get_supported_kernel_block_sizes()
-                if block_size * max_head_size <= _ATTENTION_BLOCK_SIZE_LIMIT
-                and all(spec.block_size % block_size == 0 for spec in attention_specs)
-            ]
-            if not supported_sizes:
-                raise NotImplementedError(
-                    f"310P paged attention requires block_size * head_size <= {_ATTENTION_BLOCK_SIZE_LIMIT} "
-                    "and a kernel block size that divides every attention cache block size in the group."
-                )
-            self.kernel_block_sizes[group_id] = supported_sizes[0]
-
     def _init_kv_zero_meta(self) -> None:
         self.kv_block_zeroer = AscendKVBlockZeroer310V2(self.device, is_pin_memory_available())
         self.kv_block_zeroer.init_meta(
@@ -936,14 +911,18 @@ class NPUModelRunner310V2(NPUModelRunner):
         if not hasattr(self, "_attn_kv_storage_ptrs"):
             self._attn_kv_storage_ptrs = set()
         layer_specs: dict[str, KVCacheSpec] = {}
-        layer_group_ids: dict[str, int] = {}
-        for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
+        for kv_cache_group in kv_cache_config.kv_cache_groups:
             for layer_name, spec in kv_cache_group.kv_cache_specs.items():
                 layer_specs[layer_name] = spec
-                layer_group_ids[layer_name] = group_id
 
         layer_backends = {
             layer_name: group.backend
+            for groups in self.attn_groups
+            for group in groups
+            for layer_name in group.layer_names
+        }
+        layer_kernel_block_sizes = {
+            layer_name: (group.kernel_block_size or group.kv_cache_spec.block_size)
             for groups in self.attn_groups
             for group in groups
             for layer_name in group.layer_names
@@ -963,12 +942,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 cache_key: tuple[Any, ...]
                 if isinstance(kv_cache_spec, AttentionSpec):
                     backend = layer_backends[layer_name]
-                    group_id = layer_group_ids[layer_name]
-                    kernel_block_size = (
-                        kv_cache_spec.num_states
-                        if kv_cache_spec.num_states != kv_cache_spec.block_size
-                        else self.kernel_block_sizes[group_id]
-                    )
+                    kernel_block_size = kv_cache_spec.num_states
+                    if kernel_block_size == kv_cache_spec.block_size:
+                        kernel_block_size = layer_kernel_block_sizes[layer_name]
                     cache_key = (kv_cache_spec, backend, kernel_block_size)
                 else:
                     cache_key = (kv_cache_spec,)
@@ -1000,8 +976,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                         raise NotImplementedError("310P MRV2 does not support asymmetric K/V head sizes.")
                     # Symmetric NZ only: K/V share the 4D view ``kv_cache_shape[1:]``.
                     kv_view_shape = kv_cache_shape[1:]
-                    # Attention layers in the single supported attention group
-                    # need separate NZ K/V storage for each layer.
+                    # Each attention layer needs separate NZ K/V storage.
                     for name in cache_layer_names:
                         k_cache = torch_npu.empty_with_format(
                             size=kv_view_shape,

@@ -25,6 +25,30 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import Asc
 
 
 class TestMRv2Mtp310(TestBase):
+    def test_packed_slots_cross_manager_block_boundary(self):
+        speculator = object.__new__(AscendMTPSpeculator310)
+        speculator.device = torch.device("cpu")
+        speculator.max_num_reqs = 2
+        speculator.max_model_len = 512
+        speculator.advance_draft_positions = True
+        speculator.block_tables = SimpleNamespace(
+            num_kv_cache_groups=1,
+            block_sizes=[128],
+            block_tables_cpu=[np.array([[7, 3]])],
+            _slot_mapping_enabled=[True],
+            slot_mappings=torch.zeros((1, 2), dtype=torch.int32),
+        )
+        slots, _ = speculator._precompute_decode_steps_310p(
+            num_reqs=2,
+            num_reqs_padded=2,
+            num_tokens_padded=2,
+            num_speculative_steps=3,
+            idx_mapping_np=np.array([0, -1]),
+            base_pos_np=np.array([127, 0]),
+            seq_ub_np=np.array([128, 0]),
+        )
+        self.assertEqual(slots.tolist(), [[[1023, -1]], [[384, -1]]])
+
     def test_greedy_rejection_uses_logit_idx_plus_one(self):
         # draft_sampled[logit_idx+1] must match argmax(logits[logit_idx]) to accept.
         target_logits = torch.tensor(
@@ -299,7 +323,7 @@ class TestMRv2Mtp310(TestBase):
             speculator._last_num_rejected_cpu = torch.tensor([1, 0], dtype=torch.int32)
             speculator.block_tables = SimpleNamespace(
                 num_kv_cache_groups=2,
-                kernel_block_sizes=[16, 16],
+                block_sizes=[16, 16],
                 block_tables_cpu=[np.array([[3], [5]]), np.array([[7], [9]])],
                 _slot_mapping_enabled=[True, False],
                 slot_mappings=torch.zeros((2, num_padded), dtype=torch.int64),

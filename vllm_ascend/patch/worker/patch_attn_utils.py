@@ -109,7 +109,8 @@ if hasattr(v1_worker_utils.AttentionGroup, "_with_kernel_block_table"):
         common_attn_metadata: CommonAttentionMetadata,
         ubatch_idx: int = 0,
     ) -> CommonAttentionMetadata:
-        # 310P supplies kernel block IDs to the metadata builder already.
+        # Builders with their own mapping (e.g. sharded MiniMax M3 indexers)
+        # consume the incoming table directly. 310P uses AttentionGroup mapping.
         if (
             self.kernel_block_size is not None
             and getattr(self.get_metadata_builder(ubatch_idx), "block_table_is_kernel_granular", False) is True
