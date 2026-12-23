@@ -172,25 +172,25 @@ extra:
   # release and its complete compatible stack have been published and verified;
   # do not update it for main development. Git and container tags include the
   # leading "v" and are used across tutorials.
-  vllm_version: v0.34.0
-  vllm_ascend_version: v0.34.0rc1
+  vllm_version: v0.35.0
+  vllm_ascend_version: v0.35.0rc1
   # Stable documentation target used by the developer-preview banner.
   stable_vllm_ascend_version: v0.30.0
   # PyPI versions omit the leading "v" and are used by installation commands/tests.
-  release_vllm_ascend_version: 0.34.0rc1
-  release_vllm_version: 0.34.0
+  release_vllm_ascend_version: 0.35.0rc1
+  release_vllm_version: 0.35.0
   # The supported Python range and the Python version inside release images differ.
   release_python_version: ">= 3.10, < 3.13"
   release_image_python_version: "3.12"
   release_hdk_version_a2_a3_300i_200i: "26.2.RC1"
   release_hdk_version_a5: "25.6.RC3.1"
   release_adr_version: "26.3.0"
-  release_cann_version: "9.3.0_20261128161700"
-  release_pytorch_version: "2.10.0"
-  release_torch_npu_version: "2.10.0.post7"
+  release_cann_version: "9.3.0_20261203200000"
+  release_pytorch_version: "2.13.0"
+  release_torch_npu_version: "2.13.0.post1+dev20261216"
   release_nnal_version: "9.3.0"
-  release_triton_ascend_version: "3.6.0.post2"
-  release_fla_npu_version: "26.11.0.dev20261126"
+  release_triton_ascend_version: "3.6.0+dev20261215"
+  release_fla_npu_version: "26.11.0.dev20261210"
   release_mooncake_version: "0.3.14.post1"
   release_memfabric_hybrid_version: "1.3.1"
   release_memcache_hybrid_version: "1.3.1"
@@ -198,9 +198,9 @@ extra:
   # The compatibility policy and CPU-only build instructions use these values.
   # docs/hooks/macros_main.py reads framework versions from requirements.txt.
   # Update this group when the verified main build image changes.
-  cann_image_tag: 9.3.0_20261128161700-910b-ubuntu22.04-py3.12
+  cann_image_tag: 9.3.0_20261203200000-910b-ubuntu22.04-py3.12
   main_python_version: ">= 3.10, < 3.13"
-  main_cann_version: "9.3.0_20261128161700"
+  main_cann_version: "9.3.0_20261203200000"
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/vllm-project/vllm-ascend
@@ -255,6 +255,7 @@ nav:
             - tutorials/models/GLM5.md
             - "GLM-5.2 & GLM-5.3": tutorials/models/GLM5.2.md
             - tutorials/models/GLM5.3-Flash.md
+            - tutorials/models/GLM5.4.md
         - Kimi:
             - tutorials/models/Kimi-K2-Thinking.md
             - tutorials/models/Kimi-K2.5.md
@@ -275,6 +276,7 @@ nav:
             - tutorials/models/SigLIP2.md
             - tutorials/models/Step-5-Preview.md
             - tutorials/models/Gemma4.md
+            - tutorials/models/MuseGlimmer.md
             - tutorials/models/PaddleOCR-VL.md
             - tutorials/models/Minitron-8B-Base.md
             - tutorials/models/LLaVA-OneVision-Qwen2-0.5B-OV.md
@@ -334,6 +336,7 @@ nav:
         - user_guide/feature_guide/kvpp.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
         - user_guide/feature_guide/encoder_cache_offload.md
+        - user_guide/feature_guide/moe_expert_offload.md
         - user_guide/feature_guide/preempt_offload_connector.md
         - user_guide/feature_guide/qwen_shared_ple.md
         - user_guide/feature_guide/decoder_append_prefill.md

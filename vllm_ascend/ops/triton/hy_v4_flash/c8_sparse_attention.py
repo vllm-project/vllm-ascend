@@ -169,38 +169,43 @@ def _read_c8_rows(
     else:
         position = tl.load(positions + i, in_bounds, -1)
         live = in_bounds & (position >= 0)
-    table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
-    if TABLE_ROW_STRIDE:
-        table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
-    page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
-    slot = page * PAGE_SIZE + position % PAGE_SIZE
-    lane = tl.arange(0, LATENT)
-    bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
-    groups = tl.arange(0, LATENT // SCALE_TILE)
-    scale = tl.load(
-        scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
-        live[:, None],
-        0.0,
-    )
-    # Read each scale once and broadcast it in the vector buffer to its 128 values.
-    value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
-    latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
-    if value_output is not None:
-        latent = latent.to(output.dtype.element_ty)
-    output_live = in_bounds
-    dst_row = i
+    # Hot FlashMLA slots have no history to import. Mixed tiles keep the row masks.
+    needs_copy = True
     if output_slots is not None:
-        dst_row = tl.load(output_slots + i, live, -1)
-        output_live = live & (dst_row >= 0)
-    dst = dst_row[:, None] * (LATENT + ROPE)
-    tl.store(output + dst + lane[None, :], latent, output_live[:, None])
-    if value_output is not None:
-        tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
-    r = tl.arange(0, ROPE)
-    rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
-    if value_output is None:
-        rope = rope.to(tl.float32)
-    tl.store(output + dst + LATENT + r[None, :], rope, output_live[:, None])
+        needs_copy = tl.sum(live.to(tl.int32), 0) > 0
+    if needs_copy:
+        table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
+        if TABLE_ROW_STRIDE:
+            table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
+        page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
+        slot = page * PAGE_SIZE + position % PAGE_SIZE
+        lane = tl.arange(0, LATENT)
+        bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
+        groups = tl.arange(0, LATENT // SCALE_TILE)
+        scale = tl.load(
+            scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
+            live[:, None],
+            0.0,
+        )
+        # Read each scale once and broadcast it in the vector buffer to its 128 values.
+        value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
+        latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
+        if value_output is not None:
+            latent = latent.to(output.dtype.element_ty)
+        output_live = in_bounds
+        dst_row = i
+        if output_slots is not None:
+            dst_row = tl.load(output_slots + i, live, -1)
+            output_live = live & (dst_row >= 0)
+        dst = dst_row[:, None] * (LATENT + ROPE)
+        tl.store(output + dst + lane[None, :], latent, output_live[:, None])
+        if value_output is not None:
+            tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
+        r = tl.arange(0, ROPE)
+        rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
+        if value_output is None:
+            rope = rope.to(tl.float32)
+        tl.store(output + dst + LATENT + r[None, :], rope, output_live[:, None])
 
 
 def copy_c8_rows_to_bf16(cache, block_table, block_size, positions, output_slots, output):

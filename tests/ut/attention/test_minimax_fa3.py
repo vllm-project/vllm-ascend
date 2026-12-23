@@ -146,7 +146,7 @@ def selection(monkeypatch, profiles):
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
-    path = ROOT / "vllm_ascend/platform.py"
+    path = ROOT / "vllm_ascend/attention/backend_selector.py"
     execute_nodes(
         path,
         {
@@ -157,14 +157,11 @@ def selection(monkeypatch, profiles):
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
             "_is_supported_flash_attn_draft",
+            "_select_attn_backend_cls",
         },
         namespace,
     )
-    cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUPlatform")
-    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_select_attn_backend_cls")
-    method.decorator_list = []
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
-    runtime.select = lambda: namespace["_select_attn_backend_cls"](None, runtime.selector)
+    runtime.select = lambda: namespace["_select_attn_backend_cls"](runtime.selector)
     runtime.profiles = profiles
     return runtime
 

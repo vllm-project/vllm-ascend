@@ -1,11 +1,16 @@
+import sys
+from importlib.util import find_spec as real_find_spec
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 from vllm.config import VllmConfig
 
 from tests.ut.base import TestBase
-from vllm_ascend.ascend_config import clear_ascend_config, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import AscendConfig, clear_ascend_config, init_ascend_config
 from vllm_ascend.compilation.graph_fusion_pass_manager import GraphFusionPassManager
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 class TestGraphFusionPassManagerConfig(TestBase):
@@ -48,6 +53,12 @@ class TestGraphFusionPassManagerConfig(TestBase):
         profile = MagicMock()
         profile.supports.side_effect = lambda capability: capability.name == "GRAPH_MM_REDUCE_SCATTER_FUSION"
         with (
+            # npugraph_ex (with torchair fallback) is a CANN-only dependency
+            # absent from CPU CI runners; base_pattern.py re-raises ImportError
+            # when both are missing. patch resolution below imports the MMRS
+            # pass module for real, so stub the dependency for the duration of
+            # this test (mirrors test_mm_reduce_scatter_fusion_pass.py).
+            patch.dict(sys.modules, {"npugraph_ex": MagicMock()}),
             patch(
                 "vllm_ascend.compilation.graph_fusion_pass_manager.get_current_hardware_profile",
                 return_value=profile,
@@ -72,41 +83,100 @@ class TestGraphFusionPassManagerConfig(TestBase):
         self.assertEqual(len(manager.passes), 1)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_mega_moe_keeps_gemm_comms_fusion_off(self, mock_platform):
-        # #25581: CANN MegaMoe owns the device AI CPU (KFC) communication
-        # resources for its own reduce-scatter. A MatmulReduceScatterV2 fused
-        # into the same graph fails HcclAllocComResourceByTiling (507018),
-        # so the GEMM+ReduceScatter fusion pass must not register while
-        # MegaMoe is active, even with sequence parallelism enabled.
-        vllm_config = VllmConfig()
-        vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
-        vllm_config.additional_config = {
-            "ascend_compilation_config": {
-                "fuse_norm_quant": "false",
-                "fuse_qknorm_rope": "false",
-                "fuse_muls_add": "false",
-            }
-        }
-        init_ascend_config(vllm_config)
+    def test_cann_megamoe_routing_gates_gemm_comms_pass(self, mock_platform):
+        # init_ascend_config() normalizes the mode and publishes the operator
+        # package flag; use_cann_megamoe() then applies the runtime routing
+        # (EP size, model, quant). MegaMoe owns the AI CPU (KFC) comm resources
+        # only when it actually runs, so only then is the GEMM+RS pass skipped.
+        profile = get_hardware_profile(AscendDeviceType.A3)
 
-        profile = MagicMock()
-        profile.supports.side_effect = lambda capability: capability.name == "GRAPH_MM_REDUCE_SCATTER_FUSION"
-        with (
-            patch(
-                "vllm_ascend.compilation.graph_fusion_pass_manager.get_current_hardware_profile",
-                return_value=profile,
-            ),
-            patch(
-                "vllm_ascend.compilation.graph_fusion_pass_manager.enable_sp",
-                return_value=True,
-            ),
-            # configure() imports is_mega_moe_supported from ascend_config at
-            # call time, so the patch targets the defining module; the fused
-            # MC2 check reads the live singleton's enable_fused_mc2 attribute.
-            patch.object(get_ascend_config(), "enable_fused_mc2", 1),
-            patch("vllm_ascend.ascend_config.is_mega_moe_supported", return_value=True),
+        def fake_find_spec(available):
+            def find_spec(name, *args):
+                if name == "cann_ops_transformer":
+                    return object() if available else None
+                return real_find_spec(name, *args)
+
+            return find_spec
+
+        for fused_mc2, package_available, ep_world_size, expected_passes in (
+            (0, True, 8, 1),
+            # mode 1 rolls back to dispatch-FFN-combine even with the package.
+            (1, True, 8, 1),
+            # modes 2/3 fall back when cann_ops_transformer is missing.
+            (2, False, 8, 1),
+            (3, False, 8, 1),
+            (2, True, 8, 0),
+            (3, True, 8, 0),
+            (2, True, 64, 0),
+            # MegaMoe rejects EP > 64 at runtime; keep the fusion there.
+            (2, True, 128, 1),
         ):
-            manager = GraphFusionPassManager()
-            manager.configure(vllm_config)
+            with self.subTest(
+                fused_mc2=fused_mc2,
+                package_available=package_available,
+                ep_world_size=ep_world_size,
+            ):
+                clear_ascend_config()
+                vllm_config = VllmConfig()
+                vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
+                vllm_config.model_config.hf_text_config = SimpleNamespace()
+                vllm_config.parallel_config.enable_expert_parallel = True
+                vllm_config.additional_config = {
+                    "enable_fused_mc2": fused_mc2,
+                    "ascend_compilation_config": {
+                        "fuse_norm_quant": "false",
+                        "fuse_qknorm_rope": "false",
+                        "fuse_muls_add": "false",
+                    },
+                }
+                with (
+                    # npugraph_ex (with torchair fallback) is a CANN-only dependency
+                    # absent from CPU CI runners; base_pattern.py re-raises ImportError
+                    # when both are missing. patch resolution below imports the MMRS
+                    # pass module for real, so stub the dependency for the duration of
+                    # this test (mirrors test_mm_reduce_scatter_fusion_pass.py).
+                    patch.dict(sys.modules, {"npugraph_ex": MagicMock()}),
+                    patch(
+                        "vllm_ascend.ascend_config.importlib.util.find_spec",
+                        side_effect=fake_find_spec(package_available),
+                    ),
+                    patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", None),
+                    patch.object(AscendConfig, "_is_megamoe_supported_by_config", return_value=True),
+                    patch(
+                        "vllm_ascend.ascend_config.get_current_hardware_profile",
+                        return_value=profile,
+                    ),
+                    patch(
+                        "vllm_ascend.ascend_forward_context.get_current_hardware_profile",
+                        return_value=profile,
+                    ),
+                    patch(
+                        "vllm_ascend.compilation.graph_fusion_pass_manager.get_current_hardware_profile",
+                        return_value=profile,
+                    ),
+                    patch(
+                        "vllm_ascend.compilation.graph_fusion_pass_manager.enable_sp",
+                        return_value=True,
+                    ),
+                    patch(
+                        "vllm_ascend.ascend_forward_context.is_moe_model",
+                        return_value=True,
+                    ),
+                    patch(
+                        "vllm_ascend.ascend_forward_context.get_ep_group",
+                        return_value=SimpleNamespace(world_size=ep_world_size),
+                    ),
+                    patch(
+                        "vllm_ascend.compilation.passes.mm_reduce_scatter_fusion_pass.get_tensor_model_parallel_world_size",
+                        return_value=2,
+                    ),
+                    patch(
+                        "vllm_ascend.compilation.passes.mm_reduce_scatter_fusion_pass.get_tp_group",
+                        return_value=MagicMock(unique_name="tp:0"),
+                    ),
+                ):
+                    init_ascend_config(vllm_config)
+                    manager = GraphFusionPassManager()
+                    manager.configure(vllm_config)
 
-        self.assertEqual(manager.passes, [])
+                self.assertEqual(len(manager.passes), expected_passes)

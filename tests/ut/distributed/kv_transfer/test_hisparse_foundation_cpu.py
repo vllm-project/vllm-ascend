@@ -9,6 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -90,12 +91,16 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     from vllm_ascend.attention.utils import PreprocessType
     from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
-    method = AscendW8A8MXFP8DynamicLinearMethod if mxfp8 else AscendW8A8DynamicLinearMethod
+    quant_method = (
+        AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        if mxfp8
+        else AscendW8A8DynamicLinearMethod.__new__(AscendW8A8DynamicLinearMethod)
+    )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.use_pcp = True
     impl.c8_cache_dtype = cache_dtype
-    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))
+    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=quant_method))
     impl.is_kv_consumer, impl.has_indexer = False, False
     impl.dcp_group = None
     impl.qk_rope_head_dim = 64
@@ -980,8 +985,11 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
 
 @pytest.mark.parametrize("field", ["scale_dim", "cache_sparse_li_c8", "cache_sparse_li_c4"])
 def test_unsupported_indexer_formats_are_rejected_before_pool_binding(indexer_spec, field):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
     spec = replace(indexer_spec, **{field: 1})
-    config = NS(kv_cache_groups=[NS(layer_names=["indexer"], kv_cache_spec=spec)])
+    config = NS(kv_cache_groups=[KVCacheGroup.from_layers({"indexer": FullAttentionManager.layer_config(spec)})])
     with pytest.raises(ValueError, match="C4|C8|scales"):
         AscendHiSparseBackend().validate_kv_cache_config(config)
 
@@ -1077,8 +1085,8 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         observed.append(logical.clone())
         return query
 
-    impl._try_c8_resident_prefill = resident_prefill
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    impl._try_c8_resident_prefill = resident_prefill  # type: ignore[method-assign]
+    impl._attention_physical = lambda query, *args, **kwargs: query  # type: ignore[method-assign]
     query = torch.zeros((rows, 1, 4))
     logical = torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4)
     logical[0, 0] = -1
@@ -1175,6 +1183,7 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
     )
     group = NS(
         shared_topk=shared,
+        stats_row_bytes=0,
         followers=[],
         copy_stream=stream,
         logical_topk_ready=None,
@@ -1184,25 +1193,31 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
     )
     workspace = hisparse_ops.ResolverWorkspace(1, k, k, torch.device("cpu"), overlap=True)
 
+    monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", Mock())
+    monkeypatch.setattr(hisparse_runtime, "HiSparseIndexGroup", lambda *args: group)
+    config = NS(
+        device_buffer_size=k,
+        max_union_rows=k,
+        top_k=k,
+        eager_host_mirror=False,
+    )
+    config.in_units = lambda unit: config
+
     def layer(index):
-        runtime = hisparse_runtime.HiSparseRuntime.__new__(hisparse_runtime.HiSparseRuntime)
-        runtime._reset_binding_state()
-        runtime.index_group = group
-        runtime.is_group_leader = index == 0
+        runtime = hisparse_runtime.HiSparseRuntime(
+            config, 1, C8_ROW_BYTES, torch.int8, "cpu", index_group=group if index else None
+        )
         runtime.hot = NS(
             cache=torch.zeros(1, k, C8_ROW_BYTES, dtype=torch.int8), block_size=k, attention_block_stride=k
         )
+        runtime.residency_hot = runtime.hot
         runtime._host_cache = torch.full((k, C8_ROW_BYTES), index * 10, dtype=torch.int8)
         runtime._host_cache[1] += 1
+        runtime.residency_host_cache = runtime.host_cache
         runtime.hot_block_table = page
-        runtime.max_union_rows = k
-        if vllm_version_is("0.35.0"):
-            runtime.region_stride = k
-        else:
-            runtime.hot_buffer_stride = k
-        runtime.cache_ops = hisparse_ops.HiSparseNPUOps(NS(), workspace, attention_capacity=k)
+        runtime.cache_ops = hisparse_ops.HiSparseNPUOps(cast(Any, NS()), workspace, attention_capacity=k)
         runtime.cache_ops.overlap_host_cache = runtime.host_cache.unsqueeze(1)
-        runtime.cache_ops.hisparse_gather_compact = gather
+        runtime.cache_ops.hisparse_gather_compact = gather  # type: ignore[method-assign]
         return runtime
 
     def gather(host, hot, src, dst, counts):
@@ -1218,8 +1233,8 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         counts.fill_(1)
 
     resolver.c8.side_effect = resolve
-    group.leader = layer(0)
-    group.followers = [layer(1), layer(2)]
+    for index in range(3):
+        layer(index)
     cache = hisparse_runtime.HiSparseCacheHandle(group.leader)
     cache.view, cache.block_table = group.leader.hot, page
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
@@ -1234,14 +1249,18 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
         assert resolver.c8.call_args.args[4] is table
         assert plan.shape == (1, k + 8) and plan[0, 0] == step
         assert stream.wait_stream.call_count == step + 1
-        first, second = group.followers
-        assert first._layer_ready_event is not second._layer_ready_event
-        for index, follower in enumerate(group.followers, 1):
+        events = [
+            follower._layer_ready_event if vllm_version_is("0.35.0") else follower._layer_ready_events[None]
+            for follower in group.followers
+        ]
+        assert len(events) == 2 and events[0] is not events[1]
+        for index, (follower, event) in enumerate(zip(group.followers, events, strict=True), 1):
             follower.wait_for_staged_swap()
-            assert follower._layer_ready_event.record.call_count == step + 1
-            compute.wait_event.assert_called_with(follower._layer_ready_event)
+            assert event.record.call_count == step + 1
+            compute.wait_event.assert_called_with(event)
             assert follower.hot.cache[0, 0, 0] == index * 10 + step
-            assert not follower._swap_staged
+            with pytest.raises(RuntimeError, match="not prefetched"):
+                follower.wait_for_staged_swap()
 
 
 def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
@@ -1274,13 +1293,16 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.use_pcp = False
-    impl._c8_length_workspace = lambda: None
+    impl._c8_length_workspace = lambda: None  # type: ignore[method-assign]
     impl.qk_rope_head_dim = impl.index_group_index = 0
     group = NS(followers=[NS()])
     leader = NS(is_group_leader=True, index_group=group, cache_ops=NS(overlap_host_cache=object()))
     group.leader = leader
     cache = hisparse_runtime.HiSparseCacheHandle(leader)
-    cache.prefetch_decode_group = True
+    if vllm_version_is("0.35.0"):
+        cache.prefetch_decode_group = True
+    else:
+        cache._forwards[None] = replace(cache.forward, prefetch_decode_group=True)
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     impl.ascend_hisparse_cache_handle = handle
     impl.hisparse_cache = cache

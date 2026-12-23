@@ -13,7 +13,7 @@
 Public host interfaces, including optional defaults and keyword-only controls:
 
 ```text
-try_gather_decode_engram_rows(hashes, weight_ptrs, vocab_ends, outputs)
+try_gather_decode_engram_rows(hashes, weight_ptrs, vocab_ends, outputs, *, scale_ptrs=None)
 gather_flash_engram_rows(hashes, weight_ptrs, scale_ptrs, head_start, head_end, vocab_start, vocab_end, *, width, chunk_rows, contiguous_bf16, out=None, int8_group=0)
 fused_lookup_norm(source, hashes, gamma, epsilon, output_dtype)
 apply_lookup_norm(rows, gamma, dtype, eps, *, inverse=None)
@@ -45,6 +45,8 @@ Read-only host mappings and their scale buffers must remain registered through a
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
 | --- | --- | --- |
 | `_read_batched_bf16_rows` | `HASH_STRIDE`, `HEAD_START`, `HEADS`, `WIDTH`, `COLS`, `CORES`, `ROWS` | `triton.jit` |
+| `_read_batched_int8_rows` | `HASH_ROW_STRIDE`, `HASH_HEAD_STRIDE`, `HEAD_START`, `HEADS`, `WIDTH`, `GROUP_SIZE`, `COLS`, `CORES`, `ROWS` | `triton.jit` |
+| `_decode_four_int8_rows` | `heads`, `width`, `cols`, `end0` through `end3`, `cores` | `triton.jit(do_not_specialize=['count', 'stride'])` |
 | `_decode_engram_rows_kernel` | `LAYER_STRIDE`, `HEADS`, `WIDTH`, `COLS`, `END0`, `END1`, `END2`, `END3`, `CORES`, `ROWS` | `triton.jit(do_not_specialize=['count'])` |
 | `_flash_engram_batched_bf16_kernel` | `HASH_STRIDE`, `HEAD_START`, `HEADS`, `WIDTH`, `COLS`, `CORES`, `ROWS` | `triton.jit` |
 | `_plan_mapped_row_reuse` | `HASH_STRIDE`, `HEAD_START`, `HEADS`, `HEAD_TILE`, `PLAN_ROWS`, `SEARCH_STEPS` | `triton.jit` |
@@ -55,6 +57,11 @@ Read-only host mappings and their scale buffers must remain registered through a
 | `_engram_host_uva_gather_dequant_kernel` | `CHUNK`, `WIDTH`, `GROUP`, `HEAD_START`, `LOCAL_HEADS`, `PAD_HEADS`, `QUANTIZED`, `ROW_FP8`, `CLAMP_IDS`, `BLOCK_WIDTH`, `MASK_SHARD` | `triton.jit` |
 | `_layer_norm_fwd_1pass_kernel_npu` | `BLOCK_M`, `BLOCK_N`, `HAS_BIAS`, `HAS_Z`, `NORM_BEFORE_GATE`, `IS_RMS_NORM`, `ACTIVATION`, `GROUPS`, `HAS_ROW_MASK`, `HAS_INVERSE`, `RSTD_MODE`, `RMS_WIDTH` | `triton.heuristics({'HAS_BIAS': lambda args: args['B'] is not None})`; `triton.heuristics({'HAS_Z': lambda args: args['Z'] is not None})`; `triton.heuristics({'HAS_ROW_MASK': lambda args: args['RowMask'] is not None})`; `triton.heuristics({'HAS_INVERSE': lambda args: args['Inverse'] is not None})`; `triton.jit(do_not_specialize=['stride_x_row', 'stride_y_row', 'stride_z_row', 'M', 'N', 'eps'])` |
 
+With four G16 INT8 tables, pass four FP32 scale pointer buffers via `scale_ptrs`.
+The decode grid is fixed at 32 programs per layer, as for BF16. INT8 programs
+visit four-row tiles in steps of 32. Both the row count and the hash layer stride
+are runtime arguments so contiguous and padded token buckets can share code.
+
 Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. Cold-compile and cache-restoration counts must be qualified separately from the numerical tests; static constexpr declarations are not observed variant counts.
 
 There is no new standalone warmup registration in this file. Use the same public wrapper during dummy/capture and runtime execution, preserving the selected branch, layout and persistent buffers. An eager allocation is not by itself evidence that arbitrary changed shapes or addresses are safe during replay.
@@ -62,7 +69,7 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. The retained numerical paths and output layouts are unchanged; review tests now cover their public contracts. Shared Engram implementations remain separate from the HY4-local extensions. The unused local native-MXFP8/E8M0 branch, row-offset argument and unchecked zero-width alternative have been removed. BF16, grouped INT8/FP32-scale and per-row FP8/BF16-scale modes remain; the unchanged shared native-MXFP8 implementation is tested only on A5.
+- **Differences**: The four-layer G16 INT8 path reads codes and scales in one launch and returns the same FP32 layout as the per-layer lookup. Shared Engram implementations remain separate from the HY4-local extensions. The unused local native-MXFP8/E8M0 branch, row-offset argument and unchecked zero-width alternative have been removed. BF16, grouped INT8/FP32-scale and per-row FP8/BF16-scale modes remain; the unchanged shared native-MXFP8 implementation is tested only on A5.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases

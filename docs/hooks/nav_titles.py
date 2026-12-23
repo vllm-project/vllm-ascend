@@ -142,6 +142,7 @@ TITLES = {
     "tutorials/models/GLM4.x.md": {"en": "GLM-4.x(4.5/4.6/4.7)", "zh": "GLM-4.x(4.5/4.6/4.7)"},
     "tutorials/models/GLM5.2.md": {"en": "GLM-5.2 & GLM-5.3", "zh": "GLM-5.2 & GLM-5.3"},
     "tutorials/models/GLM5.3-Flash.md": {"en": "GLM-5.3-Flash", "zh": "GLM-5.3-Flash"},
+    "tutorials/models/GLM5.4.md": {"en": "GLM-5.4 (Experimental)", "zh": "GLM-5.4 (实验性支持)"},
     "tutorials/models/GLM5.md": {"en": "GLM-5 & GLM-5.1", "zh": "GLM-5 & GLM-5.1"},
     "tutorials/models/Hunyuan-A13B-Instruct.md": {"en": "Hunyuan-A13B-Instruct", "zh": "Hunyuan-A13B-Instruct"},
     "tutorials/models/Hy3-preview.md": {"en": "Hy3-preview", "zh": "Hy3-preview"},
@@ -167,6 +168,10 @@ TITLES = {
         "zh": "MiniMax-M3.1-Flash",
     },
     "tutorials/models/Minitron-8B-Base.md": {"en": "Minitron-8B-Base", "zh": "Minitron-8B-Base"},
+    "tutorials/models/MuseGlimmer.md": {
+        "en": "Muse Glimmer 1.5 30B (Experimental)",
+        "zh": "Muse Glimmer 1.5 30B (Experimental)",
+    },
     "tutorials/models/Mixtral-8x7B-Instruct-v0.1.md": {
         "en": "Mixtral-8x7B-Instruct-v0.1",
         "zh": "Mixtral-8x7B-Instruct-v0.1",
@@ -279,6 +284,7 @@ TITLES = {
         "zh": "LMCache 部署",
     },
     "user_guide/feature_guide/lora.md": {"en": "LoRA", "zh": "LoRA"},
+    "user_guide/feature_guide/moe_expert_offload.md": {"en": "MoE Expert Offload", "zh": "MoE 专家卸载"},
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
@@ -359,7 +365,7 @@ def on_nav(nav, *, config, files, **kwargs):
 def on_page_markdown(markdown, page, **kwargs):
     """Override the page title for the active language (DOCS_LANG)."""
     lang = os.environ.get("DOCS_LANG", "en")
-    titles = TITLES.get(page.file.src_path)
+    titles = TITLES.get(page.file.src_uri)
     if titles and titles.get(lang):
         # ``title`` is a ``weak_property`` without a setter; assigning to
         # ``page.title`` shadows the descriptor with an instance attribute.

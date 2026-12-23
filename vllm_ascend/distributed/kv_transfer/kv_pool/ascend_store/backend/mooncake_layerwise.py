@@ -7,15 +7,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from copy import copy
 from typing import Any
 
 from vllm.config.utils import hash_config
-from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
 from vllm_ascend.utils import vllm_version_is
 
@@ -147,32 +148,23 @@ def validate_dcp_groups(kv_cache_config: Any) -> None:
     """Reject cache groups that cannot be sharded across DCP ranks."""
     if kv_cache_config is None:
         return None
-    groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
+    groups: Sequence[KVCacheGroup] = getattr(kv_cache_config, "kv_cache_groups", None) or ()
     if not groups:
         return None
     group_block_sizes: list[int] = []
     for group in groups:
-        spec = get_group_layout(group)
-        specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
-        for sub_spec in specs:
-            if isinstance(sub_spec, SlidingWindowSpec):
-                raise ValueError("Mooncake layerwise DCP does not support sliding-window cache groups.")
-            if isinstance(sub_spec, MambaSpec) and getattr(sub_spec, "mamba_cache_mode", None) == "align":
-                raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
-            if not getattr(sub_spec, "dcp_sharded", False):
-                raise ValueError(
-                    "Mooncake layerwise DCP requires every cache group to be DCP-sharded; "
-                    f"found {type(sub_spec).__name__}."
-                )
-        if not is_prefix_cacheable(spec):
-            continue
-        block_size_signature = group_block_size_signature(group)
-        if len(block_size_signature) != 1:
+        if issubclass(group.manager_cls, SlidingWindowManager):
+            raise ValueError("Mooncake layerwise DCP does not support sliding-window cache groups.")
+        if is_mamba_prefix_caching_group(group):
+            raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
+        if not group.dcp_sharded:
             raise ValueError(
-                "Mooncake layerwise DCP requires one block size per cache group; "
-                f"got {block_size_signature} for layers {list(group.layer_names)}."
+                "Mooncake layerwise DCP requires every cache group to be DCP-sharded; "
+                f"found {group.manager_cls.__name__}."
             )
-        group_block_sizes.append(block_size_signature[0])
+        if not group.prefix_cacheable:
+            continue
+        group_block_sizes.append(int(group.block_size))
     if not group_block_sizes:
         return None
     smallest_block_size = min(group_block_sizes)
@@ -183,33 +175,17 @@ def validate_dcp_groups(kv_cache_config: Any) -> None:
         )
 
 
-def group_block_size_signature(group) -> tuple[int, ...]:
-    """Per-group page sizes, independent of how the spec is packaged.
-
-    The scheduler and a worker can hold the *same* group in two different
-    shapes: one merged spec versus a ``UniformTypeKVCacheSpecs`` mapping every
-    layer name to its own spec. Both describe the same pages, so reduce either
-    shape to the set of block sizes it contains rather than reading a single
-    representative (which depends on dict order).
-    """
-    # The native group retains its block size even on stages without layers.
-    if isinstance(group, KVCacheGroup) and not group.kv_cache_specs:
-        return (group.block_size,)
-    spec = get_group_layout(group)
-    specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
-    return tuple(sorted({int(sub.block_size) for sub in specs}))
+def group_block_size_signature(group: KVCacheGroup) -> tuple[int, ...]:
+    """Per-group page size signature, independent of per-layer spec details."""
+    return (int(group.block_size),)
 
 
 def hybrid_layout_id(kv_cache_config, tp_size: int = 1, *, namespace: str = "") -> str:
     """Namespace every pool key, and must agree across processes.
 
-    Only representation-independent fields participate. Hashing the spec
-    objects does *not* work: the scheduler holds one merged spec per group
-    while a worker holds the per-layer ``UniformTypeKVCacheSpecs`` for the same
-    group, so ``asdict`` yields different JSON on each side. That produced two
-    disjoint key spaces — writes landed under one prefix and the hit check
-    queried another, so the pool never reported a hit, silently and with no
-    error anywhere.
+    Only representation-independent fields participate so scheduler and worker
+    processes always derive the same key space even when per-stage layer
+    membership differs under PP.
 
     Without PP, layer membership, group order and page sizes are identical in
     both representations. With PP, membership is stage-local: use the shared

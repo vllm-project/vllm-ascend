@@ -194,6 +194,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     export TASK_QUEUE_ENABLE=1
 
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -238,6 +240,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--additional-config` enables Ascend-native CPU binding with `enable_cpu_binding`. Its `ascend_compilation_config` enables npugraph_ex and static kernel generation; `enable_super_kernel:false` keeps Super Kernel disabled instead of inheriting the static kernel setting.
     - `--enable-prefix-caching` enables reuse of cached KV blocks for requests with shared prefixes. Monitor KV cache usage for long-context workloads.
     - For the C8 weight version, `--kv-cache-dtype mxfp8` selects MXFP8 KV cache storage.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 
 === "A2 Series"
 
@@ -266,6 +269,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -303,6 +308,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--enable-prefix-caching` enables prefix caching. For long-context serving, monitor memory usage because prefix caching can increase KV cache pressure.
     - `--quantization ascend` enables Ascend quantization for the W8A8 model used in this example.
     - `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'` enables the hybrid full and piecewise ACLGraph mode.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 === "A3 Series"
 
     ```shell
@@ -330,6 +336,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 0.0.0.0 \
       --port 8000 \
       --distributed-executor-backend mp \
@@ -367,6 +375,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--enable-prefix-caching` enables prefix caching. For long-context serving, monitor memory usage because prefix caching can increase KV cache pressure.
     - `--quantization ascend` enables Ascend quantization for the W8A8 model used in this example.
     - `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'` enables the hybrid full and piecewise ACLGraph mode.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 
 === "Atlas 300I Duo"
 
@@ -376,6 +385,8 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host 127.0.0.1 \
       --port 8080 \
       --distributed-executor-backend mp \
@@ -402,6 +413,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     - `--no-enable-prefix-caching` is the default recommendation for this Atlas 300I Duo example to reduce memory pressure.
     - `--quantization ascend` enables Ascend quantization for the W8A8 model. Remove this option when deploying the BF16 model.
     - To enable MTP speculative decoding, use `--speculative-config '{"method": "mtp", "num_speculative_tokens": 1}'`. We recommend setting `num_speculative_tokens` to 1. If your usage scenario involves fewer than two concurrent requests, it is recommended to enable MTP. Otherwise, it is recommended not to enable MTP.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_xml` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 
 Common Issues Tip: If the service fails to start, HBM is insufficient, or requests are not scheduled as expected, refer to [Public FAQs](../../faqs.md) first, and then check the model-specific FAQ in [Section 10](#10-faq).
 
@@ -452,6 +464,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
 
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -482,6 +496,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port 30060 \
       --distributed-executor-backend mp \
@@ -549,6 +565,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
 
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -579,6 +597,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port 30050 \
       --distributed-executor-backend mp \
@@ -1031,6 +1051,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1061,6 +1083,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     )
 
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \
@@ -1108,6 +1132,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1138,6 +1164,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
     )
 
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \
@@ -1339,16 +1367,16 @@ export PYTHONHASHSEED=0
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 1GB
+    ock.mmc.local_service.dram.size = 128GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
+    This example allocates `128GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
 
     ##### Update the P and D launchers
 
-    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Remove `--use-replayssm` from both scripts before replacing `--kv-transfer-config` with `MultiConnector`. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. Keep `VLLM_SERVER_DEV_MODE=1` and `VLLM_USE_FASTOKENS=1` in both scripts. Remove `--use-replayssm` from both scripts before replacing `--kv-transfer-config` with `MultiConnector`. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
 
     ```bash
     source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
@@ -1615,7 +1643,8 @@ export PYTHONHASHSEED=0
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
-    export VLLM_USE_FASTOKENS=0
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1687,6 +1716,8 @@ export PYTHONHASHSEED=0
 
     # Start the Prefill server.
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \
@@ -1732,7 +1763,8 @@ export PYTHONHASHSEED=0
     esac
 
     unset http_proxy https_proxy ftp_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY all_proxy
-    export VLLM_USE_FASTOKENS=0
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
     export no_proxy="$local_ip,localhost,127.0.0.1"
     export NO_PROXY="$no_proxy"
     export VLLM_USE_MODELSCOPE=True
@@ -1804,6 +1836,8 @@ export PYTHONHASHSEED=0
 
     # Start the Decode server.
     vllm serve "$model" \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
       --host "$local_ip" \
       --port "$http_port" \
       --served-model-name qwen3.6-35b \

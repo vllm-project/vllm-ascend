@@ -94,6 +94,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
+    apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
@@ -104,6 +105,7 @@ from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -416,6 +418,10 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
+        if not vllm_version_is("0.35.0"):
+            aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+            if aux_connector is not None:
+                aux_connector.flush()
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
@@ -821,7 +827,10 @@ class NPUWorker(GPUWorker):
         plan = self._kvpp_cache_allocation_plan
         if plan is None:
             return available_bytes
-        num_blocks = plan.get_num_blocks(available_bytes)
+        physical_budget = available_bytes
+        if self.vllm_config.kv_transfer_config is not None:
+            physical_budget = max(0, physical_budget - KV_CACHE_BUFFER_ALIGNMENT)
+        num_blocks = plan.get_num_blocks(physical_budget)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
 
     @torch.inference_mode()
@@ -1556,6 +1565,17 @@ class NPUWorker(GPUWorker):
                 reuse_layout.kv_cache_tensors[0].size,
                 reuse_layout.independent_layers,
             )
+        kvpp_plan = self._kvpp_cache_allocation_plan
+        if kvpp_plan is not None:
+            if reuse_layout is not None:
+                raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")
+            kv_cache_config = apply_kvpp_kv_cache_plan(kv_cache_config, kvpp_plan)
+            if kv_cache_config.kv_cache_tensors:
+                logger.info(
+                    "KVPP uses one %d-byte device backing on kvpp_rank=%d.",
+                    kv_cache_config.kv_cache_tensors[0].size,
+                    kvpp_plan.kvpp_rank,
+                )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
         with self._maybe_get_memory_pool_context(tag="runtime"):

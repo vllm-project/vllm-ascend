@@ -37,7 +37,7 @@ name: PR CI
 #            immediate main2main fan-out)
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
 #     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
-#     ├─> select-tests           (all modes; includes precision-test@v1.1.5 canary in basic)
+#     ├─> select-tests           (all modes; precision-test@v1.1.7 recommends tests)
 #     │     ├─> unit-test
 #     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
@@ -88,7 +88,7 @@ permissions:
 jobs:
   prepare:
     name: Prepare CI context
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 10
     # Only prepare (which never executes PR code on repository_dispatch) gets
     # checks: write to reset the ci-gate Check Run to in_progress; all test
@@ -150,6 +150,7 @@ jobs:
           PAYLOAD_PR: ${{ github.event.client_payload.pull_request.number }}
           PAYLOAD_COMMENT: ${{ github.event.client_payload.github.payload.comment.id }}
           PAYLOAD_ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          CI_IMAGE_REGISTRY: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}
         run: python3 .github/workflows/scripts/pr_ci_prepare.py resolve
 
       - name: Post unauthorized comment
@@ -249,6 +250,7 @@ jobs:
           BASE_REF: ${{ steps.resolve.outputs.base_ref }}
           HAS_MAIN2MAIN: ${{ steps.resolve.outputs.mode == 'main2main' }}
           PR_TITLE: ${{ steps.resolve.outputs.pr_title }}
+          CI_IMAGE_REGISTRY: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}
         run: python3 .github/workflows/scripts/pr_ci_prepare.py context
 
   pre-commit:
@@ -265,7 +267,7 @@ jobs:
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
-    runs-on: linux-amd64-cpu-8-hk
+    runs-on: linux-cpu-8
     container:
       image: ${{ needs.prepare.outputs.lint_image }}
     steps:
@@ -385,8 +387,8 @@ jobs:
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
-    runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 15
+    runs-on: linux-cpu-2
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -397,12 +399,17 @@ jobs:
           ref: ${{ needs.prepare.outputs.head_sha }}
           persist-credentials: false
 
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           tools: linked
+          ram: 3072
+          threads: 2
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@v4
@@ -410,6 +417,9 @@ jobs:
           category: "/language:${{ matrix.language }}"
           output: sarif-results
           upload: never
+          upload-database: false
+          ram: 3072
+          threads: 2
 
       - name: Checkout gate script from the base commit
         uses: actions/checkout@v7
@@ -459,9 +469,9 @@ jobs:
           needs.prepare.outputs.mode == 'main2main'
         )
       }}
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
       test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.scope-smoke.outputs.test_groups || steps.noop.outputs.test_groups }}
@@ -555,15 +565,17 @@ jobs:
 
       - name: Recommend tests for current PR
         id: recommend
+        # Reuses the already-downloaded test_case_map.json and covstub.
+        # The plugin writes recommended_pytest_paths.txt for the later
+        # extra-test merge and selection steps.
         if: ${{ needs.prepare.outputs.mode != 'main2main' && !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
-        run: |
-          set -euo pipefail
-          PR_SPEC="${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}"
-          echo "Selecting tests for PR: ${PR_SPEC}"
-          python3 .github/workflows/scripts/test_selector.py \
-            --github-pr "${PR_SPEC}" \
-            --source-dir ./vllm-ascend/covstub \
-            --map-file test_case_map.json
+        uses: lb-actions/precision-test@v1.1.7
+        with:
+          repo-root: ${{ github.workspace }}
+          repo: vllm_ascend
+          github-pr: ${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}
+          source-dir: ./vllm-ascend/covstub
+          map-file: test_case_map.json
 
       - name: Merge extra tests from YAML
         if: ${{ needs.prepare.outputs.mode != 'main2main' && needs.prepare.outputs.src == 'true' }}
@@ -682,21 +694,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("target_ids=" + json.dumps(target_ids, separators=(",", ":")), file=output)
           PY
-
-      - name: Recommend tests with precision-test plug (basic canary)
-        # Reuses the already-downloaded test_case_map.json and covstub; v1.1.5
-        # fixes the ::add-mask:: bug so no separate isolation job is needed.
-        if: >-
-          ${{ needs.prepare.outputs.mode == 'basic' &&
-              !(needs.prepare.outputs.ci_pipeline_logic == 'true' && needs.prepare.outputs.src != 'true') }}
-        continue-on-error: true
-        uses: lb-actions/precision-test@v1.1.5
-        with:
-          operator-repo-root: ${{ github.workspace }}
-          repo: vllm_ascend
-          github-pr: ${{ github.repository }}#${{ needs.prepare.outputs.pr_number }}
-          source-dir: ./vllm-ascend/covstub
-          map-file: test_case_map.json
 
   unit-test:
     name: unit-test (vllm@${{ matrix.vllm }})
@@ -829,7 +826,7 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 15
     steps:
       - name: Compute suite verdict

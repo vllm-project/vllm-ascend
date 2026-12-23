@@ -58,9 +58,9 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.plan.outputs.has_tests }}
       targets: ${{ steps.plan.outputs.targets }}
@@ -100,7 +100,7 @@ jobs:
           workspace = os.environ["GITHUB_WORKSPACE"]
           release_branch = re.compile(r"^releases/v[0-9][0-9A-Za-z._-]*$")
           commit_re = re.compile(r"^[0-9a-f]{7,40}$")
-          tag_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$")
+          tag_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$")
 
           spec = importlib.util.spec_from_file_location(
               "resolve_latest_release_branch",
