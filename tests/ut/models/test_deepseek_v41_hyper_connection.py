@@ -491,18 +491,42 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj
 
 
 @pytest.mark.parametrize(
+    ("connector", "role", "child_role", "enabled"),
+    [
+        (None, None, None, True),
+        ("MooncakeConnectorV2", "kv_producer", None, False),
+        ("MooncakeConnectorV2", "kv_consumer", None, False),
+        ("AscendStoreConnector", "kv_both", None, True),
+        ("MultiConnector", "kv_both", "kv_producer", False),
+        ("MultiConnector", "kv_both", "kv_consumer", False),
+        ("MultiConnector", "kv_both", "kv_both", True),
+        ("DecodeBenchConnector", "kv_both", None, False),
+    ],
+)
+@pytest.mark.parametrize("draft", [False, True])
+def test_v41_mhc_deployment(monkeypatch, connector, role, child_role, enabled, draft):
+    transfer = None
+    if connector:
+        transfer = SimpleNamespace(
+            kv_connector=connector,
+            kv_role=role,
+            kv_connector_extra_config={"connectors": [{"kv_role": child_role}]},
+        )
+    runtime = SimpleNamespace(kv_transfer_config=transfer)
+    layer = SimpleNamespace(_supports_draft_hc_post_pre_norm=True)
+    config = SimpleNamespace(hc_mult=4, hidden_size=5120, hc_sinkhorn_iters=1)
+    resolve = MagicMock()
+    monkeypatch.setattr(BaseDeviceAdaptor, "get_hc_post_pre_norm_op", resolve)
+    BaseDeviceAdaptor.init_dsv41_mhc(layer, config, runtime, draft)
+    assert resolve.call_count == int(enabled)
+    assert layer.hc_post_pre_norm_op is (resolve.return_value if enabled else None)
+
+
+@pytest.mark.parametrize(
     ("hc_mult", "hidden_size", "sinkhorn_iters", "enabled"),
     [(4, 5120, 1, True), (2, 5120, 1, False), (4, 4096, 1, False), (4, 5120, 0, False)],
 )
-@pytest.mark.parametrize("fusion_enabled", [None, False, True])
-def test_v41_hc_post_pre_norm_requires_supported_checkpoint(
-    monkeypatch, hc_mult, hidden_size, sinkhorn_iters, enabled, fusion_enabled
-):
-    from vllm_ascend.ascend_config import AscendConfig
-
-    options = {} if fusion_enabled is None else {"mega_mHC_A2A3": fusion_enabled}
-    ascend_config = AscendConfig(**options)
-    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: ascend_config)
+def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult, hidden_size, sinkhorn_iters, enabled):
     config = SimpleNamespace(
         hc_mult=hc_mult,
         hidden_size=hidden_size,
@@ -527,9 +551,8 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(
 
     layer = DeepseekV41DecoderLayer(runtime, "model.layers.0", config=config)
 
-    should_resolve = enabled and fusion_enabled is True
-    assert layer.hc_post_pre_norm_op is (op if should_resolve else None)
-    assert resolve.call_count == int(should_resolve)
+    assert layer.hc_post_pre_norm_op is (op if enabled else None)
+    assert resolve.call_count == int(enabled)
 
 
 @pytest.mark.parametrize("use_sequence_parallel", [False, True])
