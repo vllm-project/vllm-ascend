@@ -27,6 +27,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.linearnorm.fused_pre_fc_norms import fused_pre_fc_norms_split
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
@@ -195,15 +196,23 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             if inputs_embeds is None:
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+            # Both pre-FC Gemma RMSNorms in one launch; the hidden norm is
+            # independent of fc_embedding, so it can be hoisted above it.
+            num_tokens = hidden_states.shape[0]
+            inputs_embeds, hidden_states = fused_pre_fc_norms_split(
+                inputs_embeds,
+                hidden_states.view(num_tokens, hc_count * hidden_size),
+                self.pre_fc_norm_embedding.weight,
+                self.pre_fc_norm_hidden.weight,
+                self.pre_fc_norm_embedding.variance_epsilon,
+            )
             inputs_embeds = self.fc_embedding(inputs_embeds)
 
-            num_tokens = hidden_states.shape[0]
-            hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-            hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(num_tokens, hc_count, hidden_size)
-            hidden_states = self.fc_hidden(hidden_states.reshape(-1, hidden_size)).view(
-                num_tokens, hc_count, hidden_size
-            )
+            # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
+            # the main model truly emits the pre-final-mixer multi stream
+            # on the first step; subsequent steps reuse the prior draft
+            # step's multi stream).
+            hidden_states = self.fc_hidden(hidden_states.view(-1, hidden_size)).view(num_tokens, hc_count, hidden_size)
             hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states
             hidden_states = hidden_states.flatten(-2)
         else:
