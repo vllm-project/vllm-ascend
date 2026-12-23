@@ -5872,6 +5872,24 @@ def test_filter_pool_existing_keys_prefers_exists_for_save(review_layerwise_work
 
     assert worker._filter_pool_existing_keys(["a", "b"]) == []
 
+    worker.m_store = SimpleNamespace(
+        requires_exists_before_put=True,
+        exists=lambda keys: [0] * len(keys),
+        exists_for_save=lambda keys: [1] * len(keys),
+    )
+
+    assert worker._filter_pool_existing_keys(["a", "b"]) == []
+
+
+def test_probe_pool_missing_keys_handles_mixed_failed_codes(review_layerwise_worker):
+    worker = review_layerwise_worker
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.require_aligned_batch_results",
+        return_value=[0, None, -900],
+    ):
+        missing = worker._probe_pool_missing_keys(["a", "b", "c"], lambda keys: [0, None, -900], "Pool", fail_open=False)
+        assert missing == []
+
 
 @pytest.mark.parametrize(
     "path,saved_tokens,pool_tokens,store_skip_tokens",

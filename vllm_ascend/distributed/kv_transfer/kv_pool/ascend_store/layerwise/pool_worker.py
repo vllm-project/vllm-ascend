@@ -1000,7 +1000,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 error_context,
                 len(failed),
                 len(keys),
-                sorted(set(failed)),
+                sorted({str(code) for code in failed}),
             )
             return []
         return [key for key, state in zip(keys, results, strict=True) if state == 0]
@@ -1024,9 +1024,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not getattr(self.m_store, "requires_exists_before_put", True):
             return keys
         store = self.m_store
-        if callable(getattr(type(store), "exists_for_save", None)):
-            exists = store.exists_for_save
-        else:
+        exists = getattr(store, "exists_for_save", None)
+        if not callable(exists):
             exists = getattr(store, "exists", None)
             if not callable(exists):
                 exists = getattr(store, "batch_is_exist", None)
