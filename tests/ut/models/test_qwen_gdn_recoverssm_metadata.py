@@ -51,7 +51,7 @@ def test_ones_buffer_covers_scheduler_and_graph_capacity(monkeypatch, max_num_se
         builder.spec_state_indices_tensor = torch.empty((graph_rows, 5), dtype=torch.int32, device=device)
 
     monkeypatch.setattr(AscendGDNAttentionMetadataBuilder, "__init__", init_parent)
-    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs))
+    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs), speculative_config=None)
     builder = AscendGDNRecoverSSMMetadataBuilder(SimpleNamespace(), [], config, torch.device("cpu"))
 
     torch.testing.assert_close(builder._ones[:max_num_seqs], torch.ones(max_num_seqs, dtype=torch.int32))
@@ -121,6 +121,37 @@ def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
     assert result.recoverssm_commit is not None
     assert result.recoverssm_commit.request_indices is None
     assert result.pcp_context is common.pcp_context
+
+    # A second cache group has the same request layout and different state pages.
+    from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
+
+    follower = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
+    follower._checkpoint_indices = torch.zeros(3, dtype=torch.int32)
+    follower.spec_query_start_loc = torch.full((4,), -1, dtype=torch.int32)
+    follower.mamba_aligned_state_indices = torch.tensor([[31], [41]], dtype=torch.int32)
+    context = object()
+    monkeypatch.setattr(follower, "_get_context", Mock(return_value=context))
+    table = torch.tensor([[31], [41]], dtype=torch.int32)
+    writes = []
+    reused = follower.reuse_recover_decode(result, table, writes)
+    GDNGraphStateUpdater().apply(writes)
+    offsets = follower.spec_query_start_loc[:3]
+    assert offsets.tolist() == [0, 1, 2]
+    for actual in (
+        reused.spec_query_start_loc,
+        reused.recoverssm_commit.query_start_loc,
+        reused.spec_decode_metadata.spec_causal_conv1d.query_start_loc,
+    ):
+        assert actual.data_ptr() == offsets.data_ptr()
+    # An independently built step can change the leader's offsets while the
+    # follower graph continues to read its captured input.
+    result.spec_query_start_loc.fill_(0)
+    assert offsets.tolist() == [0, 1, 2]
+    assert reused.recoverssm_context is context
+    assert reused.recoverssm_commit.block_table is table
+    assert reused.recoverssm_commit.state_indices.tolist() == [[31], [41]]
+    assert reused.spec_decode_metadata.spec_causal_conv1d.cache_indices.tolist() == [31, 41]
+    assert result.spec_decode_metadata.spec_causal_conv1d.cache_indices.tolist() == [10, 20]
 
 
 def test_commit_uses_gdn_context_and_returns_align_postprocess_metadata():

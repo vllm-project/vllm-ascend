@@ -433,7 +433,23 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        stream = getattr(getattr(self, "speculator", None), "target_commit_stream", None)
+        self._active_target_commit_stream = (
+            stream
+            if stream is not None
+            and state is not None
+            and state.input_batch.num_reqs > 0
+            and state.input_batch.num_draft_tokens == state.input_batch.num_reqs * self.num_speculative_steps
+            and getattr(self.model_state, "recoverssm", None) is not None
+            else None
+        )
+        try:
+            output = super().sample_tokens(grammar_output)
+        finally:
+            if self._active_target_commit_stream is not None:
+                torch.npu.current_stream().wait_stream(self._active_target_commit_stream)
+                self._active_target_commit_stream = None
+                self._target_commit_inputs = None
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1904,6 +1920,12 @@ def early_num_computed_tokens_copy(model_runner):
         if issue_copy:
             model_runner._copy_num_computed_tokens_to_cpu()
             issue_copy = False
+        stream = getattr(model_runner, "_active_target_commit_stream", None)
+        if stream is not None:
+            stream.wait_stream(torch.npu.current_stream())
+            model_runner._target_commit_inputs = (args, kwargs)
+            with torch.npu.stream(stream):
+                return orig_postprocess_state(*args, **kwargs)
         return orig_postprocess_state(*args, **kwargs)
 
     try:

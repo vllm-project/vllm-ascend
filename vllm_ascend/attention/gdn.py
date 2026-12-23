@@ -802,8 +802,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
 
-        # Select the input layout before splitting QKV. The original Triton
-        # path keeps contiguous heads and a separate output buffer.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
@@ -998,6 +996,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
+        # Both Verify kernels accept packed token rows with dense heads.
+        # Use the measured seven-draft fast path only for pure verification.
+        packed_verify = use_tilelang or (use_recoverssm and self.num_spec == 7 and mixed_qkv_non_spec is None)
         if mixed_qkv_spec is not None:
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
@@ -1005,7 +1006,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang,
+                allow_strided=fuse_recurrent or packed_verify,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1092,7 +1093,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 assert b_spec is not None
                 assert value_spec is not None
                 # With gated normalization, the final buffer must not alias its input.
-                if use_tilelang and not is_mixed_batch and z is None:
+                if packed_verify and not is_mixed_batch and z is None:
                     verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
                 core_attn_out_spec = gdn_recoverssm_verify(
                     self.A_log,

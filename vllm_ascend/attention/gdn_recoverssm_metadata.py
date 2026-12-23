@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN backend for the shared RecoverSSM metadata lifecycle."""
 
-from dataclasses import dataclass, field, fields
+from copy import copy
+from dataclasses import dataclass, field, fields, replace
 
 import torch
 from vllm.config import VllmConfig
@@ -109,6 +110,60 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+        self._uniform_layout = None
+
+        spec = vllm_config.speculative_config
+        self.share_recover_decode = (
+            spec is not None
+            and spec.method == "dflash"
+            and not spec.enable_adaptive_verification
+            and self.use_full_cuda_graph
+            and self.use_spec_decode
+            and not self._ascend_gdn_checkpoints
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and get_mamba_cache_mode(vllm_config.cache_config) == "align"
+            and self._num_mamba_speculative_blocks == 0
+        )
+        if self.share_recover_decode:
+            from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
+
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
+            self.graph_state_updater = GDNGraphStateUpdater()
+
+    def reuse_recover_decode(self, leader, block_table, writes):
+        """Share request layout but bind the follower's checkpoint, convolution and commit state."""
+        self._uniform_layout = None
+        commit = leader.recoverssm_commit
+        assert commit is not None and commit.request_indices is None
+        rows = leader.spec_state_indices_tensor.size(0)
+        dest = self._checkpoint_indices.view(-1, 1)
+        source = self.mamba_aligned_state_indices
+        assert source is not None and source.size(1) == 1
+        writes.append((source, dest, leader.num_spec_decodes, rows, self._SPEC_GRAPH_PAD_SLOT_ID, None))
+        states = dest[:rows]
+        # A graph may capture this group on a shared build and replay it after
+        # an independent build, or vice versa. Both paths must publish query
+        # offsets at the same group-owned address.
+        offsets = self.spec_query_start_loc[: leader.spec_query_start_loc.numel()]
+        offsets.copy_(leader.spec_query_start_loc)
+        result = copy(leader)
+        result.spec_query_start_loc = offsets
+        result.spec_state_indices_tensor = states
+        result.recoverssm_context = self._get_context()
+        result.recoverssm_commit = replace(
+            commit, state_indices=states, query_start_loc=offsets, block_table=block_table
+        )
+        spec = getattr(leader, "spec_decode_metadata", None)
+        if spec is not None:
+            conv = spec.spec_causal_conv1d
+            conv_rows = conv.query_start_loc.size(0) - 1
+            result.spec_decode_metadata = replace(
+                spec,
+                spec_causal_conv1d=replace(
+                    conv, query_start_loc=offsets[: conv_rows + 1], cache_indices=states[:conv_rows, 0]
+                ),
+            )
+        return result
 
     def build(
         self,
@@ -118,7 +173,35 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        uniform_recover_decode: bool = False,
     ) -> AscendGDNRecoverSSMMetadata:
+        previous = self._uniform_layout if uniform_recover_decode else None
+        self._uniform_layout = None
+        rows_live = common_attn_metadata.num_reqs
+        uniform = (
+            uniform_recover_decode
+            and self.share_recover_decode
+            and not self._capturing
+            and num_accepted_tokens is not None
+            and common_attn_metadata.num_actual_tokens == rows_live * (self.num_spec + 1)
+            and self.mamba_aligned_state_indices is not None
+            and self._can_pad_spec_decode(rows_live, common_attn_metadata.num_actual_tokens)
+        )
+        if uniform and previous is not None and previous.num_spec_decodes == rows_live:
+            # Consecutive full-width batches have identical query offsets, masks and
+            # token indices. Only the state pages, accepted counts and lengths vary.
+            state_rows = self.mamba_aligned_state_indices[:rows_live]
+            self._checkpoint_indices[:rows_live].copy_(state_rows[:, 0])
+            self.num_accepted_tokens[:rows_live].copy_(num_accepted_tokens)
+            result = copy(previous)
+            result.gdn_seq_lens = common_attn_metadata.seq_lens
+            result.recoverssm_commit = replace(
+                previous.recoverssm_commit,
+                block_table=common_attn_metadata.block_table_tensor,
+                num_computed_tokens=common_attn_metadata.seq_lens - (self.num_spec + 1),
+            )
+            self._uniform_layout = result
+            return result
         m, num_decode_draft_tokens_cpu = self._normalize_graph_padding(
             common_attn_metadata,
             num_actual_reqs,
@@ -189,6 +272,16 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             recoverssm_context=(self._get_context() if commit is not None else None),
         )
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
+        if (
+            uniform and result_meta.num_spec_decodes == rows_live
+            and result_meta.recoverssm_commit is not None
+            and result_meta.recoverssm_commit.request_indices is None
+            and result_meta.recoverssm_commit.block_table is not None
+            and result_meta.spec_state_indices_tensor.data_ptr() == self._checkpoint_indices.data_ptr()
+            and result_meta.spec_query_start_loc.data_ptr() == self.spec_query_start_loc.data_ptr()
+            and result_meta.spec_token_indx.data_ptr() == self.spec_token_indx.data_ptr()
+        ):
+            self._uniform_layout = result_meta
         return result_meta
 
     @staticmethod
