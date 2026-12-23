@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side handler for Ascend PreemptOffloadConnector."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     MambaSpec,
@@ -28,12 +31,62 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
+# Direction codes shared with csrc/torch_binding.cpp::swap_blocks_batch.
+DIRECTION_H2D = 0
+DIRECTION_D2H = 1
+
+
 @dataclass(frozen=True)
 class MambaConvCacheBinding:
     """One physical Conv-state tensor requiring resume-time correction."""
 
     state_shape: tuple[int, int]
     state_dtype: torch.dtype
+
+
+@dataclass(frozen=True)
+class _BatchCopyCacheMeta:
+    """Precomputed byte-addressing layout for batched NPU DMA transfers."""
+
+    gpu_base_ptr: int
+    cpu_base_ptr: int
+    gpu_row_stride_bytes: int
+    cpu_row_stride_bytes: int
+    row_bytes: int
+    block_size_scale: int
+    # True when every kernel row inside a logical block is contiguous on both
+    # NPU and CPU, allowing logical-block and adjacent-run coalescing. False for
+    # strided per-component views (e.g. packed [K|V] pages) that must be copied
+    # per kernel row to avoid clobbering interleaved sibling components.
+    rows_contiguous: bool
+
+
+def _new_descriptor_buffers(
+    num_copy_ops: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    pin_memory = is_pin_memory_available()
+    return (
+        torch.empty(num_copy_ops, dtype=torch.int64, pin_memory=pin_memory),
+        torch.empty(num_copy_ops, dtype=torch.int64, pin_memory=pin_memory),
+        torch.empty(num_copy_ops, dtype=torch.int64, pin_memory=pin_memory),
+    )
+
+
+def _coalesce_block_runs(
+    src_block_ids: np.ndarray,
+    dst_block_ids: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Merge consecutive (src_id, dst_id) pairs that advance together by 1."""
+    if src_block_ids.size <= 1:
+        return src_block_ids, dst_block_ids, np.ones(src_block_ids.size, dtype=np.int64)
+    breaks = np.flatnonzero((np.diff(src_block_ids) != 1) | (np.diff(dst_block_ids) != 1)) + 1
+    starts = np.empty(breaks.size + 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = breaks
+    ends = np.empty(breaks.size + 1, dtype=np.int64)
+    ends[:-1] = breaks
+    ends[-1] = src_block_ids.size
+    return src_block_ids[starts], dst_block_ids[starts], ends - starts
 
 
 class PreemptOffloadWorker:
@@ -68,6 +121,10 @@ class PreemptOffloadWorker:
 
         self._load_events: list[tuple[int, torch.npu.Event]] = []
         self._load_hwm: int = -1
+        self._batch_copy_metas: list[_BatchCopyCacheMeta] | None = None
+        self._fallback_copy_caches: list[str] = []
+        self._descriptor_buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._in_flight_descriptor_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
         self._connector_metadata: PreemptOffloadMetadata | None = None
         self._pending_load_event_indices: set[int] = set()
@@ -219,6 +276,7 @@ class PreemptOffloadWorker:
 
         self.load_stream = torch.npu.Stream()
         self.store_stream = torch.npu.Stream()
+        self._init_batch_copy_metadata()
 
         logger.info(
             "PreemptOffloadWorker scaffold registered %d unique KV tensors "
@@ -304,11 +362,186 @@ class PreemptOffloadWorker:
         torch.npu.current_stream().wait_stream(self.load_stream)
         self._load_stream_waited = True
 
+    def _init_batch_copy_metadata(self) -> None:
+        """Precompute byte-level DMA descriptors for registered KV caches."""
+        if self.gpu_kv_caches is None or self.cpu_kv_caches is None:
+            self._batch_copy_metas = None
+            self._fallback_copy_caches = []
+            return
+
+        metas: list[_BatchCopyCacheMeta] = []
+        fallback: list[str] = []
+        for name, gpu_tensor in self.gpu_kv_caches.items():
+            cpu_tensor = self.cpu_kv_caches[name]
+            scale = self.block_size_scale[name]
+            if (
+                gpu_tensor.ndim != 2
+                or cpu_tensor.ndim != 2
+                or (gpu_tensor.shape[1] > 1 and gpu_tensor.stride(1) != 1)
+                or (cpu_tensor.shape[1] > 1 and cpu_tensor.stride(1) != 1)
+                or gpu_tensor.element_size() != cpu_tensor.element_size()
+                or gpu_tensor.shape[1] != cpu_tensor.shape[1]
+            ):
+                fallback.append(name)
+                continue
+
+            element_size = gpu_tensor.element_size()
+            row_bytes = gpu_tensor.shape[1] * element_size
+            gpu_row_stride_bytes = gpu_tensor.stride(0) * element_size
+            cpu_row_stride_bytes = cpu_tensor.stride(0) * element_size
+            if row_bytes <= 0 or gpu_row_stride_bytes < row_bytes or cpu_row_stride_bytes < row_bytes:
+                fallback.append(name)
+                continue
+
+            metas.append(
+                _BatchCopyCacheMeta(
+                    gpu_base_ptr=gpu_tensor.data_ptr(),
+                    cpu_base_ptr=cpu_tensor.data_ptr(),
+                    gpu_row_stride_bytes=gpu_row_stride_bytes,
+                    cpu_row_stride_bytes=cpu_row_stride_bytes,
+                    row_bytes=row_bytes,
+                    block_size_scale=scale,
+                    rows_contiguous=(gpu_row_stride_bytes == row_bytes and cpu_row_stride_bytes == row_bytes),
+                )
+            )
+        self._batch_copy_metas = metas
+        self._fallback_copy_caches = fallback
+
+    def _can_use_batch_dma(self) -> bool:
+        if self.device is None or self.device.type != "npu":
+            return False
+        ascend_ops = getattr(torch.ops, "_C_ascend", None)
+        return ascend_ops is not None and hasattr(ascend_ops, "swap_blocks_batch")
+
+    def _release_descriptor_buffers(self, event_idx: int) -> None:
+        in_flight = getattr(self, "_in_flight_descriptor_buffers", None)
+        if not in_flight:
+            return
+        buffers = in_flight.pop(event_idx, None)
+        if buffers is not None:
+            self._descriptor_buffer_pool.append(buffers)
+
+    def _build_batch_descriptors(
+        self,
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+        is_store: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Build coalesced (src_ptrs, dst_ptrs, sizes) arrays for swap_blocks_batch."""
+        assert self._batch_copy_metas is not None
+        src_arr = np.asarray(src_block_ids, dtype=np.int64)
+        dst_arr = np.asarray(dst_block_ids, dtype=np.int64)
+        gpu_blocks = src_arr if is_store else dst_arr
+        cpu_blocks = dst_arr if is_store else src_arr
+
+        run_gpu: np.ndarray | None = None
+        run_cpu: np.ndarray | None = None
+        run_counts: np.ndarray | None = None
+        total_ops = 0
+        for meta in self._batch_copy_metas:
+            if meta.rows_contiguous:
+                if run_gpu is None:
+                    run_gpu, run_cpu, run_counts = _coalesce_block_runs(gpu_blocks, cpu_blocks)
+                total_ops += run_gpu.size
+            else:
+                total_ops += gpu_blocks.size * meta.block_size_scale
+
+        pool = self._descriptor_buffer_pool
+        batch_src, batch_dst, batch_sizes = pool.pop() if pool else _new_descriptor_buffers(total_ops)
+        if batch_src.numel() < total_ops:
+            batch_src, batch_dst, batch_sizes = _new_descriptor_buffers(total_ops)
+
+        src_out = batch_src[:total_ops].numpy()
+        dst_out = batch_dst[:total_ops].numpy()
+        sizes_out = batch_sizes[:total_ops].numpy()
+        gpu_out, cpu_out = (src_out, dst_out) if is_store else (dst_out, src_out)
+
+        offset = 0
+        for meta in self._batch_copy_metas:
+            if meta.rows_contiguous:
+                assert run_gpu is not None and run_cpu is not None and run_counts is not None
+                count = run_gpu.size
+                end = offset + count
+                logical_block_bytes = meta.block_size_scale * meta.row_bytes
+                gpu_out[offset:end] = meta.gpu_base_ptr + run_gpu * logical_block_bytes
+                cpu_out[offset:end] = meta.cpu_base_ptr + run_cpu * logical_block_bytes
+                sizes_out[offset:end] = run_counts * logical_block_bytes
+                offset = end
+            elif meta.block_size_scale == 1:
+                count = gpu_blocks.size
+                end = offset + count
+                gpu_out[offset:end] = meta.gpu_base_ptr + gpu_blocks * meta.gpu_row_stride_bytes
+                cpu_out[offset:end] = meta.cpu_base_ptr + cpu_blocks * meta.cpu_row_stride_bytes
+                sizes_out[offset:end] = meta.row_bytes
+                offset = end
+            else:
+                scale = meta.block_size_scale
+                count = gpu_blocks.size * scale
+                end = offset + count
+                row_offsets = np.arange(scale, dtype=np.int64)
+                gpu_rows = (gpu_blocks[:, None] * scale + row_offsets[None, :]).ravel()
+                cpu_rows = (cpu_blocks[:, None] * scale + row_offsets[None, :]).ravel()
+                gpu_out[offset:end] = meta.gpu_base_ptr + gpu_rows * meta.gpu_row_stride_bytes
+                cpu_out[offset:end] = meta.cpu_base_ptr + cpu_rows * meta.cpu_row_stride_bytes
+                sizes_out[offset:end] = meta.row_bytes
+                offset = end
+
+        assert offset == total_ops
+        return batch_src, batch_dst, batch_sizes, total_ops
+
+    def _copy_blocks_torch(
+        self,
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+        is_store: bool,
+        cache_names: Iterable[str],
+    ) -> None:
+        """Fallback per-block torch copy for CPU tests or non-contiguous rows."""
+        assert self.gpu_kv_caches is not None
+        assert self.cpu_kv_caches is not None
+        names = tuple(cache_names)
+        for src_block_id, dst_block_id in zip(src_block_ids, dst_block_ids):
+            for name in names:
+                gpu_tensor = self.gpu_kv_caches[name]
+                cpu_tensor = self.cpu_kv_caches[name]
+                tensor_block_size_scale = self.block_size_scale[name]
+                if is_store:
+                    if tensor_block_size_scale > 1:
+                        cpu_tensor[
+                            dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
+                        ].copy_(
+                            gpu_tensor[
+                                src_block_id * tensor_block_size_scale : (src_block_id + 1) * tensor_block_size_scale
+                            ],
+                            non_blocking=True,
+                        )
+                    else:
+                        cpu_tensor[dst_block_id].copy_(
+                            gpu_tensor[src_block_id],
+                            non_blocking=True,
+                        )
+                else:
+                    if tensor_block_size_scale > 1:
+                        gpu_tensor[
+                            dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
+                        ].copy_(
+                            cpu_tensor[
+                                src_block_id * tensor_block_size_scale : (src_block_id + 1) * tensor_block_size_scale
+                            ],
+                            non_blocking=True,
+                        )
+                    else:
+                        gpu_tensor[dst_block_id].copy_(
+                            cpu_tensor[src_block_id],
+                            non_blocking=True,
+                        )
+
     def _flush_and_sync_all(self) -> None:
         """Synchronize all in-flight transfer events."""
         for event_idx, event in self._load_events:
             event.synchronize()
             self._load_hwm = event_idx
+            self._release_descriptor_buffers(event_idx)
         self._load_events.clear()
         self._submitted_load_event_indices.clear()
 
@@ -323,6 +556,7 @@ class PreemptOffloadWorker:
                 break
             hwm = event_idx
             events.pop(0)
+            self._release_descriptor_buffers(event_idx)
 
         self._load_hwm = hwm
         return hwm
@@ -357,49 +591,43 @@ class PreemptOffloadWorker:
 
         stream = self.store_stream if is_store else self.load_stream
         assert stream is not None
-        torch.npu.synchronize()
+        # Order DMA after prior model-stream KV writes / block zeroing without
+        # stalling unrelated streams via a device-wide synchronize().
+        stream.wait_stream(torch.npu.current_stream())
+
+        desc_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        use_batch_dma = bool(src_block_ids) and self._can_use_batch_dma()
+        if use_batch_dma:
+            if getattr(self, "_batch_copy_metas", None) is None:
+                if not hasattr(self, "_descriptor_buffer_pool"):
+                    self._descriptor_buffer_pool = []
+                if not hasattr(self, "_in_flight_descriptor_buffers"):
+                    self._in_flight_descriptor_buffers = {}
+                self._init_batch_copy_metadata()
+            if self._batch_copy_metas:
+                batch_src, batch_dst, batch_sizes, num_copy_ops = self._build_batch_descriptors(
+                    src_block_ids, dst_block_ids, is_store
+                )
+                desc_buffers = (batch_src, batch_dst, batch_sizes)
+                direction = DIRECTION_D2H if is_store else DIRECTION_H2D
+            else:
+                use_batch_dma = False
 
         with torch.npu.stream(stream):
-            for src_block_id, dst_block_id in zip(src_block_ids, dst_block_ids):
-                for name, gpu_tensor in self.gpu_kv_caches.items():
-                    cpu_tensor = self.cpu_kv_caches[name]
-                    tensor_block_size_scale = self.block_size_scale[name]
-                    if is_store:
-                        # TODO: Replace this D2H torch copy with the NPU copy
-                        # backend dedicated kernel.
-                        if tensor_block_size_scale > 1:
-                            cpu_tensor[
-                                dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
-                            ].copy_(
-                                gpu_tensor[
-                                    src_block_id * tensor_block_size_scale : (src_block_id + 1)
-                                    * tensor_block_size_scale
-                                ],
-                                non_blocking=True,
-                            )
-                        else:
-                            cpu_tensor[dst_block_id].copy_(
-                                gpu_tensor[src_block_id],
-                                non_blocking=True,
-                            )
-                    else:
-                        # TODO: Replace this H2D torch copy with the NPU copy
-                        # backend dedicated kernel.
-                        if tensor_block_size_scale > 1:
-                            gpu_tensor[
-                                dst_block_id * tensor_block_size_scale : (dst_block_id + 1) * tensor_block_size_scale
-                            ].copy_(
-                                cpu_tensor[
-                                    src_block_id * tensor_block_size_scale : (src_block_id + 1)
-                                    * tensor_block_size_scale
-                                ],
-                                non_blocking=True,
-                            )
-                        else:
-                            gpu_tensor[dst_block_id].copy_(
-                                cpu_tensor[src_block_id],
-                                non_blocking=True,
-                            )
+            if src_block_ids:
+                if use_batch_dma:
+                    assert desc_buffers is not None
+                    if num_copy_ops > 0:
+                        torch.ops._C_ascend.swap_blocks_batch(
+                            desc_buffers[0][:num_copy_ops],
+                            desc_buffers[1][:num_copy_ops],
+                            desc_buffers[2][:num_copy_ops],
+                            direction,
+                        )
+                    if self._fallback_copy_caches:
+                        self._copy_blocks_torch(src_block_ids, dst_block_ids, is_store, self._fallback_copy_caches)
+                else:
+                    self._copy_blocks_torch(src_block_ids, dst_block_ids, is_store, self.gpu_kv_caches.keys())
             if not is_store:
                 self._copy_mamba_conv_loads(mamba_conv_loads or [])
             event = torch.npu.Event()
@@ -407,6 +635,8 @@ class PreemptOffloadWorker:
 
         if sync:
             event.synchronize()
+            if desc_buffers is not None:
+                self._descriptor_buffer_pool.append(desc_buffers)
             if is_store:
                 self._completed_store_events[event_idx] = 1
             else:
@@ -414,6 +644,8 @@ class PreemptOffloadWorker:
             return
 
         assert not is_store
+        if desc_buffers is not None:
+            self._in_flight_descriptor_buffers[event_idx] = desc_buffers
         self._load_events.append((event_idx, event))
 
     def _copy_mamba_conv_loads(

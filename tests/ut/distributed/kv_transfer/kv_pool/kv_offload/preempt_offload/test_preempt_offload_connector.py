@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
 import sys
 import types
 from contextlib import nullcontext
@@ -55,6 +56,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.pree
     PreemptOffloadConnectorV1,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker import (  # noqa: E402
+    DIRECTION_D2H,
+    DIRECTION_H2D,
     MambaConvCacheBinding,
     PreemptOffloadWorker,
 )
@@ -1404,3 +1407,203 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
     )
     scheduler._process_preempt_store_event.assert_called_once_with(5)
     assert scheduler._store_event_pending_counts == {}
+
+
+def _simulate_swap_blocks_batch(recorded_calls: list[tuple[list[int], list[int], list[int], int]]):
+    """Emulate torch.ops._C_ascend.swap_blocks_batch via real host memmove."""
+
+    def _impl(src_ptrs: torch.Tensor, dst_ptrs: torch.Tensor, sizes: torch.Tensor, direction: int) -> None:
+        src_list = src_ptrs.tolist()
+        dst_list = dst_ptrs.tolist()
+        size_list = sizes.tolist()
+        recorded_calls.append((src_list, dst_list, size_list, direction))
+        for src_addr, dst_addr, nbytes in zip(src_list, dst_list, size_list, strict=True):
+            ctypes.memmove(dst_addr, src_addr, nbytes)
+
+    return _impl
+
+
+def test_preempt_offload_worker_batch_dma_coalesces_contiguous_blocks_and_waits_stream():
+    gpu_s1 = torch.arange(10 * 16, dtype=torch.int32).view(10, 16)
+    cpu_s1 = torch.zeros_like(gpu_s1)
+    gpu_s2 = torch.arange(20 * 8, dtype=torch.int16).view(20, 8)
+    cpu_s2 = torch.zeros_like(gpu_s2)
+
+    worker = PreemptOffloadWorker.__new__(PreemptOffloadWorker)
+    worker.device = torch.device("npu")
+    worker.gpu_kv_caches = {"layer0": gpu_s1, "layer1": gpu_s2}
+    worker.cpu_kv_caches = {"layer0": cpu_s1, "layer1": cpu_s2}
+    worker.block_size_scale = {"layer0": 1, "layer1": 2}
+    worker.mamba_conv_cache_bindings = {}
+    worker.num_spec_tokens = 0
+    worker.store_stream = MagicMock()
+    worker.load_stream = MagicMock()
+    worker._load_events = []
+    worker._load_hwm = -1
+    worker._submitted_load_event_indices = set()
+    worker._completed_store_events = {}
+    worker._batch_copy_metas = None
+    worker._fallback_copy_caches = []
+    worker._descriptor_buffer_pool = []
+    worker._in_flight_descriptor_buffers = {}
+    worker._init_batch_copy_metadata()
+
+    recorded: list[tuple[list[int], list[int], list[int], int]] = []
+    fake_ops = SimpleNamespace(swap_blocks_batch=_simulate_swap_blocks_batch(recorded))
+    current_stream = MagicMock()
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+
+    with (
+        patch(f"{module}.torch.ops._C_ascend", fake_ops, create=True),
+        patch(f"{module}.is_pin_memory_available", return_value=False),
+        patch(f"{module}.torch.npu.current_stream", return_value=current_stream),
+        patch(f"{module}.torch.npu.synchronize") as sync_mock,
+        patch(f"{module}.torch.npu.stream", side_effect=lambda s: nullcontext()),
+        patch(f"{module}.torch.npu.Event"),
+    ):
+        # Two contiguous runs: (1,2,3)->(4,5,6) and (7,8)->(1,2)
+        worker._submit_transfer([1, 2, 3, 7, 8], [4, 5, 6, 1, 2], event_idx=1, is_store=True, sync=True)
+
+        # Device-wide synchronize must not be called; stream wait replaces it.
+        sync_mock.assert_not_called()
+        worker.store_stream.wait_stream.assert_called_once_with(current_stream)
+        assert len(recorded) == 1
+        # 2 caches * 2 coalesced runs = 4 DMA ops instead of 2 * 5 = 10.
+        src_list, dst_list, size_list, direction = recorded[0]
+        assert direction == DIRECTION_D2H
+        assert len(src_list) == 4
+        assert size_list == [3 * 64, 2 * 64, 3 * 32, 2 * 32]
+        assert len(worker._descriptor_buffer_pool) == 1
+
+        # Verify bit-exact D2H copy.
+        torch.testing.assert_close(cpu_s1[[4, 5, 6, 1, 2]], gpu_s1[[1, 2, 3, 7, 8]])
+        torch.testing.assert_close(
+            cpu_s2[[8, 9, 10, 11, 12, 13, 2, 3, 4, 5]],
+            gpu_s2[[2, 3, 4, 5, 6, 7, 14, 15, 16, 17]],
+        )
+
+        # Zero destination GPU blocks and restore via batched H2D.
+        expected_s1 = gpu_s1[[1, 2, 3, 7, 8]].clone()
+        expected_s2 = gpu_s2[[2, 3, 4, 5, 6, 7, 14, 15, 16, 17]].clone()
+        gpu_s1.zero_()
+        gpu_s2.zero_()
+
+        worker._submit_transfer([4, 5, 6, 1, 2], [0, 1, 2, 5, 6], event_idx=2, is_store=False, sync=True)
+        worker.load_stream.wait_stream.assert_called_once_with(current_stream)
+        assert len(recorded) == 2
+        assert recorded[1][3] == DIRECTION_H2D
+        assert len(recorded[1][0]) == 4
+        # Pooled descriptor buffer was reused and returned.
+        assert len(worker._descriptor_buffer_pool) == 1
+
+        torch.testing.assert_close(gpu_s1[[0, 1, 2, 5, 6]], expected_s1)
+        torch.testing.assert_close(gpu_s2[[0, 1, 2, 3, 4, 5, 10, 11, 12, 13]], expected_s2)
+
+
+def test_preempt_offload_worker_batch_dma_strided_packed_pages_preserves_siblings():
+    n, page, attention_scale = 3, 144, 9
+    backing = torch.arange(n * page, dtype=torch.uint8)
+    k = backing.as_strided((n * attention_scale, 8), (page // attention_scale, 1))
+    v = backing.as_strided((n * attention_scale, 8), (page // attention_scale, 1), 8)
+    conv = backing.view(torch.int32).as_strided((n, 6, 4), (36, 4, 1))
+    ssm = backing.view(torch.int32).as_strided((n, 3, 4), (36, 4, 1), 24)
+
+    worker = PreemptOffloadWorker.__new__(PreemptOffloadWorker)
+    worker.device = torch.device("npu")
+    worker.gpu_kv_caches = {
+        "attn.0": k,
+        "attn.1": v,
+        "mamba.0": conv.view(n, -1),
+        "mamba.1": ssm.view(n, -1),
+    }
+    worker.cpu_kv_caches = {
+        "attn.0": torch.zeros_like(k),
+        "attn.1": torch.zeros_like(v),
+        "mamba.0": torch.zeros_like(conv.view(n, -1)),
+        "mamba.1": torch.zeros_like(ssm.view(n, -1)),
+    }
+    worker.block_size_scale = {"attn.0": attention_scale, "attn.1": attention_scale, "mamba.0": 1, "mamba.1": 1}
+    worker.mamba_conv_cache_bindings = {"mamba.0": MambaConvCacheBinding((6, 4), torch.int32)}
+    worker.num_spec_tokens = 3
+    worker.store_stream = MagicMock()
+    worker.load_stream = MagicMock()
+    worker._load_events = []
+    worker._load_hwm = -1
+    worker._submitted_load_event_indices = set()
+    worker._completed_store_events = {}
+    worker._batch_copy_metas = None
+    worker._fallback_copy_caches = []
+    worker._descriptor_buffer_pool = []
+    worker._in_flight_descriptor_buffers = {}
+    worker._init_batch_copy_metadata()
+
+    assert worker._batch_copy_metas is not None
+    assert all(not meta.rows_contiguous for meta in worker._batch_copy_metas)
+
+    recorded: list[tuple[list[int], list[int], list[int], int]] = []
+    fake_ops = SimpleNamespace(swap_blocks_batch=_simulate_swap_blocks_batch(recorded))
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    before = backing.clone()
+
+    with (
+        patch(f"{module}.torch.ops._C_ascend", fake_ops, create=True),
+        patch(f"{module}.is_pin_memory_available", return_value=False),
+        patch(f"{module}.torch.npu.current_stream", return_value=MagicMock()),
+        patch(f"{module}.torch.npu.stream", side_effect=lambda s: nullcontext()),
+        patch(f"{module}.torch.npu.Event"),
+    ):
+        worker._submit_transfer([2], [1], event_idx=10, is_store=True, sync=True)
+        # 9 rows for k + 9 rows for v + 1 row for conv + 1 row for ssm = 20 ops
+        assert len(recorded[0][0]) == 20
+        backing[:page].zero_()
+        worker._submit_transfer([1], [0], event_idx=11, is_store=False, sync=True)
+        torch.testing.assert_close(backing[:page], before[2 * page :])
+
+
+def test_preempt_offload_worker_batch_dma_async_load_retains_buffers_until_complete():
+    gpu_cache = torch.zeros((4, 8), dtype=torch.int32)
+    cpu_cache = torch.arange(32, dtype=torch.int32).view(4, 8)
+
+    worker = PreemptOffloadWorker.__new__(PreemptOffloadWorker)
+    worker.device = torch.device("npu")
+    worker.gpu_kv_caches = {"layer0": gpu_cache}
+    worker.cpu_kv_caches = {"layer0": cpu_cache}
+    worker.block_size_scale = {"layer0": 1}
+    worker.mamba_conv_cache_bindings = {}
+    worker.num_spec_tokens = 0
+    worker.load_stream = MagicMock()
+    worker.store_stream = MagicMock()
+    worker._load_events = []
+    worker._load_hwm = -1
+    worker._submitted_load_event_indices = set()
+    worker._completed_store_events = {}
+    worker._batch_copy_metas = None
+    worker._fallback_copy_caches = []
+    worker._descriptor_buffer_pool = []
+    worker._in_flight_descriptor_buffers = {}
+    worker._init_batch_copy_metadata()
+
+    recorded: list[tuple[list[int], list[int], list[int], int]] = []
+    fake_ops = SimpleNamespace(swap_blocks_batch=_simulate_swap_blocks_batch(recorded))
+    fake_event = MagicMock()
+    fake_event.query.return_value = False
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+
+    with (
+        patch(f"{module}.torch.ops._C_ascend", fake_ops, create=True),
+        patch(f"{module}.is_pin_memory_available", return_value=False),
+        patch(f"{module}.torch.npu.current_stream", return_value=MagicMock()),
+        patch(f"{module}.torch.npu.stream", side_effect=lambda s: nullcontext()),
+        patch(f"{module}.torch.npu.Event", return_value=fake_event),
+    ):
+        worker._submit_transfer([2], [1], event_idx=7, is_store=False, sync=False)
+        assert 7 in worker._in_flight_descriptor_buffers
+        assert worker._descriptor_buffer_pool == []
+        assert worker._poll_load_events() == -1
+        assert 7 in worker._in_flight_descriptor_buffers
+
+        fake_event.query.return_value = True
+        assert worker._poll_load_events() == 7
+        assert 7 not in worker._in_flight_descriptor_buffers
+        assert len(worker._descriptor_buffer_pool) == 1
+        torch.testing.assert_close(gpu_cache[1], cpu_cache[2])
