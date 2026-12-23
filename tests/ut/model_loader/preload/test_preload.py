@@ -30,11 +30,6 @@ def _loader(fallback=True):
     return ascend_loader.AscendIpcWeightCacheLoader(load_config)
 
 
-@pytest.mark.parametrize("name", ["torch_ipc", "npu_ipc"])
-def test_default_and_npu_backends_select_npu_ipc(name):
-    assert npu_ipc.resolve_npu_backend(name) == npu_ipc.NPU_IPC_BACKEND
-
-
 def test_patch_registers_backend_daemon_and_platform_check(monkeypatch):
     from vllm.entrypoints.cli import preload as cli
     from vllm.platforms import current_platform
@@ -121,14 +116,15 @@ def test_daemon_rejects_unsupported_upstream_features(monkeypatch, kwargs, match
     base_init.assert_not_called()
 
 
-def test_daemon_maps_default_backend_to_npu_ipc(monkeypatch):
+@pytest.mark.parametrize("kwargs", [{}, {"weight_cache_backend": "npu_ipc"}], ids=["default", "explicit"])
+def test_daemon_selects_npu_ipc(monkeypatch, kwargs):
     base_init = Mock(return_value=None)
     monkeypatch.setattr(ascend_daemon.AscendWeightCacheDaemon.__bases__[0], "__init__", base_init)
-    ascend_daemon.AscendWeightCacheDaemon(Mock(), 0, 0, "tcp://127.0.0.1:1", seed_config=SeedConfig())
+    ascend_daemon.AscendWeightCacheDaemon(Mock(), 0, 0, "tcp://127.0.0.1:1", seed_config=SeedConfig(), **kwargs)
     assert base_init.call_args.kwargs["weight_cache_backend"] == npu_ipc.NPU_IPC_BACKEND
 
 
-def test_daemon_capture_checks_layout_and_clears_rope_first(monkeypatch):
+def test_daemon_skips_upstream_warmup_and_checks_layout_before_capture(monkeypatch):
     from vllm_ascend.ops import rotary_embedding as rope
 
     order = []
@@ -136,19 +132,13 @@ def test_daemon_capture_checks_layout_and_clears_rope_first(monkeypatch):
     instance.model = torch.nn.Module()
     monkeypatch.setattr(ascend_daemon, "check_nd_tensors", lambda _: order.append("check ND"))
     monkeypatch.setattr(rope, "clear_rope_caches", lambda: order.append("clear rope"))
-    monkeypatch.setattr(
-        ascend_daemon.AscendWeightCacheDaemon.__bases__[0], "capture_state", lambda _: order.append("upstream capture")
-    )
+    base = ascend_daemon.AscendWeightCacheDaemon.__bases__[0]
+    monkeypatch.setattr(base, "warmup", lambda _: order.append("upstream warmup"))
+    monkeypatch.setattr(base, "capture_state", lambda _: order.append("upstream capture"))
     monkeypatch.setattr(torch.npu, "empty_cache", lambda: order.append("empty cache"), raising=False)
+    instance.warmup()
     instance.capture_state()
     assert order == ["check ND", "clear rope", "upstream capture", "empty cache"]
-
-
-def test_daemon_warmup_skips_flashinfer_caches():
-    instance = ascend_daemon.AscendWeightCacheDaemon.__new__(ascend_daemon.AscendWeightCacheDaemon)
-    instance.warmup_caches = [Mock()]
-    instance.warmup()
-    instance.warmup_caches[0].warmup.assert_not_called()
 
 
 def test_spawn_target_installs_patches_before_plugins(monkeypatch):
@@ -178,7 +168,6 @@ def loader_setup(monkeypatch):
 
     monkeypatch.setattr(ascend_loader, "validate_preload_config", Mock())
     monkeypatch.setattr(upstream, "check_weight_cache_loader_support", Mock())
-    monkeypatch.setattr(ascend_loader, "model_construction_state", lambda _: contextlib.nullcontext())
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     return upstream
 
@@ -228,6 +217,7 @@ def test_zero_copy_load_marks_daemon_owned_weights(monkeypatch, loader_setup):
     state = WeightCacheState(manifest={"tensors": {}}, storages=[], aliases={}, attrs={})
     monkeypatch.setattr(loader, "_fetch_state", Mock(return_value=state))
     monkeypatch.setattr(loader, "_watch_daemon", Mock())
+    monkeypatch.setattr(ascend_loader, "model_construction_state", lambda _: contextlib.nullcontext())
     monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_build_model", lambda *_: model)
     rebind = Mock()
     monkeypatch.setattr(rope, "rebind_rope_caches", rebind)
@@ -235,20 +225,6 @@ def test_zero_copy_load_marks_daemon_owned_weights(monkeypatch, loader_setup):
     rebind.assert_called_once_with(model)
     with pytest.raises(ValueError, match="daemon-owned"):
         config.require_private_weights(model, "reset_weights")
-
-
-def test_failed_build_does_not_mark_weights(monkeypatch, loader_setup):
-    from vllm_ascend.ops import rotary_embedding as rope
-
-    upstream = loader_setup
-    loader = _loader(fallback=False)
-    state = WeightCacheState(manifest={"tensors": {}}, storages=[], aliases={}, attrs={})
-    monkeypatch.setattr(loader, "_fetch_state", Mock(return_value=state))
-    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_build_model", lambda *_: torch.nn.Module())
-    monkeypatch.setattr(rope, "rebind_rope_caches", Mock(side_effect=RuntimeError("rebind failed")))
-    with pytest.raises(RuntimeError, match="rebind failed"):
-        loader.load_model(SimpleNamespace(), SimpleNamespace())
-    assert not loader._imported_daemon_weights
 
 
 def test_standalone_reload_stays_unsupported():
@@ -462,9 +438,8 @@ def test_rope_without_derived_buffers_rebinds_meta_cache(monkeypatch, rotary_cla
 
 
 @pytest.mark.parametrize("failure_stage", ["construction", "rope_rebind"])
-def test_failed_ipc_build_restores_rope_and_attention_registry(monkeypatch, failure_stage):
+def test_failed_ipc_build_restores_rope_and_attention_registry(monkeypatch, loader_setup, failure_stage):
     from vllm.model_executor.layers import rotary_embedding as upstream_rope
-    from vllm.model_executor.model_loader.ipc_weight_cache_loader import IpcWeightCacheLoader
 
     from vllm_ascend.ops import rotary_embedding as rope
 
@@ -493,12 +468,13 @@ def test_failed_ipc_build_restores_rope_and_attention_registry(monkeypatch, fail
         rope._cos_sin_cache = object()
         raise RuntimeError("IPC build failure")
 
-    monkeypatch.setattr(IpcWeightCacheLoader, "_build_model", build_model)
+    monkeypatch.setattr(loader_setup.IpcWeightCacheLoader, "_build_model", build_model)
     monkeypatch.setattr(rope, "rebind_rope_caches", rebind)
     state = WeightCacheState(manifest={"tensors": {}}, storages=[], aliases={}, attrs={})
-    loader = _loader()
+    loader = _loader(fallback=False)
+    monkeypatch.setattr(loader, "_fetch_state", Mock(return_value=state))
     with pytest.raises(RuntimeError, match="IPC build failure"):
-        loader._build_model(cfg, None, "", state)
+        loader.load_model(cfg, SimpleNamespace())
     assert not loader._imported_daemon_weights
     assert context == original_context
     assert upstream_rope._ROPE_DICT is instances
@@ -507,7 +483,6 @@ def test_failed_ipc_build_restores_rope_and_attention_registry(monkeypatch, fail
 
 
 def test_failed_constructor_removes_only_its_new_model_hooks(monkeypatch):
-    import sys
     from collections import OrderedDict
     from types import ModuleType
 

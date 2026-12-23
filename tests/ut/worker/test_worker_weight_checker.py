@@ -47,7 +47,6 @@ def mock_parallel_groups(monkeypatch):
 
 def _make_worker(dp_rank: int) -> NPUWorker:
     worker = object.__new__(NPUWorker)
-    worker.load_config = LoadConfig()
     worker.parallel_config = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
     # Dense DP resets data_parallel_rank to 0 in each engine.
     worker.parallel_config.reconfigure_for_independent_dp_rank()

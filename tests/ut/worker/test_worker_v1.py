@@ -436,7 +436,6 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
         worker.model_runner = MagicMock()
         worker.model_runner.model.named_buffers.return_value = []
-        worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
         worker.sleep_wakeup_manager = MagicMock()
         _attach_sleep_backend(worker)
 
@@ -1833,7 +1832,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         worker = object.__new__(NPUWorker)
         worker.weight_transfer_engine = engine
-        worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
         worker._staging_future = None
         worker._weight_update_active = False
         worker._static_kernel_runtime_initialized = False
