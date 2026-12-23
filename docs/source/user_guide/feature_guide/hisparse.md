@@ -53,6 +53,12 @@ If HiSparse Host pool initialization fails, check the MemFabric logs for `Try Ha
 
 ### Usage Example
 
+For a single instance that runs both Prefill and Decode, use the basic example
+below or [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
+to reuse prefixes through [MemCache](#memcache) or
+[Mooncake Store over HIXL](#experimental-direct-mooncake-store-transfers-over-hixl).
+For separate instances, see [Prefill DCP with HiSparse on Decode](#prefill-dcp-with-hisparse-on-decode).
+
 Set `MODEL_PATH` to a compatible sparse MLA model and start the server with
 Model Runner V2. The following example uses BF16 KV on 950PR&950DT Products:
 
@@ -190,14 +196,24 @@ page size without block-size scaling.
    Prefill DCP ranks. You can also query the Decode `/metrics` endpoint on port `8002` for
    `vllm:hisparse_cache_misses_total` as shown in [Verifying the Feature](#verifying-the-feature).
 
-### Combining HiSparse with AscendStore
+#### Combining HiSparse with AscendStore
 
-AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
-manages the Host Source, Resident, and Hot buffers.
+Use this configuration when one instance runs both Prefill and Decode.
+HiSparse maintains the main KV in Host DDR and Indexer K on the NPU.
+AscendStore saves and restores complete blocks from both groups across requests.
 
-Use the vLLM Core revision pinned by the matching vLLM Ascend build with
-Ascend HiSparse support. Keep the attention options above and pass the following
-JSON to `--kv-transfer-config`.
+Use the vLLM Core revision pinned by your vLLM Ascend build. Choose one
+backend below. In both examples, `MultiConnector` lists `HiSparseConnector`
+first and `AscendStoreConnector` second. See [AscendStore settings](#ascendstore-settings)
+for the shared options.
+
+##### MemCache
+
+Follow the [MemCache setup](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) and set
+`protocol=host_tcp` in the MemCache local configuration. In the
+[basic example](#usage-example), keep the attention options for your model,
+enable prefix caching and replace the value of `--kv-transfer-config` with
+the following JSON.
 
 ```json
 {
@@ -220,53 +236,71 @@ JSON to `--kv-transfer-config`.
 }
 ```
 
-See [KV Cache Pool](kv_cache_pool_ascend_store.md) for MemCache setup and
-[AscendStore settings](#ascendstore-settings) for the required options.
-See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
-for the metrics to check after startup.
+##### Experimental direct Mooncake Store transfers over HIXL
 
-#### Experimental direct Mooncake Store transfers over HIXL
-
-For colocated serving, keep the connector order above and replace the
-AscendStore child's `kv_connector_extra_config` with the following settings.
-
-```json
-{
-  "backend": "mooncake",
-  "load_async": true,
-  "use_layerwise": false,
-  "discard_partial_chunks": true
-}
-```
+This example uses BF16 KV on Ascend 950DT. Mooncake Store registers the
+existing Host and Device buffers directly. The connector allocates no
+intermediate KV buffers.
 
 Use an isolated DDR pool. A [timed-out PUT](https://github.com/kvcache-ai/Mooncake/issues/4491)
 can overwrite another object if the Store reuses its destination before the
 transfer finishes. Stop using the affected pool after a timeout and rebuild
 it from trusted data before reuse.
 
-1. Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
-   and set `MOONCAKE_CONFIG_PATH` to the Store configuration. Use `protocol=ascend`,
-   disable SSD offload and prefetch, and leave sleep mode off.
-2. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset. On Ascend 950, configure both
-   Host and Device endpoints for the Store in the scheduler and worker environments.
-   With Device-only endpoints, the first PUT can try to register the Host memory
-   already mapped by HiSparse and fail even if Store initialization succeeded.
+Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
+to start the master and prepare `mooncake.json`. Set `protocol` to `ascend`,
+disable SSD offload and prefetch, and leave sleep mode off.
 
-   ```bash
-   export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}'
-   ```
+Replace the two paths below. Use the same environment for the scheduler and
+workers. If you already set `ASCEND_GLOBAL_RESOURCE_CONFIG`, merge the protocol
+setting into your existing configuration, inside `store` if that section exists.
+The example uses eight NPUs and 16 GiB of Host memory per worker for HiSparse.
+Adjust both values and add any weight quantization options your model requires.
 
-   If the configuration already has a `store` object, set the protocol there.
-   HIXL 9.3.0 on Ascend 950DT also accepts `"ub_ctp"` for both endpoints.
-   The connector warns about other settings and leaves link selection to HIXL.
+```bash
+export MODEL_PATH=/path/to/model
+export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
+unset ASCEND_ENABLE_USE_FABRIC_MEM
+export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}'
 
-3. Enable prefix caching and keep `hisparse_config.eager_host_mirror=true`.
-   HiSparse owns the main KV pages in Host DDR and Indexer K on the NPU.
-   The Store registers these existing buffers and transfers each group at
-   its original addresses. The connector allocates no intermediate KV buffers.
-4. Replay a saved prefix after local eviction. Check that external hit tokens
-   increase while local hit tokens stay unchanged. Compare the generated output
-   with a cold request. A successful response alone can result from recomputation.
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
+  --tensor-parallel-size 8 \
+  --block-size 128 \
+  --kv-cache-dtype bfloat16 \
+  --enable-prefix-caching \
+  --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true}}' \
+  --kv-transfer-config '{
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "connectors": [
+        {
+          "kv_connector": "HiSparseConnector",
+          "kv_role": "kv_both",
+          "kv_connector_extra_config": {"host_pool_gib": 16}
+        },
+        {
+          "kv_connector": "AscendStoreConnector",
+          "kv_role": "kv_both",
+          "kv_connector_extra_config": {
+            "backend": "mooncake",
+            "load_async": true,
+            "use_layerwise": false,
+            "discard_partial_chunks": true
+          }
+        }
+      ]
+    }
+  }'
+```
+
+Configure both Host and Device endpoints. With only a Device endpoint, the
+first PUT can fail when HIXL tries to register Host memory that HiSparse
+already mapped. HIXL 9.3.0 on Ascend 950DT also accepts `"ub_ctp"` for both
+endpoints. The connector warns about other settings and leaves link selection
+to HIXL.
+
+After startup, [verify external prefix reuse](#monitoring-ascendstore-prefix-reuse).
 
 #### Qualifying direct Mooncake Store transfers over MemFabric
 
@@ -346,7 +380,8 @@ a persistent pool. Use a versioned directory when replacing local weights.
 
 #### Request-sharded decode with AscendStore
 
-Use the AscendStore configuration above and set `--prefill-context-parallel-size`
+Use the [AscendStore configuration](#combining-hisparse-with-ascendstore)
+and set `--prefill-context-parallel-size`
 greater than 1.
 Run Prefill and Decode on the same node with DCP=1, PP=1, and KVPP disabled.
 The `FULL` graph mode is unsupported.
@@ -367,6 +402,13 @@ Check the server's `/metrics` endpoint for
 `vllm:external_prefix_cache_hits_total` to track external prefix hits and
 `vllm:ascend_store_load_get_keys_total` to track keys read by AscendStore.
 A request served from the local prefix cache may leave both counters unchanged.
+
+To verify external reuse, send a request with a new prefix that spans several
+complete blocks. After the prefix leaves the local cache, replay the request
+while the external pool still holds the blocks. Check that external hit tokens
+and GET keys increase while local hit tokens stay unchanged. Compare the output
+with the first request using deterministic sampling. A successful response
+alone can result from recomputation.
 
 ## Configuration Parameters
 
