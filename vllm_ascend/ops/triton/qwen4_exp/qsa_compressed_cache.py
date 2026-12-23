@@ -5,12 +5,6 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-from vllm_ascend.models.qwen4_exp.c8_formats import (
-    INT8_C8_QUANT_MAX,
-    INT8_C8_SCALE_BYTES,
-    INT8_C8_SCALE_MIN,
-    qsa_int8_c8_indexer_cache_views,
-)
 from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import insert_slice
 
@@ -22,6 +16,9 @@ _BF16_PER_WORD = 2
 _PACKED_KEY_WORDS = _HEAD_DIM // _BF16_PER_WORD
 _PACKED_POSITION_WIDTH = 3
 _PACKED_PAYLOAD_WIDTH = _PACKED_KEY_WORDS + _PACKED_POSITION_WIDTH
+_C8_SCALE_BYTES = 4
+_C8_QUANT_MAX = 127.0
+_C8_SCALE_MIN = torch.finfo(torch.float32).eps
 
 
 @triton.jit
@@ -306,13 +303,15 @@ def try_qsa_compress_groups_norm_rope_store(
     if quantize_c8:
         if (
             compressed_cache.ndim != 4
-            or compressed_cache.shape[2:] != (1, _HEAD_DIM + INT8_C8_SCALE_BYTES)
+            or compressed_cache.shape[2:] != (1, _HEAD_DIM + _C8_SCALE_BYTES)
             or not compressed_cache.shape[0]
             or not compressed_cache.shape[1]
             or compressed_cache.device != raw_keys.device
             or compressed_cache.stride(-1) != 1
         ):
             return False
+        from vllm_ascend.models.qwen4_exp.c8_formats import qsa_int8_c8_indexer_cache_views
+
         compressed_key_cache, compressed_scale_cache = qsa_int8_c8_indexer_cache_views(compressed_cache)
     else:
         compressed_key_cache = compressed_cache
@@ -457,8 +456,8 @@ def try_qsa_compress_groups_norm_rope_store(
         norm_eps=norm_eps,
         QUANTIZE_C8=quantize_c8,
         USE_VALID_ROWS=use_valid_rows,
-        QUANT_MAX=float(INT8_C8_QUANT_MAX),
-        SCALE_MIN=INT8_C8_SCALE_MIN,
+        QUANT_MAX=_C8_QUANT_MAX,
+        SCALE_MIN=_C8_SCALE_MIN,
         num_warps=1,
         num_stages=1,
     )

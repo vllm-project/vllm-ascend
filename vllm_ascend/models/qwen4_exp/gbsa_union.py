@@ -5,6 +5,7 @@ The official transformer operator package is required; decode keeps the stock GB
 Union construction stays on the device, including the exact per-query mask.
 """
 
+from collections.abc import Callable
 from types import ModuleType
 from typing import Any
 
@@ -55,6 +56,8 @@ def _run_union_gbsa(
     output: torch.Tensor,
     *,
     max_query_length: int,
+    on_before_gbsa: Callable[[], None] | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
@@ -65,6 +68,10 @@ def _run_union_gbsa(
         # The QSA indexer selects the same blocks for all KV heads.
         union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
     union_idx, union_count, exact = union_inputs
+    q_contig = query.contiguous()
+    table_contig = block_table.contiguous()
+    if on_before_gbsa is not None:
+        on_before_gbsa()
     common = dict(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_lens,
@@ -96,14 +103,14 @@ def _run_union_gbsa(
     native_out = hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
     output_args = {"out": output} if supports_out and native_out and output.is_contiguous() else {}
     result, _ = union_ops.generic_block_sparse_attention(
-        query.contiguous(),
+        q_contig,
         key_cache,
         value_cache,
         union_idx,
         union_count,
         shape,
         metadata=metadata,
-        block_table=block_table.contiguous(),
+        block_table=table_contig,
         attn_mask=exact,
         softmax_scale=query.shape[-1] ** -0.5,
         return_softmax_lse=False,
@@ -111,6 +118,8 @@ def _run_union_gbsa(
         **common,
     )
     if result is not output:
+        if allow_separate_result:
+            return result
         output.copy_(result)
     return output
 
@@ -128,6 +137,8 @@ def qsa_union_gbsa_attention(
     *,
     request_index: int,
     prepared: Any,
+    on_before_gbsa: Callable[[], None] | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
@@ -149,6 +160,8 @@ def qsa_union_gbsa_attention(
         selected_table,
         output,
         max_query_length=max_query_length,
+        on_before_gbsa=on_before_gbsa,
+        allow_separate_result=allow_separate_result,
     )
 
 
@@ -166,6 +179,8 @@ def qsa_union_gbsa_attention_batch(
     query_starts: tuple[int, ...],
     request_indices: tuple[int, ...],
     prepared: Any,
+    on_before_gbsa: Callable[[], None] | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Run adjacent packed Prefill requests in one union GBSA launch."""
     from vllm_ascend.ops import gbsa as union_ops
@@ -188,4 +203,6 @@ def qsa_union_gbsa_attention_batch(
         table,
         output,
         max_query_length=max_query_length,
+        on_before_gbsa=on_before_gbsa,
+        allow_separate_result=allow_separate_result,
     )

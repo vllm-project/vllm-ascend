@@ -330,8 +330,7 @@ def qsa_int8_c8_attention(
 ) -> torch.Tensor:
     """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
     if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
-        if full_output is not None:
-            full_output.zero_()
+        (full_output if full_output is not None else output).zero_()
         return output
     num_tokens = query.shape[0]
     reuse_selection = bool(layer is not None and getattr(getattr(layer, "indexer", None), "skip_topk", False))

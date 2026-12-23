@@ -675,9 +675,11 @@ def pack_qsa_group_indices_npu(
                 else key_scale_cache
             )
             ks_view = ks_raw.transpose(1, 2)
-            vs_flat = v_scale.reshape(-1)
+            vs_flat = v_scale.contiguous().reshape(-1)
             num_updates = min(slots.shape[0], key_3d.shape[0], val_3d.shape[0])
             launch_rows = max(block_indices.shape[0], num_updates)
+            if launch_rows == 0:
+                return out
             _pack_qsa_group_indices_and_store_c8_kv_kernel[(launch_rows,)](
                 block_indices,
                 query_positions,

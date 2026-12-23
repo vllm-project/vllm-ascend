@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request dispatch for Qwen4Exp: Union GBSA prefill and standard GBSA decode."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import torch
@@ -191,6 +192,9 @@ def dispatch_qsa_attention(
     seq_lens: torch.Tensor,
     output: torch.Tensor,
     request_plan: QSARequestPlan | None,
+    *,
+    on_before_gbsa: Callable[[], None] | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
@@ -208,11 +212,24 @@ def dispatch_qsa_attention(
             output,
         )
 
+    single_full_union = (
+        allow_separate_result
+        and len(request_plan.union_batches) == 1
+        and not request_plan.decode_spans
+        and request_plan.covered_rows == output.shape[0]
+    )
+    extra_union_kwargs: dict[str, object] = {}
+    if on_before_gbsa is not None:
+        extra_union_kwargs["on_before_gbsa"] = on_before_gbsa
+    if single_full_union:
+        extra_union_kwargs["allow_separate_result"] = True
+
+    single_result: torch.Tensor | None = None
     for batch_index, batch in enumerate(request_plan.union_batches):
         rows = slice(batch.query_start, batch.query_end)
         prepared = request_plan.prepared_union_batches[batch_index]
         if len(batch.request_indices) == 1:
-            qsa_union_gbsa_attention(
+            batch_out = qsa_union_gbsa_attention(
                 query[rows],
                 key_cache,
                 value_cache,
@@ -224,9 +241,10 @@ def dispatch_qsa_attention(
                 output[rows],
                 request_index=batch.request_indices[0],
                 prepared=prepared,
+                **extra_union_kwargs,
             )
         else:
-            qsa_union_gbsa_attention_batch(
+            batch_out = qsa_union_gbsa_attention_batch(
                 query[rows],
                 key_cache,
                 value_cache,
@@ -239,7 +257,10 @@ def dispatch_qsa_attention(
                 query_starts=batch.query_starts,
                 request_indices=batch.request_indices,
                 prepared=prepared,
+                **extra_union_kwargs,
             )
+        if single_full_union:
+            single_result = batch_out
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
         qsa_gbsa_attention(
@@ -253,4 +274,6 @@ def dispatch_qsa_attention(
             seq_lens,
             output[rows],
         )
+    if single_result is not None:
+        return single_result
     return output
