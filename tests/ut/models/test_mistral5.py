@@ -62,6 +62,27 @@ class TestMistral5Nano(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
                 Mistral5NanoConfig.verify_and_update_config(config)
 
+    def test_prefix_caching_leaves_prefill_splits_to_the_scheduler(self):
+        attention = self._import_nano("attention")
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            compilation_config=CompilationConfig(),
+            cache_config=CacheConfig(enable_prefix_caching=True),
+            parallel_config=ParallelConfig(tensor_parallel_size=1, distributed_executor_backend="mp"),
+            speculative_config=None,
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
+        # Prefill stores the recurrent state only at the end of its chunk, and
+        # every chunk length is exact, so Nano asks the scheduler for no chunk
+        # alignment and advertises no in-prefill checkpoint. Advertising one
+        # would stop the mamba block-aligned splits the cached states need.
+        self.assertIsNone(attention.NanoGDP.get_cache_checkpoint_alignment(SimpleNamespace()))
+        self.assertEqual(attention.NanoGDP.get_prefill_chunk_alignment(SimpleNamespace()), 1)
+        config.speculative_config = SimpleNamespace()
+        with self.assertRaisesRegex(ValueError, "speculative"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+
     def test_prefill_chunks_follow_householder_steps_per_request(self):
         builder = object.__new__(NanoGDPMetadataBuilder)
         text = SimpleNamespace(linear_num_householder=3, linear_num_value_heads=24)

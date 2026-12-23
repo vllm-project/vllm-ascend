@@ -43,6 +43,13 @@ class NanoGDP(MistralGDPAttention):
             spec, {"q": self.q_dim // self.tp_size, "k": self.k_dim // self.tp_size, "v": self.v_dim // self.tp_size}
         )
 
+    def get_cache_checkpoint_alignment(self):
+        # Prefill stores the recurrent state only at the end of its chunk, so
+        # the scheduler has to keep splitting prefills on the mamba block
+        # boundaries the cached states belong to. Advertising an alignment
+        # here would stop it, and nothing would write the skipped boundaries.
+        return None
+
     def _conv_filter(self):
         """The filter as [inputs, dim], the layout both convolution kernels read.
 
