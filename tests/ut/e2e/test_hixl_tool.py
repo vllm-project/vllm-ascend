@@ -213,6 +213,53 @@ class TestHixlTool(unittest.TestCase):
         self.assertEqual(env["ASCEND_PROCESS_LOG_PATH"], str(logs))
         child.kill.assert_not_called()
 
+    def test_container_probe_uses_dcmi_path_and_keeps_cgroup_private(self):
+        proc = self.output.parent / "proc"
+        (proc / "self").mkdir(parents=True)
+        command = ["/usr/bin/systemd-detect-virt", "-c"]
+        for cgroup, marker in (("docker/abc", True), ("Docker-abc.scope", True), ("kubepods/abc", False)):
+            (proc / "self/cgroup").write_text(f"0::/{cgroup}\n")
+            with (
+                self.subTest(cgroup=cgroup),
+                patch.object(hixl_diagnostics, "_PROC", proc),
+                patch("subprocess.run", return_value=subprocess.CompletedProcess(command, 1)) as run,
+                redirect_stdout(io.StringIO()) as log,
+            ):
+                hixl_diagnostics._log_container(self.env)
+                self.assertIn(f"docker_marker={marker}", log.getvalue())
+                self.assertNotIn(cgroup, log.getvalue())
+                self.assertIn("systemd-detect-virt exit=1", log.getvalue())
+                run.assert_called_once_with(command, env=self.env, timeout=10)
+
+    def test_timeout_follows_children_of_worker_threads_before_debugging(self):
+        proc = self.output.parent / "proc"
+        for pid, tid, wait, children in [
+            (10, 10, "do_wait", ""),
+            (10, 11, "do_wait", "20 21"),
+            (20, 20, "futex", "30"),
+        ]:
+            task = proc / str(pid) / "task" / str(tid)
+            task.mkdir(parents=True)
+            (task / "comm").write_text("hixl_tool\n")
+            (task / "wchan").write_text(wait)
+            (task / "children").write_text(children)
+        (proc / "20/task/20/stack").write_text("futex_wait\n")
+        # Both missing tasks and an unavailable debugger must leave the snapshot intact.
+        with (
+            patch.object(hixl_diagnostics, "_PROC", proc),
+            patch("subprocess.run", side_effect=FileNotFoundError) as run,
+            redirect_stdout(io.StringIO()) as log,
+        ):
+            hixl_diagnostics._log_timeout(10, self.env)
+        self.assertIn("pid=10 tid=11 name=hixl_tool wchan=do_wait children=[20 21]", log.getvalue())
+        self.assertIn("pid=20 tid=20 name=hixl_tool wchan=futex children=[30]", log.getvalue())
+        self.assertIn("tid=20 kernel stack: futex_wait", log.getvalue())
+        self.assertIn("Cannot list tasks for pid=21", log.getvalue())
+        self.assertIn("Cannot list tasks for pid=30", log.getvalue())
+        self.assertIn("attach 20", run.call_args.args[0])
+        self.assertNotIn("attach 21", run.call_args.args[0])
+        self.assertEqual(run.call_args.args[0].count("thread apply all bt 20"), 2)
+
     def test_tool_errors_propagate(self):
         for error in (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             directory = self.output / error.__name__

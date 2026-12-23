@@ -9,14 +9,33 @@ import time
 from pathlib import Path
 from tempfile import mkdtemp
 
+_PROC = Path("/proc")
+_MAX_PROCESSES = 8
+
 
 def _diagnose(command: list[str], env: dict[str, str]) -> None:
     """Keep optional checks bounded and let the CLI determine whether the test passes."""
     print(f"[HIXL] Checking {command[0]}", flush=True)
     try:
-        subprocess.run(command, env=env, check=True, timeout=10)
+        result = subprocess.run(command, env=env, timeout=10)
+        print(f"[HIXL] {command[0]} exit={result.returncode}", flush=True)
     except (OSError, subprocess.SubprocessError) as error:
         print(f"[HIXL] Diagnostic unavailable: {error}", flush=True)
+
+
+def _log_container(env: dict[str, str]) -> None:
+    # DCMI can fall back to this exact command when neither Docker marker matches.
+    # Report the match without publishing the runner's cgroup paths.
+    print(f"[HIXL] /.dockerenv exists={os.access('/.dockerenv', os.F_OK)}", flush=True)
+    try:
+        cgroup = (_PROC / "self/cgroup").read_text(errors="replace").lower()
+        marker = "docker-" in cgroup or "docker/" in cgroup
+        print(f"[HIXL] /proc/self/cgroup docker_marker={marker}", flush=True)
+    except OSError as error:
+        print(f"[HIXL] Cannot read cgroup: {error}", flush=True)
+    detector = "/usr/bin/systemd-detect-virt"
+    print(f"[HIXL] {detector} -c executable={os.access(detector, os.X_OK)}", flush=True)
+    _diagnose([detector, "-c"], env)
 
 
 def _log_runtime(tool: str, env: dict[str, str]) -> None:
@@ -27,6 +46,7 @@ def _log_runtime(tool: str, env: dict[str, str]) -> None:
         print(f"[HIXL] Topology file readability in {topo}: {files}", flush=True)
     except OSError as error:
         print(f"[HIXL] Cannot list topology files: {error}", flush=True)
+    _log_container(env)
     _diagnose(["npu-smi", "info"], env)
     _diagnose(["ldd", tool], env)
     # DCMI is loaded with dlopen, so ldd alone cannot verify its availability.
@@ -41,40 +61,63 @@ else:
     _diagnose([sys.executable, "-c", dcmi_check], env)
 
 
-def _log_timeout(pid: int, env: dict[str, str]) -> None:
-    # Save wait channels even in minimal images with no ps or debugger.
-    tasks = Path(f"/proc/{pid}/task")
+def _read_proc(path: Path) -> str:
     try:
-        for task in sorted(tasks.iterdir()):
-            try:
-                name = (task / "comm").read_text(errors="replace").strip()
-                wait = (task / "wchan").read_text().strip()
-                print(f"[HIXL] tid={task.name} name={name} wchan={wait}", flush=True)
-            except FileNotFoundError:
-                continue  # Thread exited during inspection.
+        return path.read_text(errors="replace").strip()
     except OSError as error:
-        print(f"[HIXL] Cannot read thread state: {error}", flush=True)
-    # Some runners allow attaching to our own child. Do not print frame arguments.
-    _diagnose(
-        [
-            "gdb",
-            "-nx",
-            "-batch",
-            "-iex",
-            "set auto-load off",
-            "-iex",
-            "set debuginfod enabled off",
-            "-iex",
-            "set print frame-arguments none",
-            "-p",
-            str(pid),
-            "-ex",
-            "thread apply all bt 20",
-            "-ex",
-            "detach",
-        ],
-        env,
-    )
+        # Tasks may exit between reads, and kernel stacks can require extra privileges.
+        return f"<{type(error).__name__}>"
+
+
+def _log_process_tree(pid: int) -> list[int]:
+    """Follow children of every thread before attaching a debugger to any process."""
+    discovered = [pid]
+    targets = [pid]
+    # Appending here visits children in breadth-first order and bounds the whole snapshot.
+    for current in discovered:
+        try:
+            tasks = sorted((_PROC / str(current) / "task").iterdir())
+        except OSError as error:
+            print(f"[HIXL] Cannot list tasks for pid={current}: {error}", flush=True)
+            continue
+        if current != pid:
+            targets.append(current)
+        for task in tasks:
+            name = _read_proc(task / "comm")
+            wait = _read_proc(task / "wchan")
+            children = _read_proc(task / "children")
+            print(f"[HIXL] pid={current} tid={task.name} name={name} wchan={wait} children=[{children}]", flush=True)
+            if task.name == str(current) or wait == "do_wait":
+                print(f"[HIXL] tid={task.name} kernel stack: {_read_proc(task / 'stack')}", flush=True)
+            for child in children.split():
+                if len(discovered) >= _MAX_PROCESSES:
+                    break
+                if child.isdecimal() and int(child) not in discovered:
+                    discovered.append(int(child))
+    return targets
+
+
+def _log_timeout(pid: int, env: dict[str, str]) -> None:
+    pids = _log_process_tree(pid)
+    # One bounded session for the whole tree. Do not print frame arguments.
+    command = [
+        "gdb",
+        "-nx",
+        "-batch",
+        "-iex",
+        "set auto-load off",
+        "-iex",
+        "set debuginfod enabled off",
+        "-iex",
+        "set print frame-arguments none",
+        "-p",
+        str(pid),
+    ]
+    for target in pids:
+        if target != pid:
+            command.extend(["-ex", f"attach {target}"])
+        command.extend(["-ex", "thread apply all bt 20", "-ex", "detach"])
+    _diagnose(command, env)
 
 
 def run_hixl_tool(command: list[str], *, directory: Path, env: dict[str, str], timeout: int) -> None:
