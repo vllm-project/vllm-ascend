@@ -117,6 +117,22 @@ def _get_hdk_version() -> Version | None:
     return None
 
 
+def supports_eager_pool_init(kv_role: str) -> bool:
+    """Check driver support before joining a Decode pool."""
+    if is_950():
+        return True
+    version = _get_hdk_version()
+    if version is None:
+        return False
+    if version >= Version("26.1.0"):
+        return True
+    assert kv_role != "kv_consumer", (
+        "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
+        "Remove AscendStoreConnector from the decode node or upgrade HDK."
+    )
+    return False
+
+
 class BaseKVPoolWorker(PoolCachePolicy, ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
@@ -440,16 +456,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
         backend_kwargs = {}
         # Backends still decide whether their transport supports lazy initialization.
-        is_a5 = is_950()
-        hdk_version = None if is_a5 else _get_hdk_version()
-        if is_a5 or (hdk_version is not None and hdk_version >= Version("26.1.0")):
+        if supports_eager_pool_init(self.kv_role):
             backend_kwargs["lazy_init"] = False
         else:
-            if hdk_version is not None:
-                assert self.kv_role != "kv_consumer", (
-                    "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
-                    "Remove AscendStoreConnector from the decode node or upgrade HDK."
-                )
             cache_dtype = self.vllm_config.cache_config.cache_dtype
             packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
             architectures = getattr(self.hf_config, "architectures", None) or []

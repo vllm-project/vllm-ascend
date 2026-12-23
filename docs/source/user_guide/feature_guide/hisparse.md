@@ -100,6 +100,68 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+#### Contributing Decode DRAM to MemCache during Pull
+
+With disaggregated SFA serving, Prefill can reuse prefixes stored in spare Decode
+DRAM while HiSparse maintains its own Host mirror. Follow the
+[MemCache deployment guide](kv_cache_pool_ascend_store.md) to configure the
+MetaService and LocalServices. Budget the MemCache contribution separately
+from HiSparse's `host_pool_gib` on each worker.
+
+On Prefill, use a `kv_producer` MultiConnector with `MooncakeConnectorV2`
+(`transfer_backend=memfabric`, `use_layerwise=false`) and `AscendStoreConnector`
+(`backend=memcache`, `enable_lookup=true`). Keep HiSparse on Decode only.
+Use the same block size and MemFabric protocol on both endpoints.
+
+On Decode, set `PP=PCP=DCP=1`, enable `eager_host_mirror` and omit speculative
+decoding. Use the following built-in connectors in this order with
+`--kv-transfer-config`. Choose the Host pool size for your workload.
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"host_pool_gib": 4}
+      },
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": 28100,
+        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": false}
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "enable_lookup": false,
+          "save_decode_cache": false,
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+The Decode Store joins MemCache without looking up prefixes, saving generated
+KV or registering model buffers. Leave `load_async` disabled and omit
+`store_tp_size`. Pull handles all request transfers to Decode. With standalone
+MemCache, the separate LocalService owns the capacity and the worker must
+contribute zero DRAM and HBM.
+
+To check where requests hit, temporarily set the Prefill pool contribution to
+zero and use only the Decode node as a capacity provider. Disable local prefix
+caching, send the same prompt twice and check the Prefill
+[pool counters](#monitoring-ascendstore-prefix-reuse). Confirm that the
+MetaService reports the expected Decode DRAM. Decode external hits can count
+P/D transfers, so they do not establish a MemCache hit.
+
 #### Prefill DCP with HiSparse on Decode
 
 Use P/D Pull mode (`use_layerwise` unset or `false`, with `"transfer_backend": "memfabric"` on
