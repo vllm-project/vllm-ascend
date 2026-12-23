@@ -36,6 +36,9 @@ configuration.
 Encoder ACL graph path: sub-batch selection slices the raw payloads first and
 preprocesses only the selected items, so resize/patchify/normalize run exactly
 once per item no matter how many sub-batches or capture paths consume it.
+
+The raw-pixel path copies each CHW image directly into the flat batch
+buffer, avoiding an intermediate contiguous copy for strided images.
 """
 
 import torch
@@ -71,6 +74,13 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
 # sub-batches (and the DP path re-selects rank-local subsets), so without this
 # marker a nested selection would normalize the patches a second time.
 _DEVICE_PREPROCESS_DONE = "_ascend_device_preprocess_done"
+
+
+def _pil_rgb_to_chw(image: Image.Image) -> torch.Tensor:
+    """Expose packed RGB pixels as a strided CHW tensor."""
+    # PyTorch tensors are writable, whereas PIL's tobytes() returns immutable bytes.
+    pixels = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8)
+    return pixels.view(image.height, image.width, 3).permute(2, 0, 1)
 
 
 def _all_uint8(images) -> bool:
@@ -146,7 +156,11 @@ class AscendQwen2VLImageProcessor(Qwen2VLImageProcessor):
                 return_tensors,
                 **kwargs,
             )
-        flats, grids, hws = [], [], []
+        grids, hws = [], []
+        pixel_values = torch.empty(
+            sum(image.numel() for image in images), dtype=torch.uint8, device=images[0].device if images else "cpu"
+        )
+        offset = 0
         for image in images:  # (C, H, W) uint8 at original resolution
             _, h, w = image.shape
             rh, rw = smart_resize(
@@ -154,15 +168,31 @@ class AscendQwen2VLImageProcessor(Qwen2VLImageProcessor):
             )
             grids.append([1, rh // patch_size, rw // patch_size])
             hws.append([h, w])
-            flats.append(image.reshape(-1).contiguous())
+            end = offset + image.numel()
+            pixel_values[offset:end].view_as(image).copy_(image)
+            offset = end
         return BatchFeature(
             data={
-                "pixel_values": torch.cat(flats),
+                "pixel_values": pixel_values,
                 "image_grid_thw": torch.tensor(grids, dtype=torch.long),
                 "image_hw": torch.tensor(hws, dtype=torch.long),
             },
             tensor_type=return_tensors,
         )
+
+    def _prepare_image_like_inputs(self, images, *args, expected_ndims=3, **kwargs):
+        """Leave structure, mode, device and format conversions to Transformers."""
+        if (
+            not args
+            and expected_ndims == 3
+            and kwargs.get("device") is None
+            and kwargs.get("input_data_format") is None
+            and isinstance(images, (list, tuple))
+            and images
+            and all(isinstance(img, Image.Image) and img.mode == "RGB" and 0 not in img.size for img in images)
+        ):
+            return [_pil_rgb_to_chw(img) for img in images]
+        return super()._prepare_image_like_inputs(images, *args, expected_ndims=expected_ndims, **kwargs)
 
 
 class _AscendProcessorMixin:
