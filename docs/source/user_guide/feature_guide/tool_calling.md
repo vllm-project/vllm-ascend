@@ -35,14 +35,14 @@ Tool calling lets the model select a client-defined function and return its argu
 ### Environment Preparation
 
 - A deployed model service, as described in the model tutorial. See [Supported Models](../support_matrix/supported_models.md) and the [Feature Guide](index.md) for the wider support matrix and configuration options.
-- For Gemma4, the Gemma4 tool chat template from vLLM downloaded to an absolute path, such as `/root/.cache/tool_chat_template_gemma4.jinja` (see the Gemma4 command below).
+- For Gemma4, the Gemma4 tool chat template from vLLM downloaded to an absolute path inside the serving environment (for example, `/root/.cache/tool_chat_template_gemma4.jinja` after entering the container; see the Gemma4 command below).
 
 ### Usage Example
 
-Add both `--enable-auto-tool-choice` and the model-specific `--tool-call-parser` to the `vllm serve` command. The following example uses [Qwen3-Dense](../../tutorials/models/Qwen3-Dense.md):
+Add both `--enable-auto-tool-choice` and the model-specific `--tool-call-parser` to the `vllm serve` command. The following example serves the Qwen3-8B checkpoint from [Qwen3-Dense](../../tutorials/models/Qwen3-Dense.md):
 
 ```bash
-vllm serve <model_path> \
+vllm serve Qwen/Qwen3-8B \
   --served-model-name qwen3 \
   --enable-auto-tool-choice \
   --tool-call-parser hermes
@@ -85,14 +85,17 @@ Supported models and parsers:
 | Qwen4-35B-A3B | `qwen4` | [Qwen4-35B-A3B](../../tutorials/models/Qwen4-35B-A3B.md) |
 | Step-5-Preview | `step5` | [Step-5-Preview](../../tutorials/models/Step-5-Preview.md) |
 
-Gemma4 requires an absolute path to the Gemma4 tool chat template from vLLM. Download the template, then pass it to the command:
+Parser availability depends on the vLLM version bundled with vLLM Ascend. For example, vLLM v0.22.1 does not register the `dots` parser used by [Dots3 Note](../../tutorials/models/Dots3-Note.md), and vLLM v0.23.0 does not register the `hy_v4` tool or reasoning parsers used by [Hy4-preview](../../tutorials/models/Hy4-preview.md) and the related Hy4 models. Use a vLLM build that provides the parser before passing these flags; vLLM v0.35.0 provides both `dots` and `hy_v4`.
+
+Gemma4 requires an absolute path to the Gemma4 tool chat template from vLLM. Run the template download inside the serving environment (for example, after entering the container, where the prebuilt image mounts the host user cache at `/root/.cache`), then pass the template to the command. The following example uses the `google/gemma-4-31B-it` checkpoint; substitute a local model path if you downloaded the weights, and see the [Gemma4 tutorial](../../tutorials/models/Gemma4.md) for the complete deployment command:
 
 ```bash
 curl -fsSL -o /root/.cache/tool_chat_template_gemma4.jinja \
   https://raw.githubusercontent.com/vllm-project/vllm/{{ vllm_version }}/examples/tool_chat_template_gemma4.jinja
 
-vllm serve <model_path> \
+vllm serve google/gemma-4-31B-it \
   --served-model-name gemma4 \
+  --trust-remote-code \
   --enable-auto-tool-choice \
   --tool-call-parser gemma4 \
   --chat-template /root/.cache/tool_chat_template_gemma4.jinja
@@ -100,7 +103,7 @@ vllm serve <model_path> \
 
 ### Verifying the Feature
 
-After the service starts, send a chat completion request that contains a tool definition:
+After the service starts, send a chat completion request that contains a tool definition. The request below uses `"model": "qwen3"` to select the Qwen3 example above; if you started the Gemma4 example, change it to `"model": "gemma4"`:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -124,7 +127,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-Expected result: the response returns HTTP 200, `choices[0].message.tool_calls` contains an entry for `get_weather` with a JSON arguments object, and `choices[0].finish_reason` is `tool_calls`. The exact content depends on the model and the request.
+Expected result: the response returns HTTP 200. Because `tool_choice` is `auto`, the model decides whether to call the tool, so it can return a normal assistant message with `choices[0].finish_reason` set to `stop` and no `tool_calls`. When it selects the tool, `choices[0].message.tool_calls` contains an entry for `get_weather` and `choices[0].finish_reason` is `tool_calls`; `choices[0].message.tool_calls[0].function.arguments` is a JSON-encoded string such as `'{"city": "Paris"}'`, not a JSON object. The exact content depends on the model and the request.
 
 ## Configuration Parameters
 

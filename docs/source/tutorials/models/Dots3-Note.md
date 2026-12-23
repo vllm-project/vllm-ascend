@@ -232,8 +232,6 @@ Suitable for pure text dialogue, mathematical reasoning, and long-context scenar
 ```bash
 vllm serve "$MODEL_PATH" \
     --served-model-name "$SERVED_NAME" \
-    --enable-auto-tool-choice \
-    --tool-call-parser dots \
     --tensor-parallel-size 16 \
     --enable-expert-parallel \
     --speculative-config \
@@ -272,8 +270,6 @@ Start inside the container:
 ```bash
 vllm serve "$MODEL_PATH" \
     --served-model-name "$SERVED_NAME" \
-    --enable-auto-tool-choice \
-    --tool-call-parser dots \
     --tensor-parallel-size 16 \
     --enable-expert-parallel \
     --additional-config \
@@ -313,8 +309,6 @@ Start inside the container:
 ```bash
 vllm serve "$MODEL_PATH" \
     --served-model-name "$SERVED_NAME" \
-    --enable-auto-tool-choice \
-    --tool-call-parser dots \
     --tensor-parallel-size 16 \
     --enable-expert-parallel \
     --speculative-config \
@@ -341,7 +335,7 @@ vllm serve "$MODEL_PATH" \
 
 Keep this terminal running. After passing the health check in Section 5.6, proceed to Section 6.3.
 
-All three startup commands enable function calling with `--enable-auto-tool-choice --tool-call-parser dots`. The `dots` parser converts Dots3 Note's native XML tool-call format into OpenAI-compatible `tool_calls`. Add these flags only when requests use `tools`. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
+Tool calling requires a vLLM build that provides the `dots` tool parser, which converts Dots3 Note's native XML tool-call format into OpenAI-compatible `tool_calls`. The `dots` parser is not available in the vLLM 0.22.1 release used for the validation in this document, so the baseline startup commands omit it. On a vLLM and vLLM-Ascend build that includes the `dots` parser, such as vLLM v0.35.0, add `--enable-auto-tool-choice --tool-call-parser dots` to the startup command when requests use `tools`. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
 
 ### 5.5 Parameter Description
 
@@ -360,8 +354,6 @@ The parameter classification and descriptions refer to the vLLM official [Engine
 | `--async-scheduling` | On | Asynchronous scheduling, decoupling scheduling from inference, improving throughput |
 | `--max-num-seqs` | 4 for text-only / audio; 16 for image | Maximum number of concurrent sequences per batch; should match the client concurrency and the memory budget of the corresponding form |
 | `--generation-config` | `vllm` | Generation config source: `vllm` means not loading the model's own generation config and using vLLM defaults |
-| `--enable-auto-tool-choice` | On | Enables the model to select tools when requests contain `tools` |
-| `--tool-call-parser` | `dots` | Parses Dots3 Note's native XML tool-call format into OpenAI-compatible `tool_calls` |
 | `--compilation-config` | see §5.5.4 | Compilation / graph capture configuration (`VLLM_COMPILE`, `FULL_DECODE_ONLY`, capture sizes) |
 | `--additional-config` | see §5.5.4 | vLLM-Ascend additional configuration (FusedMC2) |
 | `--port` | 8000 | Service listening port |

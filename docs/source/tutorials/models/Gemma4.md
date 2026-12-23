@@ -33,14 +33,14 @@ Both MXFP4 checkpoints contain a `quant_model_description.json` file and require
 
 ### 3.2 Tool Calling Chat Template
 
-Gemma4 tool calling requires the Gemma4 tool chat template from vLLM. Download it to an absolute path before starting the service so the launch commands work from any working directory, including wheel installations:
+Gemma4 tool calling requires the Gemma4 tool chat template from vLLM. Download it to an absolute path inside the serving environment so the launch commands work from any working directory, including wheel installations. Run the following command after entering the container in Section 4.1; the prebuilt image mounts the host user cache at `/root/.cache` as described in the [installation guide](../../getting_started/installation.md):
 
 ```shell
 curl -fsSL -o /root/.cache/tool_chat_template_gemma4.jinja \
   https://raw.githubusercontent.com/vllm-project/vllm/{{ vllm_version }}/examples/tool_chat_template_gemma4.jinja
 ```
 
-If you download the template to a different location, replace `/root/.cache/tool_chat_template_gemma4.jinja` in the launch commands with that absolute path.
+If you prepare the template on the host instead, place it in the host directory mounted to `/root/.cache` or mount the directory that contains it, and replace `/root/.cache/tool_chat_template_gemma4.jinja` in the launch commands with the in-container absolute path.
 
 ## 4 Installation
 
@@ -185,7 +185,7 @@ Common Issues Tip: If the service fails to start, HBM is insufficient, or reques
 - `--enforce-eager`: enables eager execution for baseline verification.
 - `--compilation-config`: configures graph execution. `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, and `PIECEWISE` is also supported.
 - `--trust-remote-code`: allows vLLM to load model-specific code when required by the model repository.
-- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template /root/.cache/tool_chat_template_gemma4.jinja`: enable function calling for Gemma4's native tool-call protocol. The chat template must be downloaded to this absolute path as described in Section 3.2. Omit these flags if requests do not use `tools`.
+- `--enable-auto-tool-choice`, `--tool-call-parser gemma4`, and `--chat-template /root/.cache/tool_chat_template_gemma4.jinja`: enable function calling for Gemma4's native tool-call protocol. The chat template must be downloaded to this absolute path inside the serving environment as described in Section 3.2. Omit these flags if requests do not use `tools`.
 
 #### Service Verification
 

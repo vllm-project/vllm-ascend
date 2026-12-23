@@ -34,11 +34,11 @@ The features below are the ones enabled by the verified deployment commands in [
 | W8A8 Quantization | Loads the W8A8 quantized weights (Ascend quantization). | `--quantization ascend` |
 | Automatic Prefix Caching | Reuses the KV cache for shared prompt prefixes. | `--enable-prefix-caching` |
 | Speculative Decoding (MTP) | Uses the native MTP layer for Multi-Token Prediction. | `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'` |
-| Tool Calling | Parses HY4 tool calls and separates reasoning from the final answer. | `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` |
+| Tool Calling (optional) | Parses HY4 tool calls and separates reasoning from the final answer when the parsers are available. | Add `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` on a vLLM build that provides both `hy_v4` parsers; not available in vLLM v0.23.0. |
 | Decode Graph Capture | Captures the decode phase into a graph to reduce kernel launch overhead. | `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` |
 | NPUGraph EX | Ascend-specific graph execution optimization. | `--additional-config '{"ascend_compilation_config": {"enable_npugraph_ex": true}}'` |
 
-> **Note:** The features listed above are the ones enabled in the verified deployment commands in this document. Other features, such as LoRA, Pipeline Parallel, and Prefill-Decode Disaggregation, are not verified in this document.
+> **Note:** The features listed above are the ones enabled in the verified deployment commands in this document, except optional Tool Calling, which requires a vLLM build that provides both `hy_v4` parsers. Other features, such as LoRA, Pipeline Parallel, and Prefill-Decode Disaggregation, are not verified in this document.
 
 ## 3 Prerequisites
 
@@ -148,9 +148,6 @@ vllm serve /path/to/Hy4-preview-w8a8 \
   --max-num-batched-tokens 512 \
   --enable-expert-parallel \
   --trust-remote-code \
-  --enable-auto-tool-choice \
-  --tool-call-parser hy_v4 \
-  --reasoning-parser hy_v4 \
   --quantization ascend \
   --gpu-memory-utilization 0.92 \
   --seed 1024 \
@@ -158,6 +155,8 @@ vllm serve /path/to/Hy4-preview-w8a8 \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
   --additional-config '{"enable_mlapo": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true}}'
 ```
+
+The baseline command above does not enable tool calling or a reasoning parser. The `hy_v4` tool and reasoning parsers are not registered in vLLM v0.23.0, which is the base version of the `quay.io/ascend/vllm-ascend:hy4-a3` image. On a vLLM and vLLM-Ascend build that provides both `hy_v4` parsers, such as vLLM v0.35.0, add `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` to the startup command when requests use `tools` or need structured reasoning output. In multi-node deployment, keep these flags on the API-serving node. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
 
 ### 5.2 Multi-Node Co-Located Deployment
 
@@ -211,9 +210,6 @@ vllm serve ${MODEL} \
   --max-model-len 96000 \
   --max-num-batched-tokens 1024 \
   --trust-remote-code \
-  --enable-auto-tool-choice \
-  --tool-call-parser hy_v4 \
-  --reasoning-parser hy_v4 \
   --quantization ascend \
   --gpu-memory-utilization 0.85 \
   --enable-prefix-caching \
@@ -261,9 +257,6 @@ vllm serve ${MODEL} \
   --max-model-len 96000 \
   --max-num-batched-tokens 1024 \
   --trust-remote-code \
-  --enable-auto-tool-choice \
-  --tool-call-parser hy_v4 \
-  --reasoning-parser hy_v4 \
   --quantization ascend \
   --gpu-memory-utilization 0.85 \
   --enable-prefix-caching \
@@ -308,10 +301,10 @@ INFO:     [IP]:[PORT] - "POST /v1/chat/completions HTTP/1.1" 200 OK
 The response has the following field-level expectations:
 
 - `model` is `hy4` and `choices[0].finish_reason` is `stop`.
-- With the `hy_v4` reasoning parser enabled, `choices[0].message.reasoning` contains the reasoning text and `choices[0].message.content` contains only the final answer (for example, `I am Hunyuan, a large model developed by Tencent.`) without reasoning text or channel markers.
+- The baseline commands above do not enable a reasoning parser. On a vLLM build that provides and enables `--reasoning-parser hy_v4`, `choices[0].message.reasoning` contains the reasoning text and `choices[0].message.content` contains only the final answer (for example, `I am Hunyuan, a large model developed by Tencent.`) without reasoning text or channel markers; without that parser, the raw reasoning text and channel markers may remain in `content`.
 - The exact reasoning and answer wording depends on the model and request; `usage` reports the prompt, completion, and total token counts.
 
-The startup commands also enable tool calling with `--enable-auto-tool-choice --tool-call-parser hy_v4` and the paired `--reasoning-parser hy_v4`. Keep these flags on the API-serving node in multi-node deployment, and add them only when requests use `tools` or need structured reasoning output. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
+The baseline startup commands do not enable tool calling or a reasoning parser; see Section 5.1 for the version-gated `hy_v4` flags to add when requests use `tools` or need structured reasoning output. See [Tool Calling](../../user_guide/feature_guide/tool_calling.md) for a request example.
 
 ## 7 Accuracy Evaluation
 
