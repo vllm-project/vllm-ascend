@@ -10,7 +10,7 @@ recipe:
   variant: ascend_w4a8
   deploy_type: pd_cluster
   preset: ascend_a3_w4a8_pd
-  extra_env:
+  extra_env: &recipe_extra_env
     TORCH_EXTENSIONS_DIR: "/tmp/te_fresh"
     CANN_OP_BUIDER_NO_FREINT_CACHE: "1"
 
@@ -41,16 +41,15 @@ config:
     dp_address: "${NODE_1_IP}"
 
 env_common: &env_common
-  VLLM_USE_MODELSCOPE: "true"
+  <<: *recipe_extra_env
+  VLLM_USE_MODELSCOPE: "True"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  VLLM_USE_FASTOKENS: "1"
+  VLLM_USE_RUST_FRONTEND: "0"
   SERVER_PORT: "${PORT}"
   ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
-  VLLM_RPC_TIMEOUT: "3600000"
-  VLLM_ENGINE_READY_TIMEOUT_S: "360000"
-  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
-  HCCL_EXEC_TIMEOUT: "204"
-  HCCL_CONNECT_TIMEOUT: "120"
-  OMP_PROC_BIND: "false"
-  OMP_NUM_THREADS: "10"
+  VLLM_ENGINE_READY_TIMEOUT_S: "36000"
+  HCCL_EXEC_TIMEOUT: "3600"
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   LD_LIBRARY_PATH: "$LD_LIBRARY_PATH:/usr/local/lib/"
   https_proxy: ""
@@ -64,9 +63,7 @@ env_common: &env_common
 
 env_prefill: &env_prefill
   <<: *env_common
-  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions/deepseek-v41"
   HCCL_BUFFSIZE: "1024"
-  TASK_QUEUE_ENABLE: "1"
   HCCL_OP_EXPANSION_MODE: "AIV"
 
 env_decode: &env_decode
@@ -82,6 +79,9 @@ templates:
       - "0.0.0.0"
       - --port
       - $SERVER_PORT
+      - --served-model-name
+      - "dsv41"
+      - ${MODEL}
       - --data-parallel-size
       - ${DP_SIZE}
       - --data-parallel-rank
@@ -95,6 +95,9 @@ templates:
       - --prefill-context-parallel-size
       - ${CP_SIZE}
       - --enable-expert-parallel
+      - --enable-eplb
+      - --eplb-config
+      - '{"window_size": 100, "step_interval": 200, "num_redundant_experts": 16}'
       - --seed
       - "1024"
       - --max-model-len
@@ -127,9 +130,9 @@ templates:
       - --engram-config
       - '{"cpu_offload": true, "dp_shared_memory": true}'
       - --additional-config
-      - '{"enable_cpu_binding": true, "enable_fused_mc2": 2, "enable_flashcomm1": false, "multistream_overlap_shared_expert": false}'
+      - '{"enable_cpu_binding": true, "weight_nz_mode": 2, "enable_fused_mc2": 3, "enable_flashcomm1": false, "multistream_overlap_shared_expert": false, "enable_shared_expert_dp": true}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "engine_id": "0", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 2}, "decode": {"dp_size": 8, "tp_size": 2}}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 2, "pp_size": 1, "pcp_size": 4, "dcp_size": 1}, "decode": {"dp_size": 8, "tp_size": 2, "pp_size": 1, "pcp_size": 1, "dcp_size": 1}}}'
 
   - node_index: 1
     envs:
@@ -139,6 +142,9 @@ templates:
       - "0.0.0.0"
       - --port
       - $SERVER_PORT
+      - --served-model-name
+      - "dsv41"
+      - ${MODEL}
       - --data-parallel-size
       - ${DP_SIZE}
       - --data-parallel-rank
@@ -157,7 +163,7 @@ templates:
       - --max-model-len
       - "1048576"
       - --max-num-batched-tokens
-      - "512"
+      - "432"
       - --max-num-seqs
       - "72"
       - --async-scheduling
@@ -184,11 +190,11 @@ templates:
       - --compilation-config
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
       - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30100", "engine_id": "1", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 2}, "decode": {"dp_size": 8, "tp_size": 2}}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30100", "kv_connector_extra_config": {"prefill": {"dp_size": 2, "tp_size": 2, "pp_size": 1, "pcp_size": 4, "dcp_size": 1}, "decode": {"dp_size": 8, "tp_size": 2, "pp_size": 1, "pcp_size": 1, "dcp_size": 1}}}'
       - --engram-config
       - '{"cpu_offload": true, "dp_shared_memory": true}'
       - --additional-config
-      - '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "recompute_scheduler_enable": true}'
+      - '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, "enable_cpu_binding": true, "weight_nz_mode": 2, "recompute_scheduler_enable": true, "enable_fused_mc2": 3}'
 
 benchmarks:
   acc-gpqa:
