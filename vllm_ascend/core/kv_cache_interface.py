@@ -295,16 +295,14 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         )
 
     @property
-    def real_page_size_bytes(self) -> int:
-        return (
-            self.num_states
-            * self.num_kv_heads
-            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
-        )
+    def state_content_size_bytes(self) -> int:
+        # Core uses this width for both page allocation and kernel-page splits.
+        return super().state_content_size_bytes + self.scale_dim * get_dtype_size(self.scale_dtype)
 
     @property
     def unpadded_page_size_bytes(self) -> int:
-        return self.real_page_size_bytes
+        # Logical head slots may differ from the number of stored MLA vectors.
+        return self.num_states * self.num_kv_heads * self.state_content_size_bytes
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:

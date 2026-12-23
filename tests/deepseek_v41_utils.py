@@ -304,11 +304,8 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
 
 
 def allocate_cache_views(config, device="cpu"):
+    from tests.kv_cache_utils import cache_groups, create_kv_cache_runtime_views
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-    from vllm_ascend.worker.v2.attn_utils import (
-        _get_cache_attention_groups,
-        create_kv_cache_runtime_views,
-    )
 
     specs = {name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
     context = SimpleNamespace(
@@ -320,7 +317,7 @@ def allocate_cache_views(config, device="cpu"):
     caches = create_kv_cache_runtime_views(
         config,
         raw,
-        _get_cache_attention_groups(config, layers, {}),
+        cache_groups(config, layers),
         [get_group_layout(group).block_size for group in config.kv_cache_groups],
         {},
     )

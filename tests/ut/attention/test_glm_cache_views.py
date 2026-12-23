@@ -19,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
@@ -152,7 +153,7 @@ def _allocate_unified(
         patch.object(attn_utils, "_allocate_kv_cache", side_effect=AssertionError("Must not use legacy allocator")),
         patch.object(attn_utils, "_reshape_kv_cache_v2", side_effect=AssertionError("Must not use legacy reshape")),
     ):
-        caches = attn_utils.allocate_kv_cache_main(
+        caches = allocate_cache(
             config,
             torch.device("cpu"),
             runtime.cache_config.get_resolved_kv_cache_layout(),
@@ -632,7 +633,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+    caches = allocate_cache(config, torch.device("cpu"), layout, sizes)
     if vllm_version_is("0.35.0"):
         assert caches is legacy.return_value
     else:
@@ -676,7 +677,7 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", MagicMock(side_effect=AssertionError("unexpected fallback")))
     with pytest.raises(ValueError, match="share one backing allocation"):
-        attn_utils.allocate_kv_cache_main(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
+        allocate_cache(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
 
 
 @pytest.mark.parametrize("offset,message", [(1, "aligned"), (900, "exceeds")])
@@ -1311,7 +1312,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
         MagicMock(side_effect=AssertionError("KVPP must not use legacy reshape")),
     )
     sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
+    caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
     assert len(allocations) == 1
     assert allocations[0].numel() == backing_size
     assert len(caches[f"model.layers.{kvpp_rank}.self_attn.attn"]) == (1 if packed_sfa_c8 else 2)

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import torch
 from vllm.config import KVTransferConfig
 
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import (
     ManualExecutor,
     allocate_kvpp_test_cache,
@@ -271,7 +272,14 @@ class TestKVPPRuntime(TestCase):
                 else:
                     config, specs, drafts = make_kvpp_config(tp, pcp), make_kvpp_specs(), draft_names
                 context = config.compilation_config.static_forward_context
-                _, cache, caches = allocate_kvpp_test_cache(config, specs, self.group.rank_in_group, drafts=drafts)
+                attach_kvpp_backends(context, specs, drafts=drafts)
+                plan = create_kvpp_cache_allocation_plan(config, specs, self.group.rank_in_group)
+                cache = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
+                with (
+                    patch.object(attn_utils, "get_current_vllm_config", return_value=config),
+                    patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
+                ):
+                    caches = allocate_cache(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config, kv_cache_config=cache, static_forward_context=context, kv_caches=caches
                 )

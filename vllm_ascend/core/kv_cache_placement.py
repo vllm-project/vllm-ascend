@@ -2,7 +2,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -24,6 +24,34 @@ from vllm_ascend.utils import (
 
 # One buffer for the current layer and one for the next layer's prefetch.
 KVPP_SCRATCH_BUFFER_COUNT = 2
+
+
+def prepare_kv_cache_placement(config: KVCacheConfig) -> KVCacheConfig:
+    """Validate the logical slice and express rotating slots as Core layer placements."""
+    specs = {name: spec for group in config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
+    tensors = []
+    has_aliases = False
+    for tensor in config.kv_cache_tensors:
+        if tensor.size != config.kv_cache_tensors[0].size:
+            raise ValueError("Unified KV cache descriptors must share one backing allocation.")
+        blocks = config.num_blocks_of(tensor)
+        for index, name in enumerate(tensor.layers):
+            # The underlying storage can extend past the aligned allocation.
+            start = tensor.offset + index * tensor.layer_stride
+            page_bytes = specs[name].page_size_bytes
+            end = start + (blocks - 1) * tensor.block_stride + page_bytes
+            if blocks <= 0 or start < 0 or tensor.block_stride < page_bytes or end > tensor.size:
+                raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
+        if tensor.layer_stride:
+            tensors.append(tensor)
+        else:
+            # Core requires positive strides. Each singleton still starts at
+            # the same offset, so sharing and the planner's descriptors survive.
+            has_aliases = True
+            tensors.extend(
+                replace(tensor, layers=[name], layer_stride=blocks * tensor.block_stride) for name in tensor.layers
+            )
+    return replace(config, kv_cache_tensors=tensors) if has_aliases else config
 
 
 def bundle_bytes(bundle: tuple[str, ...], specs: Mapping[str, KVCacheSpec], num_blocks: int = 1) -> int:

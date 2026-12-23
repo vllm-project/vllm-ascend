@@ -12,6 +12,7 @@ import torch
 from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, KVQuantMode
 
+from tests.kv_cache_utils import cache_groups
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -144,8 +145,8 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     layout = config.cache_config.get_resolved_kv_cache_layout()
-    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, ())
-    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(config, _native_groups(cache)) is None
+    attn_groups = cache_groups(cache, owners)
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == available
     assert attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
     shapes, _ = attention.get_runtime_shapes_and_dtypes(full.kv_cache_spec, cache.num_blocks)
     assert shapes == ((cache.num_blocks, 2, 1, 8),) * 2

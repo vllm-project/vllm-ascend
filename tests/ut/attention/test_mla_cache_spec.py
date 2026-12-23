@@ -12,6 +12,7 @@ from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, KVQuantMode, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -81,6 +82,9 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.num_query_heads == query_heads
     assert actual.kv_lora_rank == 512
     assert actual.qk_rope_head_dim == 64
+    scaled = replace(actual, scale_dim=1, scale_dtype=torch.float32)
+    assert scaled.state_content_size_bytes == 1152 + torch.float32.itemsize
+    assert scaled.real_page_size_bytes == 64 * source.num_kv_heads * scaled.state_content_size_bytes
     assert actual.real_page_size_bytes == 64 * source.num_kv_heads * 1152
     assert actual.mla_cache_layout == "component_major"
     assert actual.contiguous_cache_components is (model_type != "kimi_linear")
@@ -237,7 +241,7 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: raw)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     views = caches[name]
     assert isinstance(views, tuple)
     assert tuple(view.shape for view in views) == tuple((2 * kernel_blocks_per_manager, 128, 1, w) for w in widths)

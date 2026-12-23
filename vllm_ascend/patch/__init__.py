@@ -845,23 +845,17 @@
 #    Future Plan:
 #       Remove this patch once upstream stops treating alias layouts as packed.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
+#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
 #    Why:
-#       Ascend allocates materialized per-layer (k, v) tuples and Mamba state
-#       lists/tuples rather than upstream's standardized single-tensor layout
-#       (vLLM #51718), so it needs its own allocation and layer-binding hooks.
+#       HiSparse prepares Ascend Indexer tuples before Core binds the layers.
+#       The default Indexer hook expects a single tensor and calls squeeze().
 #    How:
-#       Rebind `allocate_kv_cache` to
-#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main` and
-#       `bind_kv_cache_to_layers` to
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/51718
+#       Use the materialized-view binder for HiSparse. The ordinary V2 path
+#       uses the same helper locally after Core allocation and view splitting.
+#    Related PR:
 #       https://github.com/vllm-project/vllm/pull/53781
 #    Future Plan:
-#       Remove once upstream exposes a backend hook for KV cache
-#       allocation/binding or Ascend aligns with the single-tensor layout.
+#       Remove once Indexer layers can bind the backend's component views.
 #
 #   5. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
 #    Why:

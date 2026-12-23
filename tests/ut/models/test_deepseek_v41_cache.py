@@ -46,6 +46,7 @@ from tests.deepseek_v41_utils import (
     select_candidate_blocks,
     select_index_topk,
 )
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.dsa_v41 import (
@@ -383,7 +384,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("legacy backend shapes")),
     )
-    caches = attn_utils.allocate_kv_cache_main(
+    caches = allocate_cache(
         planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.kv_cache_spec.block_size for g in groups]
     )
     assert len(allocations) == 1
@@ -487,9 +488,7 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", Mock(side_effect=AssertionError("legacy reshape")))
 
-    caches = attn_utils.allocate_kv_cache_main(
-        planned, torch.device("cpu"), layout, [g.kv_cache_spec.block_size for g in groups]
-    )
+    caches = allocate_cache(planned, torch.device("cpu"), layout, [g.kv_cache_spec.block_size for g in groups])
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     backing_ptrs = {cache[0].untyped_storage().data_ptr() for cache in caches.values()}
     assert len(backing_ptrs) == 1

@@ -11,6 +11,7 @@ import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -158,9 +159,8 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
     # view method. Supply the layer registry and use the normal MRv2 entry.
     layer = SimpleNamespace(get_attn_backend=lambda: AscendDSABackend)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
     kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations
 
 
