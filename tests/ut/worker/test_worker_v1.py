@@ -2104,3 +2104,34 @@ class TestKVPPWorkerBudget(TestBase):
                                 self.assertNotIn(name, plan.layer_owner_ranks)
                             else:
                                 self.assertIs(spec, specs[name])
+
+
+def test_configure_op_early_start_respects_ascend_config(monkeypatch):
+    import pytest
+
+    from vllm_ascend.worker import worker as worker_mod
+
+    worker = worker_mod.NPUWorker.__new__(worker_mod.NPUWorker)
+    set_early_start = MagicMock()
+    monkeypatch.setattr(torch.npu, "set_op_early_start", set_early_start, raising=False)
+
+    # Default None leaves CANN/runtime default untouched.
+    monkeypatch.setattr(worker_mod, "get_ascend_config", lambda: SimpleNamespace(enable_op_early_start=None))
+    worker._configure_op_early_start()
+    set_early_start.assert_not_called()
+
+    # False disables op_early_start.
+    monkeypatch.setattr(worker_mod, "get_ascend_config", lambda: SimpleNamespace(enable_op_early_start=False))
+    worker._configure_op_early_start()
+    set_early_start.assert_called_once_with(0)
+
+    # True enables op_early_start.
+    set_early_start.reset_mock()
+    monkeypatch.setattr(worker_mod, "get_ascend_config", lambda: SimpleNamespace(enable_op_early_start=True))
+    worker._configure_op_early_start()
+    set_early_start.assert_called_once_with(1)
+
+    # Explicit override fails loudly if torch_npu lacks set_op_early_start.
+    monkeypatch.setattr(torch.npu, "set_op_early_start", None, raising=False)
+    with pytest.raises(RuntimeError, match="set_op_early_start is not available"):
+        worker._configure_op_early_start()

@@ -909,6 +909,9 @@ class AscendConfig:
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
     npu_op_timeout_seconds: int = Field(default=60, ge=1)
+    # Override torch.npu.set_op_early_start during worker device init.
+    # None keeps the runtime/CANN default; False disables (0); True enables (1).
+    enable_op_early_start: bool | None = None
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
