@@ -1,5 +1,6 @@
 import importlib
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -22,6 +23,8 @@ from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLWeightTransferEngine
+from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCWeightTransferEngine
 from vllm_ascend.utils import vllm_version_is
 
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -815,7 +818,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
             weights_iterator=full, weights_path=None, is_checkpoint_format=True
         )
 
-    def _make_mxfp8_reload_worker(self, *, direct):
+    def _make_mxfp8_reload_worker(self, *, direct, two_layers=False):
         # Use the real loader and record the checkpoint layout before cold-start processing.
         worker = self._make_mxfp8_worker(direct=False)
         model = worker.get_model()
@@ -826,6 +829,9 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         layer.weight = torch.nn.Parameter(torch.ones(8, 128).to(torch.float8_e4m3fn), requires_grad=False)
         layer.weight_scale = torch.nn.Parameter(torch.full((8, 4), 117, dtype=torch.uint8), requires_grad=False)
         layer.bias = torch.nn.Parameter(torch.ones(8), requires_grad=False)
+        if two_layers:
+            model.other = deepcopy(layer)
+            model.other.prefix = "other"
 
         def load_weights(items):
             loaded = set()
@@ -847,6 +853,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         if direct:
             record_checkpoint_layout(model)
         layer.quant_method.process_weights_after_loading(layer)
+        if two_layers:
+            model.other.quant_method.process_weights_after_loading(model.other)
 
         worker.model_config.quantization = "ascend"
         worker.model_config.word_embeddings_untied_by_checkpoint = False
@@ -951,6 +959,101 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     )
                 if "proj.bias" in omitted:
                     torch.testing.assert_close(layer.bias, torch.ones(8))
+
+    @torch.no_grad()
+    def test_layerwise_transfer_rejects_missing_mxfp8_fields(self):
+        for engine_cls in (HCCLWeightTransferEngine, NPUIPCWeightTransferEngine):
+            with self.subTest(engine=engine_cls.__name__):
+                self._check_layerwise_transfer_retry(engine_cls)
+
+    def _check_layerwise_transfer_retry(self, engine_cls):
+        worker, _, checkpoint = self._make_mxfp8_reload_worker(direct=False, two_layers=True)
+        config = worker.vllm_config
+        model = worker.get_model()
+        engine = engine_cls(config.weight_transfer_config, config, torch.device("cpu"), model)
+        worker.weight_transfer_engine = engine
+        ipc = isinstance(engine, NPUIPCWeightTransferEngine)
+        if ipc:
+            engine._packed_importer = MagicMock()
+        for field in ("weight", "weight_scale", "bias"):
+            checkpoint[f"other.{field}"] = checkpoint[f"proj.{field}"].clone()
+        original = {
+            name: (param.data_ptr(), param.float().clone())
+            for name, param in model.named_parameters()
+            if name in ("proj.weight", "proj.weight_scale", "other.weight", "other.weight_scale")
+        }
+
+        def send(name):
+            tensor = checkpoint[name]
+            chunk = {
+                "names": [name],
+                "dtype_names": [str(tensor.dtype).removeprefix("torch.")],
+                "shapes": [list(tensor.shape)],
+            }
+            if ipc:
+                chunk["ipc_handles"] = [{}]
+            worker.update_weights(chunk)
+
+        def receive(info):
+            model.load_weights((name, checkpoint[name]) for name in info.names)
+
+        # Only replace transport and device operations. Keep both engine hooks real.
+        with (
+            patch.object(engine, "receive_weights", side_effect=receive),
+            patch.object(torch, "npu", create=True),
+            patch("torch.accelerator.synchronize"),
+            patch("torch.accelerator.empty_cache"),
+        ):
+            worker.start_weight_update()
+            send("other.weight_scale")
+            send("proj.weight")
+            send("proj.weight")  # Reaches the element threshold while other is still buffered.
+            with self.assertRaisesRegex(ValueError, "missing MXFP8 parameters") as error:
+                worker.finish_weight_update()
+            self.assertIn("'proj.weight_scale'", str(error.exception))
+            self.assertIn("'other.weight'", str(error.exception))
+            self.assertFalse(worker._weight_update_active)
+            self.assertTrue(worker.has_incomplete_weight_update())
+            for name, (ptr, value) in original.items():
+                param = model.get_parameter(name)
+                self.assertEqual(param.data_ptr(), ptr)
+                torch.testing.assert_close(param.float(), value)
+            if ipc:
+                engine._packed_importer.close.assert_called_once_with()
+
+            # The scale buffered in the failed round must not satisfy this one.
+            worker.start_weight_update()
+            for name in checkpoint:
+                if name != "other.weight_scale":
+                    send(name)
+            with self.assertRaisesRegex(ValueError, "missing MXFP8 parameters") as error:
+                worker.finish_weight_update()
+            self.assertIn("'other.weight_scale'", str(error.exception))
+            self.assertNotIn("'proj.weight_scale'", str(error.exception))
+            self.assertNotIn("'other.weight'", str(error.exception))
+            self.assertTrue(worker.has_incomplete_weight_update())
+            worker._refresh_after_weight_update.assert_not_called()
+            worker.model_runner.on_target_weights_replaced.assert_not_called()
+
+            checkpoint["other.weight_scale"] = torch.arange(110, 142, dtype=torch.uint8).reshape(8, 4)
+            worker.start_weight_update()
+            for name in checkpoint:
+                send(name)
+            worker.finish_weight_update()
+
+        self.assertFalse(worker.has_incomplete_weight_update())
+        worker._refresh_after_weight_update.assert_called_once_with()
+        for name, (ptr, _) in original.items():
+            param = model.get_parameter(name)
+            self.assertEqual(param.data_ptr(), ptr)
+            expected = checkpoint[name]
+            if name.endswith("weight_scale"):
+                expected = expected.reshape(8, 2, 2).transpose(0, 1)
+            else:
+                expected = expected.t()
+            torch.testing.assert_close(param.float(), expected.float())
+        if ipc:
+            self.assertEqual(engine._packed_importer.close.call_count, 3)
 
     def test_draft_update_then_target_update(self):
         worker, draft = self._make_worker()

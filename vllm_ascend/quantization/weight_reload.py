@@ -13,6 +13,7 @@ import torch
 from vllm.config import ModelConfig
 from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.model_loader.reload.direct import reloads_directly
+from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm.model_executor.model_loader.reload.meta import SKIP_LOAD_TENSORS, SKIP_TENSORS
 
 from .methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
@@ -25,14 +26,19 @@ _missing_checkpoint_weights: ContextVar[list[str] | None] = ContextVar("missing_
 
 
 @contextmanager
-def check_layerwise_checkpoint_reload() -> Iterator[None]:
-    """Let vLLM finish restoring all layers before reporting an incomplete checkpoint."""
-    missing: list[str] = []
+def check_layerwise_checkpoint_reload(missing: list[str] | None = None, *, final: bool = True) -> Iterator[None]:
+    """Collect missing names across chunks, but let vLLM finish restoring all layers before raising."""
+    if missing is None:
+        missing = []
     token = _missing_checkpoint_weights.set(missing)
     try:
         yield
-        if missing:
+        if final and missing:
             raise ValueError(f"Layerwise reload is missing MXFP8 parameters: {missing}. Resend the full layer.")
+    except BaseException:
+        # A failed update ends the session. Never carry its errors into a retry.
+        missing.clear()
+        raise
     finally:
         _missing_checkpoint_weights.reset(token)
 
@@ -74,11 +80,26 @@ def skip_incomplete_mxfp8_layer(layer: torch.nn.Module, scheme: object) -> bool:
 def _preserved_parameters(
     model: torch.nn.Module, patterns: list[str], *, is_draft: bool = False
 ) -> dict[str, torch.nn.Parameter]:
-    return {
-        name: param
-        for name, param in model.named_parameters(prefix="draft" if is_draft else "", remove_duplicate=False)
-        if any(fnmatchcase(name, pattern) for pattern in patterns)
+    prefix = "draft." if is_draft else ""
+    live = dict(model.named_parameters(remove_duplicate=False))
+    matched = {
+        prefix + name: param
+        for name, param in live.items()
+        if any(fnmatchcase(prefix + name, pattern) for pattern in patterns)
     }
+    if not reloads_directly(model):
+        return matched
+
+    # LoRA may be installed after cold start and unwrapped at start_reload.
+    # Match both namespaces and resolve every checkpoint alias to its live parameter.
+    for name in model._ckpt_param_names - live.keys():
+        if any(fnmatchcase(prefix + name, pattern) for pattern in patterns):
+            try:
+                matched[prefix + name] = get_parameter_for_reload(model, name)
+            except AttributeError:
+                # A module removed after cold start has no live parameter to preserve.
+                continue
+    return matched
 
 
 def _mxfp8_layers(model: torch.nn.Module, *, is_draft: bool = False) -> Iterator[tuple[str, torch.nn.Module, object]]:
