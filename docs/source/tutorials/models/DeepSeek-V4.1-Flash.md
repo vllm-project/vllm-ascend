@@ -390,8 +390,8 @@ vLLM Ascend revision.
     `OMP_NUM_THREADS=1` and `multistream_engram_overlap: false` on both nodes.
     Prefill uses `deep_gemm_mega_moe` and runs the target and draft models in
     eager mode. Decode defaults to `deep_gemm_mega_moe` for A4W4 routed
-    experts on both Server and POD. Decode disables JIT warmup
-    and enables the recompute scheduler. The target model uses
+    experts on Atlas 850, Atlas 850E, and Atlas 950 SuperPoD. Decode disables
+    JIT warmup and enables the recompute scheduler. The target model uses
     `FULL_DECODE_ONLY`. For MC2 combine communication,
     `combine_quant_mode: 4` selects MXFP (`float8_e4m3`) quantization.
 
@@ -582,9 +582,9 @@ vLLM Ascend revision.
 
     !!! note "NOTE — Decode node MoE backend"
 
-        - **Server** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
-          **Server does not support `deep_gemm_mega_moe_opt`.**
-        - **POD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
+        - **Atlas 850 and Atlas 850E** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
+          **Neither system supports `deep_gemm_mega_moe_opt`.**
+        - **Atlas 950 SuperPoD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
 
     On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
@@ -1943,9 +1943,9 @@ Select the tab for the target hardware.
 
     !!! note "NOTE — Decode node MoE backend"
 
-        - **Server** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
-          **Server does not support `deep_gemm_mega_moe_opt`.**
-        - **POD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
+        - **Atlas 850 and Atlas 850E** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
+          **Neither system supports `deep_gemm_mega_moe_opt`.**
+        - **Atlas 950 SuperPoD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
 
     On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
