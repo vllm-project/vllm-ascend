@@ -3,6 +3,8 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+NANO_ARCHITECTURES = tuple(f"Mistral5For{task}" for task in ("CausalLM", "ConditionalGeneration"))
+
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -21,10 +23,17 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if quant and quant.get("quant_method") != "mistral5":
             raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")
 
-        if config.index_topk != 2048 or model_config.max_model_len > config.index_topk:
-            raise ValueError("Nano dense MQA requires --max-model-len 2048 or less (prompt plus output)")
-        # Ascend infers SFA from the presence of index_topk. Dense MQA has no
-        # indexer cache, so it must also bypass upstream hybrid indexer packing.
+        if config.index_topk != 2048 or model_config.max_model_len > 1_048_576:
+            raise ValueError("Nano MQA requires --max-model-len 1048576 or less (prompt plus output)")
+        if model_config.max_model_len > config.index_topk and (
+            config.index_n_heads,
+            config.index_head_dim,
+            config.num_key_value_heads,
+            config.head_dim,
+        ) != (4, 128, 1, 256):
+            raise ValueError("Sparse Nano requires four 128-wide index heads and one 256-wide KV head")
+        # Avoid selecting MLA/SFA and its hybrid page packing for ordinary MQA.
+        config.nano_topk = config.index_topk
         del config.index_topk
 
         # The model loader consumes the packed weights itself. Do this before
@@ -73,5 +82,5 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
 def register_mistral5_config():
     from vllm.model_executor.models.config import register_model_config
 
-    for task in ("CausalLM", "ConditionalGeneration"):
-        register_model_config(f"Mistral5For{task}", Mistral5NanoConfig)
+    for architecture in NANO_ARCHITECTURES:
+        register_model_config(architecture, Mistral5NanoConfig)

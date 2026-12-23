@@ -8,7 +8,7 @@ meta:
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-21
+  date_updated: 2026-12-22
   hardware:
     ascend_910b: verified
     ascend_910c: supported
@@ -393,40 +393,6 @@ presets:
     default: true
     select:
       frontend: python
-  ascend_910b_short:
-    label: A2 W8A8 (133120 tokens)
-    hardware: ascend_910b
-    variants:
-    - ascend_w8a8
-    select:
-      frontend: python
-    args:
-    - --max-model-len
-    - '133120'
-  ascend_910c_python:
-    label: A3 Python frontend
-    hardware: ascend_910c
-    default: true
-    select:
-      frontend: python
-  ascend_950pr_python:
-    label: 950PR Python frontend
-    hardware: ascend_950pr
-    default: true
-    select:
-      frontend: python
-  ascend_950pr_8x_python:
-    label: 950PR 8x Python frontend
-    hardware: ascend_950pr_8x
-    default: true
-    select:
-      frontend: python
-  ascend_950dt_python:
-    label: 950DT Python frontend
-    hardware: ascend_950dt
-    default: true
-    select:
-      frontend: python
   ascend_a2_w8a8c8:
     label: A2 W8A8C8 · TP2 with INT8 KV cache
     hardware: ascend_910b
@@ -717,8 +683,10 @@ presets:
         args:
         - --port
         - '10000'
+        - --max-num-batched-tokens
+        - '512'
         - --max-num-seqs
-        - '64'
+        - '32'
         json_args:
           --additional-config:
             scheduler_config:
@@ -1063,8 +1031,7 @@ guide_sections:
     ### Single-node serving with vLLM Ascend 0.34
 
     Follow the [container and checkpoint setup](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html).
-    The examples serve `qwen3.8` with a 262144-token window. On A2, choose
-    the 133120-token preset if the longer window exceeds your KV budget.
+    The examples serve `qwen3.8` with a 262144-token window.
     For local media, mount a trusted directory and set `--allowed-local-media-path`
     to that directory only.
 

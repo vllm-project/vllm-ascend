@@ -36,11 +36,11 @@ permissions:
 
 jobs:
   collect:
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     env:
       BUILD_INFO_WORK: build-info-work
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     defaults:
       run:
         shell: bash

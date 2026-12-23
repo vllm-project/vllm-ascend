@@ -4,6 +4,7 @@
 """Ascend communicators for asynchronous EPLB."""
 
 import contextlib
+import json
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
@@ -65,6 +67,34 @@ def _resolve_hixl_module() -> Any:
     except ImportError as error:
         raise RuntimeError("HIXL EPLB requires the official hixl Python package shipped with CANN") from error
     return hixl
+
+
+def _derive_hixl_init_options(device: torch.device) -> dict[str, str]:
+    """Auto-derive HIXL engine ``initialize`` options for this hardware.
+
+    Starts from ``_HIXL_INIT_OPTIONS`` (which disables the relay buffer pool).
+    On Ascend 950, also prefers ``PEER2PEER`` (fullmesh direct links) via
+    ``GlobalResourceConfig``: CANN 9.3.0 flipped the HIXL default D2D link
+    preference to ``PEER2NET`` (switch-fabric routing through the switch
+    plane), and single-node Ascend 950 systems may leave that switch plane
+    unprovisioned. In that case the auto-generated switch-plane edge still
+    matches at the config level, but its link never comes up, so every
+    cross-device ``connect`` hangs in CONNECTING and times out with error
+    103901 while same-device HCCS links keep working. Preferring ``PEER2PEER``
+    restores the pre-9.3.0 behaviour and stays safe on 950 multi-node
+    superpods because the endpoint matcher falls back to switch-plane edges
+    when no direct edge exists. See vllm-ascend PR #22496 for the same finding
+    on Atlas 850.
+    """
+    options = dict(_HIXL_INIT_OPTIONS)
+    try:
+        if not is_950():
+            return options
+    except Exception:
+        return options
+    options["GlobalResourceConfig"] = json.dumps({"comm_resource_config.link_priority": "PEER2PEER"})
+    logger.info("HIXL EPLB derived init options for Ascend 950 (device %s): %s", device, options)
+    return options
 
 
 def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
@@ -372,6 +402,7 @@ class _HixlSession:
         self._error: Exception | None = None
         self._engine: Any | None = None
         self._acl_context: Any = None
+        self._init_options: dict[str, str] = {}
         self._registered_handles: list[int] = []
         self._storage_refs: list[Any] = []
         self._requests: list[int] = []
@@ -393,6 +424,7 @@ class _HixlSession:
             self._device = next(iter(communicators.values()))._device
             if any(c._device != self._device for c in communicators.values()):
                 raise ValueError("HIXL EPLB models must share one NPU device")
+            self._init_options = _derive_hixl_init_options(self._device)
 
         def initialize_engine() -> None:
             import acl  # type: ignore[import-not-found, import-untyped]  # NPU worker runtime.
@@ -403,7 +435,7 @@ class _HixlSession:
             self._check_status(status, "get ACL context")
             self._engine = self._hixl.Hixl()
             local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, _HIXL_INIT_OPTIONS), "initialize")
+            self._check_status(self._engine.initialize(local_engine, self._init_options), "initialize")
 
         self._initializing = True
         for communicator in communicators.values():

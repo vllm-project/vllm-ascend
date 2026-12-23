@@ -46,7 +46,8 @@ def make_kvpp_config(tp=3, pcp=1):
             decode_context_parallel_size=1,
         ),
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(num_hidden_layers=17, num_nextn_predict_layers=1),
+            hf_config=SimpleNamespace(num_hidden_layers=17, num_nextn_predict_layers=1, model_type="glm_moe_dsa"),
+            hf_text_config=SimpleNamespace(num_hidden_layers=17, num_nextn_predict_layers=1, model_type="glm_moe_dsa"),
             enforce_eager=True,
             use_mla=True,
             is_hybrid=False,
@@ -162,12 +163,58 @@ class ManualExecutor:
             future.set_exception(error)
 
 
-def make_attention_cache_case(packed):
+def attach_kvpp_backends(layers, specs, *, drafts=()):
+    for name, spec in specs.items():
+        layer = layers.get(name)
+        if layer is None:
+            layer = SimpleNamespace(prefix=name)
+            layers[name] = layer
+        if not hasattr(layer, "get_attn_backend"):
+
+            def _get_shapes(_spec, num_blocks, layout=None, kernel_block_size=None, s=spec):
+                return ((num_blocks, s.page_size_bytes),), (torch.int8,)
+
+            common_backend_attrs = dict(
+                get_supported_kernel_block_sizes=lambda _spec=None: [2],
+                get_supported_kernel_block_sizes_for_layers=lambda _spec=None, _names=None: [2],
+                uses_contiguous_cache_components=True,
+            )
+            if name in drafts:
+                backend = SimpleNamespace(
+                    full_cls_name=lambda n=name: f"mock.KVPPDraftBackend.{n}",
+                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
+                        ((num_blocks, sp.page_size_bytes // 2), (num_blocks, sp.page_size_bytes // 2)),
+                        (torch.int8, torch.int8),
+                    ),
+                    **common_backend_attrs,
+                )
+            elif name.endswith("indexer.k_cache"):
+                backend = SimpleNamespace(
+                    full_cls_name=lambda n=name: f"mock.KVPPIndexerBackend.{n}",
+                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
+                        ((num_blocks, sp.head_size * sp.block_size), (num_blocks, sp.scale_dim * sp.block_size * 2)),
+                        (torch.int8, torch.int8),
+                    ),
+                    **common_backend_attrs,
+                )
+            else:
+                backend = SimpleNamespace(
+                    full_cls_name=lambda n=name: f"mock.KVPPMainBackend.{n}",
+                    get_runtime_shapes_and_dtypes=_get_shapes,
+                    **common_backend_attrs,
+                )
+            layer.get_attn_backend = lambda b=backend: b
+
+
+def make_attention_cache_case(packed, *, mla_cache_layout: str | None = None):
     from vllm.model_executor.layers.attention import MLAAttention
 
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
     from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 
+    dense_mla = mla_cache_layout is not None
+    backend = AscendMLABackend if dense_mla else AscendSFABackend
     specs, layers = {}, {}
     for index, dims, packed_dim in ((9, (8, 4), 16), (10, (4, 4), 24), (11, (8, 4), 16)):
         name = layer_name(index)
@@ -176,55 +223,40 @@ def make_attention_cache_case(packed):
             num_kv_heads=1,
             head_size=packed_dim if packed else sum(dims),
             dtype=torch.int8 if packed else torch.bfloat16,
+            kv_lora_rank=dims[0],
+            qk_rope_head_dim=dims[1],
             cache_sparse_sfa_c8=packed,
+            mla_cache_layout=mla_cache_layout,
+            contiguous_cache_components=mla_cache_layout != "token_interleaved",
         )
         layer = MLAAttention.__new__(MLAAttention)
         torch.nn.Module.__init__(layer)
         layer.kv_lora_rank, layer.qk_rope_head_dim = dims
         layer.num_heads = 1
         layer.kv_sharing_target_layer_name = None
-        layer.get_attn_backend = lambda: AscendMLABackend
+        layer.get_attn_backend = lambda b=backend: b
         layers[name] = layer
-    name = indexer_name(9)
-    specs[name] = AscendSFAIndexerCacheSpec(
-        block_size=2,
-        num_kv_heads=1,
-        head_size=4,
-        dtype=torch.int8,
-        scale_dim=1,
-        scale_dtype=torch.float16,
-        cache_sparse_li_c8=True,
-    )
-    layers[name] = SimpleNamespace(
-        num_heads=1, kv_sharing_target_layer_name=None, get_attn_backend=lambda: AscendSFAIndexerBackend
-    )
+    if not dense_mla:
+        name = indexer_name(9)
+        specs[name] = AscendSFAIndexerCacheSpec(
+            block_size=2,
+            num_kv_heads=1,
+            head_size=4,
+            dtype=torch.int8,
+            scale_dim=1,
+            scale_dtype=torch.float16,
+            cache_sparse_li_c8=True,
+        )
+        layers[name] = SimpleNamespace(
+            num_heads=1, kv_sharing_target_layer_name=None, get_attn_backend=lambda: AscendSFAIndexerBackend
+        )
     config = make_kvpp_config(2)
     config.speculative_config = None
     # The sparse-SFA-C8 reshape resolves the cache dtype from cache_config,
     # and the packed MLA caches are int8; "auto" would fall back to the model
     # dtype and fail on this fake config.
-    config.cache_config.cache_dtype = "int8"
-    config.model_config.hf_config.model_type = "deepseek_v2"
+    config.cache_config.cache_dtype = "int8" if packed else "auto"
+    model_type = "deepseek_v3" if dense_mla else "glm_moe_dsa"
+    config.model_config.hf_config.model_type = model_type
+    config.model_config.hf_text_config.model_type = model_type
     return config, specs, layers
-
-
-def assert_attention_cache_views(caches, raw, packed):
-    expected_dims = {
-        layer_name(9): (16,) if packed else (8, 4),
-        layer_name(10): (24,) if packed else (4, 4),
-        layer_name(11): (16,) if packed else (8, 4),
-        indexer_name(9): (4, 1),
-    }
-    assert set(caches) == set(expected_dims)
-    for name, dims in expected_dims.items():
-        assert len(caches[name]) == len(dims)
-        for component, (view, raw_part, dim) in enumerate(zip(caches[name], raw[name], dims)):
-            expected_dtype = torch.int8 if packed else torch.bfloat16
-            if name == indexer_name(9):
-                expected_dtype = torch.int8 if component == 0 else torch.float16
-            assert view.dtype == expected_dtype
-            assert view.shape == (3, 2, 1, dim)
-            assert view.untyped_storage().data_ptr() == raw_part.untyped_storage().data_ptr()
-            assert view.storage_offset() * view.element_size() == raw_part.storage_offset()
-            view.view(torch.int8).reshape(-1)[-1] = 23
-            assert raw_part[-1].item() == 23

@@ -1,7 +1,5 @@
 from importlib import import_module
 
-from vllm import ModelRegistry
-
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
     "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
@@ -23,6 +21,8 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from vllm import ModelRegistry
+
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
         from .mistral5.config import register_mistral5_config
@@ -42,6 +42,10 @@ def register_model():
     ModelRegistry.register_model(
         "HYV4FlashVLForConditionalGeneration",
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Inkling2LoopForConditionalGeneration",
+        "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",
     )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
@@ -139,6 +143,12 @@ def register_model():
         "Qwen3OmniDSparkModel",
         "vllm_ascend.models.qwen3_dspark:AscendQwen3DSparkForCausalLM",
     )
+    for architecture in ("Qwen3XPressModel", "DFlashQwen3XPressModel"):
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_xpress:AscendQwen3XPressForCausalLM")
+    ModelRegistry.register_model(
+        "DFlashDraftModel",
+        "vllm_ascend.models.qwen3_dflash:AscendDFlashQwen3ForCausalLM",
+    )
     ModelRegistry.register_model(
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
@@ -186,6 +196,14 @@ def register_model():
     )
     ModelRegistry.register_model(
         "LlamaForCausalLMEagle3", "vllm_ascend.models.llama_eagle3:AscendEagle3LlamaForCausalLM"
+    )
+    ModelRegistry.register_model(
+        "MistralLarge4ForCausalLM",
+        "vllm_ascend.models.mistral_large4:AscendMistralLarge4ForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "MistralLarge4DSparkModel",
+        "vllm_ascend.models.mistral_large4:AscendMistralLarge4DSparkForCausalLM",
     )
     # Ascend Step5: MRV2 port reusing the vLLM 0.33 upstream skeleton (ring +
     # summary CSA state, MoE, weight loading) with the NPU compute kernels

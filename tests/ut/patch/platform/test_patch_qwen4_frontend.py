@@ -223,6 +223,7 @@ def test_qwen4_online_validation_preserves_server_defaults_and_other_renderers()
         trust_request_mm_kwargs=False,
         reasoning_effort_map=None,
         enable_prompt_token_ids=False,
+        parser=None,
     )
     request = ChatCompletionRequest(
         messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={"thinking": False}

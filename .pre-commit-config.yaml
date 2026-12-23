@@ -136,6 +136,13 @@ repos:
     entry: python3 tools/check_symbolic_meta.py
     language: system
     pass_filenames: false
+  - id: check-runner-labels
+    name: Check runner labels exist in .github/actionlint.yaml
+    entry: python3 tools/check_runner_labels.py
+    language: python
+    additional_dependencies: [pyyaml]
+    pass_filenames: false
+    always_run: true
   - id: forbid-removed-fused-mc2-env
     name: Forbid the removed VLLM_ASCEND_ENABLE_FUSED_MC2 env var (use additional_config.enable_fused_mc2)
     entry: VLLM_ASCEND_ENABLE_FUSED_MC2

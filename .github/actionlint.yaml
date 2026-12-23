@@ -1,39 +1,67 @@
+# Self-hosted runner label allowlist.
+#
+# actionlint validates workflow runs-on labels against this list, and runtime
+# checks validate runner labels used in:
+#   - .github/workflows/configs/nightly_config.yaml / weekly_config.yaml
+#   - .github/workflows/configs/test_config.yaml
+#   - .github/workflows/configs/runner_label.json
+#   - .github/workflows/configs/csrc_cache_targets.json
+#
+# Keep this list in sync when adding or removing a runner label. Tooling
+# checks: tools/check_runner_labels.py, select_tests.py,
+# resolve_nightly_tests.py.
 self-hosted-runner:
   # Labels of self-hosted runner in array of strings.
   labels:
-    - linux-arm64-npu-static-8
+    # 310P pool
     - linux-aarch64-310p-1
     - linux-aarch64-310p-2
     - linux-aarch64-310p-4
-    - linux-aarch64-a3-2
-    - linux-aarch64-a3-4
-    - linux-aarch64-a3-8
-    - linux-aarch64-a3-800i-2
-    - linux-aarch64-a3-800i-4
-    - linux-aarch64-a3-800i-8
-    - linux-aarch64-a3-800i-16
-    - linux-aarch64-a3-800t-2
-    - linux-aarch64-a3-800t-4
-    - linux-aarch64-a3-800t-8
-    - linux-aarch64-a3-800t-0
-    - linux-aarch64-a5-0
-    - linux-aarch64-a5-2
-    - linux-aarch64-a5-4
-    - linux-aarch64-a5-8
-    - linux-amd64-cpu-1-hk
-    - linux-amd64-cpu-2-hk
-    - linux-amd64-cpu-4
-    - linux-amd64-cpu-4-hk
-    - linux-aarch64-cpu-2
-    - linux-aarch64-cpu-4
-    - linux-amd64-cpu-8-hk
-    - linux-amd64-cpu-16-hk
-    - linux-arm64-cpu-16
+    - linux-aarch64-310p-8
+    # A2 generic pool
+    - linux-aarch64-a2-1
+    - linux-aarch64-a2-2
+    - linux-aarch64-a2-4
+    - linux-aarch64-a2-8
+    # A2 nightly / E2E accuracy pool
     - linux-aarch64-a2b3-0
     - linux-aarch64-a2b3-1
     - linux-aarch64-a2b3-2
     - linux-aarch64-a2b3-4
     - linux-aarch64-a2b3-8
-    - linux-aarch64-a2b1-8
-    - linux-aarch64-a2b1b3-1-hk-001
-    - linux-aarch64-a3-16-sh-001
+    # A3 generic pool
+    - linux-aarch64-a3-2
+    - linux-aarch64-a3-4
+    # A3 800I nightly pool (a3-560t)
+    - linux-aarch64-a3-800i-2
+    - linux-aarch64-a3-800i-4
+    - linux-aarch64-a3-800i-8
+    - linux-aarch64-a3-800i-16
+    # A3 800T nightly / E2E accuracy pool
+    - linux-aarch64-a3-800t-0
+    - linux-aarch64-a3-800t-2
+    - linux-aarch64-a3-800t-4
+    - linux-aarch64-a3-800t-8
+    - linux-aarch64-a3-800t-16
+    # A5 generic pool
+    - linux-a5-0
+    - linux-a5-2
+    - linux-a5-4
+    - linux-a5-8
+    # A5 wlcb pool (temporary multi-node interconnect)
+    - linux-a5-wlcb-0
+    - linux-a5-wlcb-2
+    - linux-a5-wlcb-4
+    - linux-a5-wlcb-8
+    # CPU generic pool
+    - linux-cpu-1
+    - linux-cpu-2
+    - linux-cpu-4
+    - linux-cpu-8
+    - linux-cpu-16
+    # Image build runners (arch-specific)
+    - linux-amd64-cpu-4
+    - linux-arm64-cpu-4
+    # csrc cache build runners (arch-specific)
+    - linux-amd64-cpu-16
+    - linux-arm64-cpu-16
