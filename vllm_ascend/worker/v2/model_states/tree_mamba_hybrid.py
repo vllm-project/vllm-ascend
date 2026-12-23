@@ -15,7 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -27,9 +27,15 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+    TreeCommitAddressCache,
+    TreeRecoverPool,
+    tree_recoverssm_commit,
+)
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
@@ -73,6 +79,7 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
     tree_depths: torch.Tensor | None = None
     tree_verify_mask_cpu: torch.Tensor | None = None
     shared_gdn_tree: "SharedGDNTreeMetadata | None" = None
+    tree_step: GDNTreeStep = field(default_factory=GDNTreeStep)
 
     def get_extra_common_attn_kwargs(self, kv_cache_group_id: int, num_reqs: int) -> dict[str, Any]:
         kwargs = super().get_extra_common_attn_kwargs(kv_cache_group_id, num_reqs)
@@ -86,13 +93,16 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         num_reqs: int,
     ) -> dict[str, Any]:
         kwargs = super().get_extra_attn_kwargs(attn_metadata_builder, num_reqs)
-        if not kwargs or self.tree_parents is None:
+        if not kwargs:
             return kwargs
         # Lazy import to avoid a model-state <-> attention-builder cycle.
-        from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+        from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeMetadataBuilder
 
-        if not isinstance(attn_metadata_builder, AscendGDNAttentionMetadataBuilder):
-            # Mamba2 / short-conv have no draft-tree state rollback.
+        if not isinstance(attn_metadata_builder, AscendGdnTreeMetadataBuilder):
+            return kwargs
+        if self.shared_gdn_tree is None:
+            kwargs["tree_step"] = self.tree_step
+        if self.tree_parents is None:
             return kwargs
         # Tables cover the padded batch a FULL graph replays with; padded
         # rows read as linear rows and are never used as tree nodes.
@@ -102,16 +112,6 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         if self.tree_prev_path is not None and self.tree_prev_num_sampled is not None:
             kwargs["prev_path_node_ids"] = self.tree_prev_path[:num_reqs]
             kwargs["prev_num_sampled"] = self.tree_prev_num_sampled[:num_reqs]
-        # A step-scoped stamp on this per-step metadata lets cache groups
-        # share one visit-order computation (first launches, rest copy) even
-        # on mixed steps that never get a shared tree.  RecoverSSM-only.
-        if getattr(attn_metadata_builder, "tree_recoverssm", False):
-            stamp = getattr(self, "_recoverssm_order_stamp", None)
-            if stamp is None:
-                from vllm_ascend.attention.tree_attention.gdn_tree import _StepOrderStamp
-
-                stamp = self._recoverssm_order_stamp = _StepOrderStamp()
-            kwargs["tree_order_stamp"] = stamp
         tree = self.shared_gdn_tree
         if (
             tree is not None
@@ -144,6 +144,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         self._tree_slots = slots
         self._gdn_tree_graph_groups = None
         self._gdn_tree_graph_pools: dict = {}
+        self._tree_recover_pool = TreeRecoverPool()
+        self._tree_commit_addresses = TreeCommitAddressCache()
+        self._tree_recover_groups: list[list[AttentionGroup]] | None = None
 
     def custom_sampler(self, sampler):
         from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
@@ -193,6 +196,15 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
+
+        # Bind before the first capture, which bypasses get_extra_attn_kwargs.
+        if self._tree_recover_groups is not attn_groups:
+            for groups in attn_groups:
+                for group in groups:
+                    builder = group.get_metadata_builder(0)
+                    if getattr(builder, "tree_recoverssm", False):
+                        builder.bind_tree_recover_workspace(self._tree_recover_pool, group.layer_names)
+            self._tree_recover_groups = attn_groups
 
         def build_metadata(**kwargs):
             return self._build_tree_attention_metadata(
@@ -413,58 +425,45 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             self._tree_prev_path[req_index] = 0
 
     def commit_tree_recoverssm(self, acceptance: "TreeAcceptance") -> None:
-        # Commit replay records before advancing the recurrent-state
-        # cursor: dedupe per-group specs, fold every layer's committer into
-        # one launch with per-layer table addresses.
-
+        """Fold the active GDN layers' records into their accepted pages in one launch."""
         metadata = getattr(self, "attn_metadata", None)
-        values = metadata.values() if isinstance(metadata, dict) else (metadata,)
-        seen_specs: set[int] = set()
-        layers: list[Any] = []
-        layer_specs: list[Any] = []
-
-        from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
-            _int64_address_table,
-            tree_recoverssm_commit,
-        )
-
-        for attn in values:
+        if not metadata:
+            return
+        layers = self.vllm_config.compilation_config.static_forward_context
+        names = []
+        checkpoints = []
+        replay_caches = []
+        group_ids: dict[int, int] = {}
+        group_indices = []
+        group_tables = []
+        for name, attn in metadata.items():
             spec = getattr(attn, "spec_decode_metadata", None)
-            if spec is None or not getattr(spec, "tree_recoverssm", False):
+            if not getattr(spec, "tree_recoverssm", False):
                 continue
-            if id(spec) in seen_specs:
-                continue
-            seen_specs.add(id(spec))
-            for layer in tuple(getattr(spec, "tree_recover_committers", ()) or ()):
-                if layer not in layers:
-                    layers.append(layer)
-                    layer_specs.append(spec)
-        if not layers:
+            names.append(name)
+            checkpoints.append(layers[name].kv_cache[1])
+            replay_caches.append(spec.tree_recover_workspace.replays[name])
+            # One metadata object per cache group, potentially many layers.
+            group_id = group_ids.setdefault(id(spec), len(group_tables))
+            if group_id == len(group_tables):
+                group_tables.append((spec.tree_state_pages, spec.tree_root_state_indices, spec.tree_row_mask))
+            group_indices.append(group_id)
+        if not names:
             return
 
-        first_spec = layer_specs[0]
-        checkpoints = [layer.kv_cache[1] for layer in layers]
-        replay_caches = [layer._tree_recover_replay_cache for layer in layers]
-        tree_state_pages = [spec.tree_state_pages for spec in layer_specs]
-        tree_root_indices = [spec.tree_root_state_indices for spec in layer_specs]
-        tree_row_masks = [spec.tree_row_mask for spec in layer_specs]
+        pages, roots, mask = group_tables[0]
         tree_recoverssm_commit(
             checkpoint_state=checkpoints[0],
             replay_cache=replay_caches[0],
-            state_pages=first_spec.tree_state_pages,
-            root_state_indices=first_spec.tree_root_state_indices,
+            state_pages=pages,
+            root_state_indices=roots,
             path_node_ids=acceptance.path_node_ids,
             # num_sampled = matched children + the final bonus/replacement
             # token, and the recurrent records are root + matched children:
             # the bonus token becomes next step's root, so the counts coincide.
             accepted_records=acceptance.num_sampled.to(torch.int32),
-            tree_rows=first_spec.tree_row_mask,
-            state_base_addrs=_int64_address_table(checkpoints),
-            state_block_strides=_int64_address_table(checkpoints, stride0=True),
-            replay_base_addrs=_int64_address_table(replay_caches),
-            state_page_base_addrs=_int64_address_table(tree_state_pages),
-            root_index_base_addrs=_int64_address_table(tree_root_indices),
-            tree_row_base_addrs=_int64_address_table(tree_row_masks),
+            tree_rows=mask,
+            **self._tree_commit_addresses.get(names, checkpoints, replay_caches, group_indices, group_tables),
         )
 
     def _tree_buffers(self, device) -> tuple[torch.Tensor, torch.Tensor]:

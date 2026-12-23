@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -17,14 +16,10 @@ from vllm_ascend.ops import gdn_tree_triton
         pytest.param("state", "state must be dense", id="transposed-state"),
     ],
 )
-def test_cached_tree_kernel_validates_current_inputs(monkeypatch, invalid_input, error):
-    cache = {}
-    compiled = SimpleNamespace(run=Mock(), function=None, packed_metadata=None)
-    warmup = Mock(return_value=compiled)
-    monkeypatch.setattr(gdn_tree_triton, "_CK_CACHE", cache)
-    monkeypatch.setattr(gdn_tree_triton, "recurrent_gated_delta_rule_tree_kernel", SimpleNamespace(warmup=warmup))
-    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
-    monkeypatch.setattr(gdn_tree_triton, "_raw_stream", lambda device: 0)
+def test_tree_kernel_validates_each_launch(monkeypatch, invalid_input, error):
+    kernel = MagicMock()
+    monkeypatch.setattr(gdn_tree_triton, "recurrent_gated_delta_rule_tree_kernel", kernel)
+    launch = kernel.__getitem__.return_value
 
     qkv = torch.zeros((1, 1, 4), dtype=torch.bfloat16)
     state = torch.zeros((2, 1, 4, 4), dtype=torch.float32)
@@ -46,13 +41,12 @@ def test_cached_tree_kernel_validates_current_inputs(monkeypatch, invalid_input,
     run = gdn_tree_triton.npu_recurrent_gated_delta_rule_tree_triton
     run(**kwargs)
     run(**kwargs)
-    assert len(cache) == 1
-    assert compiled.run.call_count == 2
+    assert launch.call_count == 2
+    assert launch.call_args.kwargs["B"] == 1
 
-    # Both changes preserve the dispatch key, including the innermost transpose's page stride.
+    # Even on a warm specialization, validate gate dtype and page layout before launching.
     kwargs[invalid_input] = gate.to(torch.bfloat16) if invalid_input == "g" else state.transpose(-2, -1)
     with pytest.raises(AssertionError, match=error):
         run(**kwargs)
 
-    warmup.assert_called_once()
-    assert compiled.run.call_count == 2
+    assert launch.call_count == 2

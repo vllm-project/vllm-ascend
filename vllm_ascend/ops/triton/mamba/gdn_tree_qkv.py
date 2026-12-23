@@ -4,6 +4,10 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+# Match the default FLA l2norm_fwd reduction layout and epsilon.
+TREE_QK_NORM_BLOCK_M = 32
+TREE_QK_NORM_EPS = 1e-6
+
 
 @triton.jit
 def _prepare_tree_qkv_kernel(
@@ -55,7 +59,7 @@ def prepare_tree_qkv(
     num_value_heads: int,
     head_key_dim: int,
     head_value_dim: int,
-    eps: float = 1e-6,
+    eps: float = TREE_QK_NORM_EPS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return normalized Q/K and dense V, each shaped ``[1, tokens, heads, dim]``.
 
@@ -76,8 +80,10 @@ def prepare_tree_qkv(
     value = torch.empty((1, tokens, num_value_heads, head_value_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
     if tokens == 0:
         return query, key, value
-    block_m = 32  # Keep the upstream default normalization reduction layout.
-    grid = (2 * triton.cdiv(tokens * num_key_heads, block_m) + triton.cdiv(tokens * num_value_heads, block_m),)
+    grid = (
+        2 * triton.cdiv(tokens * num_key_heads, TREE_QK_NORM_BLOCK_M)
+        + triton.cdiv(tokens * num_value_heads, TREE_QK_NORM_BLOCK_M),
+    )
     _prepare_tree_qkv_kernel[grid](
         mixed_qkv,
         query,
@@ -92,6 +98,6 @@ def prepare_tree_qkv(
         mixed_qkv.stride(0),
         BLOCK_K=triton.next_power_of_2(head_key_dim),
         BLOCK_V=triton.next_power_of_2(head_value_dim),
-        BLOCK_M=block_m,
+        BLOCK_M=TREE_QK_NORM_BLOCK_M,
     )
     return query, key, value
