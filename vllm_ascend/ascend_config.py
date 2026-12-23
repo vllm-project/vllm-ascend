@@ -38,7 +38,7 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCap
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import CompilationConfig, ParallelConfig, VllmConfig
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
@@ -65,6 +65,29 @@ class EngramOffloadConfig:
         if self.world_size <= 0 or self.timeout_seconds <= 0:
             raise ValueError("shared_engram world size and timeout must be positive")
         return self
+
+    def validate(self, vllm_config: VllmConfig) -> None:
+        vc = vllm_config
+        engram_config = getattr(vc, "engram_config", None)
+        if engram_config is None or not engram_config.cpu_offload:
+            raise ValueError("shared_engram requires Engram cpu_offload to be enabled")
+        if vc.model_config.enable_sleep_mode:
+            raise ValueError("shared_engram does not support sleep mode")
+        if vc.load_config.load_format != "dummy" and (
+            vc.load_config.load_format not in ("auto", "safetensors")
+            or vc.load_config.safetensors_load_strategy not in (None, "lazy")
+        ):
+            raise ValueError("shared_engram requires auto/safetensors loading with the lazy safetensors strategy")
+        if vc.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("shared_engram worker pools currently require pipeline_parallel_size=1")
+        workers = (
+            vc.parallel_config.tensor_parallel_size
+            * vc.parallel_config.pipeline_parallel_size
+            * vc.parallel_config.prefill_context_parallel_size
+            * vc.parallel_config.data_parallel_size
+        )
+        if workers > self.world_size:
+            raise ValueError("shared_engram engine worker count exceeds the pool world size")
 
 
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
@@ -216,6 +239,14 @@ class AscendCompilationConfig:
         if self.enable_super_kernel:
             assert self.enable_static_kernel, "Super kernel generation requires static kernel to be enabled."
         return self
+
+    def apply_compilation_config(self, compilation_config: CompilationConfig) -> None:
+        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+        if is_breakable_cudagraph_enabled(compilation_config):
+            # Breakable skips model compilation. The worker only compiles static kernels
+            # during graph warmup when enable_npugraph_ex is False.
+            self.enable_npugraph_ex = False
 
 
 @config
@@ -397,6 +428,31 @@ class EplbConfig:
             self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
         return self
 
+    def apply_parallel_config(self, parallel_config: ParallelConfig, *, is_draft: bool) -> None:
+        """Validate the requested EPLB mode and adapt the derived phase without rewriting user input."""
+        if not parallel_config.enable_eplb and not is_draft:
+            # Disabled drafts inherit the target-only settings below but never
+            # collect EPLB load. Keep target validation strict.
+            if self.mode == "static":
+                raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+            if self.load_collection_phase != "all":
+                raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+            if self.expert_placement_path is not None:
+                raise ValueError("additional_config.eplb_config.expert_placement_path requires --enable-eplb.")
+        # Report a missing --enable-eplb before a missing static placement path.
+        if self.mode == "static" and self.expert_placement_path is None:
+            raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
+        # Owner-counted MoE paths cannot identify the DP rank that sent a token.
+        # Filtering mixed-phase steps would starve one phase of load samples.
+        if self.load_collection_phase != "all" and parallel_config.data_parallel_size > 1:
+            logger.warning_once(
+                "additional_config.eplb_config.load_collection_phase=%r is not "
+                "supported with data_parallel_size=%d yet; it is forced to 'all'.",
+                self.load_collection_phase,
+                parallel_config.data_parallel_size,
+            )
+            self.load_collection_phase = "all"
+
 
 @config
 class RejectionSamplerConfig:
@@ -555,6 +611,18 @@ class QuantizedAllReduceConfig:
             if tp_size != 1 and tp_size not in _SUPPORTED_WORLD_SIZES:
                 raise ValueError("MXFP8 AllToAll quantized all-reduce requires TP=2/4/8 (or TP=1 to bypass).")
 
+    def for_sequence_parallelism(self, *, sp_active: bool) -> QuantizedAllReduceConfig:
+        # SP replaces the TP all-reduce, so its quantized wrapper would never run.
+        if not (sp_active and self.enable):
+            return self
+        logger.warning_once(
+            "additional_config.quantized_all_reduce_config is enabled together "
+            "with FlashComm1/SP. Sequence parallelism replaces TP all-reduce "
+            "with all-gather/reduce-scatter, so the int8 quantized all-reduce "
+            "would never be used. Disabling quantized_all_reduce_config."
+        )
+        return dataclasses.replace(self, enable=False)
+
 
 @config
 class SharedEngramConfig:
@@ -611,6 +679,19 @@ class SharedEngramConfig:
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:
             raise ValueError("shared Engram timeout_seconds must be positive")
         return self
+
+    def validate(self, vllm_config: VllmConfig) -> None:
+        if self.backend in ("a2", "a5"):
+            if getattr(vllm_config, "shutdown_timeout", 0) <= 0:
+                raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
+            os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
+            return
+
+        engram_config = getattr(vllm_config, "engram_config", None)
+        if not engram_config or not engram_config.cpu_offload:
+            raise ValueError("shared_engram requires Engram cpu_offload")
+        if vllm_config.load_config.load_format == "dummy" or vllm_config.model_config.enable_sleep_mode:
+            raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
 
 
 def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
@@ -978,45 +1059,63 @@ class AscendConfig:
         return self
 
     # ---- derivations + cross-config downgrades/mutex ----
-    # Business validation: invoked explicitly by init_ascend_config (NOT a
-    # pydantic after-validator). Preserves the original __init__ ordering —
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
-        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+        """Apply runtime-dependent settings in order, before publishing the config."""
+        from vllm_ascend.feature_validation import validate_batch_sharded_sampling, validate_mooncake_c8_kv_cache_quant
+        from vllm_ascend.utils import is_hif8_c8_kv_quant
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
-        shared_config = self.shared_engram
-        offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
-        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
-            if getattr(vc, "shutdown_timeout", 0) <= 0:
-                raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
-            os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
+        self._configure_engram(vc)
+        self._validate_force_eplb(vc)
+        self.eplb_config.apply_parallel_config(vc.parallel_config, is_draft=is_draft_config_context())
+        validate_mooncake_c8_kv_cache_quant(vc)
+
+        # Resolve SP before checking the effective all-reduce configuration.
+        self._configure_parallelism(vc)
+        self.finegrained_tp_config.validate_scheduler(
+            vc, recompute_scheduler_enable=self.scheduler_config.recompute_scheduler_enable
+        )
+        clear_megamoe_flags = self._configure_fused_moe(vc)
+        self._validate_mlapo(vc)
+        self._derive_pd_ratios(vc)
+        self._validate_kv_nz(vc)
+        self._derive_sparse_kv_cache(vc)
+
+        # vLLM #60517 removed the torch.compile-based sequence-parallelism pass
+        # (and `PassConfig.enable_sp`).
+
+        enable_sp_by_pass = False
+        self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
+
+        self._validate_mc2_comm_alg(vc)
+        self._validate_megamoe_shared_expert_fusion(vc)
+
+        # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
+        if self.mega_moe_max_tokens < 0:
+            raise ValueError(f"mega_moe_max_tokens must be a non-negative integer, got {self.mega_moe_max_tokens}")
+
+        validate_batch_sharded_sampling(vc, self)
+        self._check_mix_placement()
+        self.sparse_kv_offload_config.validate_cache_layout(
+            uses_packed_sfa_main_cache=self.uses_packed_sfa_main_cache,
+            is_hif8_c8_kv_quant=is_hif8_c8_kv_quant(vc),
+        )
+        if clear_megamoe_flags:
+            # Keep the derived flags until the mode-3 hardware and model checks have run.
+            self._megamoe_supported = False
+            self.megamoe_shared_expert_fusion = False
+        self.ascend_compilation_config.apply_compilation_config(vc.compilation_config)
+        if vc.parallel_config.enable_fault_tolerance and is_950():
+            logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
+        return self
+
+    def _configure_engram(self, vc: VllmConfig) -> None:
+        if self.shared_engram is not None:
+            self.shared_engram.validate(vc)
+
+        # Upstream Engram can also run without a shared pool.
         engram_config = getattr(vc, "engram_config", None)
-        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
-            if not engram_config or not engram_config.cpu_offload:
-                raise ValueError("shared_engram requires Engram cpu_offload")
-            if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
-                raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
-        if offload_config is not None:
-            if engram_config is None or not engram_config.cpu_offload:
-                raise ValueError("shared_engram requires Engram cpu_offload to be enabled")
-            if vc.model_config.enable_sleep_mode:
-                raise ValueError("shared_engram does not support sleep mode")
-            if vc.load_config.load_format != "dummy" and (
-                vc.load_config.load_format not in ("auto", "safetensors")
-                or vc.load_config.safetensors_load_strategy not in (None, "lazy")
-            ):
-                raise ValueError("shared_engram requires auto/safetensors loading with the lazy safetensors strategy")
-            if vc.parallel_config.pipeline_parallel_size != 1:
-                raise ValueError("shared_engram worker pools currently require pipeline_parallel_size=1")
-            workers = (
-                vc.parallel_config.tensor_parallel_size
-                * vc.parallel_config.pipeline_parallel_size
-                * vc.parallel_config.prefill_context_parallel_size
-                * vc.parallel_config.data_parallel_size
-            )
-            if workers > offload_config.world_size:
-                raise ValueError("shared_engram engine worker count exceeds the pool world size")
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
@@ -1033,6 +1132,8 @@ class AscendConfig:
                 logger.error(message)
                 raise ValueError(message)
             engram_config.dp_shared_memory = True
+
+    def _validate_force_eplb(self, vc: VllmConfig) -> None:
         if self.force_eplb_peak_to_mean > 1.0:
             parallel_config = vc.parallel_config
             if not parallel_config.enable_expert_parallel or not (vc.model_config and vc.model_config.is_moe):
@@ -1052,10 +1153,8 @@ class AscendConfig:
                 "This profiling mode must not be used in production.",
                 self.force_eplb_peak_to_mean,
             )
-        self._derive_eplb_config(vc)
-        self._check_mooncake_c8_kv_cache_quant(vc)
 
-        # enable_shared_expert_dp = val and ep and tp>1
+    def _configure_parallelism(self, vc: VllmConfig) -> None:
         from vllm_ascend.utils import enable_sp
 
         self.enable_shared_expert_dp = (
@@ -1076,7 +1175,7 @@ class AscendConfig:
         # through utils.enable_sp); it is not an AscendConfig field (not an
         # external interface).
         if not effective_flashcomm:
-            vllm_config.parallel_config.all2all_backend = (
+            vc.parallel_config.all2all_backend = (
                 "flashinfer_all2allv"  # TODO: a tricky way to disable SP moe. Disable this when SP is supported.
             )
             logger.info_once("FlashComm1 is disabled. Using flashinfer_all2allv as the all2all backend.")
@@ -1092,18 +1191,10 @@ class AscendConfig:
                 "Qwen3.5 family). Disabling."
             )
 
-        # quantized_all_reduce_config and FlashComm1/SP are mutually exclusive:
-        # SP replaces TP all-reduce with all-gather/reduce-scatter, so the
-        # quantized all-reduce wrapper would never be invoked.
-        sp_active = effective_flashcomm and vc.parallel_config.use_sequence_parallel_moe
-        if sp_active and self.quantized_all_reduce_config.enable:
-            logger.warning_once(
-                "additional_config.quantized_all_reduce_config is enabled together "
-                "with FlashComm1/SP. Sequence parallelism replaces TP all-reduce "
-                "with all-gather/reduce-scatter, so the int8 quantized all-reduce "
-                "would never be used. Disabling quantized_all_reduce_config."
-            )
-            self.quantized_all_reduce_config = dataclasses.replace(self.quantized_all_reduce_config, enable=False)
+        self.quantized_all_reduce_config = self.quantized_all_reduce_config.for_sequence_parallelism(
+            sp_active=effective_flashcomm and vc.parallel_config.use_sequence_parallel_moe
+        )
+
         # Sequence-parallel max_num_batched_tokens divisibility writeback
         if vc.parallel_config.prefill_context_parallel_size > 1 and enable_sp(vllm_config=vc):
             tp_pcp_size = vc.parallel_config.tensor_parallel_size * vc.parallel_config.prefill_context_parallel_size
@@ -1118,12 +1209,8 @@ class AscendConfig:
                     str(vc.scheduler_config.max_num_batched_tokens),
                 )
 
-        finegrained_tp_requires_graph = self.finegrained_tp_config.requires_graph(vc)
-        if finegrained_tp_requires_graph and not self.scheduler_config.recompute_scheduler_enable:
-            raise AssertionError(
-                "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
-                "to keep decode-node steps decode-shaped."
-            )
+    def _configure_fused_moe(self, vc: VllmConfig) -> bool:
+        """Return whether a fallback requires clearing MegaMoE flags after mode-3 validation."""
 
         # enable_fused_mc2 enum + MiniMax mutex + multistream auto-disable
         assert self.enable_fused_mc2 in (0, 1), f"enable_fused_mc2 must be 0 or 1, got {self.enable_fused_mc2}"
@@ -1162,6 +1249,10 @@ class AscendConfig:
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
             )
+        return fallback_for_swiglu_limits or fallback_for_unsupported_megamoe
+
+    def _validate_mlapo(self, vllm_config: VllmConfig) -> None:
+        vc = vllm_config
 
         # mlapo_keep_prefill_weights preconditions: the prefill weights are only
         # freed by MLAPO in the MLA attention path, so the keep switch is only
@@ -1180,6 +1271,7 @@ class AscendConfig:
                     "in the MLA attention path."
                 )
 
+    def _derive_pd_ratios(self, vc: VllmConfig) -> None:
         # PD tp_ratio / head_ratio / num_head_replica derivation
         if vc.kv_transfer_config is not None and vc.model_config is not None and not vc.model_config.is_deepseek_mla:
             prefill_tp_size = vc.kv_transfer_config.get_from_extra_config("prefill", {"tp_size": 1})["tp_size"]
@@ -1202,7 +1294,7 @@ class AscendConfig:
                 decode_tp_size = min(decode_tp_size, num_kv_head)
                 self.pd_head_ratio = prefill_tp_size // decode_tp_size
 
-        # enable_kv_nz preconditions
+    def _validate_kv_nz(self, vc: VllmConfig) -> None:
         if self.enable_kv_nz:
             if vc.model_config is None:
                 raise RuntimeError("enable_kv_nz requires a valid model_config.")
@@ -1216,15 +1308,10 @@ class AscendConfig:
                     "enable_kv_nz is only supported in pd scenario and can only be used in D node."
                 )
 
-        # Sparse C8 derivation. StoreKVBlock can be disabled by users, and is
-        # otherwise enabled only for SFA + Lightning Indexer C8 on PD prefill
-        # nodes.
-        from vllm_ascend.utils import (
-            is_hif8_c8_kv_quant,
-            model_uses_kpool_indexer,
-            model_uses_sfa_sparse,
-        )
+    def _derive_sparse_kv_cache(self, vllm_config: VllmConfig) -> None:
+        from vllm_ascend.utils import model_uses_kpool_indexer, model_uses_sfa_sparse
 
+        vc = vllm_config
         use_sparse = model_uses_sfa_sparse(vc.model_config)
         # The SFA C8 packed KV cache path is indexer-agnostic; kpool-indexer
         # models (e.g. GLM-5.3-Flash) can use it as well. LI C8 requires the
@@ -1258,94 +1345,6 @@ class AscendConfig:
             self._sparse_li_c4_layer_names,
         ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
         self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
-        # vLLM #60517 removed the torch.compile-based sequence-parallelism pass
-        # (and `PassConfig.enable_sp`).
-
-        enable_sp_by_pass = False
-        self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
-
-        self._validate_mc2_comm_alg(vc)
-        self._validate_megamoe_shared_expert_fusion(vc)
-
-        # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
-        if self.mega_moe_max_tokens < 0:
-            raise ValueError(f"mega_moe_max_tokens must be a non-negative integer, got {self.mega_moe_max_tokens}")
-
-        # batch-sharded sampling (Model Runner V2) shards the sampler inputs
-        # per TP rank, while lmhead TP overrides NPUModelRunner.sample with a
-        # whole-group LM-head collective path; the two are mutually exclusive.
-        if vc.parallel_config.enable_batch_sharded_sampling:
-            if self.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
-                raise ValueError(
-                    "enable_batch_sharded_sampling is incompatible with "
-                    "finegrained_tp_config.lmhead_tensor_parallel_size. "
-                    "Please disable one of them."
-                )
-            if (
-                self.enable_pcp_embedding_lmhead_weight_sharding
-                and vc.parallel_config.prefill_context_parallel_size > 1
-            ):
-                raise ValueError(
-                    "batch-sharded sampling is incompatible with "
-                    "enable_pcp_embedding_lmhead_weight_sharding when PCP is enabled. "
-                    "Please disable one of them."
-                )
-
-        # mix_placement mutex
-        self._check_mix_placement()
-
-        # sparse KV offload vs packed SFA main cache mutex
-        self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
-        if fallback_for_swiglu_limits or fallback_for_unsupported_megamoe:
-            # Keep the derived flags until the mode-3 hardware and model checks have run.
-            self._megamoe_supported = False
-            self.megamoe_shared_expert_fusion = False
-        if is_breakable_cudagraph_enabled(vc.compilation_config):
-            # Breakable skips model compilation. The worker only compiles static kernels
-            # during graph warmup when enable_npugraph_ex is False.
-            self.ascend_compilation_config.enable_npugraph_ex = False
-
-        if vc.parallel_config.enable_fault_tolerance and is_950():
-            logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
-        return self
-
-    def _derive_eplb_config(self, vllm_config: VllmConfig) -> None:
-        """Validate and derive the EPLB settings that come from ``additional_config``.
-
-        ``_fix_incompatible_config`` runs before this config exists and only
-        fixes the vllm_config parts other than ``additional_config``, so the
-        checks that read ``additional_config.eplb_config`` belong here. The
-        user's ``additional_config`` itself is never rewritten. The upstream
-        ``parallel_config.eplb_config`` fixes that depend on the EPLB mode are
-        applied by the platform afterwards, once this config exists.
-        """
-        parallel_config = vllm_config.parallel_config
-        if not parallel_config.enable_eplb and not is_draft_config_context():
-            # Disabled drafts inherit the target-only settings below but never
-            # collect EPLB load. Keep target validation strict.
-            if self.eplb_config.mode == "static":
-                raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
-            if self.eplb_config.load_collection_phase != "all":
-                raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
-            if self.eplb_config.expert_placement_path is not None:
-                raise ValueError("additional_config.eplb_config.expert_placement_path requires --enable-eplb.")
-        # Checked here rather than when the EplbConfig is built, so that a static
-        # configuration without --enable-eplb reports --enable-eplb and not the path.
-        if self.eplb_config.mode == "static" and self.eplb_config.expert_placement_path is None:
-            raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
-        # Phase-filtered load collection is not supported with data parallelism
-        # yet: owner-counted MoE paths cannot tell which DP rank sent a token,
-        # so a mixed-phase step is dropped and the other phase's windows starve.
-        # Force "all" on the derived config so data-parallel deployments keep
-        # the supported behavior; additional_config stays as the user wrote it.
-        if self.eplb_config.load_collection_phase != "all" and parallel_config.data_parallel_size > 1:
-            logger.warning_once(
-                "additional_config.eplb_config.load_collection_phase=%r is not "
-                "supported with data_parallel_size=%d yet; it is forced to 'all'.",
-                self.eplb_config.load_collection_phase,
-                parallel_config.data_parallel_size,
-            )
-            self.eplb_config.load_collection_phase = "all"
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
@@ -1413,39 +1412,6 @@ class AscendConfig:
                 "enable_fused_mc2=3 (MegaMoe shared-expert fusion) does not support latent-MoE models "
                 "such as Kimi K3. Set additional_config.enable_fused_mc2 to 0, 1, or 2."
             )
-
-    def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
-        if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
-            raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
-                "Sparse LI C8 is supported because the indexer cache remains device-resident."
-            )
-
-    @classmethod
-    def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:
-        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-        if kv_transfer_config is None:
-            return
-
-        quant_config = getattr(vllm_config, "quant_config", None)
-        enable_c8_quant = getattr(quant_config, "enable_c8_quant", False)
-        if enable_c8_quant is not True:
-            return
-
-        from vllm_ascend.utils import is_gqa_backend, uses_mooncake_connector
-
-        if not is_gqa_backend(vllm_config):
-            return
-
-        if not uses_mooncake_connector(kv_transfer_config):
-            return
-
-        raise ValueError(
-            "MooncakeConnector does not support C8 KV cache quantization on GQA models. "
-            "The producer keeps KV cache in bf16 while the consumer allocates int8 KV cache, so raw "
-            "Mooncake transfer would reinterpret bf16 bytes as int8. Please disable C8 KV cache quantization "
-            "or use MooncakeLayerwiseConnector, which quantizes KV cache before transfer."
-        )
 
     def _check_mix_placement(self):
         if self.mix_placement:
@@ -1755,6 +1721,13 @@ class FinegrainedTPConfig:
             or self.gproj_tensor_parallel_size > 1
             or (self.qkv_iproj_tensor_parallel_size > 1 and model_uses_kimi_kda(vllm_config.model_config))
         )
+
+    def validate_scheduler(self, vllm_config: VllmConfig, *, recompute_scheduler_enable: bool) -> None:
+        if self.requires_graph(vllm_config) and not recompute_scheduler_enable:
+            raise AssertionError(
+                "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
+                "to keep decode-node steps decode-shaped."
+            )
 
     @model_validator(mode="after")
     def _validate_sizes(self):
@@ -2186,6 +2159,13 @@ class SparseKVOffloadConfig:
         config._validate_preconditions(vllm_config)
         return config
 
+    def validate_cache_layout(self, *, uses_packed_sfa_main_cache: bool, is_hif8_c8_kv_quant: bool) -> None:
+        if self.enabled and (uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
+            raise NotImplementedError(
+                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse LI C8 is supported because the indexer cache remains device-resident."
+            )
+
     def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         if not self.enabled:
             return
@@ -2364,7 +2344,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # instead of letting extra="forbid" report them as typos.
         "gdn_prefill_backend",
         "kda_prefill_backend",
-        # Consumed in derive_and_validate as the SP MoE switch. Not an
+        # Consumed in _configure_parallelism as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.
         "enable_flashcomm1",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
@@ -2428,11 +2408,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         runtime_config=runtime_boot.runtime_config,
         **kwargs,
     )
-    # Business validation (Plan B): pydantic did type/range/enum checks during
-    # construction; the cross-config derivations and mutex checks that need
-    # vllm_config run here, explicitly, before the instance is usable. This is
-    # the single legitimate entry point — bypassing the factory leaves derived
-    # fields at their sentinel defaults.
+    # Check runtime preconditions on the effective settings. For example,
+    # sequence parallelism may have already disabled quantized all-reduce.
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
