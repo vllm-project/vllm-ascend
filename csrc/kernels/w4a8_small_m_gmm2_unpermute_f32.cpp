@@ -78,7 +78,7 @@ public:
 
         pipe_->InitBuffer(wF16Buf_, k_blk_ * N_TILE * sizeof(half));
         // For K == 512 fast path, allocate full 64 KB xB64Buf_ for 128-wide Mul;
-        // for other K, allocate k_blk_ * 16 halfs for standard Brcb broadcast.
+        // for other K, allocate k_blk_ * 16 halves for standard Brcb broadcast.
         uint32_t xb_elems = (K_ == MAX_K_BLK) ? (MAX_K_BLK * N_TILE) : (k_blk_ * 16);
         pipe_->InitBuffer(xB64Buf_, xb_elems * sizeof(half));
         pipe_->InitBuffer(xF16Buf_, K_ * sizeof(half));
