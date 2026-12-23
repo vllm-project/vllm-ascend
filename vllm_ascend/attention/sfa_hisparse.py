@@ -30,8 +30,11 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.attention.utils import is_dcp_enabled
+from vllm_ascend.device.device_op import (
+    get_kv_quant_sparse_flash_attention_op,
+    get_sparse_flash_attention_op,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device.device_op import cann_transformer_ops
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
@@ -596,12 +599,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
                 packed_query, view, mapped.unsqueeze(1), host, plan.unsqueeze(1), query_ends, key_length, scale
             )[0]
-        kv_quant_sparse_flash_attention = (
-            cann_transformer_ops().kv_quant_sparse_flash_attention
-            if get_current_hardware_profile().supports(HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED)
-            else torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
-        )
-        result = kv_quant_sparse_flash_attention(
+        result = get_kv_quant_sparse_flash_attention_op()(
             query=packed_query,
             key=view,
             value=view,
@@ -669,12 +667,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             selected_latent, selected_rope = latent[:count], rope[:count]
             pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
             selected_indices = torch.where(valid[:, None, :], indices, -1)
-            sparse_flash_attention = (
-                cann_transformer_ops().sparse_flash_attention
-                if get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED)
-                else torch.ops._C_ascend.npu_sparse_flash_attention
-            )
-            result = sparse_flash_attention(
+            result = get_sparse_flash_attention_op()(
                 query=query[start:end],
                 key=selected_latent.view(-1, 128, 1, self.kv_lora_rank),
                 value=selected_latent.view(-1, 128, 1, self.kv_lora_rank),

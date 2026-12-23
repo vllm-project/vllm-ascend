@@ -65,6 +65,8 @@ from vllm_ascend.utils import (
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+# CANN ops-nn swiglu_group_quant enums: FLOAT8_E4M3FN=292, MX_QUANT_MODE=1,
+# and clamp_limit=-1.0 disables clamping.
 SWIGLU_MX_DST_TYPE_E4M3FN = 292
 MXFP8_ACTIVATION_GROUP_SIZE = 32
 # SwiGLU halves the input width; MX scales are stored in pairs of groups.
@@ -1407,12 +1409,15 @@ class AscendSharedExperts:
             if getattr(self, "_use_delivered_swiglu_group_quant", False):
                 from cann_ops_nn import swiglu_group_quant
 
+                # _can_fuse_w8a8_mxfp_activation guarantees swiglu_limit == 0.0;
+                # CANN swiglu_group_quant uses clamp_limit=-1.0 for unclamped mode.
                 quantized_x, scale, _ = swiglu_group_quant(
                     gate_up,
                     group_index=None,
                     dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
                     quant_mode=1,
                     round_scale=True,
+                    clamp_limit=-1.0,
                 )
             else:
                 quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(

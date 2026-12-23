@@ -650,11 +650,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit minimal whitelist of capabilities verified on Ascend 960
-            # (DT) or required by its baseline runtime paths. Model-specific and
-            # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
-            # Engram, Kimi/MiniMax/Qwen4Exp, etc.) are intentionally omitted
-            # until validated in their respective follow-up PRs.
+            # Explicit whitelist of capabilities verified on Ascend 960 (DT) for
+            # baseline runtime plus Qwen3.5 (GDN, op_early_start) and GLM5.3
+            # (delivered mHC, SwiGLU, SFA/QSFA, BF16 lightning indexer). Other
+            # model-specific or unverified capabilities (graph fusion, LoRA,
+            # TileLang, MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp, etc.) remain
+            # omitted until validated in follow-up PRs.
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,

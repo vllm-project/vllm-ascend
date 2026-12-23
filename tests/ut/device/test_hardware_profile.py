@@ -424,3 +424,62 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     profile = get_hardware_profile(device_type)
     assert profile.flash_attn_npu_3_models == models
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
+
+
+def test_a6_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm_ascend.device import device_op
+
+    delivered_sfa = object()
+    delivered_qsfa = object()
+    custom_sfa = object()
+    custom_qsfa = object()
+    monkeypatch.setattr(
+        device_op,
+        "cann_transformer_ops",
+        lambda: SimpleNamespace(
+            sparse_flash_attention=delivered_sfa,
+            kv_quant_sparse_flash_attention=delivered_qsfa,
+        ),
+    )
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_attention", custom_sfa, raising=False)
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_kv_quant_sparse_flash_attention_vllm",
+        custom_qsfa,
+        raising=False,
+    )
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    assert device_op.get_sparse_flash_attention_op() is delivered_sfa
+    assert device_op.get_kv_quant_sparse_flash_attention_op() is delivered_qsfa
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    assert device_op.get_sparse_flash_attention_op() is custom_sfa
+    assert device_op.get_kv_quant_sparse_flash_attention_op() is custom_qsfa
+
+
+def test_configure_op_early_start_disables_on_a6_and_warns_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    from vllm_ascend.worker import worker as worker_mod
+
+    worker = worker_mod.NPUWorker.__new__(worker_mod.NPUWorker)
+    set_early_start = MagicMock()
+
+    monkeypatch.setattr(worker_mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(torch.npu, "set_op_early_start", set_early_start, raising=False)
+    worker._configure_op_early_start()
+    set_early_start.assert_not_called()
+
+    monkeypatch.setattr(worker_mod, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    worker._configure_op_early_start()
+    set_early_start.assert_called_once_with(0)
+
+    # Missing API degrades with a warning instead of failing worker init.
+    monkeypatch.setattr(torch.npu, "set_op_early_start", None, raising=False)
+    warn_once = MagicMock()
+    monkeypatch.setattr(worker_mod.logger, "warning_once", warn_once)
+    worker._configure_op_early_start()
+    warn_once.assert_called_once()

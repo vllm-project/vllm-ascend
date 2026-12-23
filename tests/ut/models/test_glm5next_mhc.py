@@ -67,3 +67,60 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     for value, expected in zip(actual, (mixed, next_post, next_comb, next_y)):
         torch.testing.assert_close(value, expected)
     torch.testing.assert_close(residual, original)
+
+
+def test_mhc_delivered_ops_argument_order_and_res_mix_shape(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    layer = Glm5NextDecoderLayer.__new__(Glm5NextDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.n = 4
+    layer.mhc_sinkhorn_iterations = 20
+    layer.rms_norm_eps = 1e-5
+    layer.hc_eps = 1e-6
+    layer.mhc_post_mult_value = 2.0
+    layer._use_delivered_mhc = True
+
+    residual = torch.randn(3, 4, 8)
+    fn = torch.randn(24, 32)
+    scale = torch.randn(3)
+    base = torch.randn(24)
+
+    pre_calls = []
+    post_calls = []
+
+    def fake_mhc_pre_sinkhorn(*args):
+        pre_calls.append(args)
+        hin = torch.zeros(3, 8)
+        h_post = torch.ones(3, 4)
+        h_res = torch.arange(3 * 16, dtype=torch.float32).reshape(3, 16)
+        return (hin, h_post, h_res, None, None, None, None, None)
+
+    def fake_mhc_post(*args):
+        post_calls.append(args)
+        return residual
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(
+        torch.ops,
+        "cann_ops_transformer",
+        SimpleNamespace(mhc_pre_sinkhorn=fake_mhc_pre_sinkhorn, mhc_post=fake_mhc_post),
+        raising=False,
+    )
+
+    post, comb, y = layer.hc_pre(residual, fn, scale, base)
+    assert len(pre_calls) == 1
+    # Delivered signature places hc_eps before norm_eps (reversed vs in-tree).
+    assert pre_calls[0][4:] == (4, 20, 1e-6, 1e-5, False, None)
+    assert post.shape == (3, 4, 1)
+    assert comb.shape == (3, 4, 4)
+    assert y.shape == (3, 8)
+
+    out = layer.hc_post(y, residual, post, comb)
+    assert out is residual
+    assert len(post_calls) == 1
+    assert post_calls[0][0] is residual
+    assert post_calls[0][1] is comb
+    assert post_calls[0][2] is y
+    assert post_calls[0][3].shape == (3, 4)

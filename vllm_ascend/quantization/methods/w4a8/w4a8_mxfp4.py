@@ -53,6 +53,7 @@ from ..registry import register_scheme
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+# CANN ops-nn swiglu_group_quant enums: FLOAT8_E4M3FN=292, MX_QUANT_MODE=1.
 SWIGLU_MX_DST_TYPE_E4M3FN = 292
 
 

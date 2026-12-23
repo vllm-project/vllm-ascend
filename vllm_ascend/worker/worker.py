@@ -617,7 +617,11 @@ class NPUWorker(GPUWorker):
             return
         set_early_start = getattr(torch.npu, "set_op_early_start", None)
         if set_early_start is None:
-            raise RuntimeError("torch.npu.set_op_early_start is not available in this torch_npu build.")
+            logger.warning_once(
+                "torch.npu.set_op_early_start is not available in this torch_npu build; "
+                "skipping DISABLE_OP_EARLY_START on A6."
+            )
+            return
         set_early_start(0)
 
     def _init_device(self):
