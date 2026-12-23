@@ -199,9 +199,6 @@ class HardwareCapability(Enum):
     # Route quantized-KV sparse flash attention through CANN
     # cann_ops_transformer.kv_quant_sparse_flash_attention.
     KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED = auto()
-    # Stop torch_npu op early start at worker device init. A6 (Qwen3.5) hangs
-    # during profile/forward synchronization when early start is left on.
-    DISABLE_OP_EARLY_START = auto()
     # Pass shared-expert, expert-scale, quant-mode, and output-dtype metadata to MoE dispatch.
     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
     # Route DeepSeek-V4 vision and hash rows through the fused
@@ -651,16 +648,15 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
             # Explicit whitelist of capabilities verified on Ascend 960 (DT) for
-            # baseline runtime plus Qwen3.5 (GDN, op_early_start) and GLM5.3
-            # (delivered mHC, SwiGLU, SFA/QSFA, BF16 lightning indexer). Other
-            # model-specific or unverified capabilities (graph fusion, LoRA,
-            # TileLang, MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp, etc.) remain
-            # omitted until validated in follow-up PRs.
+            # baseline runtime plus Qwen3.5 (GDN) and GLM5.3 (delivered mHC,
+            # SwiGLU, SFA/QSFA, BF16 lightning indexer). Other model-specific or
+            # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
+            # Engram, Kimi/MiniMax/Qwen4Exp, etc.) remain omitted until validated
+            # in follow-up PRs.
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.CLUSTER_CPU_TOPOLOGY,
-                    HardwareCapability.DISABLE_OP_EARLY_START,
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,

@@ -610,20 +610,6 @@ class NPUWorker(GPUWorker):
             return self.cache_config.resolved_gpu_memory_utilization
         return utilization
 
-    def _configure_op_early_start(self) -> None:
-        # A6: leaving torch_npu op early start on makes Qwen3.5 profile/forward
-        # synchronization hang (reported as an aicore timeout during warmup).
-        if not get_current_hardware_profile().supports(HardwareCapability.DISABLE_OP_EARLY_START):
-            return
-        set_early_start = getattr(torch.npu, "set_op_early_start", None)
-        if set_early_start is None:
-            logger.warning_once(
-                "torch.npu.set_op_early_start is not available in this torch_npu build; "
-                "skipping DISABLE_OP_EARLY_START on A6."
-            )
-            return
-        set_early_start(0)
-
     def _init_device(self):
         # vLLM v0.24.0 (PR #45026) removed automatic per-process device
         # isolation for DP workers. Mirror gpu_worker.py::init_device:
@@ -676,7 +662,6 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
-        self._configure_op_early_start()
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
