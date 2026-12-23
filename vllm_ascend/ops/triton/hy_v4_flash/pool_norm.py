@@ -4,7 +4,15 @@
 
 import torch
 import torch.nn.functional as F
-from vllm.models.hy_v4_flash.amd.indexpool_ops import gated_pool
+try:
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import gated_pool
+except ImportError:
+    # The HiSparse baseline predates the optional HY4 Flash model module. Keep
+    # the worker patch importable when that model is not used.
+    def gated_pool(*args, **kwargs):
+        raise RuntimeError(
+            "HY4 Flash gated_pool is unavailable in this vLLM baseline"
+        )
 from vllm.triton_utils import tl, triton
 
 

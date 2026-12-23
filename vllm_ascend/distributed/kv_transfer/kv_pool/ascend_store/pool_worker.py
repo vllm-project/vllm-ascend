@@ -136,8 +136,13 @@ class BaseKVPoolWorker(ABC):
         self.use_recoverssm = getattr(vllm_config.cache_config, "use_kda_recoverssm", False) is True
         self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
         if "store_tp_size" in extra_config:
-            if not model_config.use_mla and envs.VLLM_KV_CACHE_LAYOUT not in ("HND", "LBHNC"):
-                raise ValueError("Shared pool currently requires Ascend HND cache layout")
+            if not model_config.use_mla and envs.VLLM_KV_CACHE_LAYOUT not in (
+                "HND",
+                "LBHNC",
+                "LBNHC",
+                "BLNHC",
+            ):
+                raise ValueError("Shared pool requires a supported Ascend compact KV cache layout")
             if self.use_kvpp:
                 raise ValueError("Shared pool KVPP buffer ownership is not implemented")
         self.kv_cache_config = kv_cache_config

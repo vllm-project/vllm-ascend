@@ -1906,6 +1906,23 @@ class TestLookupKeyClient(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
+    def test_umbp_lookup_error_returns_misses_and_closes_client(self, mock_context_cls, mock_make_socket):
+        config = MagicMock()
+        config.parallel_config.data_parallel_index = 0
+        config.kv_transfer_config.kv_connector_extra_config = {}
+
+        mock_socket = MagicMock()
+        mock_socket.recv_multipart.side_effect = ZMQError("timeout")
+        mock_make_socket.return_value = mock_socket
+
+        client = LookupKeyClient(config)
+        self.assertEqual(client.lookup_umbp_keys([(0, "prefix")]), [False])
+        self.assertTrue(client.closed)
+        mock_socket.close.assert_called_once_with(linger=0)
+        client.ctx.term.assert_called_once_with()
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
     def test_socket_sets_receive_timeout(self, mock_context_cls, mock_make_socket):
         config = MagicMock()
         config.parallel_config.data_parallel_rank = 0

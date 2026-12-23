@@ -449,6 +449,7 @@ class SharedPoolTransfer:
         worker = self.worker
         config = worker.kv_cache_config
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
+        cache_layout = worker.vllm_config.cache_config.get_resolved_kv_cache_layout()
         tensors = {}
         for name in specs:
             value = caches[name]
@@ -473,6 +474,7 @@ class SharedPoolTransfer:
                 chunk_size=chunk_size,
                 hash_block_size=worker.hash_block_size,
                 cache_prefix=extra["cache_prefix"],
+                kv_cache_layout=cache_layout,
             )
             layout.register(tensors, config.num_blocks)
             layouts[gid] = layout

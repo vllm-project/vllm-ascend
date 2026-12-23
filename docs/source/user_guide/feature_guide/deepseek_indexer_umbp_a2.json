@@ -1,0 +1,108 @@
+{
+  "writer": {
+    "role": "writer",
+    "prompt_len": 383,
+    "cached": 0,
+    "tokens": [
+      392,
+      392,
+      392,
+      392,
+      392,
+      392
+    ],
+    "layers": [
+      {
+        "pages": [
+          "3c7ed78831434f22365fda7e541141024a47aa2240633e34b3b0e0bd3bdad077",
+          "a67dc377a3fc4e966839d0edee98cc217cf1432a5d5a845014fae44afa6a7c3d",
+          "3b31a4301e21264bdd443760778d4baffb808c138a72c8cad3a3f9bf202358f0"
+        ],
+        "topk": "01ccd33be13afa55cd30e5902e56e6c54b452db91b18b27802e32c595af53779",
+        "bytes": 98304
+      },
+      {
+        "pages": [
+          "adc3bcad7d250be83911629203e8f647f252f2299d395fce7615c8b82b149f43",
+          "6e02d5573feb3bce3bda41c93d833bd68cfdd52085e16b4db74e1591a7f26a86",
+          "d552aed8b750ea6046195da2d07c018cc24f7ea6ef3d9a528702f65e653b8c77"
+        ],
+        "topk": "1788d3784ceaa4652350ce6d419df14858d0fe0a2d3c61186e06517bbfcd2afd",
+        "bytes": 98304
+      }
+    ],
+    "verified_main_rows": 256,
+    "zeroed_indexer_pages": 6
+  },
+  "reader": {
+    "role": "reader",
+    "prompt_len": 386,
+    "cached": 384,
+    "tokens": [
+      861,
+      861,
+      861,
+      861,
+      861,
+      861
+    ],
+    "layers": [
+      {
+        "pages": [
+          "3c7ed78831434f22365fda7e541141024a47aa2240633e34b3b0e0bd3bdad077",
+          "a67dc377a3fc4e966839d0edee98cc217cf1432a5d5a845014fae44afa6a7c3d",
+          "3b31a4301e21264bdd443760778d4baffb808c138a72c8cad3a3f9bf202358f0"
+        ],
+        "topk": "c3cd91be68899e1bee26ec86d00034ea22ff2bf62f824b0981009e130fb1e2d5",
+        "bytes": 98304
+      },
+      {
+        "pages": [
+          "adc3bcad7d250be83911629203e8f647f252f2299d395fce7615c8b82b149f43",
+          "6e02d5573feb3bce3bda41c93d833bd68cfdd52085e16b4db74e1591a7f26a86",
+          "d552aed8b750ea6046195da2d07c018cc24f7ea6ef3d9a528702f65e653b8c77"
+        ],
+        "topk": "fd6befefbead3000f38dbdb1b74fdf73841a8e8318b86a034e6f93a1d4d08fff",
+        "bytes": 98304
+      }
+    ],
+    "verified_main_rows": 256,
+    "cold_reads": 1000,
+    "total_verified_main_rows": 256000,
+    "repeat_elapsed_seconds": 160.625
+  },
+  "control": {
+    "role": "control",
+    "prompt_len": 386,
+    "cached": 0,
+    "tokens": [
+      861,
+      861,
+      861,
+      861,
+      861,
+      861
+    ],
+    "layers": [
+      {
+        "pages": [
+          "3c7ed78831434f22365fda7e541141024a47aa2240633e34b3b0e0bd3bdad077",
+          "a67dc377a3fc4e966839d0edee98cc217cf1432a5d5a845014fae44afa6a7c3d",
+          "3b31a4301e21264bdd443760778d4baffb808c138a72c8cad3a3f9bf202358f0"
+        ],
+        "topk": "c3cd91be68899e1bee26ec86d00034ea22ff2bf62f824b0981009e130fb1e2d5",
+        "bytes": 98304
+      },
+      {
+        "pages": [
+          "adc3bcad7d250be83911629203e8f647f252f2299d395fce7615c8b82b149f43",
+          "6e02d5573feb3bce3bda41c93d833bd68cfdd52085e16b4db74e1591a7f26a86",
+          "d552aed8b750ea6046195da2d07c018cc24f7ea6ef3d9a528702f65e653b8c77"
+        ],
+        "topk": "fd6befefbead3000f38dbdb1b74fdf73841a8e8318b86a034e6f93a1d4d08fff",
+        "bytes": 98304
+      }
+    ],
+    "verified_main_rows": 256
+  }
+}

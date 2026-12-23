@@ -184,6 +184,36 @@ def _hnd_components(spec, caches, num_blocks):
     return components
 
 
+def _nhd_components(spec, caches, num_blocks):
+    """Bind token-major ``[page, token, head, content]`` K/V views."""
+    if len(caches) != 2:
+        raise ValueError("Shared NHD requires separate K and V tensors")
+    components = []
+    for cache, width in zip(caches, (spec.head_size, spec.head_size_v), strict=True):
+        if (
+            cache.ndim != 4
+            or cache.shape[0] % num_blocks
+            or cache.shape[2] != spec.num_heads
+            or cache.shape[3] != width
+            or cache.dtype != spec.dtype
+            or cache.stride(3) != 1
+            or cache.stride(2) != width
+            or cache.stride(1) != cache.shape[2] * width
+            or cache.stride(0) < cache.shape[1] * cache.stride(1)
+        ):
+            raise ValueError("Shared attention requires packed Ascend NHD K/V views")
+        kernels = cache.shape[0] // num_blocks
+        if kernels * cache.shape[1] != spec.block_size:
+            raise ValueError("NHD kernel pages do not cover one scheduler block")
+        view = cache.as_strided(
+            (num_blocks, kernels, cache.shape[2], cache.shape[1], cache.shape[3]),
+            (cache.stride(0) * kernels, cache.stride(0), cache.stride(2), cache.stride(1), cache.stride(3)),
+        )
+        component_spec = replace(spec, state_content_bytes=width * cache.element_size())
+        components.append((component_spec, view))
+    return components
+
+
 def _packed_state(spec, caches, num_blocks):
     # Extra replay/correction/ring states need an explicit persistence contract.
     if len(spec.shapes) != 2 or len(caches) != 2:
@@ -283,6 +313,7 @@ class SharedPoolLayout:
         chunk_size: int,
         hash_block_size: int,
         cache_prefix: str,
+        kv_cache_layout=None,
     ):
         if not specs or local_tp <= 0 or store_tp < local_tp or store_tp % local_tp or not 0 <= rank < local_tp:
             raise ValueError("Store TP must be a positive multiple of local TP, with a valid local rank")
@@ -318,6 +349,7 @@ class SharedPoolLayout:
             raise ValueError("Each group needs a common block size divisible by its Store chunk")
         self.block_size = next(iter(blocks))
         self.state = all(isinstance(spec, MambaSpec) for spec in specs.values())
+        requested_layout = getattr(kv_cache_layout, "name", kv_cache_layout)
         self.component_views: dict[str, list[tuple[FullAttentionSpec | MambaSpec, torch.Tensor]]] = {}
         self.num_blocks = 0
         self._refs: list[torch.Tensor] = []
@@ -331,7 +363,11 @@ class SharedPoolLayout:
             self.layout_cls = store_layout.HeadMajorStoreLayout
             return
         elif all(type(spec) is FullAttentionSpec for spec in specs.values()):
-            layout_cls = store_layout.HeadMajorStoreLayout
+            layout_cls = (
+                store_layout.TokenMajorStoreLayout
+                if requested_layout in ("LBNHC", "BLNHC")
+                else store_layout.HeadMajorStoreLayout
+            )
             # This schema includes both components, even before tensor registration.
             layout_specs = tuple(
                 replace(spec, state_content_bytes=width * torch.empty((), dtype=spec.dtype).element_size())
@@ -382,7 +418,7 @@ class SharedPoolLayout:
                 ),
             )
         self.schema = hashlib.sha256(repr(schema).encode()).hexdigest()
-        self.family = f"shared_v1_{'state' if self.state else 'hnd_kv'}_{self.schema}"
+        self.family = f"shared_v1_{'state' if self.state else self.layout_cls.store_format}_{self.schema}"
         self.layout = self._make_layout(layout_specs)
 
     def _make_layout(self, specs):
@@ -437,7 +473,11 @@ class SharedPoolLayout:
                 else (
                     _mla_components(spec, tensors, num_blocks)
                     if self.mla
-                    else _hnd_components(spec, tensors, num_blocks)
+                    else (
+                        _nhd_components(spec, tensors, num_blocks)
+                        if self.layout_cls is store_layout.TokenMajorStoreLayout
+                        else _hnd_components(spec, tensors, num_blocks)
+                    )
                 )
             )
             layout = self._make_layout(tuple(item[0] for item in parts))

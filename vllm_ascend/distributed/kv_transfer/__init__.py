@@ -138,6 +138,12 @@ def register_connector():
     )
 
     KVConnectorFactory.register_connector(
+        "AscendUnifiedMemoryPoolConnector",
+        "vllm_ascend.hisparse.umbp_connector",
+        "HiSparseUnifiedMemoryPoolConnector",
+    )
+
+    KVConnectorFactory.register_connector(
         "MooncakeLayerwiseConnector",
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector",
         "MooncakeLayerwiseConnector",
