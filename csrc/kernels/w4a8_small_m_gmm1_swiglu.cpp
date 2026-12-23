@@ -265,9 +265,11 @@ private:
         LocalTensor<float> redWork = scratchF32[6144];
         LocalTensor<float> redDst = scratchF32[6656];
 
+        // Ensure prior PIPE_V reads of wF16/xB16 finish before reusing wF16Buf_
+        // for PIPE_MTE2 token input loading when a core switches tokens (T >= 2).
+        PipeBarrier<PIPE_ALL>();
         DataCopy(xRawBf16, xGm_[static_cast<uint64_t>(tok) * K_], K_);
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
-        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        PipeBarrier<PIPE_ALL>();
 
         Cast(xF32, xRawBf16, RoundMode::CAST_NONE, K_);
         PipeBarrier<PIPE_V>();

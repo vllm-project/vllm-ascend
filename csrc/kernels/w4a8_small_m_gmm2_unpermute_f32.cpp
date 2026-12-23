@@ -31,6 +31,7 @@ constexpr uint32_t BUF_NUM = 2;
 class W4A8SmallMGmm2UnpermuteF32 {
 public:
     static constexpr uint32_t MAX_K_BLK = 512;
+    static constexpr uint32_t MAX_GRP = 8;
 
     __aicore__ inline W4A8SmallMGmm2UnpermuteF32(TPipe *pipe) : pipe_(pipe) {}
 
@@ -76,12 +77,15 @@ public:
         pipe_->InitBuffer(metaProbBuf_, meta_align * sizeof(float));
 
         pipe_->InitBuffer(wF16Buf_, k_blk_ * N_TILE * sizeof(half));
+        // For K == 512 fast path, allocate full 64 KB xB64Buf_ for 128-wide Mul;
+        // for other K, allocate k_blk_ * 16 halfs for standard Brcb broadcast.
+        uint32_t xb_elems = (K_ == MAX_K_BLK) ? (MAX_K_BLK * N_TILE) : (k_blk_ * 16);
+        pipe_->InitBuffer(xB64Buf_, xb_elems * sizeof(half));
         pipe_->InitBuffer(xF16Buf_, K_ * sizeof(half));
-        pipe_->InitBuffer(xB16Buf_, k_blk_ * 16 * sizeof(half));
         pipe_->InitBuffer(xTmpF32Buf_, (K_ + 128) * sizeof(float));
-        pipe_->InitBuffer(accBuf_, 3 * N_TILE * sizeof(float));
+        pipe_->InitBuffer(accBuf_, (2 + MAX_GRP) * N_TILE * sizeof(float));
         pipe_->InitBuffer(wScaleF32Buf_, N_TILE * sizeof(float));
-        pipe_->InitBuffer(outQueueY_, 1, N_TILE * sizeof(bfloat16_t));
+        pipe_->InitBuffer(outQueueY_, 1, MAX_GRP * N_TILE * sizeof(bfloat16_t));
     }
 
     __aicore__ inline void Process()
@@ -111,8 +115,8 @@ public:
         LocalTensor<float> expertAcc = allAcc[1 * N_TILE];
         LocalTensor<float> finalAcc = allAcc[2 * N_TILE];
         LocalTensor<half> wF16 = wF16Buf_.Get<half>();
+        LocalTensor<half> xB64 = xB64Buf_.Get<half>();
         LocalTensor<half> xF16 = xF16Buf_.Get<half>();
-        LocalTensor<half> xB16 = xB16Buf_.Get<half>();
         LocalTensor<float> xTmp = xTmpF32Buf_.Get<float>();
         LocalTensor<float> xAbsF32 = xTmp[0];
         LocalTensor<float> redWork = xTmp[K_];
@@ -124,11 +128,18 @@ public:
         uint32_t t_start = blockIdx * base_tasks + (blockIdx < extra_tasks ? blockIdx : extra_tasks);
         uint32_t t_end = t_start + base_tasks + (blockIdx < extra_tasks ? 1 : 0);
 
-        for (uint32_t task = t_start; task < t_end; ++task) {
-            uint32_t tok = task / num_n_tiles_;
-            uint32_t n_tile = task % num_n_tiles_;
+        uint32_t cur = t_start;
+        while (cur < t_end) {
+            uint32_t tok = cur / num_n_tiles_;
+            uint32_t nt_start = cur % num_n_tiles_;
+            uint32_t tok_end = (tok + 1) * num_n_tiles_;
+            uint32_t grp_end = t_end < tok_end ? t_end : tok_end;
+            uint32_t nt_cnt = (K_ == MAX_K_BLK) ? (grp_end - cur) : 1;
+            if (nt_cnt > MAX_GRP) {
+                nt_cnt = MAX_GRP;
+            }
 
-            Duplicate(finalAcc, 0.0f, N_TILE);
+            Duplicate(finalAcc, 0.0f, nt_cnt * N_TILE);
             PipeBarrier<PIPE_V>();
 
             int32_t valid_eids[MAX_TOPK];
@@ -147,14 +158,94 @@ public:
                 }
             }
 
-            if (n_valid > 0) {
-                CopyInExpert(valid_eids[0], valid_rows[0], n_tile);
+            if (n_valid > 0 && K_ == MAX_K_BLK && nt_cnt >= 2) {
+                // Multi-tile hoisted-expert fast path (K == 512, nt_cnt >= 2):
+                // prepares act_f32 once per expert; for nt_cnt >= 3 expands xB64
+                // once and executes full 128-wide vector Mul across all tiles.
+                uint32_t total_ws = n_valid * nt_cnt;
+                CopyInX(valid_rows[0]);
+                CopyInWS(valid_eids[0], nt_start);
 
                 for (uint32_t e = 0; e < n_valid; ++e) {
                     if (e + 1 < n_valid) {
-                        CopyInExpert(valid_eids[e + 1], valid_rows[e + 1], n_tile);
+                        CopyInX(valid_rows[e + 1]);
+                    }
+                    LocalTensor<float> xRaw = inQueueX_.DeQue<float>();
+                    Abs(xAbsF32, xRaw, K_);
+                    PipeBarrier<PIPE_V>();
+                    ReduceMax<float>(redDst, xAbsF32, redWork, K_, false);
+                    SetFlag<HardEvent::V_S>(EVENT_ID1);
+                    WaitFlag<HardEvent::V_S>(EVENT_ID1);
+                    float x_max = redDst.GetValue(0);
+                    if (x_max < 1e-6f) {
+                        x_max = 1e-6f;
+                    }
+                    float coeff = x_max * valid_probs[e];
+                    Muls(xAbsF32, xRaw, 1.0f / x_max, K_);
+                    PipeBarrier<PIPE_V>();
+                    inQueueX_.FreeTensor(xRaw);
+                    Cast(xF16, xAbsF32, RoundMode::CAST_RINT, K_);
+                    PipeBarrier<PIPE_V>();
+
+                    if (nt_cnt >= 3) {
+                        Brcb(wF16, xF16, 64, BrcbRepeatParams{1, 8});
+                        PipeBarrier<PIPE_V>();
+                        Copy(xB64[0], wF16[0], N_TILE, 255, CopyRepeatParams{1, 0, 4, 1});
+                        Copy(xB64[255 * N_TILE], wF16[255 * 16], N_TILE, 255, CopyRepeatParams{1, 0, 4, 1});
+                        Copy(xB64[510 * N_TILE], wF16[510 * 16], N_TILE, 2, CopyRepeatParams{1, 0, 4, 1});
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        Brcb(xB64, xF16, 64, BrcbRepeatParams{1, 8});
+                        PipeBarrier<PIPE_V>();
                     }
 
+                    for (uint32_t ti = 0; ti < nt_cnt; ++ti) {
+                        uint32_t ws_idx = e * nt_cnt + ti;
+                        if (ws_idx + 1 < total_ws) {
+                            uint32_t n_e = (ws_idx + 1) / nt_cnt;
+                            uint32_t n_ti = (ws_idx + 1) % nt_cnt;
+                            CopyInWS(valid_eids[n_e], nt_start + n_ti);
+                        }
+
+                        LocalTensor<uint8_t> wRaw = inQueueW_.DeQue<uint8_t>();
+                        LocalTensor<uint32_t> sRaw = inQueueS_.DeQue<uint32_t>();
+                        LocalTensor<int4b_t> wI4 = wRaw.ReinterpretCast<int4b_t>();
+                        Cast(wF16, wI4, RoundMode::CAST_NONE, MAX_K_BLK * N_TILE);
+                        uint64_t rsvdCnt = 0;
+                        LocalTensor<float> sRawF32 = sRaw.ReinterpretCast<float>();
+                        GatherMask(wScaleF32, sRawF32, 1, false, N_TILE, GatherMaskParams{1, 2, 8, 0}, rsvdCnt);
+                        PipeBarrier<PIPE_V>();
+                        inQueueW_.FreeTensor(wRaw);
+                        inQueueS_.FreeTensor(sRaw);
+
+                        if (nt_cnt >= 3) {
+                            Mul(wF16, wF16, xB64, MAX_K_BLK * N_TILE);
+                        } else {
+                            Mul(wF16[0], wF16[0], xB64[0], N_TILE, 255, BinaryRepeatParams{1, 1, 0, 4, 4, 1});
+                            Mul(wF16[255 * N_TILE], wF16[255 * N_TILE], xB64[255 * 16], N_TILE, 255,
+                                BinaryRepeatParams{1, 1, 0, 4, 4, 1});
+                            Mul(wF16[510 * N_TILE], wF16[510 * N_TILE], xB64[510 * 16], N_TILE, 2,
+                                BinaryRepeatParams{1, 1, 0, 4, 4, 1});
+                        }
+                        PipeBarrier<PIPE_V>();
+
+                        Reduce512x64(wF16);
+                        Cast(expertAcc, wF16[0], RoundMode::CAST_NONE, N_TILE);
+                        PipeBarrier<PIPE_V>();
+                        Mul(expertAcc, expertAcc, wScaleF32, N_TILE);
+                        PipeBarrier<PIPE_V>();
+                        Axpy(finalAcc[ti * N_TILE], expertAcc, coeff, N_TILE);
+                        PipeBarrier<PIPE_V>();
+                    }
+                }
+            } else if (n_valid > 0) {
+                CopyInX(valid_rows[0]);
+                CopyInWS(valid_eids[0], nt_start);
+                for (uint32_t e = 0; e < n_valid; ++e) {
+                    if (e + 1 < n_valid) {
+                        CopyInX(valid_rows[e + 1]);
+                        CopyInWS(valid_eids[e + 1], nt_start);
+                    }
                     LocalTensor<uint8_t> wRaw = inQueueW_.DeQue<uint8_t>();
                     LocalTensor<float> xRaw = inQueueX_.DeQue<float>();
                     LocalTensor<uint32_t> sRaw = inQueueS_.DeQue<uint32_t>();
@@ -169,7 +260,7 @@ public:
                     ReduceMax<float>(redDst, xAbsF32, redWork, K_, false);
                     SetFlag<HardEvent::V_S>(EVENT_ID1);
 
-                    if (k_blk_ == MAX_K_BLK && K_ == MAX_K_BLK) {
+                    if (K_ == MAX_K_BLK) {
                         LocalTensor<int4b_t> wI4 = wRaw.ReinterpretCast<int4b_t>();
                         Cast(wF16, wI4, RoundMode::CAST_NONE, MAX_K_BLK * N_TILE);
 
@@ -185,35 +276,17 @@ public:
 
                         Cast(xF16, xAbsF32, RoundMode::CAST_RINT, K_);
                         PipeBarrier<PIPE_V>();
-                        Brcb(xB16, xF16, 64, BrcbRepeatParams{1, 8});
+                        Brcb(xB64, xF16, 64, BrcbRepeatParams{1, 8});
                         PipeBarrier<PIPE_V>();
 
-                        Mul(wF16[0], wF16[0], xB16[0], N_TILE, 255, BinaryRepeatParams{1, 1, 0, 4, 4, 1});
-                        Mul(wF16[255 * N_TILE], wF16[255 * N_TILE], xB16[255 * 16], N_TILE, 255,
+                        Mul(wF16[0], wF16[0], xB64[0], N_TILE, 255, BinaryRepeatParams{1, 1, 0, 4, 4, 1});
+                        Mul(wF16[255 * N_TILE], wF16[255 * N_TILE], xB64[255 * 16], N_TILE, 255,
                             BinaryRepeatParams{1, 1, 0, 4, 4, 1});
-                        Mul(wF16[510 * N_TILE], wF16[510 * N_TILE], xB16[510 * 16], N_TILE, 2,
+                        Mul(wF16[510 * N_TILE], wF16[510 * N_TILE], xB64[510 * 16], N_TILE, 2,
                             BinaryRepeatParams{1, 1, 0, 4, 4, 1});
                         PipeBarrier<PIPE_V>();
 
-                        Add(wF16[0], wF16[0], wF16[256 * N_TILE], 256 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[128 * N_TILE], 128 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[64 * N_TILE], 64 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[32 * N_TILE], 32 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[16 * N_TILE], 16 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[8 * N_TILE], 8 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[4 * N_TILE], 4 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[2 * N_TILE], 2 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-                        Add(wF16[0], wF16[0], wF16[1 * N_TILE], 1 * N_TILE);
-                        PipeBarrier<PIPE_V>();
-
+                        Reduce512x64(wF16);
                         Cast(expertAcc, wF16[0], RoundMode::CAST_NONE, N_TILE);
                         PipeBarrier<PIPE_V>();
                         Mul(expertAcc, expertAcc, wScaleF32, N_TILE);
@@ -237,13 +310,14 @@ public:
                         for (uint32_t k_base = 0; k_base < K_; k_base += k_blk_) {
                             LocalTensor<int4b_t> wChunkI4 = wRaw[k_base * N_TILE_BYTES].ReinterpretCast<int4b_t>();
                             Cast(wF16, wChunkI4, RoundMode::CAST_NONE, k_blk_ * N_TILE);
-                            Brcb(xB16, xF16[k_base], k_blk_ / 8, BrcbRepeatParams{1, 8});
+                            Brcb(xB64, xF16[k_base], k_blk_ / 8, BrcbRepeatParams{1, 8});
                             PipeBarrier<PIPE_V>();
 
-                            uint32_t rem = k_blk_, off = 0;
+                            uint32_t rem = k_blk_;
+                            uint32_t off = 0;
                             while (rem > 0) {
                                 uint32_t step = rem > 255 ? 255 : rem;
-                                Mul(wF16[off * N_TILE], wF16[off * N_TILE], xB16[off * 16], N_TILE, step,
+                                Mul(wF16[off * N_TILE], wF16[off * N_TILE], xB64[off * 16], N_TILE, step,
                                     BinaryRepeatParams{1, 1, 0, 4, 4, 1});
                                 off += step;
                                 rem -= step;
@@ -268,28 +342,54 @@ public:
             }
 
             LocalTensor<bfloat16_t> outLocal = outQueueY_.AllocTensor<bfloat16_t>();
-            Cast(outLocal, finalAcc, RoundMode::CAST_RINT, N_TILE);
+            Cast(outLocal, finalAcc, RoundMode::CAST_RINT, nt_cnt * N_TILE);
             outQueueY_.EnQue(outLocal);
 
             outLocal = outQueueY_.DeQue<bfloat16_t>();
-            uint64_t out_off = static_cast<uint64_t>(tok) * N_ + static_cast<uint64_t>(n_tile) * N_TILE;
-            DataCopy(outGm_[out_off], outLocal, N_TILE);
+            uint64_t out_off = static_cast<uint64_t>(tok) * N_ + static_cast<uint64_t>(nt_start) * N_TILE;
+            DataCopy(outGm_[out_off], outLocal, nt_cnt * N_TILE);
             outQueueY_.FreeTensor(outLocal);
+
+            cur += nt_cnt;
         }
     }
 
 private:
-    __aicore__ inline void CopyInExpert(int32_t eid, int32_t ridx, uint32_t n_tile)
+    __aicore__ inline void Reduce512x64(LocalTensor<half> &wF16)
+    {
+        Add(wF16[0], wF16[0], wF16[256 * N_TILE], 256 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[128 * N_TILE], 128 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[64 * N_TILE], 64 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[32 * N_TILE], 32 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[16 * N_TILE], 16 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[8 * N_TILE], 8 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[4 * N_TILE], 4 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[2 * N_TILE], 2 * N_TILE);
+        PipeBarrier<PIPE_V>();
+        Add(wF16[0], wF16[0], wF16[1 * N_TILE], 1 * N_TILE);
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void CopyInX(int32_t ridx)
+    {
+        LocalTensor<float> xLocal = inQueueX_.AllocTensor<float>();
+        DataCopy(xLocal, xGm_[static_cast<uint64_t>(ridx) * K_], K_);
+        inQueueX_.EnQue(xLocal);
+    }
+
+    __aicore__ inline void CopyInWS(int32_t eid, uint32_t n_tile)
     {
         LocalTensor<uint8_t> wLocal = inQueueW_.AllocTensor<uint8_t>();
         uint64_t w_off = static_cast<uint64_t>(eid) * expert_bytes_ + static_cast<uint64_t>(n_tile) * n_tile_bytes_;
         DataCopy(wLocal, w2Gm_[w_off], n_tile_bytes_);
         inQueueW_.EnQue(wLocal);
-
-        LocalTensor<float> xLocal = inQueueX_.AllocTensor<float>();
-        uint64_t x_off = static_cast<uint64_t>(ridx) * K_;
-        DataCopy(xLocal, xGm_[x_off], K_);
-        inQueueX_.EnQue(xLocal);
 
         LocalTensor<uint32_t> sLocal = inQueueS_.AllocTensor<uint32_t>();
         uint64_t s_off = (static_cast<uint64_t>(eid) * N_ + static_cast<uint64_t>(n_tile) * N_TILE) * 2;
@@ -301,7 +401,7 @@ private:
     TQue<QuePosition::VECIN, BUF_NUM> inQueueW_, inQueueX_, inQueueS_;
     TQue<QuePosition::VECOUT, 1> outQueueY_;
     TBuf<TPosition::VECCALC> metaTopkBuf_, metaProbBuf_;
-    TBuf<TPosition::VECCALC> wF16Buf_, xF16Buf_, xB16Buf_, xTmpF32Buf_, accBuf_, wScaleF32Buf_;
+    TBuf<TPosition::VECCALC> wF16Buf_, xB64Buf_, xF16Buf_, xTmpF32Buf_, accBuf_, wScaleF32Buf_;
 
     GlobalTensor<float> xGm_;
     GlobalTensor<uint8_t> w2Gm_;
