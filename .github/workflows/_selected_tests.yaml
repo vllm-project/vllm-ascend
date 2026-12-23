@@ -409,7 +409,7 @@ jobs:
           PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
           python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
             "deep-gemm-ascend===0.1.6+gfd5d22d.p3.cann9.3.0.20261222201300" \
-            "deep-gemm-pod===0.1.6+gd488218.cann9.3.0.20261203200000" \
+            "deep-gemm-pod===0.1.6+gb2b3853.p3.cann9.3.0.20261222201300" \
             "deep-ep-ascend===1.1.0+ga161447.p3.cann9.3.0.20261222201300" \
             "deep-select-ascend===1.0.0+gbfa4507.p3.cann9.3.0.20261222201300" \
             "flash-mla-ascend===0.1.0+gbfba1fd.p3.cann9.3.0.20261222201300" \
