@@ -71,6 +71,20 @@ class HCCLWeightTransferUpdateInfo(NCCLWeightTransferUpdateInfo):
                 raise ValueError(f"unknown torch dtype name {name!r}")
 
 
+def _can_use_packed_views(model: torch.nn.Module) -> bool:
+    """Return True when direct reload writes inputs in place without deferred buffering."""
+    try:
+        from vllm.model_executor.model_loader.reload.direct import direct_reload_active, loadable_tensors
+    except ImportError:
+        return False
+    if direct_reload_active(model) is not True:
+        return False
+    return not any(
+        getattr(getattr(tensor, "weight_loader", None), "__name__", None) == "online_process_loader"
+        for _, tensor in loadable_tensors(model)
+    )
+
+
 class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
     """Inherit the reload lifecycle; adapt the rendezvous and the NPU data plane."""
 
@@ -166,6 +180,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
                     post_unpack_func=self.model.load_weights,
                     buffer_size_bytes=params["packed_buffer_size_bytes"],
                     num_buffers=params["packed_num_buffers"],
+                    views=_can_use_packed_views(self.model),
                 )
             else:
                 for name, shape, dtype in metadata:
