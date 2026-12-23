@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-card A2/A3 INT8 C8 end-to-end operator test for Qwen4Exp QSA."""
+"""Single-card Qwen4Exp QSA tests for A2/A3 INT8 C8 and the A3 INT4 indexer."""
 
 from types import SimpleNamespace
 
@@ -15,6 +15,7 @@ import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: E402,F
 
 enable_custom_op()
 
+from vllm.v1.kv_cache_interface import MLAAttentionSpec  # noqa: E402
 from vllm.v1.kv_cache_layout import KVCacheLayout  # noqa: E402
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
@@ -24,8 +25,12 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
     quantize_qsa_rows,
 )
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
-from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
-from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
+from vllm_ascend.models.qwen4_exp.lightning_indexer import (  # noqa: E402
+    qsa_select_paged_tokens_lightning_v2,
+    store_quantized_indexer_rows,
+)
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.int4_indexer import prepare_qli_int4_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
@@ -34,12 +39,79 @@ from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_k
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
+from vllm_ascend.worker.v2.attn_utils import (  # noqa: E402
+    create_cache_component_views,
+    create_contiguous_cache_component_views,
+)
 
 pytestmark = pytest.mark.skipif(
     not get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION),
     reason="Requires Ascend A2/A3 INT8 sparse attention hardware support",
 )
+
+
+@pytest.mark.skipif(not get_current_hardware_profile().supports(HardwareCapability.QLI_INT4), reason="A3 INT4 QLI")
+@pytest.mark.parametrize("rows,heads,batched", [(1, 4, True), (4, 3, False), (16, 4, True)])
+@torch.inference_mode()
+def test_qli_int4_selection(rows, heads, batched):
+    init_device_properties_triton()
+    rng = torch.Generator().manual_seed(42)
+    pages, states, dim, length = 32, 32, 128, 3997
+    capacity = pages * states
+
+    def reference(x):
+        scale = (x.float().abs().amax(-1) / 7).clamp_min(2**-23)
+        values = (x.float() / scale[..., None]).round().clamp(-7, 7).to(torch.int8)
+        codes = ((values[..., ::2] & 15) | ((values[..., 1::2] & 15) << 4)).byte()
+        return codes, scale.half(), values.float() * scale.half().float().unsqueeze(-1)
+
+    raw = torch.randn(capacity + 2, 1, dim, generator=rng).bfloat16()
+    raw[0].zero_()
+    slots = torch.full((capacity + 2, 3), -1, dtype=torch.int64)
+    slots[:capacity, 1] = torch.randperm(capacity, generator=rng)
+    slots[-1, 1] = capacity
+    indexer_spec = MLAAttentionSpec(
+        block_size=states * 4,
+        num_kv_heads=1,
+        head_size=66,
+        dtype=torch.uint8,
+        tokens_per_state=4,
+    )
+    cache_shapes, cache_dtypes = AscendQSAIndexerBackend.get_runtime_shapes_and_dtypes(indexer_spec, pages)
+    cache = create_contiguous_cache_component_views(
+        torch.empty(pages * states * 66, device="npu", dtype=torch.uint8),
+        cache_shapes,
+        cache_dtypes,
+    )
+    store_quantized_indexer_rows(cache, slots.npu()[:, 1], raw.npu())
+    keys, scales, k = reference(raw[:capacity][slots[:capacity, 1].argsort()])
+    torch.testing.assert_close(cache[0].cpu().view_as(keys), keys, atol=0, rtol=0)
+    torch.testing.assert_close(cache[1].cpu().view_as(scales), scales, atol=0, rtol=0)
+
+    query = torch.randn(rows, heads, dim, generator=rng).bfloat16()
+    q_codes, q_scales, weights = prepare_qli_int4_query(query.npu())
+    codes, scales, q = reference(query)
+    torch.testing.assert_close(q_codes.cpu()[:, :heads], codes, atol=0, rtol=0)
+    torch.testing.assert_close(q_scales.cpu()[:, :heads], scales, atol=0, rtol=0)
+    assert not weights.cpu()[:, heads:].any()
+    table = torch.randperm(pages, generator=rng, dtype=torch.int32)
+    meta = SimpleNamespace(
+        num_actual_tokens=rows,
+        max_query_len=rows if batched else 0,
+        block_table=table.view(1, -1).npu(),
+        token_to_req=torch.zeros(rows, device="npu", dtype=torch.int32),
+        logical_positions=torch.arange(length - rows, length, device="npu", dtype=torch.int32),
+        seq_lens=torch.tensor([length], device="npu", dtype=torch.int32),
+        query_start_loc=torch.tensor([0, rows], device="npu", dtype=torch.int32),
+    )
+    selected = qsa_select_paged_tokens_lightning_v2(query.npu(), cache, meta, 2048, 4).cpu()
+    scores = (q @ k.view(pages, states, dim)[table.long()].reshape(-1, dim).T).relu().sum(1)
+    for i, indices in enumerate(selected[:, :512]):
+        visible = (length - rows + i + 1) // 4
+        assert indices.min() >= 0 and indices.max() < visible and indices.unique().numel() == 512
+        expected = scores[i, :visible].topk(512).indices
+        # FP16 reduction can exchange nearly tied entries at the Top-K boundary.
+        assert torch.isin(indices, expected).sum() >= 510
 
 
 def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):

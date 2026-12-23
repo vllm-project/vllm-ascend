@@ -95,6 +95,7 @@ from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
+    INDEXER_INT4_KEY_BYTES,
     INDEXER_MXFP4_KEY_BYTES,
     INDEXER_MXFP4_SCALE_BYTES,
     MX_GROUP_SIZE,
@@ -143,6 +144,7 @@ from .lightning_indexer import (
     store_quantized_indexer_rows,
 )
 from .oscar import register_oscar_rotations, restore_oscar_output_, rotate_oscar_qkv, validate_oscar_rotations
+from .qsa_quantization import INDEXER_INT4_PACKET_BYTES
 
 try:
     from .qsa_projection_quant import (  # type: ignore[import-not-found,import-untyped]
@@ -567,15 +569,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         elif indexer_format is QSAIndexerFormat.FP8_E4M3:
             self.compressed_key_cache.dtype = torch.uint8
             self.compressed_key_cache.head_size = self.index_head_dim + get_dtype_size(torch.float32)
-        elif indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+        elif indexer_format in (QSAIndexerFormat.INT8_DYNAMIC, QSAIndexerFormat.INT4_DYNAMIC):
             if self.index_head_dim != 128 or not 0 < self.index_n_heads <= 64:
-                raise ValueError("QSA INT8 indexer requires head_dim=128 and 1..64 query heads")
-            self.compressed_key_cache.dtype = torch.int8
-            self.compressed_key_cache.head_size = self.index_head_dim + INT8_C8_SCALE_BYTES
+                raise ValueError("QSA INT8/INT4 indexer requires head_dim=128 and 1..64 query heads")
+            int4 = indexer_format is QSAIndexerFormat.INT4_DYNAMIC
+            self.compressed_key_cache.dtype = torch.uint8 if int4 else torch.int8
+            self.compressed_key_cache.head_size = (
+                INDEXER_INT4_PACKET_BYTES if int4 else self.index_head_dim + INT8_C8_SCALE_BYTES
+            )
             self.indexer_dtype = torch.bfloat16
-            # Upstream's fused pre-indexer writes BF16 compressed keys directly and
-            # does not emit packed INT8 codes + FP16 scales into [P, 32, 1, 132] pages.
-            # TODO(qwen4_exp): re-enable once the fused pre-indexer kernel supports INT8 C8 pages.
+            # The upstream pre-indexer writes BF16 directly and cannot populate integer codes and scales.
             self.use_fused_pre_indexer = False
 
     def configure_pcp_cache_backends(self, vllm_config: VllmConfig) -> None:
@@ -1102,6 +1105,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         )
         if indexer_format is QSAIndexerFormat.MXFP4:
             logger.info_once("QSA QuantLightningIndexerV2 executed: MXFP4 E2M1, E8M0 scales, mode 5.")
+        elif indexer_format is QSAIndexerFormat.INT4_DYNAMIC:
+            logger.info_once("QSA QuantLightningIndexerV2 executed with signed INT4 Q/K, FP16 scales, mode 7.")
         elif isinstance(keys, tuple) or keys.dtype == torch.uint8:
             logger.info_once("QSA QuantLightningIndexerV2 executed: FP8 E4M3, per-token FP32 scale, mode 1.")
         else:
@@ -1990,7 +1995,7 @@ class AscendQSAIndexerBackend(QSAIndexerBackend):
 
     @staticmethod
     def uses_contiguous_cache_components(spec: KVCacheSpec | None = None) -> bool:
-        # Only quantized (FP8 / MXFP4) compressed indexer specs split K and
+        # Only quantized (INT4 / FP8 / MXFP4) compressed indexer specs split K and
         # K-scale into separate components that must stay contiguous across
         # blocks; single-component raw rings and BF16 compressed pages can
         # share cross-group layer-reuse slots via block strides.
@@ -2045,6 +2050,14 @@ class AscendQSAIndexerBackend(QSAIndexerBackend):
         if not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8:
             if spec.num_kv_heads != 1:
                 raise ValueError("Quantized QSA indexer requires a single key head")
+            if spec.head_size == INDEXER_INT4_PACKET_BYTES:
+                # CANN QuantLightningIndexerV2 tiling (quant_mode=7) clears keyStride0 to 0
+                # whenever key_dequant_scale carries strides, so K and FP16 scales must
+                # occupy separate contiguous planes.
+                return (
+                    ((runtime_blocks, num_states, 1, INDEXER_INT4_KEY_BYTES), (runtime_blocks, num_states, 1, 1)),
+                    (torch.uint8, torch.float16),
+                )
             if spec.head_size == INDEXER_MXFP4_PACKET_BYTES:
                 return (
                     (
@@ -2347,6 +2360,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self._write_index_payload = use_pcp
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
+        if indexer_format is QSAIndexerFormat.INT4_DYNAMIC and (use_dcp or use_pcp or hisparse):
+            raise NotImplementedError("QSA signed INT4 indexer requires PCP=1, DCP=1 and HiSparse disabled")
         if use_dcp and kv_format.is_mx:
             raise NotImplementedError(
                 f"QSA DCP gather does not support the separate {effective_cache_dtype.upper()} K/V scale caches"

@@ -82,6 +82,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.KDA_PCP_PACKED_OUTPUT,
         HardwareCapability.KDA_PCP_AGMM,
         HardwareCapability.NATIVE_INT8_SPARSE,
+        HardwareCapability.QLI_INT4,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,

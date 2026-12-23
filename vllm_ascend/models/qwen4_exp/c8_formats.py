@@ -31,13 +31,14 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat
 from vllm_ascend.ops.gbsa import GBSAQuantMode
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MX_GROUP_SIZE, MXFP4_VALUES_PER_BYTE
 
-from .qsa_quantization import modelslim_layer_recipe
+from .qsa_quantization import INDEXER_INT4_MODE, modelslim_layer_recipe
 
 INT8_C8_SCALE_BYTES: Final = 4
 INT8_C8_QUANT_MAX: Final = 127
 INT8_C8_SCALE_MIN: Final = torch.finfo(torch.float32).eps
 INT8_C8_QSA_QUANT_TYPE: Final = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
 INT8_C8_INDEXER_QUANT_TYPE: Final = "QK_INT8_DYNAMIC"
+INT4_INDEXER_QUANT_TYPE: Final = "QK_INT4_DYNAMIC"
 FP8_INDEXER_QUANT_TYPE: Final = "QK_FP8_DYNAMIC"
 MXFP4_QSA_QUANT_TYPE: Final = "QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL"
 MXFP4_INDEXER_QUANT_TYPE: Final = "QK_MXFP4_DYNAMIC"
@@ -76,6 +77,7 @@ class QSAIndexerFormat(str, Enum):
     FP8_E4M3 = "fp8_e4m3"
     MXFP4 = "mxfp4"
     INT8_DYNAMIC = "int8_dynamic"
+    INT4_DYNAMIC = "int4_dynamic"
 
     @property
     def quant_mode(self) -> int:
@@ -88,6 +90,8 @@ class QSAIndexerFormat(str, Enum):
             return 0
         if self is QSAIndexerFormat.INT8_DYNAMIC:
             return 2
+        if self is QSAIndexerFormat.INT4_DYNAMIC:
+            return INDEXER_INT4_MODE
         raise ValueError(f"Unsupported QSA indexer format {self}")
 
 
@@ -209,9 +213,13 @@ def resolve_qsa_indexer_format(
     """Resolve the compressed-key format for one QSA LightningIndexerV2."""
     if is_qsa_kv_cache_layer_skipped(cache_config, prefix):
         return QSAIndexerFormat.BF16
+    description = getattr(quant_config, "quant_description", None) or {}
+    recipe = modelslim_layer_recipe(description, prefix.removesuffix(".indexer"), "indexer.quant_type")
+    if recipe == INT4_INDEXER_QUANT_TYPE:
+        if main_format.is_mx:
+            raise ValueError(f"{prefix}: signed INT4 indexer requires an INT8 or BF16 QSA cache")
+        return QSAIndexerFormat.INT4_DYNAMIC
     if main_format.is_mx:
-        description = getattr(quant_config, "quant_description", None) or {}
-        recipe = modelslim_layer_recipe(description, prefix.removesuffix(".indexer"), "indexer.quant_type")
         if main_format is QSAKVCacheFormat.MXFP4_C4:
             if recipe != MXFP4_INDEXER_QUANT_TYPE:
                 raise ValueError(
@@ -279,7 +287,10 @@ def validate_qsa_format_hardware_support(
     elif kv_format is QSAKVCacheFormat.INT8_C8:
         if torch.npu.is_available() and not profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION):
             raise ValueError("QSA INT8 C8 KV cache requires Ascend A2/A3 INT8 sparse attention hardware support.")
-    if indexer_format in (QSAIndexerFormat.FP8_E4M3, QSAIndexerFormat.MXFP4):
+    if indexer_format is QSAIndexerFormat.INT4_DYNAMIC:
+        if not profile.supports(HardwareCapability.QLI_INT4):
+            raise ValueError("QSA signed INT4 LightningIndexerV2 requires Ascend A3 with CANN quant_mode=7")
+    elif indexer_format in (QSAIndexerFormat.FP8_E4M3, QSAIndexerFormat.MXFP4):
         if torch.npu.is_available() and not profile.supports(HardwareCapability.INDEXER_QUANT_CACHE):
             raise ValueError("Quantized QSA LightningIndexerV2 requires INDEXER_QUANT_CACHE capability.")
     elif indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
@@ -380,6 +391,7 @@ def qsa_int8_c8_indexer_cache_views(cache: torch.Tensor) -> tuple[torch.Tensor, 
 
 __all__ = [
     "FP8_INDEXER_QUANT_TYPE",
+    "INT4_INDEXER_QUANT_TYPE",
     "INT8_C8_INDEXER_QUANT_TYPE",
     "INT8_C8_QSA_QUANT_TYPE",
     "INT8_C8_QUANT_MAX",

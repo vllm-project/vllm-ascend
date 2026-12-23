@@ -35,6 +35,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
 )
+from vllm_ascend.models.qwen4_exp.lightning_indexer import indexer_cache_views
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
@@ -52,6 +53,18 @@ def test_int8_recipe_is_recognized():
     assert indexer is QSAIndexerFormat.INT8_DYNAMIC
     assert fmt.gbsa_metadata == ("qsa_c8_gbsa_metadata", 7)
     assert indexer.quant_mode == 2
+
+
+@pytest.mark.parametrize("main", [QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.BF16])
+def test_a3_int4_is_an_explicit_indexer_recipe(main):
+    prefix = "model.layers.3.self_attn"
+    quant = SimpleNamespace(
+        quant_description={"model.language_model.layers.3.self_attn.indexer.quant_type": "QK_INT4_DYNAMIC"}
+    )
+    fmt = resolve_qsa_indexer_format(quant, prefix, main_format=main)
+    assert fmt is QSAIndexerFormat.INT4_DYNAMIC and fmt.quant_mode == 7
+    cache = SimpleNamespace(kv_cache_dtype_skip_layers=["3"])
+    assert resolve_qsa_indexer_format(quant, prefix, main_format=main, cache_config=cache) is QSAIndexerFormat.BF16
 
 
 @pytest.mark.parametrize("recipe", [None, "QK_FP8_DYNAMIC", "QK_INT8_DYNAMIC"])
@@ -240,6 +253,25 @@ def _allocate_unified_qsa_kv_cache(
     monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
     block_sizes = [128] * len(config.kv_cache_groups)
     return attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), layout, block_sizes)
+
+
+def test_int4_indexer_splits_dense_planes_and_rejects_padded_pages(monkeypatch):
+    from vllm_ascend.ops.triton.qwen4_exp.int4_indexer import store_qli_int4_keys
+
+    groups = _groups()
+    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, dtype=torch.uint8, head_size=66)
+    caches = _allocate_unified_qsa_kv_cache(_three_block_config(groups), monkeypatch)
+    rows = torch.zeros(1, 1, 128, dtype=torch.bfloat16)
+    slots = torch.zeros(1, dtype=torch.int64)
+    for name in groups[2].layer_names:
+        keys, scales = indexer_cache_views(caches[name])
+        assert keys.shape == (6, 32, 1, 64) and keys.dtype == torch.uint8
+        assert scales.shape == (6, 32, 1) and scales.dtype == torch.float16
+        assert scales.data_ptr() == keys.data_ptr() + keys.numel()
+        with pytest.raises(ValueError, match="contiguous"):
+            indexer_cache_views((keys[::2], scales[::2].contiguous().unsqueeze(-1)))
+        with pytest.raises(ValueError, match="contiguous"):
+            store_qli_int4_keys(rows, keys[::2], scales[::2].contiguous(), slots)
 
 
 @pytest.mark.parametrize(

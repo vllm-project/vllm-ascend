@@ -1,0 +1,11 @@
+pr: 27958
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next users on Ascend A3 can enable dynamic INT4 quantization
+      for the QSA indexer by setting `*.self_attn.indexer.quant_type` to
+      `QK_INT4_DYNAMIC` in the ModelSlim quantization description.
+      The main KV cache format and model weights stay unchanged.
+      This requires CANN QLIv2 mode 7, PCP and DCP sizes of 1, and HiSparse disabled.
+    model: Qwen3.8-Flash-Next
+    hardware: [A3]

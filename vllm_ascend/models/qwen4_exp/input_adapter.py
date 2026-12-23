@@ -338,11 +338,12 @@ class Qwen4ExpPreparedInputAdapter:
         buffer.copy_(generated)
         return buffer
 
-    def _prepare_int8_lightning(
+    def _prepare_integer_lightning(
         self,
         layer: Any,
         metadata: Any,
         *,
+        mode: int,
         full_graph: bool,
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
@@ -355,7 +356,7 @@ class Qwen4ExpPreparedInputAdapter:
         )
         head_dim = int(layer.indexer.index_head_dim)
         if head_dim != 128:
-            raise ValueError("QSA INT8 prepared metadata requires head_dim 128")
+            raise ValueError("QSA integer QLI prepared metadata requires head_dim 128")
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
         width = request_batched_decode_width(metadata, live_rows)
@@ -364,6 +365,8 @@ class Qwen4ExpPreparedInputAdapter:
             return
         compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
         kv_cache = getattr(compressed_cache, "kv_cache", None)
+        if isinstance(kv_cache, tuple):
+            kv_cache = kv_cache[0]
         states = (
             int(kv_cache.shape[1])
             if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim >= 2
@@ -375,7 +378,6 @@ class Qwen4ExpPreparedInputAdapter:
         requests = int(metadata.seq_lens.shape[0])
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
-        mode = QSAIndexerFormat.INT8_DYNAMIC.quant_mode
         field = INDEXER_METADATA_FIELDS[mode]
         buf_key: tuple[object, ...] = (
             field,
@@ -445,10 +447,11 @@ class Qwen4ExpPreparedInputAdapter:
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
         mode = _layer_indexer_quant_mode(layer)
-        if mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode:
-            self._prepare_int8_lightning(
+        if mode in (QSAIndexerFormat.INT8_DYNAMIC.quant_mode, QSAIndexerFormat.INT4_DYNAMIC.quant_mode):
+            self._prepare_integer_lightning(
                 layer,
                 metadata,
+                mode=mode,
                 full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
