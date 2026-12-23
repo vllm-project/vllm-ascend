@@ -188,17 +188,6 @@ class HardwareCapability(Enum):
     MC2_HIERARCHY_COMM = auto()
     # Pass TP group/rank metadata required by the newer MoE dispatch/combine ABI.
     MOE_DISPATCH_EXTRA_ARGS = auto()
-    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
-    MHC_DELIVERED = auto()
-    # Route BF16 lightning indexer through CANN cann_ops_transformer
-    # (lightning_indexer / lightning_indexer_metadata) instead of PTA npu_lightning_indexer.
-    LIGHTNING_INDEXER_DELIVERED = auto()
-    # Route BF16 sparse flash attention through CANN
-    # cann_ops_transformer.sparse_flash_attention instead of the in-tree custom op.
-    SPARSE_FLASH_ATTENTION_DELIVERED = auto()
-    # Route quantized-KV sparse flash attention through CANN
-    # cann_ops_transformer.kv_quant_sparse_flash_attention.
-    KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED = auto()
     # Pass shared-expert, expert-scale, quant-mode, and output-dtype metadata to MoE dispatch.
     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
     # Route DeepSeek-V4 vision and hash rows through the fused
@@ -236,8 +225,6 @@ class HardwareCapability(Enum):
     STANDARD_MAMBA_PATCH = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
-    # Route MX SwiGLU+quant through the CANN-delivered cann_ops_nn.swiglu_group_quant operator.
-    SWIGLU_GROUP_QUANT_DELIVERED = auto()
     # Hardware support for TileLang kernels. Check package availability separately.
     SUPPORT_TILELANG = auto()
     # Use the Triton batch-memcpy kernel for Mamba state copies.
@@ -250,6 +237,19 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Route quantized-KV sparse flash attention through CANN
+    # cann_ops_transformer.kv_quant_sparse_flash_attention.
+    KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED = auto()
+    # Route BF16 lightning indexer through CANN cann_ops_transformer
+    # (lightning_indexer / lightning_indexer_metadata) instead of PTA npu_lightning_indexer.
+    LIGHTNING_INDEXER_DELIVERED = auto()
+    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
+    MHC_DELIVERED = auto()
+    # Route BF16 sparse flash attention through CANN
+    # cann_ops_transformer.sparse_flash_attention instead of the in-tree custom op.
+    SPARSE_FLASH_ATTENTION_DELIVERED = auto()
+    # Route MX SwiGLU+quant through the CANN-delivered cann_ops_nn.swiglu_group_quant operator.
+    SWIGLU_GROUP_QUANT_DELIVERED = auto()
 
 
 class WeightFormat(Enum):
