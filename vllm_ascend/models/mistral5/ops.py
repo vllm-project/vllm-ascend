@@ -4,9 +4,6 @@
 import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
-
-from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 
 
 def routed_clamped_relu2(x, limit):
@@ -24,50 +21,13 @@ def causal_conv(x, history, weight):
     return F.silu(output).to(x.dtype), inputs[1 - width :].T
 
 
-def batch_causal_conv(x, history, weight, num_decodes, prefill_offsets):
-    """Update raw token history. Prefill offsets are relative to the prefill suffix."""
+def batch_causal_conv(x, history, weight, offsets):
+    """Filter each prompt and update its raw token history in place."""
     output = torch.empty_like(x)
-    if num_decodes:
-        inputs = torch.cat((history[:num_decodes], x[:num_decodes, :, None]), dim=-1)
-        values = (inputs.float() * weight.float()).sum(-1)
-        output[:num_decodes] = F.silu(values)
-        history[:num_decodes].copy_(inputs[..., 1:])
-    for row, (start, end) in enumerate(zip(prefill_offsets, prefill_offsets[1:]), start=num_decodes):
-        span = slice(num_decodes + start, num_decodes + end)
-        values, tail = causal_conv(x[span], history[row], weight)
-        output[span] = values
+    for row, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        output[start:end], tail = causal_conv(x[start:end], history[row], weight)
         history[row].copy_(tail)
     return output
-
-
-def gdp_decode(q, k, v, log_decay, beta, state):
-    """One token per request. State is [requests, heads, value_dim, key_dim]."""
-
-    def normalize(x):
-        x = x.float()
-        return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
-
-    state = state * log_decay.exp()[..., None, None]
-    for step in range(k.size(2)):
-        key = normalize(k[:, :, step])
-        prediction = (state * key.unsqueeze(-2)).sum(-1)
-        error = (v[:, :, step].float() - prediction) * beta[:, :, step, None]
-        state = state + error.unsqueeze(-1) * key.unsqueeze(-2)
-    output = (state * normalize(q).unsqueeze(-2)).sum(-1) * (q.size(-1) ** -0.5)
-    return output.to(q.dtype), state
-
-
-def write_decode_states(conv_cache, state_cache, history, state, slots, offsets):
-    """Skip zero-length graph rows and the null blocks used during capture."""
-    destinations = slots.masked_fill(slots == NULL_BLOCK_ID, PAD_SLOT_ID)
-    # The kernel copies [request, row, channel] tiles into strided cache pages.
-    # Writeback only reads the request rows and ignores packed_indices.
-    copy_conv_state(
-        conv_cache.transpose(1, 2), history.transpose(1, 2).contiguous(), destinations, offsets, slots, write_back=True
-    )
-    copy_conv_state(
-        state_cache.view(*state_cache.shape[:2], -1), state.flatten(2), destinations, offsets, slots, write_back=True
-    )
 
 
 def copy_expert_shard(tensor, projection, rank, tp_size):
