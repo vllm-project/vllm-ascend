@@ -4,12 +4,12 @@ name: Recipes Preview Comment
 # Maintain links for both scheduled and App-dispatched previews.
 # Only recipe-labeled PRs get new links;
 # existing comments can be deactivated after the label or eligibility goes away.
-# Do not filter paths or base branches: those changes also require cleanup.
+# Do not filter paths: those changes also require cleanup.
 # Enable all comment entry points with the repository Actions variable
 # RECIPES_PREVIEW_ENABLED=true, shared with preview dispatch.
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, closed, edited, labeled, unlabeled]
+    types: [opened, synchronize, reopened, closed]
   workflow_run:
     workflows: [PR Create]
     types: [completed]
@@ -30,16 +30,14 @@ jobs:
       github.repository == 'vllm-project/vllm-ascend' &&
       vars.RECIPES_PREVIEW_ENABLED == 'true' &&
       ((github.event_name == 'pull_request_target' &&
-        (github.event.label.name == 'recipe' ||
-         ((github.event.action != 'labeled' && github.event.action != 'unlabeled') &&
-          (github.event.action == 'closed' ||
-           contains(github.event.pull_request.labels.*.name, 'recipe'))))) ||
+        (github.event.action == 'closed' ||
+         contains(github.event.pull_request.labels.*.name, 'recipe'))) ||
        (github.event_name == 'workflow_run' && github.ref == 'refs/heads/main' &&
         github.event.workflow_run.event == 'pull_request_target' &&
         github.event.workflow_run.path == '.github/workflows/bot_pr_create.yaml') ||
        ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
         github.ref == 'refs/heads/main'))
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 5
     permissions:
       pull-requests: read
@@ -122,7 +120,7 @@ jobs:
       # All triggers serialize writes to the same PR, including the hourly scan.
       group: recipes-preview-comment-${{ matrix.pr }}
       cancel-in-progress: false
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 5
     permissions:
       pull-requests: write

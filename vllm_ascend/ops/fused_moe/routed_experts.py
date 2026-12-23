@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 from collections.abc import Iterable
+from functools import lru_cache
+from typing import cast
 
 import torch
 import torch_npu
@@ -30,7 +32,9 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     _EXTRA_CTX,
+    MoECommType,
     bind_draft_moe_layer,
+    get_moe_comm_type_for_layer,
     get_mrv2_draft_routing_config,
     use_cann_megamoe,
 )
@@ -44,6 +48,7 @@ from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
+    DeepGemmFusedMC2CommImpl,
     FusedExpertsResult,
     get_moe_comm_method,
 )
@@ -56,9 +61,17 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     _should_trans_nz,
+    empty_like_preserving_npu_format,
     maybe_trans_nz,
+    npu_stream_switch,
     transpose_expert_weight_last_two_dims,
 )
+
+
+@lru_cache(maxsize=1)
+def _latent_moe_routing_stream() -> torch.npu.Stream:
+    """Keep TopK off the stream that waits for the TP gather."""
+    return torch.npu.Stream()
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -326,34 +339,6 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         return hidden_states
 
 
-def _empty_like_preserving_npu_format(tensor: torch.Tensor) -> torch.Tensor:
-    """Allocate an EPLB buffer with the source tensor's NPU storage format."""
-    if tensor.device.type != "npu":
-        return torch.empty_like(tensor)
-
-    # ACLNN-only devices force allow_internal_format=False, so torch.empty_like
-    # silently converts internal formats such as FRACTAL_NZ_C0_16 to ND. Use
-    # the explicit NPU allocator to preserve the expert's storage format.
-    assert tensor.storage_offset() == 0, (
-        "EPLB expert buffer allocation requires an offset-0 source "
-        f"tensor, but got storage_offset={tensor.storage_offset()}"
-    )
-
-    result = torch_npu.empty_with_format(
-        size=tensor.size(),
-        dtype=tensor.dtype,
-        layout=tensor.layout,
-        device=tensor.device,
-        acl_format=int(torch_npu.get_npu_format(tensor)),
-    )
-
-    assert result.stride() == tensor.stride(), (
-        "EPLB expert buffer allocation must preserve the source stride, "
-        f"but got source={tensor.stride()} and buffer={result.stride()}"
-    )
-    return result
-
-
 class EplbExpertTensorList(list[torch.Tensor]):
     """Per-expert tensors exposed through the upstream EPLB weight contract."""
 
@@ -397,7 +382,7 @@ class EplbExpertTensorList(list[torch.Tensor]):
         if func is torch.empty_like and not kwargs:
             source = args[0]
             return cls(
-                (_empty_like_preserving_npu_format(tensor) for tensor in source),
+                (empty_like_preserving_npu_format(tensor) for tensor in source),
                 source.nz_cast_spec,
             )
         return NotImplemented
@@ -552,8 +537,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
             topk_ids = torch.cat([topk_ids, shared_expert_ids], dim=1)
             topk_weights = torch.cat([topk_weights, shared_expert_weights], dim=1)
-        if get_ascend_config().enable_force_eplb:
-            topk_ids = get_force_eplb_topk(topk_ids, num_logical_experts)
+        ascend_config = get_ascend_config()
+        if ascend_config.enable_force_eplb:
+            topk_ids = get_force_eplb_topk(
+                topk_ids,
+                num_logical_experts,
+                peak_to_mean=ascend_config.force_eplb_peak_to_mean,
+                replicated_tokens=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
+            )
         elif enable_force_load_balance:
             random_matrix = torch.rand(
                 topk_ids.size(0),
@@ -563,6 +554,41 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             topk_ids = torch.argsort(random_matrix, dim=1)[:, : topk_ids.size(1)].to(topk_ids.dtype)
 
         return topk_weights, topk_ids
+
+    def _select_experts_with_overlap(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        enable_force_load_balance: bool,
+        topk_after: torch.npu.Event,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.npu.Event]:
+        router = self.router
+        main = torch.npu.current_stream()
+        # The native fused router uses only the metadata of the routed
+        # activation. Down QMM may still be writing its values.
+        if (
+            type(router) is not AscendFusedTopKRouter
+            or enable_force_load_balance
+            or router.scoring_func not in ("sigmoid", "softmax")
+            or router.bias_vl is not None
+            or router.capture_fn is not None
+            or router.custom_routing_function is not None
+            or router._expert_pool_binding is not None
+            or not router.is_fused_supported(router_logits)
+        ):
+            weights, ids = self._select_experts(hidden_states, router_logits, enable_force_load_balance)
+            return weights, ids, main.record_event()
+
+        stream = _latent_moe_routing_stream()
+        with npu_stream_switch(stream):
+            stream.wait_event(topk_after)
+            router_logits.record_stream(stream)
+            weights, ids = self._select_experts(hidden_states, router_logits, enable_force_load_balance)
+            topk_done = stream.record_event()
+        main.wait_event(topk_done)
+        weights.record_stream(main)
+        ids.record_stream(main)
+        return weights, ids, topk_done
 
     def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance: bool) -> bool:
         return (
@@ -586,21 +612,58 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and self.moe_config.num_experts < 2**24
         )
 
+    def can_use_mega_gate(self, backend, gate, hidden_states, image_token_mask=None):
+        return (
+            not _EXTRA_CTX.in_profile_run
+            and not self.mix_placement
+            and isinstance(self.router, AscendFusedTopKRouter)
+            and get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2
+            and backend.supports_mega_gate(self, gate, hidden_states, image_token_mask)
+        )
+
     def forward_impl(
         self,
         *,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        topk_after: torch.npu.Event | None = None,
+        mega_gate: torch.nn.Module | None = None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
+        image_token_mask: torch.Tensor | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
         if routes and self.layer_name in routes:
             with bind_draft_moe_layer(self.layer_name):
-                return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
-        return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+                return self._forward_with_preselected_comm(
+                    hidden_states,
+                    router_logits,
+                    input_ids,
+                    topk_after,
+                    mega_gate=mega_gate,
+                    prequantized_mx=prequantized_mx,
+                    image_token_mask=image_token_mask,
+                )
+        return self._forward_with_preselected_comm(
+            hidden_states,
+            router_logits,
+            input_ids,
+            topk_after,
+            mega_gate=mega_gate,
+            prequantized_mx=prequantized_mx,
+            image_token_mask=image_token_mask,
+        )
 
     def _forward_with_preselected_comm(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        topk_after: torch.npu.Event | None,
+        *,
+        mega_gate: torch.nn.Module | None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None,
+        image_token_mask: torch.Tensor | None = None,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -635,7 +698,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             prepare_quant_type = QuantType.NONE
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        if self._can_route_on_owner(moe_comm_method, enable_force_load_balance):
+        topk_done = None
+        if (
+            mega_gate is None
+            and topk_after is None
+            and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
+        ):
             assert isinstance(self.router, AscendFusedTopKRouter)
             assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
             padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
@@ -663,28 +731,54 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 replace_allreduce=self.moe_config.is_sequence_parallel,
                 quant_type=prepare_quant_type,
             )
+            if prepare_output.hidden_states is not hidden_states:
+                # A changed token order or padded shape needs its own quantization.
+                prequantized_mx = None
+                if mega_gate is not None and image_token_mask is not None:
+                    deepgemm_comm = cast(DeepGemmFusedMC2CommImpl, moe_comm_method)
+                    image_token_mask = deepgemm_comm.pad_and_split_input_ids(image_token_mask)
             hidden_states = prepare_output.hidden_states
             router_logits = prepare_output.router_logits
             mc2_mask = prepare_output.mc2_mask
             padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
             pertoken_scale = prepare_output.pertoken_scale
-            topk_weights, topk_ids = self._select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                enable_force_load_balance=enable_force_load_balance,
-                input_ids=input_ids,
-            )
+            if mega_gate is not None:
+                topk_weights = topk_ids = None
+            elif topk_after is None:
+                topk_weights, topk_ids = self._select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    enable_force_load_balance=enable_force_load_balance,
+                    input_ids=input_ids,
+                )
+            else:
+                assert input_ids is None
+                topk_weights, topk_ids, topk_done = self._select_experts_with_overlap(
+                    hidden_states, router_logits, enable_force_load_balance, topk_after
+                )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
-            fused_experts_results: FusedExpertsResult = self.quant_method.apply(
-                layer=self,
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=None,
-                shared_experts_input=None,
-            )
+            if mega_gate is None:
+                fused_experts_results: FusedExpertsResult = self.quant_method.apply(
+                    layer=self,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=None,
+                    shared_experts_input=None,
+                )
+            else:
+                assert self.moe_config.deepgemm_mega_moe and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+                fused_experts_results = self._deepgemm_mega_moe.apply(
+                    self,
+                    hidden_states,
+                    None,
+                    None,
+                    gate=mega_gate,
+                    prequantized_mx=prequantized_mx,
+                    image_token_mask=image_token_mask,
+                )
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
@@ -700,6 +794,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             if use_allgather_eplb():
                 assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
                 all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
+            if mega_gate is not None:
+                topk_ids = self._deepgemm_mega_moe.topk_ids[: hidden_states.shape[0]]
+            assert topk_ids is not None
             eplb_state.record_load(
                 fused_experts_results.expert_tokens,
                 fused_experts_results.group_list_type,
@@ -725,6 +822,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 routed_dispatch_start=fused_experts_results.before_dispatch_evt,
                 shared_activation_overlap_start=fused_experts_results.shared_activation_overlap_start_evt,
                 routed_combine_start=fused_experts_results.before_combine_evt,
+                topk_done=topk_done,
             )
 
         # The vLLM FusedMoE forward_impl does not return events.

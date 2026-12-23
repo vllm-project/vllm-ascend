@@ -13,6 +13,8 @@ Sections and links without a translation keep their configured labels.
 
 import os
 
+# ``TITLES`` is a path-keyed lookup: entry order is not significant and does
+# not mirror the nav order in ``mkdocs.yml``.
 TITLES = {
     "community/contributors.md": {"en": "Contributors", "zh": "贡献者"},
     "community/governance.md": {"en": "Governance", "zh": "治理"},
@@ -48,22 +50,41 @@ TITLES = {
     "developer_guide/Design_Documents/npugraph_ex.md": {"en": "NPUGraph Ex", "zh": "NPUGraph 扩展"},
     "developer_guide/Design_Documents/patch.md": {"en": "Patch", "zh": "补丁"},
     "developer_guide/Design_Documents/quantization.md": {"en": "Quantization", "zh": "量化"},
-    "developer_guide/contribution/doc_writing.md": {"en": "Doc Writing", "zh": "文档编写"},
-    "developer_guide/contribution/e2e_ci_test.md": {"en": "E2E CI Test", "zh": "端到端 CI 测试"},
-    "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
-    "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
-    "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
-    "developer_guide/Design_Documents/tilelang_jit_warmup.md": {
-        "en": "TileLang JIT warmup on Ascend",
-        "zh": "昇腾 TileLang JIT 预热",
-    },
+    "developer_guide/contribution/code_style.md": {"en": "Code style", "zh": "代码风格"},
     "developer_guide/contribution/contributing_tilelang_operators.md": {
         "en": "Contributing TileLang operators",
         "zh": "TileLang 算子贡献指南",
     },
+    "developer_guide/contribution/ci.md": {"en": "How CI works", "zh": "CI 工作原理"},
+    "developer_guide/contribution/ci_profiling.md": {
+        "en": "Profile from a PR comment",
+        "zh": "通过 PR 评论采集性能数据",
+    },
     "developer_guide/contribution/dependency_version_management.md": {
-        "en": "Dependency Version Management",
+        "en": "Dependency version management",
         "zh": "依赖版本管理",
+    },
+    "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
+    "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/editing_agent_instructions.md": {
+        "en": "Editing agent instructions",
+        "zh": "编辑智能体指令",
+    },
+    "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
+    "developer_guide/contribution/nightly_ci_test.md": {
+        "en": "Nightly and weekly CI tests",
+        "zh": "夜间与每周 CI 测试",
+    },
+    "developer_guide/contribution/operator_quality_bar.md": {
+        "en": "Operator contribution quality bar",
+        "zh": "算子贡献质量标准",
+    },
+    "developer_guide/contribution/pull_requests.md": {"en": "Submit a pull request", "zh": "提交 Pull Request"},
+    "developer_guide/contribution/setup.md": {"en": "Set up a development environment", "zh": "搭建开发环境"},
+    "developer_guide/contribution/testing.md": {"en": "Write and run tests", "zh": "编写与运行测试"},
+    "developer_guide/Design_Documents/tilelang_jit_warmup.md": {
+        "en": "TileLang JIT warmup on Ascend",
+        "zh": "昇腾 TileLang JIT 预热",
     },
     "developer_guide/evaluation/using_ais_bench.md": {"en": "Using AISBench", "zh": "使用 AISBench"},
     "developer_guide/evaluation/using_evalscope.md": {"en": "Using EvalScope", "zh": "使用 EvalScope"},
@@ -127,8 +148,8 @@ TITLES = {
     "tutorials/models/Hy4-preview.md": {"en": "Hy4-preview (Experimental)", "zh": "Hy4-preview (实验性支持)"},
     "tutorials/models/Hy4.md": {"en": "Hy4 (Experimental)", "zh": "Hy4 (实验性支持)"},
     "tutorials/models/HY4-Flash.md": {
-        "en": "Hy4-Flash(Experimental)",
-        "zh": "Hy4-Flash(Experimental)",
+        "en": "Hy4-Flash",
+        "zh": "Hy4-Flash",
     },
     "tutorials/models/InternVL3.5.md": {"en": "InternVL3.5(38B/241B-A28B)", "zh": "InternVL3.5(38B/241B-A28B)"},
     "tutorials/models/Kimi-K2-Thinking.md": {"en": "Kimi-K2-Thinking", "zh": "Kimi-K2-Thinking"},
@@ -146,6 +167,10 @@ TITLES = {
         "zh": "MiniMax-M3.1-Flash",
     },
     "tutorials/models/Minitron-8B-Base.md": {"en": "Minitron-8B-Base", "zh": "Minitron-8B-Base"},
+    "tutorials/models/MuseGlimmer.md": {
+        "en": "Muse Glimmer 1.5 30B (Experimental)",
+        "zh": "Muse Glimmer 1.5 30B (Experimental)",
+    },
     "tutorials/models/Mixtral-8x7B-Instruct-v0.1.md": {
         "en": "Mixtral-8x7B-Instruct-v0.1",
         "zh": "Mixtral-8x7B-Instruct-v0.1",
@@ -167,8 +192,8 @@ TITLES = {
         "zh": "Qwen3.8-Flash-Next",
     },
     "tutorials/models/Qwen4-35B-A3B.md": {
-        "en": "Qwen4-35B-A3B (Experimental)",
-        "zh": "Qwen4-35B-A3B (实验性支持)",
+        "en": "Qwen4-35B-A3B",
+        "zh": "Qwen4-35B-A3B",
     },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",
@@ -218,14 +243,18 @@ TITLES = {
     "user_guide/feature_guide/batch_invariance.md": {"en": "Batch Invariance", "zh": "批次不变性"},
     "user_guide/feature_guide/context_parallel.md": {"en": "Context Parallel", "zh": "上下文并行"},
     "user_guide/feature_guide/cpu_binding.md": {"en": "CPU Binding", "zh": "CPU 绑定"},
+    "user_guide/feature_guide/decoder_append_prefill.md": {
+        "en": "Decoder Append-Prefill",
+        "zh": "解码端追加预填充",
+    },
     "user_guide/feature_guide/dyntra_lb.md": {
         "en": "DyntraLB: Dynamic Intra-Decoder DP Load Balancing",
         "zh": "DyntraLB：解码内动态 DP 负载均衡",
     },
     "user_guide/feature_guide/epd_disaggregation.md": {"en": "EPD Disaggregation", "zh": "EPD 分离"},
-    "user_guide/feature_guide/encoder_cache_cpu_offload.md": {
-        "en": "Encoder Cache CPU Offload",
-        "zh": "编码器缓存 CPU 卸载",
+    "user_guide/feature_guide/encoder_cache_offload.md": {
+        "en": "Encoder Cache Offload",
+        "zh": "编码器缓存卸载",
     },
     "user_guide/feature_guide/expert_parallelism_load_balancer.md": {
         "en": "Expert Parallelism Load Balancer",
@@ -254,6 +283,7 @@ TITLES = {
         "zh": "LMCache 部署",
     },
     "user_guide/feature_guide/lora.md": {"en": "LoRA", "zh": "LoRA"},
+    "user_guide/feature_guide/moe_expert_offload.md": {"en": "MoE Expert Offload", "zh": "MoE 专家卸载"},
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
@@ -287,6 +317,8 @@ TITLES = {
 NAV_TITLES = {
     "Getting Started": {"en": "Getting Started", "zh": "快速开始"},
     "Model Tutorials": {"en": "Model Tutorials", "zh": "模型教程"},
+    "Hunyuan": {"en": "Hunyuan", "zh": "混元"},
+    "Other Models": {"en": "Other Models", "zh": "其他模型"},
     "Feature Tutorials": {"en": "Feature Tutorials", "zh": "功能教程"},
     "User Guide": {"en": "User Guide", "zh": "用户指南"},
     "Features and Models": {"en": "Features and Models", "zh": "特性与模型"},

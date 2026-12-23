@@ -20,16 +20,19 @@ import json
 import os
 from pathlib import Path
 
-_CONFIG_PATH = Path(__file__).with_name("csrc_cache_targets.json")
+_CONFIG_PATH = Path(__file__).parent.parent / "configs" / "csrc_cache_targets.json"
 
 # Targets record the canonical image that matches the Dockerfile; runners pull
-# the same tag from the mirror in their own region. Cache keys only embed the
-# image tag, so moving a target between registries does not invalidate it.
+# the same tag from the mirror named by each target's explicit "registry"
+# field. Cache keys only embed the image tag, so moving a target between
+# registries does not invalidate it.
 _MAINLAND_IMAGE_HOST = "swr.cn-north-12.myhuaweicloud.com"
 _MAINLAND_IMAGE_REPO = "atlas_inference/cann"
 _HK_IMAGE_HOST = "swr.ap-southeast-1.myhuaweicloud.com"
 _HK_IMAGE_REPO = "base_image/ascend-ci/atlas_inference/cann"
-_HK_RUNNER_SUFFIX = "-hk"
+_REGISTRY_HK = "hk"
+_REGISTRY_MAINLAND = "mainland"
+_SUPPORTED_REGISTRIES = (_REGISTRY_HK, _REGISTRY_MAINLAND)
 
 _CACHE_KEY_PREFIX = "vllm-ascend-build-v2"
 
@@ -51,7 +54,7 @@ def _canonical_image(image_tag: str) -> str:
 
 
 def _validate_canonical_image(target: dict) -> None:
-    """Targets describe the canonical image; the registry is chosen per runner."""
+    """Targets record the canonical image; each target's registry field selects the pull mirror."""
     expected = _canonical_image(target["image_tag"])
     if target["image"] != expected:
         raise ValueError(
@@ -59,8 +62,10 @@ def _validate_canonical_image(target: dict) -> None:
         )
 
 
-def _pull_image(runner: str, image_tag: str) -> str:
-    if runner.endswith(_HK_RUNNER_SUFFIX):
+def _pull_image(registry: str, image_tag: str) -> str:
+    if registry not in _SUPPORTED_REGISTRIES:
+        raise ValueError(f"Unsupported csrc cache registry {registry!r}; expected one of {_SUPPORTED_REGISTRIES}")
+    if registry == _REGISTRY_HK:
         return f"{_HK_IMAGE_HOST}/{_HK_IMAGE_REPO}:{image_tag}"
     return _canonical_image(image_tag)
 
@@ -83,7 +88,7 @@ def resolve_targets(
         target = {"id": target_id, **configured[target_id]}
         target["image_tag"] = _extract_image_tag(target["image"])
         _validate_canonical_image(target)
-        target["image"] = _pull_image(target["runner"], target["image_tag"])
+        target["image"] = _pull_image(target["registry"], target["image_tag"])
         target["cache_key"] = build_cache_key(target["cache_arch"], target["image_tag"], csrc_hash)
         targets.append(target)
     return targets

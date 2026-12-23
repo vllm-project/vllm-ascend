@@ -36,7 +36,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -46,8 +46,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     SizedDict,
+    align_swa_blocks,
     ensure_zmq_recv,
     ensure_zmq_send,
+    get_spec_dcp_rank,
+    get_spec_dcp_size,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -66,6 +69,9 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
 # Rank tuples are (PP, PCP, TP), matching scheduler handshake keys.
 WorkerRank = tuple[int, int, int]
 TransferPartition = tuple[int, int, int]
+
+_DONE_MAX_WORKERS = 4
+_DONE_EXECUTOR_IDLE_TIMEOUT = 60.0
 
 
 @dataclass
@@ -274,6 +280,13 @@ class SendReqInfo:
     inference_finished: bool = False
     report_finished_sending: bool = True
     error: str | None = None
+    done_executor_address: str | None = None
+
+
+@dataclass
+class _DoneExecutor:
+    executor: ThreadPoolExecutor
+    idle_since: float | None = None
 
 
 class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
@@ -306,6 +319,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             str, tuple[MooncakeTransferMetadataGroups, dict[WorkerRank, dict[str, TransferPartition]]]
         ] = LRUCache(maxsize=self._remote_metadata.maxsize)
         self._sender_executor: ThreadPoolExecutor | None = None
+        self._done_executors: dict[str, _DoneExecutor] = {}
         self._zmq_context: Context | None = None
 
     @property
@@ -552,22 +566,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
     ) -> tuple[int, int]:
         """Resolve each peer's sequence sharding independently for this cache."""
-        if self.dcp_size == remote.dcp_size == 1:
-            return 1, 1
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         pp = remote.metadata_by_pp_rank[rank[0]]
         index = pp.layer_name_to_index[layer_name]
-        local_size = self.dcp_size if spec.dcp_sharded else 1
-        remote_size = remote.dcp_size if pp.dcp_sharded[index] else 1
-        if is_circular_kv_cache_spec(spec):
-            return 1, 1
-        if isinstance(spec, AscendSFAIndexerCacheSpec):
-            # Packed indexer pages already contain all DCP sequence pieces.
-            if spec.sfa_dcp_replicated_indexer_size > 1:
-                local_size = 1
-            if pp.indexer_replication_sizes[index] > 1:
-                remote_size = 1
-        return local_size, remote_size
+        return get_spec_dcp_size(spec, self.dcp_size), pp.layer_dcp_sizes[index]
 
     def _get_transfer_partitions(
         self, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
@@ -634,9 +636,19 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return (0, 0, 1) if local_group == owner else None
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
             raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__}")
-        if local_dcp_size > 1 or remote_dcp_size > 1:
-            raise ValueError(f"Push DCP does not support cache spec {type(spec).__name__}")
-        if self.pcp_rank != rank[1] % self.pcp_size:
+        # Sliding-window suffix alignment does not intersect DCP stripes.
+        if isinstance(spec, SlidingWindowSpec) and (local_dcp_size > 1 or remote_dcp_size > 1):
+            raise ValueError("Push DCP does not support cache spec SlidingWindowSpec")
+        # TP partitions heads. Within a fixed TP rank, PCP peers are either
+        # replicas or the sequence shards of one complete DCP group.
+        if local_dcp_size not in (1, self.pcp_size) or remote_dcp_size not in (1, remote.pcp_size):
+            raise ValueError("GQA Push requires DCP to span exactly the PCP axis on each sharded peer")
+        if local_dcp_size > 1 and self.dcp_rank != self.pcp_rank:
+            raise ValueError("GQA Push requires matching DCP and PCP rank order")
+        # Select one source replica group. map_push_blocks intersects its
+        # sequence stripes with the destination after TP head selection.
+        local_groups = self.pcp_size // local_dcp_size
+        if self.pcp_rank // local_dcp_size != (rank[1] // remote_dcp_size) % local_groups:
             return None
         local_heads = self.transfer_metadata.block_shapes[local_index][0][0]
         remote_heads = pp.block_shapes[remote_index][0][0]
@@ -681,9 +693,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote = np.asarray(remote_blocks[first:last], dtype=np.uint64)
             local_inner = remote_inner = 0
         else:
-            index = np.arange(first, last, dtype=np.int64)
+            index: npt.NDArray[np.int64] = np.arange(first, last, dtype=np.int64)
             indices = []
-            owned = np.ones(index.size, dtype=bool)
+            owned: npt.NDArray[np.bool_] = np.ones(index.size, dtype=bool)
             for size, rank, interleave in (local_dcp, remote_dcp):
                 if size == 1:
                     indices.append(index)
@@ -768,16 +780,15 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_scale = pp.block_size_scales[remote_index][0]
             if local_scale != remote_scale:
                 raise ValueError("Circular Push requires equal P/D physical block counts")
-            offsets = np.arange(local_scale, dtype=np.uint64)
+            offsets: npt.NDArray[np.uint64] = np.arange(local_scale, dtype=np.uint64)
             local_ids = np.uint64(local_blocks[0] * local_scale) + offsets
             remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
         elif isinstance(spec, SlidingWindowSpec):
             page_size = self.transfer_metadata.layer_block_sizes[local_index]
-            if page_size != pp.layer_block_sizes[remote_index]:
-                raise ValueError("Mooncake SWA requires the same P/D logical block size.")
+            remote_page_size = pp.layer_block_sizes[remote_index]
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]
-            if local_scale != remote_scale:
+            if page_size == remote_page_size and local_scale != remote_scale:
                 raise ValueError("Push requires equal P/D kernel block sizes")
             cache_key = (spec_index, remote_group, local_scale, remote_scale, 1)
             cached = destination.block_mapping_cache.get(cache_key)
@@ -786,17 +797,33 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             # Align suffixes, skipping D's null prefix and locally computed pages.
             local_origin = max(0, cdiv(meta.num_prompt_tokens, page_size) - len(local_blocks))
             remote_end = params["num_computed_tokens"] + params["num_external_tokens"]
-            remote_origin = max(0, cdiv(remote_end, page_size) - len(remote_blocks))
-            first = max(local_origin, remote_origin, max(start, remote_end - spec.num_retained_tokens) // page_size)
-            count = min(len(local_blocks) + local_origin, len(remote_blocks) + remote_origin) - first
-            local_ids = np.asarray(local_blocks[first - local_origin : first - local_origin + count], dtype=np.uint64)
-            remote_ids = np.asarray(
-                remote_blocks[first - remote_origin : first - remote_origin + count], dtype=np.uint64
-            )
-            if local_scale > 1:
-                offsets = np.arange(local_scale, dtype=np.uint64)
-                local_ids = (local_ids[:, None] * np.uint64(local_scale) + offsets).reshape(-1)
-                remote_ids = (remote_ids[:, None] * np.uint64(remote_scale) + offsets).reshape(-1)
+            remote_origin = max(0, cdiv(remote_end, remote_page_size) - len(remote_blocks))
+            if page_size == remote_page_size:
+                first = max(local_origin, remote_origin, max(start, remote_end - spec.num_retained_tokens) // page_size)
+                count = min(len(local_blocks) + local_origin, len(remote_blocks) + remote_origin) - first
+                local_ids = np.asarray(
+                    local_blocks[first - local_origin : first - local_origin + count], dtype=np.uint64
+                )
+                remote_ids = np.asarray(
+                    remote_blocks[first - remote_origin : first - remote_origin + count], dtype=np.uint64
+                )
+                if local_scale > 1:
+                    offsets = np.arange(local_scale, dtype=np.uint64)
+                    local_ids = (local_ids[:, None] * np.uint64(local_scale) + offsets).reshape(-1)
+                    remote_ids = (remote_ids[:, None] * np.uint64(remote_scale) + offsets).reshape(-1)
+            else:
+                local_ids, remote_ids = align_swa_blocks(
+                    local_blocks,
+                    remote_blocks,
+                    local_origin,
+                    remote_origin,
+                    page_size,
+                    remote_page_size,
+                    local_scale,
+                    remote_scale,
+                    max(start, remote_end - spec.num_retained_tokens),
+                    end,
+                )
         else:
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]
@@ -806,7 +833,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             local_dcp_size, remote_dcp_size = self._get_layer_dcp_sizes(
                 layer_name, remote, tuple(params["consumer_rank"])
             )
-            local_dcp_rank = self.dcp_rank if local_dcp_size > 1 else 0
+            local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank) if local_dcp_size > 1 else 0
             _, remote_pcp_rank, remote_tp_rank = params["consumer_rank"]
             remote_worker_rank = remote_tp_rank * remote.pcp_size + remote_pcp_rank
             remote_dcp_rank = worker_rank_to_dcp_rank(remote_worker_rank, remote.pcp_size, remote_dcp_size)
@@ -897,6 +924,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return local_offsets + src_base, remote_offsets + dst_base, lengths
         # Write into the final batch arrays instead of allocating per-request
         # addresses and then copying them again during concatenation.
+        src: npt.NDArray[np.uint64]
+        dst: npt.NDArray[np.uint64]
         src, dst, lengths = (np.empty(num_ranges, dtype=np.uint64) for _ in range(3))
         start = 0
         for src_base, dst_base, local_offsets, remote_offsets, sizes in ranges:
@@ -1109,7 +1138,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 transfers_by_request.setdefault(request.request_id, []).append(future)
                 pending_tokens = pending_by_request.setdefault(request.request_id, {})
                 pending_tokens.setdefault(batch.remote_rank, {})[batch.layer_name] = request.end_token
-        batches: dict[tuple[str, str, WorkerRank, tuple[Future, ...]], list[tuple[RemoteReqInfo, str | None]]] = {}
+        batches: dict[tuple[str, str, str, WorkerRank, tuple[Future, ...]], list[tuple[RemoteReqInfo, str | None]]] = {}
         for request_id, state in self._reqs_send_state.items():
             transfers = tuple(transfers_by_request.get(request_id, ()))
             pending_tokens = pending_by_request.get(request_id, {})
@@ -1126,20 +1155,48 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     for layer in destination.required_layers
                 )
                 if state.error or complete:
+                    if state.done_executor_address is None:
+                        # All requests to this decoder share its first worker address.
+                        state.done_executor_address = state.destinations[min(state.destinations)].transfer_params[
+                            "completion_address"
+                        ]
                     params = destination.transfer_params
                     # Identical dependencies avoid holding a ready request behind
                     # another request's WRITEs. Completed WRITEs need no waiting.
-                    key = (params["completion_address"], params["consumer_engine_id"], rank, transfers)
+                    key = (
+                        state.done_executor_address,
+                        params["completion_address"],
+                        params["consumer_engine_id"],
+                        rank,
+                        transfers,
+                    )
                     batches.setdefault(key, []).append((destination, state.error))
-        for (_, _, _, transfers), destinations in batches.items():
-            assert self._sender_executor is not None
-            future = self._sender_executor.submit(
+        for (address, _, _, _, transfers), destinations in batches.items():
+            pool = self._done_executors.get(address)
+            if pool is None:
+                pool = _DoneExecutor(
+                    ThreadPoolExecutor(max_workers=_DONE_MAX_WORKERS, thread_name_prefix="MooncakePushDone")
+                )
+                self._done_executors[address] = pool
+            pool.idle_since = None
+            future = pool.executor.submit(
                 self._send_done_after_transfers,
                 [(destination.transfer_params, error) for destination, error in destinations],
                 transfers,
             )
             for destination, _ in destinations:
                 destination.completion = future
+
+    def _retire_idle_done_executors(self, active_addresses: set[str]) -> None:
+        now = time.monotonic()
+        for address, pool in list(self._done_executors.items()):
+            if address in active_addresses:
+                continue
+            if pool.idle_since is None:
+                pool.idle_since = now
+            elif now - pool.idle_since >= _DONE_EXECUTOR_IDLE_TIMEOUT:
+                pool.executor.shutdown(wait=False)
+                del self._done_executors[address]
 
     def _submit_shared_layer_writes(self, shared_names: list[str]) -> None:
         # Wait for D metadata and submit WRITEs while this layer still owns the slot.
@@ -1257,6 +1314,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self.maybe_raise_thread_error()
         results = KVConnectorTransferResults()
         if self.kv_transfer_config.is_kv_producer:
+            active_addresses: set[str] = set()
             for request_id, send_state in list(self._reqs_send_state.items()):
                 if send_state.inference_finished and all(
                     not dest.pending_layers and dest.completion is not None and dest.completion.done()
@@ -1265,6 +1323,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     if send_state.report_finished_sending:
                         results.finished_sending.add(send_state.local_request_id)
                     del self._reqs_send_state[request_id]
+                elif send_state.done_executor_address is not None:
+                    active_addresses.add(send_state.done_executor_address)
+            if self._done_executors:
+                self._retire_idle_done_executors(active_addresses)
         else:
             for kind, request_id, payload in self._drain_completion_events():
                 if request_id in self._finished_requests:
@@ -1326,6 +1388,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if self._sender_executor is not None:
             self._sender_executor.shutdown(wait=True)
             self._sender_executor = None
+        for pool in self._done_executors.values():
+            pool.executor.shutdown(wait=True, cancel_futures=True)
+        self._done_executors.clear()
         if self._zmq_context is not None:
             self._zmq_context.destroy(linger=0)
             self._zmq_context = None

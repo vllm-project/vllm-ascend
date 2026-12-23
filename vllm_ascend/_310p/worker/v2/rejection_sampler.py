@@ -15,13 +15,13 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
 from vllm_ascend._310p.worker.v2.sample.logprob import gather_logprobs
+from vllm_ascend._310p.worker.v2.sample.rejection_greedy import (
+    rejection_greedy_sample_pytorch,
+    rejection_greedy_sample_spec_len_1_pytorch,
+)
 from vllm_ascend._310p.worker.v2.spec_utils import (
     get_num_sampled_and_rejected_cpu,
     probabilistic_rejection_sample_cpu,
-)
-from vllm_ascend.worker.v2.sample.rejection_greedy import (
-    rejection_greedy_sample_pytorch,
-    rejection_greedy_sample_spec_len_1_pytorch,
 )
 
 _SAMPLING_EPS = 1e-5
@@ -134,8 +134,11 @@ class RejectionSampler310V2(RejectionSampler):
         self,
         logits: torch.Tensor,
         input_batch: Ascend310PInputBatch,
-        draft_logits: torch.Tensor | None,
+        draft_logits: torch.Tensor | None = None,
+        num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
+        if num_drafts is not None:
+            raise NotImplementedError("310P cannot verify draft_early_exit placeholders.")
         del draft_logits
         num_reqs = input_batch.num_reqs
         idx_mapping_np = input_batch.idx_mapping_np
@@ -214,8 +217,14 @@ class RejectionSampler310V2(RejectionSampler):
             target_rows = cu_num_logits[:-1].to(torch.int64)
         else:
             # Variable/MTP2+: remove one interleaved bonus row per request.
-            token_req_ids = torch.repeat_interleave(torch.arange(num_reqs, device=logits.device), draft_counts)
-            target_rows = torch.arange(int(sum(num_draft_tokens)), device=logits.device) + token_req_ids
+            total_draft_tokens = int(sum(num_draft_tokens))
+            if min(num_draft_tokens) == max(num_draft_tokens):
+                token_req_ids = torch.arange(num_reqs, device=logits.device).repeat_interleave(num_draft_tokens[0])
+            else:
+                token_req_ids = torch.repeat_interleave(
+                    torch.arange(num_reqs, device=logits.device), draft_counts, output_size=total_draft_tokens
+                )
+            target_rows = torch.arange(total_draft_tokens, device=logits.device) + token_req_ids
         draft_rows = target_rows + 1
         bonus_rows = (cu_num_logits[1:] - 1).to(torch.int64)
 
