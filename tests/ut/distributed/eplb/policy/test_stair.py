@@ -1282,7 +1282,8 @@ def _ref_validate_plan(
         if not np.isnan(ratios[layer_id]) and ratios[layer_id] < 1:
             raise ValueError("predicted mean ratios must be NaN or finite values no smaller than one")
         outgoing, incoming = np.zeros(current.shape[1], dtype=np.int64), np.zeros(current.shape[1], dtype=np.int64)
-        cross_out, cross_in = {}, {}
+        cross_out: dict[int, int] = {}
+        cross_in: dict[int, int] = {}
         for dst_rank, target_experts in enumerate(target_layer):
             cur_slots = {int(e): s for s, e in enumerate(current_layer[dst_rank])}
             for dst_slot, expert in enumerate(target_experts):
@@ -1368,9 +1369,9 @@ class TestStairValidatePlan(unittest.TestCase):
         py = _random.Random(7)
 
         def rand_placement(R, S, E):
-            ids = np.arange(E)
+            ids = list(range(E))
             py.shuffle(ids)
-            slots = [[] for _ in range(R)]
+            slots: list[list[int]] = [[] for _ in range(R)]
             for i, e in enumerate(ids):
                 slots[i % R].append(e)
             for r in range(R):
