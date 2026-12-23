@@ -19,7 +19,14 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
+from vllm_ascend.core.kv_cache_interface import (
+    AlignedKVCacheTensor,
+    AscendIndexerKPoolTailSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    is_pooled_hisparse_indexer,
+)
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
@@ -28,12 +35,12 @@ PA_BLOCK_ALIGNMENT = 16
 
 def is_hisparse_c8_source_spec(spec: KVCacheSpec) -> bool:
     """Whether ``spec`` is a C8 row-packed HiSparse MLA source spec."""
-    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.hisparse.c8 import C8_NOPE_ROW_BYTES, C8_ROW_BYTES
 
     return (
         type(spec) is MLAAttentionSpec
         and spec.cache_role is SparseCacheRole.SPARSE
-        and spec.head_size == C8_ROW_BYTES
+        and spec.head_size in (C8_NOPE_ROW_BYTES, C8_ROW_BYTES)
         and spec.dtype in (torch.int8, torch.float8_e4m3fn)
     )
 
@@ -114,6 +121,12 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
+    for group in kv_cache_config.kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group).items():
+            if is_pooled_hisparse_indexer(spec):
+                prepared_caches[name] = _quantized_indexer_views(prepared_caches[name], spec)
+            elif isinstance(spec, AscendIndexerKPoolTailSpec):
+                prepared_caches[name] = (prepared_caches[name].squeeze(1),)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
@@ -147,6 +160,8 @@ def align_hisparse_indexer_specs(
                 alignment = math.lcm(alignment, spec.head_size, torch.float32.itemsize)
             else:
                 alignment = math.lcm(alignment, spec.page_size_bytes)
+        elif isinstance(spec, AscendIndexerKPoolTailSpec):
+            alignment = math.lcm(alignment, spec.unpadded_page_size_bytes // spec.ring_capacity)
         elif packed_row_bytes is not None and isinstance(spec, HISPARSE_PAGE_TYPES):
             # Core derives these synthetic specs without the source row alignment.
             # Declare it before shared-slab sizing, never round runtime addresses.
@@ -171,14 +186,13 @@ def resolve_ascend_hisparse_specs(
     configs: dict[str, Any],
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
-    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
     layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(
         vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
     )
-    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=C8_ROW_BYTES if c8_sources else None)
+    row_bytes = next(iter(c8_sources.values())).head_size if c8_sources else None
+    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=row_bytes)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
     resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
     return final_specs, resolved_configs
@@ -223,7 +237,7 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
         raise ValueError("HiSparse indexer scales require an explicit supported quantization format.")
 
 
-def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpec):
+def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpec | AscendMLAAttentionSpec):
     """Alias the current Core allocation; retain no additional storage owner."""
     pages, heads, block, row_bytes = cache.shape
     stride = cache.stride(0)
@@ -236,7 +250,7 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     # kernels use a page with contiguous K followed by contiguous scales.
     if (
         cache.dtype != spec.dtype
-        or (heads, block, row_bytes) != (1, spec.block_size, spec.state_content_size_bytes)
+        or (heads, block, row_bytes) != (1, spec.num_states, spec.state_content_size_bytes)
         or cache.stride()[2:] != (row_bytes, 1)
         or pages <= 0
         or stride < key_bytes + scale_bytes

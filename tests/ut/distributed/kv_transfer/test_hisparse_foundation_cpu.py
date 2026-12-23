@@ -111,6 +111,56 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     assert impl._fused_preprocess_type() is expected
 
 
+def test_pooled_release_waits_only_for_unpublished_prompt(monkeypatch):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import RequestStatus
+
+    from vllm_ascend.hisparse.scheduler import PooledHiSparseScheduler
+
+    req = NS(request_id="r", status=RequestStatus.FINISHED_LENGTH_CAPPED, num_prompt_tokens=32768)
+    state = NS(pending_publication=object(), in_flight_transfers={251: 1}, num_host_synced_prefix_pages=252)
+    coord = NS(request_states={"r": state}, host_manager=NS(block_size=128))
+    sched = object.__new__(PooledHiSparseScheduler)
+    sched.connector = NS(connector_scheduler=NS(coordinator=coord))
+    sched.ec_connector = None
+    sched.kv_cache_manager = NS(get_state_checkpoint_tokens=lambda n: 32256)
+    sched.requests = {"r": req}
+    sched._pending_publications = {}
+    sched._free_blocks = Mock()
+    monkeypatch.setattr(Scheduler, "_connector_finished", lambda *_: (False, None))
+    monkeypatch.setattr(Scheduler, "_update_from_kv_xfer_finished", lambda *_: None)
+
+    assert sched._connector_finished(req) == (False, None)
+    state.num_host_synced_prefix_pages = 251
+    assert sched._connector_finished(req) == (True, None)
+    sched._update_from_kv_xfer_finished(None)
+    sched._free_blocks.assert_not_called()
+    state.in_flight_transfers.clear()
+    sched._update_from_kv_xfer_finished(None)
+    sched._free_blocks.assert_called_once_with(req)
+    assert not sched._pending_publications
+
+
+@pytest.mark.parametrize("alignment", [128, 1152])
+def test_pooled_prefill_uses_hit_alignment_without_changing_worker_pages(monkeypatch, alignment):
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_ascend.hisparse.scheduler import PooledHiSparseAsyncScheduler
+
+    pages = NS(block_size=128)
+
+    def init(scheduler):
+        scheduler.cache_config = pages
+        scheduler.parallel_config = NS(pipeline_parallel_size=1)
+        scheduler.kv_cache_config = NS(cache_hit_alignment_tokens=alignment)
+        scheduler.need_mamba_block_aligned_split = True
+
+    monkeypatch.setattr(Scheduler, "__init__", init)
+    scheduler = PooledHiSparseAsyncScheduler()
+    assert scheduler.cache_config.block_size == alignment
+    assert pages.block_size == 128
+
+
 @pytest.mark.parametrize("hisparse", [False, True], ids=["sfa", "hisparse"])
 def test_indexer_backend_choice_survives_model_construction_context(hisparse, monkeypatch):
     from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
@@ -1352,12 +1402,13 @@ def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
-def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype):
+@pytest.mark.parametrize("rope_dim", [0, 64])
+def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype, rope_dim):
     rows = 3
-    raw = [torch.arange(rows * width).to(torch.uint8).reshape(rows, width) for width in (512, 128, 16)]
+    raw = [torch.arange(rows * width).to(torch.uint8).reshape(rows, width) for width in (512, 2 * rope_dim, 16)]
     components = [values.view(dtype) for values in raw]
-    packed = pack_c8_components(*components)
-    assert packed.dtype == torch.uint8 and packed.shape == (rows, 656)
+    packed = pack_c8_components(*components, rope_head_dim=rope_dim)
+    assert packed.dtype == torch.uint8 and packed.shape == (rows, 528 + 2 * rope_dim)
     torch.testing.assert_close(packed, torch.cat(raw, dim=-1), rtol=0, atol=0)
 
 
@@ -1384,10 +1435,10 @@ def test_c8_storage_mapping_preserves_shared_slab_offsets(stride_rows, dtype):
     assert backing[offset + 2 * stride_rows * width + 1] == 123
 
 
-@pytest.mark.parametrize("pages,stride_rows,max_rows", [(2, 128, 9), (3, 136, 37)])
+@pytest.mark.parametrize("pages,stride_rows,max_rows,width", [(2, 128, 9, 656), (3, 136, 37, 656), (2, 384, 9, 528)])
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
-    monkeypatch, pages, stride_rows, max_rows, prepare_workspaces, dtype
+    monkeypatch, pages, stride_rows, max_rows, width, prepare_workspaces, dtype
 ):
     monkeypatch.setattr(
         hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
@@ -1407,9 +1458,11 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     group.leader = runtime
 
     def bind(num_pages):
-        backing = torch.empty(num_pages * stride_rows * 656, dtype=dtype)
-        cache = backing.as_strided((num_pages, 128, 656), (stride_rows * 656, 656, 1))
-        runtime.hot = NS(cache=cache, attention_cache=cache, block_size=128)
+        backing = torch.empty(num_pages * stride_rows * width, dtype=dtype)
+        cache = backing.as_strided((num_pages, 128, width), (stride_rows * width, width, 1))
+        # Core's dense alias includes the other layers after the final NoPE page.
+        dense = backing.view(-1, 128, width) if stride_rows % 128 == 0 else cache
+        runtime.hot = NS(cache=cache, attention_cache=dense, block_size=128)
         if prepare_workspaces is not None:
             prepare_workspaces([runtime])
             pending = runtime._ascend_profiled_cache_ops

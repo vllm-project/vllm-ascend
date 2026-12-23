@@ -9,6 +9,7 @@ from dataclasses import replace
 from itertools import groupby
 from typing import Any, NamedTuple
 
+import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
@@ -16,6 +17,7 @@ from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, get_hisparse_kv_cache_g
 from vllm.v1.kv_cache_interface import (
     HiSparsePageSpec,
     KVCacheGroup,
+    KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
     MambaSpec,
@@ -23,7 +25,9 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_pooled_hisparse_indexer
+from vllm_ascend.hisparse import supports_pooled_hisparse
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):
@@ -148,27 +152,80 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         specs: dict[str, KVCacheSpec], c8_sources: dict[str, KVCacheSpec], attn_layers: Mapping[str, Any]
     ) -> dict[str, KVCacheSpec]:
         from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-        from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
         specs = specs.copy()
         for name, spec in c8_sources.items():
             impl = getattr(attn_layers[name], "impl", None)
             if impl is None or not getattr(impl, "enable_sparse_sfa_c8", False):
                 continue
-            if impl.sfa_qsfa_packed_kv_head_dim != C8_ROW_BYTES:
-                raise ValueError(f"Ascend HiSparse C8 layer {name} requires {C8_ROW_BYTES} bytes per row.")
+            if impl.sfa_qsfa_packed_kv_head_dim != spec.head_size:
+                raise ValueError(f"Ascend HiSparse C8 layer {name} requires {spec.head_size} bytes per row.")
             # Core derives the hot layout from this source. Shared C8 slabs
             # must advance by whole QSFA pages even when the kernel accepts fewer rows.
             specs[name] = replace(
                 spec,
-                state_content_bytes=C8_ROW_BYTES,
-                block_stride_alignment=math.lcm(spec.get_block_stride_alignment(), SFA_QSFA_TILE_SIZE * C8_ROW_BYTES),
+                state_content_bytes=spec.head_size,
+                block_stride_alignment=math.lcm(spec.get_block_stride_alignment(), SFA_QSFA_TILE_SIZE * spec.head_size),
                 page_size_padded=None,
             )
         return specs
 
 
+class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
+    """Use Core's MTP and tail managers with an unsplit pooled Indexer page."""
+
+    @staticmethod
+    def make_groups(vllm_config, layers, specs):
+        from vllm_ascend.hisparse.c8 import C8_NOPE_ROW_BYTES
+        from vllm_ascend.models.glm5next.cache_config import group_interleaved_mamba_layers
+
+        if not supports_pooled_hisparse(vllm_config) or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            raise ValueError("Pooled HiSparse requires A5 FP8 NoPE, KPool 4, hybrid KV management and DP/PP/PCP/DCP=1.")
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+            raise ValueError("Pooled HiSparse does not support AscendStore.")
+
+        # The manager uses a complete recurrent checkpoint, even if Core
+        # coalesced several indexer pages to fill a wider regular group.
+        padded = vllm_config.cache_config.mamba_page_size_padded
+        if not padded or padded % C8_NOPE_ROW_BYTES:
+            raise ValueError("Pooled HiSparse needs a recurrent page of whole NoPE rows.")
+        tokens = padded // C8_NOPE_ROW_BYTES
+        groups = get_hisparse_kv_cache_groups(vllm_config, layers)
+        assert groups is not None
+        result = []
+        states = {name: spec for name, spec in specs.items() if isinstance(spec, MambaSpec)}
+        for group in groups:
+            if group.role is KVCacheGroupRole.HISPARSE_INDEXER:
+                if not all(
+                    is_pooled_hisparse_indexer(spec)
+                    and spec.tokens_per_state == 4
+                    and spec.dtype == torch.float8_e4m3fn
+                    and spec.scale_dim == 1
+                    and spec.scale_dtype == torch.float32
+                    for spec in (specs[name] for name in group.layer_names)
+                ):
+                    raise ValueError("Pooled HiSparse requires KPool 4 with FP8 keys and one FP32 scale.")
+                pages = {name: specs[name].copy_with_new_block_size(tokens) for name in group.layer_names}
+                group = replace(group, kv_cache_specs=pages, block_size=tokens)
+            if group.layer_names[0] not in states:
+                result.append(group)
+
+        # The widest group sets the pitch of *every* device block. Bound
+        # recurrent groups to six layers while retaining the native order.
+        if states:
+            for names in group_interleaved_mamba_layers(specs, states):
+                for start in range(0, len(names), 6):
+                    chunk = {name: layers[name] for name in names[start : start + 6]}
+                    result.extend(
+                        KVCacheGroup.from_layers(bucket) for bucket in kv_cache_planning._bucket_layers(chunk)
+                    )
+        return result
+
+
 def get_hisparse_layout(specs: Collection[KVCacheSpec]) -> HiSparseLayout:
+    if any(is_pooled_hisparse_indexer(spec) for spec in specs):
+        return PooledSFAHiSparseLayout()
     if HybridSFAHiSparseLayout.matches(specs):
         return HybridSFAHiSparseLayout()
     return HiSparseLayout()
@@ -279,7 +336,10 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     if getattr(attention_config, "hisparse_config", None) is None:
         return None
     layer_specs = {name: layer.spec for name, layer in layers.items()}
-    partition = get_hisparse_layout(layer_specs.values()).partition_layers(vllm_config, layers, layer_specs)
+    layout = get_hisparse_layout(layer_specs.values())
+    if isinstance(layout, PooledSFAHiSparseLayout):
+        return layout.make_groups(vllm_config, layers, layer_specs)
+    partition = layout.partition_layers(vllm_config, layers, layer_specs)
     if partition is None:
         return None
     sparse_layer_entries, recurrent_buckets = partition

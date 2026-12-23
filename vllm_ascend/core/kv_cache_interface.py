@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -61,6 +62,15 @@ def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
     """Return the MLA compression ratio across vLLM cache-spec APIs."""
     return kv_cache_spec.tokens_per_state
+
+
+def is_pooled_hisparse_indexer(spec: KVCacheSpec) -> bool:
+    """Identify the device-only compressed key cache by its declared geometry."""
+    return (
+        isinstance(spec, AscendMLAAttentionSpec)
+        and spec.cache_role is SparseCacheRole.INDEXER
+        and get_kv_cache_compression_ratio(spec) > 1
+    )
 
 
 def is_circular_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:

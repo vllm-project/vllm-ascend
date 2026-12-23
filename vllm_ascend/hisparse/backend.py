@@ -241,13 +241,17 @@ class AscendHiSparseBackend(HiSparseBackend):
         attention_lengths = None
         is_c8 = runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn)
         if is_c8:
-            from vllm_ascend.hisparse.c8 import c8_storage_view
+            from vllm_ascend.hisparse.c8 import C8_NOPE_ROW_BYTES, c8_storage_view
 
             # The resolver consumes virtual page rows. Attention consumes dense
             # addresses relative to its own layer view, including any HMA gaps.
             # Qualify the bound geometry once, without adding replay-time work.
             view, block, attention_block_stride, _ = c8_storage_view(runtime.hot.cache)
-            attention_view, _, _, _ = c8_storage_view(runtime.hot.attention_cache)
+            # NoPE Decode flattens only this layer's strided span, excluding
+            # the other layers in the last shared block.
+            attention_view = view
+            if view.shape[-1] != C8_NOPE_ROW_BYTES:
+                attention_view, _, _, _ = c8_storage_view(runtime.hot.attention_cache)
             attention_capacity = view.shape[0]
             if block != runtime.hot.block_size or attention_capacity > attention_view.shape[0]:
                 raise ValueError("HiSparse C8 resolver and Attention views have incompatible geometry")

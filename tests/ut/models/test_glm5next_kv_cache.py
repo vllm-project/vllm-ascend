@@ -655,6 +655,7 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
     tail._max_num_metadata_reqs = global_reqs
     tail._lookahead = False
     tail._tail_inputs = {}
+    tail._hisparse_tail_layer = None
     tail_metadata = tail.build(0, common)
     tail_common = keypool_kernels.build_tail_inputs.call_args.args[0]
     assert tail_common.num_reqs == global_reqs
@@ -879,8 +880,9 @@ def test_metadata_delegates_to_kernel_and_keeps_capture_storage(input_tokens, un
         (8, 9, True, 8),  # A longer prefill still needs its full window.
     ],
 )
+@pytest.mark.parametrize("hisparse", [False, True])
 def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
-    width, ring_capacity, adaptive, expected_width, keypool_kernels
+    hisparse, width, ring_capacity, adaptive, expected_width, keypool_kernels
 ):
     config, common = _config(), _common()
     config.speculative_config = SimpleNamespace(
@@ -898,7 +900,21 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
         compress_ratio=4,
         page_size_padded=81920,
     )
-    builder = AscendIndexerKPoolTailMetadataBuilder(spec, ["layer.indexer.tail_cache"], config, torch.device("cpu"))
+    layer_name = "layer.indexer.tail_cache"
+    expected_page_rows = 80
+    if hisparse:
+        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
+
+        specs = align_hisparse_indexer_specs({layer_name: spec})
+        assert specs[layer_name].get_block_stride_alignment() == 1024
+        assert specs[layer_name].page_size_bytes == spec.page_size_bytes
+        expected_page_rows = 561
+        tail = torch.empty_strided((2, ring_capacity, 256), (expected_page_rows * 256, 256, 1), dtype=torch.float32)
+        config.attention_config = SimpleNamespace(hisparse_config=object())
+        config.compilation_config = SimpleNamespace(
+            static_forward_context={layer_name: SimpleNamespace(kv_cache=(tail,))}
+        )
+    builder = AscendIndexerKPoolTailMetadataBuilder(spec, [layer_name], config, torch.device("cpu"))
     if adaptive:
         for backend in (_builder(config), builder):
             assert backend.get_varlen_cudagraph_max_query_len(config, backend.kv_cache_spec) == (
@@ -912,7 +928,7 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
     first = builder.build(0, common)
     args = keypool_kernels.build_tail_inputs.call_args.args
     assert args[0] is common
-    assert args[1:5] == (4, ring_capacity, 80, expected_width)
+    assert args[1:5] == (4, ring_capacity, expected_page_rows, expected_width)
     assert first.block_size == ring_capacity
     assert first.cann_inputs is keypool_kernels.build_tail_inputs.return_value
     assert first.slot_mapping.data_ptr() == common.slot_mapping.data_ptr()

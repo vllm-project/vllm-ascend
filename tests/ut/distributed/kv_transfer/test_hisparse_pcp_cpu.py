@@ -476,11 +476,13 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     import vllm_ascend.attention.sfa_hisparse as module
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.hisparse import cache_ops
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
     impl = module.AscendHiSparseImpl.__new__(module.AscendHiSparseImpl)
     impl.use_pcp = True
     impl.is_pcp_decode_sharded = not prefill
     impl.c8_cache_dtype = dtype
+    impl.sfa_qsfa_packed_kv_head_dim = C8_ROW_BYTES
     impl._kv_staging_capacity = 256
     impl.index_group = NS(logical_topk_indices=torch.empty(1))
     impl.hisparse_cache = handle()
@@ -513,7 +515,7 @@ def test_pcp_prolog_gathers_local_scratch_before_resident_write(monkeypatch, cap
     impl.hisparse_cache.view.cache = torch.zeros(num_write_rows, 656, dtype=torch.uint8)
 
     def fused(self, hidden, caches, cos, sin, mapping, **kwargs):
-        assert caches[0].shape == (2, 128, 1, module.C8_ROW_BYTES)
+        assert caches[0].shape == (2, 128, 1, C8_ROW_BYTES)
         assert caches[0].dtype == dtype
         assert mapping.tolist() == [0, 1, 2]
         assert torch.count_nonzero(impl.hisparse_cache.view.cache) == 0
@@ -586,6 +588,7 @@ def _make_prefill_case(
     impl.enable_sparse_sfa_c8 = c8
     impl.ascend_hisparse_cache_handle = None
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.index_group_index = 8, 4, 0
+    impl.sfa_qsfa_packed_kv_head_dim = row_width
 
     backing = torch.zeros(offset_rows + pages * stride_rows, row_width, dtype=dtype)
     cache_view = torch.as_strided(

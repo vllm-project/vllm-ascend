@@ -7,7 +7,7 @@ from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
@@ -99,7 +99,11 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
-        del vllm_config
+        # Core needs the byte width of a pooled K and its scale to size the
+        # shared slab. The two components are bound as separate page views.
+        pooled = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        if pooled and self.dtype != torch.float8_e4m3fn:
+            raise ValueError("Pooled HiSparse requires an FP8 indexer.")
         return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
@@ -111,6 +115,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
             tokens_per_state=self.compress_ratio,
+            cache_role=SparseCacheRole.INDEXER if pooled else None,
+            state_content_bytes=self.head_dim + torch.float32.itemsize if pooled else None,
+            block_stride_alignment=torch.float32.itemsize if pooled else None,
         )
 
     def get_attn_backend(self):

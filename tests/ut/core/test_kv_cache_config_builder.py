@@ -213,6 +213,64 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     assert all(not group.host_resident for group in states)
 
 
+def test_pooled_hisparse_keeps_native_page_and_shared_stride(monkeypatch):
+    from vllm_ascend import hisparse
+    from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+    from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+    from vllm_ascend.models.glm5next import kv_cache
+
+    config = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
+    config.cache_config.cache_dtype = config.attention_config.indexer_kv_dtype = "fp8"
+    config.cache_config.mamba_page_size_padded = 1152 * 528
+    config.cache_config.block_size = 128
+    config.model_config.hf_text_config = SimpleNamespace(index_kpool=4, qk_rope_head_dim=0, index_topk=2048)
+    config.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1, data_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+    )
+    config.compilation_config = SimpleNamespace(static_forward_context={})
+    monkeypatch.setattr(kv_cache, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(
+        hisparse,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED),
+    )
+    index = kv_cache.Glm5NextIndexerCache(
+        head_dim=128,
+        dtype=torch.float8_e4m3fn,
+        cache_role="indexer",
+        cache_config=config.cache_config,
+        prefix="idx",
+        compress_ratio=4,
+    ).get_kv_cache_spec(config)
+    main = replace(
+        sparse_attention_specs()["main"], head_size=528, state_content_bytes=528, block_stride_alignment=128 * 528
+    )
+    state = MambaSpec(block_size=128, shapes=((8, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
+    layers = {f"model.layers.{i}.state": state for i in range(28) if i % 4 != 3}
+    layers.update({"model.layers.7.attn": main, "model.layers.7.idx": index})
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, builder_inputs(layers))
+    host, indexer, device, hot, *states = groups
+    assert host.host_resident and not indexer.host_resident
+    assert [len(g.layer_names) for g in states] == [6, 1] * 3
+    spec = indexer.kv_cache_specs["model.layers.7.idx"]
+    assert (indexer.block_size, spec.num_states, spec.page_size_bytes) == (1152, 288, 38016)
+    # Address a block above 4 GiB without allocating a real slab.
+    stride = 3446784
+    page = (1 << 32) // stride + 1
+    raw = torch.empty((page + 1) * stride, dtype=torch.uint8, device="meta")
+    views = {
+        "model.layers.7.idx": raw.as_strided((page + 1, 1, 288, 132), (stride, 38016, 132, 1), 128).view(spec.dtype)
+    }
+    prepare_hisparse_cache_views(SimpleNamespace(kv_cache_groups=[indexer], kv_cache_tensors=[]), views, {})
+    keys, scales = views["model.layers.7.idx"]
+    assert keys[page].storage_offset() == page * stride + 128
+    assert scales[page].storage_offset() * 4 == page * stride + 128 + 288 * 128
+    config.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="Pooled HiSparse"):
+        builder.get_kv_cache_groups(config, builder_inputs(layers))
+
+
 def test_hybrid_hisparse_keeps_different_physical_page_sizes_separate():
     @dataclass(frozen=True, kw_only=True)
     class PaddedState(MambaSpec):
