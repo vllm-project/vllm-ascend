@@ -1292,11 +1292,12 @@ def test_copy_rows_patch_dispatches_batch_copy_only_for_npu(monkeypatch):
         "copy_rows",
         lambda dst, dst_rows, src, src_rows: fallback_calls.append((dst_rows, src_rows)),
     )
-    monkeypatch.setattr(
-        patch_eplb,
-        "copy_rows_swap_blocks",
-        lambda dst, dst_rows, src, src_rows: batch_calls.append(dst_rows) or True,
-    )
+
+    def _fake_batch_copy(dst, dst_rows, src, src_rows):
+        batch_calls.append(dst_rows)
+        return True
+
+    monkeypatch.setattr(patch_eplb, "copy_rows_swap_blocks", _fake_batch_copy)
     patch_eplb._patch_copy_rows()
     patched = rebalance_execute.copy_rows
 

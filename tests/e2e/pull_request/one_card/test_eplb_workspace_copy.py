@@ -6,7 +6,7 @@
 import pytest
 import torch
 import torch_npu  # noqa: F401
-import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers swap_blocks_batch)
+import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401  (registers swap_blocks_batch)
 
 from vllm_ascend.distributed.eplb.workspace_copy import copy_rows_swap_blocks
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
