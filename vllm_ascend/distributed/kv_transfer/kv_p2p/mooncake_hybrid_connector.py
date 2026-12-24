@@ -87,6 +87,16 @@ DONE_RECVING_MSG = b"done_recving_msg"
 MAX_REQUESTS_PER_PEER_HANDLER = 5
 
 
+def _rank_port_offset(pp_rank: int, pcp_rank: int, tp_rank: int, tp_size: int, pcp_size: int) -> int:
+    """Offset of a rank's handshake port from the engine's side-channel port.
+
+    A rank binds ``side_channel_port + offset``, peers look the port up by the
+    same offset and the scheduler publishes it, so every site must derive the
+    offset from this one helper instead of copying the expression.
+    """
+    return (pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
+
+
 class RemotePortInfo(TypedDict):
     num: int
     host: str
@@ -102,6 +112,7 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     ssm_sizes: tuple[int, int]
     block_strides: list[int]
     local_ip: str = ""
+    handshake_port: int = 0
 
 
 @dataclass(frozen=True)
@@ -341,6 +352,11 @@ class KVCacheSendingThread(threading.Thread):
         self.local_engine_id = local_engine_id
         self.side_channel_host = side_channel_host
         self.side_channel_port = side_channel_port
+        # The port this rank listens on. The listener and the DONE callback
+        # must agree on it, so both read this single value.
+        self.handshake_port = side_channel_port + _rank_port_offset(
+            self.pp_rank, self.pcp_rank, self.tp_rank, self.tp_size, self.pcp_size
+        )
         self.metadata = metadata
         self.ready_event = ready_event
         self.kv_caches = kv_caches
@@ -370,9 +386,7 @@ class KVCacheSendingThread(threading.Thread):
             # to have a unique port. This hack to keeps us moving. We will
             # switch when moving to etcd or where we have a single ZMQ socket in
             # the scheduler.
-            device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
-            handshake_port = self.side_channel_port + device_index
-            path = make_zmq_path("tcp", self.side_channel_host, handshake_port)
+            path = make_zmq_path("tcp", self.side_channel_host, self.handshake_port)
             logger.info(
                 "KVCacheSendingThread started listening on path: %s. Thread: tp_rank=%d, pp_rank=%d",
                 path,
@@ -441,9 +455,9 @@ class KVCacheSendingThread(threading.Thread):
                             if request_id not in self.port_send_num:
                                 self.port_send_num[request_id] = 0
                             self.port_send_num[request_id] += 1
-                            device_index = self.pp_rank * self.tp_size + self.tp_rank
-                            handshake_port = self.side_channel_port + device_index
-                            if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                            # The peer keys its count by the sender's own
+                            # handshake port, the one bound in run().
+                            if self.port_send_num[request_id] >= remote_port_send_num[self.handshake_port]["num"]:
                                 self.task_tracker.update_done_task_count(request_id)
                                 del self.port_send_num[request_id]
                         else:
@@ -1682,24 +1696,34 @@ class MooncakeConnectorScheduler:
         )
 
     def _port_offset_from_handshake_metadata(self, rank_metadata: KVConnectorHandshakeMetadata, metadata_key) -> int:
+        """Resolve a worker's handshake port offset from the engine's side-channel port.
+
+        The worker publishes its own ``handshake_port``, which is authoritative.
+        Peers subtract the engine's side-channel port from a handshake port to
+        find it in the mapping (see ``_get_remote_host_info_by_port``), so the
+        offset is relative to that port. The rank-tuple fallback only applies to
+        metadata published without ``handshake_port``; the scheduler receives
+        that metadata from its own engine's workers, so the local layout is the
+        layout those workers used to bind their ports.
+        """
         handshake_port = getattr(rank_metadata, "handshake_port", 0)
         if handshake_port > 0:
-            return handshake_port - self.vllm_config.kv_transfer_config.kv_port
+            return handshake_port - self.side_channel_port
         if isinstance(metadata_key, int):
             return metadata_key
         if len(metadata_key) == 2:
             pp_rank, tp_rank = metadata_key
-            return pp_rank * self.tp_size + tp_rank
+            return _rank_port_offset(pp_rank, 0, tp_rank, self.tp_size, 1)
         pp_rank, pcp_rank, tp_rank = metadata_key
-        return (pp_rank * 1 + pcp_rank) * self.tp_size + tp_rank
+        return _rank_port_offset(pp_rank, pcp_rank, tp_rank, self.tp_size, self.pcp_size)
 
     def set_xfer_handshake_metadata_from_workers(
         self,
         metadata,
     ) -> None:
-        """Store worker metadata keyed by handshake port offset
-        ((pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank), matching how
-        the recv thread resolves peers in _get_remote_host_info_by_port."""
+        """Store worker metadata keyed by handshake port offset, as resolved by
+        _port_offset_from_handshake_metadata, matching how the recv thread
+        resolves peers in _get_remote_host_info_by_port."""
         for metadata_key, rank_metadata in metadata.items():
             offset = self._port_offset_from_handshake_metadata(rank_metadata, metadata_key)
             self.multi_nodes_meta_mapping[str(offset)] = {
@@ -1805,8 +1829,9 @@ class MooncakeConnectorWorker:
             * vllm_config.parallel_config.pipeline_parallel_size
             * vllm_config.parallel_config.prefill_context_parallel_size
         )
-        device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
-        self.handshake_port = self.side_channel_port + device_index
+        self.handshake_port = self.side_channel_port + _rank_port_offset(
+            self.pp_rank, self.pcp_rank, self.tp_rank, self.tp_size, self.pcp_size
+        )
         self.sockets: dict = {}
         inject_qos(vllm_config.kv_transfer_config.kv_connector_extra_config)
         self.engine = global_te.get_transfer_engine(self.side_channel_host, device_name=None)
@@ -1955,6 +1980,7 @@ class MooncakeConnectorWorker:
             block_strides=self.block_stride_per_addr,
             ssm_sizes=self._mamba_ssm_size,
             local_ip=get_ip(),
+            handshake_port=self.handshake_port,
         )
         self.xfer_handshake_metadata = metadata
 
