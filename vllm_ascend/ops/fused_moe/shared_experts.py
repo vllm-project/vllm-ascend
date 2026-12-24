@@ -38,6 +38,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
+from vllm_ascend.ops import cannbot_dsl as cbd
 from vllm_ascend.ops.activation import AscendSiluAndMul
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
@@ -1114,16 +1115,27 @@ class AscendSharedExperts:
                 milestones,
                 mode,
             )
-            gate_up_input = self._prepare_gate_up_input(hidden_states)
+            gate_up_input = self._prepare_gate_up_input(hidden_states, prepared_input)
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
             local_dp_metadata=local_dp_metadata,
         )
 
-    def _prepare_gate_up_input(self, hidden_states: torch.Tensor) -> LinearInput:
+    def _prepare_gate_up_input(
+        self, hidden_states: torch.Tensor, prepared_input: PreparedSharedExpertInput | None = None
+    ) -> LinearInput:
         """Prepare the selected Gate-Up path without running its matmul."""
         path = self._select_mlp_path()
+        if (
+            prepared_input is not None
+            and prepared_input.shared_mx is not None
+            and hidden_states is prepared_input.hidden_states
+            and not has_lora(self.lora_context)
+            and path in (SharedExpertMLPPath.A8_MXFP_FUSED, SharedExpertMLPPath.W8A8_MXFP_LINEAR)
+            and cbd.accepts_mx(self.layer.gate_up_proj)
+        ):
+            return prepared_input.shared_mx
         if path is SharedExpertMLPPath.A8_INT_FUSED:
             return torch_npu.npu_dynamic_quant(hidden_states)
         if path is SharedExpertMLPPath.A8_MXFP_FUSED:
@@ -1372,6 +1384,10 @@ class AscendSharedExperts:
 
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
         """Try fused SwiGLU/MX quant, otherwise use the scheme's preparation."""
+        if getattr(self.layer.act_fn, "swiglu_limit", None) is not None:
+            packed = cbd.down_input(gate_up, self.layer.act_fn, self.layer.down_proj)
+            if packed is not None:
+                return PreparedLinearInput(*packed, gate_up.dtype)
         if self._can_fuse_w8a8_mxfp_activation(gate_up):
             block_mx = self._block_fp8_down_mx_scheme()
             if block_mx is not None:
@@ -1561,7 +1577,7 @@ class AscendSharedExperts:
                     milestones,
                     mode,
                 )
-                gate_up_input = self._prepare_gate_up_input(hidden_states)
+                gate_up_input = self._prepare_gate_up_input(hidden_states, prepared_input)
             prepared_execution = PreparedSharedExpertExecution(
                 hidden_states=hidden_states,
                 gate_up_input=gate_up_input,

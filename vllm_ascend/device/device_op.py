@@ -1755,6 +1755,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         swiglu_alpha: float,
         swiglu_beta: float,
     ) -> torch.Tensor:
+        from vllm_ascend.ops.cannbot_dsl import clipped_swiglu_bf16
+
+        fused = clipped_swiglu_bf16(hidden_states, swiglu_limit, swiglu_alpha, swiglu_beta)
+        if fused is not None:
+            return fused
         hidden_size = hidden_states.shape[-1] // 2
         gate = hidden_states[..., :hidden_size].clamp(max=swiglu_limit)
         up = hidden_states[..., hidden_size:].clamp(

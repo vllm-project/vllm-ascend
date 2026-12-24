@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Exercise production wrapper, handoff and cache logic without importing CANN."""
+
+import ast
+import importlib.util
+import re
+import sys
+from collections.abc import Callable
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2] / "vllm_ascend"
+CBD = ROOT / "ops/cannbot_dsl"
+
+
+class Tensor:
+    def __init__(self, shape, dtype="bf16", device="npu", contiguous=True):
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = dtype
+        self.device = NS(type=device)
+        self.contiguous = contiguous
+
+    def is_contiguous(self):
+        return self.contiguous
+
+    def __getitem__(self, rows):
+        return Tensor((rows.stop, *self.shape[1:]), self.dtype)
+
+    def new_empty(self, shape, dtype=None):
+        return Tensor(shape, dtype or self.dtype)
+
+
+def module(monkeypatch, name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    obj = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, obj)
+    spec.loader.exec_module(obj)
+    return obj
+
+
+@pytest.fixture
+def cbd(monkeypatch, tmp_path):
+    envs = module(monkeypatch, "_test_envs", ROOT / "envs.py")
+    monkeypatch.setenv("VLLM_ASCEND_CBD_CACHE_DIR", str(tmp_path))
+    for flag in ("ALLOW_LAZY_COMPILE", "CLIPPED_SWIGLU", "RMSNORM_MXQUANT"):
+        monkeypatch.delenv("VLLM_ASCEND_CBD_" + flag, raising=False)
+    torch = NS(
+        Tensor=Tensor,
+        bfloat16="bf16",
+        float8_e4m3fn="fp8",
+        uint8="byte",
+        compiler=NS(is_compiling=lambda: False),
+        npu=NS(is_current_stream_capturing=lambda: False),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", NS(envs=envs))
+    hardware = NS(
+        HardwareCapability=NS(DYNAMIC_MX_QUANT_FUSION=1),
+        get_current_hardware_profile=lambda: NS(supports=lambda flag: flag == 1),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.hardware_profile", hardware)
+    obj = module(monkeypatch, "_test_cbd", CBD / "__init__.py")
+    # The relative import populated sys.modules outside monkeypatch.
+    sys.modules.pop("_test_cbd.loader")
+    return obj
+
+
+def test_missing_disabled_and_recapture(cbd, monkeypatch):
+    x = Tensor((16, 4608))
+
+    def activate():
+        return cbd.clipped_swiglu_bf16(x, 7, 1, 0)
+
+    assert activate() is None
+    path = cbd.loader.artifact_path("clipped_swiglu_bf16", 2304)
+    path.write_bytes(b"binary")
+    load = Mock(return_value=Mock())
+    monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))
+    cbd.clear_cbd_cache()
+    assert activate() is None
+    load.assert_not_called()
+    cbd.loader._meta(path).write_text("{}")
+    cbd.clear_cbd_cache()
+    y = activate()
+    assert y.shape == (16, 2304) and y.dtype == "bf16"
+    load.return_value.assert_called_once_with(x, 7.0, 1.0, 0.0, y)
+    monkeypatch.setenv("VLLM_ASCEND_CBD_CLIPPED_SWIGLU", "0")
+    assert activate() is None
+    monkeypatch.setenv("VLLM_ASCEND_CBD_CLIPPED_SWIGLU", "1")
+    assert activate() is not None
+    load.assert_called_once_with(str(path))
+    cbd.clear_cbd_cache()
+    assert activate() is not None
+    assert load.call_count == 2 and path.read_bytes() == b"binary"
+
+
+@pytest.mark.parametrize(
+    "x",
+    [
+        Tensor((0, 4608)),
+        Tensor((1, 4608), "fp16"),
+        Tensor((1, 4608), device="cpu"),
+        Tensor((3, 4608), contiguous=False),
+        Tensor((2, 2, 4608)),
+        Tensor((16, 4096)),
+    ],
+)
+def test_stock_only(cbd, x):
+    cbd.lookup = Mock()
+    assert cbd.clipped_swiglu_mxquant(x, 7, 1, 0) is None
+    cbd.lookup.assert_not_called()
+
+
+def test_capture_cannot_lazy_compile(cbd, monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE", "1")
+    cbd.torch.npu.is_current_stream_capturing = lambda: True
+    cbd.loader.build = Mock()
+    assert cbd.lookup("rmsnorm_mxquant", 5120) is None
+    cbd.loader.build.assert_not_called()
+
+
+def test_artifact_identity(cbd, monkeypatch, tmp_path):
+    loader = cbd.loader
+    paths = {loader.artifact_path(op, h) for op, widths in loader.OPS.items() for h in widths}
+    assert len(paths) == 6
+    assert all(re.search(r"_[a-f0-9]{8}\.so$", path.name) for path in paths)
+    monkeypatch.setattr(loader, "__file__", str(tmp_path / "loader.py"))
+    for name in ("simd.py", "rmsnorm_mxquant.py"):
+        (tmp_path / name).write_bytes((CBD / name).read_bytes())
+    cbd.clear_cbd_cache()
+    original = loader.artifact_path("rmsnorm_mxquant", 1280)
+    assert original in paths
+    (tmp_path / "simd.py").write_text("changed")
+    cbd.clear_cbd_cache()
+    assert loader.artifact_path("rmsnorm_mxquant", 1280) not in paths
+
+
+def test_publish_after_validation_only(cbd, monkeypatch):
+    loader = cbd.loader
+    path = loader.artifact_path("rmsnorm_mxquant", 5120)
+    monkeypatch.setitem(sys.modules, "fcntl", NS(flock=Mock(), LOCK_EX=2))
+    monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=lambda p: Path(p).read_bytes()))
+
+    def save(p):
+        assert Path(p) != path
+        Path(p).write_bytes(b"candidate")
+        loader._meta(p).write_text("{}")
+
+    compiler = Mock(return_value=NS(save=save))
+    monkeypatch.setitem(sys.modules, "_test_cbd.rmsnorm_mxquant", NS(compile_op=compiler))
+    with pytest.raises(AssertionError):
+        loader.build("rmsnorm_mxquant", 5120, Mock(side_effect=AssertionError("mismatch")))
+    assert not path.exists() and not loader._meta(path).exists()
+    assert loader.build("rmsnorm_mxquant", 5120, Mock()) == b"candidate"
+    assert loader._ready(path)
+    compiler.reset_mock()
+    assert loader.build("rmsnorm_mxquant", 5120, Mock()) == b"candidate"
+    compiler.assert_not_called()
+    loader._meta(path).unlink()
+    with pytest.raises(FileExistsError):
+        loader.build("rmsnorm_mxquant", 5120, Mock())
+    assert path.read_bytes() == b"candidate"
+
+
+def linear():
+    return NS(quant_method=NS(quant_method=NS(accepts_cbd_mx=True)))
+
+
+@pytest.mark.parametrize("width", [5120, 1280, 1536, 512])
+def test_norm_pair_and_fallback(cbd, monkeypatch, width):
+    x = Tensor((7, width))
+    norm = Mock(weight=Tensor((width,)), variance_epsilon=1e-6, bias_loaded=False)
+    a, b = linear(), linear()
+    fn = Mock()
+    cbd.lookup = Mock(return_value=fn)
+    y, (q, scale) = cbd.norm_input(norm, x, a, b)
+    fn.assert_called_once_with(x, norm.weight, 1e-6, y, q, scale)
+    assert y.shape == q.shape == x.shape and scale.shape == (7, width // 64, 2)
+    assert (y.dtype, q.dtype, scale.dtype) == ("bf16", "fp8", "byte")
+    norm.assert_not_called()
+    for invalid in (NS(tp_size=2), NS(mxfp8_tp_padding=(0, 16)), NS(quant_method=None)):
+        b = linear()
+        vars(b).update(vars(invalid))
+        assert cbd.norm_input(norm, x, a, b) == (norm.return_value, None)
+    monkeypatch.setenv("VLLM_ASCEND_CBD_RMSNORM_MXQUANT", "0")
+    assert cbd.norm_input(norm, x, a) == (norm.return_value, None)
+    assert fn.call_count == 1
+
+
+def method(path, cls, name, **bindings):
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    (owner,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == cls]
+    (fn,) = [node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == name]
+    fn.decorator_list = []
+    exec(compile(ast.Module([fn], []), path, "exec"), bindings)
+    return bindings[name]
+
+
+def test_clipped_down_linear_consumes_pair(cbd):
+    x = Tensor((43, 4608))
+    act = Mock(swiglu_limit=10.0, alpha=1.0, beta=0.0)
+    down = Mock(return_value=("result", None))
+    down.quant_method = linear().quant_method
+    down.tp_size = 1
+    down.mxfp8_tp_padding = (0, 0)
+    del down.lora_a_stacked
+    mlp = NS(gate_up_proj=lambda _: (x, None), act_fn=act, down_proj=down)
+    fn = Mock()
+    cbd.lookup = Mock(return_value=fn)
+    forward = method("models/deepseek_v41/model.py", "DeepseekV41MLP", "forward", cbd=cbd)
+    assert forward(mlp, None) == "result"
+    q, scale = down.call_args.args[0]
+    fn.assert_called_once_with(x, 10.0, 1.0, 0.0, q, scale)
+    assert q.shape == (43, 2304) and scale.shape == (43, 36, 2)
+    act.assert_not_called()
+    down.quant_method.quant_method.accepts_cbd_mx = False
+    forward(mlp, None)
+    act.assert_called_once_with(x)
+    down.assert_called_with(act.return_value)
+
+
+@pytest.mark.parametrize("recipe", ["A8_MXFP_FUSED", "W8A8_MXFP_LINEAR"])
+def test_shared_pair_only_for_unchanged_rows(cbd, recipe):
+    paths = NS(A8_MXFP_FUSED="A8_MXFP_FUSED", W8A8_MXFP_LINEAR="W8A8_MXFP_LINEAR", A8_INT_FUSED="int")
+    prepare = method(
+        "ops/fused_moe/shared_experts.py",
+        "AscendSharedExperts",
+        "_prepare_gate_up_input",
+        cbd=cbd,
+        SharedExpertMLPPath=paths,
+        has_lora=lambda _: False,
+        torch=cbd.torch,
+        torch_npu=NS(npu_dynamic_mx_quant=lambda *a, **kw: "stock"),
+        PreparedSharedExpertInput=object,
+        LinearInput=object,
+    )
+    worker = NS(
+        _select_mlp_path=lambda: recipe,
+        layer=NS(gate_up_proj=linear()),
+        lora_context=None,
+        _prepare_linear_input_for_overlap=lambda *args: "stock",
+    )
+    x = Tensor((16, 5120))
+    prepared = NS(shared_mx=(object(), object()), hidden_states=x)
+    assert prepare(worker, x, prepared) is prepared.shared_mx
+    assert prepare(worker, Tensor(x.shape), prepared) == "stock"
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("fused_index", [False, True])
+def test_attention_prefix_and_q_norm(cbd, overlap, fused_index):
+    """Both paths must slice q/scale together and preserve BF16 for an unfused indexer."""
+    cv = NS(cv_wq_a=Mock(), cv_wkv=Mock(), cv_wq_b=Mock())
+    for projection in vars(cv).values():
+        projection._has_communication = False
+        projection._is_mxfp8_dynamic = True
+    attn = NS(
+        dsa_attn=NS(dsa_attn=NS(impl=cv)),
+        rotary_emb=NS(layername="test"),
+        indexer=NS(fused_prologue_qw=object() if fused_index else None),
+        wq_a=Mock(bias=None),
+        wkv=Mock(bias=None),
+        wq_b=Mock(bias=None),
+        kv_norm=Mock(),
+        q_norm=Mock(),
+        head_dim=512,
+    )
+    worker = Mock(multistream_dsv4_dsa_overlap=overlap, role=NS(is_index_source=True))
+    worker._write_swa_cache_on_main_stream.return_value = True
+    qr = Tensor((7, 1280))
+    pair = (Tensor(qr.shape, "fp8"), Tensor((7, 20, 2), "byte"))
+    cbd.norm_input = Mock(return_value=(qr, pair))
+    main, aux = Mock(), Mock()
+    cbd.torch.npu.current_stream = lambda: main
+
+    def load(name):
+        return method(
+            "attention/dsa_v41.py",
+            "AscendDSAV41Impl",
+            name,
+            torch=cbd.torch,
+            cbd=cbd,
+            Callable=Callable,
+            dsv4_dsa_overlap_stream=lambda: aux,
+            npu_stream_switch=lambda _: nullcontext(),
+        )
+
+    worker._multistream_qkv = load("_multistream_qkv").__get__(worker)
+    metadata = NS(swa=NS(num_actual_tokens=7), rope=lambda *_: (None, None))
+    full = (Tensor((16, 5120), "fp8"), Tensor((16, 80, 2), "byte"))
+    load("_preprocess")(worker, attn, Tensor((16, 5120)), metadata, metadata, packed_input=full)
+    if overlap:
+        used = cv.cv_wq_a.matmul.call_args.args
+        cv.cv_wkv.matmul.assert_called_once_with(*used, bias=None)
+        main.wait_stream.assert_called_once_with(aux)
+    else:
+        used = attn.wq_a.call_args.args[0]
+        assert worker._project_kv.call_args.args[1] is used
+    assert [t.shape for t in used] == [(7, 5120), (7, 80, 2)]
+    for projection in vars(cv).values():
+        projection.quantize.assert_not_called()
+    if overlap or fused_index:
+        cv.cv_wq_b.matmul.assert_called_once_with(*pair, bias=None)
+    else:
+        attn.wq_b.assert_called_once_with(pair)
+    assert worker._prepare_indexer_inputs.call_args.args[2] == (pair if fused_index else qr)
+
+
+@pytest.mark.parametrize("group,alg,expected", [(32, 0, True), (32, 1, False), (64, 0, False)])
+def test_ds_scheme_eligibility(cbd, group, alg, expected):
+    accepts = method("quantization/methods/w8a8/w8a8_mxfp8.py", "AscendW8A8MXFP8DynamicLinearMethod", "accepts_cbd_mx")
+    scheme = NS(quant_method="fp8", group_size=group, dynamic_mx_quant_scale_alg=alg)
+    scheme.accepts_cbd_mx = accepts(scheme)
+    assert cbd.accepts_mx(NS(quant_method=scheme)) is expected
+    assert cbd.accepts_mx(NS(quant_method=NS(quant_method=scheme))) is expected

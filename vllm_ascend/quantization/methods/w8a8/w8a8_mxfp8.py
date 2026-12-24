@@ -153,6 +153,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             scale_alg=self.dynamic_mx_quant_scale_alg,
         )
 
+    @property
+    def accepts_cbd_mx(self) -> bool:
+        """Accept unpadded group-32 E4M3 activations with MAX_EXPONENT scales."""
+        return self.group_size == 32 and self.dynamic_mx_quant_scale_alg == 0
+
     def prepare_input_for_overlap(
         self,
         layer: torch.nn.Module,

@@ -81,6 +81,7 @@ from vllm_ascend.ascend_config import (
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
+    AscendDSAV41Impl,
     DeepseekV41CacheLayer,
     dsa_v41_forward,
     dsa_v41_write_kv,
@@ -98,6 +99,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
+from vllm_ascend.ops import cannbot_dsl as cbd
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
@@ -245,8 +247,8 @@ class DeepseekV41MLP(nn.Module):
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        packed = cbd.down_input(gate_up, self.act_fn, self.down_proj)
+        x, _ = self.down_proj(self.act_fn(gate_up) if packed is None else packed)
         return x
 
 
@@ -424,6 +426,7 @@ class DeepseekV41MoE(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
+        shared_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -440,6 +443,7 @@ class DeepseekV41MoE(nn.Module):
             hidden_states=hidden_states,
             router_logits=router_logits,
             input_ids=input_ids,
+            **({"shared_mx": shared_mx} if shared_mx is not None else {}),
         )
 
         fused_moe_out_is_tuple = isinstance(fused_moe_out, tuple)
@@ -1316,6 +1320,7 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
         norm = self.post_attention_layernorm
+        shared_mx = None
         if self._supports_deepgemm_mega_mhc(x, residual, norm):
             args = self._mega_mhc_args(
                 x,
@@ -1345,13 +1350,44 @@ class DeepseekV41DecoderLayer(nn.Module):
             x, post, comb, pre = self.hc_pre(
                 residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
             )
-            x = norm(x)
-        x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
+            # Keep the router input in BF16. Only local, standalone shared
+            # experts can reuse this exact token order and scale layout.
+            shared = getattr(self.mlp, "shared_experts", None)
+            if (
+                shared is not None
+                and not self.use_sequence_parallel
+                and not self.use_pcp
+                and self.mlp.tp_size == 1
+                and not self.mlp.is_sequence_parallel
+                and getattr(self.mlp.experts, "ascend_shared_experts", None) is not None
+                and not self.mlp.experts._megamoe_shared_expert_fused
+            ):
+                x, shared_mx = cbd.norm_input(norm, x, shared.gate_up_proj)
+            else:
+                x = norm(x)
+        x = self.mlp(
+            x,
+            input_ids=input_ids,
+            already_sequence_parallel=self.use_sequence_parallel,
+            **({"shared_mx": shared_mx} if shared_mx is not None else {}),
+        )
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
-    def _prepare_attention_input(self, hidden_states, pre_mix):
+    def _prepare_attention_input(self, hidden_states, pre_mix, *, for_decode=False):
         x, post, comb, pre = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix)
-        return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
+        attn = self.self_attn
+        packed = None
+        if (
+            for_decode
+            and not self.use_sequence_parallel
+            and not self.use_pcp
+            and type(attn.v41_impl) is AscendDSAV41Impl
+            and attn.v41_impl.can_share_mx(attn)
+        ):
+            x, packed = cbd.norm_input(self.input_layernorm, x, attn.wq_a, attn.wkv)
+        else:
+            x = self.input_layernorm(x)
+        return x, MHCMixes(pre=pre, post=post, comb=comb), packed
 
     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
         norm = self.input_layernorm
@@ -1394,7 +1430,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         """Project the attention input and write this layer's cache only."""
         assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
         del positions, input_ids
-        x, _ = self._prepare_attention_input(hidden_states, pre_mix)
+        x, _, _ = self._prepare_attention_input(hidden_states, pre_mix)
         self.self_attn.write_kv(x)
 
     def forward(
@@ -1410,7 +1446,7 @@ class DeepseekV41DecoderLayer(nn.Module):
     ):
         packed_qkv = None
         if mhc_state is None or mhc_state.attention_inputs is None:
-            x, attn_mixes = self._prepare_attention_input(hidden_states, pre_mix)
+            x, attn_mixes, packed_qkv = self._prepare_attention_input(hidden_states, pre_mix, for_decode=True)
         else:
             x, attn_mixes = mhc_state.attention_inputs
             mhc_state.attention_inputs = None

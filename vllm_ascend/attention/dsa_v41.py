@@ -58,6 +58,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.ops import cannbot_dsl as cbd
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -450,6 +451,12 @@ class AscendDSAV41Impl:
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
+    def can_share_mx(self, attn):
+        if not self.multistream_dsv4_dsa_overlap:
+            return True
+        impl = attn.dsa_attn.dsa_attn.impl
+        return all(cv._is_mxfp8_dynamic and not cv._has_communication for cv in (impl.cv_wq_a, impl.cv_wkv))
+
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
@@ -460,6 +467,7 @@ class AscendDSAV41Impl:
         local_metadata,
         global_metadata,
         *,
+        packed_input=None,
         start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
     ):
         """Prepare rank-local queries and replicated caches.
@@ -470,6 +478,8 @@ class AscendDSAV41Impl:
         stream and returns a function that finishes it on the main stream.
         """
         hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
+        if packed_input is not None:
+            packed_input = tuple(t[: hidden_states.shape[0]] for t in packed_input)
         cos, sin = (
             local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
             if hidden_states.shape[0]
@@ -478,18 +488,30 @@ class AscendDSAV41Impl:
         finish_swa_cache_write = None
         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
             q, qr, finish_swa_cache_write = self._multistream_qkv(
-                attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
+                attn,
+                hidden_states,
+                cos,
+                sin,
+                local_metadata.swa,
+                packed_input=packed_input,
+                start_swa_cache_write=start_swa_cache_write,
             )
         else:
             if hidden_states.shape[0]:
-                qr = attn.q_norm(attn.wq_a(hidden_states))
-                if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
-                    projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
-                    qr = projection.quantize(qr)
+                projection_input = hidden_states if packed_input is None else packed_input
+                q_a = attn.wq_a(projection_input)
+                fused_index = self.role.is_index_source and attn.indexer.fused_prologue_qw is not None
+                projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b if fused_index else None
+                if fused_index and (projection._has_communication or not projection._is_mxfp8_dynamic):
+                    qr, qr_mx = attn.q_norm(q_a), None
+                else:
+                    qr, qr_mx = cbd.norm_input(attn.q_norm, q_a, attn.wq_b)
+                if fused_index:
+                    qr = projection.quantize(qr) if qr_mx is None else qr_mx
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                 else:
-                    q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
-                kv = self._project_kv(attn, hidden_states, cos, sin)
+                    q = attn.wq_b(qr if qr_mx is None else qr_mx).unflatten(-1, (-1, attn.head_dim))
+                kv = self._project_kv(attn, projection_input, cos, sin)
             else:
                 q = qr = None
                 kv = hidden_states.new_empty((0, attn.head_dim))
@@ -589,6 +611,7 @@ class AscendDSAV41Impl:
         sin,
         swa_metadata,
         *,
+        packed_input=None,
         start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
     ):
         """Overlap Q Vector work with KV Cube work, then reverse their roles.
@@ -607,9 +630,9 @@ class AscendDSAV41Impl:
         kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
         share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
         # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
-        q_quant, q_scale = wq_a.quantize(hidden_states)
+        q_quant, q_scale = wq_a.quantize(hidden_states) if packed_input is None else packed_input
         kv_quant_done = None
-        if share_quant:
+        if packed_input is not None or share_quant:
             kv_quant, kv_scale = q_quant, q_scale
         else:
             q_quant_done = main_stream.record_event()
@@ -627,8 +650,11 @@ class AscendDSAV41Impl:
             aux_stream.wait_event(part2_start)
             kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
             kv_matmul_done = aux_stream.record_event()
-        qr = attn.q_norm(q_a)
-        q_b_quant, q_b_scale = wq_b.quantize(qr)
+        if wq_b._is_mxfp8_dynamic and not wq_b._has_communication:
+            qr, qr_mx = cbd.norm_input(attn.q_norm, q_a, attn.wq_b)
+        else:
+            qr, qr_mx = attn.q_norm(q_a), None
+        q_b_quant, q_b_scale = wq_b.quantize(qr) if qr_mx is None else qr_mx
 
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
@@ -956,7 +982,7 @@ class AscendDSAV41Impl:
         )
         return output
 
-    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None):
+    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None, *, packed_input=None):
         # The custom-op caller provides a graph-stable output buffer.  Write
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
@@ -988,9 +1014,12 @@ class AscendDSAV41Impl:
             return output
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
-        q, prepared_indexer = self._prepare_inputs_and_caches(
-            attn, hidden_states, metadata, forward_context.attn_metadata
-        )
+        if packed_input is None:
+            q, prepared_indexer = self._prepare_inputs_and_caches(
+                attn, hidden_states, metadata, forward_context.attn_metadata
+            )
+        else:
+            q, prepared_indexer = self._preprocess(attn, hidden_states, metadata, metadata, packed_input=packed_input)
         num_tokens = metadata.swa.num_actual_tokens
         if num_tokens:
             positions = metadata.positions[:num_tokens]
