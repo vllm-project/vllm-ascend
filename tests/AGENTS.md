@@ -16,8 +16,9 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](../
 **Adding a test file — update the CI metadata in the same PR:**
 
 - Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/configs/estimated_times.yaml`](../.github/workflows/configs/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
-- A test that only runs on A5 (Ascend 950) needs one entry in [`.github/workflows/configs/test_config.yaml`](../.github/workflows/configs/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
+- A test that only runs on A5 (Ascend 950) under `two_card/` or `four_card/` needs one entry in [`.github/workflows/configs/test_config.yaml`](../.github/workflows/configs/test_config.yaml), because the directory defaults route `one_card` to A5 and `two_card`/`four_card` to A3:
     - a `runner_mapping` rule for the file with `default: a5-4`, with a comment stating why it needs A5. Without it the test is scheduled on the wrong hardware.
+- A test that only runs on A2 (Ascend 910B) needs the same kind of entry with `default: a2-1`, because `one_card/` defaults to A5.
 - A new file under `tests/ut/` needs no entry anywhere.
 - Leave the entries of other test files alone; the daily workflow owns their measured values.
 

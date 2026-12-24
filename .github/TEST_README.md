@@ -190,7 +190,7 @@ All E2E tests run on NPU. E2E routing is determined by the `runner_mapping` patt
 
 | Pattern | Runner |
 |---------|--------|
-| `tests/e2e/pull_request/one_card/` | A2 NPU x1 |
+| `tests/e2e/pull_request/one_card/` | A5 NPU x4 |
 | `tests/e2e/pull_request/two_card/ops/` | Generic A3 NPU x2 (`a3-2-ops`, one group) |
 | `tests/e2e/pull_request/two_card/` | A3 NPU x2 |
 | `tests/e2e/pull_request/four_card/` | A3 NPU x4 |

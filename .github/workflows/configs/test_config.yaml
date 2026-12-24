@@ -47,7 +47,7 @@ curated_tests:
   # runs (selection_mode.py mode "smoke") to exercise selection, routing,
   # runner allocation, execution and gate reporting end to end. Keep it at
   # one file per lane: the point is machinery health, not coverage. The E2E
-  # file must route to the default pools (one_card -> a2-1), not to A5.
+  # file is pinned to the a2-1 pool by its own runner_mapping rule, not to A5.
   smoke:
     - tests/ut/config/test_ascend_config.py
     - tests/e2e/pull_request/one_card/test_linear_quantization.py
@@ -181,6 +181,18 @@ runner_mapping:
     default: a2-1
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2\.py$:
     default: a2-1
+  # The CI pipeline smoke E2E (curated_tests.smoke) stays on the a2-1 pool so
+  # that pipeline-only PRs do not depend on A5 hardware.
+  tests/e2e/pull_request/one_card/test_linear_quantization\.py$:
+    default: a2-1
+  # The INT8 hisparse tests are limited to A2/A3 in the test code and skip
+  # themselves on A5, so they stay on the a2-1 pool.
+  tests/e2e/pull_request/one_card/test_hisparse_int8(_prolog)?\.py$:
+    default: a2-1
+  # Only the single-slot Triton LoRA test in this file is limited to A2/A3 and
+  # skips itself on A5.
+  tests/e2e/pull_request/one_card/lora/test_qwen3_multi_loras\.py$:
+    default: a2-1
   # Exercise the 12-head concatenated Q/K FIA path that leaves empty KV rows unwritten on A5.
   tests/e2e/pull_request/one_card/test_mla_empty_context\.py$:
     default: a5-4
@@ -198,8 +210,10 @@ runner_mapping:
     default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
+  # Single-card tests run on A5. A test that needs another chip is pinned to
+  # its own partition by a pattern above.
   tests/e2e/pull_request/one_card:
-    default: a2-1
+    default: a5-4
     310p: 310p-1
   # Single-card operator tests. Longer than the two_card pattern so it
   # wins, and pinned to the generic A3 2-card pool rather than 800i.
@@ -223,7 +237,7 @@ runner_mapping:
 partition:
   a5-4:
     runner_label: linux-a5-4
-    count: 1
+    count: 4
   a5-2:
     runner_label: linux-a5-2
     count: 1
