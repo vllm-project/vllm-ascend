@@ -1065,7 +1065,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
         if self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)
-            hidden_states = hidden_states[: positions.shape[0]]
+            if not (
+                isinstance(self.self_attn, AscendKimiK3DeltaAttention)
+                and self.self_attn.accepts_sp_padded_input(hidden_states.shape[0], positions.shape[0])
+            ):
+                hidden_states = hidden_states[: positions.shape[0]]
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             positions=positions,

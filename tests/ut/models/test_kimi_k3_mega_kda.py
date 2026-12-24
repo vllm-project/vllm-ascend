@@ -59,6 +59,7 @@ def _make_layer(*, local_num_heads: int = 12, tp_size: int = 8, mega_requested: 
     layer._mega_kda_op = None
     layer._mega_replay_scratch = None
     layer._mega_accepted_ones = None
+    layer._mega_padded_indices = None
     layer._mega_norm_weight = None
     layer._mega_a_log = None
     layer._mega_dt_bias = None
@@ -137,11 +138,14 @@ def test_mega_kda_bsh_decode_routes_and_reuses_buffers(monkeypatch):
     assert kw1["replay_u"] is kw2["replay_u"]
     assert kw1["conv_num_accepted_tokens"].data_ptr() == kw2["conv_num_accepted_tokens"].data_ptr()
 
-    # Graph-padded batch must zero-fill inactive tail tokens (no uninitialized NaN propagation).
+    # SP-padded BSH batch (e.g. B=4 -> padded_rows=8 on TP=8) passes -1 for inactive tail slots
+    # so MegaRecurrentKda writes exact 0.0 tail rows directly and eliminates per-layer PadV3.
     padded_hidden = torch.zeros((8, 7168), dtype=torch.bfloat16)
     padded_out = layer._try_forward_mega_kda(padded_hidden)
     assert padded_out is not None and padded_out.shape == (8, 7168)
-    assert torch.all(padded_out[4:] == 0)
+    kw_pad = mega_mock.call_args.kwargs
+    assert kw_pad["hidden_states"].shape == (8, 1, 7168)
+    assert kw_pad["state_indices"].tolist() == [0, 1, 2, 3, -1, -1, -1, -1]
 
 
 def test_mega_kda_th_dcp_decode_passes_cu_seqlens(monkeypatch):
