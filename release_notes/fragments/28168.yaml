@@ -1,0 +1,18 @@
+pr: 28168
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Optimized the Triton `swiglu_quant` kernel by loading `gate` and `up`
+      directly into UB without `extract_slice`, eliminating the serial
+      `COL_BLOCK_SIZE=1536` quantization loop, replacing `vdiv` with `vmul`,
+      scaling the grid across 40 AIV cores, guarding zero-scale rows against
+      `0/0` NaNs, and tiling wide `K > 8192` inputs to prevent UB overflow.
+      Verified on Ascend 910B4 (`NPUGraph` P50) with 1.07-1.88x speedups across
+      all 22/22 tested shapes and zero regressions. No configuration change is
+      required.
+  - category: bugfix
+    hardware: [A2, A3]
+    text: >-
+      Fixed `swiglu_quant` zero-row `0/0` NaN division and Ascend UB overflow
+      crashes on wide hidden dimensions (`K > 8192`, e.g. `12288`).
