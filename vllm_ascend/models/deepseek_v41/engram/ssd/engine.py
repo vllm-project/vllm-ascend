@@ -41,6 +41,7 @@ _HERE = Path(__file__).resolve().parent
 _NATIVE_DIR = _HERE / "native"
 _LIB_NAME = "libengram_ssd.so"
 
+
 class SSDError(Exception):
     """Base error for the SSD engine (code + native detail string)."""
 

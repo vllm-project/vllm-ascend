@@ -477,6 +477,7 @@ keys match main. HY4's relocated kernels have new keys; first dispatch was
 recorded separately, but cache-empty compilation and full-model startup were
 not measured. No full-model accuracy or ITL result is attributed to this
 isolation step. Existing hardware and shape coverage limits still apply.
+
 ## SSD FP8 tables on A5
 
 SSD tables and cache planes preserve the existing DDR lookup layouts:
