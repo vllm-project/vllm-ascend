@@ -175,9 +175,9 @@ Use layerwise reload with fused MC2 or MegaMoE.
 
 Use the vLLM main revision in `.github/vllm-main-verified.commit` and set
 `VLLM_RELOAD_MODE=direct` before starting the rollout server to reload
-unquantized BF16 Qwen weights in place. The default is `layerwise`. Direct
-reload preserves the weight addresses used by captured decode graphs, so
-the server can replay those graphs after a successful update.
+unquantized BF16 Qwen weights in place. Direct reload preserves the weight
+addresses used by captured decode graphs, so the server can replay those
+graphs after a successful update.
 
 ```bash
 VLLM_RELOAD_MODE=direct \
@@ -219,6 +219,35 @@ For packed IPC on shared NPUs, size the trainer's `packed_buffer_size_bytes`
 to fit the largest checkpoint tensor. Leave additional NPU memory for the
 trainer to stage an input tensor. If memory is tight, use unpacked IPC or move
 the trainer to a separate NPU and use HCCL.
+
+#### Reuse a load plan with dense HCCL
+
+Start the rollout server with the direct reload settings above. On the trainer,
+set `use_load_plan=True` in the `HCCLTrainerInitInfo` passed to
+`WeightTransferTrainerFactory.trainer_init()`. The flag defaults to `False`.
+For example, in `examples/rl/rlhf_http_hccl.py`, use the following init info.
+
+```python
+HCCLTrainerInitInfo(
+    rank=0,
+    master_address=get_ip(),
+    master_port=get_open_port(),
+    world_size=world_size,
+    packed=True,
+    packed_buffer_size_bytes=packed_buffer_size_bytes,
+    use_load_plan=True,
+)
+```
+
+Rank 0 broadcasts the full checkpoint in both packed and unpacked modes. The
+trainer sends tensor names, dtypes and shapes at initialization. Each worker
+traces the target model's loader during the first update, so allow extra time
+for that request. Reuse the same engine for later updates. The worker copies
+weights directly to the planned destinations and calls the regular loader for
+weights that vLLM cannot plan. Draft updates always use the regular loader.
+
+Use direct reload without EPLB or online quantization. Reinitialize the engine
+if the checkpoint names, dtypes or shapes change.
 
 #### Sparse HCCL
 

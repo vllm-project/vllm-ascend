@@ -2,19 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TCP-rendezvous helpers for the HCCL weight-transfer backend.
 
-Upstream's `nccl_common` builds a `PyNcclCommunicator` inside every helper, so
-the HCCL variants cannot delegate to it. Everything else is reused from
-upstream: the worker init payload serializer and the rank arithmetic (kept
-inline in the engine, mirroring `nccl_common.worker_init_process_group`).
+Reuse vLLM's rank mapping and create a PyHcclCommunicator on the assigned NPU.
 """
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.distributed.weight_transfer.nccl_common import NCCLWeightTransferInitInfo
+from vllm.distributed.weight_transfer.nccl_common import (
+    NCCLWeightTransferInitInfo,
+    stateless_init_metadata_group,
+    worker_init_metadata_group,
+)
 
 if TYPE_CHECKING:
+    from vllm.config.parallel import ParallelConfig
+    from vllm.distributed.utils import StatelessProcessGroup
+
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 
 
@@ -58,16 +62,13 @@ def stateless_init_process_group(
     device: int,
 ) -> "PyHcclCommunicator":
     """Create an HCCL communicator without touching torch's default group."""
-    from vllm.distributed.utils import StatelessProcessGroup
+    pg = stateless_init_metadata_group(master_address, master_port, rank, world_size)
+    return _create_communicator(pg, device)
 
+
+def _create_communicator(pg: "StatelessProcessGroup", device: int) -> "PyHcclCommunicator":
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 
-    pg = StatelessProcessGroup.create(
-        host=master_address,
-        port=master_port,
-        rank=rank,
-        world_size=world_size,
-    )
     communicator = PyHcclCommunicator(pg, device=device)
     if not communicator.available or communicator.disabled:
         raise RuntimeError(
@@ -75,6 +76,19 @@ def stateless_init_process_group(
             "refusing to continue as if the broadcast succeeded"
         )
     return communicator
+
+
+def worker_init_process_group(
+    init_info: HCCLWeightTransferInitInfo,
+    parallel_config: "ParallelConfig",
+    device: torch.device,
+) -> "PyHcclCommunicator":
+    """Join the HCCL group before applying backend-specific load-plan checks."""
+    if init_info.world_size < 2:
+        raise ValueError("HCCL weight transfer requires at least one trainer and one worker")
+    with torch.npu.device(device):
+        pg = worker_init_metadata_group(init_info, parallel_config)
+        return _create_communicator(pg, torch.accelerator.current_device_index())
 
 
 def trainer_init(init_info: Any, rank: int = 0) -> "PyHcclCommunicator":

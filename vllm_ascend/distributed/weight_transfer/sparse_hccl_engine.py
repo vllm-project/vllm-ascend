@@ -30,10 +30,7 @@ from vllm.distributed.weight_transfer.sparse_nccl_engine import (
 )
 
 from vllm_ascend.distributed.weight_transfer import hccl_common
-from vllm_ascend.distributed.weight_transfer.hccl_engine import (
-    HCCLWeightTransferEngine,
-    HCCLWeightTransferInitInfo,
-)
+from vllm_ascend.distributed.weight_transfer.hccl_common import HCCLWeightTransferInitInfo
 from vllm_ascend.utils import vllm_version_is
 
 __all__ = [
@@ -110,14 +107,17 @@ class SparseHCCLTrainerInitInfo(SparseNCCLTrainerInitInfo):
 
 
 class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
-    _stateless_init_process_group = staticmethod(hccl_common.stateless_init_process_group)
     init_info_cls = HCCLWeightTransferInitInfo
     update_info_cls = SparseHCCLWeightTransferUpdateInfo
     model_update_group: "PyHcclCommunicator | None"
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:
         self._validate_model_support()
-        HCCLWeightTransferEngine.init_transfer_engine(self, init_info)
+        self.shutdown()
+        self.model_update_group = hccl_common.worker_init_process_group(init_info, self.parallel_config, self.device)
+        if init_info.use_load_plan:
+            self.shutdown()
+            raise NotImplementedError("Sparse HCCL does not support use_load_plan")
 
     def _validate_model_support(self) -> None:
         if self.parallel_config.pipeline_parallel_size > 1:
