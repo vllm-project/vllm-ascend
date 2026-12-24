@@ -52,16 +52,24 @@ def test_divergent_local_hits_require_a_capable_lookup_provider(role, enable_loo
     assert multi.supports_divergent_local_hybrid_hits is expected
 
 
-def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
+def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1, with_pd=False):
     children = [
         {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"},
     ]
     if with_hisparse:
         children.insert(0, {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"})
+    if with_pd:
+        children.append(
+            {
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+            }
+        )
     return SimpleNamespace(
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
-            kv_role="kv_both",
+            kv_role="kv_consumer" if with_pd else "kv_both",
             kv_connector_extra_config={"connectors": children},
         ),
         parallel_config=SimpleNamespace(nnodes=nnodes),
@@ -72,27 +80,74 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
 
 @pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
-def test_memfabric_hisparse_pd_async_restore(layerwise, role):
+@pytest.mark.parametrize("with_store", [False, True], ids=["pd", "pd-with-pool"])
+def test_memfabric_hisparse_pd_async_restore(layerwise, role, with_store):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
-    config = _hisparse_store_multi_config()
+    config = _hisparse_store_multi_config(with_pd=with_store)
     child = {
         "kv_connector": "MooncakeConnectorV2",
         "kv_role": "kv_consumer",
         "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": layerwise},
     }
-    config.kv_transfer_config.kv_connector_extra_config["connectors"][1] = child
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][-1] = child
     cls = MooncakeConnectorV2._get_connector_cls(KVTransferConfig(**child), use_hisparse=True)
     source = HiSparseConnector.__new__(HiSparseConnector)
     source.connector_worker = SimpleNamespace(async_restore=False) if role == KVConnectorRole.WORKER else None
     children = [source, cls.__new__(cls)]
-    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+    if with_store:
+        children.insert(1, SimpleNamespace())
+    with (
+        patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)),
+        patch("vllm.distributed.parallel_state.get_node_count", return_value=1),
+    ):
         AscendMultiConnector(config, role, None)
     if role == KVConnectorRole.WORKER:
         assert source.connector_worker is not None and source.connector_worker.async_restore
     else:
         assert source._restoring == set()
+
+
+@pytest.mark.parametrize("failure", [None, "pd", "store"])
+def test_hisparse_pool_pd_joins_all_writers_before_releasing_host(failure):
+    order = []
+
+    def shutdown(name):
+        order.append(name)
+        if name == failure:
+            raise RuntimeError("writer could not stop")
+
+    children = []
+    for name in ("host", "store", "pd"):
+        children.append(SimpleNamespace(shutdown=lambda name=name: shutdown(name)))
+    config = _hisparse_store_multi_config(with_pd=True)
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    with pytest.raises(RuntimeError, match="writer could not stop") if failure else nullcontext():
+        connector.shutdown()
+    assert order == {None: ["pd", "store", "host"], "pd": ["pd"], "store": ["pd", "store"]}[failure]
+
+
+@pytest.mark.parametrize("invalid", ["outer", "source", "store", "pd-role", "backend", "duplicate", "pcp", "dcp"])
+def test_hisparse_pool_pd_rejects_unsupported_contract_before_construction(invalid):
+    config = _hisparse_store_multi_config(with_pd=True)
+    transfer = config.kv_transfer_config
+    children = transfer.kv_connector_extra_config["connectors"]
+    if invalid == "outer":
+        transfer.kv_role = "kv_both"
+    elif invalid in ("source", "store", "pd-role"):
+        children[{"source": 0, "store": 1, "pd-role": 2}[invalid]]["kv_role"] = "kv_producer"
+    elif invalid == "backend":
+        children[2]["kv_connector_extra_config"]["transfer_backend"] = "mooncake"
+    elif invalid == "duplicate":
+        children.append(children[1].copy())
+    else:
+        field = "prefill_context_parallel_size" if invalid == "pcp" else "decode_context_parallel_size"
+        setattr(config.parallel_config, field, 2)
+    with patch.object(MultiConnector, "__init__") as initialize_children, pytest.raises(ValueError):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    initialize_children.assert_not_called()
 
 
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
