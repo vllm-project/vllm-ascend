@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.distributed import get_pp_group
+from vllm.distributed.parallel_state import get_pp_group, model_parallel_is_initialized
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
@@ -410,7 +410,7 @@ def prepare_model_deferred_shared_hc(model: torch.nn.Module) -> None:
     from vllm.models.qwen4_exp.amd import model as upstream_model
     from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
 
-    if get_pp_group().world_size != 1:
+    if model_parallel_is_initialized() and get_pp_group().world_size != 1:
         return
     for layer in model.modules():
         if not isinstance(layer, upstream_model.Qwen4ExpDecoderLayer):

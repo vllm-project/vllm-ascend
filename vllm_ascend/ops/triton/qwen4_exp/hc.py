@@ -690,27 +690,22 @@ def _hc_combine_final_fused_1d_kernel(
             val = res + block_out * inj
         else:
             val = res + block_out
-        tl.store(out_row_base + offsets, val, mask=mask)
+        tl.store(out_row_base + offsets, val.to(output_ptr.dtype.element_ty), mask=mask)
 
 
 
-_CACHED_VEC_CORES: int = 0
-
-
+@lru_cache(maxsize=1)
 def _get_num_vector_cores() -> int:
-    global _CACHED_VEC_CORES
-    if _CACHED_VEC_CORES <= 0:
-        try:
-            from vllm_ascend.ops.triton.triton_utils import (
-                get_vectorcore_num,
-                init_device_properties_triton,
-            )
+    try:
+        from vllm_ascend.ops.triton.triton_utils import (
+            get_vectorcore_num,
+            init_device_properties_triton,
+        )
 
-            init_device_properties_triton()
-            _CACHED_VEC_CORES = int(get_vectorcore_num())
-        except Exception:
-            _CACHED_VEC_CORES = 40
-    return _CACHED_VEC_CORES
+        init_device_properties_triton()
+        return int(get_vectorcore_num())
+    except Exception:
+        return 40
 
 
 
