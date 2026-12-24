@@ -66,12 +66,7 @@ Before promoting this guide from draft, supply public Prefill and Decode checkpo
 
 ### 4.1 Docker Image Installation
 
-Choose the Hy4.1-Flash image for your container environment:
-
-| Image Variant | Image |
-| --- | --- |
-| Ubuntu | [quay.io/ascend/vllm-ascend:hy4-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4-flash-a5) |
-| openEuler | [quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4-flash-a5-openeuler) |
+Select a Hy4.1-Flash runtime image for Ubuntu or openEuler from the [vLLM Ascend image tags](https://quay.io/repository/ascend/vllm-ascend?tab=tags). Replace `<HY41_RUNTIME_IMAGE>` with the validated image reference for your environment.
 
 On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
 
@@ -259,7 +254,7 @@ exec vllm serve "$MODEL_PATH" \
     --data-parallel-rpc-port "$6" \
     --api-server-count 1 \
     --device-ids "$1" \
-    --served-model-name hy4-flash \
+    --served-model-name hy4.1flash \
     --tool-call-parser hy_v4 \
     --reasoning-parser hy_v4 \
     --enable-auto-tool-choice \
@@ -353,7 +348,7 @@ exec vllm serve "$MODEL_PATH" \
     --data-parallel-rpc-port "$6" \
     --api-server-count 1 \
     --device-ids "$1" \
-    --served-model-name hy4-flash \
+    --served-model-name hy4.1flash \
     --tool-call-parser hy_v4 \
     --reasoning-parser hy_v4 \
     --enable-auto-tool-choice \
@@ -520,7 +515,7 @@ done
 curl -fsS "$BASE_URL/v1/models"
 ```
 
-Each worker should return HTTP 200. The model list should include `hy4-flash`. To check the DRAM pool capacity, run:
+Each worker should return HTTP 200. The model list should include `hy4.1flash`. To check the DRAM pool capacity, run:
 
 ```bash
 curl -fsS "http://${PREFILL_HOST_IP}:50383/metrics" | grep '^memcache_segment_capacity_bytes'
@@ -528,15 +523,13 @@ curl -fsS "http://${PREFILL_HOST_IP}:50383/metrics" | grep '^memcache_segment_ca
 
 ### 6.1 Text
 
-The serving commands enable the `hy_v4` reasoning and tool call parsers and automatic tool choice.
-
 Send requests to the PD coordinator on port `18085`:
 
 ```bash
 curl -fsS "http://${DECODE_HOST_IP}:18085/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{
-        "model":"hy4-flash",
+        "model":"hy4.1flash",
         "messages":[{"role":"user","content":"爱因斯坦的生日是？"}],
         "temperature":0.0,
         "max_tokens":1024,
@@ -548,7 +541,7 @@ Example response from the 4P8D coordinator (reasoning and unrelated fields omitt
 
 ```json
 {
-  "model": "hy4-flash",
+  "model": "hy4.1flash",
   "choices": [
     {
       "index": 0,
@@ -566,7 +559,7 @@ Use the request ID in the full response to locate the KV transfer from host P in
 
 ### 6.2 Single Image
 
-The default text-only service allows zero images. For a vision-capable checkpoint pair, set `--limit-mm-per-prompt '{"image":1,"video":0}'` in both role templates before starting the services. The following example requires the OpenAI Python client and a local PNG or JPEG. Image forwarding through this 4P8D deployment has not been verified.
+The default text-only service allows zero images. For a vision-capable checkpoint pair, set `--limit-mm-per-prompt '{"image":1,"video":0}'` in both role templates before starting the services.
 
 ```bash
 export BASE_URL="http://${DECODE_HOST_IP}:18085"
@@ -583,7 +576,7 @@ mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}[path.s
 encoded = base64.b64encode(path.read_bytes()).decode("ascii")
 client = OpenAI(base_url=os.environ["BASE_URL"] + "/v1", api_key="EMPTY")
 response = client.chat.completions.create(
-    model="hy4-flash",
+    model="hy4.1flash",
     messages=[{
         "role": "user",
         "content": [
@@ -602,7 +595,7 @@ PY
 
 ### 7.1 Using AISBench
 
-This guide describes accuracy evaluation on three datasets using AISBench through the service's OpenAI-compatible endpoint (`http://<DECODE_HOST_IP>:18085/v1`, served model ID `hy4-flash`).
+We use AISBench to evaluate the following datasets:
 
 | Dataset | Evaluation Method |
 | --- | --- |
@@ -624,32 +617,16 @@ No accuracy evaluation has been run for this guide. Results must include the exa
 
 ## 8 Performance Evaluation
 
-### 8.1 Using vLLM Bench
+### 8.1 Decode Performance with AISBench
 
-Run the following benchmark against the 4P8D coordinator on port `18085`. Set `MODEL_PATH` to a local copy of the checkpoint tokenizer and configuration.
+We use AISBench to measure steady-state decode performance through the 4P8D coordinator on port `18085`. Each workload uses a single shared prefix with a 100% prefix reuse ratio.
 
-```bash
-export COORDINATOR_IP="<COORDINATOR_IP>"
-export MODEL_PATH="/mnt/share/weight/Hy4.1-flash-bf16-w4a4-prefill-ceilx-engram-bf16"
-mkdir -p /workspace/hy41flash-benchmarks
-vllm bench serve \
-    --backend openai \
-    --base-url "http://${COORDINATOR_IP}:18085" \
-    --endpoint /v1/completions \
-    --model "$MODEL_PATH" \
-    --served-model-name hy4-flash \
-    --trust-remote-code \
-    --dataset-name random \
-    --random-input-len 131072 \
-    --random-output-len 600 \
-    --random-range-ratio 0.0 \
-    --num-prompts 320 \
-    --max-concurrency 64 \
-    --request-rate inf \
-    --ignore-eos \
-    --save-result \
-    --result-dir /workspace/hy41flash-benchmarks
-```
+| Workload | Input tokens per request | Output tokens per request |
+| --- | ---: | ---: |
+| 130K | 133,120 | 600 |
+| 300K | 307,200 | 600 |
+
+Warm up the prefix before measurement. Set `request_rate=0` (unlimited) and set the request count to 10 times the concurrency with the `stable_stage` summarizer. Use binary search to find the highest concurrency at which mean time per output token (TPOT) meets the 5 ms or 10 ms limit. Report the observed mean batch size per Decode NPU at each qualifying point.
 
 ## 9 Performance Tuning
 
