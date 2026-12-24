@@ -49,14 +49,14 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.kv_offload.utils import _fake_opt_model_info
+from tests.ut.distributed.kv_transfer.kv_connector_utils import _fake_opt_model_info
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, register_all_kvcache_specs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
@@ -106,7 +106,7 @@ class ScriptedStore(Backend):
     def exists(self, keys):
         return [int(key in self.payloads) for key in keys]
 
-    def put(self, keys, addrs, sizes, *, memory_location=None):
+    def put(self, keys, addrs, sizes, session_ids=None, *, memory_location=None):
         for key, row, lengths in zip(keys, addrs, sizes, strict=True):
             for addr, size in zip(row, lengths, strict=True):
                 self.check_address(addr, size)
@@ -350,9 +350,8 @@ def engine_factory(monkeypatch):
     monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "ScriptedStore"})
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
+    for name in ("get_pcp_group", "get_dcp_group"):
+        monkeypatch.setattr(pool_worker, name, lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     engines = []
