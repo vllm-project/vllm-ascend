@@ -274,17 +274,19 @@ class ShmemRuntime:
     def rank() -> int:
         if not ShmemRuntime._initialized:
             raise RuntimeError("ShmemRuntime is not initialized")
-        if hasattr(ShmemRuntime, "_rank"):
-            return int(ShmemRuntime._rank)
-        return int(dist.get_rank())
+        rank = ShmemRuntime._rank
+        if rank is None:
+            raise RuntimeError("ShmemRuntime rank is unavailable")
+        return rank
 
     @staticmethod
     def world_size() -> int:
         if not ShmemRuntime._initialized:
             raise RuntimeError("ShmemRuntime is not initialized")
-        if hasattr(ShmemRuntime, "_world_size"):
-            return int(ShmemRuntime._world_size)
-        return int(dist.get_world_size())
+        world_size = ShmemRuntime._world_size
+        if world_size is None:
+            raise RuntimeError("ShmemRuntime world size is unavailable")
+        return world_size
 
     @staticmethod
     def barrier(group=None) -> None:
