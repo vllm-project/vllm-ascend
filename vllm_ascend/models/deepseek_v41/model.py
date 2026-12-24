@@ -1311,7 +1311,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         ).squeeze(0)
 
     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
-        result = DeviceOperator.megamhc(
+        outputs, fp32, ffn_done, _ = DeviceOperator.megamhc(
             x,
             residual,
             attn_mixes,
@@ -1332,22 +1332,22 @@ class DeepseekV41DecoderLayer(nn.Module):
             input_ids=input_ids,
             image_token_mask=image_token_mask,
         )
-        x = result.hidden
-        if not result.ffn_done:
+        residual, x, post, comb, pre = outputs
+        if not ffn_done:
             x = self.mlp(
                 x,
                 input_ids=input_ids,
                 already_sequence_parallel=self.use_sequence_parallel,
-                hidden_states_fp32=result.fp32,
+                hidden_states_fp32=fp32,
             )
-        return result.residual, x, MHCMixes(pre=result.pre, post=result.post, comb=result.comb)
+        return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_attention_input(self, hidden_states, pre_mix):
         x, post, comb, pre = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix)
         return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_cross_layer_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState, hc_post):
-        result = DeviceOperator.megamhc(
+        outputs, _, _, packed_qkv = DeviceOperator.megamhc(
             x,
             residual,
             ffn_mixes,
@@ -1363,10 +1363,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             deepgemm_enabled=self.use_deepgemm_mega_mhc,
             can_pack_qkv=self._can_emit_packed_attention_input,
         )
-        if result.hidden is not None:
-            mhc_state.attention_inputs = result.hidden, MHCMixes(pre=result.pre, post=result.post, comb=result.comb)
-            mhc_state.attention_qkv = result.packed_qkv
-        return result.residual
+        residual, hidden, post, comb, pre = outputs
+        if hidden is not None:
+            mhc_state.attention_inputs = hidden, MHCMixes(pre=pre, post=post, comb=comb)
+            mhc_state.attention_qkv = packed_qkv
+        return residual
 
     def _can_emit_packed_attention_input(self, x):
         if (

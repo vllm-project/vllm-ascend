@@ -571,7 +571,7 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
     residual = x[:, None].expand(-1, hc_mult, -1)
     fused = MagicMock(return_value=(x, None, residual, None, None, None))
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", fused)
-    result = BaseDeviceAdaptor.megamhc(
+    outputs, fp32, ffn_done, packed_qkv = BaseDeviceAdaptor.megamhc(
         x,
         residual,
         MHCMixes(None, None, None),
@@ -584,8 +584,10 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
         sinkhorn_iters,
         hc_post=MagicMock(return_value=residual),
     )
-    assert result.residual is residual
-    assert (result.hidden is x) == enabled
+    updated, hidden, _, _, _ = outputs
+    assert updated is residual
+    assert fp32 is None and not ffn_done and packed_qkv is None
+    assert (hidden is x) == enabled
     assert fused.call_count == int(enabled)
 
 
