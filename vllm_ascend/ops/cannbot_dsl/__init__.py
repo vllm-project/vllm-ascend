@@ -20,6 +20,18 @@ __all__ = [
 ]
 
 
+def _as_base_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    if type(tensor) is torch.Tensor:
+        return tensor
+    return tensor.as_subclass(torch.Tensor)
+
+
+def _invoke(fn, *args):
+    # ABI101 pins each DLPack provider's exact Python type at warmup.
+    # Alias subclass storage for both input and output arguments.
+    fn(*(_as_base_tensor(arg) if isinstance(arg, torch.Tensor) else arg for arg in args))
+
+
 def accepts_mx(layer):
     method = getattr(layer, "quant_method", None)
     # The raw DS scheme itself has a string quant_method checkpoint tag.
@@ -82,7 +94,8 @@ def _warmup(op, width, fn):
         residual = torch.zeros((1, 4, width), device="npu", dtype=x.dtype)
         mix = torch.zeros((1, 4), device="npu", dtype=torch.float32)
         comb = torch.zeros((1, 4, 4), device="npu", dtype=torch.float32)
-        fn(
+        _invoke(
+            fn,
             x,
             residual,
             pack_hc_controls(mix, mix, _active_rows(x)),
@@ -95,7 +108,7 @@ def _warmup(op, width, fn):
     norm = op == "rmsnorm_mxquant"
     x = torch.zeros((1, width if norm else 2 * width), device="npu", dtype=torch.bfloat16)
     args = (x.new_ones((width,)), 1e-6) if norm else (7.0, 1.0, 0.0)
-    fn(x, *args, *outputs(op, x, width))
+    _invoke(fn, x, *args, *outputs(op, x, width))
 
 
 def preload_available_cbd_kernels():
@@ -113,7 +126,7 @@ def _clipped(op, x, limit, alpha, beta):
     if fn is None:
         return None
     out = outputs(op, x, 2304)
-    fn(x, float(limit), float(alpha), float(beta), *out)
+    _invoke(fn, x, float(limit), float(alpha), float(beta), *out)
     return out
 
 
@@ -151,7 +164,7 @@ def rmsnorm_mxquant(x, weight, eps):
     if fn is None:
         return None
     out = outputs("rmsnorm_mxquant", x, width)
-    fn(x, weight, float(eps), *out)
+    _invoke(fn, x, weight, float(eps), *out)
     return out
 
 
@@ -196,5 +209,5 @@ def hc_post_norm(x, residual, mixes, norm, mc2_mask=None):
         return None
     active = _active_rows(x) if mc2_mask is None else mc2_mask.view(torch.uint8)
     out = outputs(HC_OP, x, width)
-    fn(x, residual, pack_hc_controls(mixes.pre, mixes.post, active), mixes.comb, norm.weight, float(eps), *out)
+    _invoke(fn, x, residual, pack_hc_controls(mixes.pre, mixes.post, active), mixes.comb, norm.weight, float(eps), *out)
     return out

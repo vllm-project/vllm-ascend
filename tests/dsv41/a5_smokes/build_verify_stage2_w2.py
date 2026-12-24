@@ -14,9 +14,9 @@ from types import SimpleNamespace
 import torch
 import torch_npu
 import vllm_ascend.vllm_ascend_C  # noqa: F401
-from build_verify_stage2_cbd import time_us
+from build_verify_stage2_cbd import parameter_graph_check, time_us
 
-from vllm_ascend.ops.cannbot_dsl import outputs, pack_hc_controls
+from vllm_ascend.ops.cannbot_dsl import hc_post_norm, outputs, pack_hc_controls
 from vllm_ascend.ops.cannbot_dsl.accuracy import check, poison
 from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, artifact_path, build
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
@@ -193,6 +193,24 @@ def verify_hc(opts, fn):
         bench(f"HC boundary incl. HcPre T={n}", partial(stock, data, False), partial(fused, data), opts)
 
 
+def build_and_check_hc(opts):
+    fn = build(HC_OP, H, partial(verify_hc, opts))
+    x, residual, pre, post, comb, mask, weight, eps = hc_inputs(16, 83, True, opts.eps)
+    mixes = SimpleNamespace(pre=pre, post=post, comb=comb)
+    active = mask.bool()
+    expected = outputs(HC_OP, x, H)
+    fn(x, residual, pack_hc_controls(pre, post, mask), comb, weight, eps, *expected)
+
+    def run(parameter):
+        norm = SimpleNamespace(weight=parameter, variance_epsilon=eps)
+        return hc_post_norm(x, residual, mixes, norm, active)
+
+    actual = parameter_graph_check(weight, run)
+    exact(
+        tuple(v.view(torch.uint8) for v in actual), tuple(v.view(torch.uint8) for v in expected), "HC Parameter graph"
+    )
+
+
 def verify_topk(opts):
     for m in (1, 8, 32, 64):
         x = torch.randn((1, m, 129280), generator=torch.Generator().manual_seed(m)).bfloat16().npu()
@@ -275,7 +293,7 @@ def main():
     print("Wave S2", torch.npu.get_device_name(0), artifact_path(HC_OP, H), flush=True)
     failed = []
     for label, run in (
-        ("HC", partial(build, HC_OP, H, partial(verify_hc, opts))),
+        ("HC", partial(build_and_check_hc, opts)),
         ("Split-V", partial(verify_topk, opts)),
         ("private", partial(verify_private, opts)),
     ):

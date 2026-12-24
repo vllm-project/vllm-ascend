@@ -412,3 +412,28 @@ def test_dflash_capture_descriptor(monkeypatch, requests, tokens, rows):
     assert ops._capture_stream(manager, desc) == "draft"
     assert {call.args[1] for call in reserve.call_args_list} == {rows, rows * 7, rows * 8}
     reserve.assert_any_call("npu", rows * 8, 8, 2)
+
+
+def test_hc_parameter_storage():
+    torch = pytest.importorskip("torch")
+    fn = Mock()
+    cbd = methods(
+        ROOT / "ops/cannbot_dsl/__init__.py",
+        ["_as_base_tensor", "_invoke", "pack_hc_controls", "outputs", "hc_post_norm"],
+        torch=torch,
+        envs=NS(VLLM_ASCEND_CBD_HC_POST_NORM=True),
+        HC_OP="hc_post_collapse_rmsnorm_mxquant",
+        _supported=lambda _: True,
+        lookup=lambda *_: fn,
+    )
+    weight = torch.nn.Parameter(torch.zeros(5120, dtype=torch.bfloat16))
+    norm = NS(weight=weight, variance_epsilon=1e-6)
+    mixes = NS(pre=torch.ones(1, 4), post=torch.ones(1, 4), comb=torch.ones(1, 4, 4))
+    x = torch.zeros(1, 5120, dtype=torch.bfloat16)
+    residual = torch.zeros(1, 4, 5120, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        cbd.hc_post_norm(x, residual, mixes, norm, torch.ones(1, dtype=torch.bool))
+    args = fn.call_args.args
+    assert type(args[4]) is torch.Tensor
+    assert args[4].data_ptr() == weight.data_ptr()
+    assert all(type(arg) is torch.Tensor for arg in args if isinstance(arg, torch.Tensor))

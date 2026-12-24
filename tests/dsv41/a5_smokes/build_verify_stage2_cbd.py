@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.ops import cannbot_dsl as cbd
 from vllm_ascend.ops.cannbot_dsl import outputs
 from vllm_ascend.ops.cannbot_dsl.accuracy import check, check_accuracy, inputs, poison, stock
 from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, OPS, artifact_path, build
@@ -47,6 +48,27 @@ def graph_check(fn, op, width, limit, eps):
             if previous is not None and not all(torch.equal(t.view(torch.uint8), p) for t, p in zip(out, previous)):
                 raise AssertionError(f"non-deterministic replay: {op} H={width}")
             previous = [t.view(torch.uint8).clone() for t in out]
+
+
+def parameter_graph_check(weight, run):
+    """Exercise the installed runtime provider after plain-Tensor warmup."""
+    cbd.preload_all(warmup=cbd._warmup)
+    parameter = torch.nn.Parameter(weight, requires_grad=False)
+    base = cbd._as_base_tensor(parameter)
+    if type(base) is not torch.Tensor or base.data_ptr() != parameter.data_ptr():
+        raise AssertionError("CBD Parameter conversion must alias the same device storage")
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        out = run(parameter)
+        if out is None:
+            raise AssertionError("CBD runtime wrapper bypassed the preloaded provider")
+    with torch.npu.stream(stream):
+        poison(out)
+        graph.replay()
+    torch.npu.current_stream().wait_stream(stream)
+    return out
 
 
 def time_us(call, iterations, replays):
@@ -115,6 +137,10 @@ def main():
             print(f"Checking {path}", flush=True)
             try:
                 build(op, width, partial(verify, op, width, opts))
+                if op == "rmsnorm_mxquant":
+                    args = inputs(op, width, 16, 37, opts.limit, opts.eps)
+                    out = parameter_graph_check(args[1], partial(cbd.rmsnorm_mxquant, args[0], eps=args[2]))
+                    check(op, out, stock(op, args), f"H={width} Parameter graph")
             except Exception:
                 traceback.print_exc()
                 failures.append(path.name)

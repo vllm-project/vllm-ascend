@@ -599,3 +599,41 @@ def test_hc_mask_fallback_and_mx_outputs(cbd, monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_CBD_HC_POST_NORM", "0")
     assert cbd.hc_post_norm(x, r, mixes, norm) is None
     assert fn.call_count == 2
+
+
+@pytest.fixture
+def real_torch():
+    # Resolve before the isolated CBD fixture installs its hardware-free stubs.
+    return pytest.importorskip("torch")
+
+
+def test_rms_parameter_storage(real_torch, cbd, monkeypatch):
+    torch = real_torch
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    cbd.torch = torch
+    cbd._supported = lambda _: True
+    fn = Mock()
+    cbd.lookup = Mock(return_value=fn)
+    weight = torch.nn.Parameter(torch.zeros(512, dtype=torch.bfloat16))
+    x = torch.zeros(1, 512, dtype=torch.bfloat16)
+    assert cbd._as_base_tensor(x) is x
+    with torch.inference_mode():
+        cbd.rmsnorm_mxquant(x, weight, 1e-6)
+    arg = fn.call_args.args[1]
+    assert type(arg) is torch.Tensor
+    assert arg.data_ptr() == weight.data_ptr()
+
+
+def test_provider_normalizes_all_tensor_slots(cbd):
+    class Subclass(Tensor):
+        def as_subclass(self, cls):
+            view = cls(self.shape, self.dtype)
+            view.storage = self
+            return view
+
+    x, weight, out = (Subclass((4,)) for _ in range(3))
+    fn = Mock()
+    cbd._invoke(fn, x, weight, 1e-6, out)
+    a, b, eps, y = fn.call_args.args
+    assert all(type(arg) is Tensor for arg in (a, b, y))
+    assert (a.storage, b.storage, eps, y.storage) == (x, weight, 1e-6, out)
