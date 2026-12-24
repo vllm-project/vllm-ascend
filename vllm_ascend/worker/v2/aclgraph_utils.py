@@ -48,6 +48,7 @@ from vllm_ascend.compilation.updatable_graph import (
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.static_kernel_capture import StaticKernelBatchGraphManager
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -88,7 +89,7 @@ class AscendGraphManagerMixin:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config, key_fn=key_fn)
 
 
-class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
+class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager, StaticKernelBatchGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
     def __init__(
@@ -114,6 +115,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             ubatch_runner=ubatch_runner,
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
+        self.static_kernel_compile_group: torch.distributed.ProcessGroup | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
@@ -173,7 +175,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
-    def capture(
+    def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+        if self.static_kernel_batch_active:
+            forward_fn(CUDAGraphMode.NONE)
+        else:
+            super()._warmup_for_capture(forward_fn)
+
+    # This model-level entry point takes model inputs. The inherited capture
+    # loop in StaticKernelBatchGraphManager takes the prepared input factory.
+    def capture(  # type: ignore[override]
         self,
         model: nn.Module,
         model_state: ModelState,
@@ -196,7 +206,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
+                # The parent's super().capture() hands the factory to
+                # StaticKernelBatchGraphManager in this class's MRO.
+                return ModelCudaGraphManager.capture(
+                    self,
                     model,
                     model_state,
                     input_buffers,
