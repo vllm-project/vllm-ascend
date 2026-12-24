@@ -355,7 +355,7 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
 
 at::Tensor npu_hy4_kv_quant_sparse_flash_attention_meta(
     const at::Tensor& query, const at::Tensor&, const at::Tensor&, const at::Tensor&, double,
-    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&) {
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&) {
     TORCH_CHECK(query.dim() == 4, "HY4 sparse attention expects a BSND query");
     auto shape = query.sym_sizes().vec();
     shape[3] = 512;
