@@ -221,8 +221,8 @@ msgid "Set up using Python"
 msgstr "使用 Python 设置"
 
 #: ../../source/installation.md:124
-msgid "First, install system dependencies and configure the pip mirror:"
-msgstr "首先，安装系统依赖项并配置 pip 镜像："
+msgid "First, install the system dependencies:"
+msgstr "首先，安装系统依赖项："
 
 #: ../../source/installation.md:136
 msgid ""
@@ -358,16 +358,16 @@ msgid "vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler"
 msgstr "vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler"
 
 #: ../../source/installation.md:178
-msgid "vllm-ascend:{{ vllm_ascend_version }}-310p"
-msgstr "vllm-ascend:{{ vllm_ascend_version }}-310p"
+msgid "<code>vllm-ascend:{{ vllm_ascend_version }}-310p</code>"
+msgstr "<code>vllm-ascend:{{ vllm_ascend_version }}-310p</code>"
 
 #: ../../source/installation.md:178
 msgid "Atlas 300I"
 msgstr "Atlas 300I"
 
 #: ../../source/installation.md:178
-msgid "vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler"
-msgstr "vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler"
+msgid "<code>vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler</code>"
+msgstr "<code>vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler</code>"
 
 #: ../../source/installation.md
 msgid "Click here to see \"Build from Dockerfile\""
