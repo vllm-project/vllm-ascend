@@ -61,6 +61,7 @@ templates:
       - --host
       - "0.0.0.0"
       - --port
+      - ${PORT}
       - --tensor-parallel-size
       - ${TP_SIZE}
       - --max-model-len
@@ -104,7 +105,7 @@ templates:
       - --host
       - "0.0.0.0"
       - --port
-      - $SERVER_PORT
+      - ${PORT}
       - --tensor-parallel-size
       - ${TP_SIZE}
       - --max-model-len
@@ -164,5 +165,5 @@ benchmarks:
     max_out_len: 1024
     batch_size: 6
     request_rate: 0
-    baseline: 227.94
+    baseline: 227.9478
     threshold: 0.97
