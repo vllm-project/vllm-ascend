@@ -145,13 +145,12 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
-        # PCP capture uses upstream InputBuffers. The dummy batch already
-        # carries its scheduled lengths, including zeroed padding rows.
+        # Keep a view of Core's CPU lengths so set_dummy_context() updates
+        # the batch in place. Ascend buffers retain the scheduled lengths.
         seq_lens_np = input_batch.seq_lens_cpu_upper_bound.numpy()
         if isinstance(input_buffers, AscendInputBuffers):
             input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding] = seq_lens_np
             input_buffers.seq_lens_np[input_batch.num_reqs_after_padding :] = 0
-            seq_lens_np = input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding]
         update_cos_sin(input_batch.positions)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(

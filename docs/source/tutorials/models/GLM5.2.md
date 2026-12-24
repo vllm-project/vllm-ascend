@@ -1836,7 +1836,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="$LOCAL_IP"
@@ -1941,7 +1941,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="<PREFILL_NODE0_IP>"
@@ -2045,7 +2045,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -2130,7 +2130,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -3604,7 +3604,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="$LOCAL_IP"
@@ -3732,7 +3732,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="<PREFILL_NODE0_IP>"
@@ -3860,7 +3860,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -3970,7 +3970,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -5841,7 +5841,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="$LOCAL_IP"
@@ -5941,7 +5941,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="<PREFILL_NODE0_IP>"
@@ -6040,7 +6040,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -6128,7 +6128,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -6280,7 +6280,7 @@ Select the tab that matches your deployment hardware.
       on Decode. Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
       Prefill sets `HCCL_BUFFSIZE=512` and Decode sets `1024`.
       Both roles set `HCCL_EXEC_TIMEOUT=3600`, `HCCL_CONNECT_TIMEOUT=1800`
-      and `ASCEND_TRANSFER_TIMEOUT=10000`.
+      and `ASCEND_TRANSFER_TIMEOUT=20000`.
     - `MooncakeConnectorV2` uses `kv_producer` on Prefill and `kv_consumer`
       on Decode, with base KV ports 30000 and 30200, respectively.
       Both roles use `VLLM_KV_CACHE_LAYOUT=HND` and MTP method `mtp`.

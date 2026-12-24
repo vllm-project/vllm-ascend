@@ -765,6 +765,27 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    def profile_adaptive_verification(self) -> None:
+        # Scope writable state to Core's timing loop, after graph capture.
+        from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
+
+        calibration = C2Calibration.for_runner(self)
+        if calibration is None:
+            return super().profile_adaptive_verification()
+
+        manager = self.adaptive_verification
+        assert manager is not None and self.cudagraph_manager is not None
+        self.model_state.c2_calibration = calibration
+        try:
+            # Run every step on every rank. Only filter once Core resolves
+            # timings with the actual (unpadded) request count for each step.
+            with self.step_timing.collect() as timings:
+                for batch in manager.batches_to_profile(self.cudagraph_manager.captured_token_counts()):
+                    self._dummy_run(**batch, skip_eplb=True)
+        finally:
+            self.model_state.c2_calibration = None
+        manager.set_initial_cost_curves([sample for sample in timings if calibration.fits(sample.num_reqs)])
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""

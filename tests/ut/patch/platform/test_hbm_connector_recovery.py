@@ -69,7 +69,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     backend = NS(
         store=calls.store,
         _store_init_lock=threading.Lock(),
-        _device_regions={100: 20},
+        _registered_regions={100: 20},
         _released_regions={100},
     )
     calls.store.close.return_value = None
@@ -103,7 +103,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         )
         if name.startswith("release"):
             regions = method([pool, pd], 1)
-            assert not backend._device_regions and not backend._released_regions
+            assert not backend._registered_regions and not backend._released_regions
         else:
             method(NS(), [pool, pd], regions)
     assert backend.store.engine is manager.transfer_engine
