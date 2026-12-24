@@ -52,6 +52,10 @@ def test_assemble_index_pool_groups(cases, axes):
 
     actual = assemble_index_pool_groups(cache.npu(), table.npu(), 64, 656, keys.npu(), 1 if axes == 1 else 2, segments)
     coords = torch.stack(history) if history else torch.empty(0, axes, dtype=torch.int64)
-    expected = torch.cat(rows).float(), torch.tensor(sources, dtype=torch.int32), coords[:, 0] if axes == 1 else coords.T
+    expected = (
+        torch.cat(rows).float(),
+        torch.tensor(sources, dtype=torch.int32),
+        coords[:, 0] if axes == 1 else coords.T,
+    )
     for output, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(output.cpu(), reference, atol=0, rtol=0)
