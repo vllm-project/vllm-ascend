@@ -1,4 +1,4 @@
-test_name: "Qwen3.5-397B-A17B-W4A8C8-128k-1P1D"
+test_name: "Qwen35-397B-A17B-W4A8C8-MTP-128k-1P1D"
 model: "mamashengde/Qwen3.5-397B-A17B-W4A8C8-MTP-QuaRot"
 num_nodes: 2
 npu_per_node: 16

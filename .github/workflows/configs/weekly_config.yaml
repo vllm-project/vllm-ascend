@@ -70,8 +70,8 @@ a3:
         config_file_path: Qwen3.5-397B-w4a8_128k-1k-90-50-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
         size: 3
-      - name: Qwen3.5-397B-A17B-W4A8C8-128k-1P1D
-        config_file_path: Qwen3.5-397B-A17B-W4A8C8-128k-1P1D.yaml
+      - name: Qwen35-397B-A17B-W4A8C8-MTP-128k-1P1D
+        config_file_path: Qwen35-397B-A17B-W4A8C8-MTP-128k-1P1D.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
         size: 2
       - name: GLM-5.2-W4A8C8-1M-PD-DCP
