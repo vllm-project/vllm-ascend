@@ -542,7 +542,7 @@ curl -fsS "http://${DECODE_HOST_IP}:18085/v1/chat/completions" \
     }'
 ```
 
-Example response from the 4P8D coordinator (model alias normalized to match Section 5.1, reasoning and unrelated fields omitted):
+Example response from the 4P8D coordinator:
 
 ```json
 {
