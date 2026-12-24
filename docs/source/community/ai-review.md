@@ -123,8 +123,6 @@ The review rules live in `.github/agent-review/` and follow the project's owners
 ├── L0/general.md          # general defect and evidence criteria
 ├── domains.yaml           # coarse path-glob → domain registry (maintainers)
 ├── L1/checklist.md        # cross-domain global rules (maintainers)
-├── L1/principles.md       # three-step review logic chain (purpose → implementation → architecture)
-├── L1/reviewer-rules.md   # reviewer-experience rules (L1#rb-*)
 └── L2/<domain>/           # one directory per domain, owned by that
     └── checklist.md       #   domain's CODEOWNERS owners
 ```

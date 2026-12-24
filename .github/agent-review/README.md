@@ -11,8 +11,6 @@ rules.
 ├── domains.yaml           # Maps file path globs to L2 review domains
 ├── L0/general.md          # Universal defect checks and do-not-report exclusions
 ├── L1/checklist.md        # Project-wide rules distilled from AGENTS.md
-├── L1/principles.md       # Three-step review logic chain (purpose → implementation → architecture)
-├── L1/reviewer-rules.md   # Reviewer-experience rules (L1#rb-*)
 ├── L2/<domain>/
 │   ├── checklist.md       # Domain-specific review rules (gated by CODEOWNERS)
 │   └── lessons/*.md       # Optional experience cards (auto-indexed if entries have rule IDs)

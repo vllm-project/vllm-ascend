@@ -19,10 +19,12 @@ Read linked documentation when it applies to the current task, using the relevan
 ## Table of Contents
 
 - [Domain-specific instructions](#domain-specific-instructions)
+- [Configuration](#configuration)
 - [Code Style](#code-style)
     - [Rules Enforced by Lint](#rules-enforced-by-lint)
     - [Python Conventions](#python-conventions)
     - [Naming Conventions](#naming-conventions)
+- [Architecture and Workarounds](#architecture-and-workarounds)
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
     - [Three-step PR reasoning](#three-step-pr-reasoning)
     - [Duplicate-work checks](#duplicate-work-checks)
@@ -60,6 +62,12 @@ Follow linked references as needed.
 
 ---
 
+## Configuration
+
+- **Prefer automatic derivation**: Before adding a field to `AscendConfig` or a new `additional_config` key, check whether the value can be inferred from the model, hardware profile, or existing configuration. Adding an external parameter is the last resort.
+- **Document user-visible keys**: A new user-visible configuration key must be documented in `docs/source/user_guide/configuration/additional_config.md` with key, type, default, valid range, and when it takes effect, plus migration notes when behavior changes. The release note fragment must be named after the PR number.
+- **Validate at startup**: External parameters must be validated for unsupported hardware or combinations at startup: raise an error or explicitly reject in `platform.py` (`check_and_update_config` / `_validate_model_config`) or in `AscendConfig` validation, rather than failing at runtime.
+
 ## Code Style
 
 ### Rules Enforced by Lint
@@ -90,12 +98,32 @@ CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not ru
 
 - **Constants and Naming**: Follow the surrounding module. Introduce a named constant when a number's meaning is not clear at its use site, and use names that describe functionality rather than implementation details. No lint checks this.
 
+- **Simplify conditions**: A judgment with too many conditions must be simplified, or each condition must have a comment explaining why it is necessary. Avoid long boolean chains, nested `if` stacks, and repeated special cases in shared paths.
+
+- **English only**: Comments, documentation, and tests must be in English. Chinese comments in code, tests, or English documentation are not allowed. Official localization files (`README.zh.md`, `docs/source/locale/zh_CN/`) are exempt.
+
+- **Explain why**: Workarounds, compatibility paths, and special branches need a comment explaining why they are needed; otherwise readers cannot judge whether the code can be removed.
+
+- **No silent `None`**: Do not silently return `None` or silently fail. Provide a complete fallback implementation or raise an explicit error. Do not make callers add redundant `None` checks because a fallback branch is missing.
+
 ### Naming Conventions
 
 - **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `AclGraphManager`)
 - **Functions/Methods**: `snake_case` (e.g., `forward_pass`, `compute_attention`)
 - **Constants**: `ALL_UPPER_CASE`
 - **Variables**: `snake_case` (e.g., `token_ids`, `sequence_lengths`)
+
+## Architecture and Workarounds
+
+- **Workaround sunset**: Any workaround for an operator or upstream limitation must carry a TODO comment next to the code stating the root cause (which operator or upstream limitation), the workaround, and the removal condition (upstream PR/issue number or version). Temporary code must be removable when the condition expires: state the sunset condition, link the upstream PR, and keep the workaround in one place instead of scattering compatibility branches. Prefer fixing an upstream defect or operator limitation with the upstream project or operator owner (issue, PR, or request) over keeping a long-lived fork in vllm-ascend.
+
+- **Reuse upstream**: Do not duplicate or redefine an existing upstream implementation. Reuse the upstream class or function when possible; if it cannot be reused, explain why in a comment or the PR description.
+
+- **No model-specific branches in shared paths**: Model-specific branches or classes must not leak into shared paths (for example, a `MetadataBuilder` subclass check inside `build_*`). Abstract it or add a TODO.
+
+- **Upstream first for general optimizations**: A general optimization should be proposed upstream. If it stays local, add a TODO explaining when it can be removed.
+
+- **Measure performance**: An optimization must show a measurable benefit (comparison data and scenario). Do not add a special path without it.
 
 ---
 

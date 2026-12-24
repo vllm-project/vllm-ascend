@@ -56,18 +56,12 @@ matching domain checklist to the same reviewer. Use whole checklist paths
 in `rules`. For a group covering both domains, include the shared workflow
 once and both domain checklists. Keep these together when splitting other rules.
 
-**L1 reviewer-experience rules.** When a group reviews production code,
-include `L1/principles.md` and the relevant `L1#rb-*` rules from
-`L1/reviewer-rules.md` in its `rules` (or the whole `L1/reviewer-rules.md`
-file). These are cross-domain rules distilled from past review comments; do
-not omit them when splitting a large PR into multiple groups.
-
 1. **Compact / single-focus PRs stay as 1 group.** When the substantive
    production change is small or forms one tight fix, put all required paths
    into **1 single group** with `rules` covering `L0/general.md`,
-   `L1/checklist.md`, `L1/principles.md`, `L1/reviewer-rules.md`, and all
-   relevant `L2` checklists, plus `open_ended: true`. Never split a compact PR
-   into separate code, test, and release-note groups.
+   `L1/checklist.md`, and all relevant `L2` checklists, plus
+   `open_ended: true`. Never split a compact PR into separate code, test, and
+   release-note groups.
 2. **Peel off independent sub-fixes / unrelated modules FIRST.** Before
    grouping a large PR by rules, check whether the PR bundles unrelated or
    loosely coupled bugfixes/modules alongside a main feature (for example, an
@@ -115,8 +109,8 @@ not omit them when splitting a large PR into multiple groups.
      `L1#tests-run`, plus test-specific L2 rules (e.g.,
      `L2-speculative-decoding#regression-assertion`,
      `L2-speculative-decoding#acceptance-metrics`), and optionally lightweight
-     code-hygiene L1 rules (`L1#no-new-env-vars`, `L1#no-raw-dict-config`,
-     `L1#top-level-imports`, `L1#no-new-globals`, `L1#no-magic-numbers`).
+     code-hygiene L1 rules (`L1#top-level-imports`, `L1#no-new-globals`,
+     `L1#no-magic-numbers`).
    - *Doc / release-note / CI L2 compliance (`open_ended: false`, when PR
      touches docs, release notes, or CI/E2E tests):* docs, release notes, and
      CI/E2E files; rules = `L2/doc-quality/checklist.md`,
