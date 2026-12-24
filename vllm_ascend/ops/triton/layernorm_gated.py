@@ -21,8 +21,6 @@ def _activation_id(activation: str) -> int:
     raise ValueError(f"Unsupported activation: {activation}")
 
 
-@triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
-@triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
 @triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "stride_z_token", "M", "N", "eps"])
 def _layer_norm_fwd_1pass_kernel_npu(
     X,  # pointer to the input
@@ -188,6 +186,8 @@ def layer_norm_fwd_npu(
         Z_HEADS=z.shape[1] if z is not None and z.ndim == 3 else 0,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
+        HAS_BIAS=bias is not None,
+        HAS_Z=z is not None,
         NORM_BEFORE_GATE=norm_before_gate,
         IS_RMS_NORM=is_rms_norm,
         ACTIVATION=_activation_id(activation),
