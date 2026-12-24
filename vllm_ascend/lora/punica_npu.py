@@ -227,11 +227,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         except Exception:
             return False
 
-    def _use_sgmv(self, rank: int | None = None) -> bool:
+    def _use_sgmv(self) -> bool:
         if not self.is_prefill:
             return False
         if self._use_triton_lora:
-            if rank is not None and use_batch_invariant_lora(rank):
+            if use_batch_invariant_lora():
                 return False
             # Standalone TP projections and embeddings may be traced before
             # capture. A fixed segment count can miss new segments on replay.
@@ -256,9 +256,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         GEMM of lora'b.
         """
 
-        expand_slice_fun: Callable = (
-            self._expand_slice_prefill if self._use_sgmv(w_t_all.size(-1)) else self._expand_slice_decode
-        )
+        expand_slice_fun: Callable = self._expand_slice_prefill if self._use_sgmv() else self._expand_slice_decode
         expand_slice_fun(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
 
     def _apply_shrink(self, y: torch.Tensor, x: torch.Tensor, w_t_all: torch.Tensor, scale: float):
@@ -272,7 +270,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
         y_org = y
         y = y.view(-1, y.shape[-1])
-        shrink_fun: Callable = self._shrink_prefill if self._use_sgmv(w_t_all.size(-2)) else self._shrink_decode
+        shrink_fun: Callable = self._shrink_prefill if self._use_sgmv() else self._shrink_decode
         shrink_fun(y, x, w_t_all, scale)
         y = y.view_as(y_org)
 

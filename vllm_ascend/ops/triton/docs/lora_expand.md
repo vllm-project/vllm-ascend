@@ -48,9 +48,14 @@ alignment and compiler options can affect binary reuse.
 
 ## Small Eager batches
 
-With `VLLM_BATCH_INVARIANT=1`, rank-8 Punica linear projections skip the
-shortcuts below. Expand uses the same per-token slot IDs as [Shrink](lora_shrink.md#eager-dispatch)
-and runs the vector kernel for every batch size.
+With `VLLM_BATCH_INVARIANT=1`, Punica skips the shortcuts below and
+uses per-token slot IDs for every rank. Direct segmented calls derive
+the row IDs on device. Triton Expand uses the vector kernel at ranks
+8, 16, 32 and 64 for every batch size, including decode batches of 64
+or more rows. The FP32 reduction uses the same order for a given rank
+and slice width. Other ranks retain the bounded Torch fallback. On
+A3/A5 with Triton, [batch-invariant initialization](../../../batch_invariant.py)
+registers a per-sample implementation of `torch.bmm` for that path.
 
 With one to four tokens and rank 8, Punica can combine both projections in one
 Triton launch per slice. Each program computes eight FP32 values and reuses
@@ -69,13 +74,15 @@ explicit intermediate buffers and unsupported layouts keep the general paths.
 
 ## Test Cases
 
-Single-card tests compute per-slot FP32 products, apply the write mode and
+Single-card replay tests compute per-slot FP32 products, apply the write mode and
 round once to the output dtype. The fixtures use exactly representable values
 and require exact equality, including disabled rows and columns outside the
 slice. They cover repeated replay with changed segment lengths and a two-slot
 Qwen3.5-27B TP4 projection (5120 → 8 → 4352) through Punica. Unexpected Torch
 fallback fails the test. The sampler test rejects further JIT compilation
 when a 288-row profile is followed by two rank-8 rows or four rank-16 rows.
+The batch-invariance test holds the FP32 input fixed and compares
+standalone Expand with a 64-row decode and a 257-row segmented projection.
 For general floating-point inputs, apply the [per-dtype tolerances and maximum error limits](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria).
 
 ```bash

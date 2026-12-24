@@ -515,7 +515,7 @@ def _lora_linear_impl(
         use_kernel = not (
             HAS_TRITON
             and wrapper._single_lora_slot
-            and not use_batch_invariant_lora(rank)
+            and not use_batch_invariant_lora()
             and packed
             and kernel_shape_supported
             and x.dtype == lora_a_stacked[0].dtype == lora_b_stacked[0].dtype == y.dtype

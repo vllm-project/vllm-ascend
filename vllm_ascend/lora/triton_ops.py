@@ -13,6 +13,7 @@ from vllm_ascend.lora.lora_ops import _lora_is_capturing
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton import lora_expand, lora_shrink
+    from vllm_ascend.ops.triton.batch_invariant.matmul import bmm_batch_invariant
 
 if TYPE_CHECKING:
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
@@ -40,7 +41,7 @@ def lora_linear(
 
     # The fused small-batch kernel needs neither scratch space nor prefill metadata.
     # Fused decode and segmented prefill reduce K in different orders.
-    invariant = HAS_TRITON and use_batch_invariant_lora(rank)
+    invariant = use_batch_invariant_lora()
     fast_path = HAS_TRITON and add_inputs and rank == 8 and not invariant
     if fast_path and rows <= 4 and not _lora_is_capturing():
         ids = wrapper._get_token_lora_indices(x)
@@ -99,7 +100,7 @@ def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, m
     # Reuse the profiled tensors. No adapter is selected, so the launches
     # preserve both the dummy forward's output and the live routing buffers.
     ids = torch.full((limit,), -1, dtype=torch.long, device=x.device)
-    invariant = use_batch_invariant_lora(weights_b[0].size(-1))
+    invariant = use_batch_invariant_lora()
     fused = (
         not invariant
         and add_inputs
@@ -141,6 +142,9 @@ def _torch_project(x, weight, out, ids, lengths, scale, add_inputs):
     # Bound the FP32 gather for large vocabularies and expert matrices.
     row_bytes = 4 * (weight.size(1) * weight.size(2) + ids.numel())
     chunk = max(1, (32 * 1024 * 1024) // row_bytes)
+    # Standalone calls can precede the engine's aten::bmm registration.
+    # Keep the contraction independent of chunk size for unsupported ranks.
+    bmm = bmm_batch_invariant if HAS_TRITON and x.device.type == "npu" and use_batch_invariant_lora() else torch.bmm
     ends = lengths.cumsum(0) if lengths is not None else None
     for start in range(0, x.size(0), chunk):
         stop = min(start + chunk, x.size(0))
@@ -153,7 +157,7 @@ def _torch_project(x, weight, out, ids, lengths, scale, add_inputs):
             slots = torch.where(seq < ids.numel(), ids[seq.clamp_max(ids.numel() - 1)], -1)
         active = (slots >= 0) & (slots < weight.size(0))
         selected = weight[slots.clamp(0, weight.size(0) - 1).long()]
-        value = torch.bmm(selected.float(), x[start:stop].float().unsqueeze(2)).squeeze(2)
+        value = bmm(selected.float(), x[start:stop].float().unsqueeze(2)).squeeze(2)
         if scale != 1.0:
             value.mul_(scale)
         target = out[start:stop]

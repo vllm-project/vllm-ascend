@@ -12,6 +12,7 @@ from vllm.lora.layers.utils import LoRAMapping
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.lora import triton_ops
 from vllm_ascend.lora.lora_ops import (
     _LORA_TRITON_BLOCK_K,
     _LORA_TRITON_K_SPLIT,
@@ -361,21 +362,22 @@ def test_lora_linear_triton_v2_aclgraph_capture_and_no_lora_skip() -> None:
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
 )
+@pytest.mark.parametrize("rank", [1, 8, 16, 32, 64, 320])
 @torch.inference_mode()
 @patch.object(envs, "VLLM_BATCH_INVARIANT", True)
-def test_rank8_lora_linear_batch_invariance() -> None:
-    # The third draw crosses a BF16 rounding boundary at column 1933 for
+def test_lora_linear_batch_invariance(rank: int) -> None:
+    # For rank 8 the third draw crosses a BF16 rounding boundary at column 1933 for
     # fused decode vs. segmented prefill on A3. Keep the two CPU streams independent.
     weights = torch.Generator().manual_seed(24523)
     inputs = torch.Generator().manual_seed(24520)
     for _ in range(3):
-        a = (torch.randn(1, 1, 8, 2048, generator=weights) * 0.05).bfloat16()
-        b = (torch.randn(1, 1, 3072, 8, generator=weights) * 0.05).bfloat16()
+        a = (torch.randn(1, 1, rank, 2048, generator=weights) * 0.05).bfloat16()
+        b = (torch.randn(1, 1, 3072, rank, generator=weights) * 0.05).bfloat16()
         x = torch.randn(33, 2048, generator=inputs).bfloat16()[0]
         base = torch.randn(33, 3072, generator=inputs).bfloat16()[0]
 
-    sizes = (4, 5, 33, 257)
-    wrapper = PunicaWrapperNPU(max(sizes), 4, "npu", lora_config=LoRAConfig(max_loras=2, max_lora_rank=8))
+    sizes = (4, 5, 33, 257) if rank == 8 else (5, 33, 64)
+    wrapper = PunicaWrapperNPU(max(sizes), 4, "npu", lora_config=LoRAConfig(max_loras=2, max_lora_rank=rank))
     bank_a = torch.cat((a, a)).npu()
     bank_b = torch.cat((b, -b)).npu()
 
@@ -392,6 +394,7 @@ def test_rank8_lora_linear_batch_invariance() -> None:
     with (
         patch.object(lora_shrink, "_launch", wraps=lora_shrink._launch) as shrink,
         patch.object(lora_expand, "_launch", wraps=lora_expand._launch) as expand,
+        patch.object(triton_ops, "bmm_batch_invariant", wraps=triton_ops.bmm_batch_invariant) as bmm,
     ):
         singles = torch.stack((base, run((1,))[0], run((2,))[0]))
         delta = b[0, 0].float() @ (a[0, 0].float() @ x.float())
@@ -401,7 +404,13 @@ def test_rank8_lora_linear_batch_invariance() -> None:
             for ids in ((1,) * rows, (1, 2, 0) + (1,) * (rows - 3)):
                 torch.testing.assert_close(run(ids), singles[list(ids)], rtol=0, atol=0)
 
-    # A fallback could also pass the equality check. Verify both real Triton launches.
+    # Check both hybrid (rank 1) and full (rank 320) BI fallback, including
+    # direct Punica calls where the global aten::bmm hook is not installed.
     calls = 2 + 2 * len(sizes)
-    assert [call.args[0] for call in shrink.call_args_list] == [lora_shrink._bgmv_rows_kernel] * calls
-    assert [call.args[0] for call in expand.call_args_list] == [lora_expand._expand_vector_kernel] * calls
+    if rank in (1, 320):
+        assert bmm.called and not expand.called
+        assert shrink.call_count == (calls if rank == 1 else 0)
+    else:
+        assert not bmm.called
+        assert [call.args[0] for call in shrink.call_args_list] == [lora_shrink._bgmv_rows_kernel] * calls
+        assert [call.args[0] for call in expand.call_args_list] == [lora_expand._expand_vector_kernel] * calls

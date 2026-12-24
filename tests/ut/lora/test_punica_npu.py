@@ -206,9 +206,9 @@ def test_single_slot_linear_mixed_input_or_padding(input_dtype, padding):
         torch.testing.assert_close(y, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("bi,rank,per_token", [(False, 8, False), (True, 8, True), (True, 16, False)])
+@pytest.mark.parametrize("bi,rank", [(False, 8), (False, 16), (True, 1), (True, 8), (True, 16), (True, 128)])
 @pytest.mark.parametrize("path", ["linear", "single_slot", "buffer"])
-def test_batch_invariant_linear_prefill_dispatch(bi, rank, per_token, path):
+def test_batch_invariant_linear_prefill_dispatch(bi, rank, path):
     slots = 1 if path == "single_slot" else 2
     config = SimpleNamespace(max_lora_rank=rank, max_loras=slots, fully_sharded_loras=False, lora_dtype=torch.float16)
     x = torch.ones(5, 32, dtype=torch.float16)
@@ -239,17 +239,17 @@ def test_batch_invariant_linear_prefill_dispatch(bi, rank, per_token, path):
     expected[2] = 1
     torch.testing.assert_close(y, expected, atol=0, rtol=0)
     assert expand.try_sgmv_linear.called == (path == "linear" and rank == 8 and not bi)
-    if path == "single_slot" and not per_token:
+    if path == "single_slot" and not bi:
         project.assert_not_called()  # Packed matmul.
     else:
         assert project.call_count == 2
         for call in project.call_args_list:
             ids, lengths = call.args[3:5]
-            assert ids.tolist() == ([0, 0, -1, 0, 0] if per_token else [0, -1, 0])
-            assert (lengths is None) == per_token
+            assert ids.tolist() == ([0, 0, -1, 0, 0] if bi else [0, -1, 0])
+            assert (lengths is None) == bi
 
 
-@pytest.mark.parametrize("bi,rank", [(False, 8), (True, 8), (True, 16)])
+@pytest.mark.parametrize("bi,rank", [(False, 8), (False, 16), (True, 8), (True, 16)])
 def test_linear_warmup_skips_repeated_layer_shapes(bi, rank):
     seen: set[tuple] = set()
     x = torch.empty(16, 128, dtype=torch.bfloat16)
@@ -271,7 +271,7 @@ def test_linear_warmup_skips_repeated_layer_shapes(bi, rank):
         launches = (expand.try_bgmv_linear, shrink.try_lora_shrink, expand.try_lora_expand)
         counts = [op.call_count for op in launches]
         assert counts[1] and counts[2]
-        if bi and rank == 8:
+        if bi:
             expand.try_bgmv_linear.assert_not_called()
             for op in launches[1:]:
                 # Prefill can exceed max_seqs. Every warmed row must be inactive.

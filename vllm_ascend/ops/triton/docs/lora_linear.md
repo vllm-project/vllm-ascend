@@ -45,7 +45,7 @@
 - The serving fast path requires `max_loras == 1`, `fully_sharded_loras == false`, and device type Atlas A2 or A3.
 - x, y, A, and B must be contiguous BF16 tensors on the same NPU.
 - Supported per-slice ranks are 8, 16, 32, and 64.
-- With `VLLM_BATCH_INVARIANT=1`, Punica bypasses the packed path for rank-8 slices and uses per-token [Shrink](lora_shrink.md#eager-dispatch) and [Expand](lora_expand.md#small-eager-batches) instead.
+- With `VLLM_BATCH_INVARIANT=1`, A3 Punica bypasses the packed path at every rank and uses per-token [Shrink](lora_shrink.md#eager-dispatch) and [Expand](lora_expand.md#small-eager-batches) instead.
 - `1 <= token_count <= 128`; the workspace and adapter-mask buffers must have capacity for 128 tokens.
 - Single-slice execution supports B in `[output_size, rank]` form with `B_TRANSPOSED=True` or a pre-transposed `[rank, output_size]` copy with `B_TRANSPOSED=False`.
 - A merged projection must provide both packed A and packed B. Its output-slice sizes must sum to `output_size`.
@@ -72,6 +72,10 @@ The single-operator accuracy test uses TP-local Qwen3.5-27B projection shapes:
 - four-slice QKVZ projection: hidden size 5120 and output slices `(1536, 512, 512, 1536)`.
 
 It tests every supported per-slice rank in `{8, 16, 32, 64}` at token counts `{1, 31, 128}`. This covers the single-slice transposed-B path, generic block-diagonal expand for lower ranks, sliced expand for ranks 32/64, the maximum token boundary, mixed base/LoRA masking, scale application, FP32 split reduction, and residual writeback.
+
+The batch-invariance test on A3/A5 compares BF16 outputs from single-token
+decode with same-slot and mixed-slot batches at ranks 8, 16, 32 and 64.
+It checks exact agreement and verifies both Triton launches.
 
 The arithmetic accuracy criterion is relative L2 error below 0.5% against a PyTorch FP32 reference. Tokens masked as base-only must remain bit-exact (`rtol=0`, `atol=0`) relative to their original y values.
 
