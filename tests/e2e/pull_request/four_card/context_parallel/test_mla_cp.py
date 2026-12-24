@@ -153,7 +153,8 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare graph-mode MLA DCP with Q replication off and on, including prefix reuse."""
-    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    for env_var in ("VLLM_DCP_Q_REPLICATE", "VLLM_BATCH_INVARIANT"):
+        monkeypatch.delenv(env_var, raising=False)
     # Check OFF against the golden, then use its verified batch as the reference for ON.
     reference = tuple(MLA_GOLDENS)
     for enabled in (False, True):
@@ -178,6 +179,7 @@ def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
         ) as runner:
             runner.model.collective_rpc("check_q_replicate", kwargs={"enabled": enabled})
+            check_cp_topology(runner, tp_size=2, pcp_size=1, dcp_size=DCP_ONLY_SIZE, interleave=1)
             reference = check_cp_prefix_cache(
                 runner,
                 prompts=MLA_PROMPTS,
@@ -208,7 +210,8 @@ def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str, use_pool: bool) -> None:
     """M3 keeps TP-local heads, M4 gathers distinct heads across TP."""
-    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    for env_var in ("VLLM_DCP_Q_REPLICATE", "VLLM_BATCH_INVARIANT"):
+        monkeypatch.delenv(env_var, raising=False)
     with ExitStack() as stack:
         transfer = start_cp_memcache_pool(stack, "mla_pcp2_dcp2") if use_pool else None
         runner = stack.enter_context(
@@ -257,7 +260,8 @@ def test_mla_pcp_dcp(monkeypatch: pytest.MonkeyPatch, dcp: int, graph_mode: str,
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mla_pcp_dcp_pd(monkeypatch: pytest.MonkeyPatch) -> None:
     """M5 transfers replicated KV from a PCP2 producer to a DCP2 consumer."""
-    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    for env_var in ("VLLM_DCP_Q_REPLICATE", "VLLM_BATCH_INVARIANT"):
+        monkeypatch.delenv(env_var, raising=False)
     with start_mooncake_pd(
         model=MLA_MODEL,
         prefill={"tp_size": 1, "pcp_size": 2, "dcp_size": 1},

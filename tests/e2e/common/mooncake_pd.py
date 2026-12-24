@@ -55,7 +55,8 @@ class _MooncakeReadTracker:
         self.tp_size = resolved_tp
         self.dcp_size = dcp_size
         self.interleave = interleave
-        self._ranks: dict[str, set[int]] = {}
+        self._bytes: dict[str, dict[int, int]] = {}
+        self._expected: dict[str, set[int]] = {}
         self._unparsed: str | None = None
         self._ready = Condition()
 
@@ -68,9 +69,23 @@ class _MooncakeReadTracker:
             return
         request_id, ranges, size, rank = match.groups()
         if int(ranges) > 0 and int(size) > 0:
+            rank_id, size_bytes = int(rank), int(size)
             with self._ready:
-                self._ranks.setdefault(request_id, set()).add(int(rank))
+                by_rank = self._bytes.setdefault(request_id, {})
+                by_rank[rank_id] = by_rank.get(rank_id, 0) + size_bytes
                 self._ready.notify_all()
+
+    def total_bytes(self, request_id: str) -> int:
+        with self._ready:
+            return sum(self._bytes.get(request_id, {}).values())
+
+    def check_exact_ranks(self) -> None:
+        with self._ready:
+            for request_id, expected in self._expected.items():
+                received = set(self._bytes.get(request_id, ()))
+                assert received == expected, (
+                    f"Unexpected Mooncake READ ranks for {request_id}: {expected=}, {received=}"
+                )
 
     def check_transfer(
         self,
@@ -81,7 +96,7 @@ class _MooncakeReadTracker:
         *,
         warm: bool,
         timeout: float = 10,
-    ) -> None:
+    ) -> int:
         local = after["local_cache_hit"] - before["local_cache_hit"]
         remote = after["external_kv_transfer"] - before["external_kv_transfer"]
         computed = after["local_compute"] - before["local_compute"]
@@ -97,12 +112,16 @@ class _MooncakeReadTracker:
         expected = {tp_rank for tp_rank in range(self.tp_size) if tp_rank % self.dcp_size in dcp_shards}
         assert expected, f"No expected Mooncake READ ranks for {request_id}"
         with self._ready:
-            received = self._ranks.setdefault(request_id, set())
-            ok = self._ready.wait_for(lambda: expected <= received, timeout)
+            by_rank = self._bytes.setdefault(request_id, {})
+            ok = self._ready.wait_for(lambda: expected <= by_rank.keys(), timeout)
+            received = set(by_rank)
             assert ok, (
                 f"Missing Mooncake READ for {request_id}: {expected=}, {received=}. "
                 f"Check INFO logging and the READ log format. Last unparsed transfer: {self._unparsed!r}"
             )
+            assert received == expected, f"Unexpected Mooncake READ ranks for {request_id}: {expected=}, {received=}"
+            self._expected[request_id] = expected
+            return sum(by_rank.values())
 
 
 class MooncakePDCluster:
@@ -147,15 +166,16 @@ class MooncakePDCluster:
         max_tokens: int,
         prev_d_metrics: dict[str, int],
         warm: bool,
-    ) -> dict[str, int]:
+    ) -> tuple[dict[str, int], str]:
         prefill = self.complete(self.p_url, prompt, max_tokens=1, kv_transfer_params={"do_remote_decode": True})
         params = prefill.get("kv_transfer_params")
         assert params and params.get("do_remote_prefill") and any(params.get("remote_block_ids", [])), prefill
         decoded = self.complete(self.d_url, prompt, max_tokens=max_tokens, kv_transfer_params=params)
         assert self.checked_text(decoded, max_tokens) == reference
         current = self.d_metrics()
-        self.reads.check_transfer(decoded["id"], prev_d_metrics, current, prefill["usage"]["prompt_tokens"], warm=warm)
-        return current
+        request_id: str = decoded["id"]
+        self.reads.check_transfer(request_id, prev_d_metrics, current, prefill["usage"]["prompt_tokens"], warm=warm)
+        return current, request_id
 
 
 def _mooncake_pd_ports(prefill_ranks: int, decode_ranks: int) -> tuple[int, int, int, int]:
@@ -210,6 +230,7 @@ def start_mooncake_pd(
     prefill_args: Sequence[str] = (),
     decode_args: Sequence[str] = (),
     interleave: int | None = None,
+    kv_connector_extra_config: dict[str, Any] | None = None,
 ) -> Iterator[MooncakePDCluster]:
     """Start one Mooncake V2 producer and consumer on a single host with DP1 and PP1."""
     p_cfg = {"tp_size": 1, "pcp_size": 1, "dcp_size": 1, "dp_size": 1, **prefill}
@@ -226,21 +247,18 @@ def start_mooncake_pd(
     p_kv, d_kv, p_port, d_port = _mooncake_pd_ports(
         p_cfg["tp_size"] * p_cfg["pcp_size"], d_cfg["tp_size"] * d_cfg["pcp_size"]
     )
-    topology = {
-        "prefill": {k: p_cfg[k] for k in ("tp_size", "pcp_size", "dcp_size", "dp_size")},
-        "decode": {k: d_cfg[k] for k in ("tp_size", "pcp_size", "dcp_size", "dp_size")},
-    }
 
     def server_args(port: int, kv_port: int, *, producer: bool) -> list[str]:
         parallel = p_cfg if producer else d_cfg
         role_args = prefill_args if producer else decode_args
-        transfer = {
+        transfer: dict[str, Any] = {
             "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_producer" if producer else "kv_consumer",
             "kv_port": kv_port,
             "kv_load_failure_policy": "fail",
-            "kv_connector_extra_config": topology,
         }
+        if kv_connector_extra_config is not None:
+            transfer["kv_connector_extra_config"] = dict(kv_connector_extra_config)
         args = [
             model,
             "--port",
@@ -288,13 +306,18 @@ def check_mooncake_pd_transfer(
     assert d_metrics["external_kv_transfer"] == before["external_kv_transfer"], "Direct D used remote KV"
 
     # Requests are serial, so each D snapshot starts the next transfer's measurement.
+    cold_id = ""
     for prompt, reference in zip(transfer_prompts, references, strict=True):
-        d_metrics = cluster.transfer_once(
+        d_metrics, cold_id = cluster.transfer_once(
             prompt, reference=reference, max_tokens=max_tokens, prev_d_metrics=d_metrics, warm=False
         )
     # The final prompt spans a complete DCP block and an unaligned tail.
     p_before = cluster.p_metrics()
-    cluster.transfer_once(
+    _, warm_id = cluster.transfer_once(
         transfer_prompts[-1], reference=references[-1], max_tokens=max_tokens, prev_d_metrics=d_metrics, warm=True
     )
     assert cluster.p_metrics()["local_cache_hit"] > p_before["local_cache_hit"], "No APC hit on P"
+    cluster.reads.check_exact_ranks()
+    cold_bytes = cluster.reads.total_bytes(cold_id)
+    warm_bytes = cluster.reads.total_bytes(warm_id)
+    assert 0 < warm_bytes < cold_bytes, f"Warm PD transfer did not reduce READ bytes: {warm_bytes=}, {cold_bytes=}"

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 from vllm.v1.metrics.reader import Counter, Vector
@@ -94,6 +95,10 @@ class TestCPTestUtils(TestBase):
             del other_impl.dcp_group
             with self.assertRaisesRegex(AssertionError, "dcp_group"):
                 probe.get_cp_topology()
+            # Non-DCPImplMixin backends (e.g. DSA-V4.1, QSA) resolve get_dcp_group() dynamically.
+            del shared_impl.dcp_group
+            probe._dcp_impl_attr = None
+            self.assertEqual(probe.get_cp_topology()["dcp"], [0, 2])
 
         runner = Mock()
         runner.model.collective_rpc.return_value = [
@@ -275,6 +280,34 @@ class TestCPTestUtils(TestBase):
         with self.assertRaisesRegex(AssertionError, "APC mismatch at 2050"):
             workload.check_cache_reuse(use_pool=False)
 
+        # Small virtual blocks (e.g. GQA block_size=16) must not hit short/medium prefixes on cold paths.
+        small_runner = self._workload_runner()
+        loggers: list[Any] = []
+        small_runner.model.llm_engine.logger_manager.stat_loggers = loggers
+        block_cache: set[tuple[str, tuple[int, ...]]] = set()
+
+        def generate_block16(inputs, sampling, **kwargs):
+            for logger in loggers:
+                _record_step(logger, 510, 2)
+                _record_step(logger, 0, 3, mode="FULL", padding=1)
+            results = []
+            for req in inputs:
+                ids = req["prompt_token_ids"]
+                salt = req["cache_salt"]
+                cached = 0
+                for end in range(16, len(ids), 16):
+                    if (salt, tuple(ids[:end])) not in block_cache:
+                        break
+                    cached = end
+                for end in range(16, len(ids) + 1, 16):
+                    block_cache.add((salt, tuple(ids[:end])))
+                output = SimpleNamespace(token_ids=ids[-sampling.max_tokens :])
+                results.append(SimpleNamespace(prompt_token_ids=ids, num_cached_tokens=cached, outputs=[output]))
+            return results
+
+        small_runner.model.generate.side_effect = generate_block16
+        check_cp_scheduling_and_cache(small_runner, virtual_block_size=16, use_pool=False, piecewise=False)
+
     @patch("tests.e2e.common.mooncake_pd._mooncake_server")
     def test_pd_ports_follow_worker_counts_after_a_gap(self, launch):
         # Skip busy port 26771. P needs one worker and D needs two, plus one scheduler each.
@@ -286,6 +319,7 @@ class TestCPTestUtils(TestBase):
                 decode={"tp_size": 2, "pcp_size": 1, "dcp_size": 2},
                 model_args=["--enable-prefix-caching"],
                 interleave=128,
+                kv_connector_extra_config={"use_layerwise": True},
             ) as cluster,
         ):
             self.assertEqual(cluster.p_url, "http://127.0.0.1:26777")
@@ -296,6 +330,7 @@ class TestCPTestUtils(TestBase):
             for cmd, role, port in zip(commands, ("kv_producer", "kv_consumer"), (26772, 26774), strict=True):
                 config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
                 self.assertEqual((config["kv_role"], config["kv_port"]), (role, port))
+                self.assertEqual(config["kv_connector_extra_config"], {"use_layerwise": True})
                 self.assertIn("--enable-prefix-caching", cmd)
 
     def test_pd_transfer_distinguishes_remote_kv_from_local_hits_and_recomputation(self):
@@ -314,16 +349,20 @@ class TestCPTestUtils(TestBase):
         cold = counts(0, 420, 422)
         warm = counts(256, 584, 423)
         read("cmpl-short", 0)
-        reads.check_transfer("cmpl-short", direct, counts(0, 4, 422), 5, warm=False, timeout=0)
-        read("cmpl-cold", 0)
-        read("cmpl-warm", 1)
+        self.assertEqual(reads.check_transfer("cmpl-short", direct, counts(0, 4, 422), 5, warm=False, timeout=0), 4096)
+        read("cmpl-short-extra", 0)
+        read("cmpl-short-extra", 1)
+        with self.assertRaisesRegex(AssertionError, "Unexpected Mooncake READ ranks"):
+            reads.check_transfer("cmpl-short-extra", direct, counts(0, 4, 422), 5, warm=False, timeout=0)
+        read("cmpl-cold", 0, size=8192)
+        read("cmpl-warm", 1, size=4096)
         read("cmpl-cold", 1, size=0)
         with self.assertRaisesRegex(AssertionError, "Missing Mooncake READ"):
             reads.check_transfer("cmpl-cold", direct, cold, 421, warm=False, timeout=0)
-        read("cmpl-cold", 1)
-        reads.check_transfer("cmpl-cold", direct, cold, 421, warm=False, timeout=0)
-        read("cmpl-warm", 0)
-        reads.check_transfer("cmpl-warm", cold, warm, 421, warm=True, timeout=0)
+        read("cmpl-cold", 1, size=8192)
+        self.assertEqual(reads.check_transfer("cmpl-cold", direct, cold, 421, warm=False, timeout=0), 16384)
+        read("cmpl-warm", 0, size=4096)
+        self.assertEqual(reads.check_transfer("cmpl-warm", cold, warm, 421, warm=True, timeout=0), 8192)
         for after in (counts(256, 164, 422), counts(0, 419, 423), counts(0, 0, 842), counts(0, 10, 422)):
             with self.subTest(after=after), self.assertRaises(AssertionError):
                 reads.check_transfer("cmpl-cold", direct, after, 421, warm=False, timeout=0)
@@ -346,11 +385,15 @@ class TestCPTestUtils(TestBase):
     @patch("tests.e2e.common.mooncake_pd.requests.get")
     def test_check_mooncake_pd_transfer_verifies_end_to_end_http_and_metrics_flow(self, mock_get, mock_post):
         reads = _MooncakeReadTracker(dcp_size=2, interleave=128)
-        for req, ranks in [("cmpl-cold0", (0,)), ("cmpl-cold1", (0, 1)), ("cmpl-warm1", (0, 1))]:
+        for req, ranks, size in [
+            ("cmpl-cold0", (0,), 4096),
+            ("cmpl-cold1", (0, 1), 8192),
+            ("cmpl-warm1", (0, 1), 4096),
+        ]:
             for rank in ranks:
                 reads.record(
                     f"KV cache transfer for requests ['{req}-0'] took 0.2 ms "
-                    f"(4 ranges, 4096 bytes). local_ip 127.0.0.1 local_device_id {rank} remote_session_id peer"
+                    f"(4 ranges, {size} bytes). local_ip 127.0.0.1 local_device_id {rank} remote_session_id peer"
                 )
 
         def prom(local, remote, compute):
@@ -364,41 +407,53 @@ class TestCPTestUtils(TestBase):
         def reply(payload):
             return SimpleNamespace(ok=True, status_code=200, text="", json=lambda: payload)
 
-        p_gets = iter([prom(0, 0, 426), prom(384, 0, 463)])
-        d_gets = iter([prom(0, 0, 10), prom(0, 0, 30), prom(0, 4, 31), prom(0, 424, 32), prom(256, 588, 33)])
-        mock_get.side_effect = lambda url, **_: next(p_gets if url.startswith("http://p/") else d_gets)
-
-        params = {"do_remote_prefill": True, "remote_block_ids": [[1, 2]]}
-        post_payloads = iter(
-            [
-                {"choices": [{"text": " Paris"}]},
-                {"choices": [{"text": " r0"}], "usage": {"completion_tokens": 16}},
-                {"choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
-                {"usage": {"prompt_tokens": 5}, "kv_transfer_params": params},
-                {"id": "cmpl-cold0", "choices": [{"text": " r0"}], "usage": {"completion_tokens": 16}},
-                {"usage": {"prompt_tokens": 421}, "kv_transfer_params": params},
-                {"id": "cmpl-cold1", "choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
-                {"usage": {"prompt_tokens": 421}, "kv_transfer_params": params},
-                {"id": "cmpl-warm1", "choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
-            ]
-        )
-        salts = []
-
-        def fake_post(url, *, json, timeout):
-            if "kv_transfer_params" not in json:
-                salts.append(json.get("cache_salt"))
-            elif url.startswith("http://d/"):
-                self.assertEqual(json["kv_transfer_params"], params)
-                self.assertNotIn("cache_salt", json)
-            return reply(next(post_payloads))
-
-        mock_post.side_effect = fake_post
         cluster = MooncakePDCluster("test", "http://p", "http://d", reads)
-        check_mooncake_pd_transfer(
-            cluster,
-            golden_prompts=["France:"],
-            expected=["France: Paris"],
-            transfer_prompts=["short", "long"],
-            max_tokens=16,
-        )
+        salts: list[str] = []
+
+        def run_flow() -> None:
+            salts.clear()
+            p_gets = iter([prom(0, 0, 426), prom(384, 0, 463)])
+            d_gets = iter([prom(0, 0, 10), prom(0, 0, 30), prom(0, 4, 31), prom(0, 424, 32), prom(256, 588, 33)])
+            mock_get.side_effect = lambda url, **_: next(p_gets if url.startswith("http://p/") else d_gets)
+            params = {"do_remote_prefill": True, "remote_block_ids": [[1, 2]]}
+            post_payloads = iter(
+                [
+                    {"choices": [{"text": " Paris"}]},
+                    {"choices": [{"text": " r0"}], "usage": {"completion_tokens": 16}},
+                    {"choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
+                    {"usage": {"prompt_tokens": 5}, "kv_transfer_params": params},
+                    {"id": "cmpl-cold0", "choices": [{"text": " r0"}], "usage": {"completion_tokens": 16}},
+                    {"usage": {"prompt_tokens": 421}, "kv_transfer_params": params},
+                    {"id": "cmpl-cold1", "choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
+                    {"usage": {"prompt_tokens": 421}, "kv_transfer_params": params},
+                    {"id": "cmpl-warm1", "choices": [{"text": " r1"}], "usage": {"completion_tokens": 16}},
+                ]
+            )
+
+            def fake_post(url, *, json, timeout):
+                if "kv_transfer_params" not in json:
+                    salts.append(json.get("cache_salt"))
+                elif url.startswith("http://d/"):
+                    self.assertEqual(json["kv_transfer_params"], params)
+                    self.assertNotIn("cache_salt", json)
+                return reply(next(post_payloads))
+
+            mock_post.side_effect = fake_post
+            check_mooncake_pd_transfer(
+                cluster,
+                golden_prompts=["France:"],
+                expected=["France: Paris"],
+                transfer_prompts=["short", "long"],
+                max_tokens=16,
+            )
+
+        run_flow()
         self.assertEqual(salts, ["golden", "reference", "reference"])
+
+        # Re-pulling already cached blocks on the warm request must fail the byte-reduction check.
+        reads.record(
+            "KV cache transfer for requests ['cmpl-warm1-0'] took 0.2 ms "
+            "(4 ranges, 8192 bytes). local_ip 127.0.0.1 local_device_id 0 remote_session_id peer"
+        )
+        with self.assertRaisesRegex(AssertionError, "did not reduce READ bytes"):
+            run_flow()
