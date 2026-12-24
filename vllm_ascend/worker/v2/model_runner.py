@@ -140,7 +140,6 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
-    get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
@@ -456,12 +455,9 @@ class NPUModelRunner(GPUModelRunner):
         return output
 
     def get_kv_cache_layer_configs(self):
-        configs = get_kv_cache_layer_configs(self.vllm_config)
-        draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
-        if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
-            for name in configs.keys() & draft_names:
-                config = configs[name]
-                configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
+        configs = super().get_kv_cache_layer_configs()
+        if not self.ascend_config.sparse_kv_offload_config.enabled:
+            return configs
         specs = apply_dspark_resident_kv_specs(
             {name: config.spec for name, config in configs.items()},
             self.vllm_config,

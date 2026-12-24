@@ -845,13 +845,14 @@
 #    Future Plan:
 #       Remove this patch once upstream stops treating alias layouts as packed.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_caches`
+#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_caches` and `bind_kv_cache_to_layers`
 #    Why:
 #       HiSparse prepares Ascend Indexer tuples before Core binds the layers.
 #       The default Indexer hook expects a single tensor and calls squeeze().
 #    How:
 #       Split Core pages once at binding so layers and connectors see the same
-#       components. Preserve native kernel mapping for HiSparse tensor views.
+#       components. Core handles aliases, context filtering and HiSparse mapping.
+#       The final layer hook accepts materialized tuples and layer adapters.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/53781
 #    Future Plan:

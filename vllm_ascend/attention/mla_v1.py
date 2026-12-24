@@ -29,7 +29,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec, compute_layer_kv_cache_shape_bytes
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -178,26 +178,7 @@ class AscendMLABackend(AttentionBackend):
         del layout
         if spec.mla_cache_layout is None:
             raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
-        if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
-            raise ValueError("MLA runtime views require component dimensions in the cache spec.")
-        # Keep the legacy 640-byte budget per token for 8-bit NoPE and 16-bit RoPE.
-        # QuantFlashMLA stores both in FP8, so the block stride skips the unused bytes.
-        # TODO(#23913): Once FIA and FlashMLA have separate backends, size each cache
-        # for its storage format (576 bytes per token for QuantFlashMLA).
-        width = spec.kv_lora_rank + spec.qk_rope_head_dim
-        if width > spec.head_size:
-            raise ValueError("MLA component widths exceed the cache head size.")
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("MLA kernel block size must divide the manager block size.")
-        # Dense MLA leaves num_head_slots unset, so spec.num_heads matches the
-        # num_kv_heads used to size each page in AscendMLAAttentionSpec.
-        blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
-        prefix = (blocks, states, heads)
-        if spec.mla_cache_layout == "token_interleaved":
-            return ((*prefix, width),), (spec.dtype,)
-        shapes = ((*prefix, spec.kv_lora_rank), (*prefix, spec.qk_rope_head_dim))
-        return shapes, (spec.dtype, spec.dtype)
+        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
 
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:
@@ -316,6 +297,9 @@ class AscendMLAAttention(MLAAttention):
                 and getattr(self.impl, "store_kv_cache_on_host", False)
             ),
             head_size=head_size,
+            rope_dtype=getattr(vllm_config.model_config, "dtype", None)
+            if getattr(self.impl, "fa_quant_layer", False)
+            else None,
             dtype=dtype,
             cache_dtype_str=cache_dtype_str,
         )

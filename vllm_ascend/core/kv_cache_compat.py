@@ -35,6 +35,8 @@ class LegacyMLAAttentionSpec(kvi.MLAAttentionSpec):
 
 @dataclass(frozen=True, kw_only=True)
 class FullAttentionSpec(kvi.AttentionSpec):
+    # PA reads whole K and V planes when the layer owns an unpadded span.
+    contiguous_cache_components: bool = False
     sliding_window: int | None = None
     attention_chunk_size: int | None = None
     is_draft: bool = field(default=False, compare=False)

@@ -309,9 +309,7 @@ def test_worker_reports_draft_specs_to_core_for_budget(pd_connector, method):
 
 
 def _mock_runner_cache_specs(specs):
-    from vllm_ascend.worker.v2 import model_runner
-
-    return patch.object(model_runner, "get_kv_cache_layer_configs", return_value=make_layer_cache_configs(specs))
+    return patch.object(GPUModelRunner, "get_kv_cache_layer_configs", return_value=make_layer_cache_configs(specs))
 
 
 def test_prefill_aux_config_delegates_to_backend_before_loading():

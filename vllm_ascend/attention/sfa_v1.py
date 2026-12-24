@@ -488,22 +488,7 @@ class AscendSFABackend(AttentionBackend):
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe the main SFA cache in physical [B, N, H, C] order."""
         del layout
-        tokens = kernel_block_size or spec.num_states
-        blocks = num_blocks * (spec.num_states // tokens)
-        if spec.uses_packed_sfa_main_cache:
-            widths: tuple[int, ...] = (spec.head_size,)
-        else:
-            if spec.qk_rope_head_dim is None:
-                raise ValueError("Unpacked SFA runtime views require qk_rope_head_dim on AscendMLAAttentionSpec.")
-            rope_dim = spec.qk_rope_head_dim
-            nope_dim = spec.kv_lora_rank if spec.kv_lora_rank is not None else spec.head_size - rope_dim
-            if nope_dim < 0 or nope_dim + rope_dim != spec.head_size:
-                raise ValueError(
-                    f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
-                )
-            widths = (nope_dim,) if rope_dim == 0 else (nope_dim, rope_dim)
-        shapes = tuple((blocks, tokens, spec.num_kv_heads, width) for width in widths)
-        return shapes, (spec.dtype,) * len(shapes)
+        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
 
     @staticmethod
     def get_name() -> str:
