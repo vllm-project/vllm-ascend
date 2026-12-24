@@ -2972,7 +2972,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
 
     @staticmethod
     def _request(num_blocks: int):
-        request = MagicMock()
+        request = MagicMock(skip_reading_external_kv=False)
         request.request_id = "r1"
         request.block_hashes = [bytes([idx]) * 32 for idx in range(num_blocks)]
         return request
