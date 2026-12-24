@@ -3,7 +3,7 @@
 """Scope the v0.34 layerwise reload traversal to device-resident layers."""
 
 from collections.abc import Iterator
-from typing import cast
+from typing import Any, cast
 
 import torch
 from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
@@ -40,3 +40,33 @@ def layerwise_reload_model(model: torch.nn.Module) -> torch.nn.Module:
         return model
     # The upstream lifecycle consumes the Module interface delegated above.
     return cast(torch.nn.Module, _LayerwiseReloadView(model))
+
+
+class LayerwiseReloadMixin:
+    """Run the upstream weight-update lifecycle with the filtered model view."""
+
+    model: torch.nn.Module
+    model_config: Any
+    device: torch.device
+
+    def start_weight_update(self) -> None:
+        from vllm.model_executor.model_loader.reload import start_reload
+
+        model = layerwise_reload_model(self.model)
+        if model is self.model:
+            super().start_weight_update()  # type: ignore[misc]
+        else:
+            start_reload(model)
+
+    def finish_weight_update(self) -> None:
+        from vllm.model_executor.model_loader.reload import finish_reload
+
+        model = layerwise_reload_model(self.model)
+        if model is self.model:
+            super().finish_weight_update()  # type: ignore[misc]
+            return
+        finish_reload(model, self.model_config, self.device)
+        self._after_weight_update_reload()
+
+    def _after_weight_update_reload(self) -> None:
+        """Engine-specific cleanup after a filtered layerwise reload."""
