@@ -234,14 +234,14 @@ presets:
       setup_url: https://github.com/vllm-project/vllm-ascend/pull/28216
       memcache_storage: dram
       memcache_client_only: true
-      model_path: ${MODEL_PATH}
+      model_path: /models/Hy4.1-Flash
       container:
         ipc: host
         note: Use an image with memcache_hybrid, MemFabric and device URMA support on both hosts.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
         volumes:
-          - ${MODEL_PATH}:${MODEL_PATH}:ro
+          - ${MODEL_PATH}:/models/Hy4.1-Flash:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
         passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR, IFACE_NAME]
       pool_config:
@@ -334,6 +334,8 @@ presets:
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_OP_EXPANSION_MODE: CCU_MS
       HCCL_USE_NET_LAYER: '0'
+      HCCL_CONNECT_TIMEOUT: '180'
+      VLLM_USE_FASTOKENS: '1'
       PYTHONHASHSEED: '0'
     roles:
       prefill:
@@ -349,7 +351,14 @@ presets:
             local_dp: 4
             http_port: 19100
             http_ports: [19100, 19101, 19102, 19103]
-        args: [--data-parallel-address, $HOST_IP, --data-parallel-rpc-port, '29500', --enforce-eager]
+        args:
+          - --host
+          - $HOST_IP
+          - --data-parallel-address
+          - '127.0.0.1'
+          - --data-parallel-rpc-port
+          - '25644'
+          - --enforce-eager
         remove_args: [--speculative-config]
         json_args:
           --compilation-config:
@@ -402,11 +411,20 @@ presets:
             local_dp: 8
             http_port: 19200
             http_ports: [19200, 19201, 19202, 19203, 19204, 19205, 19206, 19207]
-        args: [--data-parallel-address, $HOST_IP, --data-parallel-rpc-port, '29501', --cudagraph-metrics]
+        args:
+          - --host
+          - $HOST_IP
+          - --data-parallel-address
+          - '127.0.0.1'
+          - --data-parallel-rpc-port
+          - '25645'
+          - --cudagraph-metrics
         json_args:
           --compilation-config:
             mode: 0
             cudagraph_mode: FULL_DECODE_ONLY
+            decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128]
+            max_decode_cudagraph_capture_tokens: 512
           --additional-config:
             enable_mlapo: false
             enable_fused_mc2: 0
