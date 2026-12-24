@@ -91,10 +91,14 @@ EAGLE3_PCP_TARGET_MODEL = "Qwen/Qwen3-8B"
 EAGLE3_PCP_DRAFT_MODEL = "RedHatAI/Qwen3-8B-speculator.eagle3"
 
 # The random MTP model provides an output-consistency baseline, not semantic accuracy.
+# Repeat the 9-token prompt to create four requests within max_num_seqs=4 while
+# retaining a golden that is already covered by the reference run.
+MTP_PCP_PROMPTS = [*ACCURACY_PROMPTS, ACCURACY_PROMPTS[1]]
 MTP_PCP_GOLDENS = [
     "The capital of France is Salmonella团团 elsewhereッγκ",
     "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
     "The president of United States is Salmonella团团 elsewhereッγκ",
+    "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
 ]
 # Five generated tokens from the reference runs; match each three-prompt set as a whole.
 EAGLE3_PCP_GOLDENS = (
@@ -328,11 +332,15 @@ def test_dsv3_2_sfa_pcp_model_runner_v2_graph() -> None:
                 assert 11 * longest >= 9 * other_total and 9 * longest <= 11 * other_total, (
                     f"Skewed PCP decode prompts do not enable load balancing: token lengths {prompt_lens}"
                 )
-            outputs = runner.generate_greedy(PCP_DECODE_BALANCE_PROMPTS, DSV3_2_SFA_PCP_CASE.max_tokens)
+            outputs = runner.generate_greedy_logprobs(
+                PCP_DECODE_BALANCE_PROMPTS,
+                DSV3_2_SFA_PCP_CASE.max_tokens,
+                num_logprobs=None,
+            )
         assert len(outputs) == len(PCP_DECODE_BALANCE_PROMPTS)
         token_outputs = []
-        for token_ids, output_text in outputs:
-            assert token_ids, "Each request should return at least one generated token"
+        for token_ids, output_text, _ in outputs:
+            assert len(token_ids) >= 2, "Each request should decode at least two generated tokens"
             assert output_text, "Each request should return non-empty text"
             token_outputs.append(token_ids)
         outputs_by_policy[balance_policy] = token_outputs
@@ -429,7 +437,7 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
 MTP_PCP_CASE = AccuracyCase(
     name="mtp_mla_pcp",
     model=MTP_PCP_MODEL,
-    prompts=ACCURACY_PROMPTS,
+    prompts=MTP_PCP_PROMPTS,
     expected_outputs=MTP_PCP_GOLDENS,
     # The random MTP head accepts no drafts; a zero golden cannot guard acceptance regressions.
     max_tokens=32,
