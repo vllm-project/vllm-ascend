@@ -908,37 +908,96 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
+        self._async_load_destination_blocks: dict[str, set[int]] = {}
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids
         )
 
+    def _failed_load_ids(self) -> set[str]:
+        if not hasattr(self, "_failed_external_load_req_ids"):
+            self._failed_external_load_req_ids = set()
+        return self._failed_external_load_req_ids
+
+    def _destination_blocks(self) -> dict[str, set[int]]:
+        if not hasattr(self, "_async_load_destination_blocks"):
+            self._async_load_destination_blocks = {}
+        return self._async_load_destination_blocks
+
+    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        request_id = request.request_id
+        load_spec = self.load_specs.get(request_id)
+        request_and_blocks = self._unfinished_requests.get(request_id)
+        destination_blocks: set[int] = set()
+        if (
+            self.load_async
+            and load_spec is not None
+            and load_spec.can_load
+            and num_external_tokens > 0
+            and request_and_blocks is not None
+            and len(request_and_blocks[1]) == 1
+        ):
+            block_size = self.grouped_block_size[0]
+            start = load_spec.vllm_cached_tokens // block_size
+            end = (load_spec.kvpool_cached_tokens + block_size - 1) // block_size
+            destination_blocks = {
+                block_id for block_id in request_and_blocks[1][0][start:end] if block_id != NULL_BLOCK_ID
+            }
+        if destination_blocks:
+            self._destination_blocks()[request_id] = destination_blocks
+        else:
+            self._destination_blocks().pop(request_id, None)
+
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
-            for request_id in self._async_loading_req_ids & connector_output.failed_recving:
+        failed_ids = self._failed_load_ids()
+        destinations = self._destination_blocks()
+        failed_recving = getattr(connector_output, "failed_recving", None) or set()
+        if failed_recving:
+            for request_id in self._async_loading_req_ids & failed_recving:
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
-                    self._failed_external_load_req_ids.add(request_id)
-        # The ordinary store fails a one-group load through the per-block
-        # channel instead. A key stays visible to lookup while its GET fails,
-        # and Core reschedules the request with zero computed tokens right
-        # after: offered the same hit again, it would reload and fail every
-        # step instead of recomputing.
-        invalid_block_ids = connector_output.invalid_block_ids
+                    failed_ids.add(request_id)
+        invalid_block_ids = getattr(connector_output, "invalid_block_ids", None)
         if invalid_block_ids:
-            for request_id in self._async_loading_req_ids:
+            for request_id, destination_blocks in list(destinations.items()):
+                if request_id not in self._async_loading_req_ids:
+                    continue
                 request_and_blocks = self._unfinished_requests.get(request_id)
-                if request_and_blocks is not None and not request_and_blocks[0].is_finished():
-                    if any(block in invalid_block_ids for group in request_and_blocks[1] for block in group):
-                        self._failed_external_load_req_ids.add(request_id)
+                if request_and_blocks is None or request_and_blocks[0].is_finished():
+                    continue
+                if any(block_id != NULL_BLOCK_ID and block_id in invalid_block_ids for block_id in destination_blocks):
+                    failed_ids.add(request_id)
+        finished_recving = getattr(connector_output, "finished_recving", None) or set()
+        for request_id in finished_recving | failed_recving:
+            destinations.pop(request_id, None)
         super().update_connector_output(connector_output)
-        meta = connector_output.kv_connector_worker_meta
+        meta = getattr(connector_output, "kv_connector_worker_meta", None)
         if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
             self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
+
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
+    ) -> AscendConnectorMetadata:
+        failed_ids = self._failed_load_ids()
+        destinations = self._destination_blocks()
+        for request_id in scheduler_output.finished_req_ids:
+            failed_ids.discard(request_id)
+            destinations.pop(request_id, None)
+        for request_id in scheduler_output.preempted_req_ids:
+            if request_id not in self._newly_allocated_req_ids:
+                destinations.pop(request_id, None)
+        return super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
+
+    def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
+        self._failed_load_ids().discard(request.request_id)
+        self._destination_blocks().pop(request.request_id, None)
+        return super().request_finished(request, block_ids)
 
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
-        self._failed_external_load_req_ids.discard(request.request_id)
+        self._failed_load_ids().discard(request.request_id)
+        self._destination_blocks().pop(request.request_id, None)
         return super().request_finished_all_groups(request, block_ids)
 
     def has_pending_push_work(self) -> bool:
@@ -956,7 +1015,13 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 list(tracker.sending_blocks),
             )
             return False
-        return super().reset_store()
+        ok = super().reset_store()
+        if ok:
+            if hasattr(self, "_failed_external_load_req_ids"):
+                self._failed_external_load_req_ids.clear()
+            if hasattr(self, "_async_load_destination_blocks"):
+                self._async_load_destination_blocks.clear()
+        return ok
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
         """Retain checkpoint sources and live SWA blocks for the bulk save."""
