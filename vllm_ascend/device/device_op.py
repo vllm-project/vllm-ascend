@@ -272,13 +272,13 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def get_dsa_lightning_indexer_op():
-        """Return the delivered quant-lightning-indexer operator, if any."""
-        return None
+        """Return the quant-lightning-indexer operator for DeepSeek-V4."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2
 
     @staticmethod
     def get_dsa_lightning_indexer_metadata_op(**kwargs):
-        """Return metadata for the delivered QLI operator, if one is used."""
-        return None
+        """Return metadata for the DeepSeek-V4 QLI operator."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**kwargs)
 
     @staticmethod
     def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
@@ -2506,24 +2506,31 @@ class A6DeviceAdaptor(A5DeviceAdaptor):
 
     @staticmethod
     @cache
-    def _load_cann_transformer_op(op_name: str):
+    def _load_cann_transformer_op(op_name: str, *, required: bool = True):
         try:
             import_module("cann_ops_transformer")
-        except ImportError:
+        except ImportError as exc:
+            if required:
+                raise RuntimeError(
+                    f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile."
+                ) from exc
             return None
-        return getattr(torch.ops.cann_ops_transformer, op_name, None)
+        op = getattr(torch.ops.cann_ops_transformer, op_name, None)
+        if op is None and required:
+            raise RuntimeError(f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile.")
+        return op
 
     @staticmethod
     def get_dsa_lightning_indexer_op():
         if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            return None
+            return A5DeviceAdaptor.get_dsa_lightning_indexer_op()
         _, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
         return quant_li_op
 
     @staticmethod
     def get_dsa_lightning_indexer_metadata_op(**kwargs):
         if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            return None
+            return A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_op(**kwargs)
         metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
         kwargs.pop("device", None)
         return metadata_op(**kwargs)
@@ -2553,8 +2560,6 @@ class A6DeviceAdaptor(A5DeviceAdaptor):
         if not get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
             return A5DeviceAdaptor.mhc_pre(x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps)
         op = A6DeviceAdaptor._load_cann_transformer_op("mhc_pre_sinkhorn")
-        if op is None:
-            raise RuntimeError("cann_ops_transformer.mhc_pre_sinkhorn is required when MHC_DELIVERED is enabled.")
         # CANN mhc_pre_sinkhorn schema (aligned with #24409):
         #   (x, phi, alpha, bias, hcMult, numIters, hcEps, normEps, outFlag, pre_mix)
         # Note: hcEps precedes normEps (reversed vs in-tree npu_hc_pre_v2),
@@ -2584,8 +2589,6 @@ class A6DeviceAdaptor(A5DeviceAdaptor):
         if not get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
             return A5DeviceAdaptor.mhc_post(x, residual, post, comb)
         op = A6DeviceAdaptor._load_cann_transformer_op("mhc_post")
-        if op is None:
-            raise RuntimeError("cann_ops_transformer.mhc_post is required when MHC_DELIVERED is enabled.")
         # CANN mhc_post schema (aligned with #24409): (x=residual, h_res=comb, h_out=x, h_post=post).
         return op(residual, comb, x, post)
 
@@ -2631,8 +2634,6 @@ class A6DeviceAdaptor(A5DeviceAdaptor):
                 storage_block_size=storage_block_size,
             )
         op = A6DeviceAdaptor._load_cann_transformer_op("compressor")
-        if op is None:
-            raise RuntimeError("cann_ops_transformer.compressor is required when COMPRESSOR_DELIVERED is enabled.")
         compressed_kv = op(
             hidden_states,
             wkv_weight,
@@ -2648,7 +2649,8 @@ class A6DeviceAdaptor(A5DeviceAdaptor):
             cache_mode=1,
         )
         if compressed_kv.numel() > 0:
-            if norm_weight.dtype != torch.float32 and norm_weight.dtype != compressed_kv.dtype:
+            # npu_rms_norm accepts weight in fp32 or matching the activation dtype.
+            if norm_weight.dtype not in (torch.float32, compressed_kv.dtype):
                 norm_weight = norm_weight.to(compressed_kv.dtype)
             compressed_kv, _ = torch_npu.npu_rms_norm(compressed_kv, norm_weight, norm_eps)
             if rope_head_dim > 0:
@@ -2681,6 +2683,8 @@ class A6DeviceAdaptor(A5DeviceAdaptor):
         expert_replica_routing_table: torch.Tensor | None,
         **hash_kwargs,
     ):
+        # PTA npu_moe_gating_top_k does not support bias_vl or expert_replica_routing_table;
+        # route only text-only, non-EPLB hash gating through PTA and keep VL/EPLB on the custom op.
         if (
             get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
             and bias_vl is None
@@ -2706,7 +2710,7 @@ class A6DeviceAdaptor(A5DeviceAdaptor):
         sin = -sin if inverse else sin
         same_dtype = work.dtype == cos.dtype == sin.dtype
         if same_dtype and work.is_contiguous() and cos.is_contiguous() and sin.is_contiguous():
-            op = A6DeviceAdaptor._load_cann_transformer_op("inplace_partial_rotary_mul")
+            op = A6DeviceAdaptor._load_cann_transformer_op("inplace_partial_rotary_mul", required=False)
             if op is not None:
                 op(work, cos, sin, rotary_mode="interleave", partial_slice=[start, end])
                 return x

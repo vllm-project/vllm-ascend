@@ -584,7 +584,9 @@ def test_a6_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest.Monkey
 
     cann_op = MagicMock()
     fallback_op = MagicMock(side_effect=lambda v, c, s, rotary_mode: v + 1)
-    monkeypatch.setattr(device_op.A6DeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda _: cann_op))
+    monkeypatch.setattr(
+        device_op.A6DeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda *_args, **_kwargs: cann_op)
+    )
     monkeypatch.setattr(torch_npu, "npu_rotary_mul", fallback_op, raising=False)
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
 

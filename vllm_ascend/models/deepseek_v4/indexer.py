@@ -242,10 +242,7 @@ class AscendIndexerOps:
         metadata: typing.Any,
     ) -> torch.Tensor:
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
-        qli_op = self.device_operator.get_dsa_lightning_indexer_op()
-        if qli_op is None:
-            qli_op = torch.ops._C_ascend.npu_quant_lightning_indexer_v2
-        topk_idxs, _ = qli_op(
+        topk_idxs, _ = self.device_operator.get_dsa_lightning_indexer_op()(
             query=query,
             key=key_cache,
             weights=self.device_operator.prepare_dsa_indexer_weights(weights),

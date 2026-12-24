@@ -2054,10 +2054,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 cmp_ratio=4,
                 device=str(self.seqused_q.device),
             )
-            get_qli_metadata = getattr(DeviceOperator, "get_dsa_lightning_indexer_metadata_op", None)
-            qli_metadata = get_qli_metadata(**qli_metadata_kwargs) if get_qli_metadata is not None else None
-            if qli_metadata is None:
-                qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**qli_metadata_kwargs)
+            qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata_op(**qli_metadata_kwargs)
             metadata_cache["qli"] = qli_metadata
 
         metadata_size = qli_metadata.numel()
