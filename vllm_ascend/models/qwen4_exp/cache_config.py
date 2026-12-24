@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Any, Final
@@ -19,8 +19,10 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -29,7 +31,6 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
@@ -59,6 +60,10 @@ QSA_COMPRESSED: Final = "qsa_compressed"
 GDN: Final = "gdn"
 PLE: Final = "ple"
 HIDDEN: Final = "hidden"
+DRAFT: Final = "draft"
+DRAFT_PRIVATE: Final = "draft_private"
+_PRIVATE_ROLES: Final = (HIDDEN, PLE, DRAFT_PRIVATE)
+_ASCEND_GQA_KERNEL_BLOCK_SIZE: Final = 128
 
 
 @dataclass(frozen=True)
@@ -113,10 +118,28 @@ class Qwen4KVCacheLayout:
         shared = allocate(self.backing_size)
         return {
             owner.layer_name: allocate(self.num_blocks * _private_page_bytes(owner))
-            if owner.role in (PLE, HIDDEN)
+            if owner.role in _PRIVATE_ROLES
             else shared
             for owner in self.owners
         }
+
+    def shared_draft_backing(
+        self,
+        layer_name: str,
+        raw_slab: Any,
+        *,
+        layerwise_reuse: bool,
+    ) -> tuple[torch.Tensor, int] | None:
+        """Return ``(slab_slice, block_stride)`` for a Qwen4 draft layer aliasing ``r0``."""
+        owner = self.owner(layer_name)
+        if owner.role != DRAFT:
+            return None
+        if not isinstance(raw_slab, torch.Tensor):
+            raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
+        slot_offset, region = self.owner_region(owner)
+        # A layerwise reuse allocation already starts at this owner's anchor.
+        start = 0 if layerwise_reuse else slot_offset + region.offset
+        return raw_slab[start : start + region.size], region.block_stride
 
     def bind_owner_views(
         self,
@@ -128,9 +151,11 @@ class Qwen4KVCacheLayout:
         layerwise_reuse: bool,
         kv_cache_layout: Any = None,
     ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor | None:
-        """Bind model-owned views. Hidden states use the standard worker layout."""
+        """Bind model-owned views. Hidden and draft states use the standard worker layout."""
         owner = self.owner(layer_name)
         kv_cache_spec = owner.spec
+        if owner.role in (HIDDEN, DRAFT, DRAFT_PRIVATE):
+            return None
         if not isinstance(raw_slab, torch.Tensor):
             raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
         if owner.role == QSA_MAIN:
@@ -141,7 +166,7 @@ class Qwen4KVCacheLayout:
                 layerwise_reuse=layerwise_reuse,
                 kv_cache_layout=kv_cache_layout,
             )
-        if owner.role not in (PLE, HIDDEN):
+        if owner.role != PLE:
             slot_offset, region = self.owner_region(owner)
             if layerwise_reuse:
                 # The reuse allocation starts at this owner's anchor.
@@ -225,8 +250,6 @@ class Qwen4KVCacheLayout:
                     strict=True,
                 )
             ]
-        if owner.role == HIDDEN:
-            return None
         raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
 
     def bind_qsa_views(
@@ -293,7 +316,7 @@ class Qwen4KVCacheLayout:
             owner.layer_name
             for owner in self.owners
             if owner.slot == slot
-            and owner.role not in (HIDDEN, PLE)
+            and owner.role not in _PRIVATE_ROLES
             and owner.layer_name not in self.private_qsa_regions
         ]
 
@@ -301,7 +324,7 @@ class Qwen4KVCacheLayout:
         """Base of the owner's slot and its anchor region relative to that base."""
         if owner.layer_name in self.private_qsa_regions:
             return 0, self.private_qsa_regions[owner.layer_name]
-        name = {QSA_MAIN: "r0", QSA_RAW: "r4", QSA_COMPRESSED: "r5", GDN: "r1"}[owner.role]
+        name = {QSA_MAIN: "r0", QSA_RAW: "r4", QSA_COMPRESSED: "r5", GDN: "r1", DRAFT: "r0"}[owner.role]
         return owner.slot * self.slot_backing_size, self.region(name)
 
     def region_name_for_owner(self, layer_name: str) -> str:
@@ -310,13 +333,24 @@ class Qwen4KVCacheLayout:
             QSA_RAW: "r4",
             QSA_COMPRESSED: "r5",
             GDN: "r1",
+            DRAFT: "r0",
         }[self.owner(layer_name).role]
 
 
-def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | None:
+def _is_qsa_raw_key_owner(layer_name: str, spec: KVCacheSpec) -> bool:
+    return layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec)
+
+
+def _classify_spec(
+    layer_name: str,
+    spec: KVCacheSpec,
+    *,
+    is_draft: bool,
+    qsa_sources: Collection[str],
+) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
         return HIDDEN
-    if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
+    if _is_qsa_raw_key_owner(layer_name, spec):
         return QSA_RAW
     if (
         layer_name.endswith(".compressed_key_cache")
@@ -324,18 +358,32 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | 
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
-    # DFlash2 draft sliding-window layers own private KV storage; they are
-    # not QSA main/raw/compressed owners.
-    if is_draft and isinstance(spec, SlidingWindowSpec):
-        return HIDDEN
-    if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
+    if (
+        layer_name.endswith(".attn")
+        and isinstance(spec, FullAttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+        and layer_name[: -len(".attn")] in qsa_sources
+    ):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
         if len(spec.shapes) in (2, 3):
             return GDN
         if len(spec.shapes) == 1:
             return PLE
+    # Dense draft attention layers (sliding-window or full-attention DSpark /
+    # DFlash2) are isolated from QSA owners and aliased onto r0 when they fit.
+    if is_draft and isinstance(spec, AttentionSpec) and not isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
+        return DRAFT
     return None
+
+
+def is_qwen4_exp_kv_cache_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
+    """Return True when the groups belong to a Qwen4 QSA hybrid cache layout."""
+    return any(
+        _is_qsa_raw_key_owner(layer_name, spec)
+        for group in kv_cache_groups
+        for layer_name, spec in get_group_layer_layouts(group).items()
+    )
 
 
 def _qsa_source_name(layer_name: str, role: str) -> str:
@@ -378,35 +426,67 @@ def _real_page_size_bytes(spec: KVCacheSpec) -> int:
     return int(getattr(spec, "real_page_size_bytes", spec.page_size_bytes))
 
 
+def _draft_group_shares_r0(
+    members: list[tuple[str, KVCacheSpec]],
+    state_stride: int,
+    slot_count: int,
+) -> bool:
+    """Return True when a draft cache group can safely alias QSA main slabs."""
+    if len(members) > slot_count:
+        return False
+    for _, spec in members:
+        assert isinstance(spec, AttentionSpec)
+        if (
+            spec.dtype not in (torch.float16, torch.bfloat16)
+            or spec.page_size_padded is not None
+            or getattr(spec, "scale_dim", 0) != 0
+            or spec.state_content_bytes is not None
+            or spec.kv_quant_mode != KVQuantMode.NONE
+            or getattr(spec, "cache_dtype_str", None) not in (None, "auto", "float16", "bfloat16")
+            or spec.page_size_bytes > state_stride
+            or spec.block_size % _ASCEND_GQA_KERNEL_BLOCK_SIZE != 0
+        ):
+            return False
+        kernel_pages = spec.block_size // _ASCEND_GQA_KERNEL_BLOCK_SIZE
+        if state_stride % (kernel_pages * get_dtype_size(spec.dtype)) != 0:
+            return False
+    return True
+
+
+def _build_draft_owners(
+    draft_members: list[tuple[str, KVCacheSpec]],
+    owner_group_ids: dict[str, int],
+    state_stride: int,
+    slot_count: int,
+) -> Iterator[CacheOwner]:
+    """Share QSA main ``r0`` slabs for fitting draft groups; keep others private."""
+    groups_by_id: dict[int, list[tuple[str, KVCacheSpec]]] = {}
+    for layer_name, spec in draft_members:
+        groups_by_id.setdefault(owner_group_ids[layer_name], []).append((layer_name, spec))
+    private_slot = 0
+    for group_id, members in groups_by_id.items():
+        shared = _draft_group_shares_r0(members, state_stride, slot_count)
+        role = DRAFT if shared else DRAFT_PRIVATE
+        # Like GDN groups, each cache group receives mutually exclusive physical
+        # block IDs from the shared pool, so fitting draft slots safely restart
+        # at 0 per group_id without cross-group aliasing.
+        for slot, (layer_name, spec) in enumerate(members, start=0 if shared else private_slot):
+            yield CacheOwner(layer_name, spec, role, slot, group_id)
+        if not shared:
+            private_slot += len(members)
+
+
 def build_qwen4_kv_cache_layout(
     kv_cache_groups: list[KVCacheGroupSpec],
     num_blocks: int,
 ) -> Qwen4KVCacheLayout | None:
-    """Build shared QSA/GDN slots; PLE and hidden states have private storage."""
+    """Build shared QSA/GDN/fitting-draft slots; PLE, hidden, and fallback drafts stay private."""
 
     if num_blocks <= 0:
         raise ValueError("Qwen4 hybrid layout requires a positive block count")
-    role_members: dict[str, list[tuple[str, KVCacheSpec]]] = {
-        QSA_MAIN: [],
-        QSA_RAW: [],
-        QSA_COMPRESSED: [],
-        GDN: [],
-        PLE: [],
-        HIDDEN: [],
-    }
-    owner_group_ids: dict[str, int] = {}
-    unknown: list[tuple[str, KVCacheSpec]] = []
+    entries = []
     missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
-        is_draft = getattr(group, "is_eagle_group", False)
-        manager_config = getattr(group, "manager_config", None)
-        is_dflash_window = False
-        if manager_config is not None:
-            # Native groups retain the draft allocation policy, rather than
-            # the legacy group-level EAGLE flag.
-            from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
-
-            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
         group_spec = getattr(group, "kv_cache_spec", None)
         missing = (
             set(group.layer_names) - group_spec.kv_cache_specs.keys()
@@ -415,20 +495,47 @@ def build_qwen4_kv_cache_layout(
         )
         missing_member_specs.extend(sorted(missing))
         for layer_name, spec in get_group_layer_layouts(group, excluded_layers=missing).items():
-            owner_group_ids[layer_name] = group_id
-            if is_dflash_window and type(spec) is AttentionSpec:
-                role: str | None = HIDDEN
-            else:
-                role = _classify_spec(layer_name, spec, is_draft or is_dflash_window)
-            if role is None:
-                unknown.append((layer_name, spec))
-            else:
-                role_members[role].append((layer_name, spec))
-
-    if not role_members[QSA_RAW]:
+            entries.append((group_id, group, layer_name, spec))
+    if not any(_is_qsa_raw_key_owner(name, spec) for _, _, name, spec in entries):
         return None
     if missing_member_specs:
         raise ValueError(f"Qwen4 QSA hybrid cache layout has group members without cache specs: {missing_member_specs}")
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    qsa_source_names = {
+        name.rpartition(".indexer.")[0]
+        for _, _, name, spec in entries
+        if (name.endswith(".indexer.raw_key_cache") and isinstance(spec, CircularBufferSpec))
+        or (
+            name.endswith(".indexer.compressed_key_cache")
+            and isinstance(spec, MLAAttentionSpec)
+            and get_kv_cache_compression_ratio(spec) > 1
+        )
+    }
+    role_members: dict[str, list[tuple[str, KVCacheSpec]]] = {
+        QSA_MAIN: [],
+        QSA_RAW: [],
+        QSA_COMPRESSED: [],
+        GDN: [],
+        PLE: [],
+        HIDDEN: [],
+        DRAFT: [],
+    }
+    owner_group_ids: dict[str, int] = {}
+    unknown: list[tuple[str, KVCacheSpec]] = []
+    for group_id, group, layer_name, spec in entries:
+        owner_group_ids[layer_name] = group_id
+        is_draft = (
+            bool(getattr(spec, "is_draft", False))
+            or bool(getattr(group, "is_eagle_group", False))
+            or bool(getattr(group, "draft_prefix_only", False))
+            or (isinstance(group, KVCacheGroup) and group.manager_config.manager_cls is DFlashSlidingWindowManager)
+        )
+        role = _classify_spec(layer_name, spec, is_draft=is_draft, qsa_sources=qsa_source_names)
+        if role is None:
+            unknown.append((layer_name, spec))
+        else:
+            role_members[role].append((layer_name, spec))
     # PLE belongs to only the pipeline stage that owns the PLE layer, so it is
     # optional in a per-stage layout.  When present it still receives its
     # private allocation and owner mapping below.
@@ -454,7 +561,7 @@ def build_qwen4_kv_cache_layout(
     qsa_sources = sorted(source_sets[QSA_MAIN], key=_layer_sort_key)
     for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):
         role_members[role] = [qsa_by_role[role][source] for source in qsa_sources]
-    for role in (GDN, PLE, HIDDEN):
+    for role in (GDN, PLE, HIDDEN, DRAFT):
         role_members[role].sort(key=lambda item: _owner_sort_key(item[0]))
 
     dtype_sizes = {
@@ -601,6 +708,7 @@ def build_qwen4_kv_cache_layout(
         CacheOwner(layer_name, spec, HIDDEN, slot, owner_group_ids[layer_name])
         for slot, (layer_name, spec) in enumerate(role_members[HIDDEN])
     )
+    owners.extend(_build_draft_owners(role_members[DRAFT], owner_group_ids, state_stride, slot_count))
 
     regions = [
         SlabRegion("r0", 0, state_stride, num_blocks),
@@ -657,7 +765,7 @@ def build_qwen4_kv_cache_layout(
         assert region.offset % alignment == 0
         assert region.end <= slot_backing_size
     for owner in layout.owners:
-        if owner.role in (HIDDEN, PLE):
+        if owner.role in _PRIVATE_ROLES:
             continue
         base, region = layout.owner_region(owner)
         assert base + region.end <= layout.backing_size
@@ -1082,11 +1190,11 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
 def get_qwen4_exp_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int | None:
-    """Charge shared slots once, plus one private bank per PLE/hidden owner."""
+    """Charge shared slots once, plus one private bank per PLE/hidden/draft owner."""
     layout = build_qwen4_kv_cache_layout(kv_cache_groups, num_blocks=1)
     if layout is None:
         return None
-    private_bytes = sum(_private_page_bytes(owner) for owner in layout.owners if owner.role in (HIDDEN, PLE))
+    private_bytes = sum(_private_page_bytes(owner) for owner in layout.owners if owner.role in _PRIVATE_ROLES)
     return layout.backing_size + private_bytes
 
 
@@ -1099,12 +1207,22 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
+    qsa_owner_names = owners[0].union(owners[1], owners[2])
+    draft_specs = {
+        name: spec
+        for name, spec in kv_cache_spec.items()
+        if name not in qsa_owner_names
+        and isinstance(spec, AttentionSpec)
+        and not isinstance(spec, (CircularBufferSpec, HiddenStateCacheSpec, MLAAttentionSpec))
+    }
     # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
     # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
     # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
-    # mamba_page_size; pad them here before upstream get_default_groups runs
-    # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
-    # with NotImplementedError and would scale a circular buffer's block_size).
+    # mamba_page_size; pad target Qwen specs here before upstream
+    # get_default_groups runs unify_kv_cache_spec_page_size (which rejects
+    # non-divisible MLA padding with NotImplementedError and would scale a
+    # circular buffer's block_size). Keep draft specs isolated and unpadded so
+    # 1-layer PLE does not shatter multi-layer draft buckets into 1-layer groups.
     # No-op when specs are already padded.
     mamba_page_size = max(
         (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
@@ -1117,14 +1235,19 @@ def get_qwen4_exp_kv_cache_groups(
             else spec
         )
         for name, spec in kv_cache_spec.items()
+        if name not in draft_specs
     }
     groups = get_default_groups(vllm_config, aligned_specs)
     groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
+    if draft_specs:
+        groups.extend(get_default_groups(vllm_config, draft_specs))
     logger.info(
-        "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
+        "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, "
+        "%d draft owners, %d total cache groups",
         len(owners[0]) + len(owners[1]),
         len(owners[2]),
+        len(draft_specs),
         len(groups),
     )
     return groups
@@ -1153,7 +1276,7 @@ def get_qwen4_exp_kv_cache_config(
     if probe is None:
         return None
 
-    private_owners = [owner for owner in probe.owners if owner.role in (HIDDEN, PLE)]
+    private_owners = [owner for owner in probe.owners if owner.role in _PRIVATE_ROLES]
     private_bytes_per_block = sum(_private_page_bytes(owner) for owner in private_owners)
     slab_bytes_per_block = probe.slot_backing_size
     bytes_per_block = probe.backing_size + private_bytes_per_block
@@ -1184,7 +1307,7 @@ def get_qwen4_exp_kv_cache_config(
     )
 
     tensors: list[KVCacheTensor] = []
-    for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN):
+    for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN, DRAFT):
         owners_by_group: dict[tuple[int, str], list[CacheOwner]] = {}
         for owner in layout.owners:
             if owner.role == role:
@@ -1227,6 +1350,8 @@ def get_qwen4_exp_kv_cache_config(
 
 
 __all__ = [
+    "DRAFT",
+    "DRAFT_PRIVATE",
     "GDN",
     "HIDDEN",
     "PLE",
@@ -1241,6 +1366,7 @@ __all__ = [
     "get_qwen4_exp_kv_cache_config",
     "get_qwen4_exp_kv_cache_groups",
     "get_qwen4_exp_pool_bytes_per_block",
+    "is_qwen4_exp_kv_cache_groups",
     "make_qsa_indexer_views",
     "make_qsa_int8_c8_kernel_page_cache",
     "make_qsa_kernel_page_cache",

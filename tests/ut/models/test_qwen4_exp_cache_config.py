@@ -15,10 +15,14 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    legacy_group_view,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    DRAFT,
+    DRAFT_PRIVATE,
     GDN,
     HIDDEN,
     PLE,
@@ -360,6 +364,13 @@ def _allocate_mrv2_kv_cache(
         full_cls_name=lambda: "qwen-cache-test",
         get_supported_kernel_block_sizes=lambda _spec: block_sizes,
         get_supported_kernel_block_sizes_for_layers=lambda _spec, _names: block_sizes,
+        get_kv_cache_shape=lambda num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str="auto": (
+            2,
+            num_blocks,
+            block_size,
+            num_kv_heads,
+            head_size,
+        ),
     )
     layers = {
         name: SimpleNamespace(get_attn_backend=lambda: backend, num_heads=1)
@@ -373,13 +384,14 @@ def _allocate_mrv2_kv_cache(
     )
     raw = attn_utils_v2._allocate_kv_cache(config, {}, torch.device("cpu"))
     if use_main:
-        monkeypatch.setattr(attn_utils_v2, "_allocate_kv_cache", lambda *_, **__: raw)
-        caches = attn_utils_v2.allocate_kv_cache_main(
-            config,
-            torch.device("cpu"),
-            KVCacheLayout.BLNHC,
-            block_sizes,
-        )
+        with monkeypatch.context() as local_patch:
+            local_patch.setattr(attn_utils_v2, "_allocate_kv_cache", lambda *_, **__: raw)
+            caches = attn_utils_v2.allocate_kv_cache_main(
+                config,
+                torch.device("cpu"),
+                KVCacheLayout.BLNHC,
+                block_sizes,
+            )
     else:
         groups = [
             SimpleNamespace(
@@ -1582,3 +1594,354 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     raw_plan = builder.get_kv_cache_config_from_groups(vllm_config, raw_groups, num_blocks=5)
     aligned_plan = builder.get_kv_cache_config_from_groups(vllm_config, aligned_groups, num_blocks=5)
     assert raw_plan.kv_cache_tensors == aligned_plan.kv_cache_tensors
+
+
+def _dspark_target_specs() -> dict[str, KVCacheSpec]:
+    base_specs = _ungrouped_qwen_specs()
+    main_page = max(
+        spec.page_size_bytes
+        for name, spec in base_specs.items()
+        if name.endswith(".attn") and isinstance(spec, FullAttentionSpec)
+    )
+    return {
+        name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
+        for name, spec in base_specs.items()
+    }
+
+
+def _dspark_vllm_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=135168,
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            supports_kv_cache_grouping=False,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            num_gpu_blocks_override=3,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(
+                is_layer_compact=True, is_block_compact=True, is_block_outermost=False
+            ),
+        ),
+        max_in_flight_tokens=4096,
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+
+
+def _assert_dspark_draft_views(
+    name_specs: list[tuple[str, int, int]],
+    *,
+    raw: dict[str, torch.Tensor],
+    caches: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    layout,
+    target_backing: torch.Tensor,
+    expected_role: str,
+    expected_unified_page: int | None = None,
+) -> None:
+    """Validate draft backing identity, shape/stride, and read/write isolation."""
+    r0 = layout.region("r0")
+    written: list[tuple[str, int, int, int]] = []
+    for idx, (name, expected_heads, block_id) in enumerate(name_specs):
+        owner = layout.owner(name)
+        assert owner.role == expected_role
+        k_cache, v_cache = caches[name]
+        sub_blocks = owner.spec.block_size // 128
+        assert k_cache.shape == v_cache.shape == (3 * sub_blocks, 128, expected_heads, 64)
+        if expected_role == DRAFT:
+            assert raw[name] is target_backing
+            assert k_cache.untyped_storage().data_ptr() == target_backing.untyped_storage().data_ptr()
+            assert v_cache.untyped_storage().data_ptr() == target_backing.untyped_storage().data_ptr()
+            assert k_cache.stride(0) * k_cache.element_size() == r0.block_stride // sub_blocks
+        else:
+            assert raw[name] is not target_backing
+            if expected_unified_page is not None:
+                assert raw[name].numel() == 3 * expected_unified_page
+                assert k_cache.stride(0) * k_cache.element_size() == expected_unified_page // sub_blocks
+        base_sub = block_id * sub_blocks
+        for sub in range(sub_blocks):
+            k_cache[base_sub + sub].fill_(idx * 10 + sub + 1)
+            v_cache[base_sub + sub].fill_(idx * 10 + sub + 51)
+        written.append((name, idx, base_sub, sub_blocks))
+    for name, idx, base_sub, sub_blocks in written:
+        k_cache, v_cache = caches[name]
+        for sub in range(sub_blocks):
+            assert torch.all(k_cache[base_sub + sub] == idx * 10 + sub + 1)
+            assert torch.all(v_cache[base_sub + sub] == idx * 10 + sub + 51)
+
+
+@pytest.mark.parametrize("draft_kind", ["sliding", "full"])
+def test_qwen4_dspark_draft_groups_once_shares_r0_and_falls_back_cleanly(monkeypatch, draft_kind: str) -> None:
+    """5 DSpark draft layers must stay in 1 group (not shattered by 1-layer PLE) and share r0 at 0 extra bytes."""
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    target_specs = _dspark_target_specs()
+    draft_spec = (
+        SlidingWindowSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+            is_draft=True,
+        )
+        if draft_kind == "sliding"
+        else FullAttentionSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            is_draft=True,
+        )
+    )
+    draft_names = [f"draft_model.layers.{i}.self_attn.attn" for i in range(5)]
+    specs = {**target_specs, **{name: draft_spec for name in draft_names}}
+    vllm_config = _dspark_vllm_config()
+
+    builder = AscendKVCacheConfigBuilder()
+    target_groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(target_specs))
+    groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(specs))
+
+    # All 5 draft layers stay in 1 unified group instead of 5 single-layer groups.
+    assert len(groups) == len(target_groups) + 1 == 7
+    assert groups[-1].layer_names == draft_names
+    assert builder._get_pool_bytes_per_block(vllm_config, groups) == builder._get_pool_bytes_per_block(
+        vllm_config, target_groups
+    )
+
+    plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=3)
+    raw, caches, layout = _allocate_mrv2_kv_cache(plan, monkeypatch, use_main=True)
+    assert layout is not None
+    assert [layout.owner(name).slot for name in draft_names] == [0, 1, 2, 3, 4]
+    _assert_dspark_draft_views(
+        [(name, 1, 0) for name in draft_names],
+        raw=raw,
+        caches=caches,
+        layout=layout,
+        target_backing=raw["model.layers.3.self_attn.attn"],
+        expected_role=DRAFT,
+    )
+
+    if draft_kind == "sliding":
+        # Overflowing r0 page stride falls back cleanly to private dense banks.
+        oversized = replace(draft_spec, num_kv_heads=16)
+        oversized_specs = {**target_specs, **{name: oversized for name in draft_names[:2]}}
+        fallback_groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(oversized_specs))
+        fallback_pool = get_qwen4_exp_pool_bytes_per_block(fallback_groups)
+        base_pool = get_qwen4_exp_pool_bytes_per_block(target_groups)
+        assert fallback_pool == base_pool + 2 * oversized.page_size_bytes
+        fallback_plan = builder.get_kv_cache_config_from_groups(vllm_config, fallback_groups, num_blocks=3)
+        fb_raw, fb_caches, fb_layout = _allocate_mrv2_kv_cache(fallback_plan, monkeypatch, use_main=True)
+        assert fb_layout is not None
+        _assert_dspark_draft_views(
+            [(name, 16, 0) for name in draft_names[:2]],
+            raw=fb_raw,
+            caches=fb_caches,
+            layout=fb_layout,
+            target_backing=fb_raw["model.layers.3.self_attn.attn"],
+            expected_role=DRAFT_PRIVATE,
+            expected_unified_page=oversized.page_size_bytes,
+        )
+
+        # Non-draft SWA and MLA draft specs remain loudly rejected.
+        non_draft_swa = replace(draft_spec, is_draft=False)
+        with pytest.raises(ValueError, match="unsupported"):
+            build_qwen4_kv_cache_layout(
+                [*target_groups, KVCacheGroupSpec(["model.layers.0.swa"], non_draft_swa)],
+                num_blocks=3,
+            )
+        mla_draft = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="unsupported"):
+            build_qwen4_kv_cache_layout(
+                [*target_groups, KVCacheGroupSpec(["draft.mla"], mla_draft, is_eagle_group=True)],
+                num_blocks=3,
+            )
+
+
+def test_collect_cache_layouts_keeps_qwen4_draft_specs_unpadded(monkeypatch) -> None:
+    """Collection tags draft layers and defers target padding to Qwen4 cache grouping."""
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    qsa_backend = SimpleNamespace(
+        uses_descriptor_cache_view=True,
+        customize_spec=lambda spec: spec,
+        get_supported_kernel_block_sizes=lambda _spec: [128],
+    )
+    draft_backend = SimpleNamespace(
+        uses_descriptor_cache_view=False,
+        customize_spec=lambda spec: spec,
+        get_supported_kernel_block_sizes=lambda _spec: [128],
+    )
+    main_spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    draft_spec = SlidingWindowSpec(
+        block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, sliding_window=2048
+    )
+    mamba_spec = MambaSpec(block_size=128, shapes=((64, 4), (128, 128)), dtypes=(torch.bfloat16, torch.bfloat16))
+    layer_configs: dict[str, object] = make_layer_cache_configs(
+        {
+            "model.layers.3.self_attn.attn": main_spec,
+            "draft_model.layers.0.self_attn.attn": draft_spec,
+            "model.layers.0.linear_attn": mamba_spec,
+        }
+    )
+    attn_layers = {
+        "model.layers.3.self_attn.attn": SimpleNamespace(
+            is_draft_layer=False,
+            get_attn_backend=lambda: qsa_backend,
+            align_kv_cache_with_mamba=True,
+            get_kv_cache_spec=lambda _cfg: main_spec,
+            get_kv_cache_config=lambda _cfg: layer_configs["model.layers.3.self_attn.attn"],
+        ),
+        "draft_model.layers.0.self_attn.attn": SimpleNamespace(
+            is_draft_layer=True,
+            get_attn_backend=lambda: draft_backend,
+            align_kv_cache_with_mamba=True,
+            get_kv_cache_spec=lambda _cfg: draft_spec,
+            get_kv_cache_config=lambda _cfg: layer_configs["draft_model.layers.0.self_attn.attn"],
+        ),
+        "model.layers.0.linear_attn": SimpleNamespace(
+            is_draft_layer=False,
+            defer_hybrid_cache_alignment=False,
+            get_kv_cache_spec=lambda _cfg: mamba_spec,
+            get_kv_cache_config=lambda _cfg: layer_configs["model.layers.0.linear_attn"],
+        ),
+    }
+    vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace()),
+    )
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: attn_layers)
+    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
+    monkeypatch.setattr(attn_utils_v2, "customize_layer_config", lambda _backend, cfg, _name: cfg)
+
+    collected, _ = attn_utils_v2._collect_cache_layouts(vllm_config)
+    assert collected["draft_model.layers.0.self_attn.attn"].page_size_padded is None
+    assert collected["draft_model.layers.0.self_attn.attn"].is_draft is True
+    assert collected["model.layers.3.self_attn.attn"].page_size_bytes == main_spec.page_size_bytes
+    assert collected["model.layers.0.linear_attn"].page_size_bytes == mamba_spec.page_size_bytes
+
+
+@pytest.mark.parametrize(
+    ("large_block_size", "expected_role", "expected_unified_page"),
+    [
+        (128, DRAFT, 65536),
+        (256, DRAFT_PRIVATE, 131072),
+    ],
+    ids=["fits_r0_shared", "overflows_r0_private"],
+)
+def test_qwen4_dspark_mixed_draft_page_sizes_through_default_groups(
+    monkeypatch,
+    large_block_size: int,
+    expected_role: str,
+    expected_unified_page: int,
+) -> None:
+    """Multiple draft specs with distinct page sizes run through real get_default_groups."""
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    target_specs = _dspark_target_specs()
+    small_draft = SlidingWindowSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+        sliding_window=2048,
+        is_draft=True,
+    )
+    large_draft = FullAttentionSpec(
+        block_size=large_block_size,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        is_draft=True,
+    )
+    small_names = [f"draft_model.layers.{i}.self_attn.attn" for i in range(2)]
+    large_names = [f"draft_model.layers.{i}.self_attn.attn" for i in range(2, 4)]
+    mixed_specs = {
+        **target_specs,
+        **{name: small_draft for name in small_names},
+        **{name: large_draft for name in large_names},
+    }
+    vllm_config = _dspark_vllm_config()
+
+    builder = AscendKVCacheConfigBuilder()
+    target_groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(target_specs))
+    mixed_groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(mixed_specs))
+    draft_groups = [
+        legacy_group_view(group)
+        for group in mixed_groups
+        if any(name.startswith("draft_model.") for name in group.layer_names)
+    ]
+    assert len(draft_groups) == 2
+    assert {tuple(group.layer_names) for group in draft_groups} == {tuple(small_names), tuple(large_names)}
+    for group in draft_groups:
+        assert group.kv_cache_spec.is_draft is True
+        assert group.kv_cache_spec.page_size_bytes == expected_unified_page
+
+    base_pool = get_qwen4_exp_pool_bytes_per_block([legacy_group_view(g) for g in target_groups])
+    mixed_pool = get_qwen4_exp_pool_bytes_per_block([legacy_group_view(g) for g in mixed_groups])
+    assert base_pool is not None and mixed_pool is not None
+    expected_extra = 0 if expected_role == DRAFT else 4 * expected_unified_page
+    assert mixed_pool == base_pool + expected_extra
+
+    plan = builder.get_kv_cache_config_from_groups(vllm_config, mixed_groups, num_blocks=3)
+    raw, caches, layout = _allocate_mrv2_kv_cache(plan, monkeypatch, use_main=True)
+    assert layout is not None
+    if expected_role == DRAFT:
+        from vllm.v1.core.block_pool import BlockPool
+
+        # Distinct cache groups own mutually exclusive physical block IDs from
+        # the shared BlockPool while restarting slot ordinals at 0 per group_id.
+        assert [layout.owner(name).slot for name in small_names] == [0, 1]
+        assert [layout.owner(name).slot for name in large_names] == [0, 1]
+        assert layout.owner(small_names[0]).group_id != layout.owner(large_names[0]).group_id
+
+        pool = BlockPool(num_gpu_blocks=plan.num_blocks, enable_caching=False, hash_block_size=128)
+        small_blocks = pool.get_new_blocks(1)
+        large_blocks = pool.get_new_blocks(1)
+        small_blk_id = small_blocks[0].block_id
+        large_blk_id = large_blocks[0].block_id
+        assert small_blk_id != large_blk_id
+
+        _assert_dspark_draft_views(
+            [(name, 1, small_blk_id) for name in small_names] + [(name, 2, large_blk_id) for name in large_names],
+            raw=raw,
+            caches=caches,
+            layout=layout,
+            target_backing=raw["model.layers.3.self_attn.attn"],
+            expected_role=expected_role,
+            expected_unified_page=expected_unified_page,
+        )
+
+        # Freeing small_names' block and reallocating it to large_names reclaims
+        # the block cleanly without disturbing large_names' active block.
+        pool.free_blocks(small_blocks)
+        reused_blocks = pool.get_new_blocks(1)
+        reused_blk_id = reused_blocks[0].block_id
+        assert reused_blk_id == small_blk_id
+        large_k0, large_v0 = caches[large_names[0]]
+        large_k0[reused_blk_id].fill_(99)
+        large_v0[reused_blk_id].fill_(109)
+        assert torch.all(large_k0[reused_blk_id] == 99) and torch.all(large_v0[reused_blk_id] == 109)
+        assert torch.all(large_k0[large_blk_id] == 21) and torch.all(large_v0[large_blk_id] == 71)
+
+        # Negative control: forcing both groups onto the SAME physical block ID
+        # in slot 0 must collide, proving the read/write isolation check is real.
+        small_k0, _ = caches[small_names[0]]
+        small_sub = layout.owner(small_names[0]).spec.block_size // 128
+        small_k0[large_blk_id * small_sub].fill_(77)
+        large_k0[large_blk_id].fill_(88)
+        assert not torch.all(small_k0[large_blk_id * small_sub] == 77)
+    else:
+        assert [layout.owner(name).slot for name in small_names + large_names] == [0, 1, 2, 3]
+        _assert_dspark_draft_views(
+            [(name, 1, 0) for name in small_names] + [(name, 2, 0) for name in large_names],
+            raw=raw,
+            caches=caches,
+            layout=layout,
+            target_backing=raw["model.layers.3.self_attn.attn"],
+            expected_role=expected_role,
+            expected_unified_page=expected_unified_page,
+        )

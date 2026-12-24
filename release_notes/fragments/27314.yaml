@@ -1,0 +1,4 @@
+pr: 27314
+entries:
+  - category: bugfix
+    text: Fixed Qwen4Exp DFlash2 startup with `--pipeline-parallel-size` greater than 1 when serving with `--speculative-config` and `method` set to `dflash`.

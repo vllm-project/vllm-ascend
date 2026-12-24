@@ -1,0 +1,12 @@
+pr: 24877
+entries:
+  - category: feature
+    text: >-
+      Qwen4Exp (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`) now supports DSpark
+      speculative decoding (`--speculative-config '{"method": "dspark",
+      "model": "<draft>", "num_speculative_tokens": N}'`) on Ascend MRV2 with
+      pipeline parallelism disabled (`--pipeline-parallel-size 1`). Eligible
+      DSpark and DFlash2 draft layers now reuse the target model's KV cache
+      memory instead of reserving separate per-layer KV cache pools, lowering
+      KV-cache overhead.
+    model: Qwen4-35B-A3B

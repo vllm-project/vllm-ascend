@@ -1829,18 +1829,25 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
+            shared_draft: tuple[torch.Tensor, int] | None = None
             if qwen4_cache_layout is not None:
+                layerwise_reuse = get_layerwise_reuse_layout(kv_cache_config) is not None
                 views = qwen4_cache_layout.bind_owner_views(
                     layer_name,
                     kv_cache_raw_tensors[layer_name],
                     kernel_block_size,
                     selected_kernel_block_size,
-                    layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
+                    layerwise_reuse=layerwise_reuse,
                     kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
                 )
                 if views is not None:
                     kv_caches[layer_name] = views
                     continue
+                shared_draft = qwen4_cache_layout.shared_draft_backing(
+                    layer_name,
+                    kv_cache_raw_tensors[layer_name],
+                    layerwise_reuse=layerwise_reuse,
+                )
 
             raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
@@ -1999,7 +2006,10 @@ def _reshape_kv_cache_v2(
             if not isinstance(kv_cache_spec, AttentionSpec):
                 raise TypeError(f"Unsupported KV cache spec: {type(kv_cache_spec).__name__}.")
 
-            if isinstance(raw_cache, tuple):
+            if shared_draft is not None:
+                raw_cache, page_stride_bytes = shared_draft
+                total_bytes = raw_cache.numel()
+            elif isinstance(raw_cache, tuple):
                 raw_k_tensor, raw_v_tensor = raw_cache
                 total_bytes = raw_k_tensor.numel() + raw_v_tensor.numel()
                 page_stride_bytes = kv_cache_spec.page_size_bytes
