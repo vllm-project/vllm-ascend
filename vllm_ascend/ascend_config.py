@@ -930,7 +930,7 @@ class AscendConfig:
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     enable_mega_gdn_decode: bool = False
-    """Use FlashInfer Mega GDN for A3 Qwen3.6-35B TP1 speculative decode."""
+    """Use FlashInfer Mega GDN for A3 Qwen3.6-35B TP1/TP2/TP4 speculative decode."""
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit

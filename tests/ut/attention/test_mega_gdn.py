@@ -61,6 +61,44 @@ class TestMegaGDNDecode(unittest.TestCase):
                 preload_mega_gdn_packages()
                 packages.load_op_packages.assert_called_once_with([directory], target_soc="Ascend910C")
 
+    def test_rank_local_weights(self):
+        with patch.dict(sys.modules, {"flashinfer": Mock(), "flashinfer.qwen": Mock()}):
+            gdn = import_module("vllm_ascend.attention.mega_gdn")
+
+        for tp in (1, 2, 4):
+            with self.subTest(tp=tp), patch.object(gdn.torch_npu, "get_npu_format", return_value=2):
+                v = 32 // tp
+                c, z = 8192 // tp, 4096 // tp
+                out = torch.zeros(2048, z, dtype=torch.bfloat16)
+                out[1, 0] = 3
+                layer = NS(
+                    tp_size=tp,
+                    hidden_size=2048,
+                    num_k_heads=16,
+                    num_v_heads=32,
+                    head_k_dim=128,
+                    head_v_dim=128,
+                    gqa_interleaved_layout=False,
+                    in_proj_qkvz=NS(weight=torch.zeros(2048, c + z, dtype=torch.int8), weight_scale=torch.ones(c + z)),
+                    in_proj_ba=NS(weight=torch.ones(2048, 2 * v, dtype=torch.int8), weight_scale=torch.ones(2 * v)),
+                    out_proj=NS(weight=out),
+                    conv1d=NS(weight=torch.zeros(c, 1, 4)),
+                    A_log=torch.zeros(v),
+                    dt_bias=torch.zeros(v),
+                    norm=NS(weight=torch.ones(128)),
+                )
+                params = gdn.prepare_weights(layer)
+                self.assertIs(gdn.prepare_weights(layer), params)
+                q, ba, o, conv, a_log, dt_bias, _ = params
+                self.assertEqual(q[0].shape, ((c + z) // 32, 128, 16, 32))
+                self.assertEqual(q[1].numel(), c + z)
+                self.assertEqual(ba[0].shape, ((2 * v + 31) // 32, 128, 16, 32))
+                self.assertEqual(ba[1].numel(), 2 * v)
+                self.assertEqual(ba[0].sum().item(), 2048 * 2 * v)
+                torch.testing.assert_close(o[0], out)
+                self.assertEqual(conv.shape, (4, c))
+                self.assertEqual((a_log.numel(), dt_bias.numel()), (v, v))
+
     def test_decode_output_storage(self):
         # FlashInfer is optional on CPU. Exercise the real framework dispatch.
         with patch.dict(sys.modules, {"flashinfer": Mock(), "flashinfer.qwen": Mock()}):
@@ -69,6 +107,7 @@ class TestMegaGDNDecode(unittest.TestCase):
         projection = (None, None)
         layer = NS(
             prefix="gdn",
+            tp_size=1,
             use_gdn_recoverssm=True,
             _mega_gdn_weights=(projection, projection, projection, None, None, None, None),
             kv_cache=(None, None, None),
@@ -123,4 +162,21 @@ class TestMegaGDNDecode(unittest.TestCase):
                         self.assertIn(torch.ops.aten.copy_.default, trace.ops)
                     torch.testing.assert_close(result, expected)
                     if output is not None:
+                        torch.testing.assert_close(output, expected)
+
+            for tp, reduce_results in ((2, True), (4, True), (4, False)):
+                layer.tp_size = tp
+                layer.out_proj = NS(reduce_results=reduce_results)
+                for case in ("direct", "capture", "indexed"):
+                    with (
+                        self.subTest(tp=tp, reduce_results=reduce_results, case=case),
+                        patch.object(torch.npu, "is_current_stream_capturing", return_value=case == "capture"),
+                        patch.object(gdn, "tensor_model_parallel_all_reduce", side_effect=lambda t: t * tp) as reduce,
+                    ):
+                        meta.mega_decode_tokens_contiguous = case == "direct"
+                        output = torch.empty_like(x)
+                        result = gdn.forward_mega_gdn(layer, x, output)
+                        self.assertEqual(reduce.call_count, int(reduce_results))
+                        expected = (x + 1) * (tp if reduce_results else 1)
+                        torch.testing.assert_close(result, expected)
                         torch.testing.assert_close(output, expected)

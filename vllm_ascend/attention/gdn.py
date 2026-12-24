@@ -588,7 +588,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             getattr(self, "use_gdn_recoverssm", False)
             and get_ascend_config().enable_mega_gdn_decode
-            and (self.hidden_size, self.num_k_heads, self.num_v_heads, self.tp_size) == (2048, 16, 32, 1)
+            and (self.hidden_size, self.num_k_heads, self.num_v_heads) == (2048, 16, 32)
+            and self.tp_size in (1, 2, 4)
+            and (self.tp_size == 1 or not getattr(self, "disable_tp_for_ba_proj", False))
+            and (self.tp_size == 1 or getattr(self.out_proj, "custom_op", None) is None)
             and (self.head_k_dim, self.head_v_dim, self.conv_kernel_size) == (128, 128, 4)
             and not self.gqa_interleaved_layout
             and not hasattr(self, "in_proj_qkv")

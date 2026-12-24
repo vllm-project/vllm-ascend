@@ -4,6 +4,7 @@
 import torch
 import torch_npu
 from flashinfer.qwen import mega_gdn_decode
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
@@ -20,9 +21,13 @@ def _projection(layer, inputs, outputs):
         if tuple(weight.shape) != (inputs, outputs):
             raise ValueError("Unexpected dynamic INT8 projection layout")
         scale = _nd(layer.weight_scale.to(torch.bfloat16).reshape(outputs).contiguous())
-        packed = _nd(weight.reshape(inputs // 16, 16, outputs // 32, 32).permute(2, 0, 1, 3).contiguous())
+        # TP4 BA has 16 logical outputs but NZ storage uses full 32-column tiles.
+        if outputs % 32:
+            weight = torch.nn.functional.pad(weight, (0, 32 - outputs % 32))
+        packed = _nd(weight.reshape(inputs // 16, 16, -1, 32).permute(2, 0, 1, 3).contiguous())
         return packed, scale
-    if tuple(weight.shape) == (inputs, outputs):
+    # TP2 out_proj is square. Preserve the native F.linear [out, in] orientation.
+    if inputs != outputs and tuple(weight.shape) == (inputs, outputs):
         weight = weight.t()
     if tuple(weight.shape) != (outputs, inputs):
         raise ValueError("Unexpected BF16 projection layout")
@@ -33,13 +38,19 @@ def _projection(layer, inputs, outputs):
 def prepare_weights(layer):
     if hasattr(layer, "_mega_gdn_weights"):
         return layer._mega_gdn_weights
-    if (layer.hidden_size, layer.num_k_heads, layer.num_v_heads, layer.tp_size) != (2048, 16, 32, 1):
-        raise ValueError("This Mega GDN integration is validated for Qwen3.6-35B TP1")
+    if (layer.hidden_size, layer.num_k_heads, layer.num_v_heads) != (2048, 16, 32) or layer.tp_size not in (1, 2, 4):
+        raise ValueError("This Mega GDN integration is for Qwen3.6-35B TP1/2/4")
     if layer.gqa_interleaved_layout or hasattr(layer, "in_proj_qkv"):
         raise ValueError("This integration requires the flat fused QKVZ projection")
-    h, c, z = layer.hidden_size, 8192, 4096
+    # vLLM already shards each merged projection independently at load time.
+    h = layer.hidden_size
+    local_v_heads = layer.num_v_heads // layer.tp_size
+    z = local_v_heads * layer.head_v_dim
+    c = 2 * (layer.num_k_heads // layer.tp_size) * layer.head_k_dim + z
+    if layer.A_log.numel() != local_v_heads or layer.dt_bias.numel() != local_v_heads:
+        raise ValueError("Expected one A_log and dt_bias value per local value head")
     q = _projection(layer.in_proj_qkvz, h, c + z)
-    ba = _projection(layer.in_proj_ba, h, 64)
+    ba = _projection(layer.in_proj_ba, h, 2 * local_v_heads)
     o = _projection(layer.out_proj, z, h)
     conv = _nd(layer.conv1d.weight.reshape(c, 4).t().contiguous())
     params = (
@@ -104,6 +115,9 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             gated_eps=layer.layer_norm_epsilon,
             backend="ascendc",
         )
+        # The fused kernel bypasses RowParallelLinear.forward and returns a local partial sum.
+        if layer.tp_size > 1 and layer.out_proj.reduce_results:
+            out = tensor_model_parallel_all_reduce(out)
         if capturing:
             logger.info_once(
                 "Mega GDN Decode captured with direct paged KV cache and shared page IDs.", scope="process"
