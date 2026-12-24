@@ -154,10 +154,11 @@ Then you can install `vllm` and `vllm-ascend` from a **pre-built wheel** using o
 # Install vllm-project/vllm. The newest supported version is |vllm_version|.
 pip install vllm==|pip_vllm_version|
 
-# Install vllm-project/vllm-ascend.
+# Use the Ascend package index for triton-ascend==3.2.1.
 pip install \
---extra-index-url https://mirrors.huaweicloud.com/repository/pypi/simple  \
-vllm-ascend==|pip_vllm_ascend_version|
+    --extra-index-url https://mirrors.huaweicloud.com/repository/pypi/simple \
+    --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
+    vllm-ascend==|pip_vllm_ascend_version|
 
 ```
 
@@ -245,8 +246,8 @@ Supported images as following.
 | vllm-ascend:{{ vllm_ascend_version }}-openeuler | Atlas A2 | openEuler |
 | vllm-ascend:{{ vllm_ascend_version }}-a3 | Atlas A3 | Ubuntu |
 | vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler | Atlas A3 | openEuler |
-| vllm-ascend:{{ vllm_ascend_version }}-310p | Atlas 300I | Ubuntu |
-| vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler | Atlas 300I | openEuler |
+| <code>vllm-ascend:{{ vllm_ascend_version }}-310p</code> | Atlas 300I | Ubuntu |
+| <code>vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler</code> | Atlas 300I | openEuler |
 
 :::{dropdown} Click here to see "Build from Dockerfile"
 or build IMAGE from **source code**:
