@@ -149,7 +149,7 @@ class MemcacheStoreLayoutIO:
             raise RuntimeError("Previous MemCache lease cleanup must succeed before reuse")
         # Only readers can share a lease. A local allocation can expose an
         # address before its KV has been copied and published.
-        if self._writers.intersection(keys):
+        if not self._writers.isdisjoint(keys):
             raise RuntimeError("An unpublished object already has an active local writer")
         if writing:
             if any(key in self._references for key in keys):
@@ -305,7 +305,7 @@ class MemcacheStoreLayoutIO:
                 if session.writing:
                     # WRITE_OK consumes the write lease. Failed allocations
                     # retain it until TTL. remove_lease is only for readers.
-                    self._writers.remove(plan.key)
+                    self._writers.discard(plan.key)
                     continue
                 self._references[plan.key] -= 1
                 if self._references[plan.key] == 0:

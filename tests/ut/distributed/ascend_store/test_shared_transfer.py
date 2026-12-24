@@ -294,6 +294,10 @@ def test_load_cannot_borrow_an_unpublished_write_lease(monkeypatch, layerwise):
         for tensors in caches.values():
             for tensor in tensors:
                 assert torch.all(tensor[4:6] == -99)
+        # The rejected step must not prevent another save of that prefix.
+        pool.prepare_step(step(saved_request()))
+        assert pool.saves
+        pool.abort_step()
     finally:
         pool.close()
 
