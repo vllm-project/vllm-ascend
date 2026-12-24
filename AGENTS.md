@@ -119,7 +119,7 @@ CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not ru
 
 - **Reuse upstream**: Do not duplicate or redefine an existing upstream implementation. Reuse the upstream class or function when possible; if it cannot be reused, explain why in a comment or the PR description.
 
-- **No model-specific branches in shared paths**: Model-specific branches or classes must not leak into shared paths (for example, a `MetadataBuilder` subclass check inside `build_*`). Abstract it or add a TODO.
+- **No model-specific branches in shared paths**: Model-specific branches or classes must not leak into shared paths. Abstract it or add a TODO.
 
 - **Upstream first for general optimizations**: A general optimization should be proposed upstream. If it stays local, add a TODO explaining when it can be removed.
 

@@ -20,11 +20,7 @@ CODEOWNERS). Entries cite stable IDs (`L2-external-interface#slug`).
   reason, define the variable in the centralized `env_variables` dict in
   `envs.py`, document its default, valid range and sensitivity, and reflect it
   in `docs/source/user_guide/configuration/env_vars.md`. "It is simpler" and
-  "the surrounding code already uses one" are not reasons. Examples: PR #24938
-  added `VLLM_ASCEND_SHMEM_PRELOAD`; PR #19001 exposed `enable_dense_sp` as an
-  external interface; PR #18604 defined an external interface outside
-  `ascend_config.py`; PR #23973 added a new external parameter instead of
-  reusing vLLM's.
+  "the surrounding code already uses one" are not reasons.
 
 - `L2-external-interface#config-discipline` [Default: SHOULD-FIX]: New external
   parameters must be justified, documented, and validated. Applies to new
@@ -33,23 +29,15 @@ CODEOWNERS). Entries cite stable IDs (`L2-external-interface#slug`).
   - **Prefer automatic derivation.** Before adding a field to `AscendConfig`
     or a new `additional_config` key, check whether the value can be inferred
     from the model, hardware profile, or existing configuration. Adding an
-    external parameter is the last resort. Examples: PR #25709 asked to
-    implement `get_moe_backend` on `NPUPlatform` instead of adding a param;
-    PR #19212 and PR #21014 asked whether automatic configuration is possible;
-    PR #24938 asked whether the feature can be default and the param removed.
+    external parameter is the last resort.
   - **Document user-visible keys.** A new user-visible configuration key must
     be documented in
     `docs/source/user_guide/configuration/additional_config.md` with key, type,
     default, valid range, and when it takes effect, plus migration notes when
     behavior changes. The release note fragment must be named after the PR
-    number. Examples: PR #16145 asked for `additional_config.md` and an
-    explanation of `HCCL_EVENT_TIMEOUT`/`HCCL_EXEC_TIMEOUT` values; PR #24118
-    asked to document `ascend_log`; PR #20878 flagged
-    `release_notes/fragments/46.yaml` for not matching the PR number.
+    number.
   - **Validate at startup.** External parameters must be validated for
     unsupported hardware or combinations at startup: raise an error or
     explicitly reject in `platform.py` (`check_and_update_config` /
     `_validate_model_config`) or in `AscendConfig` validation, rather than
-    failing at runtime. Examples: PR #20299 asked for A3/hierarchy validation;
-    PR #21014 asked for `_validate_model_config` to reject unsupported models
-    on A3; PR #20332 asked whether 310P is supported.
+    failing at runtime.
