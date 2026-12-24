@@ -575,9 +575,10 @@ private:
             gmB1.SetGlobalBuffer(reinterpret_cast<__gm__ AscendC::int4b_t *>(GetTensorAddr<AscendC::int4b_t>(arrayGroupIdx, reinterpret_cast<GM_ADDR>(params.ptrB1))));
             gmS.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(GetTensorAddr<int64_t>(arrayGroupIdx, reinterpret_cast<GM_ADDR>(params.ptrScale1))));
 
-            if (currentM <= L1TileShape::M) {
-                gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            }
+            // gmB1 is reused across experts. Rebinding its address preserves the previous hint.
+            gmB1.SetL2CacheHint(currentM <= L1TileShape::M
+                                   ? AscendC::CacheMode::CACHE_MODE_DISABLE
+                                   : AscendC::CacheMode::CACHE_MODE_NORMAL);
             GemmCoord inGroupProblemShape{currentM, params.problemShape.n(), params.problemShape.k()};
             LayoutA layoutA = params.layoutA.GetTileLayout(inGroupProblemShape.GetCoordMK());
             LayoutB layoutB1 = params.layoutB1;

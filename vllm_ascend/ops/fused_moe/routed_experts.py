@@ -29,7 +29,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_draft_config_context
 from vllm_ascend.ascend_forward_context import (
     _EXTRA_CTX,
     MoECommType,
@@ -419,6 +419,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.return_with_event = False
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
+        self.prepack_w4a8 = (
+            getattr(ascend_config, "enable_w4a8_weight_prepack", False) is True
+            and runner_type != "draft"
+            and not is_draft_config_context()
+            and self.quant_type == QuantType.W4A8
+        )
         if runner_type is None:
             logger.warning_once("The runner_type is not set when initializing the model config in the prefill stage")
         elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:

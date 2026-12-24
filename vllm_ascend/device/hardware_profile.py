@@ -242,6 +242,8 @@ class HardwareCapability(Enum):
     UNRESTRICTED_MLAPO = auto()
     # The device OPP provides the A8W4 GroupedMatmulSituQuantMsd operator.
     GMM1_SITU_QUANT_MSD = auto()
+    # DispatchFFNCombineW4A8 supports 256-column INT4 panels.
+    W4A8_FUSED_MC2_PANELS = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
 
@@ -448,6 +450,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.W4A8_FUSED_MC2_PANELS,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

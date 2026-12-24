@@ -17,6 +17,8 @@
 
 #ifndef ASCENDC_DISPATCH_FFN_COMBINE_W4A8_TILING_H
 #define ASCENDC_DISPATCH_FFN_COMBINE_W4A8_TILING_H
+constexpr uint32_t W4A8_PANEL_N = 256;
+
 struct DispatchFFNCombineW4A8Info {
     uint32_t M;
     uint32_t K;

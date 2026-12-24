@@ -22,16 +22,18 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import enable_fusion_gmmswigluquant
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.fused_moe.w4a8_prepack import prepack_w4a8_weight
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
@@ -234,6 +236,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        if getattr(layer, "prepack_w4a8", False) is True and (
+            _EXTRA_CTX.moe_comm_type != MoECommType.FUSED_MC2 or _EXTRA_CTX.use_mega_moe or _EXTRA_CTX.is_draft_model
+        ):
+            raise RuntimeError("Prepacked W4A8 weights require the target dispatch_ffn_combine path")
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,
@@ -329,6 +335,21 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
+        if getattr(layer, "prepack_w4a8", False) is True:
+            if self.use_expert_weight_list:
+                raise ValueError("W4A8 panel prepacking requires stacked expert weights")
+            # Both checkpoint paths above produce dense INT8 bytes packed along N.
+            # Reorder before the NZ cast, one projection at a time, outside graph capture.
+            for weight in (layer.w13_weight, layer.w2_weight):
+                dense = weight.detach().cpu().contiguous().view(torch.int32)
+                weight.data = prepack_w4a8_weight(dense, device=weight.device)
+            logger.info(
+                "W4A8 panel weights loaded for %s (gate/up %s, down %s)",
+                layer.layer_name,
+                tuple(layer.w13_weight.shape),
+                tuple(layer.w2_weight.shape),
+            )
+            return
         # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
         # Keep this operator requirement local; other weights retain their policy.
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)

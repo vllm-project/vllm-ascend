@@ -198,14 +198,14 @@ __aicore__ inline void DispatchFFNCombineW4A8<TemplateMMA2ACFunc>::Process()
     using LayoutA = layout::RowMajor;
     using LayoutB = typename std::conditional<
         Nz_,
-        layout::zN,
+        std::conditional_t<TB_, layout::nZ, layout::zN>,
         typename std::conditional<TB_, layout::ColumnMajor, layout::RowMajor>::type
     >::type;
 
     LayoutB layoutB1 = LayoutBInitializer<LayoutB, AscendC::int4b_t>::create(k, n);
     LayoutB layoutB2 = LayoutBInitializer<LayoutB, AscendC::int4b_t>::create(k2, n2);
     using LayoutC = layout::RowMajor;
-    using L1TileShape = GemmShape<128, 256, 1024>;  // M, N, K
+    using L1TileShape = GemmShape<128, W4A8_PANEL_N, 1024>;  // M, N, K
 
     constexpr uint32_t workspaceStages = 2;
     constexpr uint32_t preloadStages = 1;

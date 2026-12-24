@@ -7,6 +7,7 @@ import torch
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.ops.fused_moe.w4a8_prepack import prepack_w4a8_weight
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
@@ -265,6 +266,31 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(layer.w2_scale_bias.data_ptr(), orig_w2_ptr)
         torch.testing.assert_close(layer.w13_scale_bias.data, first_w13_bias * 2)
         torch.testing.assert_close(layer.w2_scale_bias.data, first_w2_bias * 2)
+
+    @patch("torch.Tensor.npu", new=lambda self, *args, **kwargs: self, create=True)
+    @patch("vllm_ascend.ops.fused_moe.w4a8_prepack.torch_npu.npu_format_cast", side_effect=identity)
+    def test_panel_load_preserves_both_projections(self, _cast):
+        self.experts, self.input_size, self.output_size = 2, 512, 1536
+        layer = self.build_layer()
+        layer.prepack_w4a8 = True
+        layer.layer_name = "model.layers.0.mlp.experts"
+        references = []
+        for weight in (layer.w13_weight, layer.w2_weight):
+            weight.random_(-128, 128)
+            raw = weight.transpose(1, 2).contiguous()
+            references.append(torch.stack((raw & 15, (raw >> 4) & 15), dim=-1).flatten(-2))
+        self.quant_method.process_weights_after_loading(layer)
+        for weight, original in zip((layer.w13_weight, layer.w2_weight), references):
+            e, k, n = original.shape
+            self.assertEqual(tuple(weight.shape), (e, n // 256, 256, k // 8))
+            packed = weight.view(torch.int8).reshape(e, n, k // 2)
+            decoded = torch.stack((packed & 15, (packed >> 4) & 15), dim=-1).flatten(-2)
+            self.assertTrue(torch.equal(original, decoded.transpose(1, 2)))
+
+    def test_panel_rejects_unaligned_weights(self):
+        for shape in ((128, 32), (256, 16), (2, 256, 0)):
+            with self.subTest(shape=shape), self.assertRaisesRegex(ValueError, "divisible by 256"):
+                prepack_w4a8_weight(torch.empty(shape, dtype=torch.int32))
 
     def test_pack_to_int32_asserts_packed_dim(self):
         weight = torch.zeros((self.experts, self.output_size, 10), dtype=torch.int8)

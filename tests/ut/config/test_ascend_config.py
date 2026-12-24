@@ -2398,6 +2398,31 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         config._validate_megamoe_shared_expert_fusion(vllm_config)
 
     @_clean_up
+    @patch("vllm_ascend.ascend_config.get_current_hardware_profile")
+    def test_w4a8_weight_prepack_requires_static_fused_dispatch(self, profile):
+        cfg = dict(sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_w4a8_weight_prepack=True)
+        for mode in (0, 2, 3):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "requires enable_fused_mc2=1"):
+                AscendConfig(enable_fused_mc2=mode, **cfg)
+        config = AscendConfig(enable_fused_mc2=1, **cfg)
+        parallel = SimpleNamespace(
+            world_size_across_dp=8, pipeline_parallel_size=1, enable_expert_parallel=True, enable_eplb=False
+        )
+        vc = SimpleNamespace(parallel_config=parallel, lora_config=None)
+        profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+        config._validate_w4a8_weight_prepack(vc)
+        for field, value in (("enable_eplb", True), ("world_size_across_dp", 1), ("world_size_across_dp", 64)):
+            with (
+                self.subTest(field=field, value=value),
+                patch.object(parallel, field, value),
+                self.assertRaisesRegex(ValueError, "static EP"),
+            ):
+                config._validate_w4a8_weight_prepack(vc)
+        profile.return_value = get_hardware_profile(AscendDeviceType.A5)
+        with self.assertRaisesRegex(ValueError, "A3"):
+            config._validate_w4a8_weight_prepack(vc)
+
+    @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_converged_bypass_fields_are_validated(self, mock_fix):
         vc = VllmConfig()

@@ -1,0 +1,9 @@
+pr: 26736
+entries:
+  - category: performance
+    text: >-
+      On Ascend A3, set `enable_w4a8_weight_prepack=true` with
+      `enable_fused_mc2=1` in `--additional-config` to prepack routed W4A8
+      expert weights for static expert parallelism (2–32 ranks).
+      This reduces weight transposes during inference at the cost of
+      longer model loading. Prepacking is disabled by default.

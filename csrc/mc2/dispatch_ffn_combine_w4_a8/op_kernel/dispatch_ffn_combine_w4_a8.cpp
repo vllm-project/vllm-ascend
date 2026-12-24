@@ -29,5 +29,11 @@ extern "C" __global__ __aicore__ void dispatch_ffn_combine_w4_a8(GM_ADDR x, GM_A
         DispatchFFNCombineW4A8<DTYPE_A, DTYPE_W1, DTYPE_OUT, false, true> op;
         op.Init(x, w1, w2, expertId, scale1, scale2, bias1, bias2, probs, xActiveMask, c, expertTokenNums, workspaceGM, tilingGM);
         op.Process();
+    } else if (TILING_KEY_IS(1000012)) {
+        KERNEL_TASK_TYPE(1000012, KERNEL_TYPE_MIX_AIC_1_2);
+        GET_TILING_DATA_WITH_STRUCT(DispatchFFNCombineW4A8TilingData, tilingData, tilingGM);
+        DispatchFFNCombineW4A8<DTYPE_A, DTYPE_W1, DTYPE_OUT, true, true> op;
+        op.Init(x, w1, w2, expertId, scale1, scale2, bias1, bias2, probs, xActiveMask, c, expertTokenNums, workspaceGM, tilingGM);
+        op.Process();
     }
 }

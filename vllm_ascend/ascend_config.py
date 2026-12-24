@@ -889,6 +889,7 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    enable_w4a8_weight_prepack: bool = False
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -953,6 +954,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.enable_w4a8_weight_prepack and self.enable_fused_mc2 != 1:
+            raise ValueError("enable_w4a8_weight_prepack requires enable_fused_mc2=1")
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
@@ -1263,6 +1266,8 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        if self.enable_w4a8_weight_prepack and not is_draft_config_context():
+            self._validate_w4a8_weight_prepack(vc)
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
@@ -1350,6 +1355,27 @@ class AscendConfig:
         return bool(
             getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
         )
+
+    def _validate_w4a8_weight_prepack(self, vc: VllmConfig) -> None:
+        # A panel replaces the original weights. Every forward must use the
+        # plain fused kernel, including warmup and chunked prefill.
+        if not get_current_hardware_profile().supports(HardwareCapability.W4A8_FUSED_MC2_PANELS):
+            raise ValueError("enable_w4a8_weight_prepack requires A3 W4A8 panel support")
+        parallel = vc.parallel_config
+        ep_size = parallel.world_size_across_dp // parallel.pipeline_parallel_size
+        if (
+            self.enable_fused_mc2 != 1
+            or self._megamoe_supported
+            or not parallel.enable_expert_parallel
+            or not 2 <= ep_size <= 32
+            or parallel.enable_eplb
+            or self.expert_offload_config.enabled
+            or vc.lora_config is not None
+        ):
+            raise ValueError(
+                "enable_w4a8_weight_prepack requires plain fused MC2 with static EP (2-32 ranks), "
+                "without LoRA or expert offload"
+            )
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:
         from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile

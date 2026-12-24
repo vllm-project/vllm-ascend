@@ -1,11 +1,13 @@
 import random
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu
 from torch.distributed.distributed_c10d import _get_default_group
 
+from vllm_ascend.ops.fused_moe.w4a8_prepack import prepack_w4a8_weight
 from vllm_ascend.utils import enable_custom_op
 
 enable_custom_op()
@@ -295,6 +297,75 @@ class TestDispatchFFNCombine:
         )
         return True
 
+    def check_prepacked(self, m=65, k=1024, intermediate=1280, per_expert=False):
+        # Two ranks and eight experts each. Route across ranks with deterministic,
+        # nonzero inputs so a wrong nibble order cannot pass via an all-zero result.
+        e, topk = 8, 8
+        torch_npu.npu.config.allow_internal_format = True
+        generator = torch.Generator().manual_seed(self.rank)
+        x = torch.randn(m, k, generator=generator, dtype=torch.bfloat16).npu()
+        ids = torch.arange(topk, dtype=torch.int32) * self.world_size + self.rank
+        expert_idx = ids.roll(1).repeat(m, 1)
+        expert_idx[::2] = (expert_idx[::2] + 1) % (self.world_size * e)
+
+        def tensors(t):
+            return [part.npu() for part in t] if per_expert else [t.npu()]
+
+        def weights(rows, cols):
+            w = torch.randint(-(2**31), 2**31, (e, rows, cols // 8), dtype=torch.int32, generator=generator)
+            scale = torch.full((e, cols), 1.0 / 256)
+            bias = torch.zeros_like(scale)
+
+            parts = w.unbind() if per_expert else [w]
+            original = [torch_npu.npu_format_cast(part.view(torch.int8).npu(), 29).view(torch.int32) for part in parts]
+            packed = [prepack_w4a8_weight(part) for part in parts]
+            return original, packed, tensors(scale.view(torch.int32).long()), tensors(bias)
+
+        w1, packed1, scale1, bias1 = weights(k, 2 * intermediate)
+        w2, packed2, scale2, bias2 = weights(intermediate, k)
+        kwargs = dict(
+            x=x,
+            expert_idx=expert_idx.npu(),
+            scale1=scale1,
+            scale2=scale2,
+            bias1=bias1,
+            bias2=bias2,
+            probs=torch.full((m, topk), 1.0 / topk).npu(),
+            group=self.hcomm_info,
+            max_output_size=m * topk * self.world_size,
+            world_size=self.world_size,
+        )
+
+        def run(first, second):
+            out = torch.zeros_like(x)
+            counts = torch.zeros((1, e), dtype=torch.int32, device=x.device)
+            torch.ops._C_ascend.dispatch_ffn_combine(
+                weight1=first, weight2=second, out=out, expert_token_nums=counts, **kwargs
+            )
+            return out.cpu(), counts.cpu()
+
+        ref, counts = run(w1, w2)
+        assert torch.isfinite(ref).all() and ref.count_nonzero() > 0
+        assert (counts == m).all()
+        actual, packed_counts = run(packed1, packed2)
+        assert torch.equal(packed_counts, counts)
+        assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+
+        # Either projection can be the one with the wrong layout.
+        for first, second in ((packed1, w2), (w1, packed2)):
+            with pytest.raises(RuntimeError, match="matching W4A8 weight lists"):
+                run(first, second)
+        if per_expert:
+            with pytest.raises(RuntimeError, match="matching W4A8 weight lists"):
+                run(packed1, packed2[:-1])
+            with pytest.raises(RuntimeError, match="matching W4A8 weight lists"):
+                run([*packed1[:-1], w1[-1]], packed2)
+
+        # Same logical shape, wrong physical layout. Reject before enqueueing MC2.
+        wrong = torch_npu.npu_format_cast(torch.zeros(packed1[0].shape, dtype=torch.int32).npu(), 29)
+        with pytest.raises(RuntimeError, match="INT8 NZ storage"):
+            run([wrong, *packed1[1:]], packed2)
+
     def generate_random_tensor(self, size, dtype):
         if dtype in [torch.float16, torch.bfloat16, torch.float32]:
             return torch.randn(size=size, dtype=dtype)
@@ -306,32 +377,20 @@ class TestDispatchFFNCombine:
             raise ValueError(f"Invalid dtype: {dtype}")
 
 
-def worker(rank: int, world_size: int, port: int, q: mp.SimpleQueue):
+def worker(rank: int, world_size: int, port: int):
     op = TestDispatchFFNCombine(rank, world_size, port)
     op.generate_hcom()
-    out1 = op.run_tensor_list()
-    q.put(out1)
-    out2 = op.run_normal()
-    q.put(out2)
+    try:
+        assert op.run_tensor_list()
+        assert op.run_normal()
+        op.check_prepacked(m=64, per_expert=True)
+        op.check_prepacked(m=65)
+    finally:
+        dist.destroy_process_group()
 
 
 @torch.inference_mode()
 def test_dispatch_ffn_combine_kernel():
     world_size = 2
-    mp.set_start_method("fork", force=True)
-
-    q = mp.SimpleQueue()
-    p_list = []
     port = 29501 + random.randint(0, 10000)
-
-    for rank in range(world_size):
-        p = mp.Process(target=worker, args=(rank, world_size, port, q))
-        p.start()
-        p_list.append(p)
-
-    results = [q.get() for _ in range(world_size)]
-
-    for p in p_list:
-        p.join()
-
-    assert all(results)
+    mp.spawn(worker, args=(world_size, port), nprocs=world_size)
