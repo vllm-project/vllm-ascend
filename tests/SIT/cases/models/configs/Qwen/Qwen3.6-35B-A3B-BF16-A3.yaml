@@ -62,6 +62,7 @@ test_cases:
         baseline: 93
         threshold: 10
         temperature: 0
+        seed: 1234
       perf_gsm8k_2k:
         case_type: performance
         dataset_path: vllm-ascend/gsm8k
