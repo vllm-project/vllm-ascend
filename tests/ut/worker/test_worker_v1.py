@@ -599,13 +599,17 @@ class TestNPUWorker(TestBase):
             worker.cache_config = MagicMock()
             worker.cache_config.gpu_memory_utilization = 0.5
 
-            # Test _init_device
+            # Freeze startup objects before taking the baseline for weight loading.
+            startup = MagicMock()
+            startup.attach_mock(mock_snapshot_cls, "snapshot")
             with (
                 patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res") as setup_endpoint,
                 patch("vllm_ascend.worker.worker.set_random_seed") as seed,
+                patch.object(worker_module, "freeze_gc_heap", startup.freeze),
             ):
                 result = worker._init_device()
 
+            self.assertEqual(startup.mock_calls, [call.freeze(), call.snapshot(device=result)])
             # Both calls must use the mapped visible ordinal, not local_rank.
             mock_set_device.assert_called_once_with(torch.device("npu:1"))
             setup_endpoint.assert_called_once_with(1, worker.vllm_config.kv_transfer_config)
@@ -2057,8 +2061,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker = self._make_worker(engine=engine)
         worker.profiler = None
 
-        worker.shutdown()
+        with patch("gc.unfreeze") as unfreeze_gc:
+            worker.shutdown()
 
+        unfreeze_gc.assert_called_once_with()
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
         engine.shutdown.assert_called_once()
