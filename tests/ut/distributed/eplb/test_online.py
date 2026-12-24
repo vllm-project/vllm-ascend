@@ -532,3 +532,77 @@ def test_unmarked_weights_stay_independent(fp32):
     assert weights[0].dtype == (torch.float32 if fp32 else torch.bfloat16)
     weights[0].zero_()
     assert torch.equal(tensor, before)
+
+
+@pytest.mark.parametrize("action", ["commit", "rollback", "fail", "drain"])
+@pytest.mark.parametrize("primary", [True, False])
+def test_background_does_not_publish_until_all_ready(monkeypatch, action, primary):
+    from threading import Event, get_ident
+
+    pool = _pool(monkeypatch, allow_primary_migration=True)
+    move = PrimarySwap(1, 0, 2) if primary else ReplicaMove(1, 0, 1, 0)
+    addr = pool.views[1][0][0].data_ptr()
+    original = pool.table.copy()
+    started, resume = Event(), Event()
+    foreground = get_ident()
+    received = []
+
+    def execute():
+        assert foreground != get_ident()
+        started.set()
+        assert resume.wait(5)
+        if action == "fail":
+            raise RuntimeError("injected failure")
+        received[0].fill_(10)
+
+    def vote(tensor, group, async_op=False, **kwargs):
+        if async_op:
+            tensor.mul_(group.size())
+            return SimpleNamespace(wait=lambda **k: None)
+
+    transport = SimpleNamespace(
+        add_recv=lambda tensors, *a: received.append(tensors[0]),
+        add_send=lambda *a: None,
+        execute=execute,
+        set_stream=lambda stream: None,
+    )
+    pool._transport = transport
+    monkeypatch.setattr(online, "_bcast_rank0", lambda *args: [move])
+    monkeypatch.setattr(online.dist, "all_reduce", vote)
+    pool.start_async()
+    try:
+        pool.rebalance(torch.ones(1, 2, 4))
+        assert started.wait(3)
+        pending = pool.pending
+        assert pending is not None
+        pool.rebalance(torch.ones(1, 2, 4))
+        assert pending is pool.pending
+        assert not pool.poll(pool.group)
+        assert pool.views[1][0][0].item() == 12
+        assert np.array_equal(pool.table, original)
+        resume.set()
+        pending.future.exception(timeout=3)
+        assert not pool.poll(pool.group)
+        assert pool.generation == 0
+        if action == "drain":
+            pool.drain(3)
+            assert pool.pending is None
+        elif action == "fail":
+            with pytest.raises(RuntimeError, match="weight transfer failed"):
+                pool.poll(pool.group)
+        else:
+            votes = iter([True, action == "commit"])
+            monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+            assert pool.poll(pool.group)
+            assert pool.pending is None
+        assert pool.generation == int(action == "commit")
+        assert np.array_equal(pool.table, original) == (action != "commit")
+        assert pool.views[1][0][0].data_ptr() == addr
+        assert pool.views[1][0][0].item() == (10 if primary and action == "commit" else 12)
+    finally:
+        resume.set()
+        if action == "fail":
+            with pytest.raises(RuntimeError, match="injected failure"):
+                pool.drain(3)
+            pool.pending = None
+        pool.close(3)

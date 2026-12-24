@@ -4,7 +4,10 @@
 """Share a bounded pool of extra experts across MoE layers on each EP rank."""
 
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -212,6 +215,31 @@ def initial_online_layout(layers: int, logical: int, ranks: int) -> list[list[in
     return [row.copy() for _ in range(layers)]
 
 
+class _Staged(NamedTuple):
+    transport: AscendGlooEplbCommunicator
+    table: np.ndarray
+    changed: list[int]
+    target: list[torch.Tensor] | None
+    incoming: ReplicaMove | None
+    before: dict[int, list[torch.Tensor]]
+
+
+@dataclass
+class _InFlight:
+    staged: _Staged
+    future: Future[float]
+    moves: list[ReplicaMove | PrimarySwap]
+    start: float
+    submit_ms: float
+    steps: int = 0
+    poll_ms: float = 0.0
+
+    @property
+    def pending_result(self) -> Future[float] | None:
+        # The STAIR readiness pipeline must also see failures as completed.
+        return self.future if self.future.done() else None
+
+
 class OnlineReplicas:
     """Publish replica transfers between forwards while keeping primaries readable."""
 
@@ -262,6 +290,46 @@ class OnlineReplicas:
                     view[-1] = weight
         self.generation = 0
         self._transport: AscendGlooEplbCommunicator | None = None
+
+        self.pending: _InFlight | None = None
+        self._worker: ThreadPoolExecutor | None = None
+        self._stream: torch.Stream | None = None
+
+    def start_async(self) -> None:
+        if self._worker is not None:
+            raise RuntimeError("Cross-layer transfers already started")
+        device = self.state.physical_to_logical_map.device
+        if device.type != "cpu":
+            self._stream = torch.Stream(device=device)
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cross-layer-eplb")
+
+    def _transfer(self, transport: AscendGlooEplbCommunicator) -> float:
+        start = time.monotonic()
+        with torch.inference_mode(), gpu_sync_allowed():
+            if self._stream is not None:
+                torch.accelerator.set_device_index(self._stream.device.index)
+            transport.set_stream(self._stream)
+            transport.execute()
+            if self._stream is not None:
+                # execute() submits the final H2D copy non-blocking.
+                self._stream.synchronize()
+        return (time.monotonic() - start) * 1000
+
+    def drain(self, timeout: float) -> None:
+        # During suspension/teardown discard the unpublished staging buffer.
+        pending = self.pending
+        if pending is not None:
+            work = getattr(pending, "_eplb_ready_work", None)
+            if work is not None:
+                work.wait(timeout=timedelta(seconds=timeout))
+            pending.future.result(timeout=timeout)
+            self.pending = None
+
+    def close(self, timeout: float) -> None:
+        self.drain(timeout)
+        if self._worker is not None:
+            self._worker.shutdown()
+            self._worker = None
 
     def _init_views(self) -> tuple[Any, ...]:
         active = (self.table[:, self.rank, self.base :] >= 0).sum()
@@ -384,7 +452,9 @@ class OnlineReplicas:
         transport.add_recv(self.spares[-1], peer, received)
         return target
 
-    def _apply(self, move: ReplicaMove | PrimarySwap, *others: ReplicaMove) -> bool:
+    def _stage(self, move: ReplicaMove | PrimarySwap, *others: ReplicaMove) -> _Staged | None:
+        if self.pending is not None:
+            raise RuntimeError("Cross-layer transfer already in flight")
         table = self.table.copy()
         changed: list[int] = []
         endpoints: set[int] = set()
@@ -429,14 +499,20 @@ class OnlineReplicas:
         except (ValueError, IndexError, RuntimeError) as exc:
             logger.warning("Cross-layer EPLB rejected transfer on rank %d: %s", self.rank, exc)
         if not self._agree(accepted):
-            return False
+            return None
+        return _Staged(transport, table, changed, target, incoming, before)
 
-        # Transport errors may leave a process group unusable. Propagate them
-        # before publishing any route. The old slots remain intact throughout.
-        transport.execute()
+    def _apply(self, move: ReplicaMove | PrimarySwap, *others: ReplicaMove) -> bool:
+        staged = self._stage(move, *others)
+        if staged is None:
+            return False
+        staged.transport.execute()
         self._sync()
-        self._transport = transport
         dist.barrier(group=self.group)
+        return self._commit(staged)
+
+    def _commit(self, staged: _Staged) -> bool:
+        self._transport, table, changed, target, incoming, before = staged
         applied = False
         try:
             if target is not None:
@@ -469,6 +545,8 @@ class OnlineReplicas:
         return True
 
     def rebalance(self, bins: torch.Tensor) -> None:
+        if self.pending is not None:
+            return
         start = time.monotonic()
         proposal: list[ReplicaMove | PrimarySwap] | None = None
         with gpu_sync_allowed():
@@ -495,7 +573,52 @@ class OnlineReplicas:
             moves = _bcast_rank0(proposal, self.group)
             if not moves:
                 return
-            committed = self._apply(*moves)
+            if self._worker is None:
+                committed = self._apply(*moves)
+            else:
+                staged = self._stage(*moves)
+                if staged is not None:
+                    if self._stream is not None:
+                        self._stream.wait_stream(torch.accelerator.current_stream())
+                    future = self._worker.submit(self._transfer, staged.transport)
+                    self.pending = _InFlight(staged, future, moves, start, (time.monotonic() - start) * 1000)
+                    return
+                committed = False
+        self._log_result(start, moves, committed)
+
+    def poll(self, ready_group: Any) -> bool:
+        from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+
+        pending = self.pending
+        if pending is None:
+            return False
+        started = time.monotonic()
+        pending.steps += 1
+        with gpu_sync_allowed():
+            if not AscendEplbState._poll_pipelined_readiness(pending, ready_group):
+                pending.poll_ms += (time.monotonic() - started) * 1000
+                return False
+            # Only the foreground enters collectives or changes a live slot.
+            # A broken transport cannot safely be reused, even after rollback.
+            error = pending.future.exception()
+            if not self._agree(error is None):
+                raise RuntimeError("Cross-layer weight transfer failed") from error
+            committed = self._commit(pending.staged)
+            self.pending = None
+        if self.rank == 0:
+            logger.info(
+                "Cross-layer async generation=%d polls=%d submit_ms=%.2f transfer_ms=%.2f poll_ms=%.2f finish_ms=%.2f",
+                self.generation,
+                pending.steps,
+                pending.submit_ms,
+                pending.future.result(),
+                pending.poll_ms,
+                (time.monotonic() - started) * 1000,
+            )
+        self._log_result(pending.start, pending.moves, committed)
+        return True
+
+    def _log_result(self, start: float, moves: list[ReplicaMove | PrimarySwap], committed: bool) -> None:
         if self.rank == 0:
             elapsed_ms = (time.monotonic() - start) * 1000
             if isinstance(moves[0], PrimarySwap):

@@ -9,7 +9,7 @@ import torch
 from vllm.distributed import get_ep_group, get_eplb_group
 from vllm.logger import logger
 
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.eplb.eplb_state import _EPLB_CLOSE_TIMEOUT_SECONDS, AscendEplbState
 from vllm_ascend.distributed.eplb.online import OnlineReplicas
 from vllm_ascend.distributed.eplb.replica_budget import WarmupBudget
 
@@ -54,6 +54,7 @@ class CrossLayerEplbState(AscendEplbState):
             warmup=self.warmup_budget,
             allow_primary_migration=self.allow_primary_migration,
         )
+        self._online.start_async()
         self._rows = []
         config = self.parallel_config.eplb_config
         self.expert_rearrangement_step = 0
@@ -74,6 +75,25 @@ class CrossLayerEplbState(AscendEplbState):
             self.expert_load_window_size,
         )
 
+    def step(self, is_dummy: bool = False, is_profile: bool = False, log_stats: bool = False) -> None:
+        super().step(is_dummy=is_dummy, is_profile=is_profile, log_stats=log_stats)
+        # Include dummy steps. Idle DP ranks must vote on the same iteration.
+        online = self._online
+        if not is_profile and not self._suspended and online is not None and online.pending is not None:
+            if online.poll(get_ep_group().cpu_group):
+                self._discard_samples_from_old_mapping()
+                self._has_fresh_recorded_load = False
+
+    def drain_async(self) -> None:
+        if self._online is not None:
+            self._online.drain(_EPLB_CLOSE_TIMEOUT_SECONDS)
+        super().drain_async()
+
+    def stop_async_loop(self) -> None:
+        if self._online is not None:
+            self._online.close(_EPLB_CLOSE_TIMEOUT_SECONDS)
+        super().stop_async_loop()
+
     def rearrange(
         self,
         is_profile: bool = False,
@@ -81,7 +101,7 @@ class CrossLayerEplbState(AscendEplbState):
     ) -> torch.Tensor | None:
         if self._suspended or self._online is None or is_profile or rank_mapping is not None:
             return None
-        if self._has_global_fresh_recorded_load():
+        if self._online.pending is None and self._has_global_fresh_recorded_load():
             stats = self.collect_global_load_stats()
             sample = stats.get(self._target_key) if stats is not None else None
             if sample is not None:

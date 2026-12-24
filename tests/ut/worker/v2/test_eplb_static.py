@@ -344,6 +344,8 @@ def test_cross_layer_collects_on_primary_slots(mobile):
         assert ctrl.maybe_register_model(model, target)
         ctrl.maybe_start_async_loop(True)
         assert isinstance(ctrl.state, CrossLayerEplbState)
+        replicas.return_value.start_async.assert_called_once_with()
+        replicas.return_value.pending = None
         assert not ctrl.state.is_async
         primary = [0, 1, -1, 2, 3, -1]
         expected = [primary, primary]
@@ -379,6 +381,14 @@ def test_cross_layer_collects_on_primary_slots(mobile):
             replicas.return_value.rebalance.assert_not_called()
             ctrl.state.rearrange()
             replicas.return_value.rebalance.assert_called_once_with(sample.values)
+        replicas.return_value.pending = object()
+        replicas.return_value.poll.return_value = False
+        ctrl.step(is_dummy=True, is_profile=True)
+        replicas.return_value.poll.assert_not_called()
+        ctrl.step(is_dummy=True)
+        replicas.return_value.poll.assert_called_once_with(ep_group.cpu_group)
+        ctrl.state.rearrange()
+        replicas.return_value.rebalance.assert_called_once()
 
 
 def test_unsupported_cross_layer_model_releases_binding():
