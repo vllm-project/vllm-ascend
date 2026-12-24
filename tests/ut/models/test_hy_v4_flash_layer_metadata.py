@@ -35,6 +35,31 @@ def layer_context(monkeypatch):
     return context, own, other
 
 
+def test_layerwise_transfer_wraps_packed_cache_update(layer_context, monkeypatch):
+    context, own, _ = layer_context
+    layer = SimpleNamespace(layer_name="layers.8.attn", kv_cache=torch.zeros(2))
+    monkeypatch.setattr(attention, "get_forward_context", lambda: context)
+
+    def load(name):
+        assert name == layer.layer_name
+        layer.kv_cache[0] = 3
+
+    def forward(target, meta, *args, **kwargs):
+        assert meta is own
+        target.kv_cache[1] = target.kv_cache[0] + 1
+        return target.kv_cache[1:]
+
+    saved = {}
+    monkeypatch.setattr(attention, "wait_for_kv_layer_from_connector", load)
+    monkeypatch.setattr(attention.FlashAttentionImpl, "forward_paged", forward)
+    monkeypatch.setattr(
+        attention, "maybe_save_kv_layer_to_connector", lambda name, pages: saved.update({name: pages[0].clone()})
+    )
+    result = attention.AscendHYV4FlashAttention._forward_paged(layer, *([None] * 8))
+    torch.testing.assert_close(saved[layer.layer_name], torch.tensor([3.0, 4.0]))
+    torch.testing.assert_close(result, torch.tensor([4.0]))
+
+
 def test_ihc_precise_reduction_uses_own_partition(layer_context, monkeypatch):
     lookup = Mock(wraps=ihc.get_flash_attention_metadata)
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lookup)
