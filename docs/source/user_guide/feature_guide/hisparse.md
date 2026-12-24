@@ -100,7 +100,7 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
-#### Contributing Decode DRAM to MemCache during Pull
+#### Contributing Decode DRAM to MemCache
 
 With disaggregated SFA serving, Prefill can reuse prefixes stored in spare Decode
 DRAM while HiSparse maintains its own Host mirror. Follow the
@@ -111,14 +111,17 @@ from HiSparse's `host_pool_gib` on each worker.
 On Prefill, use a `kv_producer` MultiConnector with `MooncakeConnectorV2`
 (`transfer_backend=memfabric`, `use_layerwise=false`) and `AscendStoreConnector`
 (`backend=memcache`, `enable_lookup=true`). Keep HiSparse on Decode only.
-Use the same block size and MemFabric protocol on both endpoints.
+Use the same block size and MemFabric protocol on both endpoints. The example
+uses Pull. For Push, set Mooncake's `use_layerwise` to `true` on both endpoints,
+use eager Prefill and matching TP sizes, and set `PP=PCP=DCP=1` on both endpoints.
+Keep the Decode AscendStore connector's `use_layerwise` disabled.
 
 On Decode, disable local prefix caching with `--no-enable-prefix-caching`.
-Enable `eager_host_mirror` and follow the HiSparse Pull parallelism requirements
-(`PP=PCP=DCP=1` on Decode). Choose a speculative decoding method supported
-by the model and HiSparse Pull. For Qwen3.8-Flash-Next, set the same method
+Enable `eager_host_mirror` and set `PP=PCP=DCP=1` on Decode.
+Choose a speculative decoding method supported by the model and the selected
+HiSparse transport. For Qwen3.8-Flash-Next, set the same method
 and `num_speculative_tokens` on Prefill and Decode. With different settings,
-both services can start but Pull can fail on the first request due to
+both services can start but KV transfer can fail on the first request due to
 missing draft layers or incompatible KV block sizes.
 
 Use the following built-in connectors in this order with
@@ -158,7 +161,7 @@ Use the following built-in connectors in this order with
 
 The Decode Store joins MemCache without looking up prefixes, saving generated
 KV or registering model buffers. Leave `load_async` disabled and omit
-`store_tp_size`. Pull handles all request transfers to Decode. With standalone
+`store_tp_size`. Mooncake handles request transfers to Decode. With standalone
 MemCache, the separate LocalService owns the capacity and the worker must
 contribute zero DRAM and HBM.
 

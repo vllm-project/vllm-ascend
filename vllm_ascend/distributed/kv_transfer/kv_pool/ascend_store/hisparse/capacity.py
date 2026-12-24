@@ -5,47 +5,60 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import KVTransferConfig, VllmConfig
 
 
-def validate_hisparse_decode_store(config: "VllmConfig") -> None:
+_DECODE_CONNECTORS = ("HiSparseConnector", "MooncakeConnectorV2", "AscendStoreConnector")
+
+
+def is_hisparse_decode_store(transfer: "KVTransferConfig") -> bool:
+    """Identify the Decode combination independently of its transport settings."""
+    return transfer.kv_role == "kv_consumer" and all(transfer.has_connector(name) for name in _DECODE_CONNECTORS)
+
+
+def validate_hisparse_decode_topology(config: "VllmConfig") -> None:
     """Validate the parent before MultiConnector replaces it with child configs."""
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
     transfer = config.kv_transfer_config
     if transfer is None:
         raise ValueError("HiSparse Decode capacity requires kv_transfer_config")
     children = transfer.kv_connector_extra_config["connectors"]
-    expected = ["HiSparseConnector", "MooncakeConnectorV2", "AscendStoreConnector"]
-    if [child.get("kv_connector") for child in children] != expected:
-        raise ValueError(f"HiSparse Decode capacity requires exactly these children in order: {expected}")
+    if tuple(child.get("kv_connector") for child in children) != _DECODE_CONNECTORS:
+        raise ValueError(f"HiSparse Decode capacity requires exactly these children in order: {_DECODE_CONNECTORS}")
     if transfer.kv_connector_module_path or any(
         child.get("kv_role") != "kv_consumer" or child.get("kv_connector_module_path") for child in children
     ):
         raise ValueError("HiSparse Decode capacity requires built-in kv_consumer children")
-    source = children[0].get("kv_connector_extra_config") or {}
-    if source.get("transfer_backend", "memfabric") != "memfabric":
-        raise ValueError("HiSparse Decode capacity requires a MemFabric Host pool")
+    if not uses_memfabric_pd(transfer):
+        raise ValueError("HiSparse Decode capacity requires Mooncake transfer_backend=memfabric")
     pd = children[1].get("kv_connector_extra_config") or {}
-    if (
-        pd.get("transfer_backend") != "memfabric"
-        or pd.get("use_layerwise", False) is not False
-        or pd.get("local_decode_benchmark", False) is not False
-    ):
-        raise ValueError("HiSparse Decode capacity requires MemFabric Pull (use_layerwise=false)")
-    store = children[2].get("kv_connector_extra_config") or {}
-    if (
-        str(store.get("backend", "")).lower() != "memcache"
-        or any(
-            store.get(key, False) is not False
-            for key in ("enable_lookup", "save_decode_cache", "use_layerwise", "load_async")
-        )
-        or any(key in store for key in ("store_tp_size", "consumer_is_to_put", "consumer_is_to_load"))
-    ):
-        raise ValueError(
-            "HiSparse Decode requires capacity-only MemCache: backend=memcache, enable_lookup=false, "
-            "save_decode_cache=false, use_layerwise=false, load_async=false without store_tp_size or legacy options"
-        )
-    if config.cache_config.enable_prefix_caching:
-        raise ValueError("HiSparse Decode capacity requires --no-enable-prefix-caching on Decode")
+    if not isinstance(pd.get("use_layerwise", False), bool):
+        raise ValueError("HiSparse Decode requires a boolean Mooncake use_layerwise")
     hisparse = config.attention_config.hisparse_config
     if hisparse is None or not hisparse.eager_host_mirror:
         raise ValueError("HiSparse Decode capacity requires eager_host_mirror=true")
+
+
+def validate_hisparse_decode_store(config: "VllmConfig") -> None:
+    """Check the expanded AscendStore config before constructing any connector."""
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import is_capacity_only
+
+    if not is_capacity_only(config):
+        raise ValueError(
+            "HiSparse Decode requires capacity-only AscendStore: set enable_lookup=false, "
+            "save_decode_cache=false, omit store_tp_size and use --no-enable-prefix-caching on Decode"
+        )
+    transfer = config.kv_transfer_config
+    assert transfer is not None
+    store = transfer.kv_connector_extra_config
+    if (
+        str(store.get("backend", "")).lower() != "memcache"
+        or store.get("use_layerwise", False) is not False
+        or store.get("load_async", False) is not False
+        or "consumer_is_to_put" in store
+        or "consumer_is_to_load" in store
+    ):
+        raise ValueError(
+            "HiSparse Decode requires backend=memcache, use_layerwise=false, load_async=false without legacy options"
+        )
