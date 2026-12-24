@@ -1,0 +1,9 @@
+pr: 27863
+entries:
+  - category: feature
+    hardware: [A5]
+    text: >-
+      On Ascend 950PR and 950DT with MTE topology, you can run unquantized
+      BF16 routed experts with CANN MegaMoE by setting `enable_fused_mc2=2`
+      and enabling expert parallelism. This requires a CANN build with A16W16
+      support for Ascend 950.
