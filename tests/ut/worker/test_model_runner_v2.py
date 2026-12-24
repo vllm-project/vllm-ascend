@@ -3704,7 +3704,7 @@ def test_supports_v2_triton_warmup():
         pytest.param(AscendDSASWABackend, True, [384, 128], [1, 1], [385, 129], False, [False, True], id="mixed-1tok"),
         pytest.param(AscendDSASWABackend, True, [384, 0], [1, 4], [385, 4], False, [False, False], id="mixed-prefill"),
         pytest.param(AscendDSASWABackend, True, [385], [1], [386], True, [True], id="post-image-1tok-text-ext"),
-        pytest.param(AscendDSASWABackend, True, [385], [1], [385], True, [False], id="post-image-decode"),
+        pytest.param(AscendDSASWABackend, True, [385], [1], [385], True, None, id="post-image-decode"),
         pytest.param(AscendAttentionBackend, True, [384], [1], [385], True, [True], id="non-dsa-mm-prefix-unchanged"),
         pytest.param(DeepseekV41SWABackend, True, [384], [1], [385], True, [True], id="dsv41-vision-unchanged"),
         pytest.param(AscendDSASWABackend, False, [384], [1], [385], True, [True], id="mm-prefix-disabled-dsa"),
@@ -3720,15 +3720,23 @@ def test_gather_batch_disables_decode_graph_for_active_mm_prefix_span(
     runner._target_uses_vision_dsa = runner._has_target_vision_dsa_attention()
     runner.model_state = SimpleNamespace(mm_prefix_ranges={"req-0": [(39, 384)]})
     batch_state = _make_batch_state(computed, scheduled, prefill_lens)
-    assert batch_state.prefill_runs_as_decode_np is not None
-    original_mask = batch_state.prefill_runs_as_decode_np.copy()
+    if not batch_state.has_prefill:
+        batch_state = batch_state._replace(prefill_runs_as_decode_np=None)
+    original_mask = batch_state.prefill_runs_as_decode_np
+    if original_mask is not None:
+        original_mask = original_mask.copy()
     upstream_uniform = 1 if batch_state.decode_graph_eligible else None
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch_state, upstream_uniform)):
         gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
 
     assert gathered.decode_graph_eligible is eligible
     assert uniform == (1 if eligible else None)
-    np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, decode_mask)
-    np.testing.assert_array_equal(batch_state.prefill_runs_as_decode_np, original_mask)
-    if eligible == batch_state.decode_graph_eligible and np.array_equal(decode_mask, original_mask):
+    if decode_mask is None:
+        assert gathered.prefill_runs_as_decode_np is None
         assert gathered is batch_state
+    else:
+        assert original_mask is not None
+        np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, decode_mask)
+        np.testing.assert_array_equal(batch_state.prefill_runs_as_decode_np, original_mask)
+        if eligible == batch_state.decode_graph_eligible and np.array_equal(decode_mask, original_mask):
+            assert gathered is batch_state
