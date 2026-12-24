@@ -206,9 +206,9 @@ runner_mapping:
     310p: 310p-2
   tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
     default: a5-4
-  # A5 Qwen3.8-27B mooncake pool case needs the 8-die A5 wlcb runner.
+  # A5 Qwen3.8-27B mooncake pool case is TP1, so a 2-die A5 runner is enough.
   tests/e2e/pull_request/four_card_a5:
-    default: a5-wlcb-8
+    default: a5-2
   tests/e2e/pull_request/four_card:
     default: a3-4
     310p: 310p-4
@@ -220,8 +220,8 @@ partition:
   a5-4:
     runner_label: linux-a5-4
     count: 1
-  a5-wlcb-8:
-    runner_label: linux-a5-wlcb-8
+  a5-2:
+    runner_label: linux-a5-2
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1
