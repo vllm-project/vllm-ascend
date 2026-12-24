@@ -110,7 +110,7 @@ templates:
       - --max-num-seqs
       - "16"
       - --speculative-config
-      - '{"num_speculative_tokens": 5, "method": "dspark"}'
+      - '{"num_speculative_tokens": 5, "method": "dspark", "draft_enable_eplb": false}'
       - --trust-remote-code
       - --block-size
       - "128"
