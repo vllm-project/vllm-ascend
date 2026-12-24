@@ -23,17 +23,17 @@ one eighth of DeepSeek-V4-Flash. The model accepts text and images and supports
 a continuously adjustable reasoning effort from 1 to 100.
 
 This guide covers single-node, multi-node, Prefill-Decode (PD) disaggregated,
-and KV Cache Pool deployment on A2 and A3 servers and 950DT products.
+and KV Cache Pool deployment on A2 and A3 servers and 950DT&950PR products.
 
 A2 and A3 support W4A8 and W8A8 weights; W4A8 is recommended for
-performance and used in the examples below. The 950DT examples use the
-official MXFP checkpoint.
+performance and used in the examples below. The 950DT&950PR examples use
+the official `DeepSeek-V4.1-Flash-1214` MXFP checkpoint.
 
-For optimal 1P1D inference performance on 950DT products, we recommend
-the latest **950DT DeepInfer** configuration. See
-[Section 5.2](#52-1p1d-pd-disaggregated-deployment) for PD disaggregation and
-[Section 5.3](#53-1p1d-deployment-with-memcache-kv-cache-pool) for deployment
-with a KV cache pool.
+The recommended 1P1D configuration for
+950DT&950PR products uses DP8/TP1/EP8 for both Prefill and Decode.
+See [Section 5.3](#53-1p1d-pd-disaggregated-deployment) for PD disaggregation
+and [Section 5.4.1](#541-memcache-kv-cache-pool) for the same deployment
+with a three-tier Memcache KV cache pool.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
 The examples below follow vLLM Ascend `main`. For source builds, use the
@@ -55,8 +55,7 @@ The following table summarizes the hardware-specific configurations.
 | --- | --- | --- | --- |
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP2/TP8/EP16 | Two nodes (W4A8): Prefill DP2/TP1/PCP4 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
 | A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
-| 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache or [Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
-| 950DT DeepInfer | Original MXFP checkpoint; model runner V2 | - | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional [three-tier Memcache pooling](#deepinfer-memcache). |
+| 950DT&950PR products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role. Prefill uses EPLB and SWA bounded replay. Optional [three-tier Memcache pooling](#541-memcache-kv-cache-pool). See also [experimental Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
 V2. The PD configuration uses Mooncake KV transfer, DP2/TP1/PCP4 on the
@@ -81,8 +80,7 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 and Decode DP8/TP2. |
 | `DeepSeek-V4.1-Flash-1214-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for A2. For PD, use Prefill DP2/TP1/PCP4 and Decode DP8/TP1. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
-| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
-| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT DeepInfer (96 GiB × 8 per node) | 2 nodes for 1P1D | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
+| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT&950PR products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
 For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
@@ -102,13 +100,13 @@ interfaces, and the service ports must not be blocked.
 
 ## 4 Installation
 
-### 4.1 Docker Image Installation
+### 4.1 Docker Image Installation {: #41-docker-image-installation }
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select the tab for the target hardware. A2, A3, and 950DT products use
+Select the tab for the target hardware. A2, A3, and 950DT&950PR products use
 separate images.
 
 === "A3 series"
@@ -156,54 +154,18 @@ separate images.
       "$IMAGE" bash
     ```
 
-=== "950DT products"
+=== "950DT&950PR products"
 
     Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each host and verify
     the driver and firmware with `npu-smi info`. See the
     [validated software stack](../../getting_started/installation.md#installation-hardware-software-stack).
 
-    On each participating server, pull the 950DT Ubuntu release image. Set
-    `MODEL_ROOT` to the parent directory of the checkpoint.
-
-    ```bash
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
-    export MODEL_ROOT="/data/weights"
-    export NPU_SMI="$(command -v npu-smi)"
-
-    docker pull "$IMAGE"
-    docker run --rm -it \
-      -e ASCEND_VISIBLE_DEVICES=0-7 \
-      --name deepseek-v41-950dt \
-      --net=host \
-      --shm-size=512g \
-      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v "$MODEL_ROOT:$MODEL_ROOT" \
-      "$IMAGE" bash
-    ```
-
-    Inside the container, run `npu-smi info` and confirm that all eight NPUs
-    are visible. Run `vllm --version` to check the installed vLLM version.
-
-    Reserve enough host memory and shared memory for Engram CPU offload and
-    local DP sharing. Use the same image and absolute checkpoint path on
-    every participating node. For [Memcache pooling](#531-memcache-kv-cache-pool),
-    prepare the host files described in the [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    Add the following option before `"$IMAGE"` in the `docker run` command on each node:
-
-    - `-v /lib/route.conf:/lib/route.conf:ro`
-
-=== "950DT DeepInfer"
-
-    Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each host and verify
-    the driver and firmware with `npu-smi info`. See the
-    [validated software stack](../../getting_started/installation.md#installation-hardware-software-stack).
-
-    Use the same A5 image on both nodes. Verify that it includes DeepInfer,
-    DeepSelect and DeepGEMM. If the tag below points to an earlier release,
-    replace it with `quay.io/ascend/vllm-ascend:nightly-main-a5` before pulling.
+    Use the same A5 image on all participating nodes. For 1P1D, verify that
+    it includes FlashMLA, DeepSelect and DeepGEMM. If the tag below points to
+    an earlier release, use `quay.io/ascend/vllm-ascend:nightly-main-a5` before pulling.
     Both the Prefill and Decode containers must include `fastokens>=0.3.6`.
     The 1P1D and Memcache examples both set `VLLM_USE_FASTOKENS=1`.
-    Keep the default container entrypoint to initialize CANN on both nodes.
+    Keep the default container entrypoint to initialize CANN on each node.
     Set `MODEL_ROOT` to the parent directory of the checkpoint.
 
     ```bash
@@ -227,7 +189,7 @@ separate images.
 
     Reserve enough host memory and shared memory for Engram CPU offload and
     local DP sharing. Use the same image and absolute checkpoint path on
-    every participating node. For [Memcache pooling](#deepinfer-memcache),
+    every participating node. For [Memcache pooling](#541-memcache-kv-cache-pool),
     prepare the host files described in the [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
     For three-tier pooling, also expose the dedicated SSD to the container.
     Replace `<DEDICATED_NVME_DEVICE>` with its absolute path on each host.
@@ -259,9 +221,33 @@ vLLM Ascend revision.
     [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and
     recovery commands.
 
-### 5.1 Single-Node Colocated Deployment {: #51-single-node-colocated-deployment }
+### 5.1 Patch for Ascend 950 NPUs with 36 Cube Cores {: #950-36-core-patch }
 
-=== "950DT products"
+This patch applies to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
+products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
+[Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
+number of Cube cores per NPU (`cube_core_num`).
+
+**NPUs with 28 Cube cores do not support these configurations.**
+
+On systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
+container on each of the Prefill and Decode nodes. Run the following command
+in each container before starting the workers to install the patched FlashMLA
+and JIT cache packages and update the cache symlink.
+
+```bash
+python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
+  --index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+  "flash-mla-ascend===0.1.0+gbfba1fd.p3.cann9.3.0.20261203200000" \
+  "deep-jit-cache-a5===26.12.0+p3.cann9.3.0.20261203200000.tl0115" && \
+ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache
+```
+
+### 5.2 Single-Node Colocated Deployment {: #52-single-node-colocated-deployment }
+
+=== "950DT&950PR products"
+
+    950PR and 950DT use the same configuration.
 
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`
     to the local checkpoint path.
@@ -401,11 +387,11 @@ vLLM Ascend revision.
         used by this configuration. `enable_cpu_binding` pins worker processes to
         CPUs, while `enable_npugraph_ex` enables the enhanced ACL Graph path.
 
-### 5.2 1P1D PD Disaggregated Deployment {: #52-1p1d-pd-disaggregated-deployment }
+### 5.3 1P1D PD Disaggregated Deployment {: #53-1p1d-pd-disaggregated-deployment }
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 950DT DP8 Prefill and DP8 Decode
+    #### DP8 Prefill and DP8 Decode {: #950dt-dp8-prefill-and-dp8-decode }
 
     Use two eight-NPU servers for 1P1D. Both roles use DP8/TP1/EP8, with
     one vLLM API server (one API port) per DP rank.
@@ -418,566 +404,17 @@ vLLM Ascend revision.
     Each API port is the HTTP port of one DP rank's vLLM API server; the
     endpoint URL is `http://<node-ip>:<api-port>`.
 
-    Use the 950DT runtime from [Section 4.1](#41-docker-image-installation)
-    on both nodes. Prefill requires native SWA bounded replay with the PD connector.
-
-    Both roles use DSpark with five speculative tokens and
-    `enable_fused_mc2: 3` for MegaMoE with shared-expert fusion. This mode requires
-    `cann_ops_transformer` in both containers. The shared expert runs inside
-    MegaMoE, so set `multistream_overlap_shared_expert: false`.
-    Prefill runs the target and draft models in eager mode and keeps
-    `multistream_engram_overlap: false`. Decode uses `FULL_DECODE_ONLY` for the
-    target model and the default draft graph execution, with
-    `combine_quant_mode: 4` and the recompute scheduler. The examples use the
-    950DT defaults for CPU binding, DSA overlap, and Decode Engram overlap.
-
-    Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.6`.
-    `--renderer-num-workers 4` starts four input-rendering workers per API
-    server; it does not configure the PD proxy's worker count.
-    `MooncakeConnectorV2` uses its default non-layerwise pull mode.
-
-    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. The `100`-step load window and `200`-step rearrangement interval
-    suit short benchmarks.
-
-    `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
-    preparation (hash calculation, table lookups, and DP/TP exchanges) with
-    model computation.
-
-    Prefill and Decode form separate DP groups on different servers, so both
-    can use RPC port `12321`. Within each group, all ranks must use the same
-    DP master IP and RPC port.
-
-    ##### Prepare the 950DT DP Launcher
-
-    On both nodes, create a working directory inside the container:
-
-    ```shell
-    mkdir -p ~/dsv41-pd
-    cd ~/dsv41-pd
-    ```
-
-    Save the following script from the
-    [official example](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
-    as `launch_online_dp.py` in this directory, beside the node's
-    `run_dp_template.sh`. Run the launcher from that directory.
-
-    ```python
-    #!/usr/bin/env python3
-    """Launch one shell template per local DP rank."""
-
-    import argparse
-    import os
-    import signal
-    import subprocess
-    import sys
-    import time
-
-    POLL_INTERVAL = 0.1
-
-
-    def parse_args():
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--dp-size", type=int, required=True, help="Global data parallel size.")
-        parser.add_argument("--tp-size", type=int, default=1, help="Tensor parallel size.")
-        parser.add_argument("--pcp-size", type=int, default=1, help="Prefill context parallel size (default: 1).")
-        parser.add_argument("--pp-size", type=int, default=1, help="Pipeline parallel size (default: 1).")
-        parser.add_argument("--dp-size-local", type=int, default=-1, help="Local DP size; defaults to --dp-size.")
-        parser.add_argument("--dp-rank-start", type=int, default=0, help="First global DP rank on this node.")
-        parser.add_argument("--dp-address", required=True, help="IP address of the DP master node.")
-        parser.add_argument("--dp-rpc-port", type=int, default=12345, help="DP RPC port.")
-        parser.add_argument("--vllm-start-port", type=int, default=9000, help="First API port on this node.")
-        parser.add_argument("--template", "--script", default="./run_dp_template.sh", help="Shell template path.")
-        args = parser.parse_args()
-
-        if args.dp_size_local == -1:
-            args.dp_size_local = args.dp_size
-        if min(args.dp_size, args.dp_size_local, args.tp_size, args.pcp_size, args.pp_size) < 1:
-            parser.error("Parallel sizes must be positive.")
-        if args.dp_rank_start < 0 or args.dp_rank_start + args.dp_size_local > args.dp_size:
-            parser.error("Local DP ranks exceed the global DP range.")
-        if not os.path.isfile(args.template):
-            parser.error(f"Template does not exist: {args.template}")
-        return args
-
-
-    def handle_sigterm(signum, frame):
-        raise SystemExit()
-
-
-    def main():
-        args = parse_args()
-        devices_per_rank = args.tp_size * args.pcp_size * args.pp_size
-        processes = []
-        try:
-            signal.signal(signal.SIGTERM, handle_sigterm)
-            for i in range(args.dp_size_local):
-                dp_rank = args.dp_rank_start + i
-                port = args.vllm_start_port + i
-                devices = ",".join(str(x) for x in range(i * devices_per_rank, (i + 1) * devices_per_rank))
-                command = [
-                    "bash",
-                    "-o",
-                    "pipefail",
-                    args.template,
-                    devices,  # $1: visible devices
-                    str(port),  # $2: API port
-                    str(args.dp_size),  # $3: global DP size
-                    str(dp_rank),  # $4: global DP rank
-                    args.dp_address,  # $5: DP address
-                    str(args.dp_rpc_port),  # $6: DP RPC port
-                    str(args.tp_size),  # $7: TP
-                    str(args.pcp_size),  # $8: PCP
-                    str(args.pp_size),  # $9: PP
-                ]
-
-                print(f"DP rank={dp_rank}, devices={devices}, API port={port}", flush=True)
-                # Start all local ranks before waiting; each rank owns a process group.
-                processes.append(subprocess.Popen(command, start_new_session=True))
-
-            # Check every rank so a running rank cannot hide another rank's failure.
-            while True:
-                running = False
-                for i, process in enumerate(processes):
-                    code = process.poll()
-                    if code is None:
-                        running = True
-                    elif code != 0:
-                        raise RuntimeError(f"DP rank {args.dp_rank_start + i} exited with code {code}")
-                if not running:
-                    return 0
-                time.sleep(POLL_INTERVAL)
-        except BaseException:
-            # Notify every recorded rank, including workers whose shell has exited.
-            for process in processes:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    continue
-            for process in processes:
-                process.wait()
-            raise
-
-
-    if __name__ == "__main__":
-        sys.exit(main())
-    ```
-
-    Each local DP rank receives `TP × PCP × PP` consecutive devices, numbered
-    from zero on each node regardless of `--dp-rank-start`. Keep each rank's
-    TP/PCP/PP workers on one node. The launcher monitors all local ranks and
-    attempts to terminate their process groups if a rank fails. See the
-    [launcher guide](https://github.com/vllm-project/vllm-ascend/tree/main/examples/external_online_dp)
-    for interruption and cleanup behavior.
-
-    The launcher arguments are:
-
-    | Parameter | Description |
-    | --------- | ----------- |
-    | `--dp-size` | Global DP size within the Prefill or Decode group; `8` for each role in this example. |
-    | `--tp-size` | Tensor parallel size within each DP rank. Defaults to `1`. |
-    | `--pcp-size` | Prefill context parallel size. Defaults to `1`. |
-    | `--pp-size` | Pipeline parallel size. Defaults to `1` and is forwarded to the template as `$9`. |
-    | `--dp-size-local` | Number of DP ranks started on the current node. Defaults to `--dp-size`. |
-    | `--dp-rank-start` | First global DP rank assigned to this node; `0` for both single-node groups here. |
-    | `--dp-address` | IP address of the corresponding group's DP master. Use the Prefill IP on Prefill and the Decode IP on Decode. |
-    | `--dp-rpc-port` | Coordination port shared by all ranks in the group; `12321` here. |
-    | `--vllm-start-port` | First API port, incremented for each local DP rank; `7100` here. |
-    | `--template`, `--script` | Path to the shell template. Defaults to `./run_dp_template.sh`. |
-
-    For multi-node DP or wide EP, set `--dp-address` to the corresponding
-    group's DP master IP on every node, including worker nodes.
-
-    The launcher passes nine positional arguments to `run_dp_template.sh`:
-
-    | Position | Value | Used by the template |
-    | -------- | ----- | -------------------- |
-    | `$1` | `devices` | `ASCEND_RT_VISIBLE_DEVICES` |
-    | `$2` | `port` | `--port` |
-    | `$3` | `args.dp_size` | `--data-parallel-size` |
-    | `$4` | `dp_rank` | `--data-parallel-rank` |
-    | `$5` | `args.dp_address` | `--data-parallel-address` |
-    | `$6` | `args.dp_rpc_port` | `--data-parallel-rpc-port` |
-    | `$7` | `args.tp_size` | `--tensor-parallel-size` |
-    | `$8` | `args.pcp_size` | `--prefill-context-parallel-size` |
-    | `$9` | `args.pp_size` | `--pipeline-parallel-size` |
-
-    The example commands use the default PP size of `1`. Set `--pp-size` on
-    the launcher to pass another value through `$9`; the templates do not
-    hard-code it. Keep `dp_size_local × tp_size × pcp_size × pp_size` within
-    the available devices on each node. The launcher always supplies all nine
-    arguments, including omitted PCP/PP defaults. Direct shell-template calls
-    must also supply all nine arguments.
-
-    Prefill and Decode can start concurrently in separate terminals. Each
-    launcher runs in the foreground; keep its terminal open.
-
-    ##### Start the 950DT Decode Node
-
-    On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
-    `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
-    Decode server.
-
-    ```shell
-    #!/usr/bin/env bash
-
-    NIC_NAME="<NETWORK_INTERFACE>"
-    LOCAL_IP="<DECODE_NODE_IP>"
-    MODEL_PATH="<YOUR_MODEL_PATH>"
-
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_USE_FASTOKENS=1
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export HCCL_IF_IP="$LOCAL_IP"
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export TP_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_CONNECT_TIMEOUT=1200
-    export HCCL_EXEC_TIMEOUT=3600
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=10
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-    vllm serve "$MODEL_PATH" \
-        --host "$LOCAL_IP" \
-        --port $2 \
-        --served-model-name dsv41 \
-        --data-parallel-size $3 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank $4 \
-        --data-parallel-address $5 \
-        --data-parallel-rpc-port $6 \
-        --tensor-parallel-size $7 \
-        --prefill-context-parallel-size $8 \
-        --pipeline-parallel-size $9 \
-        --enable-expert-parallel \
-        --max-model-len 1048576 \
-        --max-num-batched-tokens 1024 \
-        --max-num-seqs 86 \
-        --gpu-memory-utilization 0.92 \
-        --block-size 128 \
-        --quantization deepseek_v4_fp8 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --tokenizer-mode deepseek_v41 \
-        --tool-call-parser deepseek_v41 \
-        --reasoning-parser deepseek_v41 \
-        --enable-auto-tool-choice \
-        --trust-remote-code \
-        --renderer-num-workers 4 \
-        --enable-prefix-caching \
-        --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
-        --additional-config '{
-            "multistream_overlap_shared_expert": false,
-            "enable_fused_mc2": 3,
-            "combine_quant_mode": 4,
-            "scheduler_config": {
-                "recompute_scheduler_enable": true
-            }
-        }' \
-        --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_role": "kv_consumer",
-            "kv_port": 27010
-        }'
-    ```
-
-    Start the eight Decode engines from their working directory:
-
-    ```shell
-    cd ~/dsv41-pd
-    DP_MASTER_IP="<DECODE_DP_MASTER_IP>"
-
-    python launch_online_dp.py \
-        --dp-size 8 \
-        --tp-size 1 \
-        --pcp-size 1 \
-        --dp-size-local 8 \
-        --dp-rank-start 0 \
-        --dp-address "$DP_MASTER_IP" \
-        --dp-rpc-port 12321 \
-        --vllm-start-port 7100
-    ```
-
-    ##### Start the 950DT Prefill Node
-
-    On Prefill, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
-    its own `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
-    for the Prefill server.
-
-    ```shell
-    #!/usr/bin/env bash
-
-    NIC_NAME="<NETWORK_INTERFACE>"
-    LOCAL_IP="<PREFILL_NODE_IP>"
-    MODEL_PATH="<YOUR_MODEL_PATH>"
-
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_USE_FASTOKENS=1
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export HCCL_IF_IP="$LOCAL_IP"
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export TP_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1024
-    export HCCL_CONNECT_TIMEOUT=1200
-    export HCCL_EXEC_TIMEOUT=3600
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=10
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-    vllm serve "$MODEL_PATH" \
-        --host "$LOCAL_IP" \
-        --port $2 \
-        --served-model-name dsv41 \
-        --data-parallel-size $3 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank $4 \
-        --data-parallel-address $5 \
-        --data-parallel-rpc-port $6 \
-        --tensor-parallel-size $7 \
-        --prefill-context-parallel-size $8 \
-        --pipeline-parallel-size $9 \
-        --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size": 100,
-            "step_interval": 200,
-            "policy": "stair",
-            "num_redundant_experts": 16,
-            "communicator": "torch_gloo"
-        }' \
-        --max-model-len 1048576 \
-        --max-num-batched-tokens 8192 \
-        --max-num-seqs 16 \
-        --gpu-memory-utilization 0.90 \
-        --block-size 128 \
-        --quantization deepseek_v4_fp8 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --tokenizer-mode deepseek_v41 \
-        --tool-call-parser deepseek_v41 \
-        --reasoning-parser deepseek_v41 \
-        --enable-auto-tool-choice \
-        --trust-remote-code \
-        --renderer-num-workers 4 \
-        --enable-prefix-caching \
-        --swa-bounded-replay \
-        --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
-        --additional-config '{
-            "multistream_engram_overlap": false,
-            "multistream_overlap_shared_expert": false,
-            "enable_fused_mc2": 3
-        }' \
-        --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_role": "kv_producer",
-            "kv_port": 26010
-        }'
-    ```
-
-    `kv_port` is a base port; the connector adds the DP/TP/PCP rank offsets.
-    Keep the same base port on every rank of the same role. The V2 connector
-    discovers the peer topology during its handshake.
-
-    Start the eight Prefill engines from their working directory:
-
-    ```shell
-    cd ~/dsv41-pd
-    DP_MASTER_IP="<PREFILL_DP_MASTER_IP>"
-
-    python launch_online_dp.py \
-        --dp-size 8 \
-        --tp-size 1 \
-        --pcp-size 1 \
-        --dp-size-local 8 \
-        --dp-rank-start 0 \
-        --dp-address "$DP_MASTER_IP" \
-        --dp-rpc-port 12321 \
-        --vllm-start-port 7100
-    ```
-
-    ##### Deploy the 950DT PD Proxy
-
-    Each Prefill and Decode engine reports `Application startup complete.` in
-    its terminal when startup is complete. Once all engines are ready, start
-    the proxy inside the 950DT container in a separate terminal on a node that
-    can reach both servers. This proxy serves `MooncakeConnectorV2` in
-    non-layerwise pull mode. The command starts four proxy workers on port
-    `1999` and registers all eight API endpoints for each role.
-
-    ```shell
-    P_IP="<PREFILL_IP>"
-    D_IP="<DECODE_IP>"
-
-    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 0.0.0.0 \
-        --port 1999 \
-        --workers 4 \
-        --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-        --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
-        --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
-        --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
-    ```
-
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
-
-    ```shell
-    P_IP="<PREFILL_IP>"
-    D_IP="<DECODE_IP>"
-
-    python3 -m coord \
-        --host 0.0.0.0 \
-        --port 1999 \
-        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
-        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
-    ```
-
-    Check `GET /health` on every backend API endpoint (`7100-7107` on each
-    node) before sending requests through the proxy. The proxy's
-    `/healthcheck` reports configured instance counts, not backend readiness.
-    Verify the proxy and model entry with:
-
-    ```shell
-    export SERVICE_URL="http://<PROXY_IP>:1999"
-
-    curl -sS -o /dev/null -w 'HTTP %{http_code}\n' "$SERVICE_URL/healthcheck"
-    curl -sS "$SERVICE_URL/v1/models"
-    ```
-
-    The health request should return `HTTP 200`, and the model list should
-    contain `dsv41`. Reuse `SERVICE_URL` for the text request in
-    [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
-
-    Verify generation and an actual Prefill prefix-cache hit on the selected
-    build. See the [Public FAQs](../../faqs.md) for startup and environment
-    troubleshooting.
-
-    ##### 950DT Deployment Extensions
-
-    ###### 950DT PCP Prefill (Experimental)
-
-    For long prompts, PCP can distribute one Prefill request across all eight
-    NPUs. Starting from the DP8 Prefill template above, make these changes:
-
-    | Setting | DP8 Prefill | PCP8 Prefill |
-    | ------- | ----------- | ------------ |
-    | DP / TP / PCP / EP | 8 / 1 / 1 / 8 | 1 / 1 / 8 / 8 |
-    | Launcher `--pcp-size` (template argument `$8`) | 1 | 8 |
-    | `--max-num-batched-tokens` | 8192 | 16384 |
-    | Visible devices per process | One NPU | All eight NPUs |
-    | Prefill API endpoints | 7100-7107 | 7100 |
-
-    Merge the following entry into Prefill's existing `--additional-config`.
-    Keep eager execution and `--max-num-seqs 16` unchanged.
-
-    ```json
-    {
-        "enable_pcp_o_proj_weight_sharding": true
-    }
-    ```
-
-    Use the same launcher with `--pcp-size 8`. It assigns all eight devices to
-    the single Prefill DP rank; the template forwards `$8` to
-    `--prefill-context-parallel-size`.
-
-    ```shell
-    cd ~/dsv41-pd
-    P_IP="<PREFILL_IP>"
-
-    python launch_online_dp.py \
-        --dp-size 1 \
-        --tp-size 1 \
-        --pcp-size 8 \
-        --dp-size-local 1 \
-        --dp-rank-start 0 \
-        --dp-address "$P_IP" \
-        --dp-rpc-port 12321 \
-        --vllm-start-port 7100
-    ```
-
-    Register only Prefill port `7100` in the proxy. Decode keeps DP8 and its
-    existing startup command. MooncakeConnectorV2 discovers the changed topology.
-    For Memcache pooling, start from the pooled Prefill template in
-    [Section 5.3.1](#531-memcache-kv-cache-pool) and increase `--max-num-batched-tokens`
-    from `8192` to `16384`. For this experimental PCP variant, set
-    `use_layerwise: false` in the `AscendStoreConnector` child on both roles.
-    Run the same PCP launch command from `~/dsv41-memcache` to select the pooled
-    Prefill template.
-    See the [Context Parallel guide](../../user_guide/feature_guide/context_parallel.md)
-    for PCP details.
-
-    ###### 950DT Decode with Wide Expert Parallelism
-
-    For higher Decode performance, evaluate a wider EP group across multiple
-    Decode servers. Two eight-NPU Decode servers can form DP16/TP1/EP16 while
-    Prefill remains DP8/TP1/EP8. Keep `--enable-expert-parallel` and TP1 in
-    the Decode template. Increasing global DP to 16 gives EP16. Retain its
-    `--max-num-batched-tokens`, `--max-num-seqs`, graph mode, DSpark, and other
-    model settings as a starting point.
-
-    [Verify Multi-node Communication](../../getting_started/installation.md#installation-multi-node-interconnect)
-    first. Set the Decode template's local IP and network interface separately
-    on each Decode server. Both servers use the first Decode server's IP as
-    the DP master:
-
-    ```shell
-    D_DP_MASTER_IP="<FIRST_DECODE_IP>"
-    DP_RANK_START=0  # Set to 8 on the second Decode server.
-
-    python launch_online_dp.py \
-        --dp-size 16 \
-        --tp-size 1 \
-        --pcp-size 1 \
-        --dp-size-local 8 \
-        --dp-rank-start "$DP_RANK_START" \
-        --dp-address "$D_DP_MASTER_IP" \
-        --dp-rpc-port 12321 \
-        --vllm-start-port 7100
-    ```
-
-    MooncakeConnectorV2 discovers the DP16 Decode topology during its handshake,
-    including when used inside the Memcache `MultiConnector`. Keep the Decode
-    KV base port at `27010`. Global DP ranks use `27010-27025`.
-    Register ports `7100-7107` from each Decode server in the proxy, for 16
-    Decode endpoints in total. Start both servers before waiting for readiness.
-    Recheck Decode latency and throughput for the target workload before
-    changing `--max-num-batched-tokens` or `--max-num-seqs`.
-
-=== "950DT DeepInfer"
-
-    #### 950DT DeepInfer DP8 Prefill and DP8 Decode {: #deepinfer-1p1d }
-
-    Use two eight-NPU servers for 1P1D. Both roles use DP8/TP1/EP8, with
-    one vLLM API server (one API port) per DP rank.
-
-    | Role | DP / TP / EP | API ports | DP RPC port | KV handshake ports |
-    | ---- | ------------ | --------- | ----------- | ------------------ |
-    | Prefill | 8 / 1 / 8 | 7100-7107 | 12321 | 26010-26017 |
-    | Decode | 8 / 1 / 8 | 7100-7107 | 12321 | 27010-27017 |
-
-    Each API port is the HTTP port of one DP rank's vLLM API server; the
-    endpoint URL is `http://<node-ip>:<api-port>`.
-
-    Use the 950DT DeepInfer runtime from [Section 4.1](#41-docker-image-installation)
+    Use the A5 image from [Section 4.1](#41-docker-image-installation)
     on both nodes. Prefill requires native SWA bounded replay with the PD connector.
 
     Both roles use DSpark with five speculative tokens, FlashMLA for attention,
     DeepGEMM for linear layers and DeepSelect for sparse indexing. Set
     `OMP_NUM_THREADS=1` and `multistream_engram_overlap: false` on both nodes.
     Prefill uses `deep_gemm_mega_moe` and runs the target and draft models in
-    eager mode. Decode uses `deep_gemm_mega_moe_opt` for A4W4 routed experts,
-    disables JIT warmup, and enables the recompute scheduler. The target model
-    uses `FULL_DECODE_ONLY`. For MC2 combine communication,
+    eager mode. Decode defaults to `deep_gemm_mega_moe` for A4W4 routed
+    experts on Atlas 850, Atlas 850E, and Atlas 950 SuperPoD. Decode disables
+    JIT warmup and enables the recompute scheduler. The target model uses
+    `FULL_DECODE_ONLY`. For MC2 combine communication,
     `combine_quant_mode: 4` selects MXFP (`float8_e4m3`) quantization.
 
     `--renderer-num-workers 4` starts four input-rendering workers per API
@@ -999,7 +436,7 @@ vLLM Ascend revision.
     can use RPC port `12321`. Within each group, all ranks must use the same
     DP master IP and RPC port.
 
-    ##### Prepare the 950DT DeepInfer DP Launcher
+    ##### Prepare the DP Launcher {: #prepare-the-950dt-dp-launcher }
 
     On both nodes, create a working directory inside the container:
 
@@ -1163,7 +600,13 @@ vLLM Ascend revision.
     Prefill and Decode can start concurrently in separate terminals. Each
     launcher runs in the foreground; keep its terminal open.
 
-    ##### Start the 950DT DeepInfer Decode Node
+    ##### Start the Decode Node {: #start-the-950dt-decode-node }
+
+    !!! note "NOTE — Decode node MoE backend"
+
+        - **Atlas 850 and Atlas 850E** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
+          **Neither system supports `deep_gemm_mega_moe_opt`.**
+        - **Atlas 950 SuperPoD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
 
     On Decode, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` for the
@@ -1215,7 +658,7 @@ vLLM Ascend revision.
         --attention-backend FLASHMLA_MEGA_ATTN_DSV41 \
         --linear-backend deep_gemm \
         --sparse-indexer-topk-backend deep_select \
-        --kernel-config '{"moe_backend":"deep_gemm_mega_moe_opt","enable_jit_warmup":false}' \
+        --kernel-config '{"moe_backend":"deep_gemm_mega_moe","enable_jit_warmup":false}' \
         --quantization deepseek_v4_fp8 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --tokenizer-mode deepseek_v41 \
@@ -1224,7 +667,6 @@ vLLM Ascend revision.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --no-enable-prefix-caching \
         --no-swa-bounded-replay \
         --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
@@ -1259,7 +701,7 @@ vLLM Ascend revision.
         --vllm-start-port 7100
     ```
 
-    ##### Start the 950DT DeepInfer Prefill Node
+    ##### Start the Prefill Node {: #start-the-950dt-prefill-node }
 
     On Prefill, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     its own `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
@@ -1329,7 +771,6 @@ vLLM Ascend revision.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --enable-prefix-caching \
         --swa-bounded-replay \
         --enforce-eager \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
@@ -1364,11 +805,11 @@ vLLM Ascend revision.
         --vllm-start-port 7100
     ```
 
-    ##### Deploy the 950DT DeepInfer PD Proxy {: #deepinfer-proxy }
+    ##### Deploy the PD Proxy {: #deploy-the-950dt-pd-proxy }
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
-    the proxy inside the 950DT container in a separate terminal on a node that
+    the proxy inside the A5 container in a separate terminal on a node that
     can reach both servers. This proxy serves `MooncakeConnectorV2` in
     non-layerwise pull mode. The command starts four proxy workers on port
     `1999` and registers all eight API endpoints for each role.
@@ -1420,14 +861,14 @@ vLLM Ascend revision.
     contain `dsv41`. Reuse `SERVICE_URL` for the text request in
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
-    ##### 950DT DeepInfer Replay Configuration Notes
+    ##### Replay Configuration Notes {: #950dt-replay-configuration-notes }
 
-    - On Prefill, enable local prefix caching and `--swa-bounded-replay`.
+    - On Prefill, use `--swa-bounded-replay`.
       After a prefix hit, the engine reuses cached non-SWA blocks and
       recomputes the trailing SWA window.
-    - On Decode, disable local prefix caching and set
-      `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
-      scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
+    - On Decode, set `scheduler_config.recompute_scheduler_enable` to `true`.
+      The recompute scheduler cannot perform bounded replay, so use
+      `--no-swa-bounded-replay`.
     - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
     - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
       to `86` so that graph capture covers the maximum number of concurrent requests.
@@ -1435,9 +876,111 @@ vLLM Ascend revision.
       pass `--data-parallel-size-local 1`, while the launcher starts eight
       children with `--dp-size-local 8`.
 
-    Verify generation and an actual Prefill prefix-cache hit on the selected
-    build. See the [Public FAQs](../../faqs.md) for startup and environment
-    troubleshooting.
+    Verify generation on the selected build. See the [Public FAQs](../../faqs.md)
+    for startup and environment troubleshooting.
+
+    ##### Deployment Extensions {: #950dt-deployment-extensions }
+
+    The PCP8, two-server Decode and [Mooncake Store](#deepseek-v41-950dt-mooncake-pool)
+    examples use MegaMoE with shared-expert fusion. Before following those
+    examples, adjust the DP8 templates for both roles, including the Memcache
+    templates if you use PCP8 with pooling.
+
+    - Install `cann_ops_transformer` in both containers and set `OMP_NUM_THREADS=10`.
+    - Remove `--attention-backend`, `--linear-backend`, `--sparse-indexer-topk-backend`
+      and `--kernel-config`. In `--additional-config`, set `enable_fused_mc2: 3`
+      and `multistream_overlap_shared_expert: false`.
+    - On Decode, remove `multistream_engram_overlap` from `--additional-config`
+      and `mode` from `--compilation-config`. Keep the other graph settings.
+
+    ###### 950DT PCP Prefill (Experimental)
+
+    For long prompts, PCP can distribute one Prefill request across all eight
+    NPUs. Starting from the DP8 Prefill template above, make these changes:
+
+    | Setting | DP8 Prefill | PCP8 Prefill |
+    | ------- | ----------- | ------------ |
+    | DP / TP / PCP / EP | 8 / 1 / 1 / 8 | 1 / 1 / 8 / 8 |
+    | Launcher `--pcp-size` (template argument `$8`) | 1 | 8 |
+    | `--max-num-batched-tokens` | 8192 | 16384 |
+    | Visible devices per process | One NPU | All eight NPUs |
+    | Prefill API endpoints | 7100-7107 | 7100 |
+
+    Merge the following entry into Prefill's existing `--additional-config`.
+    Keep eager execution and `--max-num-seqs 16` unchanged.
+
+    ```json
+    {
+        "enable_pcp_o_proj_weight_sharding": true
+    }
+    ```
+
+    Use the same launcher with `--pcp-size 8`. It assigns all eight devices to
+    the single Prefill DP rank; the template forwards `$8` to
+    `--prefill-context-parallel-size`.
+
+    ```shell
+    cd ~/dsv41-pd
+    P_IP="<PREFILL_IP>"
+
+    python launch_online_dp.py \
+        --dp-size 1 \
+        --tp-size 1 \
+        --pcp-size 8 \
+        --dp-size-local 1 \
+        --dp-rank-start 0 \
+        --dp-address "$P_IP" \
+        --dp-rpc-port 12321 \
+        --vllm-start-port 7100
+    ```
+
+    Register only Prefill port `7100` in the proxy. Decode keeps DP8 and its
+    existing startup command. MooncakeConnectorV2 discovers the changed topology.
+    For Memcache pooling, start from the pooled Prefill template in
+    [Section 5.4.1](#541-memcache-kv-cache-pool) and increase `--max-num-batched-tokens`
+    from `8192` to `16384`. For this experimental PCP variant, set
+    `use_layerwise: false` in the `AscendStoreConnector` child on both roles.
+    Run the same PCP launch command from `~/dsv41-memcache` to select the pooled
+    Prefill template.
+    See the [Context Parallel guide](../../user_guide/feature_guide/context_parallel.md)
+    for PCP details.
+
+    ###### 950DT Decode with Wide Expert Parallelism
+
+    For higher Decode performance, evaluate a wider EP group across multiple
+    Decode servers. Two eight-NPU Decode servers can form DP16/TP1/EP16 while
+    Prefill remains DP8/TP1/EP8. Keep `--enable-expert-parallel` and TP1 in
+    the Decode template. Increasing global DP to 16 gives EP16. Retain its
+    `--max-num-batched-tokens`, `--max-num-seqs`, graph mode, DSpark, and other
+    model settings as a starting point.
+
+    [Verify Multi-node Communication](../../getting_started/installation.md#installation-multi-node-interconnect)
+    first. Set the Decode template's local IP and network interface separately
+    on each Decode server. Both servers use the first Decode server's IP as
+    the DP master:
+
+    ```shell
+    D_DP_MASTER_IP="<FIRST_DECODE_IP>"
+    DP_RANK_START=0  # Set to 8 on the second Decode server.
+
+    python launch_online_dp.py \
+        --dp-size 16 \
+        --tp-size 1 \
+        --pcp-size 1 \
+        --dp-size-local 8 \
+        --dp-rank-start "$DP_RANK_START" \
+        --dp-address "$D_DP_MASTER_IP" \
+        --dp-rpc-port 12321 \
+        --vllm-start-port 7100
+    ```
+
+    MooncakeConnectorV2 discovers the DP16 Decode topology during its handshake,
+    including when used inside the Memcache `MultiConnector`. Keep the Decode
+    KV base port at `27010`. Global DP ranks use `27010-27025`.
+    Register ports `7100-7107` from each Decode server in the proxy, for 16
+    Decode endpoints in total. Start both servers before waiting for readiness.
+    Recheck Decode latency and throughput for the target workload before
+    changing `--max-num-batched-tokens` or `--max-num-seqs`.
 
 === "A3 series"
 
@@ -1450,7 +993,7 @@ vLLM Ascend revision.
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
 
-    #### 5.2.1.1 Prepare the DP Launcher {: #5211-prepare-the-dp-launcher }
+    #### 5.3.1.1 Prepare the DP Launcher {: #5311-prepare-the-dp-launcher }
 
     Save the following script from the [official example](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
     as `launch_online_dp.py` on both nodes, beside the node's `run_dp_template.sh`.
@@ -1590,7 +1133,7 @@ vLLM Ascend revision.
 
     <a id="deepseek-v41-a3-prefill"></a>
 
-    #### 5.2.1.2 Start the Prefill Node {: #5212-start-the-prefill-node }
+    #### 5.3.1.2 Start the Prefill Node {: #5312-start-the-prefill-node }
 
     On the Prefill node, save the following script as `run_dp_template.sh`. Set
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service IP,
@@ -1621,6 +1164,7 @@ vLLM Ascend revision.
     export VLLM_USE_FASTOKENS=1
     export VLLM_ENGINE_READY_TIMEOUT_S=36000
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE="AIV"
     export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -1692,7 +1236,7 @@ vLLM Ascend revision.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.1.3 Start the Decode Node {: #5213-start-the-decode-node }
+    #### 5.3.1.3 Start the Decode Node {: #5313-start-the-decode-node }
 
     On the Decode node, save the following script as `run_dp_template.sh`. Set
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Decode node's service IP,
@@ -1718,6 +1262,7 @@ vLLM Ascend revision.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_BUFFSIZE=4096
     export ASCEND_RT_VISIBLE_DEVICES=$1
 
@@ -1787,7 +1332,7 @@ vLLM Ascend revision.
 
     <a id="deepseek-v41-a3-proxy"></a>
 
-    #### 5.2.1.4 Deploy the PD Proxy {: #5214-deploy-the-pd-proxy }
+    #### 5.3.1.4 Deploy the PD Proxy {: #5314-deploy-the-pd-proxy }
 
     After all Prefill and Decode engines are ready, run the following command
     in a separate Bash terminal on the Prefill node. Set `P_IP` and `D_IP` to
@@ -1829,7 +1374,7 @@ vLLM Ascend revision.
     For more details, see
     [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
 
-    #### 5.2.1.5 Key Parameter Descriptions
+    #### 5.3.1.5 Key Parameter Descriptions
 
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode engine up
       to 36,000 seconds to finish startup. This includes weight loading and Decode
@@ -1853,7 +1398,7 @@ vLLM Ascend revision.
           device memory, and `(num_experts + num_redundant_experts)` must be
           divisible by the expert-parallel size.
 
-        As in Section 5.2.1.2, `window_size: 100` and `step_interval: 200` are
+        As in Section 5.3.1.2, `window_size: 100` and `step_interval: 200` are
         intended for short benchmark runs, providing faster load feedback and
         more opportunities for expert rearrangement. For production deployments,
         use `window_size: 1000` and `step_interval: 3000` for more stable behavior.
@@ -1959,10 +1504,10 @@ vLLM Ascend revision.
     | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4 × PP1) | 7100, 7101 |
     | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 (TP1 × PP1) | 7100-7107 |
 
-    #### 5.2.2.1 Prepare the DP Launcher {: #5221-prepare-the-dp-launcher }
+    #### 5.3.2.1 Prepare the DP Launcher {: #5321-prepare-the-dp-launcher }
 
     Save the DP launcher from
-    [Section 5.2.1.1](#5211-prepare-the-dp-launcher) as `launch_online_dp.py`
+    [Section 5.3.1.1](#5311-prepare-the-dp-launcher) as `launch_online_dp.py`
     on both nodes. It divides the node's visible devices among local DP ranks,
     allocates `tp-size * pcp-size * pp-size` devices to each rank, and starts
     one vLLM process per rank.
@@ -1993,7 +1538,7 @@ vLLM Ascend revision.
     eight devices of each server. Enabling PP requires reducing DP or PCP and
     re-validating the feature set.
 
-    #### 5.2.2.2 Start the Prefill Node {: #5222-start-the-prefill-node }
+    #### 5.3.2.2 Start the Prefill Node {: #5322-start-the-prefill-node }
 
     On the Prefill node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service
@@ -2086,7 +1631,7 @@ vLLM Ascend revision.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.2.3 Start the Decode Node {: #5223-start-the-decode-node }
+    #### 5.3.2.3 Start the Decode Node {: #5323-start-the-decode-node }
 
     On the Decode node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Decode node's service
@@ -2186,7 +1731,7 @@ vLLM Ascend revision.
         --vllm-start-port 7100
     ```
 
-    #### 5.2.2.4 Deploy the PD Proxy {: #5224-deploy-the-pd-proxy }
+    #### 5.3.2.4 Deploy the PD Proxy {: #5324-deploy-the-pd-proxy }
 
     After all ten engines are ready (two Prefill and eight Decode), deploy
     the proxy as described in
@@ -2223,7 +1768,7 @@ vLLM Ascend revision.
         --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
 
-    #### 5.2.2.5 Key Parameter Descriptions
+    #### 5.3.2.5 Key Parameter Descriptions
 
     - The A2 layout is 1P1D on two servers: the Prefill server runs
       DP2/TP1/PCP4/PP1 and the Decode server runs DP8/TP1/PP1. On each
@@ -2306,418 +1851,16 @@ vLLM Ascend revision.
     INFO:     Application startup complete.
     ```
 
-### 5.3 1P1D Deployment with a KV Cache Pool {: #53-1p1d-deployment-with-memcache-kv-cache-pool }
+### 5.4 1P1D Deployment with a KV Cache Pool {: #54-1p1d-deployment-with-memcache-kv-cache-pool }
 
 Select the tab for the target hardware.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 5.3.1 Memcache KV Cache Pool {: #531-memcache-kv-cache-pool }
-
-    This example adds a DRAM KV Cache Pool to the two-server DP8 Prefill / DP8
-    Decode deployment in [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode). The model layout and ports are
-    the same as ordinary PD deployment.
-
-    `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
-    `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
-    stores reusable prefixes; Decode receives KV from Prefill. Set
-    `use_layerwise` in the `AscendStoreConnector` child to `true` on Prefill
-    and `false` on Decode.
-
-    Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
-    PD deployment. Prefill uses the same EPLB settings. Keep
-    `--max-num-batched-tokens` at `8192`, enable local prefix caching and
-    `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
-    On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-    `86`. Keep local prefix caching and the recompute scheduler enabled,
-    and disable SWA bounded replay.
-    Local Prefill hits can bypass the external pool; use the verification
-    procedure below to distinguish them.
-
-    ##### 5.3.1.1 Prepare Memcache
-
-    On both nodes, create a separate working directory for the pooled deployment:
-
-    ```shell
-    mkdir -p ~/dsv41-memcache
-    cd ~/dsv41-memcache
-    ```
-
-    Reuse `launch_online_dp.py` from
-    [Prepare the 950DT DP Launcher](#prepare-the-950dt-dp-launcher). Save it
-    beside the corresponding pooled `run_dp_template.sh` below. Both roles
-    use the same nine-argument template convention, including PP through `$9`.
-
-    Install `memfabric-hybrid` and `memcache-hybrid` on both nodes using the
-    [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    Use `device_urma` for Device UB, or `device_uboe` for UBOE.
-
-    Create `meta.conf` on the MetaService node:
-
-    ```ini
-    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:18000
-    ock.mmc.log_level = error
-    ```
-
-    Create `mmc-local.conf` on both Prefill and Decode nodes, using the same
-    MetaService IP:
-
-    ```ini
-    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-    ock.mmc.local_service.world_size = 256
-    ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 25GB
-    ock.mmc.local_service.max.dram.size = 128GB
-    ock.mmc.local_service.hbm.size = 0GB
-    ock.mmc.local_service.max.hbm.size = 0GB
-    ock.mmc.local_service.storage.enabled = false
-    ock.mmc.log_level = error
-    ```
-
-    Each vLLM worker starts an embedded LocalService. `dram.size` is the DRAM
-    contributed by each LocalService. With eight workers per node, `25GB`
-    reserves about 200 GiB per node, or 400 GiB across the two servers.
-    `max.dram.size` must be at least the largest `dram.size` contributed by any
-    LocalService; it does not limit the total pool capacity. Adjust both values
-    to the host memory available after Engram offloading and model loading.
-    `world_size` is the maximum number of LocalServices in the pool, not the DP
-    size. No standalone LocalService is needed for this configuration.
-
-    For optional SSD caching, replace the `storage.enabled` entry above and
-    add the following settings to each node's `mmc-local.conf`:
-
-    ```ini
-    ock.mmc.local_service.storage.enabled = true
-    ubsio.disk.path = <DEDICATED_NVME_DEVICE>
-    ubsio.mem.size_in_gb = 5
-    ubsio.standalone.device_count = 8
-    ubsio.standalone.force_new_disk = true
-    ```
-
-    Use a dedicated cache device: `force_new_disk: true` clears its contents
-    whenever the service starts. The eight LocalServices allocate another
-    40 GiB per node for UBS IO in addition to the 200 GiB DRAM pool. Check node
-    memory and disk capacity before enabling this tier. See the
-    [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-    for supported limits. Each LocalService contributes `25GB` of DRAM even
-    though `max.dram.size` allows up to `128GB`.
-
-    On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to find an
-    unassigned NVMe disk with no partitions or mount points. Run
-    `sudo wipefs --no-act '<DEDICATED_NVME_DEVICE>'` with the candidate disk's
-    path to check for existing signatures. If the check succeeds and lists no
-    signatures, set `ubsio.disk.path` to the disk's absolute device path.
-
-    Start one MetaService before starting vLLM:
-
-    ```shell
-    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
-    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
-    ```
-
-    Keep MetaService running in its terminal. After MetaService is ready,
-    Prefill and Decode can start concurrently in separate terminals.
-
-    ##### 5.3.1.2 Start the Decode Node with Pooling
-
-    On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
-    beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
-    for this node. Set `MEMCACHE_CONFIG_DIR` to the directory containing
-    this node's `mmc-local.conf`.
-
-    ```shell
-    #!/usr/bin/env bash
-
-    NIC_NAME="<NETWORK_INTERFACE>"
-    LOCAL_IP="<DECODE_NODE_IP>"
-    MODEL_PATH="<YOUR_MODEL_PATH>"
-    MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
-
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_USE_FASTOKENS=1
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export HCCL_IF_IP="$LOCAL_IP"
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export TP_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_CONNECT_TIMEOUT=1200
-    export HCCL_EXEC_TIMEOUT=3600
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=10
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-    # Parameters required by the Memcache KV Cache Pool.
-    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
-
-    vllm serve "$MODEL_PATH" \
-        --host "$LOCAL_IP" \
-        --port $2 \
-        --served-model-name dsv41 \
-        --data-parallel-size $3 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank $4 \
-        --data-parallel-address $5 \
-        --data-parallel-rpc-port $6 \
-        --tensor-parallel-size $7 \
-        --prefill-context-parallel-size $8 \
-        --pipeline-parallel-size $9 \
-        --enable-expert-parallel \
-        --max-model-len 1048576 \
-        --max-num-batched-tokens 1024 \
-        --max-num-seqs 86 \
-        --gpu-memory-utilization 0.92 \
-        --block-size 128 \
-        --quantization deepseek_v4_fp8 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --tokenizer-mode deepseek_v41 \
-        --tool-call-parser deepseek_v41 \
-        --reasoning-parser deepseek_v41 \
-        --enable-auto-tool-choice \
-        --trust-remote-code \
-        --renderer-num-workers 4 \
-        --enable-prefix-caching \
-        --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
-        --additional-config '{
-            "multistream_overlap_shared_expert": false,
-            "enable_fused_mc2": 3,
-            "combine_quant_mode": 4,
-            "scheduler_config": {
-                "recompute_scheduler_enable": true
-            }
-        }' \
-        --kv-transfer-config '{
-            "kv_connector": "MultiConnector",
-            "kv_role": "kv_consumer",
-            "kv_load_failure_policy": "fail",
-            "kv_connector_extra_config": {
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_role": "kv_consumer",
-                        "kv_port": 27010
-                    },
-                    {
-                        "kv_connector": "AscendStoreConnector",
-                        "kv_role": "kv_consumer",
-                        "kv_connector_extra_config": {
-                            "backend": "memcache",
-                            "lookup_rpc_port": "0",
-                            "use_layerwise": false
-                        }
-                    }
-                ]
-            }
-        }'
-    ```
-
-    After MetaService is ready, start the eight Decode engines with the
-    launcher options from [Start the 950DT Decode Node](#start-the-950dt-decode-node).
-    Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
-    template is this node's pooled role script.
-
-    ##### 5.3.1.3 Start the Prefill Node with Pooling
-
-    On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
-    beside its own `launch_online_dp.py`. Set this node's network, model, and
-    Memcache paths as described for Decode above. Both nodes must use the same
-    MetaService endpoint in `mmc-local.conf`.
-
-    ```shell
-    #!/usr/bin/env bash
-
-    NIC_NAME="<NETWORK_INTERFACE>"
-    LOCAL_IP="<PREFILL_NODE_IP>"
-    MODEL_PATH="<YOUR_MODEL_PATH>"
-    MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
-
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export VLLM_USE_FASTOKENS=1
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export HCCL_IF_IP="$LOCAL_IP"
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export TP_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1024
-    export HCCL_CONNECT_TIMEOUT=1200
-    export HCCL_EXEC_TIMEOUT=3600
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=10
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-
-    # Parameters required by the Memcache KV Cache Pool.
-    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
-
-    vllm serve "$MODEL_PATH" \
-        --host "$LOCAL_IP" \
-        --port $2 \
-        --served-model-name dsv41 \
-        --data-parallel-size $3 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank $4 \
-        --data-parallel-address $5 \
-        --data-parallel-rpc-port $6 \
-        --tensor-parallel-size $7 \
-        --prefill-context-parallel-size $8 \
-        --pipeline-parallel-size $9 \
-        --enable-expert-parallel \
-        --enable-eplb \
-        --eplb-config '{
-            "window_size": 100,
-            "step_interval": 200,
-            "policy": "stair",
-            "num_redundant_experts": 16,
-            "communicator": "torch_gloo"
-        }' \
-        --max-model-len 1048576 \
-        --max-num-batched-tokens 8192 \
-        --max-num-seqs 16 \
-        --gpu-memory-utilization 0.90 \
-        --block-size 128 \
-        --quantization deepseek_v4_fp8 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --tokenizer-mode deepseek_v41 \
-        --tool-call-parser deepseek_v41 \
-        --reasoning-parser deepseek_v41 \
-        --enable-auto-tool-choice \
-        --trust-remote-code \
-        --renderer-num-workers 4 \
-        --enable-prefix-caching \
-        --swa-bounded-replay \
-        --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
-        --additional-config '{
-            "multistream_engram_overlap": false,
-            "multistream_overlap_shared_expert": false,
-            "enable_fused_mc2": 3
-        }' \
-        --kv-transfer-config '{
-            "kv_connector": "MultiConnector",
-            "kv_role": "kv_producer",
-            "kv_load_failure_policy": "fail",
-            "kv_connector_extra_config": {
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_role": "kv_producer",
-                        "kv_port": 26010
-                    },
-                    {
-                        "kv_connector": "AscendStoreConnector",
-                        "kv_role": "kv_producer",
-                        "kv_connector_extra_config": {
-                            "backend": "memcache",
-                            "lookup_rpc_port": "0",
-                            "use_layerwise": true
-                        }
-                    }
-                ]
-            }
-        }'
-    ```
-
-    After MetaService is ready, start the eight Prefill engines with the
-    launcher options from [Start the 950DT Prefill Node](#start-the-950dt-prefill-node).
-    Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
-    template is this node's pooled role script.
-
-    ##### 5.3.1.4 Start the Proxy and Verify Pooling {: #5314-start-the-proxy-and-verify-pooling }
-
-    Each Prefill and Decode engine reports `Application startup complete.` in
-    its terminal when startup is complete. Once all engines are ready, start
-    the proxy inside the 950DT container in a separate terminal on a node that
-    can reach both servers. This proxy serves `MooncakeConnectorV2` in
-    non-layerwise pull mode. The command starts four proxy workers on port
-    `1999` and registers all eight API endpoints for each role.
-
-    ```shell
-    P_IP="<PREFILL_IP>"
-    D_IP="<DECODE_IP>"
-
-    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 0.0.0.0 \
-        --port 1999 \
-        --workers 4 \
-        --prefiller-hosts "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" "$P_IP" \
-        --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
-        --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
-        --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
-    ```
-
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
-
-    ```shell
-    P_IP="<PREFILL_IP>"
-    D_IP="<DECODE_IP>"
-
-    python3 -m coord \
-        --host 0.0.0.0 \
-        --port 1999 \
-        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
-        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
-    ```
-
-    Check `GET /health` on every backend API endpoint (`7100-7107` on each
-    node) before sending requests through the proxy. The proxy's
-    `/healthcheck` reports configured instance counts, not backend readiness.
-    Verify the proxy and model entry with:
-
-    ```shell
-    export SERVICE_URL="http://<PROXY_IP>:1999"
-
-    curl -sS -o /dev/null -w 'HTTP %{http_code}\n' "$SERVICE_URL/healthcheck"
-    curl -sS "$SERVICE_URL/v1/models"
-    ```
-
-    The health request should return `HTTP 200`, and the model list should
-    contain `dsv41`. Reuse `SERVICE_URL` for the text request in
-    [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
-
-    Send a long prompt to populate the pool, then reuse its prefix with a
-    different suffix. Local prefix caching is enabled in this recipe, so an
-    HBM cache hit alone does not demonstrate Memcache reuse. For an external-pool
-    validation run, start all Prefill ranks with `--no-enable-prefix-caching`,
-    populate the pool, and then repeat the prefix. Restore
-    `--enable-prefix-caching` for the serving configuration after validation.
-
-    Check Prefill external prefix-cache hits and MetaService DRAM get hits:
-
-    ```shell
-    P_IP="<PREFILL_IP>"
-    META_IP="<META_SERVICE_IP>"
-
-    for port in {7100..7107}; do
-        curl --noproxy '*' -fsS "http://$P_IP:$port/metrics" | \
-            grep -E 'external_prefix_cache_(hits|queries)_total'
-    done
-    curl --noproxy '*' -fsS "http://$META_IP:18000/metrics" | \
-        grep -E 'memcache_get_hits_dram_total'
-    ```
-
-    Check all Prefill ranks because the proxy may
-    route requests to different ranks. Confirm that external hit tokens and
-    Memcache DRAM get hits increase, and that Prefill logs show a successful
-    external load. Decode external hits also include P-to-D transfer, so they
-    do not identify a DRAM pool hit by themselves.
-
-=== "950DT DeepInfer"
-
-    #### 5.3.2 Memcache KV Cache Pool {: #deepinfer-memcache }
+    #### 5.4.1 Memcache KV Cache Pool {: #541-memcache-kv-cache-pool }
 
     This example adds a three-tier KV Cache Pool (HBM, DRAM and SSD) to the
-    two-server deployment in [950DT DeepInfer DP8 Prefill and DP8 Decode](#deepinfer-1p1d).
+    two-server deployment in [DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode).
     The model layout and ports are the same as ordinary PD deployment.
 
     `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
@@ -2726,17 +1869,16 @@ Select the tab for the target hardware.
     `use_layerwise` in the `AscendStoreConnector` child to `true` on Prefill
     and `false` on Decode.
 
-    Both roles retain the DeepInfer backends and renderer settings from
+    Both roles retain the backends and renderer settings from
     ordinary PD deployment. Prefill uses the same EPLB settings. Keep
-    `--max-num-batched-tokens` at `8192`, enable local prefix caching and
-    `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
+    `--max-num-batched-tokens` at `8192`, use `--swa-bounded-replay`, and
+    keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-    `86`. Enable the recompute scheduler and disable both local prefix
-    caching and SWA bounded replay.
+    `86`. Enable the recompute scheduler and disable SWA bounded replay.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
-    ##### 5.3.2.1 Prepare Memcache
+    ##### 5.4.1.1 Prepare Memcache
 
     On both nodes, create a separate working directory for the pooled deployment:
 
@@ -2746,7 +1888,7 @@ Select the tab for the target hardware.
     ```
 
     Reuse `launch_online_dp.py` from
-    [Prepare the 950DT DeepInfer DP Launcher](#prepare-the-950dt-deepinfer-dp-launcher). Save it
+    [Prepare the DP Launcher](#prepare-the-950dt-dp-launcher). Save it
     beside the corresponding pooled `run_dp_template.sh` below. Both roles
     use the same nine-argument template convention, including PP through `$9`.
 
@@ -2757,7 +1899,7 @@ Select the tab for the target hardware.
     **Reusing a running pool:** Keep the existing MetaService and approved
     configuration files on both hosts. Before starting workers, verify that
     the embedded LocalServices will not reinitialize any SSDs. Skip the rest
-    of this subsection and continue with Section 5.3.2.2.
+    of this subsection and continue with Section 5.4.1.2.
 
     For a new pool, create `meta.conf` on the MetaService node:
 
@@ -2821,7 +1963,13 @@ Select the tab for the target hardware.
     Keep MetaService running in its terminal. After MetaService is ready,
     Prefill and Decode can start concurrently in separate terminals.
 
-    ##### 5.3.2.2 Start the Decode Node with Pooling
+    ##### 5.4.1.2 Start the Decode Node with Pooling
+
+    !!! note "NOTE — Decode node MoE backend"
+
+        - **Atlas 850 and Atlas 850E** — Keep the default `moe_backend` value of `deep_gemm_mega_moe`.
+          **Neither system supports `deep_gemm_mega_moe_opt`.**
+        - **Atlas 950 SuperPoD** — To improve Decode performance, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt`.
 
     On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
@@ -2878,7 +2026,7 @@ Select the tab for the target hardware.
         --attention-backend FLASHMLA_MEGA_ATTN_DSV41 \
         --linear-backend deep_gemm \
         --sparse-indexer-topk-backend deep_select \
-        --kernel-config '{"moe_backend":"deep_gemm_mega_moe_opt","enable_jit_warmup":false}' \
+        --kernel-config '{"moe_backend":"deep_gemm_mega_moe","enable_jit_warmup":false}' \
         --quantization deepseek_v4_fp8 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --tokenizer-mode deepseek_v41 \
@@ -2887,7 +2035,6 @@ Select the tab for the target hardware.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --no-enable-prefix-caching \
         --no-swa-bounded-replay \
         --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
@@ -2924,11 +2071,11 @@ Select the tab for the target hardware.
     ```
 
     After MetaService is ready, start the eight Decode engines with the
-    launcher options from [Start the 950DT DeepInfer Decode Node](#start-the-950dt-deepinfer-decode-node).
+    launcher options from [Start the Decode Node](#start-the-950dt-decode-node).
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.2.3 Start the Prefill Node with Pooling
+    ##### 5.4.1.3 Start the Prefill Node with Pooling
 
     On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
     beside its own `launch_online_dp.py`. Set this node's network, model, and
@@ -3003,7 +2150,6 @@ Select the tab for the target hardware.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --enable-prefix-caching \
         --swa-bounded-replay \
         --enforce-eager \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
@@ -3036,15 +2182,15 @@ Select the tab for the target hardware.
     ```
 
     After MetaService is ready, start the eight Prefill engines with the
-    launcher options from [Start the 950DT DeepInfer Prefill Node](#start-the-950dt-deepinfer-prefill-node).
+    launcher options from [Start the Prefill Node](#start-the-950dt-prefill-node).
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
-    ##### 5.3.2.4 Start the Proxy and Verify Pooling {: #deepinfer-pool-check }
+    ##### 5.4.1.4 Start the Proxy and Verify Pooling {: #5414-start-the-proxy-and-verify-pooling }
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
-    the proxy inside the 950DT container in a separate terminal on a node that
+    the proxy inside the A5 container in a separate terminal on a node that
     can reach both servers. This proxy serves `MooncakeConnectorV2` in
     non-layerwise pull mode. The command starts four proxy workers on port
     `1999` and registers all eight API endpoints for each role.
@@ -3096,12 +2242,9 @@ Select the tab for the target hardware.
     contain `dsv41`. Reuse `SERVICE_URL` for the text request in
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
-    Send a long prompt to populate the pool, then reuse its prefix with a
-    different suffix. Local prefix caching is enabled on Prefill, so an
-    HBM cache hit alone does not demonstrate Memcache reuse. For an external-pool
-    validation run, start all Prefill ranks with `--no-enable-prefix-caching`,
-    populate the pool, and then repeat the prefix. Restore
-    `--enable-prefix-caching` for the serving configuration after validation.
+    Send a long prompt to populate the pool. Reuse its prefix with a
+    different suffix on a Prefill rank that does not have the prefix in HBM.
+    An HBM hit alone does not demonstrate Memcache reuse.
 
     Check Prefill external prefix-cache hits and MetaService DRAM get hits:
 
@@ -3125,15 +2268,15 @@ Select the tab for the target hardware.
 
 === "A3 series"
 
-    #### 5.3.3 Memcache KV Cache Pool
+    #### 5.4.2 Memcache KV Cache Pool
 
-    This configuration extends the A3 1P1D deployment in [Section 5.2](#52-1p1d-pd-disaggregated-deployment) with a
+    This configuration extends the A3 1P1D deployment in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) with a
     Memcache KV Cache Pool. `MooncakeConnectorV2` continues to transfer KV
     cache from Prefill to Decode, while `AscendStoreConnector` stores reusable KV
     cache in Memcache. Both connectors are configured as children of
     `MultiConnector`.
 
-    Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
+    Use the same W4A8 checkpoint as [Section 5.3](#53-1p1d-pd-disaggregated-deployment). This recipe uses
     Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.6`.
@@ -3152,7 +2295,7 @@ Select the tab for the target hardware.
     memory before vLLM loads the model. Prepare one MetaService configuration and
     two LocalService configurations as described below.
 
-    ##### 5.3.3.1 Prepare the Memcache Services
+    ##### 5.4.2.1 Prepare the Memcache Services
 
     Create `meta.conf` on the node that runs MetaService:
 
@@ -3264,14 +2407,14 @@ Select the tab for the target hardware.
     For additional parameters and capacity constraints, refer to
     [Memcache and vLLM separated deployment](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
 
-    Reuse `launch_online_dp.py` from [Section 5.2.1.1](#5211-prepare-the-dp-launcher).
+    Reuse `launch_online_dp.py` from [Section 5.3.1.1](#5311-prepare-the-dp-launcher).
     In each role script below, set `MEMCACHE_INSTALL_PATH` to the `Location`
     reported by `pip show memcache_hybrid`, and `MEMCACHE_CONFIG_DIR` to the
     absolute directory containing the configuration files above.
 
     <a id="deepseek-v41-a3-memcache-prefill"></a>
 
-    ##### 5.3.3.2 Start the Prefill Node with Pooling
+    ##### 5.4.2.2 Start the Prefill Node with Pooling
 
     On the Prefill node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
@@ -3303,6 +2446,7 @@ Select the tab for the target hardware.
     export VLLM_USE_FASTOKENS=1
     export VLLM_ENGINE_READY_TIMEOUT_S=36000
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE="AIV"
     export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -3387,7 +2531,7 @@ Select the tab for the target hardware.
         }'
     ```
 
-    Use the PCP-aware launcher from [Section 5.2.1.1](#5211-prepare-the-dp-launcher).
+    Use the PCP-aware launcher from [Section 5.3.1.1](#5311-prepare-the-dp-launcher).
     Start four DP4/PCP4/TP1 Prefill engines. `--dp-address` uses the Prefill node IP.
 
     ```shell
@@ -3404,7 +2548,7 @@ Select the tab for the target hardware.
         --vllm-start-port 7100
     ```
 
-    ##### 5.3.3.3 Start the Decode Node with Pooling
+    ##### 5.4.2.3 Start the Decode Node with Pooling
 
     On the Decode node, save the following script as `run_dp_template.sh`.
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
@@ -3430,6 +2574,7 @@ Select the tab for the target hardware.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_BUFFSIZE=4096
     export ASCEND_RT_VISIBLE_DEVICES=$1
 
@@ -3513,11 +2658,11 @@ Select the tab for the target hardware.
     ```
 
     Start the sixteen DP16/TP1 Decode engines with the launcher command from
-    [Section 5.2.1.3](#5213-start-the-decode-node).
+    [Section 5.3.1.3](#5313-start-the-decode-node).
 
     <a id="deepseek-v41-a3-memcache-proxy"></a>
 
-    ##### 5.3.3.4 Startup and Verification
+    ##### 5.4.2.4 Startup and Verification
 
     Start the components in this order: Memcache MetaService, standalone Memcache
     on both Prefill and Decode nodes, Prefill engines, Decode engines, and then the
@@ -3583,10 +2728,10 @@ Select the tab for the target hardware.
 
 === "A2 series"
 
-    #### 5.3.4 Memcache KV Cache Pool
+    #### 5.4.3 Memcache KV Cache Pool
 
     This configuration extends the A2 1P1D deployment in
-    [Section 5.2](#52-1p1d-pd-disaggregated-deployment) with a Memcache KV
+    [Section 5.3](#53-1p1d-pd-disaggregated-deployment) with a Memcache KV
     Cache Pool. `MultiConnector` combines `MooncakeConnectorV2` with
     `pull_transfer_mode: batch` for P-to-D transfer and
     `AscendStoreConnector` for Memcache access. Both roles use the
@@ -3596,7 +2741,7 @@ Select the tab for the target hardware.
     the same W4A8 checkpoint and scheduling parameters as the A2 1P1D
     deployment.
 
-    ##### 5.3.4.1 Prepare Memcache
+    ##### 5.4.3.1 Prepare Memcache
 
     On both nodes, create a working directory for the pooled deployment:
 
@@ -3606,7 +2751,7 @@ Select the tab for the target hardware.
     ```
 
     Reuse `launch_online_dp.py` from
-    [Section 5.2.2.1](#5221-prepare-the-dp-launcher). Save it beside the
+    [Section 5.3.2.1](#5321-prepare-the-dp-launcher). Save it beside the
     corresponding pooled `run_dp_template.sh` below. Set
     `MEMCACHE_INSTALL_PATH` to the `Location` reported by
     `pip show memcache_hybrid`, and `MEMCACHE_CONFIG_DIR` to the absolute
@@ -3681,7 +2826,7 @@ Select the tab for the target hardware.
     Keep MetaService running in its terminal. Wait until ports `5000`,
     `6000`, and `8000` are listening before starting the engines.
 
-    ##### 5.3.4.2 Start the Prefill Node with Pooling
+    ##### 5.4.3.2 Start the Prefill Node with Pooling
 
     On the Prefill node, save the following as
     `~/dsv41-memcache/run_dp_template.sh`, beside `launch_online_dp.py`.
@@ -3781,9 +2926,9 @@ Select the tab for the target hardware.
     ```
 
     Start the two DP2/PCP4/TP1 Prefill engines with the launcher command
-    from [Section 5.2.2.2](#5222-start-the-prefill-node).
+    from [Section 5.3.2.2](#5322-start-the-prefill-node).
 
-    ##### 5.3.4.3 Start the Decode Node with Pooling
+    ##### 5.4.3.3 Start the Decode Node with Pooling
 
     On the Decode node, save the following as
     `~/dsv41-memcache/run_dp_template.sh`, beside its own
@@ -3889,24 +3034,24 @@ Select the tab for the target hardware.
     ```
 
     Start the eight DP8/TP1 Decode engines with the launcher command from
-    [Section 5.2.2.3](#5223-start-the-decode-node).
+    [Section 5.3.2.3](#5323-start-the-decode-node).
 
-    > The Decode script below omits `--async-scheduling`: with the Memcache
+    > The Decode script above omits `--async-scheduling`: with the Memcache
     > `MultiConnector`, the A2 build can finish the KV transfer but stall
     > before decoding when async scheduling is enabled. The non-pooled A2
-    > Decode recipe in [Section 5.2](#52-1p1d-pd-disaggregated-deployment)
+    > Decode recipe in [Section 5.3](#53-1p1d-pd-disaggregated-deployment)
     > keeps its setting.
 
-    ##### 5.3.4.4 Startup and Verification
+    ##### 5.4.3.4 Startup and Verification
 
     Start the components in this order: MetaService, Prefill engines, Decode
     engines, and then the PD proxy. Decode must not start until MetaService
     is ready; starting it earlier can leave the Decode DP group stuck in
     `shm_broadcast` during initialization. After both roles are ready, start
     the proxy with the endpoint mapping from
-    [Section 5.2.2.4](#5224-deploy-the-pd-proxy).
+    [Section 5.3.2.4](#5324-deploy-the-pd-proxy).
 
-    Verify the service using [Section 5.5](#55-service-verification).
+    Verify the service using [Section 5.6](#56-service-verification).
     Send a long prompt to populate the pool, then reuse its prefix with a
     different suffix. Local prefix caching is enabled on Prefill, so an HBM
     hit alone does not demonstrate Memcache reuse. For an external-pool
@@ -3949,10 +3094,12 @@ Select the tab for the target hardware.
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
 
-#### 5.3.5 Mooncake KV Cache Pool on 950DT {: #deepseek-v41-950dt-mooncake-pool }
+#### 5.4.4 Mooncake KV Cache Pool on 950DT {: #deepseek-v41-950dt-mooncake-pool }
 
-Start with the [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode)
-templates and launcher. This two-node example uses the original MXFP checkpoint,
+Start with the [DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode)
+templates and launcher. Apply the [deployment extensions](#950dt-deployment-extensions)
+settings for shared-expert fusion on both roles.
+This two-node example uses the original MXFP checkpoint,
 eight NPUs per node and block size 128. `MooncakeConnectorV2` transfers KV from
 Prefill to Decode. A second connector, `AscendStoreConnector`, lets Prefill
 save and load prefixes layer by layer in Mooncake Store. This layerwise
@@ -4044,7 +3191,7 @@ Decode:
 ```
 
 **Verify a pool hit.** Launch Decode, Prefill and the proxy using the 950DT
-commands in [Section 5.2](#52-1p1d-pd-disaggregated-deployment). After all
+commands in [Section 5.3](#53-1p1d-pd-disaggregated-deployment). After all
 backend endpoints pass `/health`, run the check on an idle pool. Record the
 master's counters, then send a request with a fresh prefix longer than one block.
 
@@ -4085,11 +3232,11 @@ A positive hit confirms reuse from Mooncake Store. After verification, restore
 `--enable-prefix-caching` in both role templates and restart the services
 to enable local prefix reuse for serving.
 
-### 5.4 Multi-Node Colocated Deployment
+### 5.5 Multi-Node Colocated Deployment
 
 === "A2 series"
 
-    This two-node colocated configuration uses two Atlas 800 A2 servers with one
+    This two-node colocated configuration uses two Atlas 800I A2 servers with one
     local DP rank per server and a global DP2/TP8/EP16 topology. It uses the
     W4A8 checkpoint and model runner V2 with DSpark speculative decoding and
     `FULL_DECODE_ONLY` ACL Graph. This configuration has been validated for
@@ -4169,7 +3316,7 @@ to enable local prefix reuse for serving.
 
     Omit `--data-parallel-start-rank` on Node 0. Start Node 0 first, then start Node 1. Only Node 0 exposes the API endpoint. Each server contributes one TP8 rank to the global DP2 topology.
 
-### 5.5 Service Verification {: #55-service-verification }
+### 5.6 Service Verification {: #56-service-verification }
 
 Set `SERVICE_URL` to the host and port configured when starting the service.
 For colocated deployment, use the vLLM API endpoint with `HEALTH_PATH=health`;
@@ -4189,11 +3336,11 @@ Expect `HTTP 200` and a model entry whose `id` matches `--served-model-name`
 instances; also check `GET /health` on each backend API endpoint to confirm
 readiness. Reuse `SERVICE_URL` for the requests in [Section 6](#6-functional-verification).
 
-## 6 Functional Verification
+## 6 Functional Verification {: #6-functional-verification }
 
 ### 6.1 Text Request {: #61-text-request }
 
-Use `SERVICE_URL` from [Section 5.5](#55-service-verification). To set
+Use `SERVICE_URL` from [Section 5.6](#56-service-verification). To set
 reasoning effort to an integer from 1 to 100, pass it through
 `chat_template_kwargs.reasoning_effort`. The following example uses `50`.
 
@@ -4251,12 +3398,12 @@ to evaluate the deployed service.
 ### 7.2 Accuracy Results
 
 The following table lists accuracy results for A3 W4A8 and 950DT MXFP
-deployments of DeepSeek-V4.1-Flash-1017.
+deployments of DeepSeek-V4.1-Flash-1214.
 
 | Dataset | Hardware | Score | generation_kwargs |
 |---------|----------|-------|-------------------|
 | GPQA | A3 series | 92.42 | `temperature=1.0, top_p=1.0, max_tokens=131072` |
-| GPQA | 950DT products | 91.92 | `temperature=1.0, top_p=1.0` |
+| GPQA | 950DT | 91.92 | `temperature=1.0, top_p=1.0` |
 
 ## 8 Performance Evaluation
 
@@ -4293,7 +3440,7 @@ available host memory before using it.
 
 ## 9 Performance Tuning
 
-The values in [Section 5.1](#51-single-node-colocated-deployment) and [Section 5.2](#52-1p1d-pd-disaggregated-deployment) are starting points rather than globally
+The values in [Section 5.2](#52-single-node-colocated-deployment) and [Section 5.3](#53-1p1d-pd-disaggregated-deployment) are starting points rather than globally
 optimal settings. Tune `--max-num-seqs`, `--max-num-batched-tokens`, and
 `--gpu-memory-utilization` together for the target input length, image sizes,
 output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment.
@@ -4481,5 +3628,5 @@ For common environment, installation, and parameter issues, refer to the
   `FULL_DECODE_ONLY` ACL Graph with DSpark draft graph execution enabled.
 - Production performance qualification and task-level accuracy evaluation are
   not complete.
-- On 950DT, verify external prefix hits on Prefill for the selected pool backend:
-  [Memcache](#5314-start-the-proxy-and-verify-pooling) or [Mooncake Store](#deepseek-v41-950dt-mooncake-pool).
+- On 950DT&950PR products, verify external prefix hits on Prefill for the selected pool backend:
+  [Memcache](#5414-start-the-proxy-and-verify-pooling) or [Mooncake Store](#deepseek-v41-950dt-mooncake-pool).

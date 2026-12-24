@@ -832,7 +832,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     staged = (
                         cache.runtime._swap_staged
                         if vllm_version_is("0.35.0")
-                        else cache.runtime._swap_staged[hisparse_runtime._ubatch_key()]
+                        else cache.runtime._swap_staged.get(hisparse_runtime._ubatch_key(), False)
                     )
                     if not staged:
                         raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")

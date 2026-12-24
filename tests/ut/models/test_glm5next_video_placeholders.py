@@ -12,8 +12,11 @@ from tokenizers import Tokenizer  # type: ignore[import-untyped]
 from tokenizers.models import WordLevel  # type: ignore[import-untyped]
 from transformers import PreTrainedTokenizerFast
 from transformers.video_utils import VideoMetadata
+from vllm.config import SchedulerConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder
 from vllm.multimodal.parse import VideoProcessorItems
+from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
 from vllm_ascend.models.glm5next.multimodal import Glm5NextMultiModalProcessor, Glm5NextProcessingInfo
 from vllm_ascend.models.glm5next.processor import (
@@ -254,6 +257,37 @@ def test_prime_image_budget_fits_vision_rotary_cache(profiling_info):
     # A 7919 x 1 grid would need 15838 rotary positions along the wide axis.
     assert max(width, height) // 14 <= 8192
     assert profiling_info.get_max_image_tokens() == 7918
+
+
+@pytest.mark.parametrize("options", [{"max_pixels": 100352}, {"videos_kwargs": {"max_image_tokens": 64}}])
+def test_video_profile_covers_processor_output(profiling_info, options):
+    info = profiling_info
+    mm = MultiModalConfig(mm_processor_kwargs=options)
+    info.ctx.get_merged_mm_kwargs = mm.merge_mm_processor_kwargs
+    info._get_processor_class_name = lambda: "Glm5NextProcessor"
+    hf = info.get_hf_processor()
+    hf.video_processor.max_image_tokens = 30000
+    scheduler = SchedulerConfig(max_model_len=65536, is_encoder_decoder=False, max_num_batched_tokens=4096)
+    limits = info.get_mm_max_tokens_per_item(65536, {"video": 1})
+    _, capacity = compute_mm_encoder_budget(scheduler, limits)
+    output = hf(
+        text="<|video|>",
+        videos=[torch.zeros(32, 3, 448, 560, dtype=torch.uint8)],
+        video_metadata=[VideoMetadata(total_num_frames=32, fps=2, duration=16, frames_indices=list(range(32)))],
+        do_sample_frames=False,
+        return_tensors="pt",
+        **mm.merge_mm_processor_kwargs({"videos_kwargs": {"max_image_tokens": 8192}}),
+    )
+    tokens = int(output["video_grid_thw"][0].prod()) // hf.video_processor.merge_size**2
+    assert tokens == 5120
+    assert tokens <= capacity
+
+
+def test_video_profile_uses_video_alignment(profiling_info):
+    profiling_info.get_video_processor().patch_expand_factor = 2
+    _, tokens = profiling_info._get_vision_info(image_width=140, image_height=140, num_frames=2)
+    assert tokens == 36  # Video aligns to 168 x 168.
+    assert profiling_info.get_num_image_tokens(image_width=140, image_height=140) == 25
 
 
 @pytest.mark.parametrize("pixels", [200704, 401408])
