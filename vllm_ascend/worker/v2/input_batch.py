@@ -115,8 +115,6 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
-    # Set when the host mirror of device sequence lengths is exact.
-    seq_lens_host_exact: bool = False
 
     @classmethod
     def make_dummy(

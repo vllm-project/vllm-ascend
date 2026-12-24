@@ -75,8 +75,10 @@ loads the state of the indicated parent for each live slot. With gate
 `g` and update weight `beta`, it computes `A = exp(g) * parent_state`,
 `u = beta * (v - A @ k)`, `H = A + outer(u, k)` and
 `out = H @ (scale * q)`. Omitting the gate gives unit decay.
-It writes `H` to the node's destination page. Optional token and output
-index maps allow packed operands with fixed-width metadata rows.
+It writes `H` to the node's destination page. For trees with more than 16
+slots including the root, indexed verification uses a fixed metadata stride
+of `B + 1`. Token and output indices map each live slot to a packed row.
+Zero-length rows perform no reads or writes to the state pages.
 
 ### RecoverSSM verification and commit
 
@@ -91,7 +93,9 @@ including slots encountered early in the DFS order.
 `tree_recoverssm_commit` composes the root record and the matched child
 records into the final accepted page of each live row. The trailing sampled
 token becomes the next root. The current commit consumes `num_sampled`
-records, including the root. Each layer keeps its own records until commit.
+records, including the root. In mixed batches the runner selects the
+speculative requests from the sampler's paths and counts in the same order
+as the replay records. Each layer keeps its own records until commit.
 Serial layers share temporary snapshots and walk scratch within a runner.
 Rebinding a page table or changing layer order refreshes the address tables.
 
@@ -190,11 +194,13 @@ checks QKV preparation against FLA.
 | DFlash2 construction | `-k "best_first or dflash2"` | CPU transition scores and heap expansion, including both top-k widths and ranked budgets 1 through 128 |
 | GDN convolution and page indices | `-k "tree_conv or refresh_gdn_tree_pages"` | Ancestor windows, both cache layouts, widths 2 through 5 and page gathers |
 | QKV preparation | `-k prepare_tree_qkv` | BF16 FLA output including zero, near-zero and partial tiles |
-| GDN verification | `-k gdn_verification` | Explicit parent recurrence and destination pages |
+| Direct GDN verification | `-k gdn_verification_reads` | Explicit parent recurrence and destination pages |
+| Indexed GDN verification | `-k indexed_gdn_verification` | Packed outputs and all state pages against a CPU recurrence for budgets 16 and 32, with truncated, full and zero-length rows |
 | Acceptance and compaction | `-k "tree_path or accepted_path"` | Truncated siblings, inactive rows, accepted paths and snapshot-based KV and query moves |
 
 `test_tree_recoverssm_verify.py` checks the FP64 host recurrence, untouched
-checkpoints, ragged rows, branch snapshots and two-layer commit.
+checkpoints, ragged rows, branch snapshots and two-layer commit with and
+without a preceding chunked prefill.
 
 ## Example
 

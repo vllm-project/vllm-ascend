@@ -22,6 +22,7 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     CudaGraphManager,
     SpeculatorCudaGraphManager,
 )
+from vllm_ascend.worker.v2.tree_spec_manager import remap_graph_capture_candidates
 
 
 def _parent_init(
@@ -128,6 +129,25 @@ def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode
     )
     CudaGraphManager._init_candidates(manager)
     self.__dict__.update(vars(manager))
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE])
+def test_tree_graph_dispatch_preserves_piecewise_prefill_and_mixed_batches(mode):
+    manager = SimpleNamespace()
+    _native_parent_init(manager, None, None, mode, {4: 8}, decode_request_sizes=[1, 2, 4])
+    manager.vllm_config.additional_config = {"tree_spec_config": {"budget": 3}}
+    manager.vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=15)
+    piecewise = list(manager._capture_descs[CUDAGraphMode.PIECEWISE])
+
+    remap_graph_capture_candidates(manager)
+
+    assert manager._capture_descs[CUDAGraphMode.PIECEWISE] == piecewise
+    for requests, tokens, bucket in [(1, 7, 8), (2, 10, 12)]:
+        desc = CudaGraphManager.dispatch(manager, requests, tokens, uniform_token_count=None, num_active_loras=0)
+        assert desc in piecewise
+        assert desc.num_tokens == bucket
+    decode = CudaGraphManager.dispatch(manager, 2, 8, uniform_token_count=4, num_active_loras=0)
+    assert decode.cg_mode == mode.decode_mode()
 
 
 def test_breakable_optimizes_each_graph_segment_once():

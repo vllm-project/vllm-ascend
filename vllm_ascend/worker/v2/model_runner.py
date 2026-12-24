@@ -1366,7 +1366,6 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
-            seq_lens_host_exact=tree_spec is not None and tree_spec.requires_exact_host_seq_lens(),
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )

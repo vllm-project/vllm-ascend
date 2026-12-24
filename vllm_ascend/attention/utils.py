@@ -502,7 +502,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Real requests only. GDN may mark padded graph rows as speculative too.
     tree_verify_mask_cpu: torch.Tensor | None = None
     for_cudagraph_capture: bool = False
-    seq_lens_host_exact: bool = False
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
@@ -591,7 +590,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             tree_visibility=_slice_reqs(self.tree_visibility),
             tree_verify_mask_cpu=_slice_reqs(self.tree_verify_mask_cpu),
             for_cudagraph_capture=self.for_cudagraph_capture,
-            seq_lens_host_exact=self.seq_lens_host_exact,
         )
 
 

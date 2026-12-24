@@ -150,7 +150,8 @@ def _commit_single_layer(pool, replay_cache, state_pages, roots, path_node_ids, 
 @pytest.mark.e2e_coverage(
     arch="mamba_ssm", feature="spec_decode", parallel="", deploy="", hardware="A2", quantization="BF16"
 )
-def test_recoverssm_model_commit_preserves_each_layers_records():
+@pytest.mark.parametrize("prefill_first", [False, True])
+def test_recoverssm_model_commit_preserves_each_layers_records(prefill_first):
     device = torch.device("npu")
     workspace = TreeRecoverPool().reserve(["a", "b"], 1, 3, (1, 32, 16), device)
     state = AscendTreeMambaHybridModelState.__new__(AscendTreeMambaHybridModelState)
@@ -168,7 +169,10 @@ def test_recoverssm_model_commit_preserves_each_layers_records():
             tree_root_state_indices=torch.tensor([i], dtype=torch.int32, device=device),
             tree_row_mask=torch.ones(1, dtype=torch.bool, device=device),
         )
-        state.attn_metadata[name] = SimpleNamespace(spec_decode_metadata=spec)
+        state.attn_metadata[name] = SimpleNamespace(
+            spec_decode_metadata=spec,
+            spec_sequence_indices=torch.tensor([int(prefill_first)], dtype=torch.long, device=device),
+        )
         # Unit decay and unit key. Only the root and the second child are accepted.
         replay = workspace.replays[name].fill_(1)
         replay[:, :, 0, :32].fill_(i + 1)
@@ -177,8 +181,10 @@ def test_recoverssm_model_commit_preserves_each_layers_records():
 
     state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
     acceptance = SimpleNamespace(
-        path_node_ids=torch.tensor([[2, 0]], dtype=torch.int32, device=device),
-        num_sampled=torch.tensor([2], dtype=torch.int32, device=device),
+        path_node_ids=torch.tensor(
+            [[-1, -1], [2, -1]] if prefill_first else [[2, -1]], dtype=torch.long, device=device
+        ),
+        num_sampled=torch.tensor([0, 2] if prefill_first else [2], dtype=torch.int32, device=device),
     )
     state.commit_tree_recoverssm(acceptance)
     for i, name in enumerate(("a", "b")):

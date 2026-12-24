@@ -56,7 +56,7 @@ from vllm_ascend.ops.triton.fla.utils import (
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import TreeCommitAddressCache, TreeRecoverPool
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import _tree_decode_rows
+from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState, _tree_decode_rows
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
 
 
@@ -160,6 +160,37 @@ def test_tree_root_only_resumes_accepted_branch(drafts):
     assert activations[windows[0].long()].tolist() == [9, 10, 11, 12]
 
 
+@pytest.mark.parametrize("budget", [16, 32])
+def test_tree_verify_plan_refreshes_ragged_rows_in_graph_buffers(budget):
+    slots = budget + 1
+    builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
+    builder.spec_tree_slots = slots
+    builder.use_full_cuda_graph = True
+    builder.decode_cudagraph_max_bs = 4
+    builder._spec_verify_plan_views = None
+    builder._allocate_tree_verify_plan_buffers(torch.device("cpu"), slots)
+
+    pages = torch.arange(3 * slots, dtype=torch.int32).view(3, slots)
+    plan = builder._build_tree_verify_plan(torch.full((3,), slots), pages, pages + 100, pages.numel())
+    assert plan.actual_seq_lengths.tolist() == [0, slots, slots, slots]
+    assert plan.token_indices.tolist() == list(range(3 * slots))
+
+    # A short first row pushes the next packed root into the first physical
+    # row of the input tables. The last graph row is now entirely padding.
+    refreshed = builder._build_tree_verify_plan(torch.tensor([2, 1, 0]), pages + 10, pages + 20, scratch_base=7)
+    assert refreshed is plan
+    assert plan.actual_seq_lengths.tolist() == [0, 2, 1, 0]
+    live = [0, 1, slots]
+    padding = [i for i in range(3 * slots) if i not in live]
+    assert plan.token_indices[live].tolist() == plan.out_indices[live].tolist() == [0, 1, 2]
+    assert plan.state_indices[live].tolist() == [10, 11, 12]
+    assert plan.init_state_indices[live].tolist() == [20, 21, 22]
+    assert (plan.token_indices[padding] == 0).all()
+    assert (plan.state_indices[padding] == -1).all()
+    assert (plan.init_state_indices[padding] == -1).all()
+    assert plan.out_indices[padding].tolist() == [7 + i for i in padding]
+
+
 def test_tree_step_shares_only_current_batch(monkeypatch):
     step = GDNTreeStep()
     starts = torch.tensor([0, 3, 7])
@@ -195,6 +226,39 @@ def test_tree_step_shares_only_current_batch(monkeypatch):
     second.tree_recover_buffers.parent_slots.fill_(1)
     assert second._refresh_tree_visit_order(2, next_step).tolist() == [[1] * 4] * 2
     assert kernel.__getitem__.call_count == 2
+
+
+def test_tree_recoverssm_commit_selects_interleaved_decode_rows():
+    # Two chunked prefills precede the first and second decode, respectively.
+    starts = torch.tensor([0, 5, 8, 12, 15], dtype=torch.int32)
+    split = gdn_tree._get_shared_spec_setup(starts, torch.tensor([-1, 2, -1, 2]), 4)
+    rows = torch.from_numpy(split["spec_indices_np"])
+    pages = torch.arange(12, dtype=torch.int32).view(4, 3).index_select(0, rows)
+    spec = SimpleNamespace(
+        tree_recoverssm=True,
+        tree_recover_workspace=SimpleNamespace(replays={"gdn": torch.empty(2, 1, 3, 5)}),
+        tree_state_pages=pages,
+        tree_root_state_indices=pages[:, 0].contiguous(),
+        tree_row_mask=torch.ones(2, dtype=torch.bool),
+    )
+    state = object.__new__(AscendTreeMambaHybridModelState)
+    state.attn_metadata = {"gdn": SimpleNamespace(spec_decode_metadata=spec, spec_sequence_indices=rows)}
+    layers = {"gdn": SimpleNamespace(kv_cache=(None, torch.empty(12, 1, 2, 2)))}
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    state._tree_commit_addresses = TreeCommitAddressCache()
+    acceptance = SimpleNamespace(
+        path_node_ids=torch.tensor([[-1, -1], [2, -1], [-1, -1], [1, 2]]),
+        num_sampled=torch.tensor([0, 2, 0, 3], dtype=torch.int32),
+    )
+    with patch("vllm_ascend.worker.v2.model_states.tree_mamba_hybrid.tree_recoverssm_commit") as commit:
+        state.commit_tree_recoverssm(acceptance)
+
+    args = commit.call_args.kwargs
+    assert args["accepted_records"].tolist() == [2, 3]
+    assert args["path_node_ids"].tolist() == [[2, -1], [1, 2]]
+    # The subsequent fused cursor update still needs the full batch.
+    assert acceptance.num_sampled.tolist() == [0, 2, 0, 3]
+    assert acceptance.path_node_ids.shape == (4, 2)
 
 
 def test_tree_commit_addresses_refresh_on_layer_or_storage_change():
