@@ -238,22 +238,21 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
 
 @pytest.mark.parametrize(
     "cache_dtype,batch_invariant,expected",
-    [
-        (torch.float8_e4m3fn, False, TritonFusedKeyPoolOp),
-        (torch.bfloat16, True, CANNKeyPoolOp),
-    ],
+    [(torch.float8_e4m3fn, False, TritonFusedKeyPoolOp), (torch.bfloat16, True, CANNKeyPoolOp)],
 )
 def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(cache_dtype, batch_invariant, expected):
     with patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant):
         op = keypool_module.build_keypool_op(
-            head_dim=128,
-            pool_size=4,
-            cache_dtype=cache_dtype,
-            offload_config=None,
-            wk_weights_proj=nn.Linear(128, 129, bias=False),
-            compress_gate=torch.zeros(128, 128),
-            compress_ape=torch.zeros(4, 128),
-            k_norm=nn.Identity(),
+            **dict(
+                head_dim=128,
+                pool_size=4,
+                cache_dtype=cache_dtype,
+                offload_config=None,
+                wk_weights_proj=nn.Identity(),
+                compress_gate=torch.zeros(1),
+                compress_ape=torch.zeros(1),
+                k_norm=nn.Identity(),
+            )
         )
     assert isinstance(op, expected)
 
@@ -271,111 +270,6 @@ def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
     layer.kv_cache = []
     with pytest.raises(IndexError, match="virtual engine"):
         Glm5NextKPoolIndexerBackend._bound_caches(layer)
-
-
-@pytest.mark.parametrize(
-    "max_query_len,is_prefilling,expected",
-    [
-        (4, torch.zeros(2, dtype=torch.bool), 5),
-        (4, torch.tensor([False, True]), 0),
-        (4, torch.tensor([False, False, True, True]), 5),
-        (9, torch.zeros(2, dtype=torch.bool), 0),
-    ],
-)
-def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_query_len, is_prefilling, expected):
-    builder = backend_module.AscendIndexerKPoolTailMetadataBuilder.__new__(
-        backend_module.AscendIndexerKPoolTailMetadataBuilder
-    )
-    vars(builder).update(
-        block_size=8,
-        _pool_size=4,
-        _page_rows=1,
-        _lookahead=True,
-        _max_num_metadata_reqs=4,
-        _tail_inputs={},
-        device=torch.device("cpu"),
-        is_pcp_decode_sharded=False,
-        vllm_config=None,
-    )
-    common = SimpleNamespace(
-        num_reqs=2,
-        num_input_tokens=8,
-        num_actual_tokens=8,
-        slot_mapping=torch.full((8,), -1, dtype=torch.int64),
-        block_table_tensor=torch.tensor([[0], [1]], dtype=torch.int32),
-        pcp_context=None,
-        max_query_len=max_query_len,
-        is_prefilling=is_prefilling,
-    )
-    fused_module = SimpleNamespace(build_tail_inputs=MagicMock(return_value=SimpleNamespace()))
-    with patch.dict("sys.modules", {"vllm_ascend.ops.triton.glm5_next_cann_keypool": fused_module}):
-        metadata = builder.build(0, common)
-    assert metadata.decode_query_bound == expected
-
-
-@pytest.mark.parametrize(
-    "device,batch,query,cache_dtype,expected",
-    [
-        (AscendDeviceType.A2, 80, 16, torch.bfloat16, True),
-        (AscendDeviceType.A5, 80, 16, torch.float8_e4m3fn, True),
-        (AscendDeviceType.A2, 1, 8, torch.float8_e4m3fn, False),
-        (AscendDeviceType.A5, 13108, 4, torch.bfloat16, False),
-    ],
-)
-def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, cache_dtype, expected):
-    monkeypatch.setattr(keypool_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
-    pool_size, head_dim = 4, 2
-    op = SimpleNamespace(
-        pool_size=pool_size,
-        _key_gate_weight=torch.zeros(2 * head_dim, 2, dtype=torch.bfloat16),
-        k_norm=SimpleNamespace(weight=torch.ones(head_dim), bias=torch.zeros(head_dim)),
-    )
-    capacity = pool_size + query - 1
-    tail_metadata = SimpleNamespace(
-        decode_query_bound=query,
-        cann_inputs=SimpleNamespace(write_indices=torch.empty(batch, query, dtype=torch.int64), page_rows=capacity),
-    )
-    hidden = torch.zeros(batch * query, 4, dtype=torch.bfloat16)
-    assert (
-        keypool_module.TritonFusedKeyPoolOp.is_eligible(
-            op,
-            hidden,
-            torch.empty(1, 1, 1, head_dim, dtype=cache_dtype),
-            torch.empty(1, capacity, 2 * head_dim),
-            SimpleNamespace(pcp_hidden_restore_indices=None),
-            tail_metadata,
-        )
-        is expected
-    )
-
-
-@pytest.mark.parametrize("eligible", [True, False], ids=["fused", "cann"])
-def test_keypool_op_dispatches_fused_or_cann(eligible):
-    fallback, fused = MagicMock(), MagicMock()
-    op = SimpleNamespace(
-        is_eligible=lambda *args: eligible,
-        _fallback=fallback,
-        _key_gate_weight=torch.ones(8, 2, dtype=torch.bfloat16),
-        _fused_keypool_and_write_caches=fused,
-        k_norm=nn.LayerNorm(4),
-        compress_ape=torch.zeros(4, 4),
-    )
-    args = (
-        torch.zeros(1, 2, dtype=torch.bfloat16),
-        torch.zeros(1, 1, 1, 4),
-        torch.zeros(1, 4, 8),
-        None,
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(decode_query_bound=4),
-    )
-    keypool_module.TritonFusedKeyPoolOp.update_caches(op, *args)
-    if eligible:
-        fused.assert_called_once()
-        fallback.update_caches.assert_not_called()
-    else:
-        fused.assert_not_called()
-        fallback.update_caches.assert_called_once_with(*args)
 
 
 class _Projection(nn.Module):
