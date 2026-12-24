@@ -39,7 +39,8 @@ def remote_prefix_tokens(
         return 0
 
     params = request.kv_transfer_params
-    assert params is not None
+    if params is None:
+        return 0
     # Older peers do not advertise the window. For them the proof check
     # below still applies. Never import a known incompatible draft.
     remote = params.get("remote_hash_lookahead", lookahead)
@@ -54,7 +55,9 @@ def remote_prefix_tokens(
     prompt_len = len(tokens) if tokens is not None else request.num_prompt_tokens
     if prefill_tokens == prompt_len and lookahead == 1:
         return count  # D will overwrite the final position itself.
-    assert hash_block_size is not None
+    if not hash_block_size:
+        params["_ascend_defer_mtp_tail_cache"] = True
+        return 0
     end = min(prefill_tokens, prompt_len - 1)
     boundary = end // hash_block_size * hash_block_size
     if (
