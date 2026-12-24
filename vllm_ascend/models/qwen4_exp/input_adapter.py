@@ -193,12 +193,11 @@ class Qwen4ExpPreparedInputAdapter:
         """Prepare one- or three-axis MRoPE positions for capture/replay."""
         if num_tokens > self._max_num_tokens:
             raise ValueError(f"QSA positions exceed the token capacity: {num_tokens} > {self._max_num_tokens}")
-        if positions.ndim == 1:
-            positions = positions[:num_tokens]
-        elif positions.ndim == 2:
-            positions = positions[:, :num_tokens]
-        else:
+        if positions.ndim not in (1, 2):
             raise ValueError("QSA positions must be one- or two-dimensional")
+        if not 0 <= num_tokens <= positions.shape[-1]:
+            raise ValueError(f"Invalid QSA token count {num_tokens} for position length {positions.shape[-1]}")
+        positions = positions[..., :num_tokens]
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
         layout = tuple(positions.shape[:-1])
         for layer in self._layers:
@@ -211,12 +210,18 @@ class Qwen4ExpPreparedInputAdapter:
             if buffer is None:
                 storage = self._rope_buffers.get(cache_key)
                 if storage is None:
+                    # MRV2 prepares dummy inputs before entering ACL graph capture
+                    # and live inputs before replay, so storage lives outside the graph pool.
                     storage = weight.new_empty((math.prod(layout) * self._max_num_tokens, cache.shape[-1]))
                     self._rope_buffers[cache_key] = storage
                 # Pack the axes into consecutive rows so short batches keep the
                 # captured address and contiguous strides without padding gaps.
                 rows = storage[: positions.numel()]
                 indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
+                # index_select can resize a mismatched out tensor and invalidate the captured address.
+                expected_shape = (indices.numel(), *cache.shape[1:])
+                if rows.shape != expected_shape:
+                    raise RuntimeError(f"QSA RoPE gather shape mismatch: expected {expected_shape}, got {rows.shape}")
                 if cache.dtype == rows.dtype and cache.device == rows.device:
                     torch.index_select(cache, 0, indices, out=rows)
                 else:
