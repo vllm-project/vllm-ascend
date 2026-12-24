@@ -63,7 +63,8 @@ from tests.e2e.pull_request.kv_pool_watch import (
 BLOCK_SIZE = 128
 POOL_SECRET = "7391"
 # Pressure prompts of a tier-3 case take their secrets from this range, one
-# index per prompt. Five digits keep them clear of the four-digit POOL_SECRET.
+# index per prompt. The range stays clear of a case's secret, which is
+# checked where the prompts are built.
 PRESSURE_SECRET_BASE = 55000
 SECRET_ACC_MAX_TOKENS = 32
 
