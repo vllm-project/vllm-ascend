@@ -117,6 +117,7 @@ def commit_and_continue(buffers, paths, x, score, q):
     scratch = SimpleNamespace(req_pages_cpu=(2,), req_lane_offsets_cpu=(0,))
     records = [(CachePlane(cache, table, ratio, PAGE, 2), scratch) for cache, ratio in ((win, 1), (cmp, 2))]
     plan = dict(
+        mixed=False,
         n_req=1,
         req_cu=(0, 5),
         query_start_loc=i32([0, 5]),

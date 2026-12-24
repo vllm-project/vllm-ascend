@@ -1744,6 +1744,10 @@ def should_skip_allreduce_across_dp_group(
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
     ascend_config = get_ascend_config()
+    # TokenDispatcherWithMC2 also consults this decision to choose
+    # global_bs. A nonzero global_bs would silently drop tree prefix masks.
+    if getattr(getattr(ascend_config, "tree_spec_decode", None), "enabled", False):
+        return False
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
         return False
 

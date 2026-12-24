@@ -134,11 +134,14 @@ class TreeQueryGraph:
 
 class TreeTargetGraph:
     def __init__(self, shape, batch, block_tables):
+        from vllm_ascend.ascend_forward_context import TreeMC2Mask
+
         width = shape.target_query_len
         rows, n = batch.num_reqs, batch.num_tokens
         if rows * width != n:
             raise ValueError("Expected a uniform tree capture descriptor")
         device = batch.positions.device
+        self.mc2_mask = TreeMC2Mask(n, device)
         offsets = torch.arange(n, device=device)
         staging = PrefixStaging(rows, width, device)
         self.plan = dict(
@@ -175,14 +178,17 @@ class TreeTargetGraph:
         self.post = TreePostGraph(self.plan, stream)
         self.query = TreeQueryGraph(self.plan, self.post, tensors, self.plan["positions"], stream)
 
-    def _stage_target(self, batch, block_tables):
-        dummy = batch.is_dummy
+    def _stage_target(self, batch, block_tables, *, runtime_idle):
+        dummy = batch.is_dummy or runtime_idle
         rows = 0 if dummy else batch.num_reqs
         source = None if dummy else batch.tree_plan
         if rows:
             if source["mixed"] or source["n"] != rows * self.metadata.width:
                 raise ValueError("Mixed or truncated tree batch dispatched to FULL")
             batch.tree_graph = self
+        # Dummy capture/warmup needs a full expert workload. Only the
+        # runner's runtime idle-DP context suppresses every local token.
+        self.mc2_mask.stage(None if dummy else rows * self.metadata.width, runtime_idle=runtime_idle)
         if rows == self.metadata.capacity == 1:
             # No padding, table copies, or per-step view construction.
             self.metadata.check_tables(block_tables)
@@ -200,6 +206,7 @@ class TreeFullGraphManager:
         self.shape = shape
         self.capturing = True
         self.targets = {}
+        self.recording = None
         self.pending = None
 
     def prepare(self, batch, tables, *, capture, full):
@@ -216,10 +223,12 @@ class TreeFullGraphManager:
     def finish_target(self, desc):
         if not isinstance(self.pending, TreeTargetGraph) or desc.num_tokens != self.pending.plan["n"]:
             raise RuntimeError("Missing tree target capture inputs")
+        self.recording = self.pending
         self.targets[desc] = self.pending
         self.pending = None
 
     def capture_tails(self, owner):
+        self.recording = None
         stream = owner.capture_stream
         with torch.npu.stream(stream):
             for desc, target in self.targets.items():
@@ -228,17 +237,17 @@ class TreeFullGraphManager:
         torch.npu.current_stream().wait_stream(stream)
         self.capturing = False
 
-    def stage(self, desc):
+    def stage(self, desc, *, runtime_idle):
         batch, tables = self.pending
         self.pending = None
-        self.targets[desc]._stage_target(batch, tables)
+        self.targets[desc]._stage_target(batch, tables, runtime_idle=runtime_idle)
 
     def release_graphs(self):
-        self.pending = None
+        self.pending = self.recording = None
         for target in self.targets.values():
             # Break metadata -> bound cache view -> metadata cycles, including
             # the final capture plan retained by the model state.
             target.plan.clear()
-            target.post = target.query = None
+            target.post = target.query = target.mc2_mask = None
         self.targets.clear()
         self.capturing = False

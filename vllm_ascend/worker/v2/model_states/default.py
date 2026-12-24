@@ -197,6 +197,11 @@ class AscendModelState(DefaultModelState):
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
         if self.decoder_replay is None:
             return
+        if get_ascend_config().tree_spec_decode.enabled:
+            # The generic linear replay path also owns a DP coordination
+            # bypass. All tree ranks must use the original target batch.
+            self.decoder_replay = None
+            return
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         max_capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
         capacity = max(self.max_num_tokens, max_capture)

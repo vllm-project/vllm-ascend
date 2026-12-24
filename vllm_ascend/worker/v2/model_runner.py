@@ -166,6 +166,8 @@ if TYPE_CHECKING:
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
     from vllm_ascend.worker.v2.spec_decode import tree_enabled
 
+    # This decision must be configuration-wide: a rank without local
+    # drafts still votes on the shared target and draft graph descriptors.
     if tree_enabled(config):
         return False
     if collective_draft:

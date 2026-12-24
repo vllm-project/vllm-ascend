@@ -45,6 +45,11 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
 
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        if self.speculator is not None:
+            self.speculator.draft_graph_replay_metadata = None
+
     def capture(
         self,
         forward_fn: Callable,
