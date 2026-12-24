@@ -59,46 +59,19 @@ def _is_dense_draft(spec):
     return type(spec) in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
 
 
-def glm54_cache_groups(config, specs, layer_configs=None):
+def _target_cache_groups(config, specs):
     if config.scheduler_config.disable_hybrid_kv_cache_manager:
         raise ValueError("GLM-5.4 requires the hybrid KV cache manager")
-    method = getattr(getattr(config, "speculative_config", None), "method", None)
-    if method in ("dflash", "dspark") and layer_configs is not None:
-        # Native vLLM stores ownership on the layer config, not necessarily on the layout.
-        for name, spec in list(specs.items()):
-            if name not in layer_configs:
-                raise ValueError(f"Missing GLM-5.4 layer config for {name}")
-            layer = layer_configs[name]
-            marked = getattr(layer, "is_draft", False) or (
-                getattr(getattr(layer, "manager_cls", None), "__name__", "") == "DFlashSlidingWindowManager"
-            )
-            if isinstance(spec, AscendMLAAttentionSpec) and marked:
-                if method != "dspark":
-                    raise ValueError("GLM-5.4 MLA drafts require DSpark")
-                specs[name] = replace(spec, is_draft=True)
-            elif _is_dense_draft(spec) and not (marked or getattr(spec, "is_draft", False)):
-                raise ValueError(f"Unmarked GLM-5.4 dense layer: {name}")
-    mla = [name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)]
-    # Draft MLA has its own block table and cannot own target loop windows.
-    draft_mla = [name for name in mla if method == "dspark" and specs[name].is_draft]
-    main = sorted(set(mla).difference(draft_mla), key=extract_layer_index)
+    main = sorted(
+        (name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)), key=extract_layer_index
+    )
     indexers = sorted(
         (name for name, spec in specs.items() if isinstance(spec, AscendSFAIndexerCacheSpec)), key=extract_layer_index
     )
     window = sorted(
         (name for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)), key=extract_layer_index
     )
-    drafts = defaultdict(list)
-    if draft_mla:
-        drafts[AscendMLAAttentionSpec, None] = sorted(draft_mla, key=extract_layer_index)
-    if method in ("dflash", "dspark"):
-        for name, spec in specs.items():
-            if _is_dense_draft(spec):
-                if layer_configs is None and getattr(spec, "is_draft", None) is False:
-                    raise ValueError(f"Unmarked GLM-5.4 dense layer: {name}")
-                drafts[type(spec), getattr(spec, "sliding_window", None)].append(name)
-    draft_count = sum(map(len, drafts.values()))
-    if not main or not window or len(main) + len(indexers) + len(window) + draft_count != len(specs):
+    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
         raise ValueError("Unexpected GLM-5.4 cache roles")
     if len({spec.block_size for spec in specs.values()}) != 1:
         raise ValueError("GLM-5.4 cache owners must share one logical block size")
@@ -114,19 +87,59 @@ def glm54_cache_groups(config, specs, layer_configs=None):
             raise ValueError(f"Loop cache has no physical attention owner: {name}")
         windows[specs[name].sliding_window].append(name)
     names = [main + indexers, *(windows[size] for size in sorted(windows))]
-    target_groups = len(names)
-    if drafts:
-        from vllm_ascend.models.glm54_spec_decode import check_c8_draft_cache, split_draft_groups
-
-        for draft_names in drafts.values():
-            check_c8_draft_cache(config, specs, draft_names)
-            names.extend(split_draft_groups(draft_names, layer_configs))
     groups = []
     for group_names in names:
         uniform = UniformTypeKVCacheSpecs.from_specs({name: specs[name] for name in group_names})
         if uniform is None:
             raise ValueError("GLM-5.4 group members must have identical block ownership")
-        groups.append(KVCacheGroupSpec(group_names, uniform, is_eagle_group=len(groups) >= target_groups))
+        groups.append(KVCacheGroupSpec(group_names, uniform))
+    return groups
+
+
+def glm54_cache_groups(config, specs, layer_configs=None):
+    method = getattr(getattr(config, "speculative_config", None), "method", None)
+    if method not in ("dflash", "dspark"):
+        return _target_cache_groups(config, specs)
+
+    from vllm_ascend.models.glm54_spec_decode import check_c8_draft_cache, split_draft_groups
+
+    targets = {}
+    drafts = defaultdict(list)
+    for name, spec in specs.items():
+        marked = getattr(spec, "is_draft", False)
+        if layer_configs is not None:
+            if name not in layer_configs:
+                raise ValueError(f"Missing GLM-5.4 layer config for {name}")
+            layer = layer_configs[name]
+            marked = (
+                marked
+                or getattr(layer, "is_draft", False)
+                or (getattr(getattr(layer, "manager_cls", None), "__name__", "") == "DFlashSlidingWindowManager")
+            )
+        if isinstance(spec, AscendMLAAttentionSpec) and marked:
+            if method != "dspark":
+                raise ValueError("GLM-5.4 MLA drafts require DSpark")
+            spec = replace(spec, is_draft=True)
+        elif _is_dense_draft(spec):
+            if not marked and (layer_configs is not None or hasattr(spec, "is_draft")):
+                raise ValueError(f"Unmarked GLM-5.4 dense layer: {name}")
+        else:
+            targets[name] = spec
+            continue
+        specs[name] = replace(spec, page_size_padded=None)
+        drafts[type(spec), getattr(spec, "sliding_window", None)].append(name)
+
+    groups = _target_cache_groups(config, targets)
+    specs.update(targets)
+    if len({spec.block_size for spec in specs.values()}) != 1:
+        raise ValueError("GLM-5.4 cache owners must share one logical block size")
+    for draft_names in drafts.values():
+        check_c8_draft_cache(config, specs, draft_names)
+        for names in split_draft_groups(sorted(draft_names, key=extract_layer_index), layer_configs):
+            uniform = UniformTypeKVCacheSpecs.from_specs({name: specs[name] for name in names})
+            if uniform is None:
+                raise ValueError("GLM-5.4 draft layers must have identical block ownership")
+            groups.append(KVCacheGroupSpec(names, uniform, is_eagle_group=True))
     return groups
 
 

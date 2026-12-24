@@ -92,13 +92,15 @@ def test_glm54_draft_capture_after_gates(method, architecture):
         qk_nope_head_dim=16,
         qk_rope_head_dim=16,
         v_head_dim=32,
-        eagle_aux_hidden_state_layer_ids=[0, 2, 4, 6, 8],
+        eagle_aux_hidden_state_layer_ids=[0, 2, 3, 4, 5, 6, 8],
     )
     value.speculative_config = SimpleNamespace(method=method, draft_model_config=SimpleNamespace(hf_config=draft))
     validate_glm54_config(value)
 
-    def run_layers(positions, hidden, residual, start, end):
-        return hidden + (end - start), residual
+    def layer(positions, hidden, residual, extra):
+        return hidden + 1, residual
+
+    layer.use_sequence_parallel_moe = False
 
     def gate(inputs, candidate):
         return inputs + candidate
@@ -106,19 +108,20 @@ def test_glm54_draft_capture_after_gates(method, architecture):
     decoder = SimpleNamespace(
         loop_layout=Glm54Layout.from_config(text),
         end_layer=8,
-        _run_layers=run_layers,
+        layers=[layer] * 8,
         _finish_region=Glm54Model._finish_region,
         damp_gates=[gate, gate],
         norm=lambda x: x * 2,
     )
+    decoder._run_layers = Glm54Model._run_layers.__get__(decoder)
     glm54_model.Glm54ForCausalLM.set_aux_hidden_state_layers(
         SimpleNamespace(model=decoder), draft.eagle_aux_hidden_state_layer_ids
     )
     x = torch.zeros(3, 128)
     output, features = Glm54Model.forward(decoder, None, torch.arange(3), inputs_embeds=x)
     torch.testing.assert_close(output, torch.full_like(x, 32))
-    assert len(features) == 5
-    for actual, expected in zip(features, (0, 2, 6, 14, 16)):
+    assert len(features) == 7
+    for actual, expected in zip(features, (0, 2, 3, 6, 7, 14, 16)):
         torch.testing.assert_close(actual, torch.full_like(x, expected))
 
 

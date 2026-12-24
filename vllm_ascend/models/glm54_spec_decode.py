@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DFlash2 and DSpark compatibility for the GLM-5.4 deployment image."""
 
+from contextvars import ContextVar
 from copy import copy
 from math import lcm
 
@@ -438,6 +439,10 @@ def split_draft_groups(names, configs):
         else:
             groups.append([name])
     return groups
+
+
+# Keep captures local to the forward call, including nested model execution.
+active_capture: ContextVar["ImageAuxCapture | None"] = ContextVar("glm54_capture", default=None)
 
 
 class ImageAuxCapture:
