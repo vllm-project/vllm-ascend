@@ -14,7 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261217171500-910b-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-910b-ubuntu22.04-py3.12
 
 WORKDIR /workspace
 
@@ -94,7 +94,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
 
 # ===== Install FLA and flash_attn_npu =====
 ARG FLA_VERSION="26.11.0.dev20261210"
-ARG FLASHINFER_ASCEND_VERSION="0.1.0b3"
+ARG FLASHINFER_ASCEND_VERSION="0.1.0b4"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 ARG MOONCAKE_VERSION="0.3.14.post1"
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \

@@ -440,29 +440,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layerwise_key_layers = self.num_layers
         for group_id in range(self.num_kv_cache_groups):
             group_num_layers = self.group_num_layers.get(group_id, self.num_layers)
-            group_page_size = (
-                sum(self.group_block_len[group_id])
-                if self.use_block_key_layerwise
-                else self._global_group_alloc_size(group_id)
-            )
-            # Byte offsets within each GVA object:
-            #   PP: stages have distinct keys, so no PP byte offset is added.
-            #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
-            #       hold different context shards of the same logical block
-            #       and share ONE region; shard d's payload starts at d * shard_stride
-            #       within [d * shard_stride, (d+1) * shard_stride), where the stride
-            #       is the group byte total aligned up to the GVA hugepage
-            #       size (unaligned strides yield misaligned GVA addresses).
-            #       With put_step == 1 every rank owns a distinct region key
-            #       and no shard separation is needed.
-            layer_byte_offset = 0
-            gbl = self.group_block_len.get(group_id) or []
-            if not self.use_block_key_layerwise and gbl and group_num_layers > 0:
-                if self.dcp_size > 1 and self.put_step > 1:
-                    # Derive shard origins from the same aligned allocation size.
-                    shard_stride = group_page_size // self.dcp_size
-                    shard_idx = self.dcp_rank
-                    layer_byte_offset += shard_idx * shard_stride
+            group_page_size, layer_byte_offset = self._data_plane.group_object_layout(group_id)
             builders.append(
                 LayerBatchBuilder(
                     self.token_database,
@@ -1265,15 +1243,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if request.transfer.block_ids_by_group_np is not None:
             blocks = request.transfer.block_ids_by_group_np
         pages = []
-        for spec, groups, manager in self.cache_coordinator.attention_groups:
-            if manager is not SlidingWindowManager:
+        for lookup in self.cache_coordinator.attention_groups:
+            if lookup.manager_cls is not SlidingWindowManager:
                 continue
-            window = sliding_window_pages(end, spec.num_retained_tokens, spec.block_size)
-            for group in groups:
+            retained_tokens = SlidingWindowManager.sliding_window_reach(lookup.manager_config)
+            window = sliding_window_pages(end, retained_tokens, lookup.block_size)
+            for group in lookup.group_ids:
                 if group not in self._reused_layers_by_group:
                     continue
                 ids = blocks[group]
-                pages.append((group, spec.block_size, ids, window))
+                pages.append((group, lookup.block_size, ids, window))
         return pages
 
     @staticmethod

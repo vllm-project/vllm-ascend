@@ -170,6 +170,7 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
                 qkv_proj_states, g1, beta, core_attn_out
             ),
         )
+        layer._output_projection = model_kda.Glm5NextLinearAttention._output_projection.__get__(layer)
         layer.projection_tp = kda_input_projection_tp.KDAInputProjectionTP(group, heads, dim)
         for step, batches in enumerate(inputs):
             hidden = batches[rank]

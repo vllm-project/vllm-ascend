@@ -117,6 +117,7 @@ class TestFLALazyImports(unittest.TestCase):
             prenorm=True,
             residual_in_fp32=True,
             out=out,
+            token_indices=None,
         )
 
     def test_worker_registers_after_device_selection_before_model_runner(self):
