@@ -52,6 +52,10 @@ for _m in _to_remove:
 
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
+from vllm_ascend.distributed.kv_transfer.kv_p2p.metaserver_utils import (  # noqa: E402
+    InvalidMetaserverURLError,
+    build_metaserver_timeout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (  # noqa: E402
     KVCacheRecvingLayerThread,
     KVCacheSendingLayerThread,
@@ -67,7 +71,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector imp
     SendReqInfo,
     SendTask,
     UniformTypeKVCacheSpecs,
-    _build_metaserver_timeout,
     ensure_zmq_recv,
     ensure_zmq_send,
     group_concurrent_contiguous,
@@ -973,7 +976,7 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
         self.assertEqual(kwargs["message"]["remote_block_ids"], ([4],))
 
     def test_metaserver_client_uses_bounded_timeout(self):
-        expected_timeout = _build_metaserver_timeout()
+        expected_timeout = build_metaserver_timeout()
         timeout = self.scheduler.metaserver_client.timeout
         self.assertIsInstance(timeout, httpx.Timeout)
         self.assertIsNotNone(timeout.connect)
@@ -985,7 +988,7 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
     def test_access_metaserver_rejects_invalid_url_without_post(self):
         self.scheduler.metaserver_client = MagicMock()
         for bad_url in (None, "", "file:///etc/passwd", "ftp://example.com/hook", "/relative/path", "http://[::1"):
-            with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+            with self.subTest(bad_url=bad_url), self.assertRaises(InvalidMetaserverURLError):
                 self.scheduler._access_metaserver(bad_url, {"request_id": "req-0"})
         self.scheduler.metaserver_client.post.assert_not_called()
 
@@ -1026,10 +1029,9 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
         )
         blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5],))
 
-        with self.assertRaises(ValueError):
-            self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
+        self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
 
-        self.assertTrue(request.kv_transfer_params["do_remote_prefill"])
+        self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
         self.assertNotIn("req1", self.scheduler._reqs_need_recv)
         self.scheduler.executor.submit.assert_not_called()
 

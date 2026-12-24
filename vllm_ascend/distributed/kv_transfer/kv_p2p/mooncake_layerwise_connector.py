@@ -24,7 +24,6 @@ import torch
 import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -59,6 +58,11 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.metaserver_utils import (
+    InvalidMetaserverURLError,
+    build_metaserver_timeout,
+    validate_metaserver_url,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -89,26 +93,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 # isort: on
-
-
-def _build_metaserver_timeout() -> httpx.Timeout:
-    return httpx.Timeout(
-        envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-        connect=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT,
-    )
-
-
-def _validate_metaserver_url(url: Any) -> str:
-    if not isinstance(url, str):
-        raise ValueError("Metaserver URL is missing or is not a string")
-    try:
-        parsed_url = httpx.URL(url)
-    except httpx.InvalidURL as exc:
-        raise ValueError("Metaserver requires an absolute HTTP(S) URL") from exc
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.host:
-        raise ValueError("Metaserver requires an absolute HTTP(S) URL")
-    return url
-
 
 DONE_SENDING_MSG = b"done_sending_msg"
 FAILED_SENDING_MSG = b"failed_sending_msg"
@@ -930,7 +914,7 @@ class MooncakeLayerwiseConnectorScheduler:
         self.cert_path = (ssl_certfile, ssl_keyfile, ssl_keyfile_password)
         self.ssl_enable = tls_config.get("ssl_enable", False)
         self.ca_path = ssl_ca_certs
-        timeout = _build_metaserver_timeout()
+        timeout = build_metaserver_timeout()
         if self.ssl_enable:
             self.metaserver_client = httpx.Client(
                 limits=httpx.Limits(max_connections=100000),
@@ -1025,8 +1009,8 @@ class MooncakeLayerwiseConnectorScheduler:
             metaserver = params.get("metaserver")
             if metaserver is not None and not params.get("do_virtual", False):
                 try:
-                    _validate_metaserver_url(metaserver)
-                except ValueError as error:
+                    validate_metaserver_url(metaserver)
+                except InvalidMetaserverURLError as error:
                     logger.error(
                         "Invalid metaserver URL for request %s; skipping remote prefill: %s",
                         request.request_id,
@@ -1057,7 +1041,16 @@ class MooncakeLayerwiseConnectorScheduler:
             do_virtual = params.get("do_virtual", False)
             metaserver = params.get("metaserver")
             if metaserver is not None and not do_virtual:
-                _validate_metaserver_url(metaserver)
+                try:
+                    validate_metaserver_url(metaserver)
+                except InvalidMetaserverURLError as error:
+                    logger.error(
+                        "Invalid metaserver URL for request %s; skipping remote prefill: %s",
+                        request.request_id,
+                        error,
+                    )
+                    params["do_remote_prefill"] = False
+                    return
             local_block_ids = (blocks.get_block_ids()) if num_external_tokens > 0 else []
             remote_block_ids = self._trim_hybrid_remote_block_ids(local_block_ids, len(request.prompt_token_ids))
             remote_cached_tokens = request.num_computed_tokens
@@ -1210,7 +1203,7 @@ class MooncakeLayerwiseConnectorScheduler:
         return meta
 
     def _access_metaserver(self, url, message):
-        _validate_metaserver_url(url)
+        validate_metaserver_url(url)
         success = False
         retry = 0
         while retry < 3 and success is False:

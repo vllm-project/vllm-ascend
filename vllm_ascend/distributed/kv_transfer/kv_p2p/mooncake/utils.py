@@ -19,12 +19,15 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import zmq
-from vllm import envs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.metaserver_utils import (
+    build_metaserver_timeout,
+    validate_metaserver_url,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -141,10 +144,7 @@ class MooncakeMetaserverClient:
             # A batch may wait for every child's metadata before dispatching P.
             # Limit idle connections only, so waiting responses cannot block it.
             limits=httpx.Limits(max_connections=None),
-            timeout=httpx.Timeout(
-                envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-                connect=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT,
-            ),
+            timeout=build_metaserver_timeout(),
         )
         self._results: queue.SimpleQueue = queue.SimpleQueue()
         self._loop = asyncio.new_event_loop()
@@ -159,11 +159,7 @@ class MooncakeMetaserverClient:
 
     def submit(self, request_id: str, url: str | None, message: dict[str, Any]) -> None:
         try:
-            if not isinstance(url, str):
-                raise ValueError("Metaserver URL is missing or is not a string")
-            parsed_url = httpx.URL(url)
-            if parsed_url.scheme not in ("http", "https") or not parsed_url.host:
-                raise ValueError("Metaserver requires an absolute HTTP(S) URL")
+            url = validate_metaserver_url(url)
         except (TypeError, ValueError, httpx.InvalidURL) as error:
             self._results.put((request_id, error, True))
             return

@@ -19,7 +19,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.logger import logger
@@ -28,6 +27,11 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout
+from vllm_ascend.distributed.kv_transfer.kv_p2p.metaserver_utils import (
+    InvalidMetaserverURLError,
+    build_metaserver_timeout,
+    validate_metaserver_url,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
     resident_mla_context_group_ids,
@@ -54,25 +58,6 @@ if TYPE_CHECKING:
 
 METASERVER_MAX_RETRIES = 3
 METASERVER_RETRY_DELAY_SECONDS = 1.0
-
-
-def _build_metaserver_timeout() -> httpx.Timeout:
-    return httpx.Timeout(
-        envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-        connect=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT,
-    )
-
-
-def _validate_metaserver_url(url: Any) -> str:
-    if not isinstance(url, str):
-        raise ValueError("Metaserver URL is missing or is not a string")
-    try:
-        parsed_url = httpx.URL(url)
-    except httpx.InvalidURL as exc:
-        raise ValueError("Metaserver requires an absolute HTTP(S) URL") from exc
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.host:
-        raise ValueError("Metaserver requires an absolute HTTP(S) URL")
-    return url
 
 
 class _SendReqInfo:
@@ -357,8 +342,8 @@ class SFAPDRD2HScheduler:
             metaserver = params.get("metaserver")
             if metaserver is not None and not params.get("do_virtual", False):
                 try:
-                    _validate_metaserver_url(metaserver)
-                except ValueError as error:
+                    validate_metaserver_url(metaserver)
+                except InvalidMetaserverURLError as error:
                     logger.error(
                         "Invalid metaserver URL for request %s; skipping remote prefill: %s",
                         request.request_id,
@@ -416,7 +401,16 @@ class SFAPDRD2HScheduler:
 
         metaserver = params.get("metaserver")
         if metaserver is not None and not params.get("do_virtual", False):
-            _validate_metaserver_url(metaserver)
+            try:
+                validate_metaserver_url(metaserver)
+            except InvalidMetaserverURLError as error:
+                logger.error(
+                    "Invalid metaserver URL for request %s; skipping remote prefill: %s",
+                    request.request_id,
+                    error,
+                )
+                params["do_remote_prefill"] = False
+                return
 
         block_ids_by_group = SFAPDRD2HProducerScheduler._normalize_block_ids(blocks.get_block_ids())
         required_group = max(self.main_group_idx, self.indexer_group_idx)
@@ -667,10 +661,10 @@ class SFAPDRD2HScheduler:
         return CopySfaTopkSlotAllocator(copy_sfa_pool_capacity(max_num_seqs))
 
     def _access_metaserver(self, url: str, message: dict[str, Any]):
-        _validate_metaserver_url(url)
+        validate_metaserver_url(url)
         with httpx.Client(
             limits=httpx.Limits(max_connections=100000),
-            timeout=_build_metaserver_timeout(),
+            timeout=build_metaserver_timeout(),
         ) as client:
             retry = 0
             while retry < METASERVER_MAX_RETRIES:
@@ -744,7 +738,7 @@ class SFAPDRD2HScheduler:
                 return
         error = future.exception()
         if error is not None:
-            if isinstance(error, ValueError):
+            if isinstance(error, InvalidMetaserverURLError):
                 logger.error(
                     "Invalid metaserver URL for request %s; not retrying: %s",
                     request_id,
