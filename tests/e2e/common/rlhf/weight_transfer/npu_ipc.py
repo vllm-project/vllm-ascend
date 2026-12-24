@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""TP2 IPC transactions with one trainer and rollout worker per NPU.
+"""TP IPC transactions with one trainer and rollout worker per NPU.
 
-Each trainer generates the full checkpoint locally; Gloo merges both devices'
-IPC handles. Full-target updates use level-2 sleep to free producer memory.
+Each trainer generates the full checkpoint locally; Gloo merges IPC handles
+from all trainer ranks. Full-target updates use level-2 sleep to free producer memory.
 Draft updates retain both models and pause scheduling during transfer, then
 compare D1 with a cold load and restored D0 with the initial startup state.
+TP2 is the default; a model whose runtime kernel requires an unsharded TP1
+layout may request ``tensor_parallel_size=1`` for the same transaction.
 """
 
 import os
@@ -73,6 +75,7 @@ def _ipc_trainer_peer(
     server_url: str,
     rendezvous: str,
     seeds: tuple[int, ...],
+    trainer_world_size: int,
 ):
     from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
     from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
@@ -87,7 +90,7 @@ def _ipc_trainer_peer(
         "gloo",
         init_method=rendezvous,
         rank=rank,
-        world_size=TRAINER_WORLD_SIZE,
+        world_size=trainer_world_size,
         timeout=timedelta(seconds=UPDATE_TIMEOUT),
     )
     try:
@@ -121,10 +124,18 @@ def _ipc_trainer_peer(
 
 
 def run_npu_ipc_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None, distinct_updates: bool = False
+    case: WeightUpdateModelCase,
+    packed: bool,
+    *,
+    reload_mode: str | None = None,
+    distinct_updates: bool = False,
+    tensor_parallel_size: int = INFERENCE_WORLD_SIZE,
 ):
-    if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
-        pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
+    if tensor_parallel_size < 1:
+        raise ValueError(f"tensor_parallel_size must be positive, got {tensor_parallel_size}")
+    if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + tensor_parallel_size:
+        pytest.skip(f"NPU IPC weight transfer e2e test requires {tensor_parallel_size} consecutive NPUs.")
+    trainer_world_size = tensor_parallel_size
 
     torch.npu.set_device(INFERENCE_DEVICE_INDEX)
     source = make_weight_source(case, torch.device("npu", INFERENCE_DEVICE_INDEX))
@@ -132,13 +143,13 @@ def run_npu_ipc_weight_transfer_transaction(
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
-        "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
+        "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, tensor_parallel_size),
     }
     if reload_mode is not None:
         env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
 
     settings = _IPCServerSettings(
-        tensor_parallel_size=INFERENCE_WORLD_SIZE,
+        tensor_parallel_size=tensor_parallel_size,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
@@ -163,19 +174,21 @@ def run_npu_ipc_weight_transfer_transaction(
         from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
 
         rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
-        peer = mp.spawn(
-            _ipc_trainer_peer,
-            args=(case, packed, server.url_root, rendezvous, seeds),
-            nprocs=TRAINER_WORLD_SIZE - 1,
-            join=False,
-        )
+        peer = None
+        if trainer_world_size > 1:
+            peer = mp.spawn(
+                _ipc_trainer_peer,
+                args=(case, packed, server.url_root, rendezvous, seeds, trainer_world_size),
+                nprocs=trainer_world_size - 1,
+                join=False,
+            )
         engine = None
         try:
             dist.init_process_group(
                 "gloo",
                 init_method=rendezvous,
                 rank=0,
-                world_size=TRAINER_WORLD_SIZE,
+                world_size=trainer_world_size,
                 timeout=timedelta(seconds=UPDATE_TIMEOUT),
             )
             register_engines_once()
@@ -222,15 +235,16 @@ def run_npu_ipc_weight_transfer_transaction(
                 signatures.append(
                     generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
                 )
-            if not peer.join(timeout=CONTROL_TIMEOUT):
+            if peer is not None and not peer.join(timeout=CONTROL_TIMEOUT):
                 raise TimeoutError("IPC trainer peer did not exit after the two updates")
         finally:
             if engine is not None:
                 engine.shutdown()
-            for process in peer.processes:
-                if process.is_alive():
-                    process.terminate()
-                process.join(timeout=CONTROL_TIMEOUT)
+            if peer is not None:
+                for process in peer.processes:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(timeout=CONTROL_TIMEOUT)
             if dist.is_initialized():
                 dist.destroy_process_group()
 

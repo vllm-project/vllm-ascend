@@ -16,7 +16,9 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 
-@pytest.mark.parametrize("case", ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"])
+@pytest.mark.parametrize(
+    "case", ["mxfp8", "nz_disabled", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"]
+)
 def test_indexer_qw_selection(monkeypatch, case):
     from vllm_ascend.models.deepseek_v41 import indexer
 
@@ -40,8 +42,11 @@ def test_indexer_qw_selection(monkeypatch, case):
     )
     monkeypatch.setattr(indexer, "register_indexer_warmup", Mock())
     monkeypatch.setattr(indexer._QUANTIZE_INDEXER_QUERY_KERNEL, "register_warmup", Mock())
+    monkeypatch.setattr(
+        indexer, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=0 if case == "nz_disabled" else 1)
+    )
     kernel = Mock()
-    module = SimpleNamespace(indexer_prologue_qw=kernel) if case == "mxfp8" else None
+    module = SimpleNamespace(indexer_prologue_qw=kernel) if case in ("mxfp8", "nz_disabled") else None
     monkeypatch.setitem(sys.modules, "ops.indexer_prologue_qw_vllm", module)
 
     vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
