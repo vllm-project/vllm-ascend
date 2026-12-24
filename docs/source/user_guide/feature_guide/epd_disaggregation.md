@@ -237,26 +237,6 @@ Store operation, use one of the earlier setups instead.
 
 ## 2. Start the Encoder and PD
 
-### Optional encoder ACL graphs
-
-An independent E instance can capture encoder ACL graphs while keeping language-model graphs disabled. This requires a vLLM revision containing vllm-project/vllm#56922 and a model supported by the existing Ascend encoder graph manager. Add the following option to the E command below:
-
-```bash
---compilation-config '{"cudagraph_mm_encoder":true,"cudagraph_mode":"NONE","encoder_cudagraph_token_budgets":[256,1024,2048]}'
-```
-
-Choose budgets using the model's encoder token counts, including all images in a batch. Requests exceeding the budgets fall back to eager execution. Do not use `--enforce-eager` on E when validating capture. PD can retain its own graph configuration independently.
-
-Before deploying this mode, validate capture and numerical correctness on the target NPU. The focused test checks the Ascend runner and manager, startup capture, graph hits/misses, changing image sizes, multiple images, over-budget fallback, and retention of outputs across later replays:
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=0 pytest -sv tests/e2e/pull_request/one_card/test_mm_encoder_acl_graph.py
-```
-
-This test compares encoder embeddings against eager execution with the same weights. It does not validate asynchronous EC transmission. Also compare 1E + 1PD requests against an eager baseline, first sequentially and then concurrently, using the service commands below. Record the image digest, vLLM and Ascend revisions, CANN, TorchNPU, driver, model revision, graph statistics, output correctness, TTFT, throughput, and device memory. Hardware and EC validation remain required before treating this mode as qualified for a deployment.
-
-### Service commands
-
 The commands below are a small functional example, not throughput tuning.
 The memory fractions and EC pool sizes must fit the selected model and device.
 Increase the pool if concurrent image payloads do not fit. Use real model weights

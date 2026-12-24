@@ -6,7 +6,7 @@ from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 from vllm_ascend.worker.v2.utils import communicator_switch, torch_cuda_wrapper
 
 
-class NPUEncoderModelRunner(MMEncoderModelRunner):
+class NPUMMEncoderModelRunner(MMEncoderModelRunner):
     """Keep the upstream encoder-only lifecycle with Ascend graph capture."""
 
     def capture_model(self, *, profile_only: bool = False) -> int:

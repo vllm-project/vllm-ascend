@@ -9,7 +9,6 @@
 # do not trigger the full CI suite.
 
 estimated_times:
-  tests/e2e/pull_request/one_card/test_mm_encoder_acl_graph.py: 300
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_glm5next_adaptive_graph.py: 60

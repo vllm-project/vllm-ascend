@@ -1,4 +1,4 @@
 pr: 27970
 entries:
   - category: bugfix
-    text: Users can enable encoder ACL graph capture on independent E instances with cudagraph_mm_encoder=true and cudagraph_mode=NONE, keeping language-model graphs disabled. A compatible vLLM revision with encoder-only graph capture support is required.
+    text: Fixed encoder ACL graph capture on independent E instances with cudagraph_mm_encoder=true and cudagraph_mode=NONE, keeping language-model graphs disabled. A compatible vLLM revision with encoder-only graph capture support is required.

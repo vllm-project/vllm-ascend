@@ -767,11 +767,11 @@ class NPUWorker(GPUWorker):
 
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
-            from vllm_ascend.worker.v2.mm_encoder_model_runner import NPUEncoderModelRunner
+            from vllm_ascend.worker.v2.mm_encoder_model_runner import NPUMMEncoderModelRunner
             from vllm_ascend.worker.v2.utils import torch_cuda_wrapper
 
             with torch_cuda_wrapper():
-                return NPUEncoderModelRunner(self.vllm_config, self.device)
+                return NPUMMEncoderModelRunner(self.vllm_config, self.device)
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
         model_runner = NPUModelRunner(self.vllm_config, self.device)

@@ -192,7 +192,7 @@ class TestNPUWorkerV2(TestBase):
                 side_effect=wrapper,
             ) as torch_cuda_wrapper,
             patch(
-                "vllm_ascend.worker.v2.mm_encoder_model_runner.NPUEncoderModelRunner",
+                "vllm_ascend.worker.v2.mm_encoder_model_runner.NPUMMEncoderModelRunner",
                 side_effect=make_runner,
             ) as mm_encoder_runner,
         ):
