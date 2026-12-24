@@ -28,6 +28,7 @@ from uuid import uuid4
 
 import numpy as np
 import pytest
+from packaging.version import Version
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
@@ -266,6 +267,9 @@ def make_worker(
     hybrid_without_prefix=False,
 ):
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+    # Exercise the supported decode path regardless of the host driver.
+    # Backend initialization tests cover the HDK version gate separately.
+    start_patch(test, f"{module}._get_hdk_version", return_value=Version("26.1.0"))
     start_patch(test, f"{module}.get_tensor_model_parallel_rank", return_value=tp_rank)
     start_patch(test, f"{module}.get_tensor_model_parallel_world_size", return_value=tp_size)
     pp_group = SimpleNamespace(rank_in_group=pp_rank, cpu_group=object())
