@@ -46,7 +46,13 @@ address the shared table directly, so the pointer table must cover rows up to
 - IDs outside `[start, end)`, including negative IDs, are zeroed without an
   error because other ranks may own them.
 - The output must not alias the pointer table, IDs or host storage. Only the
-  output is modified. Empty IDs perform no launch after validation.
+  output is modified. Empty IDs perform no launch after shape validation.
+- Strided `output` views (such as row-padded 2D slices or strided last
+  dimensions) are supported directly via `out_row_stride` (`do_not_specialize`)
+  and `out_col_stride` (specialized for unit stride). Output shape must match
+  `(*ids.shape, width)`, non-trivial leading dimensions must have positive,
+  uniform row strides (non-uniform gaps or zero-stride broadcast outputs raise
+  `ValueError`), and size-1 leading dimensions are ignored.
 - NPU graph replay is supported; graphs must be torn down before closing host
   buffers.
 

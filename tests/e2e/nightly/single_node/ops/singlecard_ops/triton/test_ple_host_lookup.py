@@ -137,3 +137,41 @@ def test_empty_and_noncontiguous_ids():
         lookup(table.ptrs, ids[:, :0], output[:, :0], 0, 32, 1 << 22)
     finally:
         table.close()
+
+
+def test_strided_and_padded_output_preserves_guards():
+    device = torch.device("npu", torch.npu.current_device())
+    table = HostUvaBuffer((16, 32), torch.bfloat16, str(device), "_host_table", torch.nn.Module())
+    try:
+        values = torch.arange(16 * 32).reshape(16, 32).bfloat16()
+        assert table.tensor is not None and table.ptrs is not None
+        table.tensor.copy_(values)
+        ids = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        sentinel = torch.tensor(-7.0, dtype=torch.bfloat16)
+
+        # Row-padded 2D view: 32 BF16 columns inside rows of width 64.
+        backing = torch.full((2, 64), sentinel, dtype=torch.bfloat16, device=device)
+        lookup(table.ptrs, ids, backing[:, :32], 0, 16, 16)
+        assert torch.equal(backing[:, :32].cpu(), values[[1, 2]])
+        assert (backing[:, 32:].cpu() == sentinel).all()
+
+        # Column-strided 2D view: stride 2 along the last dimension.
+        col_backing = torch.full((2, 64), sentinel, dtype=torch.bfloat16, device=device)
+        lookup(table.ptrs, ids, col_backing[:, ::2], 0, 16, 16)
+        assert torch.equal(col_backing[:, ::2].cpu(), values[[1, 2]])
+        assert (col_backing[:, 1::2].cpu() == sentinel).all()
+
+        # Contiguous size-1 inner dim & empty batch must also succeed cleanly.
+        out_s1 = torch.empty((1, 2, 32), dtype=torch.bfloat16, device=device).transpose(0, 1)
+        lookup(table.ptrs, ids.view(2, 1), out_s1, 0, 16, 16)
+        assert torch.equal(out_s1.squeeze(1).cpu(), values[[1, 2]])
+        lookup(
+            table.ptrs,
+            torch.empty((2, 0), dtype=torch.int64, device=device),
+            torch.empty((2, 0, 32), dtype=torch.bfloat16, device=device),
+            0,
+            16,
+            16,
+        )
+    finally:
+        table.close()

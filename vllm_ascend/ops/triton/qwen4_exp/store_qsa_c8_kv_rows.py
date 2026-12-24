@@ -15,6 +15,28 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 _INT8_VALUE_MIN = -128.0
 
 
+def _normalize_v_scale(v_scale: torch.Tensor, heads: int, dim: int) -> tuple[torch.Tensor, int]:
+    """Validate v_scale shape, ensure unit inner stride, and return (tensor, head_stride)."""
+    if v_scale.ndim == 1:
+        if v_scale.shape[0] == dim:
+            scale = v_scale.contiguous() if v_scale.stride(0) != 1 else v_scale
+            return scale, 0
+        if v_scale.shape[0] == heads * dim:
+            scale = v_scale.contiguous() if v_scale.stride(0) != 1 else v_scale
+            return scale, dim
+    elif v_scale.ndim == 2 and v_scale.shape[1] == dim:
+        if v_scale.shape[0] == heads:
+            scale = v_scale.contiguous() if v_scale.stride(1) != 1 else v_scale
+            return scale, scale.stride(0)
+        if v_scale.shape[0] == 1:
+            scale = v_scale.contiguous() if v_scale.stride(1) != 1 else v_scale
+            return scale, 0
+    raise ValueError(
+        f"store_qsa_c8_kv_rows: v_scale must have shape ({heads}, {dim}), (1, {dim}), "
+        f"({dim},), or ({heads * dim},), got {tuple(v_scale.shape)}"
+    )
+
+
 @triton.jit(
     do_not_specialize=(
         "slot_stride",
@@ -54,16 +76,13 @@ def _store_c8_kv_rows(
     kc_page_stride,
     kc_token_stride,
     kc_head_stride,
-    kc_dim_stride,
     vc_page_stride,
     vc_token_stride,
     vc_head_stride,
-    vc_dim_stride,
     ks_page_stride,
     ks_token_stride,
     ks_head_stride,
     vs_head_stride,
-    vs_dim_stride,
     num_rows,
     capacity,
     PAGE: tl.constexpr,
@@ -79,11 +98,7 @@ def _store_c8_kv_rows(
     dmask = dim < DIM
     total = num_rows * HEADS
     if HEADS == 1:
-        vs_cached = (
-            tl.load(v_scale + dim * vs_dim_stride)
-            if EVEN_DIM
-            else tl.load(v_scale + dim * vs_dim_stride, dmask, other=1)
-        )
+        vs_cached = tl.load(v_scale + dim) if EVEN_DIM else tl.load(v_scale + dim, dmask, other=1)
     for idx in range(tl.program_id(0), total, tl.num_programs(0)):
         head = idx % HEADS
         row = idx // HEADS
@@ -100,22 +115,22 @@ def _store_c8_kv_rows(
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
                 k_q = round_c8_symmetric(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
-                tl.store(key_codes + kc_dst + dim * kc_dim_stride, k_q)
+                tl.store(key_codes + kc_dst + dim, k_q)
                 tl.store(
                     key_scales + page * ks_page_stride + token * ks_token_stride + head * ks_head_stride,
                     k_sc,
                 )
                 v_val = tl.load(values + v_src + dim * v_dim_stride).to(tl.float32)
-                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * vs_head_stride + dim * vs_dim_stride)
+                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head.to(tl.int64) * vs_head_stride + dim)
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
                 v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
-                tl.store(value_codes + vc_dst + dim * vc_dim_stride, v_q)
+                tl.store(value_codes + vc_dst + dim, v_q)
             else:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride, dmask, other=0).to(tl.float32)
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
                 k_q = round_c8_symmetric(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
-                tl.store(key_codes + kc_dst + dim * kc_dim_stride, k_q, dmask)
+                tl.store(key_codes + kc_dst + dim, k_q, dmask)
                 tl.store(
                     key_scales + page * ks_page_stride + token * ks_token_stride + head * ks_head_stride,
                     k_sc,
@@ -124,11 +139,11 @@ def _store_c8_kv_rows(
                 vs_row = (
                     vs_cached
                     if HEADS == 1
-                    else tl.load(v_scale + head * vs_head_stride + dim * vs_dim_stride, dmask, other=1)
+                    else tl.load(v_scale + head.to(tl.int64) * vs_head_stride + dim, dmask, other=1)
                 )
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
                 v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
-                tl.store(value_codes + vc_dst + dim * vc_dim_stride, v_q, dmask)
+                tl.store(value_codes + vc_dst + dim, v_q, dmask)
 
 
 def store_qsa_c8_kv_rows(
@@ -152,11 +167,63 @@ def store_qsa_c8_kv_rows(
         key_cache = key_cache.transpose(1, 2)
         value_cache = value_cache.transpose(1, 2)
     scales_view = key_scales.transpose(1, 2)
+    page_size = key_cache.shape[1]
+    heads = key_cache.shape[2]
     dim = key_cache.shape[-1]
+    capacity = key_cache.shape[0] * page_size
+    v_scale, vs_head_stride = _normalize_v_scale(v_scale, heads, dim)
     block = triton.next_power_of_2(dim)
     cores = min(updates * keys.shape[1], get_vectorcore_num())
-    vs_head_stride = v_scale.stride(0) if v_scale.ndim >= 2 else 0
-    vs_dim_stride = v_scale.stride(-1)
+
+    # On unit last-dimension cache strides (the production path), write directly
+    # into the paged cache with contiguous vector DMA and zero host sync.
+    # For non-unit last-dimension strides (e.g. interleaved byte views), stage
+    # through contiguous pages and scatter via PyTorch to avoid triton-ascend's
+    # strided INT8 vector-store lowering issue while keeping PAGE identical.
+    if key_cache.stride(-1) != 1 or value_cache.stride(-1) != 1:
+        stage_pages = (updates + page_size - 1) // page_size
+        kc_stage = torch.empty((stage_pages, page_size, heads, dim), dtype=key_cache.dtype, device=key_cache.device)
+        vc_stage = torch.empty((stage_pages, page_size, heads, dim), dtype=value_cache.dtype, device=value_cache.device)
+        ks_stage = torch.empty((stage_pages, page_size, heads), dtype=scales_view.dtype, device=scales_view.device)
+        stage_slots = torch.arange(updates, dtype=torch.int64, device=slots.device)
+        _store_c8_kv_rows[(cores,)](
+            keys,
+            values,
+            stage_slots,
+            kc_stage,
+            vc_stage,
+            ks_stage,
+            v_scale,
+            1,
+            *keys.stride(),
+            *values.stride(),
+            *kc_stage.stride()[:3],
+            *vc_stage.stride()[:3],
+            *ks_stage.stride(),
+            vs_head_stride,
+            updates,
+            stage_pages * page_size,
+            PAGE=page_size,
+            HEADS=heads,
+            DIM=dim,
+            BLOCK=block,
+            EVEN_DIM=dim == block,
+            QUANT_MAX=float(INT8_C8_QUANT_MAX),
+            VALUE_MIN=_INT8_VALUE_MIN,
+            SCALE_MIN=INT8_C8_SCALE_MIN,
+            num_warps=4,
+        )
+        active_slots = slots[:updates].to(torch.int64)
+        valid = (active_slots >= 0) & (active_slots < capacity)
+        valid_slots = active_slots[valid]
+        if valid_slots.numel():
+            pages = valid_slots // page_size
+            tokens = valid_slots % page_size
+            key_cache[pages, tokens] = kc_stage.reshape(-1, heads, dim)[:updates][valid]
+            value_cache[pages, tokens] = vc_stage.reshape(-1, heads, dim)[:updates][valid]
+            scales_view[pages, tokens] = ks_stage.reshape(-1, heads)[:updates][valid]
+        return
+
     _store_c8_kv_rows[(cores,)](
         keys,
         values,
@@ -168,15 +235,14 @@ def store_qsa_c8_kv_rows(
         slots.stride(0),
         *keys.stride(),
         *values.stride(),
-        *key_cache.stride(),
-        *value_cache.stride(),
+        *key_cache.stride()[:3],
+        *value_cache.stride()[:3],
         *scales_view.stride(),
         vs_head_stride,
-        vs_dim_stride,
         updates,
-        key_cache.shape[0] * key_cache.shape[1],
-        PAGE=key_cache.shape[1],
-        HEADS=key_cache.shape[2],
+        capacity,
+        PAGE=page_size,
+        HEADS=heads,
         DIM=dim,
         BLOCK=block,
         EVEN_DIM=dim == block,

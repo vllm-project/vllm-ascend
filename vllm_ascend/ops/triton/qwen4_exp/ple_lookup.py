@@ -35,28 +35,45 @@ def _resolve_output_strides(output, ids) -> tuple[int, int]:
         raise ValueError(
             f"PLE output shape must be (*ids.shape, width), got output={tuple(output.shape)} ids={tuple(ids.shape)}"
         )
-    if output.ndim == 1:
-        return 0, output.stride(0)
-    row_stride = output.stride(-2)
+    width = output.shape[-1]
     col_stride = output.stride(-1)
-    expected = row_stride * output.shape[-2]
-    for dim_size, dim_stride in zip(reversed(output.shape[:-2]), reversed(output.stride()[:-2])):
-        if dim_size > 1 and dim_stride != expected:
+    if ids.numel() == 0 or width == 0:
+        return 0, col_stride
+    if width > 1 and col_stride <= 0:
+        raise ValueError(
+            f"PLE output last dimension must have a positive stride, "
+            f"got shape={tuple(output.shape)} strides={output.stride()}"
+        )
+    row_stride: int | None = None
+    expected = 0
+    for dim_size, dim_stride in zip(reversed(output.shape[:-1]), reversed(output.stride()[:-1])):
+        if dim_size <= 1:
+            continue
+        if dim_stride <= 0:
             raise ValueError(
-                f"PLE output leading dimensions must have a uniform row stride, "
+                f"PLE output leading dimensions must have positive strides, "
                 f"got shape={tuple(output.shape)} strides={output.stride()}"
             )
-        expected *= dim_size
-    return row_stride, col_stride
+        if row_stride is None:
+            row_stride = dim_stride
+            expected = dim_stride * dim_size
+        else:
+            if dim_stride != expected:
+                raise ValueError(
+                    f"PLE output leading dimensions must have a uniform row stride, "
+                    f"got shape={tuple(output.shape)} strides={output.stride()}"
+                )
+            expected *= dim_size
+    return 0 if row_stride is None else row_stride, col_stride
 
 
 def lookup(ptrs, ids, output, start, end, chunk, *, global_rows=False):
     out_row_stride, out_col_stride = _resolve_output_strides(output, ids)
-    if ids.numel() == 0:
+    width = output.shape[-1]
+    if ids.numel() == 0 or width == 0:
         return
     init_device_properties_triton()
     ids = ids.contiguous()
-    width = output.shape[-1]
     _lookup[(ids.numel(),)](
         ptrs,
         ids,

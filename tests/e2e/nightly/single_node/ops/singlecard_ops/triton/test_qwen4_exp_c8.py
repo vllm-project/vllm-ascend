@@ -225,3 +225,35 @@ def test_c8_fused_indexer_matches_standalone_store() -> None:
     standalone = torch.zeros_like(fused)
     store_qsa_c8_rows(standalone, torch.arange(groups, device="npu"), bf16.view(groups, 1, 128))
     torch.testing.assert_close(fused.cpu(), standalone.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("hnd", [False, True], ids=["nhd", "hnd"])
+@torch.inference_mode()
+def test_store_qsa_c8_kv_rows_preserves_skipped_bytes_on_strided_cache(hnd: bool) -> None:
+    init_device_properties_triton()
+    sentinel = -55
+    heads, dim = 2, 128
+    shape_backing = (1, heads, 128, 2 * dim) if hnd else (1, 128, heads, 2 * dim)
+    kc_backing = torch.full(shape_backing, sentinel, dtype=torch.int8, device="npu")
+    vc_backing = torch.full(shape_backing, sentinel, dtype=torch.int8, device="npu")
+    ks = torch.zeros((1, heads, 128, 1), dtype=torch.float32, device="npu")
+
+    slots = torch.tensor([0], dtype=torch.int64, device="npu")
+    keys = torch.arange(1, heads * dim + 1, dtype=torch.bfloat16, device="npu").view(1, heads, dim)
+    values = torch.arange(1, heads * dim + 1, dtype=torch.bfloat16, device="npu").view(1, heads, dim)
+    v_scale = (
+        torch.tensor([[1.0], [2.0]], dtype=torch.float32, device="npu").expand(heads, 2 * dim).contiguous()[:, ::2]
+    )
+
+    store_qsa_c8_kv_rows(kc_backing[..., ::2], vc_backing[..., ::2], ks, slots, keys, values, v_scale)
+
+    kc_tok = kc_backing.transpose(1, 2) if hnd else kc_backing
+    vc_tok = vc_backing.transpose(1, 2) if hnd else vc_backing
+    assert (kc_tok[0, 0, :, 1::2].cpu() == sentinel).all()
+    assert (vc_tok[0, 0, :, 1::2].cpu() == sentinel).all()
+
+    exp_k_codes, exp_k_scales = quantize_qsa_rows(keys.cpu())
+    torch.testing.assert_close(kc_tok[0, 0, :, ::2].cpu(), exp_k_codes[0], rtol=0, atol=0)
+    torch.testing.assert_close(ks[0, :, 0, 0].cpu(), exp_k_scales[0], rtol=0, atol=0)
+    exp_v_codes = (values.cpu().float() / v_scale.cpu().unsqueeze(0)).round().clamp(-128, 127).to(torch.int8)
+    torch.testing.assert_close(vc_tok[0, 0, :, ::2].cpu(), exp_v_codes[0], rtol=0, atol=0)
