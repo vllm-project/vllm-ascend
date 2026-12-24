@@ -21,7 +21,7 @@ import copy
 import gc
 import logging
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -53,7 +53,6 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
 from vllm.logger import logger
-from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -125,11 +124,6 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.weight_reload import (
-    prepare_quantized_layerwise_reload,
-    reset_incomplete_layerwise_reload,
-    validate_quantized_weight_reload,
-)
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -536,22 +530,19 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
-        # TODO: remove the WeightReloadValidator loop when the pinned vLLM includes
+        # TODO: remove this local preflight when the pinned vLLM includes
         # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
         # lifecycle). This vLLM does not call validate_weight_reload() from
         # start_reload()/_start_weight_update(), so the worker runs it here before
         # the engine starts the update.
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
         model = self.get_draft_model() if is_draft else self.get_model()
-        if model is not None and not self._weight_update_active:
-            if is_draft in self._incomplete_weight_updates:
-                reset_incomplete_layerwise_reload(model)
-            validate_quantized_weight_reload(model, self.model_config, is_draft=is_draft)
+        if model is not None:
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
-        if model is not None:
-            prepare_quantized_layerwise_reload(model)
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
@@ -1722,47 +1713,8 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
-    def _inplace_reload_models(self, *, from_iterator: bool) -> Iterator[tuple[bool, torch.nn.Module]]:
-        """Yield (is_draft, model) for the models GPUModelRunner.reload_weights will write."""
-        yield False, self.get_model()
-        # v0.35.0 and iterator reloads only write the target. Newer runners also
-        # load an in-checkpoint draft from disk before loading the target.
-        if from_iterator or vllm_version_is("0.35.0"):
-            return
-        config = self.vllm_config
-        spec = config.speculative_config
-        if spec is None or spec.prefill_context_kv_only:
-            return
-        draft_config = spec.draft_model_config
-        if (
-            draft_config is not None
-            and draft_config is not config.model_config
-            and draft_config.model == config.model_config.model
-            and (draft := self.get_draft_model()) is not None
-        ):
-            yield True, draft
-
-    def reload_weights(
-        self,
-        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
-        weights_path: str | None = None,
-        is_checkpoint_format: bool = True,
-    ) -> None:
-        if self._weight_update_active:
-            raise RuntimeError("Cannot reload weights while a weight update is already active.")
-        # Save the participants before loading, as weights_path can change model names.
-        models = []
-        for is_draft, model in self._inplace_reload_models(from_iterator=weights_iterator is not None):
-            if is_draft in self._incomplete_weight_updates:
-                reset_incomplete_layerwise_reload(model)
-            validate_quantized_weight_reload(model)
-            models.append(model)
-        try:
-            super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
-        except BaseException:
-            for model in models:
-                reset_incomplete_layerwise_reload(model)
-            raise
+    def reload_weights(self, *args, **kwargs) -> None:
+        self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:

@@ -60,8 +60,8 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
-    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_mxfp4_hccl.py
-    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_mxfp4_ipc.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp4.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp4.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
@@ -138,9 +138,9 @@ accuracy_tests:
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
   # MXFP4 export and grouped matmul require Ascend 950.
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_mxfp4_hccl\.py$:
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp4\.py$:
     default: a5-4
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_mxfp4_ipc\.py$:
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp4\.py$:
     default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.

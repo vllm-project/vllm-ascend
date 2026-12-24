@@ -24,7 +24,10 @@ silently turn the comparison into apples-to-oranges, so the parity and the
 caching contract are pinned here.
 """
 
+import json
+from dataclasses import replace
 from fnmatch import fnmatch
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -61,6 +64,34 @@ def _flag_map(args: list[str]) -> dict[str, str | bool]:
     return flags
 
 
+def test_mxfp4_startup_config_matches_exported_shards(tmp_path):
+    case = replace(CASE, model=str(tmp_path), quantized_modules=("layers.*.q_proj",))
+    (tmp_path / "config.json").write_text('{"hidden_size": 64}', encoding="utf-8")
+    projection = "layers.0.q_proj.weight"
+    router = "layers.0.gate.weight"
+    metadata = [weight_source.ParamMeta(name, torch.bfloat16, (8, 64)) for name in (projection, router)]
+    with patch.object(weight_source, "FixedRandomWeightSource") as factory:
+        factory.return_value.metadata = metadata
+        source = weight_source.MXFPWeightSource(case, torch.device("cpu"))
+    assert [(p.name, p.dtype, p.shape) for p in source.metadata] == [
+        (projection, torch.uint8, (8, 32)),
+        (projection + "_scale", torch.uint8, (8, 2)),
+        (router, torch.bfloat16, (8, 64)),
+    ]
+    with weight_source.dummy_startup_config(source) as directory:
+        path = Path(directory)
+        assert {p.name for p in path.iterdir()} == {"config.json"}
+        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    assert config["hidden_size"] == 64
+    assert config["quantization_config"] == {
+        "quant_method": "ascend",
+        "model_quant_type": "W4A8_MXFP",
+        "group_size": 32,
+        projection: "W4A8_MXFP",
+        router: "FLOAT",
+    }
+
+
 def test_reference_and_lane_differ_only_in_the_load_path():
     lane = _flag_map(
         live_update_serve_args(
@@ -82,8 +113,8 @@ def test_reference_and_lane_differ_only_in_the_load_path():
     # under the case's own model name and tokenizer.
     assert lane.pop("--load-format") == "dummy"
     assert lane.pop("--weight-transfer-config") == '{"backend": "hccl"}'
-    assert reference.pop("--tokenizer") == CASE.model
-    assert reference.pop("--served-model-name") == CASE.model
+    assert lane.pop("--tokenizer") == reference.pop("--tokenizer") == CASE.model
+    assert lane.pop("--served-model-name") == reference.pop("--served-model-name") == CASE.model
     assert "--load-format" not in reference
 
     assert lane == reference

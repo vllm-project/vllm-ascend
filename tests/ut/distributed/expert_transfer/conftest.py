@@ -20,7 +20,6 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
 )
 from vllm_ascend.quantization.nz import fp4_packed_nz, fp4_semantic_nz, mxfp8_nz
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.weight_reload import validate_mxfp4_reload
 
 ROOT = Path(__file__).resolve().parents[4]
 
@@ -90,7 +89,6 @@ def expert_factory(load_hook_class, monkeypatch):
                 "fp4_packed_nz": fp4_packed_nz,
                 "fp4_semantic_nz": fp4_semantic_nz,
                 "mxfp8_nz": mxfp8_nz,
-                "validate_mxfp4_reload": validate_mxfp4_reload,
                 "maybe_trans_nz_with_scale": lambda weight, scale, **k: (
                     weight.transpose(1, 2).contiguous(),
                     scale.transpose(1, 2).contiguous(),

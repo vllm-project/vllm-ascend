@@ -27,7 +27,6 @@ def _init_update_state(worker):
     worker.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_index=0, world_size=1),
         speculative_config=None,
-        load_config=SimpleNamespace(release_weight_page_cache=False),
     )
     worker.rank = 0
     worker.device = torch.device("cpu")
@@ -52,10 +51,9 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
         lambda: get_hardware_profile(AscendDeviceType._310P),
     )
     worker = NPUWorker.__new__(NPUWorker)
-    worker.model_runner = MagicMock(extensible_kv_cache=None)
+    worker.model_runner = MagicMock()
     worker.weight_transfer_engine = MagicMock()
     _init_update_state(worker)
-    worker._weight_update_active = operation == "finish_weight_update"
     original_import = builtins.__import__
 
     def reject_gdn_import(name, *args, **kwargs):
@@ -66,10 +64,10 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     monkeypatch.setattr(builtins, "__import__", reject_gdn_import)
     getattr(worker, operation)()
 
+    worker.model_runner.get_model.assert_not_called()
     if operation == "reload_weights":
-        worker.model_runner.reload_weights.assert_called_once_with(None, None, True)
+        worker.model_runner.reload_weights.assert_called_once_with()
     else:
-        worker.model_runner.get_model.assert_not_called()
         worker.weight_transfer_engine.finish_weight_update.assert_called_once_with()
         _model_refresh_hook(worker).assert_called_once_with()
         assert not worker._weight_update_active
@@ -88,18 +86,11 @@ def _make_model():
 def _make_worker(model, use_v2=True):
     worker = NPUWorker.__new__(NPUWorker)
     worker.use_v2_model_runner = use_v2
-    worker._weight_update_active = False
-    worker._incomplete_weight_updates = set()
-    worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(quantization=None),
-        speculative_config=None,
-        load_config=SimpleNamespace(release_weight_page_cache=False),
-        lora_config=None,
-    )
+    config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
 
-    def load(*args):
+    def load(**kwargs):
         with torch.no_grad():
-            reload_weights(worker.vllm_config, model, *args)
+            reload_weights(config, model, **kwargs)
 
     worker.model_runner = SimpleNamespace(
         model=model,
@@ -148,7 +139,7 @@ def test_failed_reload_does_not_refresh_gdn_bias():
     worker = _make_worker(model)
     before = model.linear_attn._recurrent_dt_bias_fp32.clone()
 
-    def failed_reload(*args):
+    def failed_reload(**kwargs):
         with torch.no_grad():
             model.linear_attn.dt_bias.fill_(4)
         raise RuntimeError("reload failed")

@@ -34,7 +34,9 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from functools import cache, cached_property
 from importlib import import_module
 from pathlib import Path
@@ -483,7 +485,6 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 
 
 MX_GROUP_SIZE = 32
-QUANT_DESCRIPTION_FILENAME = "quant_model_description.json"
 
 
 def _mxfp4_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -498,7 +499,7 @@ class MXQuantScheme:
     """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
 
     quant_type: str
-    """ModelSlim ``model_quant_type`` the synthetic recipe declares."""
+    """ModelSlim quantization type used for the selected projections."""
 
     weight_dtype: torch.dtype
     """Storage dtype of the exported weight tensor."""
@@ -518,35 +519,7 @@ MXFP4_SCHEME = MXQuantScheme(
 )
 
 
-def build_msmodelslim_quant_description(
-    parameters: list[tuple[str, tuple[int, ...], torch.dtype]], scheme: MXQuantScheme, *, case_id: str
-) -> dict[str, str | int]:
-    """Build a synthetic ModelSlim recipe from the reduced model's expanded checkpoint metadata."""
-    description: dict[str, str | int] = {
-        "quant_method": "ascend",
-        "model_quant_type": scheme.quant_type,
-        "group_size": MX_GROUP_SIZE,
-    }
-    float_modules = {
-        "embed_tokens",
-        "embedding",
-        "lm_head",
-        "gate",
-        "router",
-        "shared_expert_gate",
-    }
-    for name, shape, _ in parameters:
-        if not name.endswith(".weight"):
-            continue
-        module = name.removesuffix(".weight").rsplit(".", 1)[-1]
-        quantized = len(shape) == 2 and module not in float_modules and "norm" not in module
-        description[name] = scheme.quant_type if quantized else "FLOAT"
-    if not any(name.endswith(".weight") and value == scheme.quant_type for name, value in description.items()):
-        raise ValueError(f"{case_id}: no projection weights selected for {scheme.quant_type}")
-    return description
-
-
-class MXFPWeightSource(FixedRandomWeightSource):
+class MXFPWeightSource(WeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
     The case selects the export scheme. The same iterator writes the
@@ -559,19 +532,32 @@ class MXFPWeightSource(FixedRandomWeightSource):
         device: torch.device,
         *,
         seed: int = FIXED_WEIGHT_SEED,
-        scheme: MXQuantScheme,
+        scheme: MXQuantScheme = MXFP4_SCHEME,
     ) -> None:
-        super().__init__(case, device, seed=seed)
+        self._case = case
+        self.case_id = case.id
+        self.seed = seed
         self._scheme = scheme
-        self.quant_description = build_msmodelslim_quant_description(self._parameters, scheme, case_id=self.case_id)
+        self._bf16 = FixedRandomWeightSource(case, device, seed=seed)
+        self.quantized_weights: set[str] = set()
+        if not case.quantized_modules:
+            raise ValueError(f"{case.id}: specify the checkpoint modules to quantize")
+        for pattern in case.quantized_modules:
+            matches = [p for p in self._bf16.metadata if fnmatchcase(p.name, f"{pattern}.weight")]
+            if not matches:
+                raise ValueError(f"{case.id}: no checkpoint weights matched {pattern!r}")
+            for param in matches:
+                if len(param.shape) != 2:
+                    raise ValueError(f"{case.id}: expected a projection matrix for {param.name}, got {param.shape}")
+                self.quantized_weights.add(param.name)
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        # Use the original checkpoint shapes. Only the exported metadata is cached.
         result = []
-        for name, shape, dtype in self._parameters:
-            if self.quant_description.get(name) != self._scheme.quant_type:
-                result.append(ParamMeta(name, dtype, shape))
+        for param in self._bf16.metadata:
+            name, shape = param.name, param.shape
+            if name not in self.quantized_weights:
+                result.append(param)
                 continue
             if shape[-1] % self._scheme.weight_pack_factor:
                 raise ValueError(f"{name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
@@ -582,9 +568,12 @@ class MXFPWeightSource(FixedRandomWeightSource):
         return result
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        # IPC can shallow-copy the exporter for B. Keep each iterator's seed independent.
+        source = copy(self._bf16)
+        source.seed = self.seed
         with torch.no_grad():
-            for name, tensor in super().__iter__():
-                if self.quant_description.get(name) != self._scheme.quant_type:
+            for name, tensor in source.iter_full():
+                if name not in self.quantized_weights:
                     yield name, tensor
                     continue
                 weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
@@ -593,13 +582,27 @@ class MXFPWeightSource(FixedRandomWeightSource):
                 yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
                 yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
 
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return iter(self)
+
     def write_model_config(self, directory: str | Path) -> None:
-        """Write the two files needed to initialize a dummy ModelSlim model."""
+        """Use the same inline quantization config for cold and dummy startup."""
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
-        shutil.copyfile(asset_dir / "config.json", target / "config.json")
-        (target / QUANT_DESCRIPTION_FILENAME).write_text(json.dumps(self.quant_description), encoding="utf-8")
+        config = json.loads((asset_dir / "config.json").read_text(encoding="utf-8"))
+        # The Ascend loader also needs explicit FLOAT entries for unquantized fused shards.
+        config["quantization_config"] = {
+            "quant_method": "ascend",
+            "model_quant_type": self._scheme.quant_type,
+            "group_size": MX_GROUP_SIZE,
+            **{
+                p.name: self._scheme.quant_type if p.name in self.quantized_weights else "FLOAT"
+                for p in self._bf16.metadata
+                if p.name.endswith(".weight")
+            },
+        }
+        (target / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
     def write_checkpoint(self, directory: str | Path) -> None:
         from safetensors.torch import save_file

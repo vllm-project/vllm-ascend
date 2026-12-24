@@ -708,7 +708,6 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         worker = NPUWorker.__new__(NPUWorker)
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
-        worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
         worker._staging_future = None
         worker._weight_update_active = False
