@@ -81,5 +81,5 @@ From the repository root, run the wrapper tests and single-card NPU tests. The l
 
 ```bash
 pytest -q tests/ut/ops/test_xpress_wrappers.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_add_argmax_to_blk.py
+pytest -q tests/e2e/pull_request/two_card/ops/triton/test_fused_add_argmax_to_blk.py
 ```

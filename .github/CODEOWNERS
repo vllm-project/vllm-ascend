@@ -342,13 +342,7 @@
 /tests/e2e/nightly/single_node/ops @Foriv
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
 /tests/e2e/nightly/single_node/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
-/tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kda_recoverssm_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/pull_request/four_card/test_qwen_gdn_recoverssm.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/models/test_glm5next_recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /tests/ut/models/test_glm5next_recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
@@ -357,6 +351,17 @@
 /tests/ut/models/test_qwen_gdn_recoverssm_config.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/models/test_qwen_gdn_recoverssm_metadata.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
+
+# SKIP(owner): /tests/e2e/pull_request/
+# Single-card operator tests in PR E2E.
+/tests/e2e/pull_request/two_card/ops/ @Foriv @shiqiangA
+/tests/e2e/pull_request/two_card/ops/triton/ @Foriv @shiqiangA @ShyRa1n
+/tests/e2e/pull_request/two_card/ops/test_gdn_recoverssm_context_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/two_card/ops/triton/test_compact_conv_state_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_commit_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/two_card/ops/triton/test_kda_recoverssm_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/two_card/ops/triton/test_prepare_commit_plan_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 
 # third-party integrations
 /vllm_ascend/third_party/ @linfeng-yuan
@@ -388,4 +393,3 @@
 # Files/modules not owned by any person(No need to be approved)
 # SKIP(owner): /tests/deepseek_v41_utils.py
 # SKIP(owner): /tests/ut/
-# SKIP(owner): /tests/e2e/pull_request/

@@ -113,6 +113,7 @@ domains:
       - "vllm_ascend/ops/triton/**"
       - "tests/ut/ops/**"
       - "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/**"
+      - "tests/e2e/pull_request/two_card/ops/triton/**"
   - name: tilelang
     description: TileLang operator contracts, 950PR&950DT Products kernel design, numerics and specialization
     paths:
