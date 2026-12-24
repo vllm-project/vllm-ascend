@@ -790,6 +790,10 @@ class AscendModelState(DefaultModelState):
             if self.decoder_replay is not None or (xlite_cfg is not None and xlite_cfg.enabled)
             else None,
         )
+        if hasattr(input_batch, "tree_plan"):
+            from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import attach_tree_plan
+
+            attach_tree_plan(input_batch, self.attn_metadata)
         self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
         restored = False
         if restore_copy_sfa_tails:

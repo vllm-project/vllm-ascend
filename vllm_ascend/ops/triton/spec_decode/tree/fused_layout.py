@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A3 speculative tree ops. All outputs are caller-owned views."""
+"""Speculative tree ops. All outputs are caller-owned views."""
 
 import torch
 
@@ -119,7 +119,7 @@ def prune_and_finalize_tree_layout_triton(
     requests, candidates = priority.shape
     budget = out_tokens.shape[1]
     if not (0 <= num_nodes <= min(budget, candidates) and 1 <= budget <= 63 and candidates <= 256):
-        raise ValueError("unsupported A3 layout dimensions")
+        raise ValueError("unsupported tree layout dimensions")
     if not requests:
         return
     vis = visibility.view(torch.int8) if visibility.dtype == torch.bool else visibility

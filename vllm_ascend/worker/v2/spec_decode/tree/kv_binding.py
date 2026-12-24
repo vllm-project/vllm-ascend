@@ -13,6 +13,7 @@ class CachePlane:
     ratio: int
     rows: int
     scratch_base: int
+    folded: bool = False
 
     def descriptor(self, req, page, lane, start):
         x, table = self.tensor, self.table
@@ -20,7 +21,11 @@ class CachePlane:
             raise ValueError("Invalid tree page or block table")
         size = x.element_size()
         row_bytes = x[0, 0].numel() * size
-        if not x[0, 0].is_contiguous() or x.shape[1] != self.rows or x.stride(1) * size < row_bytes:
+        if (
+            not x[0, 0].is_contiguous()
+            or x.shape[1] * (8 if self.folded else 1) != self.rows
+            or x.stride(1) * size < row_bytes
+        ):
             raise ValueError("Unsupported packed cache stride")
         # Point directly at this request: a sliced table can have trailing padding.
         return (

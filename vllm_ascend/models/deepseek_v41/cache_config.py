@@ -411,3 +411,47 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+def tree_tail_layout(config, groups, tree):
+    """Size one private page range for each overlapping owner in each slot.
+
+    A long KV source, split K/scales and its folded twin share block IDs,
+    with distinct component offsets. SWA aliases start at the same byte
+    offset as long KV and must each have their own range.
+    """
+    from vllm_ascend.worker.v2.spec_decode.tree.kv_layout import LaneLayout
+
+    sizes, slots = _get_worker_layer_tuples(groups)
+    specs = _specs_from_groups(groups)
+    requests = config.scheduler_config.max_num_seqs
+    offsets = {}
+    extra = 0
+    for names in slots:
+        cursor = 0
+        for name in names:
+            spec = specs[name]
+            if isinstance(spec, AscendMLAAttentionSpec):
+                offsets[name] = 0
+                if not name.endswith("_folded"):
+                    cursor = max(cursor, LaneLayout(spec.num_states, tree.budget + 1).pages(requests))
+        for name in names:
+            spec = specs[name]
+            if isinstance(spec, AscendSlidingWindowMLASpec) and ".mtp." not in "." + name:
+                offsets[name] = cursor
+                cursor += LaneLayout(spec.num_states, tree.budget + 1).pages(requests)
+        extra = max(extra, cursor)
+    if not extra:
+        raise ValueError("Expected DeepSeek V4.1 packed cache groups")
+    return extra, extra * sum(sizes), offsets
+
+
+def tree_worker_allocation(config, logical, tree):
+    """Expand only runtime views. Scheduler tables retain logical.num_blocks."""
+    groups = logical.kv_cache_groups
+    extra, _, offsets = tree_tail_layout(config, groups, tree)
+    physical = place_deepseek_v41_cache(config, groups, logical.num_blocks + extra)
+    layers = config.compilation_config.static_forward_context
+    for name, offset in offsets.items():
+        layers[name].tree_scratch_base = logical.num_blocks + offset
+    return physical

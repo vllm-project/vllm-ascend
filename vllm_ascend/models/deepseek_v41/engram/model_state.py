@@ -306,7 +306,10 @@ class EngramModelState(AscendModelState):
             # Replay reads these buffers directly, bypassing the model pre-hook.
             return model_inputs
         # DP lookup needs the forward context, which is not established yet.
+        from ..engram_lifecycle import tree_hash_inputs
+
         self._engram_inputs = {
+            **({} if dummy else tree_hash_inputs(batch)),
             "input_ids": batch.input_ids[: batch.num_tokens],
             "positions": batch.positions[: batch.num_tokens],
             "padded_tokens": input_batch.num_tokens_after_padding,

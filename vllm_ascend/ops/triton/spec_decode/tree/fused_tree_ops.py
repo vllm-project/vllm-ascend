@@ -167,5 +167,5 @@ def fast_topk_logsumexp_triton(logits, width, *, keep_origin_chain=False):
 
 
 def fused_select_candidates(logits, width, *, keep_origin_chain=False):
-    """Two launches for dense A3 inference. Equal logits favor lower token IDs."""
+    """Two launches for dense tree inference. Equal logits favor lower token IDs."""
     return _select(logits, width, keep_origin_chain, True)

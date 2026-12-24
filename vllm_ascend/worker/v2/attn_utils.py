@@ -1675,7 +1675,12 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
+    tree = get_ascend_config().tree_spec_decode
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
+        if tree.enabled:
+            from vllm_ascend.models.deepseek_v41.cache_config import tree_worker_allocation
+
+            kv_cache_config = tree_worker_allocation(vllm_config, kv_cache_config, tree)
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,
@@ -1685,6 +1690,8 @@ def allocate_kv_cache_main(
             shared_layers=shared_layers,
         )
 
+    if tree.enabled:
+        raise ValueError("A5 tree scratch requires unified KV allocation")
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
         raise ValueError("KVPP requires unified KV cache allocation.")
 

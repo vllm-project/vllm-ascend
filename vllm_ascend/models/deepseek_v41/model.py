@@ -1849,6 +1849,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         output_buffers=None,
         ready_events=None,
@@ -1941,6 +1943,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     None,
                     slot_mapping,
                     block_table,
+                    tree_parents=tree_parents,
+                    tree_num_nodes=tree_num_nodes,
                     image_token_id=image_token_id,
                     image_pad_token_id=image_pad_token_id,
                     valid_token_count=valid_token_count,
@@ -1972,6 +1976,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     engram_dead_mask(lookback_token_ids, image_token_id, image_pad_token_id),
                     slot_mapping,
                     block_table,
+                    tree_parents=tree_parents,
+                    tree_num_nodes=tree_num_nodes,
                 )
                 if token_indices is not None:
                     hashes = hashes.index_select(0, token_indices)
@@ -2307,6 +2313,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         cg_mode=None,
     ):
@@ -2352,6 +2360,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 slot_mapping,
                 block_table,
                 token_indices=token_indices,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
                 force_dummy=force_dummy,
                 output_tokens=output_tokens,
                 direct_packed=True,
@@ -2377,6 +2387,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             slot_mapping,
             block_table,
             token_indices=token_indices,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
             force_dummy=force_dummy,
             output_buffers=graph_inputs["engram_lookups"],
             ready_events=graph_inputs.get("engram_pending"),
@@ -2404,6 +2416,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 slot_mapping,
                 block_table,
                 token_indices,
+                tree_parents,
+                tree_num_nodes,
             ):
                 if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
                     tensor.record_stream(stream)
@@ -2729,6 +2743,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         cg_mode=None,
     ):
@@ -2741,6 +2757,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             slot_mapping,
             block_table,
             token_indices=token_indices,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
             force_dummy=force_dummy,
             cg_mode=cg_mode,
         )

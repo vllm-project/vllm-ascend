@@ -95,6 +95,34 @@ class DeepseekV41Compressor(nn.Module):
         )
         return self.norm(pooled) if normalize else pooled
 
+    def pool_tree(self, kv, scores, metadata):
+        """Treat each query as a one-token segment with an explicit predecessor."""
+        from dataclasses import replace
+
+        from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import predecessor_rows
+
+        plan = metadata.tree_plan
+        positions = plan["positions"].int()
+        blocks = metadata.c2_ring_metadata[4, : plan["n_req"]].contiguous()
+        owner_blocks = blocks[plan["req_ids"]]
+        used = plan["token_valid"] & (owner_blocks > 0)
+        rows = torch.arange(plan["n"], dtype=torch.int32, device=kv.device)
+        controls = (
+            torch.stack((positions, used.int(), torch.zeros_like(rows), rows, torch.where(used, owner_blocks, 0)))
+            .int()
+            .contiguous()
+        )
+        projected = torch.cat((kv, scores), dim=-1).contiguous()
+        ring = self.state_cache.kv_cache
+        plan["rings"].append((ring, projected, blocks))
+        return self.pool_projected(
+            kv,
+            scores,
+            replace(metadata, c2_ring_metadata=controls, max_query_len=1),
+            prev_rows=projected,
+            prev_row_indices=predecessor_rows(plan),
+        )
+
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""
         return self.norm(self.wkv(x))

@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import torch
 from smoke1_qli_qm5 import PAGE, TOPK, check_scores, i32, inputs, ops, qli, write_mxfp4_indexer_cache
-from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import merge_a5_tree_indexer_topk
 
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import merge_a5_tree_indexer_topk
 
 
 def main():
@@ -54,6 +54,7 @@ def main():
     plan = dict(
         n=4,
         n_req=2,
+        req_valid=i32([1, 1, 1, 0]).bool(),
         max_q=3,
         start=i32([length] * 4),
         depths=i32([0, 1, 1, 0]),
@@ -62,9 +63,7 @@ def main():
         ancestors=i32([[0, 0, 0], [0, 1, 0], [0, 2, 0], [3, 0, 0]]),
     )
     alloc = SimpleNamespace(req_pages=i32([page, page]), req_lane_offsets=i32([0, 3]), storage_block_size=PAGE)
-    selected, lens = merge_a5_tree_indexer_topk(
-        plan, 1, page, alloc, idx, score, q, qs, w, key, scale, num_nodes=i32([2, 0])
-    )
+    selected, lens = merge_a5_tree_indexer_topk(plan, 1, page, alloc, idx, score, q, qs, w, key, scale)
     assert lens.flatten().tolist() == [TOPK, TOPK, TOPK, 0]
     for row in (1, 2):
         assert [x for x in selected[row].flatten().tolist() if x >= page * PAGE] == [page * PAGE + row]

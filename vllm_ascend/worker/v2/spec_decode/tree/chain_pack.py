@@ -54,6 +54,7 @@ def stage_tree_batch(batch, pool, shape):
         positions=positions,
         tree_rows=scheduled,
         token_valid=token_valid,
+        req_valid=scheduled & token_valid & (tree.num_nodes[owners] > 0),
         counts=tree.num_nodes,
         parents=tree.parents,
         width=shape.target_query_len,

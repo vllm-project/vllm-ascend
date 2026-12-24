@@ -154,12 +154,27 @@ class AscendNgramHashState(NgramHashState):
         mask_out: torch.Tensor | None = None,
         blocked_mask: bool = False,
         layer_first: bool = False,
+        tree_parents: torch.Tensor | None = None,
+        tree_num_nodes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute [tokens, layers, hash columns] (or layer-first) int32 hashes.
 
         When ``dead_mask`` is None, image-sentinel and valid-token masking plus
         keep-mask emission are fused into ``_hash_ids_kernel``.
         """
+        if tree_parents is not None or tree_num_nodes is not None:
+            requests = query_start_loc.numel() - 1
+            if (
+                self.use_slot_cache
+                or tree_parents is None
+                or tree_num_nodes is None
+                or tree_parents.ndim != 2
+                or tree_parents.shape[0] != requests
+                or tree_num_nodes.shape != (requests,)
+                or not tree_parents.is_contiguous()
+                or not tree_num_nodes.is_contiguous()
+            ):
+                raise ValueError("Tree hashing requires contiguous slotless parent and count tensors")
         cache = self._cache if self.use_slot_cache else None
         num_tokens = input_ids.shape[0]
         num_layers, max_ngram = self.multipliers.shape
@@ -192,6 +207,8 @@ class AscendNgramHashState(NgramHashState):
                 mask_out=mask_out,
                 blocked_mask=blocked_mask,
                 layer_first=layer_first,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
             ),
             (grid, num_layers),
         )
@@ -254,6 +271,8 @@ class AscendNgramHashState(NgramHashState):
         mask_out=None,
         blocked_mask=False,
         layer_first=False,
+        tree_parents=None,
+        tree_num_nodes=None,
     ):
         num_heads = self.primes.shape[-1]
         # Compile-only inputs need pointer dtypes, while forward uses the
@@ -305,5 +324,8 @@ class AscendNgramHashState(NgramHashState):
             WRITE_MASK=mask_out is not None,
             BLOCKED_MASK=blocked_mask,
             LAYER_FIRST=layer_first,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
+            TREE_WIDTH=0 if tree_parents is None else tree_parents.shape[1],
             num_warps=4,
         )

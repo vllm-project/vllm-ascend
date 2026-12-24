@@ -349,6 +349,13 @@ class DecoderReplayState:
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
             return
 
+        # Use a configuration-wide decision, including idle DP peers. Linear
+        # compaction and replay floors cannot represent sibling ownership.
+        from vllm_ascend.tree_config import TreeSpecDecodeConfig
+
+        if TreeSpecDecodeConfig.parse((self.config.additional_config or {}).get("tree_spec_decode", {})).enabled:
+            return
+
         # Compaction requires coordinated execution lengths across DP replicas.
         parallel = self.config.parallel_config
         if parallel.data_parallel_size > 1 and (

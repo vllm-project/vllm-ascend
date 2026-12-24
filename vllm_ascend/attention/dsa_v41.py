@@ -180,6 +180,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     flat_slot_mapping: torch.Tensor | None = None
     dcp_read_layout: DCPReadLayout | None = field(default=None, kw_only=True)
     cache_kind: str = "unknown"
+    tree_plan: dict | None = None
+    tree_scratch: Any = None
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
     positions: torch.Tensor | None = None
@@ -384,6 +386,10 @@ class AscendDSAV41Impl:
         long_kv = metadata[self.long_kv_source_prefix] if self.long_kv_source_prefix is not None else None
         index_k = metadata[self.index_k_source_prefix] if self.index_k_source_prefix is not None else None
         compressor_state = metadata[self.compressor_state_prefix] if self.compressor_state_prefix is not None else None
+        if swa.tree_plan is not None:
+            from vllm_ascend.models.deepseek_v41.tree_metadata import bind_tree_caches
+
+            swa, long_kv, index_k = bind_tree_caches(self, swa, long_kv, index_k)
         return DeepseekV41LayerMetadata(
             attention=long_kv,
             swa=swa,
@@ -670,7 +676,10 @@ class AscendDSAV41Impl:
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
             kv = compressor.wkv(hidden_states_fp32)
             score = compressor.wgate(hidden_states_fp32)
-            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+            if state_metadata.tree_plan is not None:
+                latent = compressor.pool_tree(kv, score, state_metadata)
+            else:
+                latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -868,6 +877,10 @@ class AscendDSAV41Impl:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
+            if metadata.swa.tree_plan is not None:
+                from vllm_ascend.models.deepseek_v41.tree_metadata import prepare_tree_attention
+
+                metadata = prepare_tree_attention(metadata, q, compressed_lengths, attn.window_size)
             return backend.qsmla(
                 q,
                 attn.dsa_attn.swa_cache_layer.kv_cache,
