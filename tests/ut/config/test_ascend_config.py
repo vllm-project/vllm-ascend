@@ -234,6 +234,100 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_hisparse_fusion_routes(self):
+        vc = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config={}, indexer_kv_dtype="fp8"),
+            cache_config=SimpleNamespace(cache_dtype="int8"),
+            kv_transfer_config=KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both"),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pipeline_parallel_size=1),
+            speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        )
+        config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=True)
+        for device, dtype in ((AscendDeviceType.A2, None), (AscendDeviceType.A3, "int8"), (AscendDeviceType.A5, "fp8")):
+            with (
+                self.subTest(device=device),
+                patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(device)
+                ),
+            ):
+                # Resolve stays available even when the fused configuration is unsupported.
+                vc.speculative_config.num_speculative_tokens = 4
+                AscendConfig(sparse_kv_offload_config=None)._configure_hisparse(vc)
+                if dtype is None:
+                    with self.assertRaisesRegex(ValueError, "A3 or A5"):
+                        config._configure_hisparse(vc)
+                    continue
+                vc.cache_config.cache_dtype = vc.attention_config.indexer_kv_dtype = dtype
+                with self.assertRaisesRegex(ValueError, "three speculative tokens"):
+                    config._configure_hisparse(vc)
+                vc.speculative_config.num_speculative_tokens = 3
+                config._configure_hisparse(vc)
+                other = "fp8" if dtype == "int8" else "int8"
+                for kv, indexer in ((other, dtype), (dtype, other), (other, other)):
+                    vc.cache_config.cache_dtype = kv
+                    vc.attention_config.indexer_kv_dtype = indexer
+                    with (
+                        self.subTest(kv=kv, indexer=indexer),
+                        self.assertRaisesRegex(ValueError, f"indexer_kv_dtype={dtype}"),
+                    ):
+                        config._configure_hisparse(vc)
+
+        vc.kv_transfer_config = None
+        with self.assertRaisesRegex(ValueError, "HiSparseConnector"):
+            config._configure_hisparse(vc)
+
+    def test_hisparse_fusion_connector_layouts(self):
+        """Fused HiSparse takes HiSparseConnector directly or nested in MultiConnector."""
+        hisparse = {
+            "kv_connector": "HiSparseConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"host_pool_gib": 32},
+        }
+        mooncake = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"}
+        cases = [
+            (
+                "disaggregated_decode",
+                dict(
+                    kv_connector="MultiConnector",
+                    kv_role="kv_consumer",
+                    kv_connector_extra_config={"connectors": [hisparse, mooncake]},
+                ),
+                False,
+            ),
+            # vLLM hands each sub-connector a config that lists only itself.
+            ("hisparse_sub_connector", hisparse, False),
+            ("mooncake_sub_connector", mooncake, False),
+            (
+                "multi_connector_without_hisparse",
+                dict(
+                    kv_connector="MultiConnector",
+                    kv_role="kv_consumer",
+                    kv_connector_extra_config={"connectors": [mooncake]},
+                ),
+                True,
+            ),
+            ("unrelated_connector", dict(kv_connector="SharedStorageConnector", kv_role="kv_consumer"), True),
+        ]
+        config = AscendConfig(sparse_kv_offload_config=None, enable_hisparse_fused=True)
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ):
+            for name, connector_kwargs, expect_reject in cases:
+                with self.subTest(layout=name):
+                    vc = SimpleNamespace(
+                        attention_config=SimpleNamespace(hisparse_config={}, indexer_kv_dtype="int8"),
+                        cache_config=SimpleNamespace(cache_dtype="int8"),
+                        kv_transfer_config=KVTransferConfig(**connector_kwargs),
+                        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pipeline_parallel_size=1),
+                        speculative_config=None,
+                    )
+                    if expect_reject:
+                        with self.assertRaisesRegex(ValueError, "HiSparseConnector"):
+                            config._configure_hisparse(vc)
+                    else:
+                        config._configure_hisparse(vc)
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):

@@ -7,6 +7,9 @@
 #include "acl/acl_base_rt.h"
 #include "utils.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#ifndef ASCEND_PLATFORM_310P
+#include "attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention_torch_adpt.h"
+#endif
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
@@ -1718,6 +1721,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("gmm1_situ_quant_weight_nz", &vllm_ascend::meta::gmm1_situ_quant_meta);
     ops.impl("gmm1_situ_quant_weight_nz.list",
              &vllm_ascend::meta::gmm1_situ_quant_list_meta);
+    ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention",
+             &vllm_ascend::hisparse_copy_sfa::Meta);
+
     // fused_quant_lightning_indexer_manage meta implementation
     ops.impl("npu_fused_quant_lightning_indexer_manage", &vllm_ascend::meta::npu_fused_quant_lightning_indexer_manage_meta);
     // Launch host print from device

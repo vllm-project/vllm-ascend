@@ -65,6 +65,7 @@ from vllm_ascend.utils import (
     _round_up,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
+    is_mtp_layer,
     is_pd_decode_recompute_scheduler_enabled,
     vllm_version_is,
 )
@@ -407,7 +408,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         vllm_config = get_current_vllm_config()
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        self.enable_sparse_li_c8 = self._uses_c8_cache(vllm_config)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
@@ -480,6 +481,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
+
+    def _uses_c8_cache(self, vllm_config: VllmConfig) -> bool:
+        return get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -1335,6 +1339,35 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     def get_builder_cls():
         return AscendHiSparseIndexerMetadataBuilder
 
+    def _uses_c8_cache(self, vllm_config: VllmConfig) -> bool:
+        if super()._uses_c8_cache(vllm_config):
+            return True
+
+        speculative_config = vllm_config.speculative_config
+        target_config = getattr(speculative_config, "target_model_config", None) or vllm_config.model_config
+        hf_config = target_config.hf_config
+        if (
+            vllm_config.attention_config.indexer_kv_dtype != "fp8"
+            or hf_config.model_type != "glm_moe_dsa"
+            or getattr(speculative_config, "method", None) != "mtp"
+            or self.head_dim != 128
+            or not is_mtp_layer(hf_config, self.k_cache.prefix)
+            or not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
+        ):
+            return False
+
+        # A draft checkpoint can omit cache quantization metadata even though
+        # the user selected FP8. Reuse the C8 writer and reader in that case.
+        # A dense draft Indexer would impose its whole-page alignment on the
+        # shared Hot/Resident pool. Honor explicit per-layer cache overrides.
+        cache_quant_key = self.k_cache.prefix.removesuffix(".k_cache") + ".quant_type"
+        description = getattr(vllm_config.quant_config, "quant_description", None)
+        return not isinstance(description, dict) or not any(
+            isinstance(key, str)
+            and (key == cache_quant_key or key.endswith(f".{cache_quant_key}") or cache_quant_key.endswith(f".{key}"))
+            for key in description
+        )
+
     def write_cache(
         self,
         k_li: torch.Tensor,
@@ -1846,6 +1879,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         buffer_key: object,
         use_cached_rope: bool,
         copy_rope: bool,
+        *,
+        lim_decode: bool = False,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         num_reqs = common_attn_metadata.num_reqs
@@ -1976,7 +2011,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             sin=sin,
             cos=cos,
             block_size=block_size,
-            cache_scatter_indices=self._build_cache_scatter_indices(
+            cache_scatter_indices=None
+            if lim_decode
+            else self._build_cache_scatter_indices(
                 slot_mapping,
                 num_input_tokens,
                 common_attn_metadata.num_actual_tokens,
@@ -1993,6 +2030,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
         )
+        if lim_decode:
+            # C8 writes use linear slots. LIM and MTP TopK reuse both exit
+            # before the regular QLI call, including during graph replay.
+            return metadata
         if self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
@@ -2011,9 +2052,20 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
     """Map logical indexer pages into HiSparse's shared device allocation."""
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = vllm_config.compilation_config.static_forward_context
         self._cache_layers = [context[name] for name in layer_names]
+        self._lim_c8 = (
+            fused_ops_enabled()
+            and self.pcp_size == 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and bool(self._cache_layers)
+            and all(
+                getattr(getattr(layer, "cache_spec", None), "cache_sparse_li_c8", False) for layer in self._cache_layers
+            )
+        )
         self._physical_metadata_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._table_capacity = (
@@ -2022,7 +2074,11 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         )
 
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
-        metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
+        # Match non-CP SFA's short-extend rule using the host-side upper bound.
+        lim_decode = self._lim_c8 and 0 < common_attn_metadata.max_query_len <= self.decode_threshold
+        metadata = super()._build(
+            common_attn_metadata, buffer_key, use_cached_rope, copy_rope, lim_decode=lim_decode, **kwargs
+        )
         strides = {getattr(layer, "hisparse_block_stride", 1) for layer in self._cache_layers}
         if len(strides) != 1:
             raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block stride")

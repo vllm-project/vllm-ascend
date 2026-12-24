@@ -107,6 +107,68 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+#### Fused C8 decode with QLIH and Copy-SFA
+
+Set `enable_hisparse_fused` in `--additional-config` to enable the same fused
+decode path on A3 and Ascend 950. The default is `false` and uses HisparseResolveResidency.
+On eligible Ascend 950 C8 workloads, the default path overlaps refills
+with attention and prefetches KV rows for layers that reuse the index.
+Enabling Copy-SFA disables that separate overlap path for the group.
+Use Model Runner V2, HiSparseConnector (directly or nested in MultiConnector),
+PCP=1, PP=1, block size 128, TopK 2048 and a C8 cache. Rebuild the extension
+and custom operators together when updating a source installation.
+
+For GLM-5.2, add these flags to the colocated example. On A3, set
+`--kv-cache-dtype int8` and `"indexer_kv_dtype":"int8"` in the attention
+configuration. On Ascend 950, use FP8 for both caches.
+
+```bash
+--spec-method mtp --spec-tokens 3 \
+--additional-config '{"enable_hisparse_fused":true}'
+```
+
+- A3 and Ascend 950 prepare block tables and fill flags for the next index
+  group on AICPU during pure decode. Mixed batches, piecewise graphs and
+  microbatches use the Torch planner. All layers in the group share one
+  selection and refill plan. Unsupported fused decode layouts raise an error.
+- QLIH selects TopK tokens and identifies misses on AI Core. FE updates
+  slot mappings and selects eviction candidates on AICPU while Copy-SFA
+  refills the cache and computes attention. Use zero to three speculative
+  tokens and a multiple of 32 hot slots per request.
+- Both caches must use INT8 on A3 or FP8 on Ascend 950. Unsupported devices,
+  incompatible cache dtypes and missing native operators fail at startup.
+  Fused decode never falls back to HisparseResolveResidency.
+- With MTP3, keep `index_share_for_mtp_iteration` enabled for the single
+  draft attention layer. The first draft pass selects rows. The next two
+  reuse the source IDs and destination slots of the accepted row.
+
+On Ascend 950 the private pinned Host pool is allocated on CPUs local to
+the NPU when the worker's CPU mask permits it. The worker restores its CPU
+affinity after allocation. MemFabric and shared pools keep their existing
+placement. Set `enable_cpu_binding` to `false` in `--additional-config` to
+disable CPU binding.
+
+On A3, INT8 caches retain the 128-row logical block with 16-row physical
+alignment. If any request needs more than 512 distinct rows, Copy-SFA
+prefetches the batch before attention. A3-only builds group these transfers
+in double buffers of up to eight rows each. With 32 local query heads, the
+standard A3 kernel keeps intermediate attention sums on chip and looks
+up KV addresses in parallel for full 2,048-token selections.
+
+For BF16 queries with 64 heads, the Ascend 950 pipeline can interleave
+steady refills with attention when every active request needs at most
+1,024 distinct rows. One larger request makes the batch finish transfers
+before attention. First fills and incremental appends also complete before
+attention. When at least eight cores are free and the batch needs at most
+1,024 steady rows in total, idle vector lanes handle the transfers.
+
+Check a complete pure decode step on GLM-5.2 with MTP3. With fused decode
+and the AICPU planner active, expect 22 calls each to `HisparsePreparePlan`,
+`HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus
+81 calls to `HisparseFusedScatterCopyQuantSparseFlashAttention`. A fused step should have no `HisparseResolveResidency`
+calls. Check for positive refill counts to confirm that Host offload
+occurred. Resident-only requests can use the same operators.
+
 #### Prefill DCP with HiSparse on Decode
 
 Use P/D Pull mode (`use_layerwise` unset or `false`, with `"transfer_backend": "memfabric"` on

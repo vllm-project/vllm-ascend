@@ -33,6 +33,9 @@
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#ifndef ASCEND_PLATFORM_310P
+#include "attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention/hisparse_fused_scatter_copy_quant_sparse_flash_attention_torch_adpt.h"
+#endif
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
@@ -162,6 +165,26 @@ at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mappe
     auto* mapped = reinterpret_cast<void*>(static_cast<uintptr_t>(mapped_address));
     return at_npu::native::from_blob(mapped, cpu_tensor.sizes(), cpu_tensor.strides(),
                                      0, keep_cpu_alive, cpu_tensor.options().device(device), device);
+}
+
+// HiSparse Copy-SFA host view: wraps an already-mapped Host-pool address
+// (the device VA the pool registered) as an int8 device tensor, taking
+// sizes/strides from the shadow CPU tensor. Unlike get_npu_view_from_cpu_tensor
+// this trusts the caller's explicit address — the pool owns the mapping
+// lifetime and keeps the shadow tensor alive through the deleter capture.
+// Grafted from the delivered nanovllm package (upstream 5305f58d).
+at::Tensor hisparse_c8_host_view(const at::Tensor& host, int64_t mapped_address,
+                                 c10::Device device)
+{
+    TORCH_CHECK(host.device().is_cpu() && host.is_contiguous() &&
+                    host.scalar_type() == at::kChar && host.numel() > 0 &&
+                    mapped_address > 0 && device.is_privateuseone() && device.has_index(),
+                "HiSparse requires an int8 Host view with a live device mapping.");
+    c10_npu::NPUGuard guard(device);
+    auto retain_host = [host](void*) {};
+    return at_npu::native::from_blob(reinterpret_cast<void*>(mapped_address),
+                                     host.sizes(), host.strides(), 0, retain_host,
+                                     host.options().device(device), device);
 }
 
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
@@ -2968,6 +2991,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+    ops.def("hisparse_c8_host_view(Tensor host, int mapped_address, Device device) -> Tensor");
+    ops.impl("hisparse_c8_host_view", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::hisparse_c8_host_view);
 
     // vLLM-Ascend custom ops
     // Gemma RmsNorm
@@ -3196,6 +3222,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                                  (Tensor output, Tensor output_scale)"
     );
     ops.impl("grouped_matmul_swiglu_quant_v2", torch::kPrivateUse1, &vllm_ascend::grouped_matmul_swiglu_quant_v2);
+
+    ops.def(
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention(Tensor query, Tensor(a!) hbm_kv_bytes, Tensor dram_kv_bytes, "
+        "int resident_block_null_value, Tensor source_block_table, Tensor resident_block_table, Tensor hot_block_table, "
+        "Tensor actual_seq_lengths_query, Tensor actual_seq_lengths_key, Tensor is_first_fill, "
+        "Tensor topk_src_ids, Tensor topk_dst_slots, Tensor topk_miss_counts, "
+        "Tensor copy_src_ids, Tensor copy_dst_slots, Tensor copy_counts, float scale_value, "
+        "Tensor(b!) attention_out, Tensor? query_rope=None) -> ()");
+    ops.impl("hisparse_fused_scatter_copy_quant_sparse_flash_attention", torch::kPrivateUse1,
+             &vllm_ascend::hisparse_copy_sfa::Npu);
 
     // fused_quant_lightning_indexer_manage (nanovllm fused_li_manage_mtp port, quantized C8 variant)
     ops.def(

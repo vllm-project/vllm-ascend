@@ -107,6 +107,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.hisparse.fused_runner import bind_fused_hisparse_decode
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
@@ -678,6 +679,7 @@ class NPUModelRunner(GPUModelRunner):
         self.model_state.kvpp_runtime = self.kvpp
 
         if self.vllm_config.attention_config.hisparse_config is not None:
+            self._fused_hisparse = bind_fused_hisparse_decode(self, draft_layer_names)
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 
@@ -841,6 +843,9 @@ class NPUModelRunner(GPUModelRunner):
         if dump_forward and not dummy_run:
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
+        if dummy_run and (fused := getattr(self, "_fused_hisparse", None)) is not None:
+            # Idle DP ranks replay captured graphs without connector staging.
+            fused.prepare_dummy()
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
         collective_draft = requires_collective_draft_step(self.vllm_config)
         skip_dp_metadata_sync = _should_skip_dp_metadata_sync(self.vllm_config, collective_draft)
@@ -880,8 +885,13 @@ class NPUModelRunner(GPUModelRunner):
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
-                if finish_execution is not None:
-                    finish_execution(failed=forward_failed)
+                try:
+                    pipeline = getattr(self.model_state, "hisparse_plan_pipeline", None)
+                    if pipeline is not None:
+                        pipeline.finish(failed=forward_failed)
+                finally:
+                    if finish_execution is not None:
+                        finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -974,6 +984,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.max_num_tokens = global_tokens
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if (fused := getattr(self, "_fused_hisparse", None)) is not None:
+            fused.invalidate_new_requests(scheduler_output)
         if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
         with defer_grouped_kv_cache_copies(

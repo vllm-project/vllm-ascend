@@ -1,0 +1,9 @@
+pr: 25943
+entries:
+  - category: feature
+    text: >-
+      Users can enable fused HiSparse C8 decode by setting enable_hisparse_fused
+      to true in --additional-config. On Ascend 910C with INT8 indexer caches
+      and Ascend 950 with FP8 indexer caches,
+      planning and eviction overlap with decode. GLM-5.2 MTP3 reuses the first
+      draft selection on subsequent passes. Fusion is off by default.

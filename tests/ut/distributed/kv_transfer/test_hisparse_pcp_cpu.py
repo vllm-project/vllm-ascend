@@ -359,6 +359,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = True
     builder._row_capacity = padded
+    builder._fused_decode_rows = False
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)
     context = NS(local_request_state_indices=torch.arange(num_reqs)) if use_pcp else None
@@ -586,6 +587,8 @@ def _make_prefill_case(
     impl.enable_sparse_sfa_c8 = c8
     impl.ascend_hisparse_cache_handle = None
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.index_group_index = 8, 4, 0
+    impl._fused_enabled = False
+    impl._fused_plan = None
 
     backing = torch.zeros(offset_rows + pages * stride_rows, row_width, dtype=dtype)
     cache_view = torch.as_strided(
@@ -808,3 +811,21 @@ def test_bf16_staged_prefill_reuses_paged_sfa_with_pcp_padding(monkeypatch, rope
         assert out is tnd_fallback.return_value
         pa_bsnd.assert_not_called()
         tnd_fallback.assert_called_once()
+
+
+def test_fused_mixed_batch_without_plan_never_calls_swap_in(monkeypatch):
+    impl, meta, query_ends, key_lengths, _ = _make_prefill_case(monkeypatch, c8=True, num_decodes=1, pad_tokens=0)
+    impl._fused_enabled = True
+    with pytest.raises(RuntimeError, match="requires a bound LIM plan"):
+        impl._execute_sparse_flash_attention_process(
+            torch.zeros(3, 1, 8),
+            torch.zeros(3, 1, 4),
+            (),
+            torch.zeros(3, 1, 4, dtype=torch.int32),
+            meta,
+            query_ends,
+            key_lengths,
+        )
+    cache = impl.hisparse_cache
+    resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
+    resolve.assert_not_called()

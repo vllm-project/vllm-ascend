@@ -115,11 +115,35 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
                 prefetch_groups.setdefault(runtime.device, []).append(group)
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
+        _reserve_fused_ops(group, runtime)
 
     for device, groups in prefetch_groups.items():
         stream = get_aux_stream(device, "hisparse_prefetch")
         for group in groups:
             group.copy_stream = stream
+
+
+def _reserve_fused_ops(group: Any, runtime: HiSparseRuntime) -> None:
+    """Allocate the group's fused LIM / Copy-SFA buffers before memory profiling.
+
+    The buffers live for the engine's life and are too large to go unnoticed
+    by the KV planner: cache_slots_pool alone is one int32 per source token of
+    every request slot. create_cache_ops reuses the object allocated here on
+    every binding.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    from vllm_ascend.hisparse.fused_ops import LIM_CACHE_BLOCK_SIZE, create_fused_ops, fused_ops_enabled
+
+    if not fused_ops_enabled() or getattr(group, "_ascend_profiled_fused", None) is not None:
+        return
+    fused = create_fused_ops(runtime=runtime, leader_ops=None)
+    # LIM sizes the pool by the index table's width; reserve it from the model
+    # config here. A mismatch at the first LIM call reallocates, with a warning.
+    config = get_current_vllm_config_or_none()
+    if config is not None:
+        fused.reserve_pool(-(-config.model_config.max_model_len // LIM_CACHE_BLOCK_SIZE))
+    group._ascend_profiled_fused = fused
 
 
 def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
@@ -206,6 +230,7 @@ class AscendHiSparseBackend(HiSparseBackend):
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
+        leader_ops = None
         if runtime is group.leader:
             workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
         else:
@@ -264,6 +289,20 @@ class AscendHiSparseBackend(HiSparseBackend):
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
+        ops.fused = None
+        from vllm_ascend.hisparse.fused_ops import create_fused_ops, fused_ops_enabled
+
+        if fused_ops_enabled():
+            # Group-level fused LIM / Copy-SFA state: the leader allocates,
+            # followers share the leader's buffers (same ownership as the
+            # resolver workspace). prepare_hisparse_workspaces allocates it
+            # before memory profiling when it ran; every binding reuses that one.
+            prepared_fused = getattr(group, "_ascend_profiled_fused", None)
+            if prepared_fused is not None and runtime is group.leader:
+                # The preallocated state outlives a cache rebind, but the new
+                # HBM allocation starts empty: its kernel history starts over.
+                prepared_fused.on_rebind()
+            ops.fused = prepared_fused or create_fused_ops(runtime=runtime, leader_ops=leader_ops)
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse native resolver, Host DMA and Target/draft integration tests."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -13,7 +15,9 @@ from vllm_ascend.hisparse.cache_ops import (
     pack_attention_rows,
     scatter_packed_kv,
 )
+from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps, FusedPlan
 from vllm_ascend.hisparse.host_pool import MappedHostTensor, allocate_mapped_host
+from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -25,6 +29,210 @@ def _require_mapped_host_device():
     # Focused -k selections must load their native dependency independently;
     # they cannot rely on the private-Host-pool test running first.
     AscendHiSparseBackend().check_available()
+
+
+@pytest.mark.parametrize(("batch", "pitch"), [(1, 128), (6, 128), (6, 576)])
+def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa(batch, pitch):
+    """Replay MTP3 selection with different queries and check actual Host-to-hot copies."""
+    device = torch.device("npu", torch.npu.current_device())
+    pages, hot_pages, q, block = 128, 80, 4, 128
+    length = pages * block
+    tokens = batch * q
+    rng = torch.Generator().manual_seed(25943)
+
+    def fp8(*shape):
+        data = torch.randn(*shape, generator=rng).to(torch.float8_e4m3fn)
+        return data.view(torch.uint8).to(device).view(torch.float8_e4m3fn)
+
+    def ints(*values):
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    # Six requests split unevenly across 32 AICs. Share the read-only source,
+    # but give each request its own hot pages and forward/reverse maps.
+    table = torch.arange(1, pages + 1, device=device, dtype=torch.int32).repeat(batch, 1)
+    rows = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
+    hot = torch.zeros_like(table)
+    hot[:, :hot_pages] = torch.arange(1, batch * hot_pages + 1, device=device, dtype=torch.int32).view(batch, -1)
+    plan = FusedPlan(
+        num_decode_tokens=tokens,
+        num_prefill_tokens=0,
+        num_decodes=batch,
+        block_size=block,
+        shared_rows=slice(0, tokens),
+        num_valid_rows=ints(batch),
+        pool_entries=rows,
+        is_first_fill=torch.ones_like(rows),
+        copy_is_first_fill=torch.ones_like(rows),
+        query_ends=rows * q,
+        seq_lens=torch.full_like(rows, length),
+        source_table=table,
+        resident_table=torch.zeros_like(table),
+        hot_table=hot,
+    )
+    ops = AscendHiSparseFusedOps(device=device, max_num_reqs=batch + 1, max_rows=tokens)
+    ops.configure_payload(num_heads=64, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
+    # GLM-5.2 can pack 128-token FP8 pages at a 576-row physical pitch.
+    # Put this layer at a nonzero offset so a dense write would corrupt the gap.
+    slab = torch.zeros((batch * hot_pages + 1, pitch, 656), dtype=torch.int8, device=device)
+    hbm = slab[:, -block:]
+    host = allocate_mapped_host(((pages + 1) * block, 656), torch.int8)
+    mapping = host._hisparse_registration
+    graph = None
+    try:
+        host.zero_()
+        host[:, :512].copy_(torch.randn(len(host), 512, generator=rng).to(torch.float8_e4m3fn).view(torch.int8))
+        host[:, 640:].view(torch.float32).fill_(1)
+        runtime = SimpleNamespace(
+            is_group_leader=True,
+            request_state_indices=torch.cat((rows, ints(-1))),
+            host_cache=host,
+            hot_block_table=hot[:, :hot_pages],
+            hot=SimpleNamespace(attention_cache=hbm, block_size=block),
+            cache_ops=SimpleNamespace(host_mapping=mapping, fused=ops),
+        )
+        cache = SimpleNamespace(runtime=runtime)
+        worker = bind_qlih_fe({"attn": SimpleNamespace(impl=SimpleNamespace(hisparse_cache=cache))})
+        worker.admit(rows.long())
+        keys = fp8(pages + 1, block, 1, 128)
+        scales = torch.ones(pages + 1, block, 1, dtype=torch.float32, device=device)
+        indexer = SimpleNamespace(enable_sparse_li_c8=True, n_head=32, k_cache=SimpleNamespace(kv_cache=[keys, scales]))
+        metadata = SimpleNamespace(block_table=table)
+        query = fp8(tokens, 32, 128)
+        weights = torch.ones(tokens, 32, device=device, dtype=torch.bfloat16)
+        scale = torch.ones(tokens, 32, device=device, dtype=torch.float32)
+        nope = torch.zeros((tokens, 64, 512), dtype=torch.bfloat16, device=device)
+        rope = torch.zeros((tokens, 64, 64), dtype=torch.bfloat16, device=device)
+
+        def forward():
+            ops.lim_select(plan, cache, query, weights, indexer, metadata, scale)
+            ops.copy_sfa(plan, cache, nope, rope, 0.04)
+            worker.join()
+
+        def check_mapping():
+            src = ops.topk_src[:, 0].cpu().long()
+            dst = ops.topk_dst[:, 0].cpu().long()
+            assert ((src >= 0) & (src < length)).all()
+            assert ((dst >= 0) & (dst < hot_pages * block)).all()
+            req = torch.arange(batch).repeat_interleave(q)[:, None]
+            assert torch.equal(ops.cache_slots.cpu()[req + 1, src], dst)
+            assert torch.equal(ops.qlih_fe.reverse.cpu()[req + 1, dst], src)
+            hot_rows = hbm[1:].cpu().reshape(batch, -1, 656)
+            assert torch.equal(hot_rows[req, dst], host[block:][src])
+
+        forward()
+        torch.npu.synchronize()
+        assert ops.miss_counts[:batch].tolist() == [hot_pages * block] * batch
+        check_mapping()
+        plan.is_first_fill.zero_()
+        plan.copy_is_first_fill.zero_()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            forward()
+        for _ in range(2):
+            query.view(torch.uint8).copy_(fp8(tokens, 32, 128).view(torch.uint8))
+            graph.replay()
+            torch.npu.synchronize()
+            assert all(0 < n <= q * 2048 for n in ops.miss_counts[:batch].tolist())
+            check_mapping()
+
+        if pitch > block:
+            assert not slab[:, :-block].cpu().any()
+
+        # An idle DP rank replays with a short dummy query and no resident
+        # blocks. The unbound row must bypass FE and preserve the live maps.
+        prior = ops.qlih_fe.state.clone()
+        plan.num_valid_rows.fill_(1)
+        plan.query_ends.fill_(q)
+        plan.pool_entries.fill_(worker.max_reqs)
+        plan.seq_lens.fill_(q)
+        plan.hot_table.zero_()
+        graph.replay()
+        torch.npu.synchronize()
+        assert worker.snapshot[0, 0].item() == 0
+        assert ops.miss_counts[0].item() == 0
+        assert torch.equal(ops.qlih_fe.state, prior)
+    finally:
+        torch.npu.synchronize()
+        del graph
+        mapping.close()
+
+
+def test_copy_sfa_refill_partitions_on_graph_replay():
+    """Compare refilled KV and attention to an already resident cache across scheduling boundaries."""
+    device = torch.device("npu", torch.npu.current_device())
+    batch, q, k, block = 7, 4, 2048, 128
+    ops = AscendHiSparseFusedOps(device=device, max_num_reqs=batch, max_rows=batch * q)
+    native = ops._load_native()
+    copy_sfa = native.hisparse_fused_scatter_copy_quant_sparse_flash_attention
+    rng = torch.Generator().manual_seed(25943)
+
+    def ints(values):
+        return torch.as_tensor(values, dtype=torch.int32).contiguous().to(device)
+
+    host = allocate_mapped_host((block + batch * k, 656), torch.int8)
+    mapping = host._hisparse_registration
+    graph = None
+    try:
+        host.zero_()
+        host[:, :512].copy_(torch.randint(23, 54, (len(host), 512), generator=rng, dtype=torch.int8))
+        host[:, 640:].view(torch.float32).fill_(1)
+        dram = host.view(-1, block, 1, 656)
+        view = native.hisparse_c8_host_view(dram, mapping.address_of(dram), device)
+        hbm = dram.to(device, copy=True)
+        query = torch.randn(batch * q, 64, 512, generator=rng).mul_(0.1).bfloat16().to(device)
+        rope = torch.zeros(batch * q, 64, 64, dtype=torch.bfloat16, device=device)
+        out = torch.zeros_like(query)
+        table = ints(torch.arange(1, batch * k // block + 1).reshape(batch, -1))
+        topk = ints(torch.arange(k).expand(batch * q, 1, k))
+        plan = ints(torch.arange(32768).expand(batch, 1, 32768))
+        ends = ints(torch.arange(1, batch + 1) * q)
+        counts, misses = ints([0] * batch), ints([0] * (batch * q))
+        args = (
+            query,
+            hbm,
+            view,
+            0,
+            table,
+            torch.zeros_like(table),
+            table,
+            ends,
+            ints([k] * batch),
+            ints([0] * batch),
+            topk,
+            topk.clone(),
+            misses,
+            plan,
+            plan.clone(),
+            counts,
+            0.04,
+            out,
+            rope,
+        )
+        copy_sfa(*args)
+        torch.npu.synchronize()
+        expected = out.float().cpu()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            copy_sfa(*args)
+        # Six active requests leave 16 AIVs idle. A seventh request changes
+        # the partition, and its stale count must be ignored when padded.
+        for active, left, right in ((6, 513, 511), (6, 513, 512), (7, 1024, 0), (6, 1025, 1), (6, 1024, 0)):
+            ends[-1] = batch * q if active == batch else 0
+            rows = [left, right] + [0] * (batch - 3) + [0 if active == batch else 3333]
+            counts.copy_(ints(rows))
+            misses.copy_(ints([n for n in rows[:active] for _ in range(q)] + [0] * ((batch - active) * q)))
+            for start, size in ((block, left), (block + k, right)):
+                if size:
+                    hbm.view(-1, 656)[start : start + size].zero_()
+            out.zero_()
+            graph.replay()
+            torch.npu.synchronize()
+            assert torch.equal(hbm.cpu(), dram)
+            torch.testing.assert_close(out[: active * q].float().cpu(), expected[: active * q], atol=0.004, rtol=0.01)
+    finally:
+        torch.npu.synchronize()
+        del graph
+        mapping.close()
 
 
 def test_native_resolver_validates_ub_before_allocating_workspace():
