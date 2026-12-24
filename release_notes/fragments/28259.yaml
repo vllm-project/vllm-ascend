@@ -1,0 +1,6 @@
+pr: 28259
+entries:
+  - category: bugfix
+    text: >-
+      Fixed empty token lists in AscendStore KV cache events when speculative
+      decoding accepts draft tokens with `save_decode_cache=True`.
