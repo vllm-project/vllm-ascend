@@ -1449,6 +1449,21 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     - Both roles use DSpark with five speculative tokens. Prefill runs the target
       model in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model
       and allows graph execution for the DSpark draft model as well.
+
+      For A3 W4A8 performance benchmarks with direct PD or a Memcache pool,
+      replace `--speculative-config` on the Decode node only with the option below.
+      It simulates a mean acceptance length of 4.4 tokens per decoding step.
+      Keep the original DSpark configuration for serving and accuracy evaluation.
+
+      ```bash
+      --speculative-config '{
+        "method": "dspark",
+        "num_speculative_tokens": 5,
+        "rejection_sample_method": "synthetic",
+        "synthetic_acceptance_length": 4.4
+      }'
+      ```
+
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
       Engram table in host memory and lets local DP ranks share the host-memory
       allocation. `dp_shared_memory` is required on A3 when `cpu_offload` is
