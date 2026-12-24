@@ -12,8 +12,8 @@ from vllm.logger import logger
 from vllm_ascend.model_loader.engram_ssd_artifact import _packed_row_bytes, write_json_atomic
 from vllm_ascend.model_loader.engram_ssd_budget import pcp_chunk
 
-_MANUAL = {"threads_per_disk", "queue_depth", "io_cpu_list"}
-IO_FIELDS = _MANUAL | {"io_setup_events"}
+_MANUAL = frozenset({"threads_per_disk", "queue_depth", "io_cpu_list"})
+IO_FIELDS = _MANUAL | frozenset({"io_setup_events"})
 
 
 def probe_rows(config, hash_columns):

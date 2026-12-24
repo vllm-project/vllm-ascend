@@ -24,14 +24,15 @@ static void *_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t of
 
 void *am_map_shared_aligned(int shm_fd, size_t size, size_t align, char *err, int errlen) {
     if (align == 0 || (align & (align - 1)) != 0) {
-        snprintf(err, errlen, "align must be a power of two, got %zu", align);
+        if (err && errlen > 0)
+            snprintf(err, errlen, "align must be a power of two, got %zu", align);
         return NULL;
     }
     /* 预留足够大, 保证其中必有一个 align 对齐边界 */
     size_t reserve = size + align;
     void *base = _mmap(NULL, reserve, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) {
-        snprintf(err, errlen, "reserve mmap failed: %s", strerror(errno));
+        if (err && errlen > 0) snprintf(err, errlen, "reserve mmap failed: %s", strerror(errno));
         return NULL;
     }
     uintptr_t base_addr = (uintptr_t)base;
@@ -43,8 +44,8 @@ void *am_map_shared_aligned(int shm_fd, size_t size, size_t align, char *err, in
     if (mapped == MAP_FAILED || mapped != (void *)aligned_addr) {
         int saved = errno;
         munmap(base, reserve);
-        snprintf(err, errlen, "fixed mmap at aligned address failed: %s",
-                 strerror(saved));
+        if (err && errlen > 0)
+            snprintf(err, errlen, "fixed mmap at aligned address failed: %s", strerror(saved));
         return NULL;
     }
     if (head) munmap(base, head);

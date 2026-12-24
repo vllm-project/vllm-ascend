@@ -31,6 +31,7 @@ import ctypes
 import operator
 import os
 import threading
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +40,6 @@ import numpy as np
 _HERE = Path(__file__).resolve().parent
 _NATIVE_DIR = _HERE / "native"
 _LIB_NAME = "libengram_ssd.so"
-
-_LIB_LOCK = threading.Lock()
-_LIB: ctypes.CDLL | None = None
-
 
 class SSDError(Exception):
     """Base error for the SSD engine (code + native detail string)."""
@@ -102,6 +99,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+@cache
 def load_native() -> ctypes.CDLL:
     """Locate and bind ``libengram_ssd.so``.
 
@@ -109,26 +107,21 @@ def load_native() -> ctypes.CDLL:
     with vllm_ascend_C), then the in-tree native/ directory beside this file
     (checkout convenience). No runtime compilation ever happens.
     """
-    global _LIB
-    with _LIB_LOCK:
-        if _LIB is not None:
-            return _LIB
-        # engine.py lives at vllm_ascend/models/deepseek_v41/engram/ssd/.
-        package_root = _HERE.parents[3]
-        candidates = [
-            package_root / _LIB_NAME,  # wheel/develop install convention
-            _NATIVE_DIR / _LIB_NAME,  # source-tree fallback
-        ]
-        for path in candidates:
-            if path.exists():
-                _LIB = _bind(ctypes.CDLL(str(path)))
-                return _LIB
-        raise SSDEngineError(
-            6,
-            f"{_LIB_NAME} not found (looked in {package_root} and {_NATIVE_DIR}); "
-            f"build vllm_ascend with COMPILE_CUSTOM_KERNELS=1 so the "
-            f"engram_ssd_c target is packaged",
-        )
+    # engine.py lives at vllm_ascend/models/deepseek_v41/engram/ssd/.
+    package_root = _HERE.parents[3]
+    candidates = [
+        package_root / _LIB_NAME,  # wheel/develop install convention
+        _NATIVE_DIR / _LIB_NAME,  # source-tree fallback
+    ]
+    for path in candidates:
+        if path.exists():
+            return _bind(ctypes.CDLL(str(path)))
+    raise SSDEngineError(
+        6,
+        f"{_LIB_NAME} not found (looked in {package_root} and {_NATIVE_DIR}); "
+        f"build vllm_ascend with COMPILE_CUSTOM_KERNELS=1 so the "
+        f"engram_ssd_c target is packaged",
+    )
 
 
 class SSDFillEngine:

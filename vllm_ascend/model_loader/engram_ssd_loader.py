@@ -15,7 +15,6 @@ from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import _natural_sort_key, enable_tqdm
 
 _TABLE = re.compile(r"(?:^|\.)layers\.(\d+)\.engram\.embed\.(weight|scale)$")
-_loaded_tables = {}
 
 
 def _indexed_table_shards(folder, index):
@@ -34,6 +33,8 @@ def _indexed_table_shards(folder, index):
 
 @register_model_loader("ascend_engram_ssd")
 class EngramSSDModelLoader(DefaultModelLoader):
+    _loaded_tables = {}
+
     def __init__(self, load_config):
         local_config = copy(load_config)
         local_config.load_format = "safetensors"
@@ -50,7 +51,7 @@ class EngramSSDModelLoader(DefaultModelLoader):
         if not safetensors:
             raise ValueError(f"Engram SSD requires a safetensors checkpoint: {folder}")
         skipped = set()
-        _loaded_tables.pop(source.model_or_path, None)
+        EngramSSDModelLoader._loaded_tables.pop(source.model_or_path, None)
         pure = _indexed_table_shards(folder, index)
         files = sorted(files, key=_natural_sort_key)
         for file in tqdm(
@@ -68,11 +69,11 @@ class EngramSSDModelLoader(DefaultModelLoader):
                         skipped.add(name)
                     else:
                         yield source.prefix + name, shard.get_tensor(name)
-        _loaded_tables[source.model_or_path] = {_TABLE.search(key).groups() for key in skipped}
+        EngramSSDModelLoader._loaded_tables[source.model_or_path] = {_TABLE.search(key).groups() for key in skipped}
 
 
 def assert_external_tables_complete(model_path, expected_layers):
     expected = {(str(layer), part) for layer in expected_layers for part in ("weight", "scale")}
-    got = _loaded_tables.pop(model_path, None)
+    got = EngramSSDModelLoader._loaded_tables.pop(model_path, None)
     if got != expected:
         raise RuntimeError(f"Engram SSD table ledger mismatch: checkpoint={got}, expected={expected}")
