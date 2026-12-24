@@ -4,5 +4,5 @@ entries:
     text: >-
       With `ec_connector_extra_config.similarity_cache.enabled=true`,
       ECMemcacheConnector now reads each distinct encoder embedding once per
-      worker batch. Requests that match the same embedding use local copies,
-      reducing Memcache traffic and receive buffer usage.
+      worker batch. Requests matching the same embedding share one local
+      tensor, reducing Memcache traffic and device memory usage.

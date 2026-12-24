@@ -250,9 +250,13 @@ def test_start_load_caches_reads_each_shared_embedding_once(shared_result: int) 
     if shared_result:
         assert set(encoder_cache) == {"cached", "other"}
         return
-    for key in ("similar", "similar-again", "exact"):
-        torch.testing.assert_close(encoder_cache[key], connector._recv_buffer[:2])
-    assert len({value.data_ptr() for value in encoder_cache.values()}) == 5
+    expected = connector._recv_buffer[:2].clone()
+    connector._recv_buffer.zero_()  # The next transfer can reuse the staging buffer.
+    assert encoder_cache["exact"] is encoder_cache["similar"] is encoder_cache["similar-again"]
+    assert len({value.data_ptr() for value in encoder_cache.values()}) == 3
+    del encoder_cache["exact"]
+    torch.testing.assert_close(encoder_cache["similar"], expected)
+    torch.testing.assert_close(encoder_cache["similar-again"], expected)
 
 
 def test_start_load_caches_reads_store_keys_and_injects_request_keys() -> None:

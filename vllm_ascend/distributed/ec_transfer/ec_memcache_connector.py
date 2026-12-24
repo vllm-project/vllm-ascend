@@ -565,9 +565,10 @@ class ECMemcacheConnector(ECConnectorBase):
                     store_key,
                 )
                 continue
-            for index, mm_hash in enumerate(mm_hashes):
-                # Keep independent cache entries without another remote read.
-                encoder_cache[mm_hash] = embedding if index == 0 else embedding.clone()
+            # _ec_get_batch copies out of the staging buffer. Each key can
+            # retain the same read-only embedding until its own eviction.
+            for mm_hash in mm_hashes:
+                encoder_cache[mm_hash] = embedding
                 logger.debug(
                     "EC LOAD: request_key=%s store_key=%s hit_kind=%s embedding shape=%r",
                     mm_hash,
