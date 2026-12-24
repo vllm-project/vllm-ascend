@@ -46,9 +46,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
-    _prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
-    _in_local_lookup: bool = False
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -76,7 +73,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
-        self._prefetched_external_hit = None
+        self._prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
+        self._in_local_lookup = False
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -124,7 +122,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not self.layerwise_offload:
             return
 
-        self._in_local_lookup = False
         self._orig_get_computed_blocks = kv_cache_manager.get_computed_blocks
         kv_cache_manager.get_computed_blocks = self._get_bounded_computed_blocks  # type: ignore[method-assign]
 
