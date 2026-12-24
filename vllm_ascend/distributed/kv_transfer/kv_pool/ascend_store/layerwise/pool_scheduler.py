@@ -303,7 +303,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+        metadata = super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+        if metadata is not None and request_tuple is not None:
+            params = getattr(request_tuple[0], "kv_transfer_params", None)
+            if isinstance(params, dict) and params.get("do_remote_decode"):
+                metadata.prefix_cache_checkpoint_tokens = params.get("prefix_cache_checkpoint_tokens", 0)
+        return metadata
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -349,6 +354,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     ) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, max_cache_hit_length)
+        params = getattr(request, "kv_transfer_params", None)
+        if isinstance(params, dict) and params.get("do_remote_decode"):
+            limit = params.get("retained_window_start")
+            if type(limit) is int and limit >= 0:
+                prompt_token_len = min(prompt_token_len, limit)
+                if num_computed_tokens >= prompt_token_len:
+                    return None
         if self.use_block_key_layerwise:
             # Layerwise KDA needs a checkpoint before the final prompt token.
             if self.layerwise_offload or (

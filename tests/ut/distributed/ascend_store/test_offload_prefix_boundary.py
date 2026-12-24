@@ -82,6 +82,22 @@ def test_initial_hit_uses_one_lookup_and_one_recovery_endpoint(local_hit, pool_h
         assert request.request_id not in pool.load_specs
 
 
+def test_push_window_bounds_local_and_external_prefix_adoption():
+    pool, _ = make_pool()
+    request = create_request(1, num_tokens=96)
+    request.kv_transfer_params = {"do_remote_decode": True, "retained_window_start": 48}
+    manager = MagicMock()
+    manager.get_computed_blocks.return_value = ("blocks", 48, 0)
+    core = make_core(pool, manager)
+    with patch.object(pool, "_lookup_external_hit_tokens_bounded", return_value=StoreLookupResult(48)) as lookup:
+        _, local, _, _ = core._get_local_prefix_cache_hit(request)
+        external, _ = core.connector.get_num_new_matched_tokens(request, local)
+
+    lookup.assert_called_once_with(request, 0, 48)
+    manager.get_computed_blocks.assert_called_once_with(request, 48)
+    assert local + external == 48
+
+
 @pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize("a_finished", [False, True])
 def test_b_adopts_blocks_at_its_endpoint_without_changing_a(hybrid, a_finished):

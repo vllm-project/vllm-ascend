@@ -4,5 +4,7 @@ entries:
     text: >-
       GLM-5.4 can run prefill and decode on separate nodes with Mooncake
       and reuse KV cache across Loop passes with layerwise Memcache.
+      With expanded HiSparse Indexer pages, MemFabric layerwise Mooncake Push
+      preserves sliding-window prefix reuse across prefill chunks.
       GLM Loop MTP lookups skip cached entries written with the previous layer order.
     model: GLM-5.4

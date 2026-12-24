@@ -15,6 +15,14 @@ class LayerwiseOffloadSchedulerMixin:
     supports_layerwise_offload_prefix = True
 
     def _get_local_prefix_cache_hit(self, request: "Request", max_cache_hit_length: int | None = None):
+        params = getattr(request, "kv_transfer_params", None)
+        start = (
+            params.get("retained_window_start") if isinstance(params, dict) and params.get("do_remote_decode") else None
+        )
+        if type(start) is int and start >= 0:
+            # A hit at the advertised boundary supplies the history needed
+            # there. Prefill produces the remaining requested Window pages.
+            max_cache_hit_length = start if max_cache_hit_length is None else min(max_cache_hit_length, start)
         prepare = getattr(type(self.connector), "get_local_cache_hit_limit", None)
         limit = prepare(self.connector, request, max_cache_hit_length) if prepare is not None else None
         if limit is None:

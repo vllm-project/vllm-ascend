@@ -216,6 +216,10 @@ class MooncakeMetaserverClient:
             not_dispatched = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
             self._results.put((request_id, error, not_dispatched))
 
+    def record_dispatch_failure(self, request_id: str, error: BaseException, *, not_dispatched: bool) -> None:
+        """Only mark a request undispatched if P cannot have received its block addresses."""
+        self._results.put((request_id, error, not_dispatched))
+
     def get_failed_requests(self) -> dict[str, bool]:
         """Return failed D requests and whether P dispatch can be ruled out."""
         failed_requests: dict[str, bool] = {}

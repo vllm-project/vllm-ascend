@@ -2,18 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Layerwise proxy dispatch and scheduler metadata service for Mooncake Push."""
 
+import math
 import threading
 import time
 from collections.abc import Mapping
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.core.kv_cache_coordinator import replay_boundaries
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
+from vllm_ascend.core.single_type_kv_cache_manager import HiSparsePushWindowManager
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     GET_META_MSG,
     MooncakeBaseConnectorScheduler,
@@ -57,6 +63,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._window_alignment, self._retained_window_groups = self._resolve_retained_window_groups()
         self._metadata_thread: MooncakePushMetadataThread | None = None
         self._reqs_pending_recv: dict[str, tuple[Request, BlockIds, int]] = {}
         self._reqs_need_send_layerwise: dict[str, tuple[Request, BlockIds, int]] = {}
@@ -79,6 +86,119 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 finally:
                     self._metadata_thread = None
 
+    def on_new_request(self, request: "Request") -> None:
+        super().on_new_request(request)
+        params = request.kv_transfer_params
+        if not params or not params.get("do_remote_decode"):
+            return
+        start = params.get("retained_window_start")
+        if start is None:
+            return
+        if type(start) is not int or not 0 <= start <= request.num_prompt_tokens:
+            raise ValueError("Invalid Push retained Window start")
+        scheduler_cls = self.vllm_config.scheduler_config.get_scheduler_cls()
+        if getattr(scheduler_cls, "supports_layerwise_offload_prefix", False):
+            # The scheduler bounds both local reuse and pool recovery together.
+            return
+        # Core's request cap bounds local reuse and suppresses external prefix
+        # reads. Recompute from the safe endpoint without selecting a different
+        # scheduler for the whole prefill engine.
+        limit = request.prefix_cache_hit_limit
+        request.prefix_cache_hit_limit = start if limit is None else min(start, limit)
+
+    def _resolve_retained_window_groups(self) -> tuple[int, tuple[tuple[int, int], ...]]:
+        """Identify HiSparse Window groups expanded across a coarser prefix alignment."""
+        cache_config = getattr(self.vllm_config, "cache_config", None)
+        if not (
+            self.kv_transfer_config.is_kv_consumer
+            and getattr(cache_config, "enable_prefix_caching", False)
+            and self.vllm_config.attention_config.hisparse_config is not None
+        ):
+            return 0, ()
+        alignment = 1
+        windows = []
+        for index, group in enumerate(self.kv_cache_groups):
+            if not group.prefix_cacheable:
+                continue
+            size = group.block_size
+            effective_size = size * self.dcp_size if group.dcp_sharded else size
+            alignment = math.lcm(alignment, effective_size)
+            params = group.manager_config.params
+            if isinstance(params, SlidingWindowManager.Params):
+                windows.append((index, size, effective_size, params.extra_retained_tokens))
+        retained = tuple((index, size) for index, size, effective, extra in windows if effective < alignment <= extra)
+        return (alignment, retained) if retained else (0, ())
+
+    @cached_property
+    def _can_filter_window_pages(self) -> bool:
+        """The sender can omit pages only when we can reproduce Core's cache mask."""
+        return self.kv_cache_config.cache_hit_alignment_tokens == self._window_alignment and all(
+            getattr(self.kv_cache_groups[g], "manager_cls", None) in (SlidingWindowManager, HiSparsePushWindowManager)
+            for g, _ in self._retained_window_groups
+        )
+
+    def _retained_window_transfer_start(self, block_ids: BlockIds, local: int, end: int) -> int:
+        """Fallback for layouts without a native replay mask: transfer every allocated page."""
+        start = end
+        for group, size in self._retained_window_groups:
+            ids = block_ids[group]
+            stop = cdiv(end, size)
+            if len(ids) < stop:
+                raise ValueError("Truncated Push Window destination table")
+            for index in range(local // size, stop):
+                if ids[index]:
+                    start = min(start, index * size)
+                    break
+            else:
+                raise ValueError(f"No Push Window destination for group {group}")
+        return start
+
+    def _plan_window_transfer(
+        self, request: "Request", transfer_ids: BlockIds, local: int, external: int
+    ) -> tuple[int, int]:
+        """Select only the pages D can publish or read, without changing its allocation."""
+        alignment = self._window_alignment
+        lookahead = self.vllm_config.num_hash_lookahead_tokens
+        checkpoint = max(request.num_prompt_tokens - max(1, lookahead), 0) // alignment * alignment
+        end = local + external
+        if end != request.num_prompt_tokens - 1 or not self._can_filter_window_pages:
+            return self._retained_window_transfer_start(transfer_ids, local, end), checkpoint
+
+        boundaries = replay_boundaries(request.num_prompt_tokens, lookahead)
+        if request.shared_prefix_boundary:
+            boundaries = (*boundaries, request.shared_prefix_boundary)
+        limit = checkpoint
+        for group_id, size in self._retained_window_groups:
+            group = self.kv_cache_groups[group_id]
+            ids = transfer_ids[group_id]
+            first = max(local // size, (end - group.sliding_window_reach) // size)
+            stop = cdiv(end, size)
+            if len(ids) < stop:
+                raise ValueError("Truncated Push Window destination table")
+            mask = HiSparsePushWindowManager.reachable_block_mask(
+                start_block=first,
+                end_block=end // size,
+                alignment_tokens=alignment,
+                block_size=size,
+                manager_config=group.manager_config,
+                retention_interval=self.kv_cache_config.prefix_cache_retention_interval,
+                reachable_boundaries=boundaries,
+            )
+            # P can resume at a checkpoint: its hit already backs the preceding
+            # sliding_window - 1 tokens. Include the live tail for D's first step.
+            history = group.manager_config.params.sliding_window - 1
+            live = (end - history) // size
+            history_pages = cdiv(history, size)
+            for index in range(first, stop):
+                if index < live and mask is not None and not mask[index - first]:
+                    ids[index] = 0
+                    continue
+                if not ids[index]:
+                    raise ValueError(f"Missing Push Window destination: group={group_id}, page={index}")
+                # Earlier shared or periodic boundaries can also constrain P's hit.
+                limit = min(limit, (index + history_pages) * size)
+        return limit, checkpoint
+
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int) -> None:
         """Track P source allocations or queue D receives for worker metadata."""
         params = request.kv_transfer_params
@@ -95,6 +215,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         else:
             if not params or not params.get("do_remote_prefill"):
                 return
+            params.pop("retained_window_start", None)
             if num_external_tokens > 0:
                 self._reqs_pending_recv[request.request_id] = (
                     request,
@@ -112,6 +233,27 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             remote_blocks = self._get_transfer_block_ids(
                 blocks.get_block_ids(), params["num_computed_tokens"] + num_external_tokens
             )
+            window_params = {}
+            if num_external_tokens > 0 and self._retained_window_groups:
+                # Push normally sends only the SWA suffix. Plan with absolute
+                # indices first so earlier checkpoints are not clipped away.
+                full_blocks = blocks.get_block_ids()
+                end = params["num_computed_tokens"] + num_external_tokens
+                for group_id, size in self._retained_window_groups:
+                    remote_blocks[group_id][:] = full_blocks[group_id][: cdiv(end, size)]
+                try:
+                    limit, checkpoint = self._plan_window_transfer(
+                        request, remote_blocks, params["num_computed_tokens"], num_external_tokens
+                    )
+                except ValueError as exc:
+                    self.metaserver_client.record_dispatch_failure(request.request_id, exc, not_dispatched=True)
+                    return
+                params["retained_window_start"] = limit
+                window_params = dict(
+                    retained_window_start=limit,
+                    retained_window_groups=tuple(index for index, _ in self._retained_window_groups),
+                    prefix_cache_checkpoint_tokens=checkpoint,
+                )
             message = dict(
                 request_id=external_request_id,
                 remote_request_id=request.request_id,
@@ -130,8 +272,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 remote_num_computed_tokens=params["num_computed_tokens"],
                 remote_num_external_tokens=num_external_tokens,
                 remote_worker_addresses=self._remote_worker_addresses,
+                **window_params,
             )
-            assert self.metaserver_client is not None
             self.metaserver_client.submit(request.request_id, params.get("metaserver"), message)
 
     def build_connector_meta(self, scheduler_output: "SchedulerOutput") -> MooncakeConnectorMetadata:
@@ -160,11 +302,18 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 local_num_computed_tokens = num_computed_tokens[req_id]
                 if local_num_computed_tokens >= request.num_prompt_tokens:
                     continue
+                local_blocks = self._get_transfer_block_ids(block_ids, request.num_prompt_tokens)
+                if request.kv_transfer_params.get("retained_window_start") is not None:
+                    # Keep absolute indices for chunked Window sends. Other groups
+                    # still use the normal speculative-tail clipping.
+                    for index, group in enumerate(self.kv_cache_groups):
+                        if isinstance(group.manager_config.params, SlidingWindowManager.Params):
+                            local_blocks[index][:] = block_ids[index]
                 meta.add_new_push_send_req(
                     request_id=req_id,
                     # Match D's transfer table: the final Mamba block must be
                     # the prompt state, not a speculative lookahead block.
-                    local_block_ids=self._get_transfer_block_ids(block_ids, request.num_prompt_tokens),
+                    local_block_ids=local_blocks,
                     num_prompt_tokens=request.num_prompt_tokens,
                     num_computed_tokens=local_num_computed_tokens,
                     num_scheduled_tokens=min(
