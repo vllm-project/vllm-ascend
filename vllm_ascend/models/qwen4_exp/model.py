@@ -184,7 +184,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 and has_gdn
             ):
                 head_parallel_group = create_head_parallel_group()
-            elif (
+            if (
                 has_gdn
                 and parallel.tensor_parallel_size == 1
                 and parallel.decode_context_parallel_size == 1

@@ -250,34 +250,25 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(reverse,
 
 
 @pytest.mark.parametrize(
-    ("rank_rows", "use_dcp", "expect_combined"),
+    ("local_tokens", "pcp_padding"),
     [
-        pytest.param(([0, 2, 4], [1, 3, 5]), False, False, id="three-real-tokens-per-pcp-rank"),
-        pytest.param(([0, 2, 4], [1, 3]), False, False, id="three-slots-with-pcp-padding"),
-        pytest.param(([0, 2, 4, 6], [1, 3, 5]), False, True, id="four-aligned-slots"),
-        pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), False, True, id="unpadded"),
-        pytest.param(([0, 1], [0, 1]), True, False, id="dcp-replicated-short-prefill"),
-        pytest.param(([0, 1, 2, 5], [0, 1, 3, 4]), True, False, id="dcp-replicated-and-sharded"),
-        pytest.param(([0, 1, 6], [2, 3, 4, 5]), True, True, id="dcp-padded-fully-sharded"),
-        pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), True, True, id="dcp-fully-sharded"),
+        pytest.param(3, 0, id="three-real-tokens-per-pcp-rank"),
+        pytest.param(3, 1, id="three-slots-with-pcp-padding"),
+        pytest.param(4, 1, id="four-aligned-slots"),
     ],
 )
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3])
-def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
-    rank_rows, use_dcp, expect_combined, device, monkeypatch
-):
+def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, pcp_padding, device, monkeypatch):
     from vllm_ascend.models.common.ops import sequence_parallel
     from vllm_ascend.models.qwen4_exp import model as qwen4
 
-    local_tokens = max(map(len, rank_rows))
-    tokens = max(map(max, rank_rows)) + 1
-    owners = [torch.tensor(rows) for rows in rank_rows]
-    segments_by_rank = [[SimpleNamespace(num_tokens=len(rows))] for rows in rank_rows]
+    # Alternate logical token ownership between the PCP ranks. The combined
+    # extent is divisible by four even for three local tokens.
+    tokens = 2 * local_tokens - pcp_padding
+    owners = (torch.arange(0, tokens, 2), torch.arange(1, tokens, 2))
     restore = torch.empty(tokens, dtype=torch.long)
     gathered = torch.full((2 * local_tokens, 8), -99.0)
-    # Rank zero is the canonical source of any replicated rows.
-    for pcp_rank in (1, 0):
-        indices = owners[pcp_rank]
+    for pcp_rank, indices in enumerate(owners):
         physical = pcp_rank * local_tokens + torch.arange(indices.numel())
         restore[indices] = physical
         gathered[physical] = (indices.float() + 1)[:, None]
@@ -303,8 +294,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
         torch.ops.vllm, "ascend_sp_reduce_scatter_impl", sequence_parallel._ascend_sp_reduce_scatter_impl
     )
     shard_size = (local_tokens + 1) // 2
-    for pcp_rank in (1, 0):
-        indices = owners[pcp_rank]
+    for pcp_rank, indices in enumerate(owners):
         builder = SimpleNamespace(
             pcp_size=2,
             pcp_rank=pcp_rank,
@@ -325,10 +315,8 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
                 global_batch=SimpleNamespace(num_tokens=tokens),
                 hidden_restore_idx=restore,
                 local_token_indices=indices,
-                segments_by_rank=segments_by_rank,
             ),
         )
-        metadata.num_actual_tokens = tokens
         expected_local = torch.zeros(2 * shard_size, 2)
         expected_local[: indices.numel()] = (4 * (indices.float() + 1))[:, None]
         for tp_rank in range(2):
@@ -381,7 +369,6 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
             attention.in_proj_qkvz = _Linear(8)
             attention.gqa_interleaved_layout = False
             attention.use_packed_gdn = True
-            attention.pcp_uses_dcp = use_dcp
             attention.out_proj = projection
             decoder = SimpleNamespace(
                 ple=None,
@@ -407,10 +394,10 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
                 )
 
             torch.testing.assert_close(output, expected_local[tp_rank * shard_size : (tp_rank + 1) * shard_size])
-            if expect_combined:
-                expected_calls = ["pcp_all_gather", "combined_reduce_scatter"]
-            else:
+            if local_tokens == 3:
                 expected_calls = ["pcp_all_gather", "pcp_all_reduce", "pcp_select", "decoder_tp_scatter"]
+            else:
+                expected_calls = ["pcp_all_gather", "combined_reduce_scatter"]
             assert [entry[0] for entry in communication.mock_calls] == expected_calls
 
 

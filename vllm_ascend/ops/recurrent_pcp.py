@@ -105,14 +105,6 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             indices = torch.arange(start, start + local_tokens, device=local_idx.device)
         local_idx[: indices.numel()].copy_(indices)
         local_mask[: indices.numel()].fill_(True)
-        segments = getattr(context, "segments_by_rank", None)
-        if segments is not None:
-            metadata.pcp_has_replicated_tokens = (
-                sum(segment.num_tokens for rank_segments in segments for segment in rank_segments)
-                > context.global_batch.num_tokens
-            )
-        else:
-            metadata.pcp_has_replicated_tokens = context.global_batch.num_tokens != global_tokens
         metadata.pcp_restore_idx = restore_idx
         metadata.pcp_restore_mask = restore_mask
         metadata.pcp_local_idx = local_idx
