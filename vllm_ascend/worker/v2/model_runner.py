@@ -997,6 +997,14 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        # Batch phase consumed by ModelAclGraphManager.dispatch: a batch with a
+        # genuine multi-token prefill must not replay token-keyed prefill FULL
+        # graphs (decode-shaped capture dummies, see aclgraph_utils.py).
+        self._prefill_shaped_batch = bool(
+            batch_state is not None
+            and batch_state.has_prefill
+            and not batch_state.decode_graph_eligible
+        )
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 

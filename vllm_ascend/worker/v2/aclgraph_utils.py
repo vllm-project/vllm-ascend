@@ -115,6 +115,49 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len=max_query_len,
+            num_ubatches=num_ubatches,
+        )
+        # Prefill token-keyed graphs (FULL or PIECEWISE mode; both wrap ACL
+        # captures on this stack) are captured with decode-shaped dummies: one
+        # query token per request (AscendInputBatch.make_dummy has no
+        # is_prefill flag on vllm 0.35). Kernels whose launch geometry is
+        # baked from the dummy schedule - e.g. the QSA LightningIndexerV2 on
+        # qwen4_exp - read/write out of bounds when such a graph replays a
+        # prefill-shaped batch (few requests, multi-token query suffixes),
+        # raising an AI Core MTE "invalid GM address" fault on every rank,
+        # regardless of context length. Until prefill graphs are captured
+        # with prefill-shaped dummies, fall back to eager for batches holding
+        # a genuine multi-token prefill; decode-shaped batches keep their
+        # (geometry-matching) decode graphs.
+        if (
+            desc.cg_mode != CUDAGraphMode.NONE
+            and desc.uniform_token_count is None
+            and getattr(self.model_runner, "_prefill_shaped_batch", False)
+        ):
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=desc.num_active_loras,
+                num_ubatches=num_ubatches,
+            )
+        return desc
+
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
             return super().run_pw_graph(model, model_inputs)
