@@ -1,6 +1,0 @@
-pr: 28207
-entries:
-  - category: feature
-    text: >-
-      On Ascend 950DT, W8A8 MXFP8 models such as MiniMax-M3.1-Flash can now use fused grouped matrix multiplication, OpenAI SwiGLU and MX quantization with `--enable-eplb`.
-      Eligible layers use the fusion automatically when the input averages at least 513 rows per local expert.
