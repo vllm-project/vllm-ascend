@@ -68,6 +68,40 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig, ascend_config=None
                 "verdicts. Disable the scheduling mode or switch the policy "
                 "to 'fail' or 'recompute'."
             )
+        cache_config = getattr(vllm_config, "cache_config", None)
+        layout = getattr(cache_config, "kv_cache_layout", None) if cache_config is not None else None
+        if not isinstance(layout, str):
+            layout = getattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
+        if isinstance(layout, str):
+            normalized = layout.upper()
+            if normalized in ("HND", "LBHNC"):
+                raise ValueError(
+                    "kv_load_failure_policy='repair' does not support the head-major "
+                    "KV cache layout (HND/LBHNC) in this release: the head-major "
+                    "attention read (#22649) and its FULL-graph compatibility guard "
+                    "(#23065) are not integrated. Use the token-major LBNHC/NHD layout "
+                    "or switch the policy to 'fail' or 'recompute'."
+                )
+            if normalized not in ("LBNHC", "NHD"):
+                raise ValueError(
+                    "kv_load_failure_policy='repair' supports only the token-major "
+                    f"LBNHC/NHD KV cache layout in this release; requested layout "
+                    f"'{layout}' has no qualified repair view convention. Switch the "
+                    "policy to 'fail' or 'recompute' or use LBNHC/NHD."
+                )
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        cg_mode = getattr(compilation_config, "cudagraph_mode", None)
+        mode_name = getattr(cg_mode, "name", None)
+        if not isinstance(mode_name, str) and isinstance(cg_mode, str):
+            mode_name = cg_mode
+        if isinstance(mode_name, str) and mode_name not in ("NONE", "FULL"):
+            raise ValueError(
+                f"kv_load_failure_policy='repair' is not qualified with cudagraph_mode="
+                f"{mode_name}: only NONE (eager) and FULL are validated in this "
+                "release (PIECEWISE, FULL_DECODE_ONLY and FULL_AND_PIECEWISE remain "
+                "outside the release claim). Use a qualified graph mode or switch "
+                "the policy to 'fail' or 'recompute'."
+            )
 
 
 def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:

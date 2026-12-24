@@ -3590,3 +3590,41 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+def test_validate_kv_load_failure_policy_refuses_head_major_repair_layout():
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_load_failure_policy="repair"),
+        cache_config=SimpleNamespace(kv_cache_layout="HND"),
+        compilation_config=None,
+    )
+    with pytest.raises(ValueError, match="head-major"):
+        _validate_kv_load_failure_policy(vllm_config)
+
+
+def test_validate_kv_load_failure_policy_refuses_unqualified_graph_mode():
+    from vllm.config.compilation import CUDAGraphMode
+
+    for mode_name in ("PIECEWISE", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
+        mode = getattr(CUDAGraphMode, mode_name, None)
+        if mode is None:
+            continue
+        vllm_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_load_failure_policy="repair"),
+            cache_config=SimpleNamespace(kv_cache_layout="LBNHC"),
+            compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        )
+        with pytest.raises(ValueError, match="cudagraph_mode"):
+            _validate_kv_load_failure_policy(vllm_config)
+
+
+def test_validate_kv_load_failure_policy_allows_qualified_graph_modes():
+    from vllm.config.compilation import CUDAGraphMode
+
+    for mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
+        vllm_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_load_failure_policy="repair"),
+            cache_config=SimpleNamespace(kv_cache_layout="LBNHC"),
+            compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        )
+        _validate_kv_load_failure_policy(vllm_config)

@@ -177,23 +177,21 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
         return False
     return not requires_lmhead_dp_sync(config)
 
+
 # The within-block token axis of the per-K/V views ([num_blocks, ...]) this
-# runner binds, by canonical KVCacheLayout name (HND and NHD are vLLM's legacy
-# aliases of LBHNC and LBNHC): head-major views are
-# [num_blocks, num_kv_heads, block_size, head_dim] and token-major views are
-# [num_blocks, block_size, num_kv_heads, head_dim]. A layout that is not a key
-# binds no per-K/V view with a known token axis here.
-#
-# BLHNC is deliberately not a key, as a validation restriction and not as a
-# demonstrated repair failure: its storage family depends on the attention
-# backend (FA3 stores it head-major like LBHNC, Attention V1 keeps the
-# token-major shape), so the layout name alone cannot tell which token axis the
-# bound views carry, and repair under it has no hardware run. The layout name
-# is the only provenance of the token axis (the shape cannot be: the two
-# families coincide when num_kv_heads == block_size), so a name without one
-# convention cannot be bound.
+# runner binds, by canonical KVCacheLayout name (NHD is vLLM's legacy alias of
+# LBNHC). The base release admits only the token-major family here:
+# [num_blocks, block_size, num_kv_heads, head_dim]. The head-major family
+# (LBHNC/HND) is refused by the repair policy gate because the head-major
+# attention read (#22649) and its FULL-graph compatibility guard (#23065) are
+# not integrated in this release; valid buffer geometry alone is not proof of
+# a valid attention read. BLHNC is also not a key, as a validation restriction
+# and not as a demonstrated repair failure: its storage family depends on the
+# attention backend, so the layout name alone cannot tell which token axis the
+# bound views carry. The layout name is the only provenance of the token axis
+# (the shape cannot be: the two families coincide when num_kv_heads ==
+# block_size), so a name without one convention cannot be bound.
 _PER_KV_TOKEN_AXES = {
-    KVCacheLayout.LBHNC.name: 2,
     KVCacheLayout.LBNHC.name: 1,
 }
 
@@ -228,6 +226,46 @@ def _canonical_kv_cache_layout_name(cache_config: CacheConfig) -> str | None:
         # alias it cannot normalize is then refused as an unknown layout.
         return layout_name
     return _layout_from_name(layout_name).name
+
+
+def _repair_layout_refusal(layout_name: str | None) -> str | None:
+    """Why the base-release repair path refuses this KV cache layout, or None.
+
+    Only the token-major LBNHC/NHD family is qualified for the repair policy in
+    this release. Head-major LBHNC/HND is refused explicitly: its buffer views
+    can match a geometry binding while the actual head-major attention read
+    (#22649) and its FULL-graph compatibility guard (#23065) are absent, so a
+    geometry-only pass would overclaim support.
+    """
+    if layout_name == KVCacheLayout.LBNHC.name:
+        return None
+    if layout_name == KVCacheLayout.LBHNC.name:
+        return (
+            "the head-major KV cache layout (HND/LBHNC) is not "
+            "supported by the Ascend repair path in this release: the head-major "
+            "attention read (#22649) and its FULL-graph compatibility guard "
+            "(#23065) are not integrated; use the token-major LBNHC/NHD layout "
+            "or switch the policy to 'fail' or 'recompute'"
+        )
+    if layout_name is None:
+        return (
+            "an unresolved KV cache layout has no per-K/V repair view convention "
+            "on Ascend; only the token-major LBNHC/NHD layout is supported"
+        )
+    if layout_name == KVCacheLayout.BLHNC.name:
+        return (
+            "the KV cache layout 'BLHNC' has no per-K/V view convention on Ascend: "
+            "its storage family depends on the attention backend, so no single "
+            "view binding follows from the layout name. This is a validation "
+            "restriction, not a demonstrated repair failure; only the token-major "
+            "LBNHC/NHD layout is supported by the Ascend repair path in this "
+            "release"
+        )
+    return (
+        f"the KV cache layout '{layout_name}' has no per-K/V repair view "
+        "convention on Ascend; only the token-major LBNHC/NHD layout is "
+        "supported by the Ascend repair path in this release"
+    )
 
 
 def _repair_binding_contract() -> tuple[Any, Any, Any] | None:
@@ -604,30 +642,25 @@ class NPUModelRunner(GPUModelRunner):
     def _check_repair_kv_layout_capability(self) -> None:
         """Refuse kv_load_failure_policy='repair' on what the repair path cannot handle.
 
-        Two fail-closed checks at engine init:
-        (1) BINDING-CONTRACT VERIFICATION: on a vLLM build carrying the repair
+        Fail-closed checks at engine init for the base-release scope:
+        (1) SCOPE: only the token-major LBNHC/NHD KV cache layout is qualified
+        for the repair policy. Head-major LBHNC/HND is refused explicitly (its
+        attention read #22649 and FULL-graph guard #23065 are not integrated);
+        unknown layouts, BLHNC and unresolved layouts are refused too. Only
+        the qualified graph modes (NONE/eager and FULL) are admitted; other
+        graph modes fail closed. Missing binding contract or repair executor
+        also refuses the policy instead of silently skipping the check.
+        (2) BINDING-CONTRACT VERIFICATION: on a vLLM build carrying the repair
         view-binding contract (vllm-project/vllm#68377), this runner's own
-        repair view binding (_repair_view_binding: the per-K/V token axis of
-        the resolved layout's family and the KV cache spec's block size) is
-        validated against the fence layer's ACTUAL bound views with the same
-        executor API the repair-time fence uses -- one contract shared by the
-        init check and the runtime fence. The bound views decide: the
-        head-major (LBHNC/HND) and token-major (LBNHC/NHD) layouts are
-        admitted when their views carry the binding's block size on its token
-        axis with per-K/V strides; a layout without a per-K/V view
-        convention, or views whose shape or strides contradict the binding,
-        is refused.
-        (2) LEGACY FALLBACK: on a vLLM build whose repair executor carries no
-        binding contract, nothing proves a token-major binding here -- the
-        oldest executors even index 4D views by shape at repair time -- so
-        the explicit head-major-only refusal stays and the old shape-based
-        block-size derivation keeps the check active. A repair stack exposing
-        NEITHER API logs a loud warning: a missing helper must never look
-        like a passed check.
+        repair view binding (_repair_view_binding: dim-1 token axis of the
+        token-major family and the KV cache spec's block size) is validated
+        against the fence layer's ACTUAL bound views with the same executor
+        API the repair-time fence uses -- one contract shared by the init
+        check and the runtime fence. Views whose shape or strides contradict
+        the binding are refused.
 
         The repair executor only exists in vLLM builds carrying the repair
-        stack; on builds without it the policy never reaches repair execution
-        either, so the import guard skips the check there (with a warning).
+        stack; on builds without it the repair policy is refused at init.
         """
         kv_transfer_config = self.vllm_config.kv_transfer_config
         policy = (
@@ -635,41 +668,50 @@ class NPUModelRunner(GPUModelRunner):
         )
         if policy != "repair":
             return
+        # Base-release scope: token-major LBNHC/NHD only. Refuse head-major
+        # (LBHNC/HND) explicitly because a geometry-only check would admit a
+        # path whose attention read (#22649) and FULL-graph guard (#23065) are
+        # not integrated.
+        layout_name = _canonical_kv_cache_layout_name(self.vllm_config.cache_config)
+        layout_refusal = _repair_layout_refusal(layout_name)
+        if layout_refusal is not None:
+            raise RuntimeError(f"kv_load_failure_policy='repair': {layout_refusal}")
+        # FULL graph repair is not assumed by the release: only the two modes
+        # actually exercised by qualification (NONE/eager and FULL) are
+        # admitted for the repair policy. Any other graph mode fails closed at
+        # init rather than silently running an unverified path.
+        compilation_config = getattr(self.vllm_config, "compilation_config", None)
+        cgraph_mode = getattr(compilation_config, "cudagraph_mode", None)
+        mode_name = getattr(cgraph_mode, "name", None)
+        if isinstance(mode_name, str) and mode_name not in ("NONE", "FULL"):
+            raise RuntimeError(
+                "kv_load_failure_policy='repair': cudagraph_mode="
+                f"{mode_name} is not qualified with the Ascend repair path; "
+                "only NONE (eager) and FULL are validated in this release "
+                "(PIECEWISE, FULL_DECODE_ONLY and FULL_AND_PIECEWISE remain "
+                "outside the release claim). Use a qualified graph mode or "
+                "switch the policy to 'fail' or 'recompute'."
+            )
         binding_contract = _repair_binding_contract()
         if binding_contract is None:
-            # LEGACY: no binding contract means nothing proves a token-major
-            # binding here, so the published explicit, policy-level refusal of
-            # every layout but head-major (LBHNC/HND) stays.
-            layout_name = _canonical_kv_cache_layout_name(self.vllm_config.cache_config)
-            if layout_name != KVCacheLayout.LBHNC.name:
-                raise RuntimeError(
-                    "kv_load_failure_policy='repair': the Ascend hole-repair "
-                    "path is validated for head-major KV cache layouts "
-                    "(VLLM_KV_CACHE_LAYOUT=HND or LBHNC) only on this vLLM "
-                    "build, which carries no repair view-binding contract to "
-                    "validate the token-major (NHD/LBNHC) views; the resolved "
-                    f"layout is '{layout_name}'. Set the layout to HND or "
-                    "switch the policy to 'fail' or 'recompute'."
-                )
+            raise RuntimeError(
+                "kv_load_failure_policy='repair': this vLLM build does not "
+                "expose the repair view-binding contract (#68377); the Ascend "
+                "repair path requires the linked Core repair stack to verify "
+                "the token-major KV cache views. Use a compatible Core "
+                "revision or switch the policy to 'fail' or 'recompute'."
+            )
         try:
-            # The module exists only in vLLM builds carrying the repair
-            # stack (PR #68377); the ignore keeps mypy quiet on bases
-            # without it, and the guard keeps the check dormant there.
             from vllm.v1.worker.gpu.repair_executor import (  # type: ignore[import-not-found]
                 find_repair_fence_layer,
             )
-        except ImportError:
-            # LOUD, never silent: a repair policy without a repair stack
-            # must stay visible (F1). The explicit layout check above
-            # still applied; the geometry check cannot run.
-            logger.warning(
+        except ImportError as exc:
+            raise RuntimeError(
                 "kv_load_failure_policy='repair': this vLLM build carries "
-                "no repair executor module; the repair geometry init "
-                "check is dormant (the explicit layout check still "
-                "applies)."
-            )
-            return
-        block_size = self.vllm_config.cache_config.block_size
+                "no repair executor module; the Ascend repair path cannot "
+                "run. Use a compatible Core revision or switch the policy "
+                "to 'fail' or 'recompute'."
+            ) from exc
         layer, layer_path = find_repair_fence_layer(self.model)
         if layer is None:
             raise RuntimeError(
@@ -678,12 +720,6 @@ class NPUModelRunner(GPUModelRunner):
                 "this model; the hole-repair policy is unsupported for it. "
                 "Switch the policy to 'fail' or 'recompute'."
             )
-        if binding_contract is None:
-            # The repair stack carries the pre-binding API (pre-#68377): keep
-            # the check active through the legacy shape-based derivation --
-            # exactly the check the published gate ran.
-            self._check_repair_kv_layout_legacy(layer, block_size)
-            return
         # The binding-contract verification: this runner's binding (the
         # same one the repair-time fence receives through
         # _repair_view_binding) validated against the fence layer's
@@ -698,38 +734,10 @@ class NPUModelRunner(GPUModelRunner):
                 f"kv_load_failure_policy='repair': the KV cache geometry of "
                 f"the first decoder layer ({layer_path}) is not "
                 f"repair-fence compatible ({exc}). The Ascend repair path "
-                "supports the head-major (VLLM_KV_CACHE_LAYOUT=HND or LBHNC) "
-                "and token-major (VLLM_KV_CACHE_LAYOUT=NHD or LBNHC) layouts "
-                "with matching KV cache views; check the KV cache layout and "
-                "block size, or switch the policy to 'fail' or 'recompute'."
+                "supports the token-major (VLLM_KV_CACHE_LAYOUT=NHD or LBNHC) "
+                "layout with matching KV cache views; check the KV cache layout "
+                "and block size, or switch the policy to 'fail' or 'recompute'."
             ) from exc
-
-    @staticmethod
-    def _check_repair_kv_layout_legacy(layer, block_size: int) -> None:
-        """The pre-binding vLLM check: the shape-derived block size must match.
-
-        A repair executor carrying neither that derivation nor the binding
-        contract is a loud warning, never a silent pass.
-        """
-        try:
-            from vllm.v1.worker.gpu.repair_executor import (  # type: ignore[import-not-found]
-                _repair_block_size,
-            )
-        except ImportError:
-            logger.warning(
-                "kv_load_failure_policy='repair': the vLLM build "
-                "carries a repair executor with neither the binding "
-                "contract nor the legacy block-size derivation; the "
-                "repair geometry init check cannot run."
-            )
-            return
-        if _repair_block_size(layer) != block_size:
-            raise RuntimeError(
-                "kv_load_failure_policy='repair': the KV cache "
-                "geometry is not repair-fence compatible. Set the "
-                "KV cache layout to a [B, H, N, C] layout (e.g. "
-                "VLLM_KV_CACHE_LAYOUT=HND) or switch the policy."
-            )
 
     def _repair_view_binding(self):
         """The Ascend V2 binding contract for the repair executor.
@@ -761,22 +769,10 @@ class NPUModelRunner(GPUModelRunner):
         if spec_block_size is None:
             spec_block_size = self.vllm_config.cache_config.block_size
         layout_name = _canonical_kv_cache_layout_name(self.vllm_config.cache_config)
-        token_axis = _PER_KV_TOKEN_AXES.get(layout_name)
-        if token_axis is None:
-            supported = "the repair path supports the head-major LBHNC/HND and token-major LBNHC/NHD layouts only"
-            subject = "an unresolved KV cache layout" if layout_name is None else f"the KV cache layout '{layout_name}'"
-            detail = "; "
-            if layout_name == KVCacheLayout.BLHNC.name:
-                # A validation restriction, not a demonstrated failure (see _PER_KV_TOKEN_AXES).
-                detail = (
-                    ": its storage family depends on the attention backend (FA3 stores it head-major, "
-                    "Attention V1 token-major), so no single view binding follows from the layout "
-                    "name. This is a validation restriction, not a demonstrated repair failure; "
-                )
-            raise ValueError(
-                f"per-K/V repair view binding: {subject} has no per-K/V view convention on Ascend{detail}{supported}"
-            )
-        return per_kv_repair_binding(spec_block_size, token_axis, layout_name)
+        layout_refusal = _repair_layout_refusal(layout_name)
+        if layout_refusal is not None:
+            raise ValueError(f"per-K/V repair view binding: {layout_refusal}")
+        return per_kv_repair_binding(spec_block_size, _PER_KV_TOKEN_AXES[layout_name], layout_name)
 
     def initialize_kv_cache(
         self,

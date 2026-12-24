@@ -61,19 +61,18 @@ def _no_dangling_ascend_file_handlers():
                 logger.removeHandler(handler)
 
 
-# The supported Ascend repair configuration: the repair policy on a KV cache
-# layout of either supported family, a 128-token block, and no scheduling
-# mode that forks Scheduler.schedule(). Each request name maps to the
-# canonical layout the engine resolves it to and the dim of a per-K/V view
-# that indexes within-block tokens for that family.
+# The supported Ascend repair configuration for the base release: the repair
+# policy on the token-major KV cache family (LBNHC, alias NHD), a 128-token
+# block, and no scheduling mode that forks Scheduler.schedule(). Head-major
+# LBHNC/HND is refused at init because the head-major attention read (#22649)
+# and its FULL-graph guard (#23065) are not integrated.
 _MODEL = "facebook/opt-125m"
-_LAYOUT_ENV = "HND"
+_LAYOUT_ENV = "LBNHC"
 _REPAIRED_LAYOUTS = {
-    "HND": ("LBHNC", 2),
-    "LBHNC": ("LBHNC", 2),
     "NHD": ("LBNHC", 1),
     "LBNHC": ("LBNHC", 1),
 }
+_HEAD_MAJOR_LAYOUTS = ("HND", "LBHNC")
 _TOKEN_AXES = {canonical: axis for canonical, axis in _REPAIRED_LAYOUTS.values()}
 _BLOCK_SIZE = 128
 _NUM_BLOCKS = 6
@@ -337,6 +336,41 @@ def test_supported_repair_config_passes_real_config_parsing(monkeypatch, pin_kv_
     assert vllm_config.cache_config.block_size == _BLOCK_SIZE
 
 
+@pytest.mark.parametrize("layout", _HEAD_MAJOR_LAYOUTS)
+def test_head_major_repair_config_is_refused_at_engine_init(monkeypatch, pin_kv_layout, layout):
+    """Base release: canonical/alias head-major requests are refused at engine
+    configuration parsing, not admitted on geometry alone."""
+    with pytest.raises(ValueError, match="head-major"):
+        _parse_repair_config(pin_kv_layout, layout)
+
+
+@pytest.mark.parametrize("layout", _HEAD_MAJOR_LAYOUTS)
+def test_head_major_connector_selection_is_refused_at_worker_init(monkeypatch, pin_kv_layout, layout):
+    """A connector selecting head-major after config parsing is still refused
+    by the worker's init gate."""
+    pin_kv_layout(None)
+    with patch.object(AscendStoreConnector, "get_required_kvcache_layout", lambda vllm_config: layout):
+        vllm_config = _parse_repair_config(pin_kv_layout, None)
+    assert vllm_config.cache_config.kv_cache_layout == "LBHNC"
+    runner = _runner(vllm_config, _model_for(vllm_config, token_axis=2))
+    with pytest.raises(RuntimeError, match="head-major KV cache layout"):
+        NPUModelRunner._check_repair_kv_layout_capability(runner)
+
+
+@pytest.mark.parametrize("mode_name", ["PIECEWISE", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"])
+def test_unqualified_graph_mode_is_refused_at_worker_init(monkeypatch, pin_kv_layout, mode_name):
+    from vllm.config.compilation import CUDAGraphMode
+
+    mode = getattr(CUDAGraphMode, mode_name, None)
+    if mode is None:
+        pytest.skip(f"CUDAGraphMode.{mode_name} is absent from this Core build")
+    vllm_config = _parse_repair_config(pin_kv_layout, _LAYOUT_ENV)
+    vllm_config.compilation_config = SimpleNamespace(cudagraph_mode=mode)
+    runner = _runner(vllm_config, _model_for(vllm_config))
+    with pytest.raises(RuntimeError, match="cudagraph_mode="):
+        NPUModelRunner._check_repair_kv_layout_capability(runner)
+
+
 def test_repair_config_is_refused_for_a_forking_scheduler_mode(monkeypatch, pin_kv_layout):
     # A real additional_config: the recompute scheduler replaces
     # Scheduler.schedule() with a fork that never admits repair-only steps.
@@ -464,7 +498,7 @@ def test_init_gate_names_the_blhnc_refusal_as_a_validation_restriction_with_real
 
 # The connector-requested spellings and the layout each one resolves to: the
 # P2P Mooncake connector asks for HND (head-major), NHD is the token-major one.
-_CONNECTOR_SELECTED = [("HND", "LBHNC", 2), ("NHD", "LBNHC", 1)]
+_CONNECTOR_SELECTED = [("NHD", "LBNHC", 1)]
 
 
 @pytest.mark.parametrize("views", ["matching", "contradicting"])
