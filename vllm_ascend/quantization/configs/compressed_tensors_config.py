@@ -22,6 +22,8 @@ from typing import Any, Optional, cast
 import torch
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy, QuantizationType
+from vllm.config import get_current_vllm_config_or_none
+from vllm.config.quantization import user_activation_override
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -31,6 +33,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     is_activation_quantization_format,
     should_ignore_layer,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic, kMxfp8Dynamic
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -312,6 +315,9 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # Determine the quantization type
         quant_type = self._detect_quant_type(weight_quant, input_quant, format)
 
+        if layer_type == "moe" and quant_type in ("W4A8_MXFP", "W4A4_MXFP4"):
+            quant_type = self._resolve_mxfp4_moe_scheme(quant_type, input_quant)
+
         # Get the scheme class from registry
         scheme_cls = get_scheme_class(quant_type, layer_type)
         if scheme_cls is None:
@@ -321,6 +327,29 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             )
 
         return scheme_cls()
+
+    @staticmethod
+    def _resolve_mxfp4_moe_scheme(quant_type: str, input_quant: QuantizationArgs | None) -> str:
+        """Select the activation for weight-only MXFP4 experts before scheme construction."""
+        activation, specified = user_activation_override("moe", get_current_vllm_config_or_none())
+        if not specified:
+            return quant_type
+
+        if activation == kMxfp4Dynamic:
+            requested = "W4A4_MXFP4"
+        elif activation == kMxfp8Dynamic:
+            requested = "W4A8_MXFP"
+        else:
+            raise ValueError(
+                "Ascend packed MXFP4 MoE requires --quantization-config.moe.activation "
+                f"to be mxfp4 or mxfp8, got {activation}."
+            )
+        if input_quant is not None and requested != quant_type:
+            raise ValueError(
+                f"--quantization-config.moe.activation requests {requested}, "
+                f"which conflicts with the checkpoint's {quant_type} activation recipe."
+            )
+        return requested
 
     def _detect_quant_type(
         self,
@@ -340,9 +369,8 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         """
         # use the per-layer format if defined, otherwise, use global format
         format = format if format is not None else self.quant_format
-        # Native Kimi-K3 checkpoints contain packed MXFP4 weights without
-        # an activation recipe. Reuse the Ascend W4A8 backend, which performs
-        # dynamic MXFP8 activation quantization at runtime.
+        # Weight-only MXFP4 defaults to dynamic MXFP8. MoE can override this
+        # default before the scheme is instantiated.
         if self._is_only_weight_mxfp4_packed(weight_quant, input_quant, format):
             assert self.quant_description is not None
             self.quant_description["group_size"] = weight_quant.group_size

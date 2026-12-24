@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.config.quantization import resolve_quantization_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
@@ -175,6 +176,44 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         get_scheme_class.assert_called_once_with("W4A8_MXFP", "moe")
         self.assertIs(result, get_scheme_class.return_value.return_value)
         self.assertEqual(parsed.quant_description["group_size"], 32)
+
+    @patch("vllm_ascend.quantization.configs.compressed_tensors_config.get_current_vllm_config_or_none")
+    @patch("vllm_ascend.quantization.methods.get_scheme_class")
+    def test_packed_mxfp4_activation_selection(self, registry, current_config):
+        weight = self._make_mx_quant()
+        for activation, bits, layer_type, expected in (
+            ("mxfp4", None, "moe", "W4A4_MXFP4"),
+            ("mxfp8", None, "moe", "W4A8_MXFP"),
+            ("mxfp4", None, "linear", "W4A8_MXFP"),
+            ("mxfp4", 4, "moe", "W4A4_MXFP4"),
+            ("mxfp8", 8, "moe", "W4A8_MXFP"),
+        ):
+            with self.subTest(activation=activation, bits=bits, layer_type=layer_type):
+                current_config.return_value.model_config.quantization_config = resolve_quantization_config(
+                    "compressed-tensors", {"moe": {"activation": activation}}
+                )
+                input_quant = self._make_mx_quant(bits, True) if bits else None
+                registry.reset_mock()
+                self.config._create_scheme_for_layer_type(weight, input_quant, "mxfp4-pack-quantized", layer_type)
+                registry.assert_called_once_with(expected, layer_type)
+
+    @patch("vllm_ascend.quantization.configs.compressed_tensors_config.get_current_vllm_config_or_none")
+    def test_packed_mxfp4_rejects_invalid_moe_activation(self, current_config):
+        for activation, bits, message in (
+            (None, None, "mxfp4 or mxfp8"),
+            ("fp8_per_token", None, "mxfp4 or mxfp8"),
+            ("mxfp4", 8, "conflicts"),
+            ("mxfp8", 4, "conflicts"),
+        ):
+            with self.subTest(activation=activation, bits=bits):
+                current_config.return_value.model_config.quantization_config = resolve_quantization_config(
+                    "compressed-tensors", {"moe": {"activation": activation}}
+                )
+                input_quant = self._make_mx_quant(bits, True) if bits else None
+                with self.assertRaisesRegex(ValueError, message):
+                    self.config._create_scheme_for_layer_type(
+                        self._make_mx_quant(), input_quant, "mxfp4-pack-quantized", "moe"
+                    )
 
     def test_native_mxfp4_rejects_incompatible_formats(self):
         for quant_format in ("int-quantized", "pack-quantized", "mxfp8-quantized"):
