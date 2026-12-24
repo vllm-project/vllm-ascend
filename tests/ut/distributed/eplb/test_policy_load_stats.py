@@ -14,7 +14,7 @@ from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm_ascend.distributed.eplb import eplb_state as state_module
 from vllm_ascend.distributed.eplb import load_stats
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
-from vllm_ascend.distributed.eplb.policy import PreparedLoadShard, PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import PreparedLoadStats, RoundRobinLayers
 
 
 def _new_state():
@@ -22,6 +22,14 @@ def _new_state():
     state.model_states = {}
     state.ft_reset_epoch = state._load_stats_epoch = 0
     return state
+
+
+def _reduce(state, stats, group, *, generations=None):
+    state._ensure_aligned_eplb_groups(group)
+    elastic = getattr(getattr(state, "parallel_config", None), "enable_elastic_ep", False)
+    return state.collector.reduce(
+        stats, group, assignment=None if elastic else RoundRobinLayers, generations=generations
+    )
 
 
 def _custom_policy():
@@ -164,6 +172,7 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
     )
     all_reduce = MagicMock()
     monkeypatch.setattr(state_module, "all_reduce", all_reduce)
+    monkeypatch.setattr(load_stats, "all_reduce", all_reduce)
     model_state = _model_state(
         model=SimpleNamespace(num_logical_experts=2),
         physical_to_logical_map=torch.tensor([[1, 0, 1]]),
@@ -197,7 +206,7 @@ def test_maps_aggregated_physical_stats_to_logical():
         physical_to_logical_map=torch.tensor([[1, 0, 1]]),
     )
 
-    result = AscendEplbState._map_physical_stats_to_logical(
+    result = load_stats.LoadStatsCollector._map_physical_stats_to_logical(
         model_state,
         PreparedLoadStats(torch.tensor([[2, 3, 5]])),
     )
@@ -215,7 +224,7 @@ def test_logical_indices_follow_live_mapping_generation_slice_and_reset():
 
     def project(start, bins=1, snapshot=None):
         samples = torch.tensor([[[3, 5]]]).expand(bins, -1, -1)
-        return state._map_physical_stats_to_logical(
+        return state.collector._map_physical_stats_to_logical(
             model,
             PreparedLoadStats(samples),
             local_slot_start=start,
@@ -289,12 +298,15 @@ def test_publish_async_load_stats_is_atomic(monkeypatch):
     with pytest.raises(RuntimeError, match="consumed"):
         state.publish_async_load_stats({"model": PreparedLoadStats(stats.values + 1)})
 
-    assert model_state._ascend_prepared_plan_request.load is stats
-    assert model_state._ascend_prepared_plan_request.num_nodes == 2
-    assert model_state._ascend_prepared_plan_request.num_gpus == 4
+    state.rearrange_event._recorded.clear()
+    with pytest.raises(RuntimeError, match="active consumers"):
+        state.publish_async_load_stats({"model": PreparedLoadStats(stats.values + 1)})
+    assert model_state.eplb_stats.global_expert_load_window is stats.values
+    assert model_state.eplb_stats.num_nodes == 2
+    assert model_state.eplb_stats.num_gpus == 4
     assert model_state.rebalanced
     state.ft_reset_epoch += 1
-    assert state.wait_for_rearrangement(None) == 1
+    assert state.rearrange_epoch == 1
 
 
 def test_rank_node_ids_are_discovered_once(monkeypatch):
@@ -345,6 +357,7 @@ def test_coalesced_freshness_and_included_steps_single_allreduce(monkeypatch):
         tensor[3] += 1
 
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(load_stats, "all_reduce", fake_all_reduce)
     state = _new_state()
     state.model_states = {"model": _model_state()}
     state.expert_load_window_size = 3
@@ -382,13 +395,13 @@ def test_local_slice_mapping_matches_full_width_and_falls_back_for_non_ascend_la
     slot_start, slot_count, is_local = state_module._resolve_local_expert_slice(model_state, 4)
     assert (slot_start, slot_count, is_local) == (2, 2, True)
 
-    sliced = AscendEplbState._map_physical_stats_to_logical(
+    sliced = load_stats.LoadStatsCollector._map_physical_stats_to_logical(
         model_state,
         PreparedLoadStats(full_window[:, :, slot_start : slot_start + slot_count], np.array([1, 1])),
         local_slot_start=slot_start,
         local_slot_count=slot_count,
     )
-    full = AscendEplbState._map_physical_stats_to_logical(
+    full = load_stats.LoadStatsCollector._map_physical_stats_to_logical(
         model_state,
         PreparedLoadStats(full_window, np.array([1, 1])),
     )
@@ -416,9 +429,9 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
     expected_sends = []
     for inputs in rank_inputs.values():
         expected = torch.zeros((2, 16), dtype=torch.int32)
-        expected[0, :8] = inputs["target"].values[:, ::2].reshape(-1)
-        expected[1, :8].view(2, 2, 2)[:, 0] = inputs["target"].values[:, 1]
-        expected[0, 8:] = inputs["draft"].values.reshape(-1)
+        expected[0, 8:] = inputs["target"].values[:, ::2].reshape(-1)
+        expected[1, 8:].view(2, 2, 2)[:, 0] = inputs["target"].values[:, 1]
+        expected[0, :8] = inputs["draft"].values.reshape(-1)
         expected_sends.append(expected)
 
     outputs = {}
@@ -445,24 +458,24 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
         monkeypatch.setattr(state_module, "all_reduce", fake_consensus_all_reduce)
         state = _new_state()
         state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-        reduced = state._reduce_local_load_stats(
+        reduced = _reduce(
+            state,
             rank_inputs[rank],
             group,
-            allow_owner_shard=True,
             generations={"target": 3, "draft": 4},
         )
         assert len(cpu_consensus_calls) == 1
         outputs[rank] = reduced
 
     # Owners without layer padding read the receive buffer directly.
-    assert outputs[0]["target"].values.data_ptr() == receives[0].data_ptr()
-    assert outputs[0]["draft"].values.data_ptr() == receives[0][8:].data_ptr()
+    assert outputs[0]["target"].values.data_ptr() == receives[0][8:].data_ptr()
+    assert outputs[0]["draft"].values.data_ptr() == receives[0].data_ptr()
     assert outputs[1]["target"].values.is_contiguous()
     full_target = rank_inputs[0]["target"].values + rank_inputs[1]["target"].values
     full_draft = rank_inputs[0]["draft"].values + rank_inputs[1]["draft"].values
 
-    assert isinstance(outputs[0]["target"], PreparedLoadShard)
-    assert isinstance(outputs[1]["target"], PreparedLoadShard)
+    assert isinstance(outputs[0]["target"], PreparedLoadStats)
+    assert isinstance(outputs[1]["target"], PreparedLoadStats)
     np.testing.assert_array_equal(outputs[0]["target"].layer_indices, [0, 2])
     np.testing.assert_array_equal(outputs[1]["target"].layer_indices, [1])
     torch.testing.assert_close(outputs[0]["target"].values, full_target[:, [0, 2], :])
@@ -479,6 +492,7 @@ def test_reduce_local_load_stats_reduce_scatter_multi_model_and_padding(monkeypa
 def test_owner_layout_tracks_rank_and_shapes_without_caching_statistics(monkeypatch):
     state = _new_state()
     monkeypatch.setattr(state_module, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(load_stats, "all_reduce", lambda *args, **kwargs: None)
 
     def reduce_local(recv, send, *, op, group):
         recv.copy_(send.view(group.size(), -1)[group.rank()])
@@ -491,19 +505,17 @@ def test_owner_layout_tracks_rank_and_shapes_without_caching_statistics(monkeypa
         group = SimpleNamespace(cpu_group=device, device_group=device)
         values = torch.arange(bins * layers * 3, dtype=torch.int32).reshape(bins, layers, 3) + step
         stats = PreparedLoadStats(values, np.full(bins, step + 1))
-        result = state._reduce_local_load_stats(
-            {"model": stats}, group, allow_owner_shard=True, generations={"model": step}
-        )
+        result = _reduce(state, {"model": stats}, group, generations={"model": step})
         owned = result["model"]
         assert scatter.called == (layers > 1)
         scatter.reset_mock()
-        assert (state._owner_layout is previous) == (step == 1)
+        assert (state.collector.layout is previous) == (step == 1)
         assert owned.sample_counts is stats.sample_counts
         assert owned.generation == step
         assert not owned.layer_indices.flags.writeable
         np.testing.assert_array_equal(owned.layer_indices, np.arange(rank, layers, 2))
         torch.testing.assert_close(owned.values, values[:, rank::2])
-        previous = state._owner_layout
+        previous = state.collector.layout
 
 
 def test_owner_workspace_reuses_only_after_all_models_ack_and_clears_padding(monkeypatch):
@@ -514,6 +526,7 @@ def test_owner_workspace_reuses_only_after_all_models_ack_and_clears_padding(mon
     device = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
     group = SimpleNamespace(cpu_group=device, device_group=device)
     monkeypatch.setattr(state_module, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(load_stats, "all_reduce", lambda *args, **kwargs: None)
 
     def reduce_local(recv, send, *, op, group):
         chunks = send.view(2, -1)
@@ -524,7 +537,7 @@ def test_owner_workspace_reuses_only_after_all_models_ack_and_clears_padding(mon
 
     def collect(value, dtype=torch.int32):
         values = torch.full((bins, 5, 3), value, dtype=dtype)
-        result = state._reduce_local_load_stats({"target": PreparedLoadStats(values)}, group, allow_owner_shard=True)
+        result = _reduce(state, {"target": PreparedLoadStats(values)}, group)
         owned = result["target"].values
         torch.testing.assert_close(owned, values[:, ::2])
         return owned
@@ -533,30 +546,31 @@ def test_owner_workspace_reuses_only_after_all_models_ack_and_clears_padding(mon
     bins = 4
     with torch.inference_mode():
         first = collect(1)
-    workspace = state._owner_workspace
+    workspace = state.collector.workspace
     assert not workspace.send.is_inference() and not workspace.recv.is_inference()
     assert first.data_ptr() == workspace.recv.data_ptr()
-    draft.rebalanced = True
+    state.collector.publish(state.model_states)
+    state_module._retire_load(model)
     assert collect(2).data_ptr() != first.data_ptr()
     assert first.eq(1).all()
-    draft.rebalanced = False
+    state_module._retire_load(draft)
     assert collect(3).data_ptr() == first.data_ptr()
     bins = 2
     assert collect(4).data_ptr() == first.data_ptr()
     bins = 4
     assert collect(5).data_ptr() == first.data_ptr()
-    assert state._owner_workspace is workspace
+    assert state.collector.workspace is workspace
     bins = 7
     assert collect(6).data_ptr() != first.data_ptr()
     assert collect(7, torch.int64).dtype == torch.int64
-    previous = state._owner_workspace
+    previous = state.collector.workspace
     group.device_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
     collect(8, torch.int64)
-    assert state._owner_workspace is not previous
+    assert state.collector.workspace is not previous
     state.ft_reset_epoch += 1
     state._discard_samples_from_old_mapping()
-    assert state._owner_workspace is None
-    assert state._owner_layout is None
+    assert state.collector.workspace is None
+    assert state.collector.layout is None
 
 
 def test_reduce_local_load_stats_uses_unaligned_chunk_when_alignment_exceeds_budget(monkeypatch):
@@ -581,11 +595,12 @@ def test_reduce_local_load_stats_uses_unaligned_chunk_when_alignment_exceeds_bud
 
     cpu_grp = group.cpu_group
     monkeypatch.setattr(state_module, "all_reduce", fake_consensus_all_reduce)
+    monkeypatch.setattr(load_stats, "all_reduce", fake_consensus_all_reduce)
     state = _new_state()
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-    reduced = state._reduce_local_load_stats({"model": local}, group, allow_owner_shard=True)
+    reduced = _reduce(state, {"model": local}, group)
     assert len(cpu_consensus_calls) == 1
-    assert isinstance(reduced["model"], PreparedLoadShard)
+    assert isinstance(reduced["model"], PreparedLoadStats)
     np.testing.assert_array_equal(reduced["model"].layer_indices, [1])
     torch.testing.assert_close(reduced["model"].values, torch.tensor([[[9, 12]]], dtype=torch.int32))
 
@@ -606,6 +621,7 @@ def test_reduce_local_load_stats_falls_back_on_high_padding_or_elastic_ep(monkey
             tensor.mul_(2)
 
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(load_stats, "all_reduce", fake_all_reduce)
     dev_grp = SimpleNamespace(rank=lambda: 0, size=lambda: 16)
     cpu_grp = SimpleNamespace(rank=lambda: 0, size=lambda: 16)
     group = SimpleNamespace(device_group=dev_grp, cpu_group=cpu_grp)
@@ -616,11 +632,11 @@ def test_reduce_local_load_stats_falls_back_on_high_padding_or_elastic_ep(monkey
     # The logical counts exclude a sentinel column and can have a gap between bins.
     source = torch.ones((2, 1, 4 + int(sentinel)), dtype=torch.int32)[..., :4]
     stats = {"model": PreparedLoadStats(source, np.array([1, 1]))}
-    reduced = state._reduce_local_load_stats(stats, group, allow_owner_shard=True, generations={"model": 5})
+    reduced = _reduce(state, stats, group, generations={"model": 5})
     assert all_reduce_groups == [cpu_grp, dev_grp]
     assert source.eq(1).all()
     owned = reduced["model"]
-    assert isinstance(owned, PreparedLoadShard)
+    assert isinstance(owned, PreparedLoadStats)
     assert owned.values.is_contiguous()
     assert owned.generation == 5
     np.testing.assert_array_equal(owned.layer_indices, [0])
@@ -635,25 +651,27 @@ def test_reduce_local_load_stats_falls_back_on_high_padding_or_elastic_ep(monkey
         all_reduce_groups.append(group)
 
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce_non_owner)
+    monkeypatch.setattr(load_stats, "all_reduce", fake_all_reduce_non_owner)
     state_non_owner = _new_state()
     state_non_owner.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-    reduced_non_owner = state_non_owner._reduce_local_load_stats(
+    reduced_non_owner = _reduce(
+        state_non_owner,
         stats,
         SimpleNamespace(device_group=dev_grp_non_owner, cpu_group=cpu_grp_non_owner),
-        allow_owner_shard=True,
     )
     assert all_reduce_groups == [cpu_grp_non_owner, dev_grp_non_owner]
     empty_owned = reduced_non_owner["model"]
-    assert isinstance(empty_owned, PreparedLoadShard)
+    assert isinstance(empty_owned, PreparedLoadStats)
     assert empty_owned.values.is_contiguous()
     assert empty_owned.values.shape == (2, 0, 4)
     np.testing.assert_array_equal(empty_owned.layer_indices, [])
 
     all_reduce_groups.clear()
     monkeypatch.setattr(state_module, "all_reduce", lambda tensor, *, group: all_reduce_groups.append(group))
+    monkeypatch.setattr(load_stats, "all_reduce", lambda tensor, *, group: all_reduce_groups.append(group))
     state.parallel_config.enable_elastic_ep = True
     stats_big = {"model": PreparedLoadStats(torch.ones((2, 32, 4), dtype=torch.int32), np.array([1, 1]))}
-    reduced_elastic = state._reduce_local_load_stats(stats_big, group, allow_owner_shard=True)
+    reduced_elastic = _reduce(state, stats_big, group)
     assert all_reduce_groups == [dev_grp]
     assert isinstance(reduced_elastic["model"], PreparedLoadStats)
 
@@ -688,11 +706,12 @@ def test_misaligned_cpu_and_device_groups_fail_fast_across_all_ranks(monkeypatch
             tensor[mismatch] = 2
 
     monkeypatch.setattr(state_module, "all_reduce", vote)
+    monkeypatch.setattr(load_stats, "all_reduce", vote)
     message = "cpu_group and device_group must share identical rank ordering"
     with pytest.raises(RuntimeError, match=message):
         state.rearrange()
     with pytest.raises(RuntimeError, match=message):
-        state._reduce_local_load_stats(stats, group, allow_owner_shard=True)
+        _reduce(state, stats, group)
     with pytest.raises(RuntimeError, match=message):
         state.publish_async_load_stats(stats)
     assert votes == [cpu]
@@ -703,7 +722,7 @@ def test_misaligned_cpu_and_device_groups_fail_fast_across_all_ranks(monkeypatch
     group.cpu_group = SimpleNamespace(rank=lambda: rank, size=lambda: 4)
     scatter = MagicMock(side_effect=lambda recv, *args, **kwargs: recv.zero_())
     monkeypatch.setattr(load_stats, "reduce_scatter_tensor", scatter)
-    state._reduce_local_load_stats(stats, group, allow_owner_shard=True)
+    _reduce(state, stats, group)
     scatter.assert_called_once()
     assert votes == [cpu, group.cpu_group]
 
@@ -729,21 +748,22 @@ def test_reduce_local_load_stats_all_reduce_fallback_shards_owned_layers_on_fore
                 tensor.mul_(3)
 
         monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+        monkeypatch.setattr(load_stats, "all_reduce", fake_all_reduce)
         state = _new_state()
         state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-        reduced = state._reduce_local_load_stats(
+        reduced = _reduce(
+            state,
             {
                 "target": PreparedLoadStats(target_rank1.clone(), np.array([1, 2])),
                 "draft": PreparedLoadStats(draft_rank1.clone(), np.array([1, 2])),
             },
             group,
-            allow_owner_shard=True,
             generations={"target": 9, "draft": 10},
         )
         t_out = reduced["target"]
         d_out = reduced["draft"]
-        assert isinstance(t_out, PreparedLoadShard)
-        assert isinstance(d_out, PreparedLoadShard)
+        assert isinstance(t_out, PreparedLoadStats)
+        assert isinstance(d_out, PreparedLoadStats)
         assert t_out.generation == 9 and d_out.generation == 10
         assert t_out.values.is_contiguous() and d_out.values.is_contiguous()
         np.testing.assert_array_equal(t_out.layer_indices, expected_target_layers)
@@ -786,6 +806,7 @@ def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monk
 
     group_coord = group
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(load_stats, "all_reduce", fake_all_reduce)
     monkeypatch.setattr(load_stats, "reduce_scatter_tensor", fake_rs)
 
     layers = []
@@ -823,7 +844,7 @@ def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monk
     state.device = torch.device("cpu")
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
     state.policy = SimpleNamespace(
-        supports_owned_layer_load_stats=True,
+        layer_assignment=RoundRobinLayers,
         prepare_local_load_stats=lambda samples: PreparedLoadStats(samples, np.ones(samples.shape[0], dtype=np.int64)),
     )
     state.model_states = {"model": model_state}
@@ -843,10 +864,9 @@ def test_rearrange_runs_foreground_reduce_scatter_and_publishes_owned_stats(monk
     assert len(rs_calls) == 1
     assert model_state.rebalanced is True
     assert state._has_fresh_recorded_load is False
-    assert model_state.eplb_stats is None
-    assert isinstance(model_state._ascend_prepared_plan_request, state_module.AscendPreparedPlanRequest)
-    owned = model_state._ascend_prepared_plan_request.load
-    assert isinstance(owned, PreparedLoadShard)
+    assert isinstance(model_state.eplb_stats, state_module.AscendEplbStats)
+    owned = model_state.eplb_stats.prepared()
+    assert isinstance(owned, PreparedLoadStats)
     assert owned.generation == 7
     np.testing.assert_array_equal(owned.layer_indices, [1])
     torch.testing.assert_close(owned.values, torch.tensor([[[10, 16]], [[48, 54]]], dtype=torch.int32))
@@ -872,6 +892,7 @@ def test_rearrange_falls_back_to_all_reduce_under_elastic_ep(monkeypatch):
 
     group_coord = group
     monkeypatch.setattr(state_module, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(load_stats, "all_reduce", fake_all_reduce)
 
     layers = [SimpleNamespace(eplb_state=AscendEplbLayerState()) for _ in range(2)]
     for layer in layers:
@@ -895,7 +916,7 @@ def test_rearrange_falls_back_to_all_reduce_under_elastic_ep(monkeypatch):
     state.device = torch.device("cpu")
     state.parallel_config = SimpleNamespace(enable_elastic_ep=True)
     state.policy = SimpleNamespace(
-        supports_owned_layer_load_stats=True,
+        layer_assignment=RoundRobinLayers,
         prepare_local_load_stats=lambda samples: PreparedLoadStats(samples, np.ones(samples.shape[0], dtype=np.int64)),
     )
     state.model_states = {"model": model_state}
@@ -911,7 +932,7 @@ def test_rearrange_falls_back_to_all_reduce_under_elastic_ep(monkeypatch):
     state.rearrange()
 
     assert len(dev_all_reduce_calls) == 1
-    assert isinstance(model_state._ascend_prepared_plan_request.load, PreparedLoadStats)
+    assert isinstance(model_state.eplb_stats.prepared(), PreparedLoadStats)
     assert model_state.rebalanced is True
 
 

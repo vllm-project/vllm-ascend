@@ -295,6 +295,9 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
 
+    def wait_for_completion(self, stream, metadata) -> None:
+        stream.synchronize()
+
     def _acquire_staging_buffer(
         self,
         tensor: torch.Tensor,
@@ -810,6 +813,11 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         # HIXL owns its streams; restore the engine's initialization context.
         self._require_session()._set_hixl_context()
         self._stream = stream
+
+    def wait_for_completion(self, stream, metadata) -> None:
+        # execute() confirmed the remote READs. Only local moves remain on this stream.
+        if (metadata.is_received_locally & ~metadata.is_unchanged).any():
+            self.wait_for_local_copies(stream)
 
     def wait_for_local_copies(self, stream: torch.Stream | None) -> None:
         """Fence local copies before publishing this layer to the foreground."""
