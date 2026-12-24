@@ -227,20 +227,32 @@ presets:
       pd_connector: mooncake_ascend
       kv_offload: ascend_store_memcache
       features: {tool_calling: true, reasoning: true, spec_decoding: true}
+    args:
+      - --limit-mm-per-prompt
+      - '{"image":1,"video":0}'
+      - --api-server-count
+      - '1'
     router_port: 18085
     pd_launch:
       hosts: [p, d]
-      proxy: {host: d}
+      proxy: {host: d, bind: $HOST_D}
+      stages:
+        - {start: [p0, p1, p2, p3, d0, d1, d2, d3, d4, d5, d6, d7], wait: http_ready}
+        - {start: [proxy]}
       setup_url: https://github.com/vllm-project/vllm-ascend/pull/28216
       memcache_storage: dram
       memcache_client_only: true
       model_path: /models/Hy4.1-Flash
       container:
         ipc: host
-        note: Use an image with memcache_hybrid, MemFabric and device URMA support on both hosts.
+        note: >-
+          Use a HY4.1 runtime with memcache_hybrid, MemFabric and device URMA
+          on both hosts. Include the vision encoder and processor in both checkpoints.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
         volumes:
+          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - ${MODEL_PATH}:/models/Hy4.1-Flash:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
         passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR, IFACE_NAME]
@@ -256,8 +268,8 @@ presets:
             ock.mmc.meta_service.metrics_url = http://${HOST_P}:50383
             ock.mmc.log_level = info
             ock.mmc.log_output_target = screen
-            ock.mmc.evict_threshold_high = 40
-            ock.mmc.evict_threshold_low = 25
+            ock.mmc.evict_threshold_high = 90
+            ock.mmc.evict_threshold_low = 80
         - id: provider
           label: mmc-provider.conf
           roles: [prefill]
@@ -268,7 +280,7 @@ presets:
             ock.mmc.local_service.config_store_url = tcp://${HOST_P}:50382
             ock.mmc.log_level = info
             ock.mmc.log_output_target = screen
-            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.protocol = device_urma
             ock.mmc.local_service.world_size = 64
             ock.mmc.local_service.max.dram.size = 512GB
             ock.mmc.local_service.hbm.size = 0GB
@@ -284,7 +296,7 @@ presets:
             ock.mmc.local_service.config_store_url = tcp://${HOST_P}:50382
             ock.mmc.log_level = info
             ock.mmc.log_output_target = screen
-            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.protocol = device_urma
             ock.mmc.local_service.world_size = 64
             ock.mmc.local_service.max.dram.size = 512GB
             ock.mmc.local_service.hbm.size = 0GB
@@ -342,15 +354,12 @@ presets:
         parallelism: dep
         tp: 1
         dp: 4
-        rank_arg: start_rank
+        rank_arg: rank
         processes:
-          - id: p0
-            host: p
-            devices: [0, 1, 2, 3]
-            dp_start: 0
-            local_dp: 4
-            http_port: 19100
-            http_ports: [19100, 19101, 19102, 19103]
+          - {id: p0, host: p, devices: [0], dp_start: 0, local_dp: 1, http_port: 19100, env: {HCCL_IF_BASE_PORT: '48600'}}
+          - {id: p1, host: p, devices: [1], dp_start: 1, local_dp: 1, http_port: 19101, env: {HCCL_IF_BASE_PORT: '48700'}}
+          - {id: p2, host: p, devices: [2], dp_start: 2, local_dp: 1, http_port: 19102, env: {HCCL_IF_BASE_PORT: '48800'}}
+          - {id: p3, host: p, devices: [3], dp_start: 3, local_dp: 1, http_port: 19103, env: {HCCL_IF_BASE_PORT: '48900'}}
         args:
           - --host
           - $HOST_IP
@@ -402,15 +411,16 @@ presets:
         parallelism: dep
         tp: 1
         dp: 8
-        rank_arg: start_rank
+        rank_arg: rank
         processes:
-          - id: d0
-            host: d
-            devices: [0, 1, 2, 3, 4, 5, 6, 7]
-            dp_start: 0
-            local_dp: 8
-            http_port: 19200
-            http_ports: [19200, 19201, 19202, 19203, 19204, 19205, 19206, 19207]
+          - {id: d0, host: d, devices: [0], dp_start: 0, local_dp: 1, http_port: 19200, env: {HCCL_IF_BASE_PORT: '47600'}}
+          - {id: d1, host: d, devices: [1], dp_start: 1, local_dp: 1, http_port: 19201, env: {HCCL_IF_BASE_PORT: '47700'}}
+          - {id: d2, host: d, devices: [2], dp_start: 2, local_dp: 1, http_port: 19202, env: {HCCL_IF_BASE_PORT: '47800'}}
+          - {id: d3, host: d, devices: [3], dp_start: 3, local_dp: 1, http_port: 19203, env: {HCCL_IF_BASE_PORT: '47900'}}
+          - {id: d4, host: d, devices: [4], dp_start: 4, local_dp: 1, http_port: 19204, env: {HCCL_IF_BASE_PORT: '48000'}}
+          - {id: d5, host: d, devices: [5], dp_start: 5, local_dp: 1, http_port: 19205, env: {HCCL_IF_BASE_PORT: '48100'}}
+          - {id: d6, host: d, devices: [6], dp_start: 6, local_dp: 1, http_port: 19206, env: {HCCL_IF_BASE_PORT: '48200'}}
+          - {id: d7, host: d, devices: [7], dp_start: 7, local_dp: 1, http_port: 19207, env: {HCCL_IF_BASE_PORT: '48300'}}
         args:
           - --host
           - $HOST_IP
@@ -423,8 +433,9 @@ presets:
           --compilation-config:
             mode: 0
             cudagraph_mode: FULL_DECODE_ONLY
-            decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128]
-            max_decode_cudagraph_capture_tokens: 512
+            decode_cudagraph_capture_request_sizes:
+              [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128]
+            max_decode_cudagraph_capture_tokens: 768
           --additional-config:
             enable_mlapo: false
             enable_fused_mc2: 0
@@ -463,8 +474,9 @@ presets:
     runbook: >-
       Set IFACE_NAME to the local data interface. Use the W4A4 checkpoint on P
       and W4A8 on D. Reserve 32 GiB of DRAM on P in addition to Engram memory.
-      Start MetaService and the provider before the workers. Check Prefill logs
-      for puts and hits on repeated prompts. Decode reads KV directly from P.
+      Start MetaService and the provider before the workers. Use the Guide's
+      MindIE Motor command in place of the generated proxy on host D.
+      Each request accepts text and up to one image. Video is disabled.
 
 hardware_notes:
   ascend_950dt:
@@ -494,7 +506,12 @@ guide_sections:
     configuration files. Set `HOST_P` and `HOST_D` to the two data
     network addresses. Set `MODEL_PATH` to the local W4A4 checkpoint on P
     and W4A8 checkpoint on D. Use an absolute `MEMCACHE_CONFIG_DIR` on each
-    host. Allow ports 50381–50383 and 42000–43000 between the hosts.
+    host. Both checkpoints must include the vision encoder and processor.
+    Allow HTTP ports 19100–19103 on P and 19200–19207 and 18085 on D.
+    Open MemCache ports 50381–50383, MemFabric ports 42000–43000 and KV
+    ports 32000–32003 on P and 32100–32107 on D. Use device URMA for the
+    provider and both clients. The high and low eviction thresholds are 90%
+    and 80%, respectively.
 
     Start MetaService and the 32 GiB provider on P before launching either
     worker group. Both groups use zero-capacity clients. Check the capacity
@@ -506,7 +523,51 @@ guide_sections:
 
     Prefill looks up and stores blocks layer by layer. Decode receives KV
     through MooncakeConnectorV2 over MemFabric device URMA. It neither
-    looks up nor writes back blocks. Use the proxy generated by this preset.
+    looks up nor writes back blocks. To verify reuse, send a new prefix spanning
+    several KV blocks to one Prefill rank. After the write completes, repeat
+    it on a different rank with a cold local cache. Check that the second
+    rank's `vllm:external_prefix_cache_hits_total` and the metadata service's
+    successful GET count both increase.
+
+    ### Start MindIE Motor on the Decode host
+
+    Launch all four Prefill and eight Decode processes. Each generated command
+    exposes one NPU and sets a rank-specific HCCL base port. Check the Decode
+    startup log for the 768-token graph capture limit (128 requests with up
+    to six verification rows each).
+
+    Use this command in place of the generated Ascend proxy. Both listen on
+    port 18085. Install the MindIE Motor coordinator on D and set `HOST_P`
+    and `HOST_D` in that terminal. Wait for all twelve workers to return HTTP
+    200 from `/health` before starting the coordinator.
+
+    ```bash
+    set -euo pipefail
+    for port in {19100..19103}; do
+        curl -fsS "http://${HOST_P}:$port/health" >/dev/null
+    done
+    for port in {19200..19207}; do
+        curl -fsS "http://${HOST_D}:$port/health" >/dev/null
+    done
+    cat > coord-ports.json <<'JSON'
+    {
+      "api_config": {
+        "coordinator_api_mgmt_port": 18081,
+        "coordinator_obs_port": 18082
+      },
+      "inference_workers_config": {
+        "worker_metaserver_base_port": 18090
+      }
+    }
+    JSON
+    python3 -m coord --config "$PWD/coord-ports.json" --startup-timeout 1500 \
+      --host "${HOST_D}" --port 18085 \
+      --prefill "${HOST_P}:19100,19101,19102,19103" \
+      --decode "${HOST_D}:19200,19201,19202,19203,19204,19205,19206,19207"
+    ```
+
+    From another terminal, check that `http://<HOST_D>:18085/v1/models`
+    advertises `hy4.1-flash`.
 
     ## Direct P4D8 without a pool on Ascend 950DT
 
@@ -515,8 +576,8 @@ guide_sections:
     Both roles use TP1, PCP1, PP1, expert parallelism, external data-parallel
     load balancing, FP8 attention and indexer KV caches, KV Offload disabled,
     and a context limit of 1,048,576 tokens including generated output.
-    These presets serve text only. Check cache capacity on both roles before
-    sending requests at this limit. Decode uses five DFly speculative tokens.
+    The direct and colocated presets serve text only. Check cache capacity
+    on both roles before sending requests at this limit. Decode uses five DFly speculative tokens.
 
     ### Prerequisites
 
