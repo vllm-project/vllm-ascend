@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 
 helpers = runpy.run_path(str(Path(__file__).parents[3] / "vllm_ascend/models/qwen_gdn_recoverssm.py"))
 
@@ -161,36 +162,30 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
         ("kv_consumer", "Qwen4MoeForConditionalGeneration", "qwen4_moe_text"),
     ],
 )
-def test_qwen4_memcache_pd_requires_prefill_only_pooling(role, architecture, model_type):
-    from vllm.config import KVTransferConfig
-
+def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type):
     config = make_config()
     config.cache_config.enable_prefix_caching = True
     config.model_config.hf_config = NS(architectures=[architecture])
     config.model_config.hf_text_config.model_type = model_type
+    if role == "kv_producer":
+        store = {"backend": "MemCache", "enable_lookup": False}
+    else:
+        store = {"backend": "memcache", "use_layerwise": True, "enable_lookup": True, "save_decode_cache": True}
     children = [
         {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
-        {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": {"backend": "memcache"}},
+        {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": store},
     ]
-    transfer = KVTransferConfig(
+    config.kv_transfer_config = KVTransferConfig(
         kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": children}
     )
-    config.kv_transfer_config = transfer
     validate = helpers["validate_qwen_gdn_recoverssm"]
     validate(config)
 
-    store = transfer.kv_connector_extra_config["connectors"][1]
-    config.cache_config.enable_prefix_caching = False
+    options = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"]
     if role == "kv_producer":
-        with pytest.raises(ValueError, match="prefix caching"):
-            validate(config)
-        config.cache_config.enable_prefix_caching = True
-        store["kv_connector_extra_config"]["use_layerwise"] = True
-        validate(config)
-        store["kv_connector_extra_config"]["backend"] = "mooncake"
+        options["backend"] = "mooncake"
     else:
-        validate(config)  # Decode contributes storage without local or external prefix lookup.
-        store["kv_connector_extra_config"]["save_decode_cache"] = True
+        options["store_tp_size"] = 1
     with pytest.raises(ValueError, match="MemCache"):
         validate(config)
 
