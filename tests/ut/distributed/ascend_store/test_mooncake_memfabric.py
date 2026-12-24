@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call
 
 import pytest
@@ -116,3 +117,29 @@ def test_unconfirmed_transfer_stops_without_releasing_buffers(sdk, monkeypatch, 
     with pytest.raises(SystemExit):
         getattr(backend, operation)(["a"], [[PAGE + 8]], [[32]], memory_location=MemoryLocation.HOST)
     sdk.unregister_buffer.assert_not_called()
+
+
+def test_memfabric_decode_private_plan_restores_pull_default():
+    from vllm_ascend.hisparse.host_pool import plan_shared_host_pool, share_host_pool_for_planning
+
+    children = [
+        {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+        },
+    ]
+    transfer = SimpleNamespace(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": children})
+    with plan_shared_host_pool(transfer):
+        assert share_host_pool_for_planning.get()
+        children.append(
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {"backend": "mooncake_memfabric", "save_decode_cache": True},
+            }
+        )
+        with plan_shared_host_pool(transfer):
+            assert not share_host_pool_for_planning.get()
+        assert share_host_pool_for_planning.get()

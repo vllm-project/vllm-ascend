@@ -170,6 +170,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     shared_pool_enabled = False
+    _hisparse_role = "kv_both"
 
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
@@ -213,8 +214,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
-            if self.use_layerwise or self.kv_role != "kv_both":
-                incompatibilities.append("requires whole-block transfers with kv_role=kv_both")
+            if self.use_layerwise or self.kv_role != self._hisparse_role:
+                incompatibilities.append(f"requires whole-block transfers with kv_role={self._hisparse_role}")
             if not extra_config.get("load_async", False):
                 # HiSparse publishes imported Host Source pages on receive completion.
                 incompatibilities.append("requires load_async=true")
@@ -726,3 +727,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_push_work(self) -> bool:
         return bool(self.connector_scheduler and self.connector_scheduler.has_pending_push_work())
+
+
+class _HiSparseDecodeStoreConnector(AscendStoreConnector):
+    """Selected only by the validated HiSparse + MemFabric Pull + Store composition."""
+
+    _hisparse_role = "kv_consumer"

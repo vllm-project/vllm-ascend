@@ -311,6 +311,98 @@ def test_hisparse_store_requires_single_node(role, configured_nodes, actual_node
     assert count_nodes.call_count == int(role == KVConnectorRole.WORKER)
 
 
+def _decode_store_config(*, with_hisparse=True):
+    config = _hisparse_store_multi_config(with_hisparse=with_hisparse)
+    parallel = config.parallel_config
+    parallel.pipeline_parallel_size = parallel.prefill_context_parallel_size = parallel.decode_context_parallel_size = 1
+    transfer = config.kv_transfer_config
+    transfer.kv_role = "kv_consumer"
+    children = transfer.kv_connector_extra_config["connectors"]
+    children.insert(
+        -1, {"kv_connector": "MooncakeConnectorV2", "kv_connector_extra_config": {"transfer_backend": "memfabric"}}
+    )
+    for child in children:
+        child["kv_role"] = "kv_consumer"
+    children[-1]["kv_connector_extra_config"] = {
+        "backend": "mooncake_memfabric",
+        "save_decode_cache": True,
+        "load_async": True,
+    }
+    return config
+
+
+@pytest.mark.parametrize("with_hisparse", [False, True])
+def test_decode_store_class_is_scoped_to_hisparse_pull(with_hisparse):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+        AscendStoreConnector,
+        _HiSparseDecodeStoreConnector,
+    )
+
+    config = _decode_store_config(with_hisparse=with_hisparse)
+    specs = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    resolved = [(object, config) for _ in specs[:-1]] + [(AscendStoreConnector, config)]
+    with (
+        patch.object(MooncakeSFACompatibleConnector, "_uses_sparse_offload"),
+        patch.object(MultiConnector, "_get_connector_classes_and_configs", return_value=resolved),
+    ):
+        selected = AscendMultiConnector._get_connector_classes_and_configs(config)
+    assert selected[-1][0] is (_HiSparseDecodeStoreConnector if with_hisparse else AscendStoreConnector)
+
+
+@pytest.mark.parametrize(
+    ("child", "option", "value"),
+    [
+        (1, "use_layerwise", True),
+        (1, "local_decode_benchmark", True),
+        (2, "enable_lookup", True),
+        (2, "use_layerwise", True),
+        (2, "save_decode_cache", False),
+        (2, "store_tp_size", 2),
+    ],
+)
+def test_decode_writeback_rejects_incompatible_options(child, option, value):
+    config = _decode_store_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[child]["kv_connector_extra_config"][option] = value
+    with pytest.raises(ValueError, match="HiSparse Decode writeback"):
+        AscendMultiConnector._get_connector_classes_and_configs(config)
+
+
+def test_decode_writeback_requires_private_host_pages():
+    config = _decode_store_config()
+    with pytest.raises(ValueError, match="private Host"):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, SimpleNamespace(hisparse_shared_host_pool=True))
+
+
+def test_decode_writeback_requires_connector_order():
+    config = _decode_store_config()
+    config.kv_transfer_config.kv_connector_extra_config["connectors"].reverse()
+    with pytest.raises(ValueError, match="in order"):
+        AscendMultiConnector._get_connector_classes_and_configs(config)
+
+
+@pytest.mark.parametrize("failure", [None, "pull", "store"])
+def test_decode_writeback_shutdown(failure):
+    closed = []
+
+    def close(name):
+        closed.append(name)
+        if name == failure:
+            raise RuntimeError(name)
+
+    def initialize(self, **kwargs):
+        self._connectors = [
+            SimpleNamespace(shutdown=lambda name=name: close(name)) for name in ("source", "pull", "store")
+        ]
+
+    with patch.object(MultiConnector, "__init__", initialize):
+        connector = AscendMultiConnector(_decode_store_config(), KVConnectorRole.SCHEDULER, None)
+    with pytest.raises(RuntimeError, match=failure) if failure else nullcontext():
+        connector.shutdown()
+    assert closed == (["pull", "store"] if failure else ["pull", "store", "source"])
+
+
 @pytest.mark.parametrize("with_hisparse", [True, False], ids=["single-node-colocated", "ordinary-pd-store"])
 def test_hisparse_store_validation_preserves_supported_topologies(with_hisparse):
     config = _hisparse_store_multi_config(with_hisparse=with_hisparse, nnodes=1 if with_hisparse else 2)

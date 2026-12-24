@@ -20,6 +20,7 @@
 import copy
 import gc
 import logging
+import math
 import subprocess
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -58,11 +59,13 @@ from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
+from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block, unify_hybrid_kv_cache_specs
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MambaSpec,
 )
@@ -84,10 +87,7 @@ from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mx
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
-from vllm_ascend.core.kv_cache_compat import (
-    KVCacheGroupSpec,
-    get_group_layer_layouts,
-)
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
@@ -154,8 +154,8 @@ _NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
 # Both supported versions resolve grouping through the platform's builder.
 def get_kv_cache_groups(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[KVCacheGroupSpec]:
+    kv_cache_spec: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     builder = get_kv_cache_config_builder(vllm_config)
@@ -896,12 +896,30 @@ class NPUWorker(GPUWorker):
         buffers to fit.
         """
         if self.vllm_config.attention_config.hisparse_config is not None:
-            # The combined worker allocates one shared slab with alignment
-            # headroom after Core plans the number of blocks.
             transfer = self.vllm_config.kv_transfer_config
-            if transfer is not None and transfer.has_connector("AscendStoreConnector"):
-                return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
-            return available_memory
+            if transfer is None or not transfer.has_connector("AscendStoreConnector"):
+                return available_memory
+
+            from vllm_ascend.hisparse.host_pool import uses_hisparse_memfabric_store
+
+            # Reserve the existing slab's leading gap before Core chooses the block count.
+            budget = max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
+            if not uses_hisparse_memfabric_store(transfer):
+                return budget
+
+            # MemFabric also registers the end of the slab. Keep both the scheduler
+            # and workers on Core's single block count, including during auto-fit.
+            groups = get_kv_cache_groups(self.vllm_config, self.get_kv_cache_layer_configs())
+            block_bytes = _pool_bytes_per_block(self.vllm_config, groups)
+            aligned_bytes = math.lcm(block_bytes, DEVICE_BUFFER_ALIGNMENT)
+            override = self.vllm_config.cache_config.num_gpu_blocks_override
+            if override is not None:
+                multiple = aligned_bytes // block_bytes
+                if override <= 0 or override % multiple != 0:
+                    raise ValueError(
+                        f"HiSparse MemFabric Store requires a positive multiple of {multiple} device blocks"
+                    )
+            return budget - budget % aligned_bytes
         configs = self.get_kv_cache_layer_configs()
         if not configs:
             return available_memory
