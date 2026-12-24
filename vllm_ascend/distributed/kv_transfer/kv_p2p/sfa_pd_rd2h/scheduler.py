@@ -19,6 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.logger import logger
@@ -53,6 +54,25 @@ if TYPE_CHECKING:
 
 METASERVER_MAX_RETRIES = 3
 METASERVER_RETRY_DELAY_SECONDS = 1.0
+
+
+def _build_metaserver_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+        connect=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT,
+    )
+
+
+def _validate_metaserver_url(url: Any) -> str:
+    if not isinstance(url, str):
+        raise ValueError("Metaserver URL is missing or is not a string")
+    try:
+        parsed_url = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise ValueError("Metaserver requires an absolute HTTP(S) URL") from exc
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.host:
+        raise ValueError("Metaserver requires an absolute HTTP(S) URL")
+    return url
 
 
 class _SendReqInfo:
@@ -632,9 +652,10 @@ class SFAPDRD2HScheduler:
         return CopySfaTopkSlotAllocator(copy_sfa_pool_capacity(max_num_seqs))
 
     def _access_metaserver(self, url: str, message: dict[str, Any]):
+        _validate_metaserver_url(url)
         with httpx.Client(
             limits=httpx.Limits(max_connections=100000),
-            timeout=None,
+            timeout=_build_metaserver_timeout(),
         ) as client:
             retry = 0
             while retry < METASERVER_MAX_RETRIES:
@@ -708,6 +729,13 @@ class SFAPDRD2HScheduler:
                 return
         error = future.exception()
         if error is not None:
+            if isinstance(error, ValueError):
+                logger.error(
+                    "Invalid metaserver URL for request %s; not retrying: %s",
+                    request_id,
+                    error,
+                )
+                return
             logger.error(
                 "Access metaserver failed for request %s; retrying in %.1f seconds: %s",
                 request_id,

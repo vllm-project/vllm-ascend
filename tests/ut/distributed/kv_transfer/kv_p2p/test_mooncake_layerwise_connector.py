@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import torch
 import zmq
 
@@ -66,6 +67,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector imp
     SendReqInfo,
     SendTask,
     UniformTypeKVCacheSpecs,
+    _build_metaserver_timeout,
     ensure_zmq_recv,
     ensure_zmq_send,
     group_concurrent_contiguous,
@@ -969,6 +971,35 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
 
         _, kwargs = self.scheduler.executor.submit.call_args
         self.assertEqual(kwargs["message"]["remote_block_ids"], ([4],))
+
+    def test_metaserver_client_uses_bounded_timeout(self):
+        expected_timeout = _build_metaserver_timeout()
+        timeout = self.scheduler.metaserver_client.timeout
+        self.assertIsInstance(timeout, httpx.Timeout)
+        self.assertIsNotNone(timeout.connect)
+        self.assertIsNotNone(timeout.read)
+        self.assertIsNotNone(timeout.write)
+        self.assertIsNotNone(timeout.pool)
+        self.assertEqual(timeout, expected_timeout)
+
+    def test_access_metaserver_rejects_invalid_url_without_post(self):
+        self.scheduler.metaserver_client = MagicMock()
+        for bad_url in (None, "", "file:///etc/passwd", "ftp://example.com/hook", "/relative/path", "http://[::1"):
+            with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+                self.scheduler._access_metaserver(bad_url, {"request_id": "req-0"})
+        self.scheduler.metaserver_client.post.assert_not_called()
+
+    def test_access_metaserver_logs_http_error_as_warning(self):
+        response = MagicMock(is_error=True, status_code=503)
+        self.scheduler.metaserver_client = MagicMock()
+        self.scheduler.metaserver_client.post.return_value = response
+
+        self.scheduler._access_metaserver("http://metaserver/v1/metaserver", {"request_id": "req-1"})
+
+        self.scheduler.metaserver_client.post.assert_called_once_with(
+            "http://metaserver/v1/metaserver",
+            json={"request_id": "req-1"},
+        )
 
 
 class _MockBlocks:

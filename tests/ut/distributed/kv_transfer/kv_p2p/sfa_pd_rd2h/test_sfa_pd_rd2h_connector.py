@@ -1087,7 +1087,25 @@ def test_metaserver_treats_legacy_http_error_as_delivered():
         "http://metaserver",
         json={"request_id": "req-0"},
     )
-    assert client_cls.call_args.kwargs["timeout"] is None
+    timeout = client_cls.call_args.kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.connect is not None
+    assert timeout.read is not None
+    assert timeout.write is not None
+    assert timeout.pool is not None
+
+
+@pytest.mark.parametrize(
+    "bad_url", [None, "", "file:///etc/passwd", "ftp://example.com/hook", "/relative/path", "http://[::1"]
+)
+def test_metaserver_rejects_invalid_url(bad_url):
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    with (
+        patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.httpx.Client") as client_cls,
+        pytest.raises(ValueError),
+    ):
+        scheduler._access_metaserver(bad_url, {"request_id": "req-0"})
+    client_cls.assert_not_called()
 
 
 def test_metaserver_retries_transport_errors():
@@ -1131,6 +1149,29 @@ def test_metaserver_callback_retries_without_changing_request_state():
     assert "req-0" not in scheduler._metaserver_futures
     assert scheduler._metaserver_retry_timers["req-0"] is retry_timer
     retry_timer.start.assert_called_once_with()
+
+
+def test_metaserver_callback_does_not_retry_invalid_url():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._shutdown_event = threading.Event()
+    scheduler._metaserver_retry_timers = {}
+    scheduler._cancelled_metaserver_requests = set()
+    failed_future: Future[None] = Future()
+    scheduler._metaserver_futures = {"req-0": failed_future}
+    failed_future.set_exception(ValueError("Metaserver requires an absolute HTTP(S) URL"))
+
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.threading.Timer") as timer_cls:
+        scheduler._on_metaserver_done(
+            failed_future,
+            request_id="req-0",
+            url="http://[::1",
+            message={"request_id": "req-0"},
+        )
+
+    assert "req-0" not in scheduler._metaserver_futures
+    assert "req-0" not in scheduler._metaserver_retry_timers
+    timer_cls.assert_not_called()
 
 
 def test_metaserver_callback_clears_completed_future():

@@ -24,6 +24,7 @@ import torch
 import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -88,6 +89,26 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 # isort: on
+
+
+def _build_metaserver_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+        connect=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT,
+    )
+
+
+def _validate_metaserver_url(url: Any) -> str:
+    if not isinstance(url, str):
+        raise ValueError("Metaserver URL is missing or is not a string")
+    try:
+        parsed_url = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise ValueError("Metaserver requires an absolute HTTP(S) URL") from exc
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.host:
+        raise ValueError("Metaserver requires an absolute HTTP(S) URL")
+    return url
+
 
 DONE_SENDING_MSG = b"done_sending_msg"
 FAILED_SENDING_MSG = b"failed_sending_msg"
@@ -909,12 +930,16 @@ class MooncakeLayerwiseConnectorScheduler:
         self.cert_path = (ssl_certfile, ssl_keyfile, ssl_keyfile_password)
         self.ssl_enable = tls_config.get("ssl_enable", False)
         self.ca_path = ssl_ca_certs
+        timeout = _build_metaserver_timeout()
         if self.ssl_enable:
             self.metaserver_client = httpx.Client(
-                limits=httpx.Limits(max_connections=100000), timeout=None, cert=self.cert_path, verify=self.ca_path
+                limits=httpx.Limits(max_connections=100000),
+                timeout=timeout,
+                cert=self.cert_path,
+                verify=self.ca_path,
             )
         else:
-            self.metaserver_client = httpx.Client(limits=httpx.Limits(max_connections=100000), timeout=None)
+            self.metaserver_client = httpx.Client(limits=httpx.Limits(max_connections=100000), timeout=timeout)
 
     @staticmethod
     def _iter_kv_cache_specs(kv_cache_config: KVCacheConfig):
@@ -1170,12 +1195,19 @@ class MooncakeLayerwiseConnectorScheduler:
         return meta
 
     def _access_metaserver(self, url, message):
+        _validate_metaserver_url(url)
         success = False
         retry = 0
         while retry < 3 and success is False:
             retry += 1
             try:
-                self.metaserver_client.post(url, json=message)
+                response = self.metaserver_client.post(url, json=message)
+                if getattr(response, "is_error", False):
+                    logger.warning(
+                        "Metaserver returned HTTP %s for request %s; treating it as delivered for compatibility",
+                        response.status_code,
+                        message.get("request_id"),
+                    )
                 success = True
             except Exception as e:
                 logger.error("Failed to connect to metaserver. url=%s, retry=%d. ", url, retry)
