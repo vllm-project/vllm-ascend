@@ -107,7 +107,7 @@ from vllm_ascend.ops.triton.spec_decode.xpress_latent_pass import xpress_latent_
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
-from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
+from vllm_ascend.worker.v2.sample.gumbel import apply_temperature, sample_dice_draft
 from vllm_ascend.worker.v2.sample.logprob import (
     compute_token_logprobs,
     compute_topk_scores,
@@ -151,6 +151,14 @@ def _xpress_kernel_overrides() -> dict[str, Callable[..., Any]]:
 
 TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     **_xpress_kernel_overrides(),
+    # The DSpark and DFlash proposer imports need per-token noise even with a
+    # full vocabulary. Ordinary Ascend sampling uses a hierarchical draw.
+    # TODO: Remove when upstream DICE dispatches per-token draws separately.
+    **(
+        {"vllm.v1.worker.gpu.spec_decode.dice.sample_dice_draft": sample_dice_draft}
+        if find_spec("vllm.v1.worker.gpu.spec_decode.dice") is not None
+        else {}
+    ),
     # ---- vllm.v1.worker.gpu.sample.* host wrappers ------------------------
     # gumbel_sample is defined in gumbel.py; the eagle / spec-decode base /
     # dspark speculators and the sampler only from-import it. The identity

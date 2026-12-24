@@ -167,3 +167,34 @@ def test_dspark_probabilistic_spec_decoding(
     golden = [0.74, 0.48, 0.36, 0.27, 0.17, 0.10, 0.04]
     match = all(abs(a - b) < 0.2 for a, b in zip(acceptance_per_pos, golden))
     assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"
+
+
+@pytest.mark.parametrize(
+    ("method", "draft_model"),
+    [("dspark", DSPARK_MODELS[0]), ("dflash", "z-lab/Qwen3-8B-DFlash-b16")],
+)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_qwen3_dice_sampling(method, draft_model):
+    pytest.importorskip("vllm.v1.worker.gpu.spec_decode.dice")
+    prompts = ["The capital of France is", "The first three prime numbers are"]
+    config = {
+        "method": method,
+        "model": draft_model,
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "dice",
+        "draft_temperature_scale": 0.5,
+    }
+    with VllmRunner(
+        DSPARK_MAIN_MODEL[0],
+        max_model_len=1024,
+        disable_log_stats=False,
+        enable_prefix_caching=False,
+        async_scheduling=True,
+        speculative_config=config,
+    ) as runner:
+        params = SamplingParams(temperature=0.8, top_k=20, max_tokens=32, ignore_eos=True, seed=42)
+        outputs = runner.model.generate(prompts, params)
+        metrics = runner.model.get_metrics()
+    assert len(outputs) == len(prompts)
+    assert all(len(output.outputs[0].token_ids) == 32 for output in outputs)
+    assert calculate_acceptance_per_pos(metrics, 7, Counter, Vector)[0] > 0

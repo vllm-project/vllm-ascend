@@ -28,6 +28,57 @@ def inputs():
     )
 
 
+def test_dice_ragged_prefixes():
+    # Full match, second-token mismatch, placeholder, bonus only.
+    target = torch.tensor([7, 8, 9, 10, 11, 1, 2, 3, 4, 5, 6, 7, 42])
+    draft = torch.tensor([-1, 7, 8, 9, 10, -1, 1, 0, 3, -1, -1, 6, -1])
+    cu = torch.tensor([0, 5, 9, 12, 13], dtype=torch.int32)
+    tokens, counts = utils._match_dice_prefix(target, draft, cu, 4)
+    assert counts.dtype == torch.int32
+    assert counts.tolist() == [5, 2, 1, 1]
+    assert tokens.tolist() == [
+        [7, 8, 9, 10, 11],
+        [1, 2, -1, -1, -1],
+        [5, -1, -1, -1, -1],
+        [42, -1, -1, -1, -1],
+    ]
+
+
+def test_dice_uses_processed_target_once(monkeypatch, inputs):
+    draw = MagicMock(return_value=torch.tensor([2, 1]))
+    monkeypatch.setattr(utils, "gumbel_sample", draw)
+    inputs["draft_sampled"][1] = 2
+    tokens, counts = utils.rejection_sample(
+        **inputs, use_dice=True, draft_temperature=torch.tensor([0.5]), use_entropy_verify=False
+    )
+    draw.assert_called_once_with(
+        inputs["target_logits"],
+        inputs["expanded_idx_mapping"],
+        inputs["temperature"],
+        inputs["seed"],
+        inputs["pos"],
+        apply_temperature=False,
+        is_drafting=False,
+    )
+    assert tokens.tolist() == [[2, 1]]
+    assert counts.tolist() == [2]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_entropy_verify": True},
+        {"use_block_verification": True},
+        {"synthetic_conditional_rates": torch.ones(1)},
+        {"draft_logits_cache": torch.zeros(1, 1, 3)},
+    ],
+)
+def test_dice_rejects_incompatible_verification(inputs, overrides):
+    options = {**inputs, "use_entropy_verify": False, **overrides}
+    with pytest.raises(ValueError, match="DICE"):
+        utils.rejection_sample(**options, use_dice=True)
+
+
 @pytest.fixture
 def launches(monkeypatch):
     """Exercise host dispatch on CPU; numerical kernels have separate NPU tests."""

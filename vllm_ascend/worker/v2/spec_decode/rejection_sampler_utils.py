@@ -43,6 +43,7 @@ from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
 )
 from vllm_ascend.ops.triton.spec_decode.resample import resample
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.sample.gumbel import gumbel_sample
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -327,6 +328,32 @@ def _probabilistic_rejection_kernel(
     tl.store(draft_rejected_logsumexp_ptr + req_idx, draft_lse)
 
 
+def _match_dice_prefix(
+    target: torch.Tensor,
+    draft: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_speculative_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Emit the matching prefix and the first target correction or bonus token."""
+    width = num_speculative_steps + 1
+    starts = cu_num_logits[:-1]
+    lengths = (cu_num_logits[1:] - starts).to(torch.int32)
+    if target.numel() == 0:
+        return target.new_full((starts.numel(), width), -1), lengths
+
+    # Keep the ragged lookup on device. Capping the count at the row length
+    # excludes padding and prevents a match from spilling into the next request.
+    columns = torch.arange(width, device=target.device, dtype=torch.int32)
+    rows = (starts[:, None] + columns).clamp_max(target.numel() - 1).long().flatten()
+    tokens = target.index_select(0, rows).view(-1, width)
+    if num_speculative_steps:
+        proposals = draft.index_select(0, rows).view(-1, width)
+        # Row i predicts the token in input row i+1. Count the mismatch itself.
+        stops = torch.where(tokens[:, :-1] != proposals[:, 1:], columns[1:], width)
+        lengths = torch.minimum(lengths, stops.amin(dim=1))
+    return torch.where(columns < lengths[:, None], tokens, -1), lengths
+
+
 def rejection_sample(
     # [num_logits, V]
     target_logits: torch.Tensor,
@@ -370,6 +397,7 @@ def rejection_sample(
     # resampler keeps its full residual scan, which preserves the same result.
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    use_dice: bool = False,
     # NPU-only entropy-verify knobs (#19460), kept in the tail so a
     # keyword-only ``[grid]`` relaunch would still bind every upstream
     # argument to its positional slot; plain calls bind by name and do
@@ -421,6 +449,23 @@ def rejection_sample(
         use_entropy_verify = config.enable_entropy_verify
         posterior_threshold = config.posterior_threshold
         posterior_alpha = config.posterior_alpha
+    if use_dice:
+        if draft_logits is not None or synthetic_conditional_rates is not None or use_block_verification:
+            raise ValueError("DICE requires standard verification without cached draft logits or synthetic rates.")
+        if use_entropy_verify:
+            raise ValueError("DICE is incompatible with entropy verification.")
+        # The target has already applied temperature, penalties and sampling filters.
+        target = gumbel_sample(
+            target_logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=False,
+            is_drafting=False,
+        )
+        return _match_dice_prefix(target, draft_sampled, cu_num_logits, num_speculative_steps)
+
     use_entropy_verify = use_entropy_verify and synthetic_conditional_rates is None
     if use_entropy_verify and (not (0 < posterior_threshold <= 1) or not (posterior_alpha >= 0)):
         raise ValueError("posterior_threshold must be in (0, 1] and posterior_alpha must be >= 0.")

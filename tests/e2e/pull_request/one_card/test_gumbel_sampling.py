@@ -15,7 +15,8 @@ from vllm.triton_utils.dispatcher import KernelOverride
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
-from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
+from vllm_ascend.worker.v2.sample.gumbel import apply_temperature, sample_dice_draft
+from vllm_ascend.worker.v2.sample.gumbel import gumbel_sample as per_token_gumbel
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 DEVICE = "npu"
@@ -61,6 +62,59 @@ def _ref_apply_temperature(
             continue
         out[tok] = out[tok] / temp
     return out
+
+
+@pytest.mark.parametrize("reduced", [False, True])
+def test_dice_shares_target_noise_across_vocabulary_blocks(reduced):
+    torch.manual_seed(7)
+    rows, vocab = 32, 4099
+    ids = torch.randperm(vocab)[:1027].to(DEVICE) if reduced else None
+    width = ids.numel() if ids is not None else vocab
+    logits = torch.randn(rows, width, device=DEVICE)
+    bias = torch.randn_like(logits) if reduced else None
+    mapping = torch.randperm(rows, dtype=torch.int32).to(DEVICE)
+    temperatures = torch.tensor([0.0, 0.5, 1.0, 1.5], device=DEVICE).repeat(rows // 4)
+    seeds = torch.arange(rows, device=DEVICE, dtype=torch.int64)
+    positions = torch.arange(rows, device=DEVICE, dtype=torch.int32) + 19
+    draft = sample_dice_draft(
+        logits, mapping, temperatures, seeds, positions, use_fp64=False, noise_token_ids=ids, bias=bias
+    )
+    scores = logits if bias is None else logits + bias
+    if ids is not None:
+        dense = logits.new_full((rows, vocab), -torch.inf)
+        dense[:, ids] = scores
+        scores = dense
+        draft = ids[draft]
+    expected = per_token_gumbel(scores, mapping, temperatures, seeds, positions, True, False)
+    torch.testing.assert_close(draft, expected, atol=0, rtol=0)
+
+
+def test_dice_verifies_processed_logits_and_ragged_chains():
+    torch.manual_seed(11)
+    cu = torch.tensor([0, 5, 9, 12, 13], dtype=torch.int32, device=DEVICE)
+    requests = torch.tensor([2, 0, 3, 1], device=DEVICE)
+    mapping = torch.tensor([2] * 5 + [0] * 4 + [3] * 3 + [1], device=DEVICE)
+    local = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2, 3, 0, 1, 2, 0], device=DEVICE)
+    pos = local + 13
+    temp = torch.tensor([0.5, 0.0, 1.0, 1.5], device=DEVICE)
+    seeds = torch.tensor([17, 42, 37, 94], device=DEVICE)
+    logits = torch.randn(13, 2051, device=DEVICE)
+    logits[:, 300:1500] = -torch.inf
+    expected = per_token_gumbel(logits, mapping, temp, seeds, pos, False, False)
+    draft_temp = temp * 0.5
+    scale = torch.where(draft_temp == 0, 1.0, draft_temp)
+    proposal = sample_dice_draft(logits * scale[mapping, None], mapping, draft_temp, seeds, pos, use_fp64=False)
+    torch.testing.assert_close(proposal, expected, atol=0, rtol=0)
+    draft = proposal.roll(1)
+    draft[7] = (expected[6] + 1) % logits.shape[1]
+    draft[10] = -1
+    tokens, counts = rejection_sample(
+        logits, None, draft, cu, pos, requests, mapping, local, temp, seeds, 4, use_dice=True, use_entropy_verify=False
+    )
+    assert counts.cpu().tolist() == [5, 2, 1, 1]
+    for row, (start, count) in enumerate([(0, 5), (5, 2), (9, 1), (12, 1)]):
+        torch.testing.assert_close(tokens[row, :count], expected[start : start + count], atol=0, rtol=0)
+        assert (tokens[row, count:] == -1).all()
 
 
 class TestGumbelSampling:

@@ -104,6 +104,7 @@ def _gumbel_sample_kernel(
     seeds_ptr,
     pos_ptr,
     temp_ptr,
+    noise_token_ids_ptr,
     vocab_size,
     num_blocks,
     BLOCK_SIZE: tl.constexpr,
@@ -160,7 +161,11 @@ def _gumbel_sample_kernel(
 
             # NOTE(Ronald1995): r is tl.float64 in vllm, change it to tl.float32,
             # because triton-ascend's compiler does not support float64.
-            r = tl.rand(gumbel_seed, block).to(tl.float32)
+            # DICE shares draws by target token ID. Argmax still returns a local column.
+            keys = block
+            if noise_token_ids_ptr is not None:
+                keys = tl.load(noise_token_ids_ptr + block, mask=mask, other=0).to(tl.int32)
+            r = tl.rand(gumbel_seed, keys).to(tl.float32)
             gumbel_noise = -tl.log(-tl.log(r + 1e-20) + 1e-20)
 
             # Apply gumbel noise.
@@ -186,6 +191,7 @@ def _gumbel_sample(
     use_fp64: bool = False,
     *,
     is_drafting: bool = False,
+    noise_token_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if use_fp64:
         raise NotImplementedError("FP64 Gumbel sampling is not supported on NPU.")
@@ -194,6 +200,14 @@ def _gumbel_sample(
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
     num_tokens, vocab_size = logits.shape
+    if noise_token_ids is not None:
+        if logits_cache is not None:
+            raise ValueError("Mapped Gumbel draws cannot write a draft logits cache.")
+        if noise_token_ids.shape != (vocab_size,) or noise_token_ids.device != logits.device:
+            raise ValueError("Expected one target token ID per logit column on the logits device.")
+        if noise_token_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Target token IDs must be int32 or int64.")
+        noise_token_ids = noise_token_ids.contiguous()
     if logits_cache is not None:
         assert logits_cache.size(-1) >= vocab_size, (
             f"draft logits cache vocab dim ({logits_cache.size(-1)}) is narrower "
@@ -229,6 +243,7 @@ def _gumbel_sample(
         seed,
         pos,
         temperature,
+        noise_token_ids,
         vocab_size,
         num_blocks,
         BLOCK_SIZE=BLOCK_SIZE,
@@ -256,6 +271,7 @@ def _gumbel_sample_main(
     logits_cache: torch.Tensor | None = None,
     logits_cache_col: torch.Tensor | None = None,
     use_fp64: bool = False,
+    noise_token_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _gumbel_sample(
         logits,
@@ -268,7 +284,36 @@ def _gumbel_sample_main(
         logits_cache_col,
         use_fp64,
         is_drafting=is_drafting,
+        noise_token_ids=noise_token_ids,
     )
 
 
 gumbel_sample = _gumbel_sample_main
+
+
+def sample_dice_draft(
+    logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    draft_temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    source_positions: torch.Tensor,
+    *,
+    use_fp64: bool,
+    noise_token_ids: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Use the unsalted target stream for both full and reduced draft vocabularies."""
+    if bias is not None:
+        # Match DSpark's logits-dtype rounding before applying draft temperature.
+        logits = (logits.float() + bias.float()).to(logits.dtype)
+    return gumbel_sample(
+        logits,
+        idx_mapping,
+        draft_temperature,
+        seeds,
+        source_positions,
+        apply_temperature=True,
+        is_drafting=False,
+        use_fp64=use_fp64,
+        noise_token_ids=noise_token_ids,
+    )
