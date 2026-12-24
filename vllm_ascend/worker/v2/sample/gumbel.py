@@ -207,7 +207,7 @@ def _gumbel_sample(
             raise ValueError("Expected one target token ID per logit column on the logits device.")
         if noise_token_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("Target token IDs must be int32 or int64.")
-        noise_token_ids = noise_token_ids.contiguous()
+        noise_token_ids = noise_token_ids.to(torch.int32).contiguous()
     if logits_cache is not None:
         assert logits_cache.size(-1) >= vocab_size, (
             f"draft logits cache vocab dim ({logits_cache.size(-1)}) is narrower "
