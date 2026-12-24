@@ -1,0 +1,6 @@
+pr: 28274
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Pool PD retaining soft pins until expiry when a queued
+      background receive was cancelled before its KV transfer started.
