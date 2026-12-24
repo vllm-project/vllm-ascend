@@ -4,21 +4,21 @@
 """NPUModelRunner._check_repair_kv_layout_capability gates the repair policy.
 
 Under kv_load_failure_policy='repair' the gate runs fail-closed checks at
-engine init. On a vLLM build carrying the repair view-binding contract the
-bound views decide: this runner's own _repair_view_binding (the per-K/V token
-axis of the resolved layout's family, and the block size) is validated against
-the fence layer's actual views through the SAME executor API the repair-time
-fence uses. That admits the head-major (LBHNC/HND) and token-major (LBNHC/NHD)
-layouts alike, and refuses a layout without a per-K/V convention or views that
-contradict the binding. Where no binding contract exists (a vLLM build whose
-repair executor predates it, or that carries none at all) the explicit
-head-major-only refusal stays. A repair stack exposing NEITHER API is a LOUD
-warning, never a silent pass -- a missing helper must never turn into
-successful admission.
+engine init. The base-release scope admits only the token-major (LBNHC/NHD)
+family and only the qualified graph modes NONE (eager) and FULL; head-major
+(LBHNC/HND) is refused before geometry because the head-major attention read
+(#22649) and its FULL-graph guard (#23065) are not integrated. On a vLLM build
+carrying the repair view-binding contract the bound views decide: this
+runner's own _repair_view_binding (dim-1 per-K/V token axis, and the block
+size) is validated against the fence layer's actual views through the SAME
+executor API the repair-time fence uses. A layout without a per-K/V
+convention or views that contradict the binding is refused. Where no binding
+contract or repair executor exists, the repair policy fails closed (no
+silent legacy fallback, no dormant pass).
 
 The layout is read from the CacheConfig and compared by its canonical name, so
-the legacy NHD/HND aliases behave exactly like LBNHC/LBHNC; only a config whose
-layout is not resolved yet falls back to VLLM_KV_CACHE_LAYOUT.
+the legacy NHD alias behaves like LBNHC; only a config whose layout is not
+resolved yet falls back to VLLM_KV_CACHE_LAYOUT.
 
 The gate locates the layer through the repair executor's
 find_repair_fence_layer (imported from vllm.v1.worker.gpu.repair_executor
