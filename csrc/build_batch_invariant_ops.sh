@@ -73,8 +73,8 @@ fi
 rm -f "${BATCH_INVARIANT_RUN_FILE}"
 
 # download and install whl package
-BATCH_INVARIANT_WHL_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/vllm-ascend/batch_invariant-torch_ops_extension-2.0.0.zip"
-BATCH_INVARIANT_WHL_FILE="batch_invariant-torch_ops_extension-2.0.0.zip"
+BATCH_INVARIANT_WHL_URL="https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/ops-batchinvariant/beta/20261224/batch_invariant-torch_ops_extension-1.0.0.zip"
+BATCH_INVARIANT_WHL_FILE="${BATCH_INVARIANT_WHL_URL##*/}"
 
 log "Downloading batch_invariant whl package..."
 if curl --max-time 5 -sS -k -O "${BATCH_INVARIANT_WHL_URL}" >/dev/null 2>&1 && [[ -f "${BATCH_INVARIANT_WHL_FILE}" ]]; then
