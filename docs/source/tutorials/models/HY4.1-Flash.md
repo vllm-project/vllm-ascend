@@ -58,58 +58,62 @@ For PD disaggregation, use HIXL 9.1.0 or later so that UB endpoints are discover
 
 ### 4.1 Docker Image Installation
 
-Choose a Hy4.1-Flash runtime image for your container environment. Check the [vLLM Ascend image tags](https://quay.io/repository/ascend/vllm-ascend?tab=tags) for availability.
+The following container configuration applies to 950DT products.
 
-| Image Variant | Image |
-| --- | --- |
-| Ubuntu | Validated tag pending |
-| openEuler | Validated tag pending |
+=== "950DT products"
 
-On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
+    Choose a Hy4.1-Flash runtime image for your container environment. Check the [vLLM Ascend image tags](https://quay.io/repository/ascend/vllm-ascend?tab=tags) for availability.
 
-```bash
-export IMAGE="<HY41_RUNTIME_IMAGE>"  # Replace with the validated image when published.
-export ROLE=prefill  # Use decode on host D.
-export CONTAINER_NAME="hy41_${ROLE}"
-export MODEL_DIR="<HY41_FLASH_PATH>"
-export MODEL_MOUNT="/models/Hy4.1-Flash"
-export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
-mkdir -p "$WORK_DIR"
+    | Image Variant | Image |
+    | --- | --- |
+    | Ubuntu | Validated tag pending |
+    | openEuler | Validated tag pending |
 
-docker run \
-    -it \
-    --name "$CONTAINER_NAME" \
-    --network host \
-    --ipc host \
-    --shm-size=100g \
-    --device /dev/davinci_manager \
-    --device /dev/hisi_hdc \
-    --device /dev/ummu \
-    --device /dev/uburma \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
-    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
-    -v /usr/local/sbin:/usr/local/sbin:ro \
-    -v /etc/hccn.conf:/etc/hccn.conf:ro \
-    -v /usr/local/dcmi:/usr/local/dcmi:ro \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-    -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-    -v /etc/hixlep:/etc/hixlep:ro \
-    -v "$MODEL_DIR":"$MODEL_MOUNT":ro \
-    -v "$WORK_DIR":/workspace \
-    -w /workspace \
-    "$IMAGE" \
-    bash
-```
+    On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
 
-Run the serving commands in Section 5 inside the container. For the remaining environment requirements, refer to [Installation](../../getting_started/installation.md).
+    ```bash
+    export IMAGE="<HY41_RUNTIME_IMAGE>"  # Replace with the validated image when published.
+    export ROLE=prefill  # Use decode on host D.
+    export CONTAINER_NAME="hy41_${ROLE}"
+    export MODEL_DIR="<HY41_FLASH_PATH>"
+    export MODEL_MOUNT="/models/Hy4.1-Flash"
+    export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
+    mkdir -p "$WORK_DIR"
+
+    docker run \
+        -it \
+        --name "$CONTAINER_NAME" \
+        --network host \
+        --ipc host \
+        --shm-size=100g \
+        --device /dev/davinci_manager \
+        --device /dev/hisi_hdc \
+        --device /dev/ummu \
+        --device /dev/uburma \
+        --device /dev/davinci0 \
+        --device /dev/davinci1 \
+        --device /dev/davinci2 \
+        --device /dev/davinci3 \
+        --device /dev/davinci4 \
+        --device /dev/davinci5 \
+        --device /dev/davinci6 \
+        --device /dev/davinci7 \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+        -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
+        -v /usr/local/sbin:/usr/local/sbin:ro \
+        -v /etc/hccn.conf:/etc/hccn.conf:ro \
+        -v /usr/local/dcmi:/usr/local/dcmi:ro \
+        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+        -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+        -v /etc/hixlep:/etc/hixlep:ro \
+        -v "$MODEL_DIR":"$MODEL_MOUNT":ro \
+        -v "$WORK_DIR":/workspace \
+        -w /workspace \
+        "$IMAGE" \
+        bash
+    ```
+
+    Run the serving commands in Section 5 inside the container. For the remaining environment requirements, refer to [Installation](../../getting_started/installation.md).
 
 ## 5 Online Service Deployment
 
