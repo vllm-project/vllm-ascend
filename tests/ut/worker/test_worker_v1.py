@@ -1446,17 +1446,17 @@ class TestNPUWorker(TestBase):
                 "4.0 GiB before graph capture, 4.25 GiB including NPU graph memory", mock_info.call_args.args[0]
             )
 
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
+    @patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False)
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized")
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
-    def test_initialize_from_config_with_sleep_mode(self, mock_allocator_class, mock_ensure_kv_transfer):
+    def test_initialize_from_config_with_sleep_mode(
+        self, mock_allocator_class, mock_ensure_kv_transfer, _mock_has_kv_transfer
+    ):
         """Test initialize_from_config method - with sleep mode enabled"""
         from vllm_ascend.worker.worker import NPUWorker
 
         # Create worker mock
-        with (
-            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
-            patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
-        ):
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
             worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
@@ -1465,6 +1465,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.model_config = MagicMock()
             worker.vllm_config.model_config.enable_sleep_mode = True
             worker.vllm_config.kv_transfer_config = None
+            worker.vllm_config.cache_config.enable_extensible_kv_cache = False
 
             # Setup allocator mock
             mock_allocator = MagicMock()
@@ -1476,6 +1477,8 @@ class TestNPUWorker(TestBase):
             # Create mock kv_cache_config
             mock_kv_cache_config = MagicMock()
             mock_kv_cache_config.needs_kv_cache_zeroing = False
+            mock_kv_cache_config.kv_cache_layout = None
+            mock_kv_cache_config.num_blocks = 16
 
             # Test initialize_from_config
             worker.cache_config = worker.vllm_config.cache_config
@@ -1492,6 +1495,7 @@ class TestNPUWorker(TestBase):
             kv_cache_context.__exit__.assert_not_called()
             runtime_context.__enter__.assert_called_once_with()
             runtime_context.__exit__.assert_called_once()
+            mock_ensure_kv_transfer.assert_called_once_with(worker.vllm_config, mock_kv_cache_config)
             worker.model_runner.initialize_kv_cache.assert_called_once_with(
                 mock_kv_cache_config,
                 kv_cache_allocation_context=kv_cache_context,
@@ -1538,16 +1542,14 @@ class TestNPUWorker(TestBase):
         mock_synchronize.assert_called_once()
         mock_destroy.assert_called_once()
 
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
-    def test_initialize_from_config_without_sleep_mode(self, mock_ensure_kv_transfer):
+    @patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False)
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized")
+    def test_initialize_from_config_without_sleep_mode(self, mock_ensure_kv_transfer, _mock_has_kv_transfer):
         """Test initialize_from_config method - without sleep mode enabled"""
         from vllm_ascend.worker.worker import NPUWorker
 
         # Create worker mock
-        with (
-            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
-            patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
-        ):
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
             worker._kvpp_cache_allocation_plan = None
             worker.model_runner = MagicMock()
@@ -1557,19 +1559,30 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.model_config.enable_sleep_mode = False
             worker.vllm_config.kv_transfer_config = None
 
-            worker.cache_config = SimpleNamespace(hash_block_size=512, cache_hit_alignment_tokens=1024)
+            worker.cache_config = SimpleNamespace(
+                hash_block_size=512,
+                cache_hit_alignment_tokens=1024,
+                enable_extensible_kv_cache=False,
+                num_gpu_blocks=None,
+            )
             worker.vllm_config.cache_config = worker.cache_config
             kv_cache_config = SimpleNamespace(
-                needs_kv_cache_zeroing=False, hash_block_size=128, cache_hit_alignment_tokens=256
+                num_blocks=64,
+                kv_cache_layout=None,
+                needs_kv_cache_zeroing=False,
+                hash_block_size=128,
+                cache_hit_alignment_tokens=256,
             )
 
             def check_resolved_metadata(*args, **kwargs):
+                self.assertEqual(worker.cache_config.num_gpu_blocks, 64)
                 self.assertEqual(worker.cache_config.hash_block_size, 128)
                 self.assertEqual(worker.cache_config.cache_hit_alignment_tokens, 256)
 
             initialize = worker.model_runner.initialize_kv_cache
             initialize.side_effect = check_resolved_metadata
             worker.initialize_from_config(kv_cache_config)
+            mock_ensure_kv_transfer.assert_called_once_with(worker.vllm_config, kv_cache_config)
             initialize.assert_called_once_with(kv_cache_config, kv_cache_allocation_context=ANY)
 
     def test_initialize_from_config_applies_kvpp_plan_before_transfer_and_runner(self):
@@ -1577,12 +1590,15 @@ class TestNPUWorker(TestBase):
 
         call_order: list[tuple[str, object]] = []
         raw_config = SimpleNamespace(
+            kv_cache_layout=None,
             needs_kv_cache_zeroing=False,
             hash_block_size=128,
             cache_hit_alignment_tokens=128,
             kv_cache_tensors=[],
         )
         planned_config = SimpleNamespace(
+            num_blocks=8,
+            kv_cache_layout=None,
             needs_kv_cache_zeroing=False,
             hash_block_size=128,
             cache_hit_alignment_tokens=128,
@@ -1606,7 +1622,8 @@ class TestNPUWorker(TestBase):
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch("vllm_ascend.worker.worker.plan_layerwise_cache_reuse", return_value=None),
             patch("vllm_ascend.worker.worker.apply_kvpp_kv_cache_plan", side_effect=fake_apply),
-            patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized", side_effect=fake_ensure),
+            patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized", side_effect=fake_ensure),
+            patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False),
             patch("vllm_ascend.worker.v2.kv_connector.maybe_wrap_c8_v_scale_connector"),
         ):
             worker = NPUWorker()
@@ -1617,7 +1634,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.speculative_config = None
             worker.vllm_config.model_config.enable_sleep_mode = False
             worker.vllm_config.kv_transfer_config = None
-            worker.cache_config = SimpleNamespace(hash_block_size=128, cache_hit_alignment_tokens=128)
+            worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=False)
             worker.vllm_config.cache_config = worker.cache_config
 
             worker.initialize_from_config(raw_config)
@@ -1635,6 +1652,7 @@ class TestNPUWorker(TestBase):
         from vllm_ascend.worker.worker import NPUWorker
 
         raw_config = SimpleNamespace(
+            kv_cache_layout=None,
             needs_kv_cache_zeroing=False,
             hash_block_size=128,
             cache_hit_alignment_tokens=128,
@@ -1648,7 +1666,7 @@ class TestNPUWorker(TestBase):
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch("vllm_ascend.worker.worker.plan_layerwise_cache_reuse", return_value=reuse_layout),
             patch("vllm_ascend.worker.worker.apply_layerwise_kv_cache_plan", return_value=raw_config),
-            patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized") as mock_transfer,
+            patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized") as mock_transfer,
         ):
             worker = NPUWorker()
             worker._kvpp_cache_allocation_plan = SimpleNamespace(kvpp_rank=0)
@@ -1657,7 +1675,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.speculative_config = None
             worker.vllm_config.model_config.enable_sleep_mode = False
             worker.vllm_config.kv_transfer_config = None
-            worker.cache_config = SimpleNamespace(hash_block_size=128, cache_hit_alignment_tokens=128)
+            worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=False)
             worker.vllm_config.cache_config = worker.cache_config
 
             with self.assertRaisesRegex(ValueError, "KVPP cannot be combined with layerwise shared-buffer KV reuse"):
@@ -1665,8 +1683,11 @@ class TestNPUWorker(TestBase):
             mock_transfer.assert_not_called()
             worker.model_runner.initialize_kv_cache.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
-    def test_initialize_from_config_initializes_kv_block_zeroer_for_mrv2_mamba(self, mock_ensure_kv_transfer):
+    @patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False)
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized")
+    def test_initialize_from_config_initializes_kv_block_zeroer_for_mrv2_mamba(
+        self, mock_ensure_kv_transfer, _mock_has_kv_transfer
+    ):
         """MRV2 KV-zero metadata follows the cache config without spec decode."""
         from vllm_ascend.worker.worker import NPUWorker
 
@@ -1677,20 +1698,23 @@ class TestNPUWorker(TestBase):
             worker.vllm_config = MagicMock()
             worker.vllm_config.speculative_config = None
             worker.vllm_config.model_config.enable_sleep_mode = False
+            worker.vllm_config.cache_config.enable_extensible_kv_cache = False
 
             mock_kv_cache_config = MagicMock()
             mock_kv_cache_config.needs_kv_cache_zeroing = True
+            mock_kv_cache_config.kv_cache_layout = None
             worker.cache_config = worker.vllm_config.cache_config
 
             worker.initialize_from_config(mock_kv_cache_config)
 
+            mock_ensure_kv_transfer.assert_called_once_with(worker.vllm_config, mock_kv_cache_config)
             worker.model_runner.initialize_kv_cache.assert_called_once_with(
                 mock_kv_cache_config,
                 kv_cache_allocation_context=ANY,
             )
             worker.model_runner._init_kv_zero_meta.assert_called_once_with()
 
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized")
     def test_initialize_from_config_syncs_kv_cache_layout_to_draft_copies(self, mock_ensure_kv_transfer):
         """Detached draft CacheConfig copies receive the worker's resolved layout."""
         import vllm.envs as envs_vllm
@@ -1702,6 +1726,7 @@ class TestNPUWorker(TestBase):
         worker._kvpp_cache_allocation_plan = None
         worker.cache_config = SimpleNamespace(
             kv_cache_layout=None,
+            enable_extensible_kv_cache=False,
             cache_dtype="auto",
             hash_block_size=128,
             cache_hit_alignment_tokens=128,
@@ -1731,13 +1756,17 @@ class TestNPUWorker(TestBase):
             ),
         )
         kv_cache_config = SimpleNamespace(
+            num_blocks=8,
             kv_cache_layout="LBHNC",
             needs_kv_cache_zeroing=False,
             hash_block_size=128,
             cache_hit_alignment_tokens=128,
         )
 
-        with patch.object(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
+        with (
+            patch.object(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None),
+            patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False),
+        ):
             worker.initialize_from_config(kv_cache_config)
 
             self.assertEqual(worker.cache_config.kv_cache_layout, "LBHNC")
@@ -1746,6 +1775,28 @@ class TestNPUWorker(TestBase):
             self.assertEqual(draft_layer_cache_config.cache_dtype, "fp8")
             self.assertTrue(target_impl.use_bnsd_kv_cache)
             self.assertTrue(draft_impl.use_bnsd_kv_cache)
+
+    def test_reload_weights(self):
+        """Test reload_weights delegates through GPUWorker.reload_weights."""
+        from vllm.config import get_current_vllm_config
+
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
+            worker = NPUWorker()
+            worker.vllm_config = MagicMock()
+            worker.vllm_config.load_config.release_weight_page_cache = False
+            worker._kv_cache_reclaimable = False
+            worker.model_runner = MagicMock()
+            worker.model_runner.extensible_kv_cache = None
+
+            def check_config(*_args, **_kwargs):
+                self.assertIs(get_current_vllm_config(), worker.vllm_config)
+
+            worker.model_runner.reload_weights.side_effect = check_config
+            worker.reload_weights(weights_path="/tmp/weights", is_checkpoint_format=True)
+
+            worker.model_runner.reload_weights.assert_called_once_with(None, "/tmp/weights", True)
 
 
 class TestNPUWorkerWeightUpdate(TestBase):
@@ -1772,6 +1823,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker.model_runner.extensible_kv_cache = None
         worker.model_runner.model = MagicMock()
         worker.model_config = MagicMock()
+        worker.elastic_ep_executor = MagicMock()
         return worker
 
     def _model_refresh_hook(self, worker):
@@ -1998,8 +2050,8 @@ class TestNPUWorkerWeightUpdate(TestBase):
         with self.assertRaises(RuntimeError):
             worker.update_weights({"names": [], "dtype_names": [], "shapes": []})
 
-    @patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_ec_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
     def test_shutdown_releases_engine(self, mock_kv_shutdown, mock_ec_shutdown):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
@@ -2010,8 +2062,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
         engine.shutdown.assert_called_once()
+        worker.elastic_ep_executor.shutdown.assert_called_once_with()
 
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
     def test_shutdown_closes_eplb_before_releasing_resources(self, _mock_kv_shutdown):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
@@ -2027,7 +2080,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         self.assertEqual([call[0] for call in cleanup.mock_calls], ["close_eplb", "shutdown_engine", "shutdown_runner"])
 
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
     def test_failed_eplb_close_blocks_resource_release(self, mock_kv_shutdown):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
