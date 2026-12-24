@@ -2,8 +2,8 @@ import argparse
 import base64
 import json
 import os
-import re
 import string
+from pathlib import Path
 
 import yaml
 
@@ -49,7 +49,8 @@ def _walk(matrix, path):
 
 # Values coming from a PR-derived config are interpolated into downstream
 # matrices (runner labels, test paths); restrict them to shell-safe
-# characters and require runner labels to exist in the base-branch config.
+# characters and require runner labels to be declared in the trusted
+# base-checkout .github/actionlint.yaml.
 _SAFE_VALUE_CHARS = frozenset(string.ascii_letters + string.digits + "_./:@+, -")
 
 
@@ -78,41 +79,68 @@ def _values_are_safe(node):
     return True
 
 
-# Top-level key in the base-branch nightly/weekly config that declares runner
-# label families a PR-derived matrix may use without the exact label appearing
-# in any test entry. Only the base-branch copy is trusted; the ./pr/ checkout
-# copy is never read as an allowlist.
-_ALLOWED_RUNNER_PATTERNS_KEY = "allowed_runner_patterns"
+# Runner labels a matrix may use come from a checkout's
+# .github/actionlint.yaml (`self-hosted-runner.labels`). A trusted
+# base-checkout matrix resolves its own checkout's copy; a PR-derived
+# ./pr/... matrix resolves the base-checkout copy and never trusts the PR's.
+_ACTIONLINT_SECTION = "self-hosted-runner"
+_ACTIONLINT_LABELS_KEY = "labels"
+_PR_CHECKOUT_PREFIX = "./pr/"
+_DISPATCH_BOX_SUFFIX = "-0"
+_CPU_RUNNER_LABEL_PART = "cpu"
 
 
-def _load_runner_patterns(node):
-    """Compile trusted runner-label patterns from the base-branch config.
+def _find_actionlint_config(matrix_file):
+    """Locate the .github/actionlint.yaml belonging to the matrix checkout."""
+    config_path = Path(matrix_file).resolve()
+    for parent in config_path.parents:
+        candidate = parent / ".github" / "actionlint.yaml"
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(f"Cannot find .github/actionlint.yaml for allowlist lookup from {matrix_file}")
 
-    A missing key means no families; anything malformed must fail the run
-    loudly instead of silently allowing or denying labels, so wrong shapes
-    raise SystemExit.
-    """
-    if not isinstance(node, dict) or _ALLOWED_RUNNER_PATTERNS_KEY not in node:
-        return []
-    raw = node[_ALLOWED_RUNNER_PATTERNS_KEY]
-    if not isinstance(raw, list):
-        raise SystemExit(f"{_ALLOWED_RUNNER_PATTERNS_KEY} must be a list of regex strings, got {type(raw).__name__}")
-    patterns = []
+
+def _load_actionlint_labels(config_path):
+    """Load the self-hosted runner labels from actionlint.yaml."""
+    try:
+        with open(config_path) as f:
+            data = yaml.safe_load(f) or {}
+    except OSError as exc:
+        raise SystemExit(f"Cannot read actionlint config {config_path}: {exc}") from exc
+    section = data.get(_ACTIONLINT_SECTION) if isinstance(data, dict) else None
+    raw = section.get(_ACTIONLINT_LABELS_KEY) if isinstance(section, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise SystemExit(
+            f"{config_path} must define {_ACTIONLINT_SECTION}.{_ACTIONLINT_LABELS_KEY} as a non-empty list"
+        )
+    allowed = set()
     for item in raw:
-        if not isinstance(item, str) or not item:
-            raise SystemExit(f"Invalid {_ALLOWED_RUNNER_PATTERNS_KEY} entry {item!r}: must be a non-empty string")
-        try:
-            patterns.append(re.compile(item))
-        except re.error as exc:
-            raise SystemExit(f"Invalid {_ALLOWED_RUNNER_PATTERNS_KEY} entry {item!r}: {exc}") from exc
-    return patterns
+        if not isinstance(item, str) or not item or item.strip() != item:
+            raise SystemExit(f"Invalid runner label {item!r} in {config_path}")
+        allowed.add(item)
+    return allowed
 
 
-def _label_is_allowed(label, allowed_runners, allowed_patterns):
-    """True when the label is registered exactly or matches a trusted family."""
-    if label in allowed_runners:
-        return True
-    return any(pattern.fullmatch(label) for pattern in allowed_patterns)
+def _resolve_trusted_matrix_file(matrix_file):
+    """Return the base-checkout matrix path that validates a PR-derived one.
+
+    Workflows check PR code out under ./pr/; the same relative path in the
+    default checkout is the trusted base-branch copy. MATRIX_ALLOWLIST_FILE
+    overrides that lookup. Returns "" for a trusted base matrix.
+    """
+    explicit = os.environ.get("MATRIX_ALLOWLIST_FILE", "")
+    if explicit:
+        return explicit
+    if matrix_file.startswith(_PR_CHECKOUT_PREFIX):
+        return matrix_file[len(_PR_CHECKOUT_PREFIX) :]
+    return ""
+
+
+def _label_allowed_for_pr(label):
+    """False for dispatch boxes (-0) and CPU/build-pool runner labels."""
+    if label.endswith(_DISPATCH_BOX_SUFFIX):
+        return False
+    return _CPU_RUNNER_LABEL_PART not in label.split("-")
 
 
 def _entry_name_suffix(entry):
@@ -121,14 +149,13 @@ def _entry_name_suffix(entry):
     return f" {name!r}" if isinstance(name, str) else ""
 
 
-def _validate_entries(entries, allowed_runners, allowed_patterns):
-    """Filter PR-derived matrix entries against the base-branch allowlist.
+def _validate_entries(entries, allowed_runners, actionlint_path, *, pr_derived=False):
+    """Validate matrix entries against the runner allowlist.
 
-    Drops entries whose runner label is neither registered in the base
-    config (exact `os`/`runner` usage or an `allowed_runner_patterns`
-    family) nor shell-safe, so a crafted PR config cannot retarget jobs to
-    arbitrary runners or smuggle commands into downstream run: blocks.
-    Legit PRs only add or pick test groups, which still pass.
+    Fails loudly when a runner label is not declared in actionlint.yaml so a
+    new runner cannot be used before it is added to the allowlist. PR-derived
+    entries additionally may not target dispatch boxes or CPU/build pools.
+    Entries with unsafe shell characters are dropped.
     """
     validated = []
     for entry in entries:
@@ -136,10 +163,19 @@ def _validate_entries(entries, allowed_runners, allowed_patterns):
             continue
         labels = set()
         _collect_runner_labels(entry, labels)
-        unknown = sorted(label for label in labels if not _label_is_allowed(label, allowed_runners, allowed_patterns))
+        unknown = sorted(label for label in labels if label not in allowed_runners)
         if unknown:
-            print(f"::notice::Dropped matrix entry{_entry_name_suffix(entry)} with unknown runner label(s): {unknown}")
-            continue
+            raise SystemExit(
+                f"Runner label(s) {unknown} from matrix entry{_entry_name_suffix(entry)} "
+                f"are not declared in {actionlint_path}"
+            )
+        if pr_derived:
+            restricted = sorted(label for label in labels if not _label_allowed_for_pr(label))
+            if restricted:
+                raise SystemExit(
+                    f"Runner label(s) {restricted} from PR-derived matrix entry{_entry_name_suffix(entry)} "
+                    "are not allowed: dispatch boxes and CPU/build pools are excluded"
+                )
         if not _values_are_safe(entry):
             print(f"::notice::Dropped matrix entry{_entry_name_suffix(entry)} with unsafe characters in values")
             continue
@@ -208,26 +244,6 @@ def cmd_dispatch(_args):
         f.write(f"dispatch_a5={str(da5).lower()}\n")
 
 
-# Workflows that support PR-derived configs check the PR out under ./pr/.
-_PR_CHECKOUT_PREFIX = "./pr/"
-
-
-def _resolve_allowlist_file(matrix_file):
-    """Base-branch config that a PR-derived matrix must be checked against.
-
-    The default maps a ./pr/ checkout path to the same relative path in the
-    base-branch checkout, so every caller reading a PR-derived MATRIX_FILE is
-    covered without wiring an allowlist per workflow; MATRIX_ALLOWLIST_FILE
-    overrides it. Returns "" when no allowlist applies.
-    """
-    explicit = os.environ.get("MATRIX_ALLOWLIST_FILE", "")
-    if explicit:
-        return explicit
-    if matrix_file.startswith(_PR_CHECKOUT_PREFIX):
-        return matrix_file[len(_PR_CHECKOUT_PREFIX) :]
-    return ""
-
-
 def cmd_matrix(_args):
     """Extract matrix sections per MATRIX_OUTPUTS spec.
 
@@ -235,14 +251,12 @@ def cmd_matrix(_args):
     (JSON object {output_name: "dot.path.in.yaml"}). Writes to GITHUB_OUTPUT:
       - <output_name>=<json array>  (one entry per spec item)
 
-    A MATRIX_FILE pointing at the PR checkout (./pr/...) is validated against
-    the base-branch config at the same relative path: unknown runner labels
-    are dropped and shell metacharacters are rejected, so a crafted PR config
-    cannot retarget jobs to arbitrary runners or smuggle commands into
-    downstream run blocks. A label passes when it is registered in the base
-    config, either by an exact `os`/`runner` usage or by an
-    `allowed_runner_patterns` family; the trusted base config itself is never
-    filtered, so normal nightly runs cannot silently lose coverage.
+    A trusted base-checkout matrix is validated against the
+    .github/actionlint.yaml of its own checkout. A PR-derived matrix
+    (MATRIX_FILE under ./pr/) is validated against the trusted base-checkout
+    .github/actionlint.yaml instead, and dispatch-box (-0) or CPU/build-pool
+    labels are rejected in addition. Runner labels missing from the allowlist
+    fail the run; entries with unsafe shell metacharacters are dropped.
     """
     matrix_file = os.environ.get("MATRIX_FILE", "")
     if not matrix_file:
@@ -252,23 +266,16 @@ def cmd_matrix(_args):
     with open(matrix_file) as f:
         matrix = yaml.safe_load(f) or {}
 
-    allowlist_file = _resolve_allowlist_file(matrix_file)
-    validate = False
-    allowed_runners = set()
-    allowed_patterns = []
-    if allowlist_file and os.path.realpath(allowlist_file) != os.path.realpath(matrix_file):
-        validate = True
-        with open(allowlist_file) as f:
-            base_config = yaml.safe_load(f) or {}
-        _collect_runner_labels(base_config, allowed_runners)
-        allowed_patterns = _load_runner_patterns(base_config)
+    trusted_file = _resolve_trusted_matrix_file(matrix_file)
+    actionlint_path = _find_actionlint_config(trusted_file or matrix_file)
+    allowed_runners = _load_actionlint_labels(actionlint_path)
+    pr_derived = bool(trusted_file)
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         for name, path in spec.items():
             node = _walk(matrix, path)
             cfg = node if isinstance(node, list) else []
-            if validate:
-                cfg = _validate_entries(cfg, allowed_runners, allowed_patterns)
+            cfg = _validate_entries(cfg, allowed_runners, actionlint_path, pr_derived=pr_derived)
             f.write(f"{name}={json.dumps(cfg)}\n")
 
 

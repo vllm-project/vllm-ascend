@@ -26,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.utils import CpuGpuBuffer
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.attn_utils import (
     get_shared_kv_cache_layers,
     init_attn_backend,
@@ -65,6 +64,11 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+else:
+    from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
 
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
 
@@ -673,6 +677,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
@@ -689,6 +694,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run,
                 is_profile=is_profile,
                 context_len=context_len,
+                num_dummy_reqs=num_dummy_reqs,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
             )

@@ -1,0 +1,7 @@
+pr: 27375
+entries:
+  - category: feature
+    text: >-
+      ShortRequestFirst can now admit the shortest waiting prefill in the short queue first.
+      Set `scheduler_config.short_request_first_config.short_queue_policy` to `"sjf"` in
+      `--additional-config` with ShortRequestFirst enabled. The default remains `"fcfs"`.

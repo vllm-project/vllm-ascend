@@ -164,6 +164,18 @@ def qsa_gbsa_attention(
         # Single-token draft graphs replay one query per row, including padded requests.
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
+    fused_used_q = None
+    if (
+        used_q is None
+        and quant_mode == GBSAQuantMode.MXFP8
+        and query_start_loc is not None
+        and query_start_loc.is_contiguous()
+        and not saved_row_lengths
+        and seq_lens.dtype == torch.int32
+        and query.shape[0] >= block_table.shape[0]
+    ):
+        fused_used_q = torch.empty_like(seq_lens, memory_format=torch.contiguous_format)
+        used_q = fused_used_q
     sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
         compact_indices,
         logical_positions,
@@ -172,7 +184,8 @@ def qsa_gbsa_attention(
         block_table,
         num_kv_heads,
         query_start_loc,
-        **({"saved_row_lengths": True} if saved_row_lengths else {}),
+        used_q_out=fused_used_q,
+        saved_row_lengths=saved_row_lengths,
     )
     # FULL graph slots can reserve more queries than a padded request has KV.
     # Keep storage offsets for indexing and pass the usable causal span separately.

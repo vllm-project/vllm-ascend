@@ -87,8 +87,8 @@ class MemoryRangeStore:
     def batch_is_exist(self, keys):
         return [int(key in self.complete) for key in keys]
 
-    def batch_is_readable(self, keys):
-        return [key in self.complete for key in keys]
+    def exists(self, keys):
+        return self.batch_is_exist(keys)
 
     def batch_get_start(self, keys):
         self.open_reads.update(key for key in keys if key in self.complete)
@@ -316,10 +316,10 @@ class TestMooncakeHybrid(unittest.TestCase):
         keys = scheduler._make_layerwise_hit_check_keys(2, "hash")
         self.assertEqual(len(keys), 8)
         self.assertEqual(keys[0], worker._make_layerwise_full_key(2, "hash"))
-        scheduler.store_scheduler.batch_is_readable.return_value = [True] * 7 + [False]
+        scheduler.store_scheduler.exists.return_value = [1] * 7 + [0]
         self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [False])
 
-        scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [True] * len(keys)
+        scheduler.store_scheduler.exists.side_effect = lambda keys: [1] * len(keys)
         scheduler.use_eagle = False
         for lookahead_tokens in (0, 2):
             scheduler.vllm_config.num_hash_lookahead_tokens = lookahead_tokens
@@ -513,12 +513,12 @@ class TestMooncakeHybrid(unittest.TestCase):
             return 0
 
         scheduler.cache_coordinator.find_reachable_hit_tokens.side_effect = lookup
-        scheduler.store_scheduler.batch_is_readable.side_effect = [[True, True], [True, False]]
+        scheduler.store_scheduler.exists.side_effect = [[1, 1], [1, 0]]
         req = SimpleNamespace(request_id="r", block_hashes=[b"h0", b"h1"])
         self.assertEqual(scheduler._lookup_layerwise_with_coordinator(req, 32), 0)
         scheduler.store_scheduler.batch_is_exist.assert_not_called()
         scheduler.store_scheduler.batch_get_key_info.assert_not_called()
-        keys = scheduler.store_scheduler.batch_is_readable.call_args_list[0].args[0]
+        keys = scheduler.store_scheduler.exists.call_args_list[0].args[0]
         self.assertEqual(keys[0], "model@mooncake_hybrid_v1:layout@group:0@block:16@6831@0")
 
     def save_prefix(self: unittest.TestCase, worker, last_chunk=True):
@@ -775,14 +775,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient"),
             patch.object(mooncake_backend.MooncakeBackend, "create_scheduler_client"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-                side_effect=lambda spec: (
-                    scheduler_tests._SparseSWAHitManager
-                    if getattr(spec, "sliding_window", None) is not None
-                    else scheduler_tests._PrefixHitManager
-                ),
-            ),
         ):
             scheduler = create_kv_pool_scheduler(
                 config, kv_cache_config=make_resolved_cache_config(config, group_config), use_layerwise=True
@@ -794,7 +786,7 @@ class TestMooncakeHybrid(unittest.TestCase):
                 def is_readable(keys, tail_blocks=tail_blocks):
                     return ["@group:0@" in key or int(key.split("@")[-2][:2], 16) in tail_blocks for key in keys]
 
-                scheduler.store_scheduler.batch_is_readable.side_effect = is_readable
+                scheduler.store_scheduler.exists.side_effect = is_readable
                 self.assertEqual(scheduler._get_layerwise_hit_tokens(request, 64, 0), expected)
             scheduler.store_scheduler.batch_is_exist.assert_not_called()
             scheduler.store_scheduler.batch_get_key_info.assert_not_called()

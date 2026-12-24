@@ -28,7 +28,10 @@ You cannot run an E2E test without an NPU. When you have no hardware, run the un
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/config/test_ascend_config.py
     ```
 
-    When no NPU is present, `tests/ut/conftest.py` installs mocks for `torch_npu` and `triton.runtime`, so the same tests run on CPU.
+    When no NPU is present, `tests/ut/conftest.py` installs mocks for device APIs. If a test fails on CPU, check where it fails:
+
+    - **During collection**: Check the vLLM revision and install `requirements-dev.txt` from your checkout. If you started from a nightly image, [check the image and test dependencies](./setup.md#check-a-nightly-image-before-running-unit-tests).
+    - **During execution**: Rerun the failing test with its pytest node ID and the same `TORCH_DEVICE_BACKEND_AUTOLOAD=0` setting. If the traceback shows a call to a real NPU API, mock that call in the test. Keep hardware validation in [E2E tests](#end-to-end-tests).
 
 === "With NPUs"
 
