@@ -41,7 +41,11 @@ from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.utils import (
+    DynamicMXQuantScaleAlg,
+    get_dynamic_mx_quant_round_mode,
+    get_dynamic_mx_quant_scale_alg,
+)
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
@@ -63,6 +67,7 @@ class PrepareAndFinalize(ABC):
         self.moe_config = moe_config
         self.lora_context = None
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg()
+        self.mxfp4_round_mode = get_dynamic_mx_quant_round_mode()
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
@@ -535,7 +540,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=torch_npu.float4_e2m1fn_x2,
-                round_mode="round",
+                round_mode=self.mxfp4_round_mode,
             )
 
         hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states)

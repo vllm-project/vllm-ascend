@@ -101,6 +101,48 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
     return int(scale_alg)
 
 
+SUPPORTED_MXFP4_ROUND_MODES = ("round", "rint")
+
+
+def get_dynamic_mx_quant_round_mode(vllm_config=None, default: str | None = "round") -> str | None:
+    """Resolve the rounding mode for W4A4 MXFP4 dynamic activation quantization.
+
+    Checks ``quant_config.quant_description["round_mode"]`` first, then
+    ``additional_config["mxfp4_round_mode"]``, and falls back to ``default``
+    (``"round"`` by default to preserve existing behavior, or ``None`` to leave
+    the kernel default untouched when not explicitly configured). Setting
+    ``"rint"`` selects IEEE-754 round-to-nearest-even to match
+    TransformerEngineNPU training quantizers for train-infer parity.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config
+
+        try:
+            vllm_config = get_current_vllm_config()
+        except Exception:
+            return default
+
+    round_mode = None
+    quant_config = getattr(vllm_config, "quant_config", None)
+    quant_desc = getattr(quant_config, "quant_description", None)
+    if isinstance(quant_desc, dict):
+        round_mode = quant_desc.get("round_mode")
+
+    if round_mode is None:
+        additional_config = getattr(vllm_config, "additional_config", None)
+        if isinstance(additional_config, dict):
+            round_mode = additional_config.get("mxfp4_round_mode")
+
+    if round_mode is None:
+        return default
+
+    if not isinstance(round_mode, str) or round_mode not in SUPPORTED_MXFP4_ROUND_MODES:
+        raise ValueError(
+            f"Unsupported MXFP4 round_mode: {round_mode!r}. Supported modes are: {SUPPORTED_MXFP4_ROUND_MODES}."
+        )
+    return round_mode
+
+
 def get_model_file(
     model: str | Path,
     filename: str,

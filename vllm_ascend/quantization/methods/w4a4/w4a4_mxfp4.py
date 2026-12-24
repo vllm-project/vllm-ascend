@@ -35,7 +35,10 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import cast_mxfp4_swiglu_oai_weight, fp4_packed_nz
-from vllm_ascend.quantization.utils import can_use_gmm_swiglu_oai_mx_quant
+from vllm_ascend.quantization.utils import (
+    can_use_gmm_swiglu_oai_mx_quant,
+    get_dynamic_mx_quant_round_mode,
+)
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor, maybe_trans_nz
 
 from ..base import (
@@ -102,6 +105,7 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        self.round_mode = get_dynamic_mx_quant_round_mode(vllm_config)
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         weight_name = "weight_packed" if _use_compressed_tensors_mxfp4_weight_names() else "weight"
@@ -119,7 +123,7 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
         prefix_padding, suffix_padding = vars(layer).get("mxfp4_tp_padding", (0, 0))
         if prefix_padding or suffix_padding:
             x = F.pad(x, (prefix_padding, suffix_padding), mode="constant", value=0)
-        return torch_npu.npu_dynamic_mx_quant(x, dst_type=torch_npu.float4_e2m1fn_x2, round_mode="round")
+        return torch_npu.npu_dynamic_mx_quant(x, dst_type=torch_npu.float4_e2m1fn_x2, round_mode=self.round_mode)
 
     def prepare_input_for_overlap(
         self,
@@ -232,8 +236,12 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        self.round_mode = get_dynamic_mx_quant_round_mode(vllm_config, default=None)
         # Stored on scheme because supports_fused_activation(activation) does not receive layer.
         self._swiglu_oai_weight_ready = False
+
+    def _get_act_quant_round_mode(self) -> str | None:
+        return self.round_mode
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         return super().supports_fused_activation(activation) or (
@@ -501,8 +509,12 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         return hidden_states
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
+        mx_quant_kwargs: dict[str, Any] = {"dst_type": torch_npu.float4_e2m1fn_x2}
+        if self.round_mode is not None:
+            mx_quant_kwargs["round_mode"] = self.round_mode
         hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-            hidden_states, dst_type=torch_npu.float4_e2m1fn_x2
+            hidden_states,
+            **mx_quant_kwargs,
         )
         return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 
