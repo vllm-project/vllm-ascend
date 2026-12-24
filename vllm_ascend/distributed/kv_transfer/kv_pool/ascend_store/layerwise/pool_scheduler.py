@@ -12,14 +12,10 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    get_sharded_mamba_group_ids,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
@@ -66,10 +62,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
-        self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-        self.kvpp_size = (
-            KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
-        )
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
@@ -330,7 +322,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 token_len = min(token_len, final_block_start)
                 if token_len <= 0:
                     return 0
-            return self._lookup_layerwise_with_coordinator(
+            return self._lookup_with_coordinator(
                 request, token_len, 0 if self.layerwise_offload else num_computed_tokens
             )
         return self._lookup_layerwise_contiguous(request, token_len, num_computed_tokens)
@@ -342,107 +334,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         if self.block_key_hybrid:
-            return self._lookup_layerwise_with_coordinator(request, token_len)
+            return self._lookup_with_coordinator(request, token_len)
         return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)
 
-    def _lookup_layerwise_with_coordinator(
-        self,
-        request: "Request",
-        token_len: int,
-        num_computed_tokens: int = 0,
-    ) -> int:
-        """Reachability-aware hit check for hybrid models.
-
-        Only the blocks the KV cache managers consider reachable (sliding-
-        window / compressor-state tails) are queried for reachability-limited
-        groups — those groups are stored sparsely by the layerwise save path —
-        and the hit length is derived by the coordinator lookup shared with
-        the non-layerwise path, so it matches the store-side mask semantics.
-        """
-        coordinator = self.cache_coordinator
-        assert coordinator is not None
-
-        def query_group_hits(
-            group_id: int,
-            group_block_hashes: Sequence[BlockHash | str],
-            lookup_mask: Sequence[bool] | None,
-        ) -> list[BlockHash]:
-            keys_by_block: list[list[str]] = []
-            allowed_hashes: list[BlockHash] = []
-            local_blocks = num_computed_tokens // self.grouped_block_size[group_id]
-            for block_idx, block_hash in enumerate(group_block_hashes):
-                if block_idx < local_blocks:
-                    continue
-                if lookup_mask is not None and not (block_idx < len(lookup_mask) and lookup_mask[block_idx]):
-                    continue
-                keys_by_block.append(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
-                allowed_hashes.append(block_hash)
-            block_hits = self._query_layerwise_block_hits(keys_by_block)
-            return [block_hash for block_hash, hit in zip(allowed_hashes, block_hits) if hit]
-
-        return coordinator.find_reachable_hit_tokens(
-            request.block_hashes,
-            token_len,
-            query_group_hits,
-            log_context=f"hit_check: req={request.request_id}",
-            hbm_hit_tokens=num_computed_tokens,
-        )
-
-    def _query_contiguous_group_hits(
-        self,
-        request: "Request",
-        token_len: int,
-        group_block_sizes: Sequence[int],
-        skip_tokens: int,
-    ) -> list[tuple[int, int, int]]:
-        """Contiguous hit scan shared by both layerwise data planes.
-
-        For each participating group, align the request's block hashes to the
-        group's physical block size, skip the blocks below ``skip_tokens``
-        (the local prefix), probe backend readability and count leading hit
-        blocks. Returns one ``(hit_tokens, hit_blocks, probed_blocks)`` tuple
-        per participating group; groups with nothing to probe are omitted.
-
-        Deliberately no cross-request hit cache: in a tiered (DRAM+SSD) pool a
-        cached hit can outlive an eviction and over-report external hits,
-        while a cached miss can hide a freshly saved block. Every lookup
-        re-probes backend readability instead.
-        """
-        num_hash_blocks = token_len // self.hash_block_size
-        block_hashes_to_check = request.block_hashes[:num_hash_blocks]
-        results: list[tuple[int, int, int]] = []
-
-        for group_id, effective_block_size in enumerate(group_block_sizes):
-            group_block_hashes = get_block_hashes(block_hashes_to_check, effective_block_size, self.hash_block_size)
-            query_start_block = min(skip_tokens // effective_block_size, len(group_block_hashes))
-            group_block_hashes = group_block_hashes[query_start_block:]
-            if not group_block_hashes:
-                # Nothing left to probe: the skipped prefix stands as the hit.
-                results.append((query_start_block * effective_block_size, query_start_block, 0))
-                continue
-
-            keys_by_block = [
-                self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(bh)) for bh in group_block_hashes
-            ]
-            if not keys_by_block:
-                continue
-            block_hits = self._query_layerwise_block_hits(keys_by_block)
-            num_hit_blocks = 0
-            for hit in block_hits:
-                if hit:
-                    num_hit_blocks += 1
-                else:
-                    break
-
-            results.append(
-                (
-                    (query_start_block + num_hit_blocks) * effective_block_size,
-                    query_start_block + num_hit_blocks,
-                    len(keys_by_block),
-                )
-            )
-
-        return results
+    def _query_blocks(self, group_id: int, hashes: Sequence[BlockHash | str]) -> list[bool]:
+        keys = [self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(h)) for h in hashes]
+        return self._query_layerwise_block_hits(keys)
 
     def _lookup_layerwise_contiguous(
         self,

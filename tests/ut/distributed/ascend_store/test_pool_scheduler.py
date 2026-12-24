@@ -407,6 +407,11 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     return config
 
 
+def _make_rpc_config(*, block_size=16, load_async=False):
+    """Use a worker-only lookup backend for tests that mock LookupKeyClient."""
+    return make_config(block_size=block_size, extra_config={"backend": "yuanrong", "load_async": load_async})
+
+
 @pytest.mark.parametrize("num_speculative_blocks", [None, 0, 3])
 def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_blocks):
     config = make_config(extra_config={"backend": "mooncake"})
@@ -778,13 +783,24 @@ class TestKVPoolScheduler(unittest.TestCase):
             with self.subTest(lookup_hit=lookup_hit, computed=computed, load_async=load_async):
                 mock_client_cls.reset_mock()
                 mock_client_cls.return_value.lookup.return_value = StoreLookupResult(lookup_hit)
-                config = self._make_config(extra_config={"load_async": True} if load_async else None)
+                config = _make_rpc_config(load_async=load_async)
                 scheduler = KVPoolScheduler(
                     config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
                 )
                 need, is_async = scheduler.get_num_new_matched_tokens(request, computed)
                 self.assertEqual((need, is_async), (expected, load_async and expected > 0))
                 self.assertEqual("r1" in scheduler.load_specs, expected > 0)
+
+        with self.subTest(backend="memcache"):
+            mock_client_cls.reset_mock()
+            config = self._make_config(extra_config={"backend": "memcache"})
+            config.parallel_config.tensor_parallel_size = 2
+            config.model_config.get_total_num_kv_heads.return_value = 2
+            scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+            # One missing TP shard ends the prefix even when the next block is complete.
+            scheduler.store_scheduler.exists.return_value = [1, 1, 1, 1, 1, 0, 1, 1]
+            self.assertEqual(scheduler.get_num_new_matched_tokens(request, 16), (16, False))
+            mock_client_cls.assert_not_called()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_retention_interval_does_not_skip_external_lookup(self, mock_client_cls):
@@ -794,11 +810,8 @@ class TestKVPoolScheduler(unittest.TestCase):
                 with self.subTest(token_count=token_count, use_eagle=use_eagle):
                     mock_client_cls.reset_mock()
                     mock_client_cls.return_value.lookup.return_value = StoreLookupResult(lookup_hit)
-                    scheduler = KVPoolScheduler(
-                        self._make_config(block_size=4096),
-                        kv_cache_config=make_resolved_cache_config(self._make_config(block_size=4096)),
-                        use_layerwise=False,
-                    )
+                    config = _make_rpc_config(block_size=4096)
+                    scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
                     scheduler.retention_interval = 4096
                     scheduler.use_eagle = use_eagle
                     request = MagicMock(
@@ -830,11 +843,8 @@ class TestKVPoolScheduler(unittest.TestCase):
             with self.subTest(token_count=token_count):
                 mock_client_cls.reset_mock()
                 mock_client_cls.return_value.lookup.return_value = StoreLookupResult(lookup_hit)
-                scheduler = KVPoolScheduler(
-                    self._make_config(block_size=4096),
-                    kv_cache_config=make_resolved_cache_config(self._make_config(block_size=4096)),
-                    use_layerwise=False,
-                )
+                config = _make_rpc_config(block_size=4096)
+                scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
                 scheduler.use_eagle = True
                 request = MagicMock(
                     prompt_token_ids=list(range(token_count)),
@@ -850,7 +860,7 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_all_hit(self, mock_client_cls):
-        config = self._make_config(block_size=16)
+        config = _make_rpc_config()
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         # When external hit equals num_tokens, reduce by 1
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(64)
@@ -925,6 +935,7 @@ class TestKVPoolScheduler(unittest.TestCase):
 
         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 64), (0, False))
         mock_client_cls.return_value.lookup.assert_not_called()
+        scheduler.store_scheduler.exists.assert_not_called()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_update_state_after_alloc_no_load_spec(self, mock_client_cls):
@@ -938,7 +949,7 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_update_state_after_alloc_with_load(self, mock_client_cls):
-        config = self._make_config(block_size=16)
+        config = _make_rpc_config()
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
 
@@ -1008,7 +1019,7 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_async(self, mock_client_cls):
-        config = self._make_config(extra_config={"load_async": True})
+        config = _make_rpc_config(load_async=True)
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         mock_client_cls.return_value.lookup.return_value = StoreLookupResult(48)
 
@@ -1938,11 +1949,8 @@ class TestLookupKeyClient(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_lookup_failure_rebuilds_client(self, mock_client_cls):
-        scheduler = KVPoolScheduler(
-            make_config(block_size=16),
-            kv_cache_config=make_resolved_cache_config(make_config(block_size=16)),
-            use_layerwise=False,
-        )
+        config = _make_rpc_config()
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
         request = MagicMock(
             prompt_token_ids=list(range(64)),
             num_tokens=64,
@@ -2116,8 +2124,8 @@ class TestKVPoolSchedulerUpdateFinished(unittest.TestCase):
     ids=["hisparse-recompute", "ordinary-store", "late-abort"],
 )
 def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_recompute):
-    config = make_config()
-    config.kv_transfer_config.kv_connector_extra_config["load_async"] = True
+    backend = "memcache" if hisparse else "yuanrong"
+    config = make_config(kv_role="kv_both", extra_config={"backend": backend, "load_async": True})
     cache = make_resolved_cache_config(config)
     if hisparse:
         cache.hisparse_host_num_blocks = 8
@@ -3124,7 +3132,7 @@ def test_lookup_returns_length_and_tail_boundaries(mock_context_cls, mock_make_s
 @pytest.mark.parametrize("lookahead", [0, 1])
 @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
 def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partial, lookahead):
-    config = make_config()
+    config = _make_rpc_config()
     config.num_hash_lookahead_tokens = lookahead
     cache = make_resolved_cache_config(config)
     if partial:
@@ -3494,6 +3502,10 @@ def test_review_readability_count_mismatch_is_a_miss(contiguous_review_scheduler
 
 def _make_hybrid_lookup_scheduler(mode, family, lookahead):
     config = make_config(extra_config={"backend": "memcache" if mode.startswith("memcache") else "mooncake"})
+    if mode == "bulk":
+        # No PP ownership metadata is available, so lookup runs on the worker.
+        config.parallel_config.pipeline_parallel_size = 2
+        config.parallel_config.world_size = 2
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.num_hash_lookahead_tokens = lookahead
     state_spec = (
