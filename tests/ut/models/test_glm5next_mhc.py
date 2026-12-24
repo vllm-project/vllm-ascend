@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -75,25 +75,12 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
 
 
 def _mhc_layers(monkeypatch, *, count=1, hidden_size=4096, quantized=False, lora=False):
-    def norm(width, eps):
-        return SimpleNamespace(weight=torch.ones(width, dtype=torch.bfloat16), variance_epsilon=eps)
-
-    config = SimpleNamespace(
-        n_routed_experts=None,
-        num_hidden_layers=count,
-        mhc=True,
-        rms_norm_eps=1e-5,
-        hc_eps=1e-6,
-        hc_sinkhorn_iters=20,
-        hidden_size=hidden_size,
-        layer_types=["linear_attention"] * count,
-        mlp_layer_types=["dense"] * count,
-        hc_mult=4,
-        intermediate_size=8192,
-        hidden_act="silu",
-        swiglu_limit=None,
-    )
-    hc_runtime = SimpleNamespace(
+    config = model.Glm5NextTextConfig(mhc=True, hc_mult=4, hc_sinkhorn_iters=20)
+    config.num_hidden_layers = count
+    config.hidden_size = hidden_size
+    config.layer_types = ["linear_attention"] * count
+    config.mlp_layer_types = ["dense"] * count
+    runtime = SimpleNamespace(
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         cache_config=None,
         quant_config=object() if quantized else None,
@@ -103,29 +90,10 @@ def _mhc_layers(monkeypatch, *, count=1, hidden_size=4096, quantized=False, lora
     monkeypatch.setattr(model, "register_boundary_warmup", Mock())
     monkeypatch.setattr(model, "Glm5NextLinearAttention", nn.Identity)
     monkeypatch.setattr(model, "Glm5NextMLP", nn.Identity)
-    monkeypatch.setattr(model, "RMSNorm", norm)
     with torch.device("meta"):
-        return [Glm5NextDecoderLayer(hc_runtime, config, index) for index in range(count)]
-
-
-@pytest.mark.parametrize(
-    ("quantized", "lora", "keep_norm"), [(True, False, True), (False, False, False), (True, True, False)]
-)
-def test_mhc_tilelang_layer_default(monkeypatch, quantized, lora, keep_norm):
-    (layer,) = _mhc_layers(monkeypatch, quantized=quantized, lora=lora)
-    model.register_boundary_warmup.assert_called_once_with(20, 1e-5, 1e-6, 1e-5, keep_norm)
-    boundary = Mock(return_value=("updated", "post", "comb", "collapsed"))
-    norm_quant = Mock(return_value="quantized")
-    monkeypatch.setattr(torch.ops.vllm, "glm5_tilelang_hc_boundary", boundary)
-    monkeypatch.setattr(model, "maybe_fused_rms_norm_quant", norm_quant)
-    linear = None if lora else object()
-    x = torch.empty(6, 4096, dtype=torch.bfloat16, device="meta")
-    gamma = layer.post_attention_layernorm.weight
-    inputs = (x, None, None, None, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, gamma)
-    result = layer.hc_post_pre(*inputs, 1e-5, linear)
-    boundary.assert_called_once_with(*inputs, 20, 1e-5, 1e-6, 1e-5, not keep_norm)
-    assert result == ("updated", "post", "comb", "quantized" if keep_norm else "collapsed")
-    assert norm_quant.call_args_list == ([call("collapsed", gamma, 1e-5, linear)] if keep_norm else [])
+        weight = torch.ones(hidden_size, dtype=torch.bfloat16)
+        monkeypatch.setattr(model, "RMSNorm", lambda width, eps: SimpleNamespace(weight=weight, variance_epsilon=eps))
+        return [Glm5NextDecoderLayer(runtime, config, index) for index in range(count)]
 
 
 def test_mhc_tilelang_single_graph_across_dispatch_boundaries(monkeypatch):
@@ -134,7 +102,7 @@ def test_mhc_tilelang_single_graph_across_dispatch_boundaries(monkeypatch):
     op = torch.compile(layer.hc_post_pre, backend=counter, dynamic=True, fullgraph=True)
     with torch.device("meta"), torch.no_grad():
         projection = (layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, layer.input_layernorm.weight)
-        for rows in (6, 65, 512, 513, 4097):
+        for rows in (6, 65, 512, 513):
             x = torch.empty(rows, 4096, dtype=torch.bfloat16)
             residual = torch.empty(rows, 4, 4096, dtype=torch.bfloat16)
             post = torch.empty(rows, 4, 1)

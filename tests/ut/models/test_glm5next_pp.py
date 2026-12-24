@@ -53,55 +53,52 @@ def _pp_group(*, is_first_rank: bool, is_last_rank: bool):
     return lambda: SimpleNamespace(is_first_rank=is_first_rank, is_last_rank=is_last_rank, world_size=2)
 
 
-@pytest.mark.parametrize("stage_sizes", [(2,), (1, 1), (0, 1, 0, 1, 0)])
-def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes):
-    steps = []
-    stages = {}
+@pytest.mark.parametrize(
+    ("stage_sizes", "quantized", "lora", "keep_norm"),
+    [((2,), False, False, False), ((1, 1), True, False, True), ((0, 1, 0, 1, 0), True, True, False)],
+)
+def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes, quantized, lora, keep_norm):
     inputs = torch.arange(3 * HIDDEN_SIZE, dtype=torch.float32).view(3, HIDDEN_SIZE)
     scale = torch.ones(len(inputs), N_STREAMS, 1)
-    comb = torch.eye(N_STREAMS).expand(len(inputs), -1, -1)
+    mixing = torch.eye(N_STREAMS).expand(len(inputs), -1, -1)
+    norm_modes = []
 
     def pre(streams, *args, **kwargs):
-        steps.append("pre")
-        return scale, comb, streams.mean(1)
+        return scale, mixing, streams.mean(1)
 
-    def post(x, residual, post_scale, mixing, step="post"):
-        steps.append(step)
-        return mixing.transpose(1, 2) @ residual + post_scale * x.unsqueeze(1)
+    def post(x, residual, post_scale, comb):
+        return comb.transpose(1, 2) @ residual + post_scale * x.unsqueeze(1)
 
-    def boundary(x, residual, post_scale, mixing, weight, *args):
-        streams = post(x, residual, post_scale, mixing, stages[weight])
-        return streams, scale, comb, streams.mean(1)
+    def boundary(x, residual, post_scale, comb, *args):
+        norm_modes.append(args[-1])
+        streams = post(x, residual, post_scale, comb)
+        return streams, *pre(streams)
 
     monkeypatch.setattr(torch.ops.vllm, "glm5_tilelang_hc_boundary", boundary)
-    layers = _mhc_layers(monkeypatch, count=2, hidden_size=HIDDEN_SIZE)
+    monkeypatch.setattr(glm5next_model, "maybe_fused_rms_norm_quant", lambda x, *args: 2 * x)
+    layers = _mhc_layers(monkeypatch, count=2, hidden_size=HIDDEN_SIZE, quantized=quantized, lora=lora)
+    assert glm5next_model.register_boundary_warmup.call_args.args[-1] is keep_norm
     for layer in layers:
-        stages[layer.hc_attn_fn] = "attention"
-        stages[layer.hc_ffn_fn] = "ffn"
         layer.self_attn.forward = lambda hidden_states, positions: hidden_states
-        layer.mlp.gate_up_proj = None
+        layer.mlp.gate_up_proj = nn.Identity()
         layer.hc_pre, layer.hc_post = pre, post
 
+    group = SimpleNamespace(world_size=len(stage_sizes))
+    monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
+    model = _stub_model(mhc=True)
+    model.norm = nn.Identity()
     output = None
-    start = 0
-    transition = ["attention"]
     for rank, size in enumerate(stage_sizes):
-        group = SimpleNamespace(
-            is_first_rank=rank == 0, is_last_rank=rank == len(stage_sizes) - 1, world_size=len(stage_sizes)
-        )
-        monkeypatch.setattr(glm5next_model, "get_pp_group", lambda group=group: group)
-        model = _stub_model(mhc=True)
-        model.start_layer, model.end_layer = start, start + size
-        model._active_layers = layers[start : start + size]
-        model.norm = nn.Identity()
+        group.is_first_rank, group.is_last_rank = rank == 0, rank == group.world_size - 1
+        model.start_layer = sum(stage_sizes[:rank])
+        model.end_layer = model.start_layer + size
+        model._active_layers = layers[model.start_layer : model.end_layer]
         output = model(None, torch.arange(len(inputs)), output, inputs_embeds=inputs)
-        start += size
-        if start == 1 and output["hidden_states"].ndim == 3:
-            transition = ["post", "pre"]
 
-    assert steps == ["pre", "ffn", *transition, "ffn", "post"]
-    # Identity mixing and unit scales double the streams after each attention and FFN.
-    torch.testing.assert_close(output, inputs * 16)
+    assert norm_modes == [not keep_norm, True, not keep_norm]
+    # Identity mixing doubles the streams at attention. External norm doubles the FFN input before adding it back.
+    ffn_factor = 3 if keep_norm else 2
+    torch.testing.assert_close(output, inputs * (2 * ffn_factor) ** 2)
 
 
 def test_pp_skips_nonlocal_fp8_indexer_weights():
