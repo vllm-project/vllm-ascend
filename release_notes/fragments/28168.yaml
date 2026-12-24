@@ -1,19 +1,16 @@
 pr: 28168
 entries:
   - category: performance
-    hardware: [A2, A3]
+    hardware: [A2]
     text: >-
-      Optimized the Triton `swiglu_quant` kernel by loading `gate` and `up`
-      directly into UB without `extract_slice`, eliminating the serial
-      `COL_BLOCK_SIZE=1536` quantization loop, replacing `vdiv` with `vmul`,
-      scaling the grid across 40 AIV cores, guarding zero-scale rows against
-      `0/0` NaNs, and tiling wide `K > 8192` inputs to prevent UB overflow.
-      Verified on Ascend 910B4 (`NPUGraph` P50) with 1.07-1.88x speedups across
-      all 22/22 tested shapes and zero regressions. No configuration change is
-      required.
+      Accelerated W8A8 Dynamic MoE SwiGLU activation and per-token INT8
+      quantization on Atlas A2 (Ascend 910B4), reducing operator latency by
+      1.07-1.88x across 22 tested prefill and decode shapes under NPUGraph
+      replay with zero regressions. No configuration change is required.
   - category: bugfix
-    hardware: [A2, A3]
+    hardware: [A2]
     text: >-
-      Fixed `swiglu_quant` strided 1D `group_list` indexing (RFC #27461 §2),
-      zero-row `0/0` NaN division, and Ascend UB overflow crashes on wide
-      hidden dimensions (`K > 8192`, e.g. `12288`).
+      Fixed W8A8 MoE SwiGLU quantization failures on wide intermediate widths
+      (`N > 8192`, such as `12288`), NaN/undefined outputs on all-zero
+      activation rows, and unwritten output rows when expert group counts are
+      passed as a strided 1D tensor view.

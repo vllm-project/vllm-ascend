@@ -299,3 +299,61 @@ def test_token_dispatcher_with_all_gather_quant(
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("need_quant", [True, False], ids=["quant", "no-quant"])
+@torch.inference_mode()
+def test_swiglu_quant_2pass_wide_hidden_and_tail_masking(need_quant):
+    torch.manual_seed(7)
+    # HALF_COLS = 12288 (> 8192) exercises the 2-pass UB-safe tiled kernel.
+    x_wide = torch.randn((16, 24576), dtype=torch.float16, device=DEVICE)
+    gl_wide = torch.tensor([6, 0, 10], dtype=torch.int32, device=DEVICE)
+    actual, actual_scale = swiglu_quant(x_wide, gl_wide, group_list_type=1, need_quant=need_quant)
+    if need_quant:
+        _assert_quantized_result(x_wide, actual, actual_scale)
+    else:
+        rtol, atol = TOLERANCES[x_wide.dtype]
+        torch.testing.assert_close(actual.cpu().float(), _swiglu_reference(x_wide), rtol=rtol, atol=atol)
+
+    # Non-16-aligned HALF_COLS = 50 exercises tail masking in the 1-pass kernel.
+    x_tail = torch.randn((8, 100), dtype=torch.bfloat16, device=DEVICE)
+    gl_tail = torch.tensor([8], dtype=torch.int32, device=DEVICE)
+    actual_t, actual_scale_t = swiglu_quant(x_tail, gl_tail, group_list_type=0, need_quant=need_quant)
+    if need_quant:
+        _assert_quantized_result(x_tail, actual_t, actual_scale_t)
+    else:
+        rtol, atol = TOLERANCES[x_tail.dtype]
+        torch.testing.assert_close(actual_t.cpu().float(), _swiglu_reference(x_tail), rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("group_list_type", [0, 1], ids=["cumsum", "count"])
+@torch.inference_mode()
+def test_swiglu_quant_zero_rows_and_strided_group_list(group_list_type):
+    # All-zero rows must produce exact 0 int8 output and 0.0 scale (no 0/0 NaN).
+    x_zero = torch.zeros((4, 64), dtype=torch.float16, device=DEVICE)
+    gl_zero = torch.tensor([4] if group_list_type == 0 else [2, 2], dtype=torch.int32, device=DEVICE)
+    out_z, scale_z = swiglu_quant(x_zero, gl_zero, group_list_type=group_list_type, need_quant=True)
+    assert (out_z.cpu() == 0).all()
+    assert (scale_z.cpu() == 0.0).all()
+
+    # Strided 1D group_list[::2] must honor group_list.stride(0) for every active row.
+    x = torch.ones((4, 32), dtype=torch.float16, device=DEVICE)
+    backing = torch.tensor([2, 0, 4 if group_list_type == 0 else 2, 0], dtype=torch.int32, device=DEVICE)
+    gl_strided = backing[::2]
+    assert gl_strided.stride(0) == 2
+    out_s, scale_s = swiglu_quant(x, gl_strided, group_list_type=group_list_type, need_quant=True)
+    _assert_quantized_result(x, out_s, scale_s)
+
+    # Empty input rows must skip kernel launch cleanly.
+    out_e, scale_e = swiglu_quant(
+        torch.empty((0, 64), dtype=torch.float16, device=DEVICE), gl_strided, group_list_type=group_list_type
+    )
+    assert out_e.shape == (0, 32) and scale_e.shape == (0,)

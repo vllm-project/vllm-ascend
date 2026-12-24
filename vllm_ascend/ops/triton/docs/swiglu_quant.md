@@ -5,16 +5,16 @@
 - **Location**: [`activation/swiglu_quant.py`](../activation/swiglu_quant.py), wrapper `swiglu_quant` and kernels `_swiglu_quant_1pass_kernel` (`HALF_COLS <= 8192`) / `_swiglu_quant_2pass_kernel` (`HALF_COLS > 8192`).
 - **Function**: Computes SwiGLU from concatenated gate/up activations, optionally followed by per-token symmetric INT8 quantization. The W8A8 Dynamic MoE non-fused, non-MC2 path calls this implementation when Triton is available.
 - **Formula** for input `x` with shape `[S, 2N]`, per token `i`:
-    - `gate = x[i, :N]`, `up = x[i, N:]`.
-    - `y = gate * sigmoid(gate.to(fp32)) * up`.
-    - With `need_quant=True`: `scale[i] = max(abs(y)) / 127`; `out[i] = saturating_int8(cast_to_input_dtype(y / scale[i]))`.
+    - `gate = x[i, :N].to(fp32)`, `up = x[i, N:].to(fp32)`.
+    - `y = gate * sigmoid(gate) * up`.
+    - With `need_quant=True`: `scale[i] = max(abs(y)) / 127`; `inv_scale = 1 / scale[i]` if `scale[i] > 0` else `0`; `out[i] = saturating_int8(cast_to_input_dtype(y * inv_scale))`.
     - With `need_quant=False`: `out[i] = cast_to_input_dtype(y)`.
 - **Algorithm flow**:
-    1. Read the number of valid token rows from the expert group metadata: the last cumulative count for `group_list_type=0`, or the sum of counts for `group_list_type=1`.
-    2. Distribute balanced contiguous row ranges (`base_rows + (pid < rem_rows)`) across `min(num_vectorcore, S)` vector cores. Each program processes its assigned rows independently.
-    3. Load `gate` (`x1`) and `up` (`x2`) directly in FP32 without `extract_slice` (1-pass for `HALF_COLS <= 8192`, 2-pass `COL_BLOCK_SIZE=2048` tiling for `HALF_COLS > 8192` to stay within UB).
-    4. Compute SwiGLU. If quantization is enabled, reduce the row maximum, write its FP32 scale, guard `scale == 0` via `inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)`, and quantize with `out * inv_scale` in one vectorized pass. Otherwise, store the activation in the input dtype.
-- **Supported modes**: Ascend NPU inference. Targeted eager-mode tests for this change passed on Atlas A2 (Ascend910B4-1) and 950PR with Triton Ascend 3.6.0. Additional hardware and graph-capture validation for this change: N/A.
+    1. Read the number of valid token rows from the 1D expert group metadata honoring `group_list.stride(0)` (last cumulative count for `group_list_type=0`, or sum of counts for `group_list_type=1`) and clamp to `S` on device.
+    2. Distribute balanced contiguous row ranges (`base_rows + (pid < rem_rows)`) across `tl.num_programs(0)` launched vector cores (`min(num_vectorcore, S)`), keeping a single compiled kernel variant for all `S`.
+    3. Load `gate` (`x1`) and `up` (`x2`) directly in FP32 without `extract_slice` (1-pass UB-resident for `HALF_COLS <= 8192`, 2-pass `COL_BLOCK_SIZE=2048` tiling for `HALF_COLS > 8192` to prevent UB overflow).
+    4. Compute SwiGLU. If quantization is enabled, reduce the row maximum, store its FP32 scale, guard zero-scale rows (`inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)`), and quantize via `out * inv_scale` (in one pass for `HALF_COLS <= 8192` or a second tiled pass for `HALF_COLS > 8192`). Otherwise, store the activation in the input dtype.
+- **Supported modes**: Ascend NPU inference (eager and ACL/NPUGraph replay). Verified on Atlas A2 (Ascend 910B4, CANN 9.2.1, Triton Ascend 3.6.0). A3 and A5 validation is covered by NPU CI.
 
 ## Parameters
 
@@ -22,8 +22,8 @@
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `x` | Input | Contiguous concatenated gate/up activations, shape `[S, 2N]` | FP16 / BF16 | ND |
-| `group_list` | Input | Per-expert cumulative token counts or individual counts, shape `[num_experts]` | INT32 / INT64 | ND |
+| `x` | Input | Concatenated gate/up activations, shape `[S, 2N]` (copied contiguous if non-contiguous) | FP16 / BF16 | ND |
+| `group_list` | Input | Per-expert cumulative token counts or individual counts, non-empty 1D `[num_experts]` (contiguous or strided) | INT32 / INT64 | ND |
 | `group_list_type` | Attribute | `0` for cumulative counts; `1` for individual counts | Python int | Scalar |
 | `need_quant` | Attribute | Enable per-token INT8 quantization; default `True` | Python bool | Scalar |
 | `out` | Output | Shape `[S, N]`; INT8 when quantization is enabled, otherwise the input dtype | INT8 / FP16 / BF16 | ND |
@@ -31,49 +31,39 @@
 
 ## Constraints
 
-- All input tensors must be on the same NPU. The kernel uses flat row-major indexing; the wrapper does not make non-contiguous inputs contiguous.
-- `x` must be two-dimensional with an even last dimension. The validated floating-point input types are FP16 and BF16; INT8 is the quantized output type, not a validated input type for this operator.
-- `group_list` must be one-dimensional and non-empty (strided 1D views such as `group_list[::2]` are supported via `group_list.stride(0)`). Individual expert counts must be non-negative; cumulative counts must be non-negative and non-decreasing. Zero-token experts are allowed.
-- For all allocated output rows to be valid, the last cumulative count or the sum of individual counts must equal `S`. The wrapper validates the metadata dtype and `group_list_type`, but does not validate these count values or initialize unused output rows.
+- All input tensors must be on the same NPU. Non-contiguous `x` is materialized via `x.contiguous()` before launch.
+- `x` must be two-dimensional with an even last dimension (`2N`). The validated floating-point input types are FP16 and BF16.
+- `group_list` must be one-dimensional and non-empty; strided 1D views (such as `group_list[::2]`) are supported directly via `group_list.stride(0)`. Individual expert counts must be non-negative; cumulative counts must be non-negative and non-decreasing. Zero-token experts and `S == 0` / `total_rows <= 0` are handled safely without launching invalid work.
+- Valid row count is clamped on device to `S` (`tl.minimum(total_rows, num_rows)`) to prevent out-of-bounds memory access if expert metadata exceeds `x.shape[0]`.
 - All-zero activation rows are explicitly guarded (`inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)`) so quantization writes exact `0` outputs and `0.0` scale without relying on `0.0 / 0.0` NaN saturation.
 - When `need_quant=False`, the returned `scale` tensor is allocated but not written and must not be used.
+- `group_list_stride` and `num_rows` are listed in `do_not_specialize`, and `tl.num_programs(0)` replaces a constexpr core count, so dynamic token counts `S` do not trigger per-batch recompilation.
 
 ### Triton Ascend 3.6.0 compatibility
 
-Triton Ascend 3.6.0 does not support BF16 input to `tl.sigmoid`: sigmoid evaluates `1 / (1 + exp(-x))`, and its exponential step rejects BF16 input. Passing the BF16 gate directly to sigmoid therefore fails during compilation.
-
-This operator explicitly casts the gate to FP32 before calling sigmoid:
+Triton Ascend 3.6.0 does not support BF16 input to `tl.sigmoid`: sigmoid evaluates `1 / (1 + exp(-x))`, and its exponential step rejects BF16 input. Both `x1` and `x2` are promoted to FP32 at load before evaluating:
 
 ```python
-out = x1 * tl.sigmoid(x1.to(tl.float32)) * x2
+out = x1 * tl.sigmoid(x1) * x2
 ```
 
-The cast applies to both FP16 and BF16 inputs and moves FP32 conversion before the exponential and addition. The sigmoid result remains FP32 for the following multiplications. This works around the compiler's BF16 restriction while preserving the wrapper's floating-point input support; it does not add native BF16 sigmoid support to Triton Ascend.
-
-Final output dtypes are unchanged: quantized output is INT8 with FP32 scales, and non-quantized output has the input dtype. Intermediate numerical values, including derived scales and INT8 results, can differ due to the higher precision of the sigmoid calculation.
+Final output dtypes are unchanged: quantized output is INT8 with FP32 scales, and non-quantized output has the input dtype.
 
 ## Origin and Differences
 
-- **Origin**: The vLLM-Ascend Triton implementation was introduced in [PR #5161](https://github.com/vllm-project/vllm-ascend/pull/5161). An upstream vLLM source operator used as its base: N/A.
+- **Origin**: The vLLM-Ascend Triton implementation was introduced in [PR #5161](https://github.com/vllm-project/vllm-ascend/pull/5161).
 - **Differences**:
-    - Uses Ascend vector cores and `extract_slice` to process gate/up rows within a single kernel launch.
-    - Accepts expert token metadata in either cumulative-count or individual-count form.
-    - Fuses SwiGLU and optional per-token quantization. The normalized activation is cast through the input dtype before saturating INT8 conversion.
-    - Casts the sigmoid input to FP32 to avoid the BF16 compilation failure with Triton Ascend 3.6.0, as described above.
+    - Uses direct FP32 `gate`/`up` loads with balanced `tl.num_programs(0)` row distribution, single-pass UB-resident quantization for `HALF_COLS <= 8192`, and a 2-pass `COL_BLOCK_SIZE=2048` fallback for `HALF_COLS > 8192`.
+    - Accepts contiguous or strided 1D expert token metadata in either cumulative-count or individual-count form.
+    - Explicitly guards zero-scale rows and casts normalized activations through the input dtype before saturating INT8 conversion.
 
 ## Test Cases
 
-[`test_swiglu_quant.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_swiglu_quant.py) contains sixteen cases:
+[`test_swiglu_quant.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_swiglu_quant.py) covers:
 
-- Quantized correctness: FP16 `[1, 4096]` and BF16 `[65, 14336]`, each with both group-list modes. The BF16 case includes zero-token experts and multiple token rows.
-- MoE-derived correctness: four BF16 inputs `[2, 256]`, `[384, 4096]`, `[198, 4096]`, and `[2, 2048]`, using INT64 expert counts in count mode. These preserve the SwiGLU input shapes from the former W8A8 AllGather tests, with deterministic valid routing counts and empty experts. They directly test this kernel rather than the dispatcher/GMM/combine pipeline.
-- Caller contracts: four restored BF16 W8A8 AllGather combinations retain the original shapes, routing parameters, hardware marker, and final output-shape assertion. Integer weights and positive initialized scales provide valid quantized inputs. The test disables GMM/activation fusion and verifies that the MLP actually calls this local Triton implementation once, with contiguous BF16 activations, INT64 count-mode expert metadata, and counts covering every routed row. Its activation output and scales use the same numerical reference as the direct tests. This does not establish numerical accuracy of the full MoE pipeline.
-- Non-quantized correctness: FP16 and BF16 `[9, 4096]`, including a zero-token expert.
-- Invalid metadata: unsupported `group_list_type` and unsupported group-list dtype.
-
-The numerical reference computes SwiGLU in FP32. Quantized output is checked with `rtol=0, atol=1`; scale tolerances are `(rtol=5e-3, atol=1e-5)` for FP16 and `(rtol=2e-2, atol=1e-4)` for BF16. Non-quantized output uses `rtol=atol=5e-3` for FP16 and `rtol=atol=2e-2` for BF16. Output shapes and dtypes are also checked.
-
-Targeted validation of all sixteen cases, including the four restored caller combinations, passed on Ascend910B4-1 (A2) and Ascend950PR (A5), using Python 3.11.10, torch-npu 2.10.0.post7, and Triton Ascend 3.6.0. These results cover this test file; they do not establish full-model correctness or performance.
+- Quantized and non-quantized correctness across FP16 and BF16 in both cumsum and count modes, including MoE-routed shapes, non-16-aligned widths, and W8A8 AllGather caller contracts.
+- Wide intermediate widths (`HALF_COLS = 12288 > 8192`) exercising the 2-pass UB-safe fallback for both `need_quant=True` and `need_quant=False`.
+- All-zero rows (`scale == 0` guard), strided 1D `group_list[::2]` views (both cumsum and count modes), empty inputs (`S == 0`), and invalid metadata validation.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_swiglu_quant.py
