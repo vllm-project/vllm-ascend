@@ -15,10 +15,10 @@ hardware_notes:
     title: vLLM Ascend A5 image required
     body: Single-node TP8 on 8×950PR. Pin quay.io/ascend/vllm-ascend:nightly-main-a5 and overlay vLLM#53906 / vllm-ascend#15127. Do not pass --quantization ascend. --block-size 512 is required (kpool indexer). EP is not available on this interconnect.
   ascend_910b:
-    title: A2 W8A8 on two or four hosts
+    title: A2 W8A8 on four hosts
     body: >-
-      Use two 8-NPU hosts for TP8 × DP2 or four for disaggregated serving.
-      Both PD presets expose two Prefill and eight Decode endpoints.
+      Use four hosts for disaggregated serving (two Prefill and two
+      Decode). Both PD presets expose two Prefill and eight Decode endpoints.
       Select MemCache to share cached prefixes between Prefill hosts.
     link: &tutorial
       label: GLM-5.3-Flash deployment guide

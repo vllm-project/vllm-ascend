@@ -816,8 +816,8 @@ hardware_notes:
     title: Atlas A2 setup (nightly-main and 128g shm)
     body: >-
       Use quay.io/ascend/vllm-ascend:nightly-main with `--shm-size=128g` (Engram keeps
-      ~95 GiB in `/dev/shm` on the decode node for two-node 1P1D). Supports single-node TP8
-      and two-node 1P1D W4A8 disaggregation; mount `/etc/hccn.conf` read-only for PD.
+      ~95 GiB in `/dev/shm` on the decode node for two-node 1P1D). Supports
+      two-node 1P1D W4A8 disaggregation; mount `/etc/hccn.conf` read-only for PD.
     link:
       label: Ascend deployment
       href: '#ascend-deployment'
@@ -857,8 +857,8 @@ guide_sections:
       ports `28092, 28093`) on NPUs `4-7`, fronted by the Ascend Router or MindIE Coordinator on
       port `28087`.
     - **Atlas A2 (`ascend_910b`, default `W4A8`)**: `Eco-Tech/Qwen3.8-Flash-Next-w4a8` on
-      `quay.io/ascend/vllm-ascend:nightly-main` (`--shm-size=128g`), supporting single-node `TP8`
-      and two-node 1P1D (`TP4 x PP2` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
+      `quay.io/ascend/vllm-ascend:nightly-main` (`--shm-size=128g`), supporting
+      two-node 1P1D (`TP4 x PP2` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
 
     `enable_static_kernel` is set to `false` across all presets by default to avoid multi-hour
     cold-start compilation; enable `"enable_static_kernel": true` on Decode or single-node services

@@ -20,12 +20,11 @@ hardware_notes:
   ascend_910b:
     title: A2 W8A8C8 context limits
     body: >-
-      Use four 8-device hosts for 135,000 tokens with internal DP load
-      balancing. Eight hosts support 200,000 tokens with direct PD or
+      Eight hosts support 200,000 tokens with direct PD or
       MemCache. For 1M, select the long-context point under direct PD.
     link:
       label: A2 deployment
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-2-a2
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-3-a2
   ascend_910c:
     title: A3 W8A8C8 context limits
     body: >-
@@ -1789,13 +1788,13 @@ guide_sections:
 
     | Hardware | ModelScope checkpoint | Deployment |
     | --- | --- | --- |
-    | A2 | [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) | Four nodes, DP4 × TP8, 135,000 tokens |
+    | A2 | [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) | Four-host PD: PCP8 × PP4 Prefill and DP16 × TP2 Decode, 200,000 tokens |
     | A3 | [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) | One node, TP16, 32,768 tokens or two nodes, DP8 × TP4, 202,752 tokens |
     | 950DT | [W8A8C8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) | Two nodes, TP8 × PP2, 135,000 tokens |
     | 950DT | [W4A4C8 MXFP4](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w4a4c8-mxfp4) | One node, TP8, 135,000 tokens. Review the [accuracy warning](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm53-w4a4c8-accuracy-notice) before use. |
 
     Set `HEAD_IP` to the first node's address, `NODE_IP` to each node's
-    local address and `IFACE_NAME` to its network interface. The A2 and A3
+    local address and `IFACE_NAME` to its network interface. The A3
     multi-node presets use internal DP load balancing on RPC port 12980.
     Keep rank 0 implicit on the API node. Run the other nodes headless.
 
