@@ -226,9 +226,6 @@ class HardwareCapability(Enum):
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
     # This is independent of whether custom ops are enabled by default.
     RUNTIME_CUSTOM_OPS = auto()
-    # The fused add+RMSNorm+bias custom op needs aclnnAddRmsNormBias, which
-    # CANN does not provide for A6 (no libopapi symbol, no ascend960dt kernel).
-    ADD_RMS_NORM_BIAS_OP = auto()
     # Legacy implementation selector: install the standard worker patch bundle.
     STANDARD_WORKER_PATCHES = auto()
     # Legacy implementation selector: install the standard Mamba platform patch.
@@ -377,6 +374,8 @@ class HardwareProfile:
     requires_2d_nz_linear_input: bool = False
     # The MemCache KV pool must own its capacity in a separate LocalService.
     memcache_requires_standalone: bool = False
+    # Use uniform token counts and MC2 active masks when MegaMoE is enabled.
+    megamoe_requires_dp_sync: bool = False
     # A5 uses mixed softmax for compatibility with CANN GBSA packages that
     # reject BF16 precision 0. A3 retains FP32 online softmax.
     minimax_m3_gbsa_bf16_softmax_precision: int = 0
@@ -423,7 +422,6 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
-        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
@@ -481,6 +479,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             device_addressing_mode=DeviceAddressingMode.DIRECT,
             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
+            megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
@@ -517,6 +516,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
             moe_comm_policy=MoECommPolicy.FUSED_OR_CAPACITY,
             memcache_requires_standalone=True,
+            megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
@@ -632,40 +632,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,
-                    HardwareCapability.ADD_RMS_NORM_BIAS_OP,
-                }
-            ),
-        ),
-        AscendDeviceType.A6: HardwareProfile(
-            _device_type=AscendDeviceType.A6,
-            attention_backend_family=AttentionBackendFamily.STANDARD,
-            cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
-            default_worker_cls=_DEFAULT_WORKER_CLS,
-            device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED,
-            device_addressing_mode=DeviceAddressingMode.DIRECT,
-            weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
-            moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
-            quantization_backend_family=QuantizationBackendFamily.STANDARD,
-            native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit minimal whitelist of capabilities verified on Ascend 960
-            # (DT) or required by its baseline runtime paths. Model-specific and
-            # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
-            # Engram, Kimi/MiniMax/Qwen4Exp, etc.) are intentionally omitted
-            # until validated in their respective follow-up PRs.
-            capabilities=frozenset(
-                {
-                    HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
-                    HardwareCapability.CLUSTER_CPU_TOPOLOGY,
-                    HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
-                    HardwareCapability.DSV4_COMPRESSED_CACHE,
-                    HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
-                    HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
-                    HardwareCapability.FP8_ATTENTION,
-                    HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
-                    HardwareCapability.INDEXER_QUANT_CACHE,
-                    HardwareCapability.RUNTIME_CUSTOM_OPS,
-                    HardwareCapability.STANDARD_MAMBA_PATCH,
-                    HardwareCapability.STANDARD_WORKER_PATCHES,
                 }
             ),
         ),

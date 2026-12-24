@@ -53,7 +53,9 @@ def engram_config():
 @pytest.mark.parametrize(
     "draft,shared,dp,pcp",
     [
+        (False, None, 1, 1),
         (False, None, 4, 1),
+        (True, None, 1, 2),
         (True, None, 4, 1),
         (False, False, 2, 2),
         (True, True, 4, 1),
@@ -82,8 +84,7 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
     assert type(config.engram_config) is EngramConfig
     if original is not None:
         assert config.engram_config is original
-    # This CPU-offload, multi-DP fixture resolves shared memory to True by default.
-    expected_dp_shared_memory = True if shared is None else bool(shared)
+    expected_dp_shared_memory = (dp > 1 or pcp > 1) if shared is None else shared
     assert config.engram_config.dp_shared_memory == expected_dp_shared_memory
 
 
@@ -230,7 +231,7 @@ def test_qwen4_ple_resolution_and_validation_on_npu(engram_config, architecture)
 
 
 def test_qwen4_moe_ple_limits(engram_config):
-    from vllm.config import EngramConfig
+    from vllm.config import EngramConfig, VllmConfig
 
     from vllm_ascend.models.config import _validate_engram_config
 
@@ -241,8 +242,8 @@ def test_qwen4_moe_ple_limits(engram_config):
     )
 
     config.engram_config = EngramConfig(cpu_offload=True, disk_offload=True)
-    with pytest.raises(ValueError, match="disk offload"):
-        _validate_engram_config(config)
+    with pytest.raises(ValueError, match="disk_offload requires"):
+        VllmConfig._resolve_and_verify_engram_config(config)
 
     config.engram_config = EngramConfig(cpu_offload=True, embedding_across_dp=True)
     with pytest.raises(ValueError, match="ETP=TP without THP"):

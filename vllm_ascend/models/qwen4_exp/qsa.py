@@ -2105,6 +2105,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         use_mxfp4 = kv_format is QSAKVCacheFormat.MXFP4_C4
         use_int8_c8 = kv_format is QSAKVCacheFormat.INT8_C8
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self._write_index_payload = use_pcp
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
         if use_dcp and kv_format.is_mx:
@@ -2227,8 +2228,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         if (
             not hisparse
-            and kv_format is QSAKVCacheFormat.BF16
-            and indexer_format is QSAIndexerFormat.BF16
+            and (
+                (kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16)
+                or (use_mxfp8 and indexer_format is QSAIndexerFormat.FP8_E4M3 and not use_pcp and not self.is_mtp_qsa)
+            )
             and use_qsa_hotpath()
             and self.attn_output_gate
             and vllm_config.lora_config is None
@@ -2250,7 +2253,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if (
+        # A merged C8 layer no longer owns an independent index_qk_proj.
+        # Keep the original fallback for all unmerged quantized layouts.
+        if not self.fuse_indexer_projection and (
             layer_kv_format(self) is not QSAKVCacheFormat.BF16
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
@@ -2485,6 +2490,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mrope_section=list(self.rotary_emb.mrope_section),
             rope_dim=self.rotary_emb.rotary_dim,
             index_projection=index_projection,
+            planar_kv=layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8,
+            write_index_payload=self._write_index_payload,
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:

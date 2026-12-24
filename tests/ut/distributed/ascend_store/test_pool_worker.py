@@ -1591,7 +1591,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                     if (stage, rank) == (0, 1):
                         with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
                             scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
-                        store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
+                        store.exists.side_effect = lambda keys: [int(key in published) for key in keys]
                         hit_request = SimpleNamespace(
                             request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
                         )
@@ -1611,7 +1611,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertFalse(events[41].is_set())
                         self.assertEqual(store.store.batch_copy.call_count, 6)
                         self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (16, False))
-                        self.assertCountEqual(store.batch_is_readable.call_args.args[0], published)
+                        self.assertCountEqual(store.exists.call_args.args[0], published)
 
                     while worker.current_layer < num_layers:
                         worker.save_kv_layer(metadata)
@@ -2256,6 +2256,19 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.register_kv_caches(kv_caches)
         self.assertEqual(len(worker.group_kv_caches_base_addr[0]), 2)
         worker.m_store.register_buffer.assert_called_once()
+
+    def test_registration_failure_does_not_start_transfers(self):
+        worker = make_worker(self, kv_role="kv_both")
+        worker.kv_cache_config.num_blocks = 100
+        cache = MagicMock()
+        cache.shape = [100, 16, 8, 64]
+        cache.element_size.return_value = 2
+        cache.data_ptr.return_value = 10000
+        worker.m_store.register_buffer.side_effect = RuntimeError("registration failed")
+        with patch.object(worker, "_start_kv_transfer_threads") as start:
+            with self.assertRaisesRegex(RuntimeError, "registration failed"):
+                worker.register_kv_caches({"layer.0": (cache, cache)})
+            start.assert_not_called()
 
     def test_register_nope_cache_skips_empty_rope_view(self):
         # A NoPE RoPE view is empty but retains its parent's backing storage.
@@ -5749,11 +5762,14 @@ class TestLazyInitGate(unittest.TestCase):
         role="kv_producer",
         a5=False,
         version="25.5.1",
+        kv_cache_config=None,
     ) -> MagicMock:
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.backend = "mooncake"
+        worker.backend_name = worker.backend
+        worker.kv_cache_config = kv_cache_config
         worker.kv_role = role
         worker.use_compress = use_compress
         worker.use_sparse = use_sparse
@@ -5778,6 +5794,13 @@ class TestLazyInitGate(unittest.TestCase):
         else:
             driver.assert_called_once()
         return backend_cls
+
+    def test_hisparse_reuses_standard_mooncake_backend_arguments(self):
+        plain = self._run_init_backend(False, True, "fp8", a5=True)
+        self.assertNotIn("use_hisparse", plain.call_args.kwargs)
+        cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source")])
+        mixed = self._run_init_backend(False, True, "fp8", a5=True, kv_cache_config=cache)
+        self.assertEqual(mixed.call_args.kwargs, plain.call_args.kwargs)
 
     def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
         for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):

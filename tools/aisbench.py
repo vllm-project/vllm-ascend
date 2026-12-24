@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import pprint
 import signal
 import subprocess
 import tempfile
@@ -131,19 +132,29 @@ class AisbenchRunner:
             return
         self.benchmark_name = str(aisbench_config.get("benchmark_name", "unknown"))
         self.benchmark_artifact_name = str(aisbench_config.get("benchmark_artifact_name", self.benchmark_name))
-        self.dataset_path = aisbench_config.get("dataset_path_local")
-        if not self.dataset_path:
-            self.dataset_path = maybe_download_from_modelscope(aisbench_config["dataset_path"], repo_type="dataset")
+        self.dataset_conf = aisbench_config.get("dataset_conf")
+        self.synthetic_config = aisbench_config.get("synthetic_config")
+        if self._is_synthetic_dataset():
+            if self.task_type != "performance":
+                raise ValueError("Synthetic datasets only support the performance task type")
+            if not isinstance(self.synthetic_config, dict):
+                raise ValueError("synthetic_config is required for a synthetic dataset benchmark")
+            self.dataset_path = None
+        else:
+            self.dataset_path = aisbench_config.get("dataset_path_local")
+            if not self.dataset_path:
+                self.dataset_path = maybe_download_from_modelscope(aisbench_config["dataset_path"], repo_type="dataset")
         self.model_path = aisbench_config.get("model_path")
         if not self.model_path:
             self.model_path = maybe_download_from_modelscope(model)
-        assert self.dataset_path is not None and self.model_path is not None, (
-            f"Failed to download dataset or model: dataset={self.dataset_path}, model={self.model_path}"
-        )
+        assert self.model_path is not None, f"Failed to download model: model={self.model_path}"
+        if not self._is_synthetic_dataset():
+            assert self.dataset_path is not None, f"Failed to download dataset: dataset={self.dataset_path}"
         self._prepare_profiling()
         self.request_conf = aisbench_config["request_conf"]
-        self.dataset_conf = aisbench_config.get("dataset_conf")
         self.num_prompts = aisbench_config.get("num_prompts")
+        if self._is_synthetic_dataset() and self.num_prompts is None:
+            self.num_prompts = self.synthetic_config.get("num_prompts")
         self.max_out_len = aisbench_config["max_out_len"]
         self.batch_size = aisbench_config["batch_size"]
         self.request_rate = aisbench_config.get("request_rate", 0)
@@ -247,6 +258,61 @@ class AisbenchRunner:
         result = controller.finish()
         collect_raw_artifacts(profile_root(), self.benchmark_artifact_name, self.profile_targets, result)
 
+    def _is_synthetic_dataset(self) -> bool:
+        return isinstance(self.dataset_conf, str) and self.dataset_conf.startswith("synthetic/")
+
+    def _render_synthetic_dataset_conf(self, content: str) -> str:
+        """Replace the inline tokenid template config with values from the SIT YAML."""
+        config = self.synthetic_config
+        if not isinstance(config, dict):
+            raise ValueError("synthetic_config must be a mapping for synthetic dataset benchmarks")
+        if self.dataset_conf != "synthetic/synthetic_gen_tokenid":
+            raise ValueError(
+                "Only synthetic/synthetic_gen_tokenid is supported; "
+                "the legacy synthetic/synthetic_gen template reads a shared config file"
+            )
+        input_len = config.get("input_len")
+        if not isinstance(input_len, int) or isinstance(input_len, bool) or input_len <= 0:
+            raise ValueError(f"synthetic_config.input_len must be a positive integer, got {input_len!r}")
+        prefix_len = config.get("prefix_len", 0)
+        if not isinstance(prefix_len, int) or isinstance(prefix_len, bool) or not 0 <= prefix_len <= input_len:
+            raise ValueError(f"synthetic_config.prefix_len must be in [0, input_len], got {prefix_len!r}")
+        output_len = config.get("output_len", self.max_out_len)
+        if output_len != self.max_out_len:
+            raise ValueError(
+                f"synthetic_config.output_len ({output_len!r}) must equal max_out_len ({self.max_out_len!r})"
+            )
+        num_prompts = config.get("num_prompts", self.num_prompts)
+        if not isinstance(num_prompts, int) or isinstance(num_prompts, bool) or num_prompts <= 0:
+            raise ValueError(f"synthetic_config.num_prompts must be a positive integer, got {num_prompts!r}")
+        if self.num_prompts is not None and num_prompts != self.num_prompts:
+            raise ValueError(
+                f"synthetic_config.num_prompts ({num_prompts!r}) must equal num_prompts ({self.num_prompts!r})"
+            )
+
+        synthetic_config = {
+            "Type": "tokenid",
+            "RequestCount": num_prompts,
+            "TrustRemoteCode": False,
+            "TokenIdConfig": {"RequestSize": input_len, "PrefixLen": prefix_len},
+        }
+        if "seed" in config:
+            raise ValueError(
+                "AISBench synthetic_gen_tokenid does not support a prompt-generation seed; "
+                "use the top-level seed for inference sampling and remove synthetic_config.seed"
+            )
+        replacement = "synthetic_config = " + pprint.pformat(synthetic_config, width=120)
+        content, count = re.subn(
+            r"^synthetic_config\s*=\s*\{.*?^\}",
+            lambda _: replacement,
+            content,
+            count=1,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        if count != 1:
+            raise ValueError(f"Could not find synthetic_config in AISBench dataset config: {self.dataset_conf}")
+        return content
+
     def _init_dataset_conf(self):
         if self.task_type in ("accuracy", "spec_decode"):
             dataset_name = os.path.basename(self.dataset_path)
@@ -260,7 +326,10 @@ class AisbenchRunner:
                 self.dataset_path = os.path.join(self.dataset_path, "textvqa_val.jsonl")
             with open(conf_path, encoding="utf-8") as f:
                 content = f.read()
-            content = re.sub(r"path=.*", f'path="{self.dataset_path}",', content)
+            if self._is_synthetic_dataset():
+                content = self._render_synthetic_dataset_conf(content)
+            else:
+                content = re.sub(r"path=.*", f'path="{self.dataset_path}",', content)
             if self.profile_marker is not None:
                 content, replacements = re.subn(r"\btype\s*=\s*GenInferencer\b", "type=TimedGenInferencer", content)
                 if replacements == 0:
