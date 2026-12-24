@@ -1619,6 +1619,45 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(meta.requests[0].token_ids, list(range(32, 48)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_decode_event_includes_accepted_drafts(self, mock_client_cls):
+        config = self._make_config(kv_role="kv_both", extra_config={"save_decode_cache": True})
+        config.kv_events_config = MagicMock(enable_kv_cache_events=True)
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        init_none_hash(sha256)
+        request = Request(
+            request_id="r1",
+            prompt_token_ids=list(range(44)),
+            sampling_params=SamplingParams(max_tokens=16),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256, 0),
+        )
+        request.num_computed_tokens = 44
+        request.append_output_token_ids(44)
+        scheduler._unfinished_requests["r1"] = (request, [[0, 1, 2]])
+        scheduler._request_trackers["r1"] = RequestTracker(
+            req_id="r1",
+            token_len=44,
+            allocated_block_ids=[0, 1, 2],
+            num_prompt_tokens=44,
+            num_saved_tokens=32,
+            token_ids=list(range(44)),
+        )
+
+        output = self._make_running_chunk_output(([3],), num_computed_tokens=44)
+        output.num_scheduled_tokens["r1"] = 4
+        self.assertFalse(self._build_connector_meta(scheduler, output).requests)
+
+        # Two of three drafts were accepted. The computed offset is now 47,
+        # but the previous step could only record token IDs through 44.
+        request.num_computed_tokens = 47
+        request.append_output_token_ids([45, 46, 47])
+        output = self._make_running_chunk_output(None, num_computed_tokens=47)
+        output.num_scheduled_tokens["r1"] = 4
+        (saved,) = self._build_connector_meta(scheduler, output).requests
+        self.assertEqual((saved.save_start_token, saved.save_end_token), (32, 48))
+        self.assertEqual(saved.get_event_token_ids(32, 48), list(range(32, 48)))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_chunk_reloads_prefix_with_layer_reuse(self, mock_client_cls):
         for backend in ("memcache", "mooncake"):
             with self.subTest(backend=backend):
