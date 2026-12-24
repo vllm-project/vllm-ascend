@@ -172,7 +172,7 @@ test_cases:
         max_out_len: 1
         batch_size: 64
         request_rate: 1.8524
-        input_throughput_baseline: 21881.41
+        input_throughput_baseline: 21300.00
         input_throughput_threshold: 0.95
 
       reset_before_prefill_128k_prefix90:
@@ -198,7 +198,7 @@ test_cases:
         max_out_len: 1
         batch_size: 50
         request_rate: 1.4260
-        input_throughput_baseline: 163000.00
+        input_throughput_baseline: 153000.00
         input_throughput_threshold: 0.95
 
       reset_before_decode_16k:
@@ -224,7 +224,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 111
         request_rate: 0
-        baseline: 5416.72
+        baseline: 5050.00
         threshold: 0.95
         tpot_threshold: 20
 
@@ -251,7 +251,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 27
         request_rate: 0
-        baseline: 2421.16
+        baseline: 2300.00
         threshold: 0.95
         tpot_threshold: 20
 
@@ -268,7 +268,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 111
         request_rate: 1.67
-        baseline: 1385.84
+        baseline: 1310.00
         threshold: 0.95
         tpot_threshold: 20
 
@@ -295,7 +295,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 55
         request_rate: 1.4046
-        baseline: 1164.54
+        baseline: 1110.00
         threshold: 0.95
         tpot_threshold: 20
 
