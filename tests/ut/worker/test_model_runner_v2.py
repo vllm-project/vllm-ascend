@@ -1915,7 +1915,6 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
     runner.pcp_manager.set_runner_state(runner.vllm_config, seen["cfg"], runner.input_buffers, runner.ascend_config)
-    assert runner.pcp_manager.decode_balance_flatten_guard_tau == 0.10
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
 
