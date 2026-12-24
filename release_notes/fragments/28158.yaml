@@ -1,0 +1,7 @@
+pr: 28158
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore now saves the final full prompt block when chunked prefill
+      finishes in an already allocated block with `save_decode_cache=false`.
+      Later requests can reuse that block without recomputing its tokens.
