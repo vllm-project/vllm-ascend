@@ -2582,6 +2582,22 @@ guide_sections:
       `--workers 4` to the A3 and 950DT proxy command and use port 1999.
       A2 uses port 2999.
 
+    #### DSpark benchmarking on A3
+
+    For A3 W4A8 performance benchmarks with direct PD or a Memcache pool,
+    replace `--speculative-config` on the Decode node only with the option below.
+    It simulates a mean acceptance length of 4.4 tokens per decoding step.
+    Keep the original DSpark configuration for serving and accuracy evaluation.
+
+    ```bash
+    --speculative-config '{
+      "method": "dspark",
+      "num_speculative_tokens": 5,
+      "rejection_sample_method": "synthetic",
+      "synthetic_acceptance_length": 4.4
+    }'
+    ```
+
     #### KV cache pools
 
     Choose the Memcache preset for 910B/910C/950DT, or the Mooncake preset
