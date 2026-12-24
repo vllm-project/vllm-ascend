@@ -373,6 +373,20 @@ class AscendMLAAttention(MLAAttention):
         return head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8
 
 
+def _mask_empty_context_lse(lse: torch.Tensor, query_ends: list[int], kv_ends: list[int]) -> None:
+    """Mark queries without KV in this chunk as absent for npu_attention_update."""
+    # FIA with concatenated Q/K can zero the output but leave its LSE unwritten.
+    # Use the same +inf sentinel as split-RoPE FIA. Coalesce adjacent empty
+    # requests using the host-side cumulative lengths, without reading the NPU.
+    query_start = kv_start = 0
+    for index, (query_end, kv_end) in enumerate(zip(query_ends, kv_ends)):
+        if kv_end != kv_start:
+            query_start = query_end
+            kv_start = kv_end
+        elif index + 1 == len(kv_ends) or kv_ends[index + 1] != kv_end:
+            lse[query_start:query_end].fill_(float("inf"))
+
+
 @dataclass
 class ChunkedContextMetadata:
     """
@@ -1987,6 +2001,8 @@ class AscendMLAImpl(MLAAttentionImpl):
 
             if chunk_lse.dim() == 2:
                 chunk_lse = chunk_lse.transpose(0, 1).unsqueeze(-1)
+            if self.head_padding > 0 or self.qk_rope_head_dim == 0:
+                _mask_empty_context_lse(chunk_lse, actual_seq_lengths_q, actual_seq_lengths_kv)
             chunk_out = chunk_out.to(torch.float32)
             chunk_lse = chunk_lse.to(torch.float32)
             out_list.append(chunk_out.reshape(num_tokens * H, D))

@@ -38,6 +38,57 @@ class TestMistral5Nano(unittest.TestCase):
         _, _, kv, index = page_maps(torch.tensor([[3, 1]]), torch.tensor([511, 135, -1]), 128)
         torch.testing.assert_close((kv, index), (torch.tensor([607, 167, -1]), torch.tensor([2559, 1159, -1])))
 
+    def test_lightning_indexer_head_padding(self):
+        sparse = self._import_nano("sparse")
+        q = torch.zeros(1, 1, 256, dtype=torch.bfloat16)
+        args = (None, None, None, None, None, None, 2048)
+        with (
+            patch.object(sparse.torch_npu, "npu_lightning_indexer", return_value=(None, None), create=True) as indexer,
+            patch.object(
+                sparse.torch_npu,
+                "npu_sparse_flash_attention",
+                return_value=(torch.cat((q, q), -1), None, None),
+                create=True,
+            ),
+        ):
+            for heads in (4, 8):
+                with self.subTest(heads=heads):
+                    iq = torch.ones(1, heads, 128, dtype=q.dtype)
+                    weights = torch.arange(1, heads + 1, dtype=torch.float32).reshape(1, heads)
+                    sparse.native_attention(q, iq, weights, *args)
+                    actual = indexer.call_args.kwargs
+                    torch.testing.assert_close(actual["query"], F.pad(iq, (0, 0, 0, 8 - heads)))
+                    torch.testing.assert_close(actual["weights"], F.pad(weights.to(q.dtype), (0, 8 - heads)))
+                    if heads == 8:
+                        self.assertIs(actual["query"], iq)
+
+    def test_flash_sparse_indexer_geometry(self):
+        text = SimpleNamespace(
+            hidden_size=5632,
+            moe_latent_size=1536,
+            linear_num_householder=3,
+            index_topk=2048,
+            index_n_heads=4,
+            index_head_dim=128,
+            num_key_value_heads=1,
+            head_dim=256,
+        )
+        model = SimpleNamespace(
+            hf_text_config=text,
+            hf_config=text,
+            dtype=torch.bfloat16,
+            multimodal_config=None,
+            quantization=None,
+            quantization_config=None,
+            model_arch_config=SimpleNamespace(quantization_config=None),
+            max_model_len=2049,
+        )
+        with self.assertRaisesRegex(ValueError, "sparse MQA"):
+            Mistral5NanoConfig.verify_and_update_model_config(model)
+        text.index_n_heads = 8
+        Mistral5NanoConfig.verify_and_update_model_config(model)
+        self.assertEqual(text.nano_topk, 2048)
+
     def test_nano_decode_graph_is_opt_in(self):
         config = SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=True),
