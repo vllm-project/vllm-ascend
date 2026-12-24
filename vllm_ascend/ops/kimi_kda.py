@@ -7,7 +7,6 @@ from os import getenv
 import torch
 import torch_npu
 from einops import rearrange
-from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import divide
@@ -41,6 +40,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.ops.fla_utils import make_missing_fla_op
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
     HeadParallelMergedColumnLinear,
@@ -62,6 +62,12 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
+
+try:
+    from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
+except ImportError as _fla_import_err:
+    causal_conv1d_fn = make_missing_fla_op("causal_conv1d_fn", _fla_import_err)
+    causal_conv1d_update = make_missing_fla_op("causal_conv1d_update", _fla_import_err)
 
 if HAS_TILELANG:
     from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify

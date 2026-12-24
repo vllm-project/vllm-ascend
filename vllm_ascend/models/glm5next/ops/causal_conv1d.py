@@ -3,11 +3,17 @@
 """AscendC short convolution for GLM prefill, decode and MTP verification."""
 
 import torch
-from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ops.fla_utils import make_missing_fla_op
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
+
+try:
+    from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
+except ImportError as _fla_import_err:
+    causal_conv1d_fn = make_missing_fla_op("causal_conv1d_fn", _fla_import_err)
+    causal_conv1d_update = make_missing_fla_op("causal_conv1d_update", _fla_import_err)
 
 
 def causal_conv1d(

@@ -21,11 +21,6 @@ from inspect import signature
 import torch
 import torch_npu
 from einops import rearrange
-from fla_npu.ops.ascendc import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
-    recurrent_gated_delta_rule,
-)
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
@@ -53,6 +48,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.ops.fla_utils import make_missing_fla_op
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -65,6 +61,17 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
+
+try:
+    from fla_npu.ops.ascendc import (
+        causal_conv1d_fn,
+        causal_conv1d_update,
+        recurrent_gated_delta_rule,
+    )
+except ImportError as _fla_import_err:
+    causal_conv1d_fn = make_missing_fla_op("causal_conv1d_fn", _fla_import_err)
+    causal_conv1d_update = make_missing_fla_op("causal_conv1d_update", _fla_import_err)
+    recurrent_gated_delta_rule = make_missing_fla_op("recurrent_gated_delta_rule", _fla_import_err)
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
