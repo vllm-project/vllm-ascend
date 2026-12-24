@@ -47,8 +47,8 @@ Prepare the role-specific Ascend-quantized Hy4.1-Flash checkpoints, including th
 
 | Weight Version | Deployment | Download Links |
 | --- | --- | --- |
-| Hy4.1-Flash W4A4, BF16 Engram | Prefill (DP4) | Pending publication (Hugging Face and ModelScope) |
-| Hy4.1-Flash W4A8, INT8 Engram (group size 16) | Decode (DP8) | Pending publication (Hugging Face and ModelScope) |
+| Hy4.1-Flash W4A4, BF16 Engram | Prefill (DP4) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Hy4.1-flash-w4a4c8-mxfp4 ) |
+| Hy4.1-Flash W4A8, INT8 Engram (group size 16) | Decode (DP8) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Hy4.1-flash-w4a8c8-mxfp) |
 
 Both checkpoints use the same 42-layer language-model architecture. Use `--quantization ascend`, BF16 computation, FP8 KV cache and FP8 indexer cache on both roles. The Decode checkpoint supplies the DFly draft weights.
 
