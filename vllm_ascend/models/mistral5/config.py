@@ -10,28 +10,30 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config):
         config = model_config.hf_text_config
-        if (config.hidden_size, config.moe_latent_size, config.linear_num_householder) != (3072, 768, 3):
-            raise ValueError("Ascend Mistral 5 currently supports the Nano preview checkpoint only")
+        geometry = (config.hidden_size, config.moe_latent_size, config.linear_num_householder)
+        index_heads = {(3072, 768, 3): 4, (5632, 1536, 3): 8}.get(geometry)
+        if index_heads is None:
+            raise ValueError("Ascend Mistral 5 currently supports the Nano and Flash preview checkpoints only")
         if model_config.dtype != torch.bfloat16:
-            raise ValueError("Mistral 5 Nano requires --dtype bfloat16")
+            raise ValueError("Mistral 5 requires --dtype bfloat16")
         mm = model_config.multimodal_config
         if mm is not None and not mm.language_model_only:
-            raise ValueError("Mistral 5 Nano requires --language-model-only")
+            raise ValueError("Mistral 5 requires --language-model-only")
         if model_config.quantization or model_config.quantization_config:
-            raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
+            raise ValueError("Mistral 5 uses the original MXFP4 checkpoint. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
         if quant and quant.get("quant_method") != "mistral5":
-            raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")
+            raise ValueError("Mistral 5 requires the original Mistral 5 MXFP4 checkpoint")
 
         if config.index_topk != 2048 or model_config.max_model_len > 1_048_576:
-            raise ValueError("Nano MQA requires --max-model-len 1048576 or less (prompt plus output)")
+            raise ValueError("Mistral 5 MQA requires --max-model-len 1048576 or less (prompt plus output)")
         if model_config.max_model_len > config.index_topk and (
             config.index_n_heads,
             config.index_head_dim,
             config.num_key_value_heads,
             config.head_dim,
-        ) != (4, 128, 1, 256):
-            raise ValueError("Sparse Nano requires four 128-wide index heads and one 256-wide KV head")
+        ) != (index_heads, 128, 1, 256):
+            raise ValueError("Invalid sparse MQA head geometry for Mistral 5")
         # Avoid selecting MLA/SFA and its hybrid page packing for ordinary MQA.
         config.nano_topk = config.index_topk
         del config.index_topk
@@ -48,15 +50,15 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         cache = vllm_config.cache_config
         parallel = vllm_config.parallel_config
         if vllm_config.speculative_config:
-            raise ValueError("Nano does not support speculative decoding")
+            raise ValueError("Mistral 5 does not support speculative decoding")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_ssm_cache_dtype not in ("auto", "float32")
         ):
-            raise ValueError("Nano requires BF16 KV and convolution history with FP32 recurrent state")
+            raise ValueError("Mistral 5 requires BF16 KV and convolution history with FP32 recurrent state")
         if parallel.tensor_parallel_size not in (1, 2, 4, 8):
-            raise ValueError("Nano TP size must divide both 16 attention heads and 24 GDP heads")
+            raise ValueError("Mistral 5 requires tensor parallel size 1, 2, 4 or 8")
         if (
             parallel.enable_expert_parallel
             or parallel.data_parallel_size != 1
@@ -64,17 +66,17 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             or parallel.decode_context_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
         ):
-            raise ValueError("Nano supports tensor parallelism only")
+            raise ValueError("Mistral 5 supports tensor parallelism only")
         # vLLM resolves --enforce-eager after this hook. Keep decode graphs opt-in.
         if not vllm_config.model_config.enforce_eager:
             compilation = vllm_config.compilation_config
             if compilation.mode:
-                raise ValueError("Nano requires compilation mode NONE")
+                raise ValueError("Mistral 5 requires compilation mode NONE")
             compilation.mode = CompilationMode.NONE
             if not compilation.cudagraph_mode:
                 compilation.cudagraph_mode = CUDAGraphMode.NONE
             if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
-                raise ValueError("Nano supports eager execution or FULL_DECODE_ONLY ACLGraph")
+                raise ValueError("Mistral 5 supports eager execution or FULL_DECODE_ONLY ACLGraph")
         cache.mamba_ssm_cache_dtype = "float32"
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
