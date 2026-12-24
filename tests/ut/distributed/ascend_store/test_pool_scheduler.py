@@ -490,6 +490,24 @@ class TestKVPoolScheduler(unittest.TestCase):
         request.block_hashes = [b"h"] * num_hashes
         return request
 
+    def test_hybrid_pool_access_still_requires_prefix_caching(self):
+        state = LegacyMambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="none")
+        cache = MagicMock(kv_cache_groups=[KVCacheGroupSpec(["layer.0"], state)])
+        for role, extra in (
+            ("kv_both", {}),
+            ("kv_both", {"enable_lookup": False}),
+            ("kv_producer", {}),
+            ("kv_consumer", {"enable_lookup": True}),
+            ("kv_consumer", {"save_decode_cache": True}),
+        ):
+            with self.subTest(role=role, extra=extra):
+                config = self._make_config(role, extra)
+                config.kv_transfer_config.kv_connector = "AscendStoreConnector"
+                config.model_config.is_hybrid = True
+                config.cache_config.enable_prefix_caching = False
+                with self.assertRaisesRegex(NotImplementedError, "requires prefix caching"):
+                    KVPoolScheduler(config, False, cache)
+
     def test_enable_lookup_role_defaults_and_overrides(self):
         cases: tuple[tuple[str, dict[str, bool], bool], ...] = (
             ("kv_producer", {}, True),
@@ -684,7 +702,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         self.assertCountEqual(pool.free_blocks.call_args.args[0], pool.blocks[1:])
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.infer_cacheable_group_ids")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config.infer_cacheable_group_ids")
     def test_noncacheable_swa_group_is_not_retained(self, mock_cacheable_groups, mock_client_cls):
         mock_cacheable_groups.return_value = [0]
         groups = [
@@ -2566,99 +2584,12 @@ class TestKVPoolSchedulerUpdateStateAfterAllocBranches(unittest.TestCase):
         self.assertTrue(load_spec.can_load)
 
 
-class _PrefixHitManager:
-    """FA manager whose find_longest_cache_hit returns (blocks, hit_length)."""
-
-    @classmethod
-    def find_longest_cache_hit(
-        cls,
-        block_hashes,
-        max_length,
-        kv_cache_group_ids,
-        block_pool,
-        kv_cache_spec,
-        drop_eagle_block=False,
-        alignment_tokens=16,
-        **kwargs,
-    ):
-        computed: tuple[list, ...] = tuple([] for _ in kv_cache_group_ids)
-        max_blocks = max_length // kv_cache_spec.block_size
-        for block_hash in list(block_hashes)[:max_blocks]:
-            cached = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
-            if not cached:
-                break
-            for blocks, block in zip(computed, cached):
-                blocks.append(block)
-        return computed, len(computed[0]) * kv_cache_spec.block_size
-
-
-class _SparseSWAHitManager(_PrefixHitManager):
-    """SWA manager: only segment-tail blocks are reachable/hit."""
-
-    @classmethod
-    def reachable_block_mask(
-        cls,
-        start_block,
-        end_block,
-        alignment_tokens,
-        kv_cache_spec,
-        use_eagle,
-        retention_interval=None,
-        **kwargs,
-    ):
-        if alignment_tokens is None:
-            return None
-        per_segment = max(alignment_tokens // kv_cache_spec.block_size, 1)
-        return [(idx + 1) % per_segment == 0 for idx in range(start_block, end_block)]
-
-    @classmethod
-    def find_longest_cache_hit(
-        cls,
-        block_hashes,
-        max_length,
-        kv_cache_group_ids,
-        block_pool,
-        kv_cache_spec,
-        drop_eagle_block=False,
-        alignment_tokens=16,
-        **kwargs,
-    ):
-        # Right-to-left search for a cached run ending on an aligned boundary.
-        block_size = kv_cache_spec.block_size
-        max_num_blocks = max_length // block_size
-        computed: tuple[list, ...] = tuple([None] * max_num_blocks for _ in kv_cache_group_ids)
-        for i in range(max_num_blocks - 1, -1, -1):
-            cached = block_pool.get_cached_block(block_hashes[i], kv_cache_group_ids)
-            if not cached:
-                continue
-            if (i + 1) * block_size % alignment_tokens != 0:
-                continue
-            for blocks, block in zip(computed, cached):
-                blocks[i] = block
-            return computed, (i + 1) * block_size
-        return computed, 0
-
-
 class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
     """_get_layerwise_hit_tokens with the reachability coordinator.
 
     Mirrors the DSV4 layout: a full-attention group plus a sliding-window
     group whose pooled blocks are stored sparsely (segment tails only).
     """
-
-    def setUp(self):
-        patcher = patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-            side_effect=self._manager_for_spec,
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    @staticmethod
-    def _manager_for_spec(spec):
-        if getattr(spec, "sliding_window", None) is not None:
-            return _SparseSWAHitManager
-        return _PrefixHitManager
 
     def _make_coordinator(self):
         return AscendStoreCoordinator(

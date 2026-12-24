@@ -266,7 +266,7 @@ Key Parameter Descriptions:
 - `--no-enable-prefix-caching` indicates that prefix caching is disabled. To enable it, remove this option.
 - `--block-size` sets the KV cache block size. To enable the experimental 4k prefix cache hit support, change it from `128` to `32`.
 - `--quantization ascend` enables Ascend quantization for the W8A8 model.
-- `--kv-cache-dtype turboquant_4bit_nc` enables 4-bit TurboQuant quantization for DeepSeek-V4's Compress-4 attention KV cache to reduce memory usage. It is suited to ultra-long-context workloads such as AI coding, especially when KV cache memory limits concurrency. It is independent of weight and indexer cache quantization and requires compatible TurboQuant and fused attention operators. P/D disaggregated deployments are not currently supported.
+- `--kv-cache-dtype turboquant_4bit_nc` enables 4-bit TurboQuant quantization for DeepSeek-V4's Compress-4-Attention KV cache to reduce memory usage. It is suited to ultra-long-context workloads such as AI coding, especially when KV cache memory limits concurrency. It is independent of weight and indexer cache quantization and requires compatible TurboQuant and fused attention operators. P/D disaggregated deployments are not currently supported.
 - `--speculative-config` configures speculative decoding to accelerate inference. Use `dspark` for DSpark models. When using DSpark, `num_speculative_tokens` must be at least 5 (check the checkpoint's `config.json`). In the A3 and A2 examples, `"enforce_eager": true` inside `--speculative-config` applies only to the DSpark draft model. The target model still uses `FULL_DECODE_ONLY` for decode. Leave the top-level `--enforce-eager` unset to keep graph execution enabled.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full ACL graph execution in the decode phase to reduce scheduling latency.
 - `--additional-config` enables Ascend-specific optimizations. `enable_npugraph_ex` enables enhanced ACL graph execution, `enable_static_kernel: false` keeps static-kernel compilation disabled, `enable_cpu_binding` enables Ascend-native CPU binding, `multistream_overlap_shared_expert` overlaps shared expert computation for better MoE throughput.
@@ -1479,7 +1479,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
     | Decode | 16 | 1 | 1 | 16 | 7100–7115 |
 
     The deployment follows the same Memcache service setup as
-    [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5331-prepare-the-memcache-services),
+    [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5421-prepare-the-memcache-services),
     while all non-pooling options and the parallel layout follow
     [the A3 PD deployment example](#a3-series-pd-separation-deployment-with-dspark) tab in Section 5.2. `MooncakeHybridConnector`
     continues to transfer KV
@@ -1967,7 +1967,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         Use the same tenant and master endpoint on P and D. Create the SSD directory on each host and ensure it is writable. Confirm the installed backend assigns distinct worker storage paths; otherwise provide distinct paths per worker. Independent services with overlapping global ranks must not claim the same storage root. DRAM registration, local buffers and SSD capacity are per client/rank budgets, not a total-node memory cap.
 
-        Start one master before starting vLLM. These offload-on-eviction settings follow the [SSD backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-5-mooncakestore-ssd-offload-embedded-real-client-mode); verify flag support in the installed master:
+        Start one master before starting vLLM. These offload-on-eviction settings follow the [SSD backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-5-mooncake-store-ssd-offload-embedded-real-client-mode); verify flag support in the installed master:
 
         ```shell
         mooncake_master \
@@ -2570,7 +2570,7 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How do the W4A4C8 ultra-low-bit quantized weights preserve accuracy?
 

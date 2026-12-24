@@ -15,13 +15,15 @@ import torch
 
 @pytest.fixture
 def selector_runtime(monkeypatch):
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/platform.py"
+    root = Path(__file__).resolve().parents[3]
+    source = root / "vllm_ascend/attention/backend_selector.py"
     tree = ast.parse(source.read_text())
     names = {"_is_supported_flash_attn_draft", "_validate_flash_attn_backend", "_validate_minimax_dspark_flash_attn"}
     nodes: list[ast.stmt] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    model_tree = ast.parse((root / "vllm_ascend/models/config.py").read_text())
     nodes.extend(
         node
-        for node in tree.body
+        for node in model_tree.body
         if isinstance(node, ast.Assign)
         and any(getattr(t, "id", "") == "_MINIMAX_M3_ARCHITECTURES" for t in node.targets)
     )

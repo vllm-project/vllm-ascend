@@ -1,6 +1,6 @@
 # Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md
 meta:
-  date_updated: 2026-12-18
+  date_updated: 2026-12-23
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8
@@ -12,13 +12,13 @@ hardware_notes:
   ascend_950dt:
     title: Docker setup for Ascend 950DT
     body: >-
-      For DeepInfer, use `quay.io/ascend/vllm-ascend:nightly-main-a5` with
-      DeepInfer, DeepSelect and DeepGEMM preinstalled. For other presets,
-      use the vLLM Ascend `v0.34.0rc1-a5` image shown in the Docker tab.
+      For FP8 (1214) with DP8/TP1 on both hosts, the 1P1D and Memcache
+      presets use `quay.io/ascend/vllm-ascend:nightly-main-a5` with
+      DeepSelect and DeepGEMM. Verify `fastokens>=0.3.6` in both containers.
+      Other presets use `v0.34.0rc1-a5` and require `fastokens>=0.3.5`.
       Mount the checkpoint at the same absolute path on every node and use
-      that path in each serving command. Check the driver and verify
-      that `cann_ops_transformer` and `fastokens>=0.3.5` are available in
-      each worker container.
+      that path in each serving command. Check the driver and verify that
+      `cann_ops_transformer` is available in each worker container.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L148-L184
@@ -552,8 +552,10 @@ presets:
       - '7100'
       - '--data-parallel-rpc-port'
       - '12321'
+    remove_env: [VLLM_DEEP_GEMM_WARMUP]
     env:
       VLLM_USE_FASTOKENS: '1'
+      HCCL_EXEC_TIMEOUT: '3600'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -563,7 +565,7 @@ presets:
         default: true
       dp16:
         label: DP16/PCP1 Prefill
-        description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.3.
+        description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.2.
         roles:
           prefill: {dp: 16, pcp: 1, args: [--prefill-context-parallel-size, '1']}
     roles:
@@ -617,6 +619,8 @@ presets:
           - '72'
           - '--gpu-memory-utilization'
           - '0.95'
+          - '--prefill-context-parallel-size'
+          - '1'
           - '--async-scheduling'
           - '--no-enable-prefix-caching'
           - '--no-swa-bounded-replay'
@@ -637,21 +641,26 @@ presets:
           '--kv-transfer-config':
             kv_port: '30100'
     source:
-      label: v0.34 RC A3 1P1D tutorial
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L944-L1306
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+      label: DeepSeek-V4.1-Flash v0.34.0rc §5.2.1 · A3 1P1D
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5211-prepare-the-dp-launcher
+      revision: &dsv41_a3_pd_revision ab46ccf9057fdc5812b03b9dd531ce6218ce2230
     runbook: >-
-      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers. The native DP supervisor starts
-      four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
-      ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16).
+      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers.
+      Before running Docker on each host, export the ordered list of all sixteen NPUs, for example
+      `export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`.
+      Docker passes this list to the DP supervisor, which assigns devices to each rank.
+      Before starting each role, run `unset https_proxy http_proxy` and
+      `export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"` inside the container.
+      The native DP supervisor starts four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
+      ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16).
       Decode uses ports 7100–7115 in both cases. The runtime must include PCP-aware DP supervisor device
       sharding. Check all worker health endpoints before starting the Ascend
-      proxy. Add `--workers 4` to the generated proxy command.
-  ascend_a5_pd:
+      proxy. In the generated proxy command, bind `--host` to the Prefill IP and add `--workers 4`.
+  ascend_a5_pd: &dsv41_950dt_pd_1017
     label: 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
     strategy: pd_cluster
-    variants: [default, fp8_1214]
+    variants: [default]
     default: true
     router_port: 1999
     description: Direct Mooncake V2 KV transfer between two eight-NPU nodes.
@@ -701,7 +710,7 @@ presets:
             json_args:
               '--compilation-config':
                 max_decode_cudagraph_capture_requests: 86
-      pcp8:
+      pcp8: &dsv41_950dt_pcp8
         label: DP1/PCP8 Prefill (experimental)
         description: One Prefill endpoint on port 7100 and eight Decode endpoints.
         roles:
@@ -718,7 +727,7 @@ presets:
             env: *dsv41_950dt_rc_buffer
             json_args:
               '--kv-transfer-config': *pcp_transfer
-      wide_ep:
+      wide_ep: &dsv41_950dt_wide_ep
         label: DP16 Decode on two nodes
         description: Start both Decode nodes before checking the sixteen endpoints.
         roles:
@@ -802,14 +811,17 @@ presets:
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
-  ascend_950dt_deepinfer:
-    label: DeepInfer 1P1D(DP8/TP1 + DP8/TP1)
+  ascend_a5_pd_1214:
+    label: 1P1D(DP8/TP1 + DP8/TP1)
+    default: true
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [fp8_1214]
     image: quay.io/ascend/vllm-ascend:nightly-main-a5
     router_port: 1999
-    description: Run DeepInfer with DeepGEMM and DeepSelect on two eight-NPU nodes.
+    description: >-
+      Run 1P1D with DeepGEMM and DeepSelect on two eight-NPU nodes.
+      Decode defaults to deep_gemm_mega_moe. On Atlas 950 SuperPoD, you can use deep_gemm_mega_moe_opt to improve performance.
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -864,7 +876,6 @@ presets:
           - '8192'
           - '--max-num-seqs'
           - '16'
-          - '--enable-prefix-caching'
           - '--swa-bounded-replay'
           - '--enforce-eager'
           - '--enable-eplb'
@@ -910,7 +921,6 @@ presets:
           - '86'
           - '--gpu-memory-utilization'
           - '0.92'
-          - '--no-enable-prefix-caching'
           - '--no-swa-bounded-replay'
         env:
           VLLM_HOST_IP: $DECODE_NODE_1
@@ -921,7 +931,7 @@ presets:
             cudagraph_mode: FULL_DECODE_ONLY
             max_decode_cudagraph_capture_requests: 86
           '--kernel-config':
-            moe_backend: deep_gemm_mega_moe_opt
+            moe_backend: deep_gemm_mega_moe
             enable_jit_warmup: false
           '--additional-config':
             multistream_engram_overlap: false
@@ -933,10 +943,32 @@ presets:
               kv_port: 27010
               kv_connector_extra_config: null
     source:
-      label: 950DT DeepInfer 1P1D
-      href: https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1022-L1506
-      revision: 4bc38eda2ca0382575742680d802e22bac128bde
-    runbook: >-
+      label: DeepSeek-V4.1-Flash §5.3 · 950DT FP8 (1214) 1P1D
+      href: https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L390-L880
+      revision: ee2000eb6311834dce7b1e0a68e8d3430d6fa918
+    runbook: |-
+      **Patch for Ascend 950 NPUs with 36 Cube cores**
+
+      **NPUs with 28 Cube cores do not support this configuration.**
+
+      On systems with **36 Cube cores per NPU** (`cube_core_num`) running `v0.35.0rc1-a5`, open a shell in each running Prefill and Decode container.
+      Run the following command in each container before starting the workers to install the patched FlashMLA and JIT cache packages and update the cache symlink.
+
+      ```bash
+      python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
+        --index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        "flash-mla-ascend===0.1.0+gbfba1fd.p3.cann9.3.0.20261203200000" \
+        "deep-jit-cache-a5===26.12.0+p3.cann9.3.0.20261203200000.tl0115" && \
+      ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache
+      ```
+
+      **NOTE — Decode node MoE backend**
+
+      On **Atlas 850 and Atlas 850E**, keep the default `moe_backend` value of `deep_gemm_mega_moe`.
+      **Neither system supports `deep_gemm_mega_moe_opt`.**
+
+      On **Atlas 950 SuperPoD**, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt` to improve Decode performance.
+
       Both worker containers require `fastokens>=0.3.6` because Prefill and Decode set `VLLM_USE_FASTOKENS=1`.
       Prefill uses `torch_gloo` with `window_size: 100` and `step_interval: 200` for frequent EPLB rebalancing during short benchmarks.
       For production, start with the defaults of `window_size: 1000` and `step_interval: 3000`.
@@ -947,11 +979,30 @@ presets:
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
+  # Keep the v0.34 launcher for the two non-DP8 layouts on the 1214 checkpoint.
+  ascend_a5_pd_extensions_1214:
+    <<: *dsv41_950dt_pd_1017
+    label: PCP8 Prefill or two-host DP16 Decode
+    variants: [fp8_1214]
+    default: false
+    description: Choose one PCP8 Prefill rank or split Decode across two hosts.
+    points:
+      pcp8: *dsv41_950dt_pcp8
+      wide_ep: *dsv41_950dt_wide_ep
+    source:
+      label: 950DT PCP8 Prefill and wide EP Decode
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L853-L941
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+    runbook: >-
+      For PCP8, check Prefill on port 7100 and Decode on ports 7100–7107.
+      For wide EP, check all eight Prefill endpoints and both groups of eight
+      Decode endpoints. Verify each worker's /health endpoint before starting
+      the Ascend proxy. Add `--workers 4` to the generated proxy command.
   ascend_950dt_memcache_pool:
     label: Memcache 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
     strategy: pd_cluster
-    variants: [default, fp8_1214]
+    variants: [default]
     description: One eight-NPU Prefill host and one eight-NPU Decode host, each contributing 200 GB of DRAM to the pool.
     image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     select: &dsv41_memcache_selection
@@ -1189,21 +1240,23 @@ presets:
       increases and the Prefill log reports a successful external load. On MetaService's port 18000, confirm
       `memcache_get_hits_dram_total` increases. Restore `--enable-prefix-caching` after the check.
       [Verification commands (§5.3.1.4)](https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2071-L2135).
-  ascend_950dt_deepinfer_memcache:
-    label: DeepInfer Memcache 1P1D(DP8/TP1 + DP8/TP1)
+  ascend_950dt_memcache_pool_1214:
+    label: Memcache 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [fp8_1214]
-    description: Run DeepInfer with an HBM, DRAM and SSD KV cache pool on two eight-NPU hosts.
+    description: >-
+      Run 1P1D with an HBM, DRAM and SSD KV cache pool on two eight-NPU hosts.
+      Decode defaults to deep_gemm_mega_moe. On Atlas 950 SuperPoD, you can use deep_gemm_mega_moe_opt to improve performance.
     image: quay.io/ascend/vllm-ascend:nightly-main-a5
     select: *dsv41_memcache_selection
     source:
-      label: DeepSeek-V4.1-Flash §5.3.2 · 950DT DeepInfer Memcache
-      href: https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2742-L3151
-      revision: 4bc38eda2ca0382575742680d802e22bac128bde
+      label: DeepSeek-V4.1-Flash §5.4.1 · 950DT FP8 (1214) Memcache
+      href: https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1856-L2265
+      revision: ee2000eb6311834dce7b1e0a68e8d3430d6fa918
     router_port: 1999
     pd_launch:
-      setup_url: https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2766-L2849
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1879-L1962
       hosts: [p, d]
       proxy: {host: p, args: [--workers, '4']}
       model_path: ${MODEL_PATH}
@@ -1211,10 +1264,10 @@ presets:
       memcache_storage: ssd
       container:
         <<: *dsv41_pool_ssd
-        name: deepseek-v41-950dt-deepinfer
+        name: deepseek-v41-950dt-1214-memcache
         shm_size: 512g
         volumes: *dsv41_pool_mounts
-        note: Check the DeepInfer dependencies and a dedicated unused NVMe device on each host before launch.
+        note: Verify the image dependencies and a dedicated unused NVMe device on each host before launch.
       pool_service: *dsv41_pool_service
       stages: *dsv41_pool_stages
       pool_config:
@@ -1285,7 +1338,6 @@ presets:
           - '16'
           - --gpu-memory-utilization
           - '0.90'
-          - --enable-prefix-caching
           - --swa-bounded-replay
           - --enforce-eager
           - --enable-eplb
@@ -1328,12 +1380,11 @@ presets:
           - '86'
           - --gpu-memory-utilization
           - '0.92'
-          - --no-enable-prefix-caching
           - --no-swa-bounded-replay
           - --compilation-config
           - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}'
           - --kernel-config
-          - '{"moe_backend":"deep_gemm_mega_moe_opt","enable_jit_warmup":false}'
+          - '{"moe_backend":"deep_gemm_mega_moe","enable_jit_warmup":false}'
           - --additional-config
           - '{"multistream_engram_overlap":false,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
           - --kv-transfer-config
@@ -1341,17 +1392,39 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
+      **Patch for Ascend 950 NPUs with 36 Cube cores**
+
+      **NPUs with 28 Cube cores do not support this configuration.**
+
+      On systems with **36 Cube cores per NPU** (`cube_core_num`) running `v0.35.0rc1-a5`, open a shell in each running Prefill and Decode container.
+      Run the following command in each container before starting the workers to install the patched FlashMLA and JIT cache packages and update the cache symlink.
+
+      ```bash
+      python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
+        --index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        "flash-mla-ascend===0.1.0+gbfba1fd.p3.cann9.3.0.20261203200000" \
+        "deep-jit-cache-a5===26.12.0+p3.cann9.3.0.20261203200000.tl0115" && \
+      ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache
+      ```
+
+      **NOTE — Decode node MoE backend**
+
+      On **Atlas 850 and Atlas 850E**, keep the default `moe_backend` value of `deep_gemm_mega_moe`.
+      **Neither system supports `deep_gemm_mega_moe_opt`.**
+
+      On **Atlas 950 SuperPoD**, you can set `moe_backend` in `--kernel-config` to `deep_gemm_mega_moe_opt` to improve Decode performance.
+
       Both worker containers require `fastokens>=0.3.6` because Prefill and Decode set `VLLM_USE_FASTOKENS=1`.
       Prefill uses `torch_gloo` with `window_size: 100` and `step_interval: 200` for frequent EPLB rebalancing during short benchmarks.
       For production, start with the defaults of `window_size: 1000` and `step_interval: 3000`.
-      For a new pool on each host, follow the [DeepInfer Memcache setup](https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2766-L2849) to check the dedicated NVMe device for partitions, mounts and signatures.
+      For a new pool on each host, follow the [Memcache setup in §5.4.1.1](https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1879-L1962) to check the dedicated NVMe device for partitions, mounts and signatures.
       For a new SSD pool, use only empty, dedicated devices. The current Memcache release requires `force_new_disk = true`, which reinitializes the SSD cache at every startup and can erase data.
       For a new pool, select `pool_mode=new`, prepare the configuration files and start MetaService on Prefill.
       For an existing pool, keep `pool_mode=existing` and verify the running MetaService and approved local configuration on both hosts. Skip disk setup, configuration generation and MetaService startup. The reuse check requires `ubsio.standalone.force_new_disk = false` for SSDs. If the check fails, stop and consult the pool operator.
       Start both multi-port DP launches. Check ports 7100-7107 on both hosts before starting the proxy on port 1999.
 
-      For an external hit test, restart all Prefill workers with `--no-enable-prefix-caching` and send two long requests with the same prefix and different suffixes.
-      Check [external hits across all Prefill ranks and MetaService DRAM get hits](https://github.com/vllm-project/vllm-ascend/blob/4bc38eda2ca0382575742680d802e22bac128bde/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3126-L3151). Restore local prefix caching after validation.
+      Send a long prompt to populate the pool. Reuse its prefix with a different suffix on a Prefill rank that does not have the prefix in HBM.
+      Check [external hits across all Prefill ranks and MetaService DRAM get hits (§5.4.1.4)](https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2243-L2265).
   ascend_950dt_memcache_pcp8:
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
     hardware: ascend_950dt
@@ -2000,7 +2073,7 @@ presets:
     source:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.3.2
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool
-      revision: *dsv41_pool_revision
+      revision: *dsv41_a3_pd_revision
     description: A MetaService and two standalone capacity providers serve four Prefill and sixteen Decode ranks on two 16-NPU hosts.
     select: *dsv41_memcache_selection
     router_port: 1999
@@ -2153,6 +2226,7 @@ presets:
             - {<<: *a3_decode_provider, memcache_storage: ssd}
     env:
       HCCL_IF_IP: $HOST_IP
+      HCCL_EXEC_TIMEOUT: '3600'
       GLOO_SOCKET_IFNAME: ${NIC_NAME}
       TP_SOCKET_IFNAME: ${NIC_NAME}
       HCCL_SOCKET_IFNAME: ${NIC_NAME}
@@ -2238,7 +2312,8 @@ presets:
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_port":"30100","engine_id":"1","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100"},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
     runbook: >-
-      Reserve capacity for vLLM and the OS when sizing the two 80GB providers. Use the same W4A8 checkpoint on both hosts.
+      Use the same W4A8 checkpoint on both hosts. Keep the vLLM clients at 0GB of DRAM.
+      Each standalone provider contributes 80GB by default. Reserve host memory for vLLM and the OS.
       Set MEMCACHE_INSTALL_PATH to the Location reported by pip show memcache_hybrid on that host.
       Wait for both standalone providers to print “Successfully initialized Memcache” before starting any vLLM process.
       Run one native multi-port DP launch on each host. The Ascend supervisor in the selected v0.34.0rc1 image
@@ -2251,9 +2326,9 @@ presets:
     label: Memcache 1P1D(DP16/PCP1 + DP16/TP1)
     description: Benchmark long prompts with sixteen TP1 ranks on each of two A3 hosts and two standalone providers.
     source:
-      label: DeepSeek-V4.1-Flash §9.2.3 · A3 Prefill DP16
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16
-      revision: *dsv41_pool_revision
+      label: DeepSeek-V4.1-Flash v0.34.0rc §9.2.2 · A3 Prefill DP16
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16
+      revision: *dsv41_a3_pd_revision
     roles:
       prefill:
         <<: *dsv41_a3_prefill
@@ -2515,20 +2590,22 @@ guide_sections:
     Container, Pool Config and Pool Service before launching the workers.
     For [950DT extensions](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L853-L941),
     select the dedicated PCP8 Prefill or two-host DP16 Decode Memcache preset.
-    A3 offers [DP16 Prefill](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16)
+    A3 offers [DP16 Prefill](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#922-a3-prefill-dp16)
     for both direct and pooled deployments. Both A3 Prefill topologies enable
     EPLB with 16 redundant experts across the EP group. The examples use
     `window_size: 100` and `step_interval: 200` for short benchmarks. For
     production, use `window_size: 1000` and `step_interval: 3000`.
 
-    Memcache defaults to an existing DRAM pool. For a new pool, select
+    Memcache defaults to an existing pool. The 950DT FP8 (1214) DP8/TP1
+    Memcache preset requires an SSD on each host. For a new pool, select
     **Prepare new pool** and use a fresh configuration directory on every host.
     **Starting a new SSD pool clears the selected cache devices.** Reserve
     dedicated empty SSDs and change `ubsio.standalone.force_new_disk` to
     `false` before reuse. For an existing pool, check each LocalService
     configuration and select **Use existing pool**.
 
-    - [950DT Memcache (§5.3.1)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool) starts one MetaService. Each worker contributes memory through its embedded LocalService. Once Meta is ready, start all worker groups.
+    - [950DT FP8 (1214) DP8 Memcache (§5.4.1)](https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1856-L2265) uses HBM, DRAM and SSD. Each worker reserves 20 GiB of DRAM and 5 GiB for SSD I/O.
+    - [950DT FP8 (1017) DP8 Memcache (§5.3.1)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool) starts one MetaService. Each worker contributes memory through its embedded LocalService. Once Meta is ready, start all worker groups.
     - [A3 Memcache (§5.3.2)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool) starts one capacity provider on each model host. Wait for both providers to log `Successfully initialized Memcache` before starting Prefill, then Decode. The engine clients contribute zero DRAM. For SSD reuse, check the provider's configuration on each host.
     - [A2 Memcache (§5.3.3)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool) starts one MetaService on Prefill. W4A8 (1017 and 1214) uses Prefill (DP2/PCP4) and Decode (DP8) on two hosts.
     - [950DT Mooncake (§5.3.4, experimental)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool) uses the CPU memory pool. Start the Master, Decode, Prefill and proxy in order. The preset disables local prefix caching for the external-hit verification run. After verification, follow the tutorial to restore local prefix caching.

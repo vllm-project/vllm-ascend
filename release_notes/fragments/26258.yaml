@@ -1,0 +1,4 @@
+pr: 26258
+entries:
+  - category: bugfix
+    text: Users no longer need to manually rotate the floating-point auxiliary projection of a Qwen DFlash draft when using a QuaRot target. Draft-owned embeddings, output heads and token mappings are preserved.

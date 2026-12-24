@@ -109,7 +109,9 @@ entries:
   - category: feature
     text: Added DeepSeek V4-Flash support on Model Runner V2.
   - category: performance
-    text: Enabled torch.compile for DeepSeek V4-Flash.
+    text: >-
+      DeepSeek V4-Flash decode now runs under torch.compile automatically,
+      removing the per-step graph dispatch on A3.
     highlight: true
     model: DeepSeek-V4-Flash
     hardware: [A2, A3]
@@ -168,6 +170,12 @@ If only someone who read the diff can understand the entry, rewrite it from the 
 - Avoid implementation narration: file paths, class and function names, internal
   codenames, kernel-level mechanics. Mention a mechanism only when the user can act on it
   or it defines the boundary of the effect.
+- Name components the way the model's user-facing docs do: a name that appears in the
+  model's tutorial or the support matrix ("IndexPool sparse attention", "Engram tables")
+  is fair game; a name that exists only in the source tree is narration — translate it
+  to what the deployment gets (`quant_mla_prolog` becomes "fuses query and key-value
+  projections"). Implementation counts go the same way: slot, layer, and launch counts
+  are diff-shaped, not user-shaped.
 - No unquantified hype. "Significantly faster" says nothing; state the effect or the
   concrete mechanism instead. Never invent numbers.
 
@@ -177,20 +185,23 @@ If only someone who read the diff can understand the entry, rewrite it from the 
   on by default.
 - `breaking`: what stops working; old behavior vs new behavior; the exact migration step;
   and what happens if the user does nothing (fails at startup, silently ignored, different
-  output). See `fragments/20097.yaml` for a worked example.
+  output). See `archive/v0.34.0rc1/20097.yaml` for a worked example.
 - `config`: the exact name, the default value, and what it changes for the user.
-- `performance`: the scenario — model, workload, hardware, and any switch required to get
-  the improvement — and the effect. With a benchmark, give the metric, the magnitude, and
+- `performance`: state what was done, then what it achieved. Name the components as the
+  model's docs name them, cover the scenario (model, workload, hardware, and any switch
+  required), and close with the effect: with a benchmark, the metric, the magnitude, and
   the conditions the number depends on (e.g. "decode throughput +15% on A3 at TP4, 2K/4K
-  input/output"); without one, describe precisely what is eliminated or reduced per step
-  (e.g. "removes the per-step H2D sync that blocked AsyncScheduler"). Never invent
+  input/output"); without one, precisely what is eliminated or reduced per step (e.g.
+  "removes the per-step H2D sync that blocked AsyncScheduler"). See
+  [The shape of a performance entry](#the-shape-of-a-performance-entry). Never invent
   numbers: run the benchmark or stay qualitative. An effect within the benchmark's
   run-to-run variance is not a release-note claim — drop the entry rather than publish a
   number that does not establish a speedup.
 - `bugfix`: the symptom the user saw (hang, OOM, wrong output, stuck metric), the
   conditions that trigger it, and the affected models or features. Explain the root cause
   only if it helps the user recognize the bug — apply the deletion test: if removing the
-  mechanism sentences loses the reader nothing, remove them. See `fragments/20207.yaml`.
+  mechanism sentences loses the reader nothing, remove them. See
+  `archive/v0.34.0rc1/20207.yaml`.
 - `dependency`: what moved from which version to which, and what the user must do (e.g.
   use the new release image).
 - `documentation`: what the docs now cover, so users can find the guide.
@@ -200,6 +211,23 @@ If only someone who read the diff can understand the entry, rewrite it from the 
 
 Security fixes always need a fragment: state the impact and that users must upgrade.
 
+### The shape of a performance entry
+
+State the deed, then the result: what was done — in component names the model's docs
+use — followed by the measured effect and the conditions the number depends on. A real
+entry from this repository (PR 21014):
+
+> Mistral Large 4 decode on Ascend 950 fuses MLA and indexer query preparation
+> automatically. On two Ascend 950DT servers, the fused key preparation path reduced
+> latency by 9.3-10.5% at the tested batch sizes of 17-128 tokens under full graph
+> replay; FlashComm1 sequence parallelism is also supported.
+
+Without a benchmark, the result sentence is the precise per-step mechanism instead of a
+number ("removes the per-step H2D sync that blocked AsyncScheduler"). When the reader
+might wonder whether their deployment is in scope, say so ("Ineligible groups keep the
+standard path"); when the improvement needs no switch at all, say nothing — silence
+already means automatic.
+
 ### Examples
 
 Weak → better pairs, reworded from real entries in this repository:
@@ -208,7 +236,7 @@ Performance entry that narrates the implementation instead of the outcome:
 
 > Weak: `Reduced QLI sorting and merge work with an adaptive Top-K accumulator width, and batched candidate vector operations with AscendC Level-0 repeats on Ascend A3.`
 >
-> Better: `Improved DeepSeek V4.1 sparse-attention indexing performance on A3 long-context decode: redundant Top-K sorting and candidate vector work per step are reduced.` (Add the measured delta if the PR has a benchmark.)
+> Better: `Improved DeepSeek V4.1 sparse-attention indexing performance on A3 long-context decode: redundant Top-K sorting and candidate vector work per step are reduced.` (Add the measured delta if the PR has a benchmark — see [The shape of a performance entry](#the-shape-of-a-performance-entry).)
 
 Bugfix entry that names the internal mechanism instead of the symptom:
 
@@ -251,7 +279,8 @@ Bugfix entry that walks through the mechanism instead of the symptom:
 Reviewers confirm fragments together with the code, checking the same bar:
 
 - Can a reader without the diff understand what changed and what to do?
-- Performance entries: scenario and effect both present?
+- Performance entries: scenario and effect both present, the deed stated before the
+  result, and component names a reader can find in the model's docs?
 - Breaking/config entries: exact switch name and migration step present?
 - Category correct? A behavior switch that is now on by default is `breaking`, not
   `feature`; a tuning knob shipped with its default changed is `config` (state the old

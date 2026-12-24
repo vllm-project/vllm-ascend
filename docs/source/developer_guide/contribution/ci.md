@@ -139,6 +139,7 @@ Workflows with a native cron trigger:
 
 | Workflow | Additional triggers |
 | --- | --- |
+| `schedule_codeql_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
@@ -174,7 +175,13 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 CI helper jobs use
 `swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`
 for test planning, workflow orchestration, PR automation, artifact processing
-and report uploads. The image supports AMD64 and ARM64.
+and report uploads. The image supports AMD64 and ARM64. Set the
+`CI_IMAGE_REGISTRY` repository variable (under **Settings → Secrets and
+variables → Actions → Variables**) to override the registry host used by
+these CPU jobs when they run in a different region. The value is a bare
+registry host with no scheme, path, or trailing slash (for example
+`swr.cn-north-12.myhuaweicloud.com`), because the workflows prefix it to
+`/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:<tag>`.
 
 Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
 to `lite-tools`. Wait for the image to sync to SWR before merging changes that
@@ -182,6 +189,16 @@ require new tools. PRs validate both architectures without publishing.
 
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
 for pre-commit images and registry credentials.
+
+PR scans use the CodeQL image for the target branch (`codeql-main` or
+`codeql-releases-v*`). They reuse the bundled CLI when its version matches
+`github/codeql-action`. Python scans also reuse the image's overlay-base
+database for incremental analysis. If the database is missing, Python runs
+a full scan.
+
+To upgrade a branch, update the bundle version in `Dockerfile.codeql` and
+`pr_test.yaml`. Run **Image Build CodeQL** (set `release_branch` for a release)
+and wait for the image to sync from Quay to SWR before merging the workflow change.
 
 ### Authoring a workflow
 
