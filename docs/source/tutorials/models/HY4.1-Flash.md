@@ -60,16 +60,16 @@ For PD disaggregation, use HIXL 9.1.0 or later so that UB endpoints are discover
 
 The following container configuration applies to 950DT products.
 
+Choose a Hy4.1-Flash runtime image for your container environment. Check the [vLLM Ascend image tags](https://quay.io/repository/ascend/vllm-ascend?tab=tags) for availability.
+
+| Image Variant | Image |
+| --- | --- |
+| Ubuntu | Validated tag pending |
+| openEuler | Validated tag pending |
+
+On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
+
 === "950DT products"
-
-    Choose a Hy4.1-Flash runtime image for your container environment. Check the [vLLM Ascend image tags](https://quay.io/repository/ascend/vllm-ascend?tab=tags) for availability.
-
-    | Image Variant | Image |
-    | --- | --- |
-    | Ubuntu | Validated tag pending |
-    | openEuler | Validated tag pending |
-
-    On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
 
     ```bash
     export IMAGE="<HY41_RUNTIME_IMAGE>"  # Replace with the validated image when published.
