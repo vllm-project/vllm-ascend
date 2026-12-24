@@ -42,8 +42,8 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
-    from vllm_ascend.ascend_config import AscendConfig
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+    from vllm_ascend.ascend_config import AscendConfig
 
 
 @dataclass(frozen=True)
@@ -902,9 +902,7 @@ class AscendPCPDecodeBalanceManager(AscendPCPManager):
         if ascend_config is not None:
             self.decode_balance_flatten_guard_tau = ascend_config.pcp_decode_balance_flatten_guard_tau
 
-    def set_dispatch_batch_req_state(
-        self, batch_state, cost_context_lens: np.ndarray | None = None
-    ) -> None:
+    def set_dispatch_batch_req_state(self, batch_state, cost_context_lens: np.ndarray | None = None) -> None:
         # A failed step can leave a plan behind. Clear it before collecting the
         # next step's state, then create a new plan from final CPU metadata.
         self.clear_decode_partition_plan()
