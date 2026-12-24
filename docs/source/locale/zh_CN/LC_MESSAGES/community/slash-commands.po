@@ -688,15 +688,6 @@ msgstr ""
 "重新安装（不编译 kernel），单机、多机以及精度测试任务均如此；在多机任务中，每个 pod 都会安装。`/weekly` 也同样适用。不指定 "
 "`--vllm-ref` 时，则保持 nightly 镜像中预置的 vllm 版本，与之前完全一致。"
 
-msgid ""
-"> **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.\n"
-">\n"
-"> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit."
-msgstr ""
-"> **说明**：vLLM 在构建时从 git tag 推导其版本。发布 tag 会安装精确的版本（例如 `0.29.0+empty`），而裸 SHA 或分支名不携带任何 tag 信息，因此安装的版本会回退为 `0.1.dev1+g<sha>`——出现这种情况时，任务日志中会打印一条警告。在这种回退版本下，vllm-ascend 中受版本控制的代码路径可能出现异常，因此建议优先使用发布 tag 以获得可靠结果。\n"
-">\n"
-"> **说明**：vllm-ascend 的每个分支只跟踪特定的 vLLM 版本（参见 PR 描述中自动维护的 `vLLM version:` 行）。传入不兼容的 vllm ref 可能导致安装失败或运行时版本检查失败；对于开发 commit，如有需要，可按[版本策略](versioning_policy.md)所述设置 `VLLM_VERSION` 环境变量。另请注意，启用 `--aop_enabled` 时，bisect 流水线可能会将 vllm 重新切换到每个被二分 commit 所期望的版本。"
-
 msgid "### /download"
 msgstr "### /download"
 
@@ -717,3 +708,12 @@ msgstr "### /run"
 
 msgid "### /ai-review family"
 msgstr "### /ai-review 系列"
+
+msgid ""
+"> **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.\n"
+">\n"
+"> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vLLM ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vLLM to the version expected by each bisected commit."
+msgstr ""
+"> **注意**：vLLM 在构建时会从 git tag 推导其版本号。release tag 会安装确切的版本（例如 `0.29.0+empty`），但单独的 SHA 或分支名不携带任何 tag 信息，因此安装的版本会回退为 `0.1.dev1+g<sha>`——发生这种情况时，作业日志中会打印一条警告。vllm-ascend 中受版本控制的代码路径在这种回退版本下可能表现异常，因此请优先使用 release tag 以获得可靠的结果。\n"
+">\n"
+"> **注意**：vllm-ascend 每个分支只跟踪特定的 vLLM 版本（参见 PR 描述中自动维护的 `vLLM version:` 行）。传入不兼容的 vLLM ref 可能在安装时或运行时版本检查时失败；对于开发提交，如有需要，请按[版本管理策略](versioning_policy.md)所述设置 `VLLM_VERSION` 环境变量。另请注意，启用 `--aop_enabled` 时，二分流水线可能会将 vLLM 重新切换为每个被二分提交所期望的版本。"
