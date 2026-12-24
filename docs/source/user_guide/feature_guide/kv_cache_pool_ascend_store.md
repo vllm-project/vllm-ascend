@@ -1588,21 +1588,59 @@ sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
 
 Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM because the Yuanrong client reads it during logging initialization. Client SDK logs, whose base name is normally `ds_client`, are written to this directory. Use a directory separate from the worker logs.
 
-Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
+Choose one `yuanrong.json` example and point `YR_CONFIG_PATH` to the file's full path. Set `worker_addr` to the local Worker's `--worker_address`. Before using either HCCS example, complete the [Remote H2D checks](#remote-h2d-requirements-and-verification) below.
 
-```json
-{
-    "worker_addr": "<worker_ip>:31501",
-    "connect_timeout_ms": 9000,
-    "request_timeout_ms": 0,
-    "get_sub_timeout_ms": 0,
-    "enable_remote_h2d": false,
-    "remote_h2d_transport_backend": "HIXL",
-    "enable_fabric_mem": false,
-    "enable_dev_mem_pregister": false,
-    "use_layerwise": false
-}
-```
+=== "Remote H2D disabled (default)"
+
+    ```json
+    {
+        "worker_addr": "<worker_ip>:31501",
+        "connect_timeout_ms": 9000,
+        "request_timeout_ms": 0,
+        "get_sub_timeout_ms": 0,
+        "enable_remote_h2d": false,
+        "remote_h2d_transport_backend": "HIXL",
+        "enable_fabric_mem": false,
+        "enable_dev_mem_pregister": false,
+        "use_layerwise": false
+    }
+    ```
+
+=== "HCCS Buffer Pool"
+
+    This example enables client-side device memory pre-registration. Set `DS_RH2D_HCCS_BUFFER_POOL` to match the Worker's `--remote_h2d_hccs_buffer_pool` (for example, `4:8`).
+
+    ```json
+    {
+        "worker_addr": "<worker_ip>:31501",
+        "connect_timeout_ms": 9000,
+        "request_timeout_ms": 0,
+        "get_sub_timeout_ms": 0,
+        "enable_remote_h2d": true,
+        "remote_h2d_transport_backend": "HIXL",
+        "enable_fabric_mem": false,
+        "enable_dev_mem_pregister": true,
+        "use_layerwise": false
+    }
+    ```
+
+=== "HCCS FabricMem"
+
+    Use this example only if your Datasystem deployment already supports and enables HIXL FabricMem. Setting `enable_fabric_mem` to `true` tells vLLM Ascend to skip device memory pre-registration. It does not enable FabricMem in Datasystem.
+
+    ```json
+    {
+        "worker_addr": "<worker_ip>:31501",
+        "connect_timeout_ms": 9000,
+        "request_timeout_ms": 0,
+        "get_sub_timeout_ms": 0,
+        "enable_remote_h2d": true,
+        "remote_h2d_transport_backend": "HIXL",
+        "enable_fabric_mem": true,
+        "enable_dev_mem_pregister": false,
+        "use_layerwise": false
+    }
+    ```
 
 <details markdown="1">
 <summary>yuanrong.json Fields</summary>
@@ -1614,14 +1652,12 @@ Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 | `request_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Request timeout (ms). `0` preserves the Yuanrong SDK behavior of using `connect_timeout_ms` as the request timeout; set a positive value to control request timeout independently. |
 | `get_sub_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Timeout for `mget_h2d_from_multi_buffers` to wait for objects to become ready (ms); `0` means no waiting. It may be greater than `request_timeout_ms`; the Yuanrong Get path expands that call's RPC timeout to accommodate the configured object-ready wait. |
 | `enable_remote_h2d` | bool | false | No | true / false | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `true` only after the Remote H2D requirements are met. |
-| `remote_h2d_transport_backend` | str | HIXL | No | HIXL / P2P_TRANSFER | vLLM-side transport name, corresponds to Worker `--remote_h2d_link_type` (HCCS ↔ HIXL, ROCE ↔ P2P_TRANSFER). Under `HIXL` the backend pre-registers device memory unless `enable_fabric_mem` is `true`; under `P2P_TRANSFER` it skips pre-registration. |
-| `enable_fabric_mem` | bool | false | No | true / false | Selects HIXL FabricMem mode, where HIXL `OPTION_ENABLE_USE_FABRIC_MEM` handles Fabric shareable handle exchange automatically and the backend skips client-side `pre_register_device_memory`. Only meaningful when `remote_h2d_transport_backend="HIXL"`. FabricMem requires Datasystem-side support (HIXL FabricMem build and the corresponding datasystem environment variable); check the datasystem documentation before enabling this flag. |
+| `remote_h2d_transport_backend` | str | HIXL | No | HIXL / P2P_TRANSFER | Set to `HIXL` for Worker `--remote_h2d_link_type HCCS` or `P2P_TRANSFER` for `ROCE`. |
+| `enable_fabric_mem` | bool | false | No | true / false | Set to `true` when Datasystem uses HIXL FabricMem so the backend skips client-side device memory pre-registration. |
 | `enable_dev_mem_pregister` | bool | false | No | true / false | Master toggle for client-side device memory pre-registration (`pre_register_device_memory`). To actually pre-register, this flag must be `true` and the automatic conditions must hold: `enable_remote_h2d=true`, `remote_h2d_transport_backend="HIXL"`, and `enable_fabric_mem=false`. Under `P2P_TRANSFER` or FabricMem mode pre-registration is always skipped regardless of this toggle. Set this to `true` for HIXL HCCS Remote H2D deployments that require client-side device memory registration. |
 | `use_layerwise` | bool | false | No | true / false | Must match `kv_connector_extra_config.use_layerwise`. When `false`, the scheduler-side Yuanrong store skips initialization because non-layerwise lookup is delegated to the TP0 worker. When `true`, the scheduler initializes a metadata-only Yuanrong client with Remote H2D disabled, so it does not create a HIXL engine. |
 
 </details>
-
-`worker_addr` must match the local `dscli start --worker_address` value.
 
 ##### Remote H2D Requirements and Verification
 
@@ -1645,7 +1681,7 @@ dscli start -w \
   --remote_h2d_device_ids "0,1,2,3,4,5,6,7"
 ```
 
-For HIXL HCCS links (Atlas A3 with HCCS reachability), set `--remote_h2d_link_type "HCCS"` and the HIXL buffer-pool parameter. The IP in `--worker_address` is also used as the HIXL endpoint IP, so use a reachable address rather than `127.0.0.1` or `0.0.0.0`. HIXL RoCE direct mode is a sub-mode of HCCS selected by `HCCL_INTRA_ROCE_ENABLE=1` on both sides and additionally requires a reachable RoCE link:
+For HIXL HCCS links (Atlas A3 with HCCS reachability), set `--remote_h2d_link_type "HCCS"`. The IP in `--worker_address` is also used as the HIXL endpoint IP, so use a reachable address rather than `127.0.0.1` or `0.0.0.0`. HIXL RoCE direct mode is a sub-mode of HCCS selected by `HCCL_INTRA_ROCE_ENABLE=1` on both sides and additionally requires a reachable RoCE link. The following Worker command is for the **HCCS Buffer Pool** example:
 
 ```bash
 dscli start -w \
