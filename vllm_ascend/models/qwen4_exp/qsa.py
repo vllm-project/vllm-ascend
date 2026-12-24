@@ -487,13 +487,17 @@ def apply_qsa_rope(
     # Keep the materialized normalization/RoPE boundary portable on Ascend.
     # The CUDA/ROCm variants use a Triton MRoPE gather here; advanced indexing
     # has identical semantics and is graph-capturable by the NPU backend.
+    if use_qwen4_compatibility_backend() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
+        from vllm_ascend._310p.models.qwen4_exp.rope import interleaved_rope_table
+
+        schedule = None
+        if is_forward_context_available() and torch.npu.is_current_stream_capturing():
+            schedule = vars(get_forward_context()).setdefault("_qsa_310p_rope", {})
+        cos_sin = interleaved_rope_table(positions, cache, sections, schedule)
+        return _apply_qsa_rotary(rotary_emb, tensor, *cos_sin.chunk(2, dim=-1))
+
     safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
     cos_sin = cache[safe_positions]
-    if use_qwen4_compatibility_backend() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
-        from vllm_ascend._310p.models.qwen4_exp.rope import merge_interleaved_mrope
-
-        cos_sin = merge_interleaved_mrope(cos_sin, sections, positions.device)
-        return _apply_qsa_rotary(rotary_emb, tensor, *cos_sin.chunk(2, dim=-1))
     cos, sin = cos_sin.chunk(2, dim=-1)
 
     if positions.ndim == 2:

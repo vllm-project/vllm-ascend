@@ -242,6 +242,44 @@ def test_native_slots_shared_only_within_layout(ratio, width):
         assert raw.item() == 7 * width + i % width
 
 
+def test_interleaved_rope_reuse_is_scoped_to_capture(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import rope
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    ctx = SimpleNamespace()
+    monkeypatch.setattr(qsa, "use_qwen4_compatibility_backend", lambda: True)
+    monkeypatch.setattr(qsa, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    table = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    rotary = SimpleNamespace(
+        mrope_section=[2, 1, 1],
+        mrope_interleaved=True,
+        rotary_dim=8,
+        is_neox_style=True,
+        _match_cos_sin_cache_dtype=lambda _: table,
+    )
+    positions = torch.tensor([[0, 1], [1, 2], [2, 3]])
+    x = torch.randn(2, 2, 8)
+    expected = qsa.apply_qsa_rope(rotary, positions, x)
+    assert not vars(ctx)
+    merge = Mock(wraps=rope.merge_interleaved_mrope)
+    monkeypatch.setattr(rope, "merge_interleaved_mrope", merge)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    for pos in (positions, positions.view_as(positions)):
+        torch.testing.assert_close(qsa.apply_qsa_rope(rotary, pos, x), expected)
+    assert merge.call_count == 1
+    qsa.apply_qsa_rope(rotary, positions.clone(), x)
+    rotary.mrope_section = [1, 2, 1]
+    qsa.apply_qsa_rope(rotary, positions, x)
+    table = table.clone()
+    qsa.apply_qsa_rope(rotary, positions, x)
+    assert merge.call_count == 4
+    ctx = SimpleNamespace()
+    qsa.apply_qsa_rope(rotary, positions, x)
+    assert merge.call_count == 5
+
+
 def test_native_rope_mask_scope():
     sections = [11, 11, 10]
     with rope_schedule({}):

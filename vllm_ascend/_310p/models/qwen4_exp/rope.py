@@ -2,7 +2,35 @@
 
 import torch
 
-from .native_qsa_prepare import axis_masks
+from .native_qsa_prepare import axis_masks, rope_schedule
+
+
+def interleaved_rope_table(positions, cache, sections, schedule=None):
+    """Reuse the gather and axis selection within a single captured forward."""
+    if schedule is not None:
+        key = (
+            positions.data_ptr(),
+            positions.shape,
+            positions.stride(),
+            positions.dtype,
+            cache.data_ptr(),
+            cache.shape,
+            cache.stride(),
+            cache.dtype,
+            tuple(sections),
+        )
+        if key in schedule:
+            return schedule[key][0]
+
+    cos_sin = cache[positions.clamp(0, cache.shape[0] - 1).contiguous()]
+    if schedule is None:
+        return merge_interleaved_mrope(cos_sin, sections, positions.device)
+
+    with rope_schedule(schedule):
+        table = merge_interleaved_mrope(cos_sin, sections, positions.device)
+    # Keep both source views alive so their addresses cannot be recycled during capture.
+    schedule[key] = table, positions, cache
+    return table
 
 
 def merge_interleaved_mrope(cos_sin, sections, device):
