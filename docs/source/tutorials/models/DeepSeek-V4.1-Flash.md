@@ -221,9 +221,31 @@ vLLM Ascend revision.
     [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and
     recovery commands.
 
-### 5.1 Patch for Ascend 950 NPUs with 36 Cube Cores {: #950-36-core-patch }
+### 5.1 Highlights
 
-This patch applies to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
+#### 5.1.1 Fixed Acceptance Length and Peak-to-Mean Load Ratio
+
+To reduce run-to-run variation and make performance measurements more
+reproducible, we use fixed targets for the mean acceptance length and the
+peak-to-mean load ratio. Based on production traffic observations and DeepSWE
+tests, we chose values that represent typical daily averages.
+
+For performance benchmarks, modify the standard
+[1P1D launch commands in Section 5.3](#53-1p1d-pd-disaggregated-deployment)
+as follows.
+
+- **Prefill** — Remove `--enable-eplb` and `--eplb-config`. Add
+  `"enable_force_eplb": true` and `"force_eplb_peak_to_mean": 1.1` to
+  `--additional-config` to set the target peak-to-mean load ratio to **1.1**.
+- **Decode** — Add `"rejection_sample_method": "synthetic"` and
+  `"synthetic_acceptance_length": 3.51` to `--speculative-config` to set the
+  target mean acceptance length to **3.51 tokens per decoding step**.
+
+For normal serving and accuracy evaluation, use the original deployment commands.
+
+#### 5.1.2 Hardware Compatibility for Ascend 950 NPUs {: #950-36-core-patch }
+
+The following requirements apply to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
 products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
@@ -1427,6 +1449,20 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     - Both roles use DSpark with five speculative tokens. Prefill runs the target
       model in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model
       and allows graph execution for the DSpark draft model as well.
+
+      For A3 W4A8 performance tests with direct PD or a Memcache pool, you can
+      use a fixed DSpark acceptance rate to reduce performance fluctuations.
+      To do so, replace `--speculative-config` only on the Decode node as shown below.
+
+      ```bash
+      --speculative-config '{
+        "method": "dspark",
+        "num_speculative_tokens": 5,
+        "rejection_sample_method": "synthetic",
+        "synthetic_acceptance_length": 4.4
+      }'
+      ```
+
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
       Engram table in host memory and lets local DP ranks share the host-memory
       allocation. `dp_shared_memory` is required on A3 when `cpu_offload` is
