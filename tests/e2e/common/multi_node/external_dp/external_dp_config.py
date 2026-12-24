@@ -241,7 +241,7 @@ class ExternalDPConfigLoader:
         nodes = cls._parse_nodes(raw_config, resolved_cluster_ips)
         launch_templates = cls._parse_templates(raw_config)
         benchmark_cases = cls._parse_benchmarks(raw_config)
-        test_content = cls._parse_test_content(raw_config.get("test_content", []), has_benchmarks=bool(benchmark_cases))
+        test_content = cls._parse_test_content(raw_config.get("test_content", []))
         kv_pool = cls._parse_kv_pool(raw_config)
 
         config = ExternalDPConfig(
@@ -407,14 +407,12 @@ class ExternalDPConfigLoader:
         return benchmark_cases
 
     @staticmethod
-    def _parse_test_content(value: Any, *, has_benchmarks: bool) -> list[str]:
+    def _parse_test_content(value: Any) -> list[str]:
         if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
             raise ValueError("test_content must be a list of strings")
         unknown = sorted(set(value) - SUPPORTED_TEST_CONTENT)
         if unknown:
             raise ValueError(f"Unknown test_content entries: {unknown}. Supported: {sorted(SUPPORTED_TEST_CONTENT)}")
-        if not value and not has_benchmarks:
-            raise ValueError("External DP config must define at least one test_content entry or benchmark")
         return list(value)
 
     @staticmethod
