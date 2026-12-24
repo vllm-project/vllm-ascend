@@ -12,6 +12,7 @@ from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
 import vllm_ascend.attention.sfa_v1 as sfa
 import vllm_ascend.attention.sfa_v1 as sparse_mla
+from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 
 
@@ -43,7 +44,9 @@ def _builder(
         "get_current_hardware_profile",
         lambda: SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED if a5 else None),
     )
-    config_flags = SimpleNamespace(enable_sparse_sfa_c8=False, enable_sparse_sfa_turboquant=False)
+    config_flags = SimpleNamespace(
+        ascend_fusion_config=AscendFusionConfig(), enable_sparse_sfa_c8=False, enable_sparse_sfa_turboquant=False
+    )
     monkeypatch.setattr(sfa, "get_ascend_config", lambda: config_flags)
     monkeypatch.setattr(
         sfa, "AttentionMaskBuilder", lambda device: SimpleNamespace(get_attention_mask=lambda *args: None)
