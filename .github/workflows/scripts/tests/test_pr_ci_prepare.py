@@ -213,6 +213,10 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertTrue(prep.resolve_lint_image("main").endswith(":lint-main"))
         self.assertTrue(prep.resolve_lint_image("releases/v0.35.0").endswith(":lint-releases-v0.35.0"))
 
+    def test_resolve_codeql_image(self) -> None:
+        self.assertTrue(prep.resolve_codeql_image("main").endswith(":codeql-main"))
+        self.assertTrue(prep.resolve_codeql_image("releases/v0.35.0").endswith(":codeql-releases-v0.35.0"))
+
     def test_codeql_gate_is_ci_pipeline_logic(self) -> None:
         res = prep.evaluate_path_filters([".github/workflows/scripts/codeql_gate.py"])
         self.assertTrue(res["ci_pipeline_logic"])
@@ -498,6 +502,7 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(out["src"], "true")
         self.assertEqual(out["has_codeql"], "true")
         self.assertTrue(out["lint_image"].endswith(":lint-main"))
+        self.assertTrue(out["codeql_image"].endswith(":codeql-main"))
 
 
 if __name__ == "__main__":

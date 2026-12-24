@@ -11,6 +11,7 @@ public:
         Input("sparse_indices").ParamType(REQUIRED).DataType({ge::DT_INT32}).Format(tensor_format).UnknownShapeFormat(tensor_format).AutoContiguous();
         Input("sinks").ParamType(REQUIRED).DataType({ge::DT_FLOAT}).Format(tensor_format).UnknownShapeFormat(tensor_format).AutoContiguous();
         Input("actual_seq_lengths_kv").ParamType(OPTIONAL).DataType({ge::DT_INT32}).Format(tensor_format).UnknownShapeFormat(tensor_format).AutoContiguous();
+        Input("dfly_kv").ParamType(OPTIONAL).DataType({ge::DT_FLOAT8_E4M3FN}).Format(tensor_format).UnknownShapeFormat(tensor_format).AutoContiguous();
         Attr("scale_value").AttrType(REQUIRED).Float();
         Output("attention_out").ParamType(REQUIRED).DataType({ge::DT_BF16}).Format(tensor_format).UnknownShapeFormat(tensor_format);
 

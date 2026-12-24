@@ -19,7 +19,7 @@ jobs:
       # Only coalesce work in the same scope. A PR update can run during a branch scan.
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || 'full' }}
       cancel-in-progress: false
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 15
     steps:
       - name: Reconcile merge conflict labels

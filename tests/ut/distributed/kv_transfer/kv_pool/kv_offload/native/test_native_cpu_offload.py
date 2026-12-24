@@ -141,7 +141,7 @@ def test_ascend_connector_replaces_worker_with_current_vllm_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vllm_config = object()
-    kv_cache_config = object()
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     spec = SimpleNamespace(
         replicated_layout=False,
         async_init=False,
