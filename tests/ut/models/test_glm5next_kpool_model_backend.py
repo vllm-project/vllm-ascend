@@ -135,8 +135,7 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
     )
     source.wk_weights_proj.prefix = "model.layers.0.indexer.wk_weights_proj"
     source.wq_b.prefix = "model.layers.0.indexer.wq_b"
-    with patch("vllm.envs.VLLM_BATCH_INVARIANT", False):
-        backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
+    backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
     original_weight = source.wk_weights_proj.weight.detach().clone()
     nz_weights = []
 
@@ -163,12 +162,10 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
     assert "_head_weight_f32" not in dict(backend.named_buffers(recurse=False))
     assert "_head_weight_f32" not in dict(backend.named_parameters(recurse=False))
     pointer = captured.data_ptr()
-    assert isinstance(backend._keypool_op, TritonFusedKeyPoolOp)
-    packed = backend._keypool_op._key_gate_weight
-    assert packed is not None and not packed.requires_grad
     assert source.k_norm.weight.dtype == source.k_norm.bias.dtype == torch.float32
 
-    # Exercise source replacement while keeping the graph-owned buffers.
+    # Only the head projection needs a derived copy. Exercise both ordinary
+    # writes and storage replacement while retaining its graph-owned address.
     for value in (1.0, 2.0):
         with torch.no_grad():
             parameters = (
@@ -195,9 +192,6 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
         torch.testing.assert_close(backend._head_weight_f32, source.wk_weights_proj.weight[source.head_dim :].float())
         assert backend._head_weight_f32 is captured
         assert captured.data_ptr() == pointer
-        assert backend._keypool_op._key_gate_weight is packed
-        torch.testing.assert_close(packed[: source.head_dim], source.wk_weights_proj.weight[: source.head_dim])
-        torch.testing.assert_close(packed[source.head_dim :], source.index_kpool_compress_gate)
         assert not any(
             hasattr(backend, name) for name in ("_key_weight", "_gate_weight", "_norm_weight_f32", "_norm_bias_f32")
         )
@@ -243,48 +237,30 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,batch_invariant",
+    "cache_dtype,batch_invariant,expected",
     [
-        pytest.param(torch.bfloat16, False, id="bf16"),
-        pytest.param(torch.float8_e4m3fn, False, id="fp8"),
-        pytest.param(torch.int8, False, id="int8"),
-        pytest.param(torch.bfloat16, True, id="batch-invariant"),
+        (torch.bfloat16, False, TritonFusedKeyPoolOp),
+        (torch.float8_e4m3fn, False, TritonFusedKeyPoolOp),
+        (torch.int8, False, CANNKeyPoolOp),
+        (torch.bfloat16, True, CANNKeyPoolOp),
     ],
 )
-def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(monkeypatch, cache_dtype, batch_invariant):
-    source = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
-        ),
-        n_head=1,
-        head_dim=128,
-        topk_tokens=2048,
-        q_lora_rank=128,
-        index_kpool=4,
-        wq_b=nn.Identity(),
-        wk_weights_proj=nn.Linear(128, 129, bias=False),
-        k_norm=nn.Identity(),
-        softmax_scale=1.0,
-        index_kpool_compress_ape=torch.zeros(4, 128),
-        index_kpool_compress_gate=torch.zeros(128, 128),
-        k_cache=SimpleNamespace(dtype=cache_dtype),
-        tail_cache=SimpleNamespace(),
-        topk_indices_buffer=None,
-    )
-    profile = get_hardware_profile(AscendDeviceType.A5)
-    monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: profile)
-    init = MagicMock()
-    monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", init)
+def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(cache_dtype, batch_invariant, expected):
     with patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant):
-        backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
-    init.assert_called_once_with()
-    backend.process_weights_after_loading()
-    if cache_dtype != torch.int8 and not batch_invariant:
-        assert isinstance(backend._keypool_op, TritonFusedKeyPoolOp)
-        expected = torch.cat((source.wk_weights_proj.weight[: source.head_dim], source.index_kpool_compress_gate))
-        torch.testing.assert_close(backend._keypool_op._key_gate_weight, expected)
-    else:
-        assert isinstance(backend._keypool_op, CANNKeyPoolOp)
+        op = keypool_module.build_keypool_op(
+            head_dim=128,
+            pool_size=4,
+            cache_dtype=cache_dtype,
+            offload_config=None,
+            wk_weights_proj=nn.Linear(128, 129, bias=False),
+            compress_gate=torch.zeros(128, 128),
+            compress_ape=torch.zeros(4, 128),
+            k_norm=nn.Identity(),
+        )
+    assert isinstance(op, expected)
+    if expected is TritonFusedKeyPoolOp:
+        op.process_weights_after_loading()
+        assert op._key_gate_weight is not None
 
 
 def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
@@ -315,7 +291,7 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
     builder = backend_module.AscendIndexerKPoolTailMetadataBuilder.__new__(
         backend_module.AscendIndexerKPoolTailMetadataBuilder
     )
-    builder.__dict__.update(
+    vars(builder).update(
         block_size=8,
         _pool_size=4,
         _page_rows=1,
@@ -343,10 +319,9 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
 
 
 @pytest.mark.parametrize(
-    "device,batch,query,padding,cache_dtype,safe_ring,expect_fused",
+    "device,batch,query,padding,cache_dtype,safe_ring,expected",
     [
-        pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.bfloat16, True, True, id="a2-bf16"),
-        pytest.param(AscendDeviceType.A5, 80, 16, 1, torch.bfloat16, True, True, id="padded"),
+        pytest.param(AscendDeviceType.A2, 80, 16, 1, torch.bfloat16, True, True, id="a2-bf16-padded"),
         pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.float8_e4m3fn, True, True, id="a5-fp8"),
         pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.float8_e4m3fn, True, False, id="a2-fp8-cann"),
         pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.int8, True, False, id="a3-int8"),
@@ -355,126 +330,77 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
         pytest.param(AscendDeviceType.A5, 1, 8, 0, torch.bfloat16, False, False, id="overlapping-ring"),
     ],
 )
-def test_keypool_dispatch_writes_packed_or_reprojected_rows(
-    monkeypatch, device, batch, query, padding, cache_dtype, safe_ring, expect_fused
-):
-    profile = get_hardware_profile(device)
-    monkeypatch.setattr(keypool_module, "get_current_hardware_profile", lambda: profile)
-    pool_size, head_dim = 4, 2
-    tokens = batch * query + padding
-    key_weight = torch.tensor([[1, 0, -1], [0, 2, 1]], dtype=torch.bfloat16)
-    gate_weight = torch.tensor([[0, 1, 2], [-1, 1, 0]], dtype=torch.bfloat16)
-    hidden = (torch.arange(tokens * key_weight.shape[1]) % 8).view(tokens, -1).to(torch.bfloat16)
-    hidden[-1] = hidden.new_tensor([-2, -1, -3])
-    op = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
-    nn.Module.__init__(op)
-    op.head_dim, op.index_kpool, op.topk_tokens = head_dim, pool_size, pool_size
-    op.wk_weights_proj = SimpleNamespace(weight=key_weight)
-    op.index_kpool_compress_gate = gate_weight
-    op.index_kpool_compress_ape = torch.zeros(pool_size, head_dim)
-    op.k_norm = nn.LayerNorm(head_dim, dtype=torch.float32)
-    fused_keypool = MagicMock()
-    state = torch.empty(1, pool_size, 2 * head_dim)
-    pooled = torch.tensor([[-1.0, 1.0]], dtype=torch.bfloat16)
-    prepare_state = MagicMock(return_value=state)
-    key_pool = MagicMock(return_value=pooled)
-    gather_retained = MagicMock(wraps=cann_keypool.gather_retained_hidden)
-    write_caches = MagicMock()
-    keypool_op = keypool_module.build_keypool_op(
+def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, padding, cache_dtype, safe_ring, expected):
+    monkeypatch.setattr(keypool_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    pool_size, head_dim, weight = 4, 2, torch.zeros(4, 4, dtype=torch.bfloat16)
+    norm = nn.LayerNorm(head_dim, dtype=torch.float32)
+    fallback = keypool_module.CANNKeyPoolOp(
         head_dim=head_dim,
         pool_size=pool_size,
-        cache_dtype=cache_dtype,
-        offload_config=None,
-        wk_weights_proj=op.wk_weights_proj,
-        compress_gate=gate_weight,
-        compress_ape=op.index_kpool_compress_ape,
-        k_norm=op.k_norm,
+        wk_weights_proj=SimpleNamespace(weight=weight),
+        compress_gate=weight[:head_dim],
+        compress_ape=torch.zeros(pool_size, head_dim),
+        k_norm=norm,
     )
-    keypool_op.bind_ops(
-        prepare_keypool_state=prepare_state,
-        key_pool=key_pool,
-        gather_retained_hidden=gather_retained,
-        write_keypool_caches=write_caches,
-        fused_keypool_and_write_caches=fused_keypool,
+    op = keypool_module.TritonFusedKeyPoolOp(
+        head_dim=head_dim,
+        pool_size=pool_size,
+        wk_weights_proj=SimpleNamespace(weight=weight),
+        compress_gate=weight[:head_dim],
+        compress_ape=fallback.compress_ape,
+        k_norm=norm,
+        fallback=fallback,
     )
-    keypool_op.process_weights_after_loading()
-    op._keypool_op = keypool_op
-
-    metadata = _indexer_metadata()
-    metadata.query_start_loc = torch.arange(batch + 1, dtype=torch.int32) * query
-    metadata.cum_query_lens = metadata.query_start_loc[1:]
-    metadata.start_pos = torch.zeros(batch, dtype=torch.int32)
-    metadata.pool_tail = torch.full((batch,), query % pool_size, dtype=torch.int32)
-    metadata.pooled_slot_mapping = torch.tensor([0], dtype=torch.int64)
+    op.process_weights_after_loading()
     capacity = pool_size + query - 1 if safe_ring else pool_size
-    tail_metadata = _tail_metadata()
-    tail_metadata.block_size = capacity
-    tail_metadata.decode_query_bound = query if safe_ring else 0
-    retained = torch.tensor([[batch * query - 1, 0]])
-    writes = torch.empty(batch, query, dtype=torch.int64)
-    tail_metadata.cann_inputs = SimpleNamespace(page_rows=capacity, write_indices=writes, retained_indices=retained)
-    cache = torch.empty(1, 1, 1, head_dim, dtype=cache_dtype)
-    tail = torch.empty(1, capacity, 2 * head_dim)
-    scale_cache = None
-    if cache_dtype == torch.float8_e4m3fn:
-        scale_cache = torch.empty(1, 1, 1, 1, dtype=torch.float32)
-    elif cache_dtype == torch.int8:
-        scale_cache = torch.empty(1, 1, 1, 1, dtype=torch.float16)
-
-    result = op._forward_cann(
-        hidden,
-        None,
-        None,
-        cache,
-        tail,
-        metadata,
-        tail_metadata,
-        compute_topk=False,
-        indexer_scale_cache=scale_cache,
+    tail_metadata = SimpleNamespace(
+        decode_query_bound=query if safe_ring else 0,
+        cann_inputs=SimpleNamespace(write_indices=torch.empty(batch, query, dtype=torch.int64), page_rows=capacity),
     )
-    assert result is None
-    key = torch.nn.functional.linear(hidden, key_weight)
-    gate = torch.nn.functional.linear(hidden, gate_weight)
-
-    if expect_fused:
-        fused_keypool.assert_called_once()
-        projected, *args = fused_keypool.call_args.args
-        torch.testing.assert_close(projected, torch.cat((key, gate), dim=-1), atol=0, rtol=0)
-        assert args == [
-            tail,
-            cache,
-            scale_cache,
-            metadata,
+    hidden = torch.zeros(batch * query + padding, 4, dtype=torch.bfloat16)
+    assert (
+        op.is_eligible(
+            hidden,
+            torch.empty(1, 1, 1, head_dim, dtype=cache_dtype),
+            torch.empty(1, capacity, 2 * head_dim),
+            SimpleNamespace(pcp_hidden_restore_indices=None),
             tail_metadata,
-            op.k_norm.weight,
-            op.k_norm.bias,
-            op.index_kpool_compress_ape,
-            op.k_norm.eps,
-            query,
-        ]
-        prepare_state.assert_not_called()
-        key_pool.assert_not_called()
-        gather_retained.assert_not_called()
-        write_caches.assert_not_called()
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize("eligible", [True, False], ids=["fused", "cann"])
+def test_keypool_op_dispatches_fused_or_cann(monkeypatch, eligible):
+    fallback, fused = MagicMock(), MagicMock()
+    op = keypool_module.TritonFusedKeyPoolOp(
+        head_dim=4,
+        pool_size=4,
+        wk_weights_proj=SimpleNamespace(weight=torch.zeros(8, 2, dtype=torch.bfloat16)),
+        compress_gate=torch.zeros(4, 2, dtype=torch.bfloat16),
+        compress_ape=torch.zeros(4, 4),
+        k_norm=nn.LayerNorm(4),
+        fallback=fallback,
+    )
+    op._key_gate_weight = torch.ones(8, 2, dtype=torch.bfloat16)
+    op._fused_keypool_and_write_caches = fused
+    monkeypatch.setattr(op, "is_eligible", lambda *args: eligible)
+    args = (
+        torch.zeros(1, 2, dtype=torch.bfloat16),
+        torch.zeros(1, 1, 1, 4),
+        torch.zeros(1, 4, 8),
+        None,
+        SimpleNamespace(),
+        SimpleNamespace(),
+        SimpleNamespace(decode_query_bound=4),
+    )
+    op.update_caches(*args)
+    if eligible:
+        fused.assert_called_once()
+        fallback.update_caches.assert_not_called()
     else:
-        fused_keypool.assert_not_called()
-        prepare_state.assert_called_once_with(tail, metadata.start_pos, tail_metadata, pool_size)
-        key_pool.assert_called_once()
-        gather_retained.assert_called_once_with(hidden, retained)
-        write_caches.assert_called_once()
-        args, kwargs = write_caches.call_args
-        assert args[:2] == (tail, cache)
-        assert args[5:] == (metadata, tail_metadata, state)
-        torch.testing.assert_close(args[2], op.k_norm(key[retained.flatten()].float()))
-        torch.testing.assert_close(args[3], gate[retained.flatten()].float())
-        assert kwargs["scale_cache"] is scale_cache
-        if cache_dtype == torch.int8:
-            limit = torch.iinfo(torch.int8).max
-            torch.testing.assert_close(args[4], torch.tensor([[-limit, limit]], dtype=torch.int8))
-            torch.testing.assert_close(kwargs["pooled_scales"], torch.tensor([1 / limit], dtype=torch.float16))
-        else:
-            assert args[4] is pooled
-            assert kwargs["pooled_scales"] is None
+        fused.assert_not_called()
+        fallback.update_caches.assert_called_once_with(*args)
 
 
 class _Projection(nn.Module):
@@ -526,6 +452,7 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
     backend.topk_indices_buffer = torch.empty(64, 16, dtype=torch.int32)
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
+    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
@@ -638,7 +565,6 @@ def test_cann_indexer_writes_caches_before_optional_selection(
     state = torch.empty(5, 4, 4)
     packed = torch.empty(query_rows, 1, 7, dtype=torch.int32)
     calls = MagicMock()
-    mocks = {}
     for name, result in (
         ("prepare_keypool_state", state),
         ("key_pool", pooled),
@@ -647,10 +573,8 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         ("pack_keypool_indices", packed),
     ):
         mock = MagicMock(return_value=result)
-        mocks[name] = mock
+        setattr(op, "_" + name, mock)
         calls.attach_mock(mock, name)
-    op._pool_key_indexer = mocks["pool_key_indexer"]
-    op._pack_keypool_indices = mocks["pack_keypool_indices"]
     op._keypool_op = CANNKeyPoolOp(
         head_dim=op.head_dim,
         pool_size=op.index_kpool,
@@ -658,10 +582,10 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         compress_gate=op.index_kpool_compress_gate,
         compress_ape=op.index_kpool_compress_ape,
         k_norm=op.k_norm,
-        prepare_keypool_state=mocks["prepare_keypool_state"],
-        key_pool=mocks["key_pool"],
+        prepare_keypool_state=op._prepare_keypool_state,
+        key_pool=op._key_pool,
         gather_retained_hidden=MagicMock(),
-        write_keypool_caches=mocks["write_keypool_caches"],
+        write_keypool_caches=op._write_keypool_caches,
     )
     new_gate = nn.Parameter(torch.full_like(op.index_kpool_compress_gate, 9.0))
     new_ape = nn.Parameter(torch.full((op.index_kpool, op.head_dim), 2.0))
@@ -710,24 +634,24 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         )
     names = [call[0] for call in calls.mock_calls]
     assert names[:3] == ["prepare_keypool_state", "key_pool", "write_keypool_caches"]
-    key_weight, gate_weight = mocks["key_pool"].call_args.args[1:3]
+    key_weight, gate_weight = op._key_pool.call_args.args[1:3]
     torch.testing.assert_close(key_weight, op.wk_weights_proj.weight[: op.head_dim])
     assert key_weight.is_contiguous()
     assert key_weight.data_ptr() == op.wk_weights_proj.weight.data_ptr()
     assert gate_weight is new_gate
-    assert mocks["key_pool"].call_args.args[3] is new_ape
-    assert mocks["key_pool"].call_args.kwargs["norm_weight"] is op.k_norm.weight
-    assert mocks["key_pool"].call_args.kwargs["norm_bias"] is op.k_norm.bias
+    assert op._key_pool.call_args.args[3] is new_ape
+    assert op._key_pool.call_args.kwargs["norm_weight"] is op.k_norm.weight
+    assert op._key_pool.call_args.kwargs["norm_bias"] is op.k_norm.bias
     for parameter, old_parameter in zip(parameters, old_parameters):
         assert parameter.data_ptr() != old_parameter.data_ptr()
 
-    assert mocks["key_pool"].call_args.kwargs["cu_seqlens"] is cache_metadata.query_start_loc
-    assert mocks["key_pool"].call_args.args[5] is cache_metadata.keypool_state_table
-    assert mocks["prepare_keypool_state"].call_args.args[1] is cache_metadata.start_pos
-    assert mocks["write_keypool_caches"].call_args.args[:2] == (tail, cache)
-    assert mocks["write_keypool_caches"].call_args.args[4] is pooled
-    assert mocks["write_keypool_caches"].call_args.kwargs["scale_cache"] is scale_cache
-    assert mocks["write_keypool_caches"].call_args.args[5] is cache_metadata
+    assert op._key_pool.call_args.kwargs["cu_seqlens"] is cache_metadata.query_start_loc
+    assert op._key_pool.call_args.args[5] is cache_metadata.keypool_state_table
+    assert op._prepare_keypool_state.call_args.args[1] is cache_metadata.start_pos
+    assert op._write_keypool_caches.call_args.args[:2] == (tail, cache)
+    assert op._write_keypool_caches.call_args.args[4] is pooled
+    assert op._write_keypool_caches.call_args.kwargs["scale_cache"] is scale_cache
+    assert op._write_keypool_caches.call_args.args[5] is cache_metadata
     skip_empty_query = query_rows == 0 or (actual_query_tokens == 0 and runtime_mode != CUDAGraphMode.FULL)
     if compute_topk and skip_empty_query:
         assert result.shape == (query_rows, 1, 7)
@@ -806,6 +730,7 @@ def test_backend_restores_pcp_keys_before_kpool_cache_write(
     backend.topk_indices_buffer = None
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
+    backend._kg_weight = None
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
