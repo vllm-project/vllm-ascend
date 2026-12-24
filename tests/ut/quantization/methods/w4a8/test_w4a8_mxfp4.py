@@ -644,7 +644,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         )
         mock_comm.fused_experts.assert_called_once()
 
-    def test_a6_swiglu_group_quant_delivered_dispatch(self):
+    def test_delivered_swiglu_group_quant_dispatch(self):
         import sys
         from types import ModuleType, SimpleNamespace
 

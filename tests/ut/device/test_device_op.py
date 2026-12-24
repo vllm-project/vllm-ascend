@@ -697,7 +697,7 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
 
 
-def test_a6_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delivered_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_ascend.device import device_op
 
     delivered_sfa = mock.MagicMock()
@@ -726,7 +726,7 @@ def test_a6_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) 
     assert device_op.get_sparse_flash_attention_op() is delivered_sfa
     assert device_op.get_kv_quant_sparse_flash_attention_op() is delivered_qsfa
 
-    # On A6, even non-Kimi/non-GLM QSFA calls route to delivered op rather than PTA.
+    # When KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED is enabled, non-Kimi/non-GLM QSFA calls route to delivered op.
     sfa_impl = SimpleNamespace(scale=1.0, qk_rope_head_dim=64, is_kimi_k31=False, use_glm_int8_qsfa=False)
     out = BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
         sfa_impl,
@@ -750,9 +750,7 @@ def test_a6_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize("prepared_in_builder", [False, True])
-def test_a6_bf16_lightning_indexer_delivered_dispatch(
-    monkeypatch: pytest.MonkeyPatch, prepared_in_builder: bool
-) -> None:
+def test_delivered_bf16_lightning_indexer_dispatch(monkeypatch: pytest.MonkeyPatch, prepared_in_builder: bool) -> None:
     from vllm_ascend.device import device_op
 
     metadata_tensor = torch.zeros(1024, dtype=torch.int32)
@@ -816,7 +814,7 @@ def test_a6_bf16_lightning_indexer_delivered_dispatch(
     assert li_op.call_args.kwargs["return_value"] == 0
 
 
-def test_a6_swiglu_group_quant_device_operator_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delivered_swiglu_group_quant_device_operator_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import ModuleType
 

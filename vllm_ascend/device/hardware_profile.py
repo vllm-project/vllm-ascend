@@ -247,7 +247,7 @@ class HardwareCapability(Enum):
     # cann_ops_transformer.sparse_flash_attention instead of the in-tree custom op.
     SPARSE_FLASH_ATTENTION_DELIVERED = auto()
     # Route MX SwiGLU+quant through the CANN-delivered cann_ops_nn.swiglu_group_quant operator.
-    # TODO(a6): remove once #26274 retires custom npu_swiglu_group_quant.
+    # TODO: remove once #26274 retires custom npu_swiglu_group_quant.
     SWIGLU_GROUP_QUANT_DELIVERED = auto()
 
 
@@ -646,12 +646,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit whitelist of Ascend 960 (A6) baseline plus Qwen3.5 (GDN)
-            # and GLM-5.3 (delivered SwiGLU, SFA/QSFA, BF16 lightning indexer)
-            # capabilities (hardware E2E validation on 960DT tracked in #27924).
-            # Other model-specific or unverified capabilities (graph fusion,
-            # LoRA, TileLang, MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp, etc.)
-            # remain omitted until validated in follow-up PRs.
+            # Explicit whitelist of baseline plus Qwen3.5 (GDN) and GLM-5.3
+            # (delivered SwiGLU, SFA/QSFA, BF16 lightning indexer) capabilities
+            # (hardware E2E validation tracked in #27924). Other model-specific
+            # or unverified capabilities (graph fusion, LoRA, TileLang,
+            # MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp, etc.) remain omitted
+            # until validated in follow-up PRs.
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,

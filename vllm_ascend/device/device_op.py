@@ -50,7 +50,7 @@ _SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 
 # CANN ops-nn swiglu_group_quant enums: FLOAT8_E4M3FN=292, MX_QUANT_MODE=1.
-# TODO(a6): remove once #26274 retires custom npu_swiglu_group_quant.
+# TODO: remove once #26274 retires custom npu_swiglu_group_quant.
 _SWIGLU_MX_DST_TYPE_E4M3FN = 292
 _SWIGLU_MX_DELIVERED_QUANT_MODE = 1
 
@@ -155,7 +155,7 @@ class BaseDeviceAdaptor:
     @staticmethod
     def has_swiglu_group_quant() -> bool:
         """Return whether either delivered or custom SwiGLU+MXFP quant is available."""
-        # TODO(a6): remove SWIGLU_GROUP_QUANT_DELIVERED branch once #26274 merges.
+        # TODO: remove SWIGLU_GROUP_QUANT_DELIVERED branch once #26274 merges.
         return get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED) or hasattr(
             torch.ops._C_ascend, "npu_swiglu_group_quant"
         )
@@ -170,7 +170,7 @@ class BaseDeviceAdaptor:
         dst_type: torch.dtype = torch.float8_e4m3fn,
     ):
         """Dispatch MX SwiGLU+quant to CANN delivered op or in-tree custom op."""
-        # TODO(a6): remove SWIGLU_GROUP_QUANT_DELIVERED branch once #26274 merges.
+        # TODO: remove SWIGLU_GROUP_QUANT_DELIVERED branch once #26274 merges.
         if get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED):
             from cann_ops_nn import swiglu_group_quant
 
@@ -2179,9 +2179,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             and not enable_sparse_li_c8
             and get_current_hardware_profile().supports(HardwareCapability.LIGHTNING_INDEXER_DELIVERED)
         ):
-            # A6 has no PTA ``npu_lightning_indexer`` op-plugin configuration
-            # (EZ1009); route the BF16 indexer through the delivered CANN ops
-            # and reuse builder-prepared QLIMetadataBuffers across layers.
+            # Profiles without PTA ``npu_lightning_indexer`` op-plugin
+            # configuration (EZ1009) route the BF16 indexer through the
+            # delivered CANN ops and reuse builder-prepared QLIMetadataBuffers
+            # across layers.
             from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
             query = q_li if q_li_shape_ori is None else q_li.view(q_li_shape_ori)
