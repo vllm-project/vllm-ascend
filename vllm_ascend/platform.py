@@ -652,6 +652,18 @@ class NPUPlatform(Platform):
         )
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
+        effective_cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+        requested_cudagraph_mode = getattr(vllm_config, "_ascend_requested_cudagraph_mode", effective_cudagraph_mode)
+        downgrade_reason = getattr(vllm_config, "_ascend_cudagraph_downgrade_reason", None)
+        vllm_config._ascend_effective_cudagraph_mode = effective_cudagraph_mode
+        if effective_cudagraph_mode != requested_cudagraph_mode:
+            logger.info(
+                "Ascend effective cudagraph_mode=%s (requested=%s, reason=%s).",
+                effective_cudagraph_mode,
+                requested_cudagraph_mode,
+                downgrade_reason or "unspecified",
+            )
+
         # Resolve any model-owned transfer view before scheduler and worker configs diverge.
         if vllm_config.kv_transfer_config is not None:
             # Make engine_id unique so P/D nodes or restarts never collide;
@@ -1555,6 +1567,7 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
     compilation_config = vllm_config.compilation_config
     model_config = vllm_config.model_config
     additional_config = vllm_config.additional_config
+    requested_cudagraph_mode = compilation_config.cudagraph_mode
     if additional_config is None:
         vllm_config.additional_config = {}
         additional_config = vllm_config.additional_config
@@ -1621,6 +1634,20 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             cudagraph_mode,
         )
         compilation_config.cudagraph_mode = cudagraph_mode
+
+    effective_cudagraph_mode = compilation_config.cudagraph_mode
+    if effective_cudagraph_mode != requested_cudagraph_mode:
+        logger.warning(
+            "Ascend normalized cudagraph_mode from %s to %s (enforce_eager=%s, xlite_enabled=%s).",
+            requested_cudagraph_mode,
+            effective_cudagraph_mode,
+            model_config.enforce_eager,
+            getattr(ascend_config.xlite_graph_config, "enabled", False),
+        )
+    vllm_config._ascend_requested_cudagraph_mode = requested_cudagraph_mode
+    vllm_config._ascend_cudagraph_downgrade_reason = (
+        None if effective_cudagraph_mode == requested_cudagraph_mode else "normalized by _update_compilation_modes"
+    )
 
 
 def _setup_compile_backend(
@@ -1752,7 +1779,9 @@ def _setup_compile_backend(
         # Don't split the FX graph for static kernel; it would compile multiple times.
         compilation_config.splitting_ops = []
     else:
-        logger.info("cudagraph_mode %s is unsupported on NPU; falling back to NONE.", graph_mode)
+        reason = f"cudagraph_mode {graph_mode} is unsupported on NPU"
+        logger.warning("%s; falling back to NONE.", reason)
+        vllm_config._ascend_cudagraph_downgrade_reason = reason
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         compilation_config.mode = CompilationMode.NONE
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
