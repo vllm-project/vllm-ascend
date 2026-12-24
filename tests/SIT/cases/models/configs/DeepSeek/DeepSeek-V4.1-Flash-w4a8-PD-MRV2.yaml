@@ -260,7 +260,6 @@ benchmarks:
   prefill_128k_prefix90_warmup: &prefix_warmup
     case_type: performance
     dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs200_DeepSeek-V4_1_Flash_1017
-    dataset_path_local: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix90_in131072_bs200_DeepSeek-V4_1_Flash_1017/warmup
     request_conf: vllm_api_stream_chat
     dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
     num_prompts: 4
@@ -291,7 +290,6 @@ benchmarks:
   decode_16k_low_latency_prefix100_warmup:
     <<: *prefix_warmup
     dataset_path: vllm-ascend/GSM8K_prefix100_in16384_bs1296_DeepSeek-V4_1_Flash_1017
-    dataset_path_local: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix100_in16384_bs1296_DeepSeek-V4_1_Flash_1017/warmup
 
   decode_16k_low_latency_prefix100:
     case_type: performance
@@ -306,7 +304,6 @@ benchmarks:
   decode_128k_low_latency_prefix100_warmup:
     <<: *prefix_warmup
     dataset_path: vllm-ascend/GSM8K_prefix100_in131072_bs1280_DeepSeek-V4_1_Flash_1017
-    dataset_path_local: /root/.cache/modelscope/hub/datasets/vllm-ascend/GSM8K_prefix100_in131072_bs1280_DeepSeek-V4_1_Flash_1017/warmup
 
   decode_128k_low_latency_prefix100:
     case_type: performance
