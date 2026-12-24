@@ -223,7 +223,7 @@ class TestAscendCompressedTensorsQuanType(TestBase):
     @patch("vllm_ascend.quantization.configs.compressed_tensors_config.get_current_vllm_config_or_none")
     def test_packed_mxfp4_rejects_invalid_moe_activation(self, current_config):
         for activation, bits, error, message in (
-            ("fp8_per_token", None, ValueError, "mxfp4, mxfp8 or null"),
+            ("fp8_per_token", None, ValueError, "fp8_per_token"),
             (None, 8, NotImplementedError, "No compressed-tensors compatible quantization type"),
         ):
             with self.subTest(activation=activation, bits=bits):
@@ -266,13 +266,15 @@ class TestAscendCompressedTensorsQuanType(TestBase):
             "config_groups": {
                 "group_0": {
                     "format": "mxfp4-pack-quantized",
-                    "targets": ["Linear"],
+                    "targets": ["Linear", "RoutedExperts"],
                     **MXFP4,
                 }
             },
         }
         scheme_map = self.config._quantization_scheme_map_from_config(config)
         self.assertIsNotNone(scheme_map["Linear"]["input_activations"])
+        self.assertEqual(scheme_map["Linear"], scheme_map["RoutedExperts"])
+        self.assertIsNot(scheme_map["Linear"], scheme_map["RoutedExperts"])
 
     def test_detect_unsupported_raises(self):
         weight = self._make_weight_quant(num_bits=2, strategy="channel", dynamic=False, symmetric=True)

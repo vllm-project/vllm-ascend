@@ -23,7 +23,7 @@ import torch
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy, QuantizationType
 from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import user_activation_override
+from vllm.config.quantization import quant_key_name, user_activation_override
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -43,6 +43,12 @@ from ..methods import AscendLinearScheme, AscendMoEScheme
 from ..utils import is_fused_moe_layer
 
 QUANTIZATION_SCHEME_MAP_TYPE = dict[str, dict[str, "QuantizationArgs"] | None]
+
+_MXFP4_MOE_SCHEMES = {
+    kMxfp4Dynamic: "W4A4_MXFP4",
+    kMxfp8Dynamic: "W4A8_MXFP",
+    None: "W4A16_MXFP4",  # Explicit null keeps BF16/FP16 activations.
+}
 
 
 @register_quantization_config(COMPRESSED_TENSORS_METHOD)
@@ -115,31 +121,30 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             quantization_args for weights and input activations
         """
 
-        target_scheme_map: dict[str, Any] = dict()
+        target_scheme_map: dict[str, Any] = {}
         quant_format = cast(str, config.get("format"))
+        for group in config.get("config_groups", {}).values():
+            if not group["targets"]:
+                continue
+            weights = QuantizationArgs.model_validate(group.get("weights"))
+            group_format = group.get("format")
+            effective_format = group_format if group_format is not None else quant_format
+            inputs = group.get("input_activations")
+            # Upstream's activation format list excludes packed MXFP4.
+            input_quant = None
+            if inputs is not None and (
+                quant_format == CompressionFormat.mixed_precision.value
+                or effective_format == CompressionFormat.mxfp4_pack_quantized.value
+                or is_activation_quantization_format(effective_format)
+            ):
+                input_quant = QuantizationArgs.model_validate(inputs)
 
-        config_groups = config.get("config_groups", dict())
-        for _, quant_config in config_groups.items():
-            targets = quant_config.get("targets")
-            for target in targets:
-                target_scheme_map[target] = {}
-                target_scheme_map[target]["weights"] = QuantizationArgs.model_validate(quant_config.get("weights"))
-
-                target_scheme_map[target]["input_activations"] = None
-                target_scheme_map[target]["format"] = quant_config.get("format")
-                format = target_scheme_map[target].get("format")
-                # Upstream's activation format list excludes packed MXFP4.
-                # Preserve its explicit recipe even outside mixed-precision configs.
-                effective_format = format if format is not None else quant_format
-                act_quant_format = (
-                    effective_format == CompressionFormat.mxfp4_pack_quantized.value
-                    or is_activation_quantization_format(effective_format)
-                )
-                mixed_precision_format = quant_format == CompressionFormat.mixed_precision.value
-
-                input_activations = quant_config.get("input_activations")
-                if (act_quant_format or mixed_precision_format) and input_activations is not None:
-                    target_scheme_map[target]["input_activations"] = QuantizationArgs.model_validate(input_activations)
+            for target in group["targets"]:
+                target_scheme_map[target] = {
+                    "weights": weights,
+                    "input_activations": input_quant,
+                    "format": group_format,
+                }
         return target_scheme_map
 
     def get_quant_method(
@@ -316,7 +321,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # Determine the quantization type
         quant_type = self._detect_quant_type(weight_quant, input_quant, format)
 
-        if layer_type == "moe" and quant_type in ("W4A8_MXFP", "W4A4_MXFP4"):
+        if layer_type == "moe" and quant_type in _MXFP4_MOE_SCHEMES.values():
             quant_type = self._resolve_mxfp4_moe_scheme(quant_type, input_quant)
 
         # Get the scheme class from registry
@@ -336,17 +341,11 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         if not specified:
             return quant_type
 
-        # Explicit null keeps the input in BF16/FP16. An omitted activation
-        # preserves the checkpoint recipe or the weight-only default above.
-        requested = {
-            kMxfp4Dynamic: "W4A4_MXFP4",
-            kMxfp8Dynamic: "W4A8_MXFP",
-            None: "W4A16_MXFP4",
-        }.get(activation)
+        requested = _MXFP4_MOE_SCHEMES.get(activation)
         if requested is None:
             raise ValueError(
-                "Ascend packed MXFP4 MoE requires --quantization-config.moe.activation "
-                f"to be mxfp4, mxfp8 or null, got {activation}."
+                f"Unsupported --quantization-config.moe.activation {quant_key_name(activation)} "
+                "for packed MXFP4 experts. Expected mxfp4, mxfp8 or null."
             )
         if input_quant is not None and requested != quant_type:
             logger.warning_once(
@@ -375,46 +374,26 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         """
         # use the per-layer format if defined, otherwise, use global format
         format = format if format is not None else self.quant_format
-        # Weight-only MXFP4 defaults to dynamic MXFP8. MoE can override this
-        # default before the scheme is instantiated.
-        if self._is_only_weight_mxfp4_packed(weight_quant, input_quant, format):
+        if (
+            format == CompressionFormat.mxfp4_pack_quantized.value
+            and self._is_group_mx(weight_quant, 4, dynamic=False)
+            and (input_quant is None or self._is_group_mx(input_quant, 4, 8, dynamic=True))
+        ):
             assert self.quant_description is not None
             self.quant_description["group_size"] = weight_quant.group_size
-            return "W4A8_MXFP"
+            # Weight-only MXFP4 defaults to dynamic MXFP8.
+            return "W4A4_MXFP4" if input_quant is not None and input_quant.num_bits == 4 else "W4A8_MXFP"
 
-        act_quant_format = is_activation_quantization_format(format)
-
-        # MXFP4 weights with explicitly configured dynamic MXFP8 activations.
-        if format == CompressionFormat.mxfp4_pack_quantized.value and self._is_dynamic_group_mx(
-            weight_quant=weight_quant,
-            input_quant=input_quant,
-            num_bits=4,
-            input_num_bits=8,
+        if (
+            format == CompressionFormat.mxfp8_quantized.value
+            and self._is_group_mx(weight_quant, 8, dynamic=False)
+            and self._is_group_mx(input_quant, 8, dynamic=True)
         ):
             assert self.quant_description is not None
-            self.quant_description["group_size"] = weight_quant.group_size or 32
-            return "W4A8_MXFP"
-
-        # MXFP8: static FP8 group-wise weights + dynamic FP8 group-wise activations.
-        if format == CompressionFormat.mxfp8_quantized.value and self._is_dynamic_group_mx(
-            weight_quant=weight_quant,
-            input_quant=input_quant,
-            num_bits=8,
-        ):
-            assert self.quant_description is not None
-            self.quant_description["group_size"] = weight_quant.group_size or 32
+            self.quant_description["group_size"] = weight_quant.group_size
             return "W8A8_MXFP8"
 
-        # MXFP4: static packed FP4 group-wise weights + dynamic FP4 group-wise activations.
-        if format == CompressionFormat.mxfp4_pack_quantized.value and self._is_dynamic_group_mx(
-            weight_quant=weight_quant,
-            input_quant=input_quant,
-            num_bits=4,
-        ):
-            assert self.quant_description is not None
-            self.quant_description["group_size"] = weight_quant.group_size or 32
-            return "W4A4_MXFP4"
-
+        act_quant_format = is_activation_quantization_format(format)
         if act_quant_format and input_quant is not None:
             if self._is_static_tensor_w8a8(weight_quant, input_quant):
                 return "W8A8"
@@ -433,45 +412,17 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
         raise NotImplementedError("No compressed-tensors compatible quantization type was found.")
 
-    def _is_only_weight_mxfp4_packed(
-        self,
-        weight_quant: "QuantizationArgs",
-        input_quant: Optional["QuantizationArgs"],
-        format: str | None,
-    ) -> bool:
-        if format != CompressionFormat.mxfp4_pack_quantized.value or weight_quant is None or input_quant is not None:
-            return False
+    @staticmethod
+    def _is_group_mx(args: QuantizationArgs | None, *bits: int, dynamic: bool) -> bool:
         return (
-            weight_quant.type == QuantizationType.FLOAT
-            and weight_quant.num_bits == 4
-            and weight_quant.strategy == QuantizationStrategy.GROUP.value
-            and weight_quant.group_size == 32
-            and not weight_quant.dynamic
-            and weight_quant.symmetric
+            args is not None
+            and args.type == QuantizationType.FLOAT
+            and args.num_bits in bits
+            and args.strategy == QuantizationStrategy.GROUP.value
+            and args.group_size == 32
+            and bool(args.dynamic) == dynamic
+            and args.symmetric
         )
-
-    def _is_dynamic_group_mx(
-        self,
-        weight_quant: "QuantizationArgs",
-        input_quant: Optional["QuantizationArgs"],
-        num_bits: int,
-        input_num_bits: int | None = None,
-    ) -> bool:
-        """Detect MXFP group-wise weight and dynamic activation quantization."""
-        if input_quant is None:
-            return False
-
-        is_float = weight_quant.type == input_quant.type == QuantizationType.FLOAT
-        is_expected_bits = weight_quant.num_bits == num_bits and input_quant.num_bits == (input_num_bits or num_bits)
-        is_group = (
-            weight_quant.strategy == QuantizationStrategy.GROUP.value
-            and input_quant.strategy == QuantizationStrategy.GROUP.value
-        )
-        is_dynamic = not weight_quant.dynamic and input_quant.dynamic
-        is_symmetric = weight_quant.symmetric and input_quant.symmetric
-        is_group_size_32 = weight_quant.group_size == input_quant.group_size == 32
-
-        return is_float and is_expected_bits and is_group and is_dynamic and is_symmetric and is_group_size_32
 
     def _is_static_tensor_w8a8(self, weight_quant: "QuantizationArgs", input_quant: "QuantizationArgs") -> bool:
         is_8_bits = weight_quant.num_bits == input_quant.num_bits == 8

@@ -1,9 +1,0 @@
-pr: 28309
-entries:
-  - category: feature
-    text: >-
-      For compressed-tensors packed MXFP4 experts, use
-      `--quantization-config.moe.activation mxfp4` or `mxfp8` for dynamic quantization,
-      or `--quantization-config '{"moe":{"activation":null}}'` to keep BF16/FP16 activations.
-      An explicit choice overrides a conflicting dynamic recipe with a warning.
-      Omitting the option preserves the checkpoint recipe or the weight-only MXFP8 default.
