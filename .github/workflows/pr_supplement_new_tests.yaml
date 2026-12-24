@@ -27,9 +27,9 @@ jobs:
           startsWith(github.event.pull_request.base.ref, 'releases/v')
         )
       }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       supported: ${{ steps.target.outputs.supported }}
       obs_object: ${{ steps.target.outputs.obs_object }}
@@ -133,9 +133,9 @@ jobs:
         needs.collect-new-tests.outputs.supported == 'true' &&
         needs.collect-new-tests.outputs.has_tests == 'true'
       }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     env:
       OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_PRECISION }}
       OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY_PRECISION }}

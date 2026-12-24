@@ -99,8 +99,8 @@ _ReplicaSearchState = tuple[npt.NDArray[np.int64], int]
 # (replica counts, unallocated extra slots)
 _MigrationFeasibilityCache = dict[tuple[tuple[int, int], ...], bool]
 _VARIANCE_ROUNDOFF_SAFETY_FACTOR = 8
-_FLOAT64_EPS = np.finfo(np.float64).eps
-_FLOAT64_TINY = np.finfo(np.float64).tiny
+_FLOAT64_EPS: float = float(np.finfo(np.float64).eps)
+_FLOAT64_TINY: float = float(np.finfo(np.float64).tiny)
 
 
 def _variance_roundoff_tolerance(num_experts: int | np.ndarray, scale: float | np.ndarray) -> float | np.ndarray:
@@ -1718,43 +1718,79 @@ class StairEplbPolicy(AbstractEplbPolicy):
         ):
             raise ValueError("STAIR plan contains an out-of-range source coordinate")
 
-        for layer_id, target_layer in enumerate(target):
-            current_layer = current[layer_id]
-            cls.placement_replica_counts(current_layer, num_experts)
-            cls.placement_replica_counts(target_layer, num_experts)
-            changed = not np.array_equal(target_layer, current_layer)
-            has_candidate = not np.isnan(ratios[layer_id])
-            if changed != has_candidate:
-                raise ValueError("predicted_mean_ratios must be finite for changed layers and NaN for unchanged layers")
+        num_layers, num_ranks, num_slots = current.shape
+        layer_idx = np.arange(num_layers)[:, None, None]
+        rank_idx = np.arange(num_ranks)[None, :, None]
+        slot_idx = np.arange(num_slots)[None, None, :]
 
-            outgoing = np.zeros(current.shape[1], dtype=np.int64)
-            incoming = np.zeros(current.shape[1], dtype=np.int64)
-            cross_out: dict[int, int] = {}
-            cross_in: dict[int, int] = {}
-            for dst_rank, target_experts in enumerate(target_layer):
-                current_slots = {int(expert): slot for slot, expert in enumerate(current_layer[dst_rank])}
-                for dst_slot, expert in enumerate(target_experts):
-                    src_rank = int(source_ranks[layer_id, dst_rank, dst_slot])
-                    src_slot = int(source_slots[layer_id, dst_rank, dst_slot])
-                    if current_layer[src_rank, src_slot] != expert:
-                        raise ValueError("STAIR source does not own the target expert")
-                    retained_slot = current_slots.get(int(expert))
-                    if retained_slot is not None:
-                        if (src_rank, src_slot, dst_slot) != (dst_rank, retained_slot, retained_slot):
-                            raise ValueError("retained experts must keep their current rank and slot")
-                        continue
-                    outgoing[src_rank] += 1
-                    incoming[dst_rank] += 1
-                    if rank_transfer_limit != -1 and (
-                        outgoing[src_rank] > rank_transfer_limit or incoming[dst_rank] > rank_transfer_limit
-                    ):
-                        raise ValueError("STAIR plan exceeds a per-rank transfer limit")
-                    src_node, dst_node = int(node_ids[src_rank]), int(node_ids[dst_rank])
-                    if src_node != dst_node:
-                        cross_out[src_node] = cross_out.get(src_node, 0) + 1
-                        cross_in[dst_node] = cross_in.get(dst_node, 0) + 1
-                        if cross_node_transfer_limit != -1 and (
-                            cross_out[src_node] > cross_node_transfer_limit
-                            or cross_in[dst_node] > cross_node_transfer_limit
-                        ):
-                            raise ValueError("STAIR plan exceeds a per-node cross-node transfer limit")
+        # Vectorized placement_replica_counts for current and target.
+        for placement, label in ((current, "current"), (target, "target")):
+            if np.any(placement < 0) or np.any(placement >= num_experts):
+                raise ValueError("rank_expert_ids contains an out-of-range expert")
+            placement = placement.astype(np.int64, copy=False)
+            counts = np.bincount(
+                (placement.reshape(num_layers, -1) + np.arange(num_layers)[:, None] * num_experts).ravel(),
+                minlength=num_layers * num_experts,
+            ).reshape(num_layers, num_experts)
+            if np.any(counts == 0):
+                raise ValueError("rank_expert_ids must cover every expert without rank-local duplicates")
+            sorted_placement = np.sort(placement, axis=2)
+            if np.any(sorted_placement[:, :, 1:] == sorted_placement[:, :, :-1]):
+                raise ValueError("rank_expert_ids must cover every expert without rank-local duplicates")
+
+        # Changed-layer / ratio consistency.
+        changed = np.any(target != current, axis=(1, 2))
+        has_candidate = ~np.isnan(ratios)
+        if np.any(changed != has_candidate):
+            raise ValueError("predicted_mean_ratios must be finite for changed layers and NaN for unchanged layers")
+
+        # Source ownership: current[src_rank, src_slot] must equal target[dst_rank, dst_slot].
+        source_owned = current[layer_idx, source_ranks, source_slots] == target
+        if not np.all(source_owned):
+            raise ValueError("STAIR source does not own the target expert")
+
+        # Retained experts: if the expert already sits on dst_rank, it must keep its rank and slot.
+        slot_map = np.full((num_layers, num_ranks, num_experts), -1, dtype=np.int64)
+        slot_map[layer_idx, rank_idx, current] = slot_idx
+        retained_slot = slot_map[layer_idx, rank_idx, target]
+        is_retained = retained_slot >= 0
+        retained_ok = (source_ranks == rank_idx) & (source_slots == retained_slot) & (slot_idx == retained_slot)
+        if np.any(is_retained & ~retained_ok):
+            raise ValueError("retained experts must keep their current rank and slot")
+
+        # Transfer accounting (moved entries only).
+        is_moved = ~is_retained
+        dst_ranks = np.broadcast_to(rank_idx, current.shape)
+        moved_layer = np.broadcast_to(layer_idx, current.shape)[is_moved]
+        moved_src = source_ranks[is_moved].astype(np.int64)
+        moved_dst = dst_ranks[is_moved].astype(np.int64)
+
+        outgoing = np.bincount(moved_layer * num_ranks + moved_src, minlength=num_layers * num_ranks).reshape(
+            num_layers, num_ranks
+        )
+        incoming = np.bincount(moved_layer * num_ranks + moved_dst, minlength=num_layers * num_ranks).reshape(
+            num_layers, num_ranks
+        )
+        if rank_transfer_limit != -1 and (
+            np.any(outgoing > rank_transfer_limit) or np.any(incoming > rank_transfer_limit)
+        ):
+            raise ValueError("STAIR plan exceeds a per-rank transfer limit")
+
+        unique_nodes, compact_node_ids = np.unique(node_ids, return_inverse=True)
+        num_nodes = unique_nodes.size
+        moved_src_node = compact_node_ids[moved_src]
+        moved_dst_node = compact_node_ids[moved_dst]
+        cross_mask = moved_src_node != moved_dst_node
+        if np.any(cross_mask):
+            cross_out = np.bincount(
+                moved_layer[cross_mask] * num_nodes + moved_src_node[cross_mask],
+                minlength=num_layers * num_nodes,
+            ).reshape(num_layers, num_nodes)
+            cross_in = np.bincount(
+                moved_layer[cross_mask] * num_nodes + moved_dst_node[cross_mask],
+                minlength=num_layers * num_nodes,
+            ).reshape(num_layers, num_nodes)
+            if cross_node_transfer_limit != -1 and (
+                np.any(cross_out > cross_node_transfer_limit) or np.any(cross_in > cross_node_transfer_limit)
+            ):
+                raise ValueError("STAIR plan exceeds a per-node cross-node transfer limit")

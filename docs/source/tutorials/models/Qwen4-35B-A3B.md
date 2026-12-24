@@ -12,7 +12,7 @@ Qwen4-35B-A3B is a multimodal Mixture-of-Experts (MoE) model in the Qwen4 series
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and Memcache KV cache pooling deployment.
 
-`Qwen4-35B-A3B` was first supported in **vLLM Ascend v0.34.0rc1**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for colocated (Section 5.1), PD separation (Section 5.2), and Memcache KV cache pooling (Section 5.3) deployments — using W4A8C8 checkpoints on A3 series and 950DT products and the updated `Qwen4-35B-A3B-w4a8-mtp` checkpoint on A2 series. See the image-and-checkpoint pairing notes in [Section 3.1](#31-model-weight) and [Section 4.1](#41-docker-image-installation) if reproducing the earlier 0-day images, and validate external DRAM hits and (when third-tier storage is enabled) SSD eviction and readback on your target runtime image.
+`Qwen4-35B-A3B` was first supported in **vLLM Ascend v0.34.0rc1**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for colocated (Section 5.1), PD separation (Section 5.2), and Memcache KV cache pooling (Section 5.3) deployments — using W4A8C8 checkpoints on A3 series and 950DT products and the updated `Qwen4-35B-A3B-w4a8` checkpoint on A2 series. See the image-and-checkpoint pairing notes in [Section 3.1](#31-model-weight) and [Section 4.1](#41-docker-image-installation) if reproducing the earlier 0-day images, and validate external DRAM hits and (when third-tier storage is enabled) SSD eviction and readback on your target runtime image.
 
 ## 2 Supported Features
 
@@ -24,16 +24,17 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
+| `Qwen4-35B-A3B-w4a8` (quantized, experimental; MTP unquantized) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) |
 | `Qwen4-35B-A3B-w4a8-mtp` (quantized version, experimental) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mtp) |
 | `Qwen4-35B-A3B-w4a8-mxfp-mtp` (quantized version, experimental) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp) |
 | `Qwen4-35B-A3B-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
 | `Qwen4-35B-A3B-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |
 
-The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
+The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
 
 !!! note "Image and checkpoint pairing (0-day vs v0.35.0rc1)"
 
-    - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products; **experimental support**, as full performance validation data is not yet complete) listed in the table above.
+    - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products; **experimental support**, as full performance validation data is not yet complete) listed in the table above.
     - **Initial 0-day images (`quay.io/ascend/vllm-ascend:qwen4-35b-a3b`, `qwen4-35b-a3b-a3`, `qwen4-35b-a3b-a5`):** Pair only with the earlier 0-day W4A8 checkpoints — [`Eco-Tech/Qwen4-35B-A3B-w4a8`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) (A2 / A3 series) and [`Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp) (950DT products). Do not mix the initial 0-day images with the updated `*-mtp` or `w4a8c8*` checkpoints.
 
 ## 4 Installation {: #4-installation }
@@ -50,7 +51,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
     Run Docker on the host. `IMAGE` selects the vLLM Ascend image (replace `{{ vllm_ascend_version }}` with the `v0.35.0rc1` or `nightly-main` tag when copying raw Markdown); `NAME` is the container name used by `docker exec`. Use matching vLLM, vLLM Ascend, CANN, and TorchNPU versions across all participating hosts.
 
-    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8-mtp` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
+    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
 
     | Hardware | 0-day Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM Ascend version |
     | --- | --- | --- | --- | --- | --- | --- |
@@ -172,7 +173,7 @@ Before starting:
     export OPENBLAS_NUM_THREADS=1
     export TASK_QUEUE_ENABLE=1
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 0.0.0.0 \
         --port 8000 \
         --served-model-name qwen4-35B \
@@ -328,6 +329,12 @@ The response should list the configured model name. After startup, use [Section 
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
+!!! tip "Set a 1M-token context limit on A3 series and 950DT products"
+
+    For long requests, replace `--max-model-len 135168` (A3) or `--max-model-len 143360` (950DT) with `--max-model-len 1000000` in both the Prefill and Decode commands. The same change applies to the [KV cache pool examples](#53-pd-separation-with-kv-cache-pool).
+
+    The limit includes the prompt and generated tokens. For example, to generate up to 1,024 tokens, keep the formatted prompt within 998,976 tokens. Check that both roles have enough KV cache for the target length before increasing concurrency.
+
 === "A2 series"
 
     | Parameter | Prefill | Decode |
@@ -340,7 +347,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | Mooncake role / KV port | `kv_producer` / 33610 | `kv_consumer` / 33630 |
     | Maximum context / sequences / batched tokens | 135168 / 64 / 8192 | 135168 / 32 / 8192 |
 
-    Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8-mtp`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
+    Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
 
     **Prefill:**
 
@@ -368,7 +375,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18511 \
         --served-model-name Qwen4-35B-A3B \
@@ -426,7 +433,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18513 \
         --served-model-name Qwen4-35B-A3B \
@@ -941,7 +948,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18511 \
         --served-model-name Qwen4-35B-A3B \
@@ -1003,7 +1010,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18513 \
         --served-model-name Qwen4-35B-A3B \

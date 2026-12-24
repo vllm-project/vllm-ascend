@@ -73,12 +73,33 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
 
 
 def _validate_model_config(model_config: ModelConfig) -> None:
+    # TODO(#20851): Replace model-specific hardware checks once each attention backend
+    # can validate its own hardware requirements.
     is_mistral_large4 = model_config.architecture == "MistralLarge4ForCausalLM" or (
         model_config.architecture == "PixtralForConditionalGeneration"
         and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
     )
     if is_mistral_large4 and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
         raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
+
+    config = model_config.hf_text_config
+    if getattr(config, "model_type", None) != "mistral5":
+        return
+
+    from vllm_ascend.models.mistral5.config import NANO_ARCHITECTURES
+
+    if model_config.architecture not in NANO_ARCHITECTURES:
+        return
+    # The Nano ModelConfig hook normalizes index_topk before platform validation.
+    nano_topk = getattr(config, "nano_topk", None)
+    if nano_topk is None:
+        raise ValueError("Mistral 5 Nano requires nano_topk from its model config hook.")
+
+    # Dense MQA covers all causal keys within Nano's top-k budget.
+    # TODO(#26873): Remove the A5 gate once backend selection validates Nano's
+    # packed BF16 KV layout and required CANN operators before worker startup.
+    if model_config.max_model_len > nano_topk and not is_950():
+        raise ValueError("Sparse Mistral 5 Nano is currently supported only on Ascend 950 (A5).")
 
 
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
