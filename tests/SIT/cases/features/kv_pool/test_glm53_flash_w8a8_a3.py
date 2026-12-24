@@ -58,14 +58,17 @@ GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 # tier, and R2/R3 keep the full expected hit count only when the storage tier
 # serves the spilled pages back.
 #
-# Pool topology: the SSD case attaches the pool store on the prefill node
-# only and the decode node keeps the P->D push connector alone. A store on
-# the decode node would neither look up nor write (``kv_consumer`` with the
-# lookup disabled), so the pool holds exactly the prefill ranks' segments and
-# the per-rank sizing below describes the whole pool. It also leaves the
-# decode node without the ``kv_consumer`` role that needs HDK 26.1.0 or later
-# on non-A5 devices (#25842), which is why the DRAM-only case is not
-# scheduled on A3 (#26417) while this one can be.
+# Pool topology: both cases attach the pool store on the prefill node only;
+# the decode node keeps the P->D push connector alone. A store on the decode
+# node would neither look up nor write (``kv_consumer`` with the lookup
+# disabled), so the pool holds exactly the prefill ranks' segments and the
+# per-rank sizing below describes the whole pool. Without a store on the
+# decode node there is also no ``kv_consumer`` pool worker there, the role
+# that needs HDK 26.1.0 or later on non-A5 devices (#25842), so both cases run
+# on the A3 nightly runners before that HDK. #26417 took the DRAM-only entry
+# out of the nightly matrix for that gate; this returns it on the prefill-only
+# pool, trading away the case's decode-side pooling coverage until the runners
+# are upgraded.
 #
 # Pool payload of one 130K prompt per prefill rank. Each prefill rank
 # registers its whole unified KV cache with the pool: 67 layer regions at 528
@@ -504,9 +507,9 @@ def _config_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -
                 "server_cmd_template": [
                     *GLM53_DECODE_ARGS,
                     "--kv-transfer-config",
-                    # The tier-3 case pools on the prefill node only; see the
-                    # pool topology note next to the tier-3 constants.
-                    _transfer_config("kv_consumer", "26580", pool_store=not tier_ssd),
+                    # Both cases pool on the prefill node only; see the pool
+                    # topology note next to the tier-3 constants.
+                    _transfer_config("kv_consumer", "26580", pool_store=False),
                 ],
             },
         ],
