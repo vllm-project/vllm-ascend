@@ -260,9 +260,11 @@ class TestAscendModelSlimConfig(TestBase):
         )
 
     def test_qwen_mxfp4_bf16_kv_expert_selection(self):
+        from vllm_ascend.models.qwen4_exp.moe_bf16kv import QwenBF16KVExperts
         from vllm_ascend.quantization.configs import modelslim_config as module
 
         config = MagicMock()
+        config.additional_config = {}
         config.model_config.dtype = torch.bfloat16
         config.model_config.hf_text_config = SimpleNamespace(
             hidden_size=2048, moe_intermediate_size=512, hidden_act="silu"
@@ -270,20 +272,27 @@ class TestAscendModelSlimConfig(TestBase):
         config.parallel_config = SimpleNamespace(tensor_parallel_size=1, enable_expert_parallel=False)
         config.quant_config.quant_description = {}
         config.cache_config.cache_dtype = "auto"
+        config.model_config.hf_config.model_type = "qwen4_exp"
+        layer = RoutedExperts.__new__(RoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.moe_config = MagicMock()
+        layer.weight_loader = MagicMock()
         with (
-            patch.object(module, "get_ascend_config") as get_config,
             patch.object(module, "get_current_hardware_profile") as profile,
+            patch.object(module, "get_current_vllm_config", return_value=config),
+            patch.object(module, "get_quant_type_for_layer", return_value="W4A4_MXFP4"),
+            patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile"),
+            patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config", return_value=config),
         ):
             profile.return_value.supports.return_value = True
-            get_config.return_value.mxfp4_moe_activation_mode = "default"
+            method = self.ascend_config.get_quant_method(layer, "model.layers.0.mlp.experts")
+            self.assertIsInstance(method.quant_method, QwenBF16KVExperts)
             select = module._use_qwen_bf16_kv_moe
-            self.assertFalse(select(config, "qwen4_exp", "W4A4_MXFP4"))
-            get_config.return_value.mxfp4_moe_activation_mode = "clip_7_8"
             for model, cache, tp, ep, group, expected in (
-                ("qwen4_exp", "auto", 1, False, 32, True),
                 ("qwen4_exp_mtp", "bfloat16", 1, False, 32, True),
                 ("qwen4_moe", "auto", 1, False, 32, True),
                 ("qwen4_exp", "mxfp4", 1, False, 32, False),
+                ("qwen4_exp", "mxfp8", 1, False, 32, False),
                 ("qwen4_exp", "auto", 2, False, 32, False),
                 ("qwen4_exp", "auto", 1, True, 32, False),
                 ("qwen4_exp", "auto", 1, False, 16, False),
@@ -296,6 +305,10 @@ class TestAscendModelSlimConfig(TestBase):
                     config.quant_config.quant_description = {"group_size": group}
                     self.assertEqual(select(config, model, "W4A4_MXFP4"), expected)
             self.assertFalse(select(config, "qwen4_exp", "W4A8_MXFP4"))
+            with patch.object(config.model_config, "dtype", torch.float16):
+                self.assertFalse(select(config, "qwen4_exp", "W4A4_MXFP4"))
+            with patch.object(config.model_config.hf_text_config, "moe_intermediate_size", 640):
+                self.assertFalse(select(config, "qwen4_exp", "W4A4_MXFP4"))
             profile.return_value.supports.return_value = False
             self.assertFalse(select(config, "qwen4_exp", "W4A4_MXFP4"))
 

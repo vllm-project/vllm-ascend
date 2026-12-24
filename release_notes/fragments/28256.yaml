@@ -2,7 +2,8 @@ pr: 28256
 entries:
   - category: config
     text: >-
-      Qwen4-35B-A3B users running ModelSlim W4A4 MXFP4 with BF16 KV cache on Ascend 950
-      can select 7/8 clipping for routed expert activations with
-      `--additional-config '{"mxfp4_moe_activation_mode":"clip_7_8"}'` at TP1 without expert parallelism.
-      The default behavior is unchanged.
+      On Ascend 950, Qwen4-35B-A3B ModelSlim W4A4 MXFP4 with BF16 KV cache now uses
+      7/8 clipping and round-half-away-from-zero for routed expert activations at TP1
+      without expert parallelism. This replaces the default MXFP4 scale and rounding
+      policy automatically and may change generated tokens and throughput.
+      No launch changes are required.

@@ -42,7 +42,6 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod, VocabParallelEmbedding
 from vllm.model_executor.models.utils import WeightsMapper
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
@@ -101,8 +100,7 @@ def _use_qwen_bf16_kv_moe(config: VllmConfig, model_type: str, quant_type: str) 
     parallel = config.parallel_config
     # Restrict the staged path to the validated full-width Gate/Up and Down inputs.
     return (
-        get_ascend_config().mxfp4_moe_activation_mode == "clip_7_8"
-        and config.model_config.dtype == torch.bfloat16
+        config.model_config.dtype == torch.bfloat16
         and config.cache_config.cache_dtype in ("auto", "bfloat16", "bf16")
         and parallel.tensor_parallel_size == 1
         and not parallel.enable_expert_parallel
@@ -1065,7 +1063,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from vllm_ascend.models.qwen4_exp.moe_bf16kv import QwenBF16KVExperts
 
                 scheme = QwenBF16KVExperts()
-                logger.info_once("Using MXFP4 clip_7_8 for Qwen4 routed experts with BF16 KV cache.")
+                logger.info_once("Using MXFP4 7/8 clipping for Qwen4 routed experts with BF16 KV cache.")
             else:
                 scheme = create_scheme_for_layer(quant_type, prefix, "moe")
             logger.debug("Select AscendFusedMoEMethod for %s (layer=%s)", prefix, "FusedMoE")
