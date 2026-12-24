@@ -269,12 +269,13 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         return super().load_weights(weights)
 
     def process_weights_after_loading(self) -> None:
-        from .hc_fused import prepare_model_textgr_weights
+        from .hc_fused import prepare_model_deferred_shared_hc, prepare_model_textgr_weights
 
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        prepare_model_deferred_shared_hc(self)
 
     def embed_input_ids(
         self,

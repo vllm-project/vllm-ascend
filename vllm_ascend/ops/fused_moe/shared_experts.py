@@ -845,8 +845,11 @@ class AscendSharedExperts:
         hidden_states: torch.Tensor,
         down_input: LinearInput,
         routed_output: PendingRoutedOutput | None = None,
+        skip_output_gate: bool = False,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
+        if skip_output_gate:
+            return shared_out
         return self._apply_output_gate(
             hidden_states, shared_out, **({"routed_output": routed_output} if routed_output is not None else {})
         )
@@ -1203,6 +1206,7 @@ class AscendSharedExperts:
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
+        skip_output_gate: bool = False,
     ) -> torch.Tensor:
         """Finish the fused W8A8/W4A8 INT-activation shared MLP.
 
@@ -1264,6 +1268,8 @@ class AscendSharedExperts:
             bias=None,
             output_dtype=submitted_gate_up.hidden_states.dtype,
         )
+        if skip_output_gate:
+            return shared_out
         return self._apply_output_gate(
             submitted_gate_up.hidden_states,
             shared_out,
@@ -1401,6 +1407,7 @@ class AscendSharedExperts:
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
+        skip_output_gate: bool = False,
     ) -> torch.Tensor:
         self._wait_for_routed_stage(
             milestones,
@@ -1419,25 +1426,29 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(
-            submitted_gate_up.hidden_states,
-            down_input,
-            **(
-                {"routed_output": submitted_gate_up.routed_output}
-                if submitted_gate_up.routed_output is not None
-                else {}
-            ),
+        extra_kwargs = (
+            {"routed_output": submitted_gate_up.routed_output}
+            if submitted_gate_up.routed_output is not None
+            else {}
         )
+        if skip_output_gate:
+            extra_kwargs["skip_output_gate"] = True
+        return self.part2(submitted_gate_up.hidden_states, down_input, **extra_kwargs)
 
     def _finish_shared_mlp(
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
+        skip_output_gate: bool = False,
     ) -> torch.Tensor:
         if submitted_gate_up.path is SharedExpertMLPPath.A8_INT_FUSED:
+            if skip_output_gate:
+                return self._run_a8_int_mlp(submitted_gate_up, milestones, skip_output_gate=True)
             return self._run_a8_int_mlp(submitted_gate_up, milestones)
         if submitted_gate_up.path is SharedExpertMLPPath.A8_MXFP_FUSED:
             return self._run_a8_mxfp_mlp(submitted_gate_up, milestones)
+        if skip_output_gate:
+            return self._finish_linear_wrapped_mlp(submitted_gate_up, milestones, skip_output_gate=True)
         return self._finish_linear_wrapped_mlp(submitted_gate_up, milestones)
 
     def _supports_a8_int_fused_activation(self) -> bool:
@@ -1546,6 +1557,7 @@ class AscendSharedExperts:
         early_reduce_scatter: bool = False,
         routed_output: torch.Tensor | None = None,
         routed_output_is_reduced: bool = False,
+        skip_output_gate: bool = False,
     ) -> torch.Tensor:
         if self._megamoe_shared_weights_disposed:
             raise RuntimeError(
@@ -1594,7 +1606,11 @@ class AscendSharedExperts:
             submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-            shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
+            shared_out = (
+                self._finish_shared_mlp(submitted_gate_up, milestones, skip_output_gate=True)
+                if skip_output_gate
+                else self._finish_shared_mlp(submitted_gate_up, milestones)
+            )
             if self.multistream_overlap and mode in (
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,

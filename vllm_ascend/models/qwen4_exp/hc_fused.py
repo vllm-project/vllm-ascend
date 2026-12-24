@@ -9,10 +9,13 @@ weights, and both Ascend paths produce final injection weights.
 
 from functools import lru_cache
 
+import types
+
 import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.distributed import get_pp_group
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
@@ -20,6 +23,7 @@ from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.fused_moe.fused_moe import DeferredSharedMoEOutput
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _grouped_gemma_rmsnorm,
     _hc_combine_final_norm,
@@ -28,6 +32,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _hc_gate_mix,
     _hc_silu,
     combine_final,
+    combine_final_shared_1d,
     grouped_gemma_rmsnorm,
     hc_gate_mix,
     hc_silu,
@@ -301,7 +306,42 @@ class AscendTextGatedResidual(GatedResidual):
         injection = outputs[1].squeeze(0) if self.use_combine else None
         return hidden_states, mixed.squeeze(0), injection
 
+    def combine_deferred_shared(
+        self,
+        hidden_states: torch.Tensor,
+        deferred: DeferredSharedMoEOutput,
+        injection: torch.Tensor,
+    ) -> torch.Tensor:
+        if not getattr(self, "_textgr_enabled", True):
+            block_output = deferred.routed_output + deferred.gate_sigmoid * deferred.shared_output
+            return super().combine(hidden_states, block_output, injection)
+        return combine_final_shared_1d(
+            hidden_states,
+            deferred.routed_output,
+            deferred.shared_output,
+            deferred.gate_sigmoid,
+            injection,
+            self.hc_count,
+        )
+
+    def combine_and_mix_deferred_shared(
+        self,
+        hidden_states: torch.Tensor,
+        deferred: DeferredSharedMoEOutput,
+        injection: torch.Tensor,
+    ):
+        if not getattr(self, "_textgr_enabled", True):
+            block_output = deferred.routed_output + deferred.gate_sigmoid * deferred.shared_output
+            return super().combine_and_mix(hidden_states, block_output, injection)
+        if self._can_mix_textgr_nz(hidden_states) and deferred.routed_output.shape[0] == hidden_states.shape[0]:
+            block_output = deferred.routed_output + deferred.gate_sigmoid * deferred.shared_output
+            return self.combine_and_mix(hidden_states, block_output, injection)
+        hidden_states = self.combine_deferred_shared(hidden_states, deferred, injection)
+        return self.mix(hidden_states)
+
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        if isinstance(prev_block_output, DeferredSharedMoEOutput):
+            return self.combine_and_mix_deferred_shared(hidden_states, prev_block_output, prev_injection)
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         # Fused norm consumes a full row of block output for every residual row.
@@ -325,6 +365,8 @@ class AscendTextGatedResidual(GatedResidual):
         return self.mix(hidden_states)
 
     def combine(self, hidden_states, block_output, injection):
+        if isinstance(block_output, DeferredSharedMoEOutput):
+            return self.combine_deferred_shared(hidden_states, block_output, injection)
         if not getattr(self, "_textgr_enabled", True):
             return super().combine(hidden_states, block_output, injection)
         return combine_final(hidden_states, block_output, injection, self.hc_count)
@@ -344,3 +386,57 @@ def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
                 nz_bytes += sum(weight.untyped_storage().nbytes() for weight in (nz_down, nz_up))
     if nz_modules:
         logger.info("Prepared TextGR FRACTAL_NZ copies for %d modules (%d bytes)", nz_modules, nz_bytes)
+
+
+def _deferred_shared_moe_forward(
+    self,
+    hidden_states: torch.Tensor,
+    already_sequence_parallel: bool = False,
+):
+    if not already_sequence_parallel and hidden_states.ndim == 2:
+        return self.experts.forward_deferred_shared(
+            hidden_states=hidden_states,
+            router_logits=hidden_states,
+        )
+    return type(self).forward(
+        self,
+        hidden_states,
+        already_sequence_parallel=already_sequence_parallel,
+    )
+
+
+def prepare_model_deferred_shared_hc(model: torch.nn.Module) -> None:
+    """Bind deferred SharedExpert -> HC combine on eligible TP1, PP1, non-SP Qwen4Exp MoE blocks."""
+    from vllm.models.qwen4_exp.amd import model as upstream_model
+    from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
+
+    if get_pp_group().world_size != 1:
+        return
+    for layer in model.modules():
+        if not isinstance(layer, upstream_model.Qwen4ExpDecoderLayer):
+            continue
+        if layer.use_sequence_parallel or layer.use_hc_sequence_parallel:
+            continue
+        blk = getattr(layer, "mlp", None)
+        if getattr(blk, "_deferred_shared_hc_enabled", False):
+            continue
+        experts = getattr(blk, "experts", None) if blk is not None else None
+        se = getattr(experts, "ascend_shared_experts", None) if experts is not None else None
+        if (
+            isinstance(blk, upstream_model.Qwen4ExpSparseMoeBlock)
+            and isinstance(getattr(layer, "mlp_hyper_connection", None), AscendTextGatedResidual)
+            and not getattr(blk, "is_sequence_parallel", False)
+            and not getattr(blk, "replicate_shared_expert", False)
+            and experts is not None
+            and se is not None
+            and not getattr(se, "multistream_overlap", False)
+            and getattr(se, "lora_context", None) is None
+            and se.moe_config.tp_group.world_size == 1
+            and se.parallel_mode() is SharedExpertParallelMode.TENSOR_PARALLEL
+            and getattr(se.layer, "expert_gate", None) is not None
+            and not getattr(experts, "_megamoe_shared_expert_fused", False)
+            and getattr(experts, "routed_scaling_factor", 1.0) == 1.0
+            and getattr(experts, "routed_output_transform", None) is None
+        ):
+            blk.forward = types.MethodType(_deferred_shared_moe_forward, blk)
+            blk._deferred_shared_hc_enabled = True
