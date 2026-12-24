@@ -245,6 +245,18 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
 
 
 QUANT_MODEL_PREFIX_MAPPINGS = {
+    "qwen4_exp_mtp": {
+        # The Qwen4Exp MTP draft constructs its standalone decoder layers with
+        # runtime prefix ``model.layers.{mtp_start_layer_idx + i}``, while the
+        # ModelSlim description keys the standalone draft layers under
+        # ``mtp.layers.{i}`` (the Ascend MTP model patch already offsets those
+        # description keys to the runtime layer id). Map the draft module
+        # prefix back onto the description namespace so the draft experts and
+        # indexer projections resolve their W4A8/W8A8 schemes instead of
+        # falling back to unquantized bf16 layers (which then fail at load
+        # time on the quantized checkpoint tensors, e.g. ``down_proj.scale_bias``).
+        "model.layers.": "mtp.layers.",
+    },
     "deepseek_v4": {
         # Multimodal checkpoints keep the text-backbone quantization keys in
         # the original causal-LM namespace (``model.*`` / ``lm_head.*``),
