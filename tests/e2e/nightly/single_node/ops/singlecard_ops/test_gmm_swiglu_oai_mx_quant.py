@@ -14,11 +14,7 @@ bootstrap_custom_op_env()
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
 
-@pytest.mark.parametrize(
-    ("fp4", "expert_list"),
-    [(True, False), (False, False), (False, True)],
-    ids=["mxfp4_alg2", "mxfp8_alg1", "mxfp8_expert_list"],
-)
+@pytest.mark.parametrize("mode", ["mxfp4_alg2", "mxfp8_alg1", "mxfp8_expert_list"])
 @pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix", "count"])
 @pytest.mark.parametrize(
     ("n", "padding", "has_tokens"),
@@ -26,9 +22,11 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
     ids=["unpadded", "unaligned_tail", "multi_tile_tail", "all_padding"],
 )
 @torch.inference_mode()
-def test_gmm_swiglu_oai_mx_quant(fp4, expert_list, group_list_type, n, padding, has_tokens):
+def test_gmm_swiglu_oai_mx_quant(mode, group_list_type, n, padding, has_tokens):
     torch.npu.set_device(0)
     assert enable_custom_op()
+    fp4 = mode == "mxfp4_alg2"
+    expert_list = mode == "mxfp8_expert_list"
     e, k = 3, 128
     expert_counts = [2, 0, 3] if fp4 else [768, 0, 771]
     counts = torch.tensor(expert_counts if has_tokens else [0] * e, dtype=torch.int64)
@@ -65,10 +63,8 @@ def test_gmm_swiglu_oai_mx_quant(fp4, expert_list, group_list_type, n, padding, 
         ws[2, 0, :, 1] = 128
     if expert_list:
         # Reverse independently allocated experts, keeping the empty slot in the middle.
-        weights = [mxfp8_nz().cast_(expert.clone()) for expert in w.unbind()]
-        scales = [scale.clone().view(torch.float8_e8m0fnu) for scale in ws.unbind()]
-        weights.reverse()
-        scales.reverse()
+        weights = [mxfp8_nz().cast_(expert.clone()) for expert in w.unbind()][::-1]
+        scales = [scale.clone().view(torch.float8_e8m0fnu) for scale in ws.unbind()][::-1]
     else:
         weights, scales = [w if fp4 else mxfp8_nz().cast(w)], [ws]
     xs = torch.full((input_rows, k // 64, 2), 127, dtype=torch.uint8, device="npu")

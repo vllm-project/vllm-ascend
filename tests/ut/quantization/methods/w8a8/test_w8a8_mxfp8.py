@@ -1119,7 +1119,6 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         config.parallel_config.enable_eplb = eplb
         config.lora_config = None
         layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=64)
-        layer.activation = MoEActivation.SWIGLUOAI_UNINTERLEAVE
         with (
             patch(
                 "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
@@ -1189,17 +1188,18 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertTrue(self.scheme._swiglu_oai_weight_ready)
 
     def test_swiglu_oai_fusion_falls_back_when_unready_invalid_attrs_or_below_threshold(self):
-        self.scheme.use_expert_weight_list = False
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         fallback_cases = (
-            ("lora", DynamicMXQuantScaleAlg.CEIL, True),
-            ("non_ceil", DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
-            ("nd_weight", DynamicMXQuantScaleAlg.CEIL, False),
+            ("lora", False, DynamicMXQuantScaleAlg.CEIL, True),
+            ("eplb_nd_weight", True, DynamicMXQuantScaleAlg.CEIL, False),
+            ("non_ceil", False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
+            ("nd_weight", False, DynamicMXQuantScaleAlg.CEIL, False),
         )
-        for name, scale_alg, internal_fmt in fallback_cases:
+        for name, enable_eplb, scale_alg, internal_fmt in fallback_cases:
             with self.subTest(case=name):
                 config = create_mock_vllm_config()
-                config.parallel_config.enable_eplb = False
+                config.parallel_config.enable_eplb = enable_eplb
+                self.scheme.use_expert_weight_list = enable_eplb
                 config.lora_config = Mock() if name == "lora" else None
                 layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=128)
                 with (

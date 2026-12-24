@@ -86,18 +86,15 @@ inline bool ValidateInputs(
     TORCH_CHECK(!weights.empty() && weights.size() == scales.size(), "weight and weight_scale lists must match");
 
     const auto& w = weights[0];
-    const auto& ws = scales[0];
     // A single local expert can be supplied either as a batch or as a list.
     const bool perExpert = !fp4 && w.dim() == 2;
     TORCH_CHECK(
         fp4 ? (w.scalar_type() == kFP4 || w.scalar_type() == at::kByte || w.scalar_type() == at::kChar)
             : w.scalar_type() == kFP8,
         "weight format must match x");
-    TORCH_CHECK(IsScale(xScale.scalar_type()), "x_scale must use E8M0 storage");
     TORCH_CHECK(
-        x.dim() == 2 && (perExpert || w.dim() == 3) && ws.dim() == w.dim() + 1 && xScale.dim() == 3 &&
-            groups.dim() == 1 && groups.scalar_type() == at::kLong,
-        "expected rank-2 x, rank-3 x_scale, rank-1 int64 group_list and batched or per-expert MX weights and scales");
+        x.dim() == 2 && (perExpert || w.dim() == 3) && groups.dim() == 1 && groups.scalar_type() == at::kLong,
+        "expected rank-2 x, batched or per-expert MX weights and a rank-1 int64 group_list");
 
     const auto m = x.size(0);
     const auto k = x.size(1) * (fp4 ? 2 : 1);
@@ -105,18 +102,17 @@ inline bool ValidateInputs(
     const auto n = w.size(fp4 ? -2 : -1);
     const auto scaleK = k / kScalePairGroup;
     TORCH_CHECK(
-        perExpert ? weights.size() == static_cast<size_t>(e)
-                  : weights.size() == 1 && w.size(0) == e && ws.size(0) == e,
+        perExpert ? weights.size() == static_cast<size_t>(e) : weights.size() == 1 && w.size(0) == e,
         "weight and weight_scale must contain one batch or one MXFP8 tensor per expert");
     TORCH_CHECK(
         e > 0 && e <= 1024 && n > 0 && k > 0 && n % kInputAlignment == 0 && k % kInputAlignment == 0 &&
             w.size(fp4 ? -1 : -2) == x.size(1),
         "unsupported MX grouped matmul dimensions");
     TORCH_CHECK(fp4 || m / e >= kFp8TokensPerExpert, "MXFP8 fusion requires at least 513 tokens per expert on average");
-    TORCH_CHECK(
-        xScale.sizes() == at::IntArrayRef({m, scaleK, 2}) &&
-            ws.sizes().slice(ws.dim() - 3) == at::IntArrayRef({fp4 ? n : scaleK, fp4 ? scaleK : n, 2}),
-        "invalid paired E8M0 scale dimensions");
+
+    const std::array<int64_t, 4> scaleShape{e, fp4 ? n : scaleK, fp4 ? scaleK : n, 2};
+    TORCH_CHECK(IsScale(xScale.scalar_type()) && xScale.sizes() == at::IntArrayRef({m, scaleK, 2}), "invalid x_scale");
+    TORCH_CHECK(scales[0].sizes() == at::IntArrayRef(scaleShape).slice(perExpert ? 1 : 0), "invalid weight_scale");
     return fp4;
 }
 
