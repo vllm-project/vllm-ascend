@@ -1,4 +1,4 @@
-# Speculative Decoding Guide
+﻿# Speculative Decoding Guide
 
 This guide shows how to use Speculative Decoding with vLLM Ascend, covering the speculator-verifier principle, supported methods, sampling and verification settings, configuration parameters, and feature verification; it applies to users deploying LLM inference on Ascend NPUs.
 
@@ -628,6 +628,74 @@ vllm serve Qwen/Qwen3-8B \
     "draft_sample_method": "probabilistic"
   }'
 ```
+
+#### Draft Temperature Scale
+
+Add this to `speculative_config` to scale each request's temperature for draft
+proposals only: `T_draft = draft_temperature_scale * T_target`. The target
+sampling distribution is unchanged. With `draft_sample_method: "probabilistic"`,
+an unset value inherits the request temperature, and `0` selects greedy
+drafting.
+
+```json
+{
+  "draft_temperature_scale": 0.8
+}
+```
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+        "draft_sample_method": "probabilistic",
+        "draft_temperature_scale": 0.8,
+    },
+)
+sampling_params = SamplingParams(temperature=0.7, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method": "eagle3",
+    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+    "num_speculative_tokens": 3,
+    "draft_sample_method": "probabilistic",
+    "draft_temperature_scale": 0.8
+  }'
+```
+
+Whether a non-default scale helps depends on how closely the draft already
+matches the target. Sharpening (`scale < 1`) can make the draft overconfident
+and flattening (`scale > 1`) moves it farther from the target; either can lower
+acceptance. Calibrate per model, method and workload before adopting a
+non-default value. On Ascend MRV2 (vLLM 0.35.0 pin, K=5, probabilistic drafting
+at target T=1.0, gsm8k 128-prompt subset, bs32), the default (unset) measured
+best for both studied paths, with a 卤0.8pp repeat noise band:
+
+- GLM-5.3 MTP (W8A8C8): scales 0.4鈥?.9 and 1.1 measured 0.8鈥?.0pp lower
+  acceptance, 0.8 and 1.2 about 2.1鈥?.4pp lower, and greedy drafting (scale 0)
+  5.0pp lower. Serving throughput/TPOT were flat across scales.
+- DeepSeek-V4-Flash DSpark (BF16, TP8脳DP2): scales 0.4鈥?.5 measured 2.6鈥?.9pp
+  lower, 1.2 1.5pp lower, and greedy drafting 6.3pp lower; 0.9/1.1 were within
+  noise of the default. The default also remained best with
+  `enable_adaptive_verification`, with either the trained confidence head or
+  the online acceptance estimator.
+
+Keep the default unless a sweep on your own workload shows a reproducible gain.
+See [#26248](https://github.com/vllm-project/vllm-ascend/issues/26248) for the
+full calibration data.
 
 #### Block Verification
 
