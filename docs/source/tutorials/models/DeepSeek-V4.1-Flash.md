@@ -1914,7 +1914,7 @@ Select the tab for the target hardware.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
-    ##### 5.4.1.1 Prepare Memcache
+    ##### 5.4.1.1 Prepare Memcache {: #5411-prepare-memcache }
 
     On both nodes, create a separate working directory for the pooled deployment:
 
@@ -2331,7 +2331,7 @@ Select the tab for the target hardware.
     memory before vLLM loads the model. Prepare one MetaService configuration and
     two LocalService configurations as described below.
 
-    ##### 5.4.2.1 Prepare the Memcache Services
+    ##### 5.4.2.1 Prepare the Memcache Services {: #5421-prepare-the-memcache-services }
 
     Create `meta.conf` on the node that runs MetaService:
 
