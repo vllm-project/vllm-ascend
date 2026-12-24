@@ -1005,7 +1005,12 @@ def run_pool_ab(
                     local_hits = 0.0
                 else:
                     outputs, local_hits = _control_hit_outputs(
-                        runner, prompt_tokens, max_tokens, prompt_ids, replicas, reset_local_cache=reset_control_local
+                        runner,
+                        prompt_tokens,
+                        max_tokens,
+                        prompt_ids,
+                        replicas=replicas,
+                        reset_local_cache=reset_control_local,
                     )
                     # B leg records local-hit output, not pool hits.
                     hits = 0.0
