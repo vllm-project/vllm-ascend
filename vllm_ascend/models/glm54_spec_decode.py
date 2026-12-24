@@ -175,6 +175,15 @@ def validate_ascend_draft(vllm_config, layout):
     spec = vllm_config.speculative_config
     if spec is None or getattr(spec, "method", None) == "mtp":
         return
+    from vllm_ascend.models.glm54_quarot import is_glm54_quarot, rotation_path
+
+    if is_glm54_quarot(vllm_config):
+        rotation_path(vllm_config)
+    if getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "int8":
+        if getattr(spec, "kv_cache_dtype", None) not in ("auto", "bfloat16"):
+            raise ValueError("GLM-5.4 C8 requires independent draft kv_cache_dtype=auto or bfloat16")
+        if getattr(getattr(spec, "draft_model_config", None), "quantization", None) == "ascend":
+            raise ValueError("Do not inherit Ascend W8A8 quantization in a BF16 draft")
     check_target_layout(vllm_config.model_config.hf_text_config, layout)
     method = getattr(spec, "method", None)
     draft = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
@@ -281,6 +290,17 @@ def check_dflash2_runtime(runner, layouts):
         raise ValueError("Expected FP32 draft logits indexed by request, step and vocabulary")
     if runner.use_fp64_gumbel:
         raise ValueError("NPU DFlash2 sampling requires FP32 Gumbel noise")
+
+
+def check_c8_draft_cache(config, specs, names):
+    """Check actual draft pages after cache planning, including MLA DSpark."""
+    if getattr(getattr(config, "cache_config", None), "cache_dtype", None) != "int8":
+        return
+    import torch
+
+    for name in names:
+        if specs[name].dtype != torch.bfloat16:
+            raise ValueError(f"GLM-5.4 C8 requires BF16 draft cache pages for {name}")
 
 
 def split_draft_groups(names, configs):

@@ -136,11 +136,20 @@ def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
 @torch.no_grad()
 def align_draft_weights(model, projection, vllm_config):
     """Align draft inputs with the rotated target without modifying shared weights."""
+    from vllm_ascend.models.glm54_quarot import align_glm54_projection_, is_glm54_quarot, load_glm54_rotations
+
     rotation_path = get_rotation_path(vllm_config)
+    head_rotation = None
     if rotation_path is not None:
-        rotation = get_rotation_matrix(rotation_path).cpu()
         weight = projection.weight
-        weight.copy_(process_weight(weight.cpu(), rotation).to(weight.device))
+        if is_glm54_quarot(vllm_config):
+            rotation, head_rotation = load_glm54_rotations(
+                vllm_config, shared_head=not getattr(model, "has_own_lm_head", False)
+            )
+            align_glm54_projection_(weight, rotation)
+        else:
+            rotation = get_rotation_matrix(rotation_path).cpu()
+            weight.copy_(process_weight(weight.cpu(), rotation).to(weight.device))
     else:
         if get_pp_group().world_size == 1:
             return
@@ -173,11 +182,12 @@ def align_draft_weights(model, projection, vllm_config):
                 prefix=prefix,
             )
         tied_head = name == "lm_head" and getattr(target_config, "tie_word_embeddings", False)
+        transform = head_rotation if name == "lm_head" and head_rotation is not None else rotation
         load_quarot_target_layer(
             layer,
             vllm_config.model_config.model,
             weight_names,
-            rotation,
+            transform,
             f"draft {name}.weight",
             fallback_weight_names=TARGET_EMBED_WEIGHT_NAMES if tied_head else (),
         )

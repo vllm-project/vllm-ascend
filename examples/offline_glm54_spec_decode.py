@@ -56,6 +56,19 @@ def report_acceptance(metrics, require_acceptance=True, steps=None):
     return length
 
 
+def target_options(w8a8c8, spec):
+    if not w8a8c8:
+        return {}
+    if spec is not None:
+        spec["kv_cache_dtype"] = "auto"
+    return {
+        "quantization": "ascend",
+        "kv_cache_dtype": "int8",
+        "attention_config": {"indexer_kv_dtype": "int8"},
+        "block_size": 128,
+    }
+
+
 def generate(args, draft):
     from vllm import LLM, SamplingParams
 
@@ -64,7 +77,9 @@ def generate(args, draft):
         spec["draft_tensor_parallel_size"] = args.tp
     if args.probabilistic:
         spec.update(draft_sample_method="probabilistic", rejection_sample_method="block", kv_cache_dtype="auto")
+    options = target_options(args.w8a8c8, spec)
     llm = LLM(
+        **options,
         enable_prefix_caching=False,
         model=args.target,
         dtype="bfloat16",
@@ -105,6 +120,7 @@ def generate(args, draft):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--w8a8c8", action="store_true", help="ModelSlim W8A8 target and INT8 MLA/indexer caches")
     parser.add_argument("--draft", required=True)
     parser.add_argument("--method", choices=("dflash", "dspark"), default="dflash")
     parser.add_argument("--tokens", type=int, help="Draft proposals per step (DFlash2 default 7)")

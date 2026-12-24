@@ -155,13 +155,14 @@ diff --git a/vllm_ascend/models/glm54/cache_config.py b/vllm_ascend/models/glm54
 +    if not main or not window or len(main) + len(indexers) + len(window) + draft_count != len(specs):
          raise ValueError("Unexpected GLM-5.4 cache roles")
      if len({spec.block_size for spec in specs.values()}) != 1:
-@@ -87,4 +110,9 @@
+@@ -87,4 +110,10 @@
          windows[specs[name].sliding_window].append(name)
      names = [main + indexers, *(windows[size] for size in sorted(windows))]
 +    if drafts:
-+        from vllm_ascend.models.glm54_spec_decode import split_draft_groups
++        from vllm_ascend.models.glm54_spec_decode import check_c8_draft_cache, split_draft_groups
 +
 +        for draft_names in drafts.values():
++            check_c8_draft_cache(config, specs, draft_names)
 +            names.extend(split_draft_groups(draft_names, layer_configs))
      groups = []
      for group_names in names:
@@ -266,3 +267,35 @@ diff --git a/vllm_ascend/models/qwen3_dspark.py b/vllm_ascend/models/qwen3_dspar
 +        return super().load_weights(weights)
 
      def compute_confidence(self, head_hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
+diff --git a/vllm_ascend/models/quarot_utils.py b/vllm_ascend/models/quarot_utils.py
+--- a/vllm_ascend/models/quarot_utils.py
++++ b/vllm_ascend/models/quarot_utils.py
+@@ -135,9 +135,18 @@
+ def align_draft_weights(model, projection, vllm_config):
+     """Align draft inputs with the rotated target without modifying shared weights."""
++    from vllm_ascend.models.glm54_quarot import align_glm54_projection_, is_glm54_quarot, load_glm54_rotations
++
+     rotation_path = get_rotation_path(vllm_config)
++    head_rotation = None
+     if rotation_path is not None:
+-        rotation = get_rotation_matrix(rotation_path).cpu()
+         weight = projection.weight
+-        weight.copy_(process_weight(weight.cpu(), rotation).to(weight.device))
++        if is_glm54_quarot(vllm_config):
++            rotation, head_rotation = load_glm54_rotations(
++                vllm_config, shared_head=not getattr(model, "has_own_lm_head", False)
++            )
++            align_glm54_projection_(weight, rotation)
++        else:
++            rotation = get_rotation_matrix(rotation_path).cpu()
++            weight.copy_(process_weight(weight.cpu(), rotation).to(weight.device))
+     else:
+         if get_pp_group().world_size == 1:
+@@ -171,5 +180,6 @@
+                 prefix=prefix,
+             )
+-        load_quarot_target_layer(layer, vllm_config.model_config.model, weight_names, rotation, f"draft {name}.weight")
++        transform = head_rotation if name == "lm_head" and head_rotation is not None else rotation
++        load_quarot_target_layer(layer, vllm_config.model_config.model, weight_names, transform, f"draft {name}.weight")
+         layer.quant_method.process_weights_after_loading(layer)
+         setattr(owner, name, layer)

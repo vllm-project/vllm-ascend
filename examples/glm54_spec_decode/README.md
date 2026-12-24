@@ -21,6 +21,8 @@ speculator=vllm_ascend/worker/v2/spec_decode/dflash2/speculator.py
 echo "ddd0f4e189d85e80c3b8131c7fdc9213c5922ccbf93c5343b6a8e0bdbf9fa852  $speculator" | sha256sum -c -
 test ! -e vllm_ascend/models/glm54_spec_decode.py
 cp "/pr/$speculator" "$speculator"
+test ! -e vllm_ascend/models/glm54_quarot.py
+cp /pr/vllm_ascend/models/glm54_quarot.py vllm_ascend/models/
 cp /pr/vllm_ascend/models/glm54_spec_decode.py vllm_ascend/models/
 git apply /pr/examples/glm54_spec_decode/target.patch
 ```
@@ -34,7 +36,7 @@ The plugin uses the shared GLM Loop draft validator when installed. The
 image's pinned vLLM lacks that module, so a local validator supports the
 same boundary conventions. The image owns its decoder and captures residuals
 locally. Each new loop cycle sees the previous gate's committed output.
-The compatibility patch applies only to this decoder.
+Apply the patch only to the matching image source.
 
 The checksum verifies the original A5 DFlash2 speculator before copying the
 chunked projection implementation. For five separate 6,144-wide BF16 features,
@@ -97,6 +99,40 @@ Zero accepted tokens give a length of one. Stochastic runs skip greedy parity.
 This two-prompt smoke test uses Ascend attention and local eager execution.
 The published GB300 benchmark uses a different runtime, parallel layout, cache
 format and workload. Compare results only under matched conditions.
+
+## Eco-Tech GLM-5.4 W8A8C8
+
+Use a complete [ModelSlim export](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8c8)
+with both `optional/quarot.safetensors` (global_rotation) and `rot.safetensors`
+(rot.weight). These files are not interchangeable. The [GLM-5.4 exporter](https://gitcode.com/kexin_zheng/MindStudio-ModelSlim_zkxdev/blob/5c9cfb035ce49d63436c664765cdee79507aeff4/msmodelslim/model/glm_5_4/model_adapter.py#L598)
+saves `M = R.T @ diag(gamma) @ R` using the original final RMSNorm scales.
+The [fusion and rotation map](https://gitcode.com/kexin_zheng/MindStudio-ModelSlim_zkxdev/blob/5c9cfb035ce49d63436c664765cdee79507aeff4/msmodelslim/model/glm_5_4/quarot.py)
+folds these scales into the target output head.
+
+For the exported scaled Hadamard matrix, `R @ R.T = s² I`. Apply the inverse
+transpose `R / s²` to each context projection block on the right. A borrowed
+embedding uses its transpose. A borrowed LM head additionally needs the inverse
+RMSNorm scale. Estimate `s² gamma` from the row factors of `R @ M` against
+`R`. BF16 rounding limits recovery accuracy. A draft with its own head keeps it.
+This applies to DFlash2, dense Qwen3 DSpark and GLM MLA DSpark context projections.
+
+On an NPU configuration supporting INT8 MLA and indexer caches, add
+`--w8a8c8` to either offline comparison. This selects Ascend quantization,
+128-token blocks and INT8 target caches. The BF16 draft uses a separate auto
+cache. The adapter checks draft page dtypes. Start with PP=PCP=DCP=1 and
+enough local memory. The example excludes PD transfer and HiSparse. Use the
+same quantized target for the baseline and the speculative run.
+
+```bash
+python /pr/examples/offline_glm54_spec_decode.py --w8a8c8 --tp 16 \
+    --target /models/Eco-Tech-GLM-5.4-w8a8c8 --draft /models/GLM-5.4-DFlash2
+```
+
+For the optional CPU weight check, set `GLM54_QUAROT_TARGET` and
+`GLM54_DFLASH2_DRAFT` to the two model directories and run
+`python -m pytest -q --noconftest tests/ut/models/test_glm54_quarot.py -s`.
+This tests the two matrices and all five Inferact FC blocks with synthetic
+feature rows. It does not load the full target or measure token acceptance.
 
 ## Core compatibility
 
