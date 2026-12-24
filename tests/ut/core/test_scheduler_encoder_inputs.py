@@ -516,6 +516,7 @@ def test_running_zero_tokens_releases_only_new_hits(scheduler_cls, kv_exhausted,
 
     if connector_veto:
         scheduler.connector = MagicMock()
+        scheduler.connector.has_pending_block_frees.return_value = False
         scheduler.connector.can_preempt.return_value = False
     scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
     owner = _image_request([("next", 1)], "owner")
