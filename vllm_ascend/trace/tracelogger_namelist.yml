@@ -1,56 +1,72 @@
 type: "marker"
 targets:
-  - module: "vllm.entrypoints.serve.render.serving:OpenAIServingRender"
+  # vLLM 0.35.0 renders (tokenizes) a chat request in OpenAIServingChat.render_chat_request, awaited
+  # inside create_chat_completion. It has no raw_request, so the request id is the one remembered by
+  # the create_chat_completion hook below.
+  - module: "vllm.entrypoints.openai.chat_completion.serving:OpenAIServingChat"
     trace_scope: platform
-    function_name: preprocess_chat
+    function_name: render_chat_request
     entry_operation: |
       import os
-      from vllm_ascend.trace.utils import log_action, request_id_from_obj
+      from vllm_ascend.patch.platform.patch_trace import chat_trace_request_id
+      from vllm_ascend.trace.utils import log_action
       request = args[0] if args else kwargs.get("request")
-      raw_request_id = getattr(request, "raw_request_id", request_id_from_obj(request))
-      if os.getenv("ROLE") == "prefill":
-          log_action("Get prefill engine request and start pickle", raw_request_id)
+      trace_request_id = chat_trace_request_id(request)
+      if trace_request_id is not None and os.getenv("ROLE") == "prefill":
+          log_action("Get prefill engine request and start pickle", trace_request_id)
     exit_operation: |
       import os
-      from vllm_ascend.trace.utils import log_action, request_id_from_obj
-      request = args[0] if args else kwargs.get("request")
-      raw_request_id = getattr(request, "raw_request_id", request_id_from_obj(request))
-      if os.getenv("ROLE") == "prefill":
-          log_action("Finish process request in prefill engine", raw_request_id)
+      from vllm_ascend.trace.utils import log_action
+      trace_request_id = globals().get("trace_request_id")
+      if trace_request_id is not None and os.getenv("ROLE") == "prefill":
+          log_action("Finish process request in prefill engine", trace_request_id)
 
   - module: "vllm.entrypoints.openai.chat_completion.serving:OpenAIServingChat"
     trace_scope: platform
     function_name: create_chat_completion
     entry_operation: |
       import os
-      from vllm_ascend.trace.utils import get_or_set_chat_request_id, log_action
+      import time
+      from vllm_ascend.patch.platform.patch_trace import chat_trace_request_id, reset_chat_trace_request
+      from vllm_ascend.trace.utils import log_action
       request = args[0] if args else kwargs.get("request")
       raw_request = args[1] if len(args) > 1 else kwargs.get("raw_request")
-      raw_request_id = get_or_set_chat_request_id(request, raw_request)
+      trace_entry_time = time.time()
+      trace_request_id = chat_trace_request_id(request, raw_request)
+      __trace_cleanup__ = reset_chat_trace_request
       if os.getenv("ROLE") == "prefill":
-          log_action("PD api server get request", raw_request_id)
+          trace_action = "PD api server get request"
       else:
-          log_action("Enter decode to generate", raw_request_id)
+          trace_action = "Enter decode to generate"
+      if trace_request_id is not None:
+          log_action(trace_action, trace_request_id)
+    exit_operation: |
+      import os
+      from vllm_ascend.patch.platform.patch_trace import request_id_from_response
+      from vllm_ascend.trace.utils import log_action
+      if globals().get("trace_request_id") is None:
+          actual_request_id = request_id_from_response(raw_request, result)
+          if actual_request_id is not None:
+              if os.getenv("ROLE") == "prefill":
+                  trace_action = "PD api server get request"
+              else:
+                  trace_action = "Enter decode to generate"
+              # the record stands for the arrival, not for the moment the call returned
+              log_action(trace_action, actual_request_id, timestamp=globals().get("trace_entry_time"))
 
-  - module: "vllm.v1.core.sched.scheduler:Scheduler"
+  # patch_balance_schedule rebinds vllm.v1.core.sched.scheduler.Scheduler to BalanceScheduler, so
+  # the upstream Scheduler (the base of every vllm-ascend scheduler) is exposed by patch_trace.
+  # Only methods whose overrides call super() are hooked here; schedule() is hooked per class below.
+  - module: "vllm_ascend.patch.platform.patch_trace:UpstreamScheduler"
     trace_scope: platform
     function_name: add_request
     entry_operation: |
       import os
       from vllm_ascend.trace.utils import log_action
       if os.getenv("ROLE") == "prefill" and args:
-          log_action("Prefill add waiting queue", args[0].request_id)
+          log_action("Prefill add waiting queue", getattr(args[0], "request_id", "unknown"))
 
-  - module: "vllm_ascend.core.recompute_scheduler:RecomputeScheduler"
-    trace_scope: platform
-    function_name: add_request
-    entry_operation: |
-      import os
-      from vllm_ascend.trace.utils import log_action
-      if os.getenv("ROLE") == "prefill" and args:
-          log_action("Prefill add waiting queue", args[0].request_id)
-
-  - module: "vllm.v1.core.sched.scheduler:Scheduler"
+  - module: "vllm_ascend.patch.platform.patch_trace:UpstreamScheduler"
     trace_scope: platform
     function_name: _update_from_kv_xfer_finished
     entry_operation: |
@@ -87,8 +103,8 @@ targets:
       from vllm.v1.engine import EngineCoreOutputs
       from vllm_ascend.trace.utils import log_action
       if isinstance(result, EngineCoreOutputs) and os.getenv("ROLE") == "prefill":
-          for request in getattr(result, "outputs", []):
-              log_action("Client get prefill output", request.request_id)
+          for request in getattr(result, "outputs", None) or ():
+              log_action("Client get prefill output", getattr(request, "request_id", "unknown"))
 
   - module: "vllm.v1.engine.core_client:AsyncMPClient"
     trace_scope: platform
@@ -98,9 +114,9 @@ targets:
       from vllm.v1.engine import EngineCoreOutputs
       from vllm_ascend.trace.utils import log_action
       if isinstance(result, EngineCoreOutputs) and os.getenv("ROLE") == "prefill":
-          for request in getattr(result, "outputs", []):
-              log_action("Pop output queues", request.request_id)
-              log_action("Finish prefill pickle and start response", request.request_id)
+          for request in getattr(result, "outputs", None) or ():
+              log_action("Pop output queues", getattr(request, "request_id", "unknown"))
+              log_action("Finish prefill pickle and start response", getattr(request, "request_id", "unknown"))
 
   - module: "vllm.v1.core.kv_cache_manager:KVCacheManager"
     trace_scope: platform
@@ -109,16 +125,24 @@ targets:
       import os
       from vllm_ascend.trace.utils import log_action
       request = args[0] if args else kwargs.get("request")
+      request_id = getattr(request, "request_id", "unknown")
       delay_cache_blocks = kwargs.get("delay_cache_blocks", False)
       if len(args) > 6:
           delay_cache_blocks = args[6]
       if result and delay_cache_blocks is False and os.getenv("ROLE") == "prefill":
-          log_action("Prefill get new_blocks", request.request_id)
+          log_action("Prefill get new_blocks", request_id)
       elif result and delay_cache_blocks:
-          log_action("Add need pulling sequence", request.request_id)
+          log_action("Add need pulling sequence", request_id)
       if result is None and os.getenv("ROLE") == "prefill":
-          log_action("fail to add result of kv insufficient", request.request_id)
+          log_action("fail to add result of kv insufficient", request_id)
 
+  # Every scheduler class that overrides schedule() without calling super() needs its own entry;
+  # classes that call super().schedule() are covered by the entry of the class they derive from.
+  # The upstream entry additionally covers the classes that do not override schedule() at all
+  # (AsyncScheduler, LayerwiseOffloadAsyncScheduler); all entries share a re-entry guard, so a
+  # subclass that calls super().schedule() (BalanceScheduler with balance disabled) records every
+  # step exactly once. The guard is released by the __trace_cleanup__ the entry registers: it runs
+  # in the wrapper's finally, so a schedule() that raises cannot lock it.
   - module: "vllm.v1.core.sched.scheduler:Scheduler"
     trace_scope: platform
     function_name: schedule
@@ -126,62 +150,65 @@ targets:
       import os
       import time
       from vllm_ascend.trace.utils import log_action
-      self._trace_engine_step_start_time = time.time()
-      try:
-          self._trace_start_free_block_num = self.kv_cache_manager.block_pool.get_num_free_blocks()
-      except Exception:
-          self._trace_start_free_block_num = 0
+      trace_schedule_guarded = bool(getattr(self, "_vllm_ascend_trace_in_schedule", False))
+      if not trace_schedule_guarded:
+          self._vllm_ascend_trace_in_schedule = True
 
-      class TraceRunningList(list):
-          def append(trace_self, item):
-              if os.getenv("ROLE") == "prefill":
-                  log_action("success add to seq groups", item.request_id)
-              else:
-                  log_action("Start append running sequence for decode", item.request_id)
-              super().append(item)
+          def __trace_cleanup__():
+              if getattr(self, "_vllm_ascend_trace_in_schedule", False):
+                  self._vllm_ascend_trace_in_schedule = False
 
-      if not getattr(self.running, "_vllm_ascend_trace_running", False):
-          wrapped_running = TraceRunningList(self.running)
-          wrapped_running._vllm_ascend_trace_running = True
-          self.running = wrapped_running
-      for request in self.waiting:
-          log_action("try to schedule in waiting queue", request.request_id)
+          trace_engine_step_start_time = time.time()
+          trace_start_free_block_num = 0
+          try:
+              trace_start_free_block_num = self.kv_cache_manager.block_pool.get_num_free_blocks()
+          except Exception:
+              pass
+
+          class TraceRunningList(list):
+              def append(trace_self, item):
+                  super().append(item)
+                  try:
+                      if os.getenv("ROLE") == "prefill":
+                          log_action("success add to seq groups", item.request_id)
+                      else:
+                          log_action("Start append running sequence for decode", item.request_id)
+                  except Exception:
+                      pass
+
+          if not getattr(self.running, "_vllm_ascend_trace_running", False):
+              wrapped_running = TraceRunningList(self.running)
+              wrapped_running._vllm_ascend_trace_running = True
+              self.running = wrapped_running
+          for request in self.waiting:
+              try:
+                  log_action("try to schedule in waiting queue", request.request_id)
+              except Exception:
+                  pass
     exit_operation: &scheduler_schedule_exit |
       import os
       import time
+      from vllm_ascend.trace.step_key import scheduler_step_key
       from vllm_ascend.trace.utils import log_action, request_id_from_obj
-      scheduler_output_schedule = result
-      self.execute_model_start_time = time.time()
-      engine_core_str = f"{os.getpid()}-{self.execute_model_start_time}"
-      setattr(scheduler_output_schedule, "engine_core_str", engine_core_str)
-      setattr(
-          scheduler_output_schedule,
-          "engine_step_start_time",
-          getattr(self, "_trace_engine_step_start_time", time.time()),
-      )
-      setattr(
-          scheduler_output_schedule,
-          "start_free_block_num",
-          getattr(self, "_trace_start_free_block_num", 0),
-      )
-      for req in getattr(scheduler_output_schedule, "scheduled_new_reqs", []):
-          request_id = getattr(req, "req_id", request_id_from_obj(req))
-          if os.getenv("ROLE") == "prefill":
-              log_action("Prefill start execute_model", request_id)
-          else:
-              log_action("Start to send output", request_id)
-
-  - module: "vllm_ascend.core.scheduler_dynamic_batch:SchedulerDynamicBatch"
-    trace_scope: platform
-    function_name: schedule
-    entry_operation: *scheduler_schedule_entry
-    exit_operation: *scheduler_schedule_exit
-
-  - module: "vllm_ascend.core.scheduler_profiling_chunk:ProfilingChunkScheduler"
-    trace_scope: platform
-    function_name: schedule
-    entry_operation: *scheduler_schedule_entry
-    exit_operation: *scheduler_schedule_exit
+      if not globals().get("trace_schedule_guarded", False):
+          scheduler_output_schedule = result
+          execute_model_start_time = time.time()
+          setattr(
+              scheduler_output_schedule,
+              "engine_step_start_time",
+              globals().get("trace_engine_step_start_time", execute_model_start_time),
+          )
+          setattr(scheduler_output_schedule, "start_free_block_num", globals().get("trace_start_free_block_num", 0))
+          setattr(scheduler_output_schedule, "execute_model_start_time", execute_model_start_time)
+          # the step key is derived from the output's content: an attribute attached here would
+          # not survive the EngineCore -> worker IPC (msgspec drops undeclared fields)
+          setattr(scheduler_output_schedule, "engine_core_str", scheduler_step_key(scheduler_output_schedule) or "")
+          for req in getattr(scheduler_output_schedule, "scheduled_new_reqs", None) or []:
+              request_id = getattr(req, "req_id", request_id_from_obj(req))
+              if os.getenv("ROLE") == "prefill":
+                  log_action("Prefill start execute_model", request_id)
+              else:
+                  log_action("Start to send output", request_id)
 
   - module: "vllm_ascend.core.recompute_scheduler:RecomputeScheduler"
     trace_scope: platform
@@ -189,7 +216,19 @@ targets:
     entry_operation: *scheduler_schedule_entry
     exit_operation: *scheduler_schedule_exit
 
-  - module: "vllm.v1.core.sched.scheduler:Scheduler"
+  - module: "vllm_ascend.core.dyntra_lb_scheduler:DyntraLBScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.patch.platform.patch_trace:UpstreamScheduler"
+    trace_scope: platform
+    function_name: schedule
+    entry_operation: *scheduler_schedule_entry
+    exit_operation: *scheduler_schedule_exit
+
+  - module: "vllm_ascend.patch.platform.patch_trace:UpstreamScheduler"
     trace_scope: platform
     function_name: update_from_output
     entry_operation: &scheduler_update_entry |
@@ -197,24 +236,25 @@ targets:
       import time
       from vllm_ascend.trace.utils import log_action, request_id_from_obj
       scheduler_output = args[0]
-      self.execute_model_end_time = time.time()
+      # a call-local value: overlapping steps cannot overwrite each other's end time
+      execute_model_end_time = time.time()
       if os.getenv("ROLE") == "prefill":
-          for req in getattr(scheduler_output, "scheduled_new_reqs", []):
+          for req in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
               request_id = getattr(req, "req_id", request_id_from_obj(req))
               log_action("Prefill done execute_model", request_id)
     exit_operation: &scheduler_update_exit |
       import os
       import time
-      from vllm_ascend.trace.utils import ip_str, log_raw
+      from vllm_ascend.trace.utils import get_role, ip_str, log_raw
       scheduler_output = args[0]
       if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0:
           engine_step_finish_time = time.time()
           engine_step_start_time = getattr(scheduler_output, "engine_step_start_time", engine_step_finish_time)
           start_free_block_num = getattr(scheduler_output, "start_free_block_num", 0)
           engine_step_execute_cost = (engine_step_finish_time - engine_step_start_time) * 1000
-          engine_core_str = getattr(scheduler_output, "engine_core_str", f"{os.getpid()}-{engine_step_start_time}")
-          execute_model_start_time = float(str(engine_core_str).split("-", 1)[1])
-          execute_model_end_time = getattr(self, "execute_model_end_time", engine_step_finish_time)
+          engine_core_str = getattr(scheduler_output, "engine_core_str", "")
+          execute_model_start_time = getattr(scheduler_output, "execute_model_start_time", engine_step_start_time)
+          execute_model_end_time = globals().get("execute_model_end_time", engine_step_finish_time)
           execute_model_cost_time = (execute_model_end_time - execute_model_start_time) * 1000
           waiting_reqs_num_after_step = len(self.waiting)
           running_reqs_num_after_step = (
@@ -250,18 +290,12 @@ targets:
           if engine_core_outputs is not None:
               kv_cache_usage = getattr(engine_core_outputs.scheduler_stats, "kv_cache_usage", 0)
           log_raw(
-              f"profile: {os.getenv('ROLE')}_{ip_str}|{engine_step_start_time}|"
+              f"profile: {get_role()}_{ip_str}|{engine_step_start_time}|"
               f"{engine_step_finish_time}|{engine_step_execute_cost}|{running_reqs_num_after_step}|{total_tokens}|"
               f"{waiting_reqs_num_after_step}|{reqs_ids}|{bs_tokens}|{execute_model_start_time}|"
               f"{execute_model_end_time}|{execute_model_cost_time}|{kv_cache_usage}|{kv_blocks_num}|"
               f"{start_free_block_num}|{end_free_block_num}|{cost_blocks_num}|{engine_core_str}"
           )
-
-  - module: "vllm_ascend.core.recompute_scheduler:RecomputeScheduler"
-    trace_scope: platform
-    function_name: update_from_output
-    entry_operation: *scheduler_update_entry
-    exit_operation: *scheduler_update_exit
 
   - module: "vllm_ascend.worker.v2.model_runner:NPUModelRunner"
     trace_scope: worker
@@ -269,65 +303,100 @@ targets:
     entry_operation: |
       import os
       import time
+      from vllm_ascend.trace.step_key import is_synthetic_step, worker_step_key
       from vllm_ascend.trace.utils import log_action, request_id_from_obj
       scheduler_output = args[0] if args else kwargs.get("scheduler_output")
-      self._trace_main_model_start_time = time.time()
-      for req in getattr(scheduler_output, "scheduled_new_reqs", []):
-          request_id = getattr(req, "req_id", request_id_from_obj(req))
-          if os.getenv("ROLE") == "prefill":
+      # dummy_run is the 3rd positional parameter and is_profile the 5th of execute_model
+      trace_dummy_or_profile = (
+          bool(kwargs.get("dummy_run", False)) or (len(args) > 2 and bool(args[2]))
+          or bool(kwargs.get("is_profile", False)) or (len(args) > 4 and bool(args[4]))
+      )
+      # V2 warmup_kernels() executes synthetic requests with dummy_run=False: they must
+      # neither lock a step key nor leave prefill records in the report
+      trace_synthetic = is_synthetic_step(scheduler_output)
+      trace_main_model_start_time = time.time()
+      trace_step_key = None
+      if not trace_dummy_or_profile and not trace_synthetic:
+          trace_step_key = worker_step_key(scheduler_output)
+      if os.getenv("ROLE") == "prefill" and not trace_dummy_or_profile and not trace_synthetic:
+          for req in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
+              request_id = getattr(req, "req_id", request_id_from_obj(req))
               log_action("Prefill start execute main model", request_id)
     exit_operation: |
       import os
       import time
-      from vllm_ascend.trace.utils import ip_str, log_action, log_raw, request_id_from_obj
+      from vllm_ascend.trace.utils import get_role, ip_str, log_action, log_raw, request_id_from_obj
       scheduler_output = args[0] if args else kwargs.get("scheduler_output")
-      for req in getattr(scheduler_output, "scheduled_new_reqs", []):
-          request_id = getattr(req, "req_id", request_id_from_obj(req))
-          if os.getenv("ROLE") == "prefill":
+      if os.getenv("ROLE") == "prefill" and not globals().get("trace_dummy_or_profile", False) and not globals().get("trace_synthetic", False):
+          for req in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
+              request_id = getattr(req, "req_id", request_id_from_obj(req))
               log_action("Prefill done execute main model", request_id)
-      if getattr(scheduler_output, "total_num_scheduled_tokens", 0) != 0 and os.getenv("ROLE") != "prefill":
-          main_model_start_time = getattr(self, "_trace_main_model_start_time", None)
-          if main_model_start_time is not None:
-              main_model_end_time = time.time()
-              execute_model_cost_time = (main_model_end_time - main_model_start_time) * 1000
-              engine_core_str = getattr(scheduler_output, "engine_core_str", "")
-              log_raw(
-                  f"profile_mainmodel: {os.getenv('ROLE')}_{ip_str}|{main_model_start_time}|"
-                  f"{main_model_end_time}|{execute_model_cost_time}|{engine_core_str}"
-              )
+      trace_step_key = globals().get("trace_step_key")
+      main_model_start_time = globals().get("trace_main_model_start_time")
+      main_model_end_time = time.time()
+      if trace_step_key is not None and main_model_start_time is not None and os.getenv("ROLE") != "prefill":
+          execute_model_cost_time = (main_model_end_time - main_model_start_time) * 1000
+          log_raw(
+              f"profile_mainmodel: {get_role()}_{ip_str}|{main_model_start_time}|"
+              f"{main_model_end_time}|{execute_model_cost_time}|{trace_step_key}"
+          )
 
+  # propose() runs while the most recent execute_model() step of this worker is sampled, so the
+  # MTP line carries that step's key. dummy_run / is_profile are accepted as keywords; a batch
+  # whose request ids are all synthetic (``_warmup*``) is a V2 warmup step and is skipped as well.
   - module: "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator:AscendTargetDependentARSpeculator"
     trace_scope: worker
     function_name: propose
-    entry_operation: |
+    entry_operation: &speculator_propose_entry |
       import os
       import time
-      from vllm_ascend.trace.utils import log_action, request_id_from_obj
+      from vllm_ascend.trace.step_key import is_synthetic_batch
+      from vllm_ascend.trace.utils import log_action
       batch = args[0] if args else kwargs.get("input_batch")
-      if batch is not None:
-          self._trace_mtp_model_start_time = time.time()
-          for request_id in getattr(batch, "req_ids", ()):
-              if os.getenv("ROLE") == "prefill":
+      trace_propose_dummy = bool(kwargs.get("dummy_run", False)) or bool(kwargs.get("is_profile", False))
+      trace_synthetic_batch = is_synthetic_batch(batch)
+      trace_mtp_model_start_time = None
+      if batch is not None and not trace_propose_dummy and not trace_synthetic_batch:
+          trace_mtp_model_start_time = time.time()
+          if os.getenv("ROLE") == "prefill":
+              for request_id in getattr(batch, "req_ids", ()):
                   log_action("Prefill start execute mtp model", request_id)
-    exit_operation: |
+    exit_operation: &speculator_propose_exit |
       import os
       import time
-      from vllm_ascend.trace.utils import ip_str, log_action, log_raw, request_id_from_obj
+      from vllm_ascend.trace.step_key import is_synthetic_batch, worker_mtp_step_key
+      from vllm_ascend.trace.utils import get_role, ip_str, log_action, log_raw
       batch = args[0] if args else kwargs.get("input_batch")
-      if batch is not None:
+      trace_propose_dummy = bool(kwargs.get("dummy_run", False)) or bool(kwargs.get("is_profile", False))
+      trace_synthetic_batch = is_synthetic_batch(batch)
+      if batch is not None and not trace_propose_dummy and not trace_synthetic_batch and os.getenv("ROLE") == "prefill":
           for request_id in getattr(batch, "req_ids", ()):
-              if os.getenv("ROLE") == "prefill":
-                  log_action("Prefill done execute mtp model", request_id)
-          if getattr(batch, "num_tokens", 0) != 0 and os.getenv("ROLE") != "prefill":
-              mtp_model_start_time = getattr(self, "_trace_mtp_model_start_time", None)
-              if mtp_model_start_time is not None:
-                  mtp_model_end_time = time.time()
-                  execute_model_cost_time = (mtp_model_end_time - mtp_model_start_time) * 1000
-                  engine_core_str = getattr(batch, "engine_core_str", "")
-                  log_raw(
-                      f"profile_mtpmodel: {os.getenv('ROLE')}_{ip_str}|{mtp_model_start_time}|"
-                      f"{mtp_model_end_time}|{execute_model_cost_time}|{engine_core_str}"
-                  )
+              log_action("Prefill done execute mtp model", request_id)
+      trace_step_key = None if trace_propose_dummy or trace_synthetic_batch else worker_mtp_step_key()
+      trace_mtp_model_start_time = globals().get("trace_mtp_model_start_time")
+      if (
+          batch is not None
+          and trace_step_key is not None
+          and trace_mtp_model_start_time is not None
+          and getattr(batch, "num_tokens", 0) != 0
+          and not trace_propose_dummy
+          and not trace_synthetic_batch
+          and os.getenv("ROLE") != "prefill"
+      ):
+          mtp_model_end_time = time.time()
+          execute_model_cost_time = (mtp_model_end_time - trace_mtp_model_start_time) * 1000
+          log_raw(
+              f"profile_mtpmodel: {get_role()}_{ip_str}|{trace_mtp_model_start_time}|"
+              f"{mtp_model_end_time}|{execute_model_cost_time}|{trace_step_key}"
+          )
+
+  # The multi-module MTP speculator follows the same propose() contract; its wrapper forwards
+  # every argument to the upstream MultiModuleMTPSpeculator, which is not hooked itself.
+  - module: "vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator:AscendMultiModuleMTPSpeculator"
+    trace_scope: worker
+    function_name: propose
+    entry_operation: *speculator_propose_entry
+    exit_operation: *speculator_propose_exit
 
   - module: "vllm.v1.engine.core:EngineCoreProc"
     trace_scope: platform
@@ -340,15 +409,19 @@ targets:
           original_put_nowait = self.input_queue.put_nowait
 
           def patched_put_nowait(item, *put_args, **put_kwargs):
-              request_type, request = item
-              if request_type == EngineCoreRequestType.ADD:
-                  req = request[0] if isinstance(request, tuple) and request else request
-                  request_id = getattr(req, "request_id", "unknown")
-                  if os.getenv("ROLE") == "prefill":
-                      log_action("Start process request in prefill engine", request_id)
-                  else:
-                      log_action("Start to dispatch decode request", request_id)
-              return original_put_nowait(item, *put_args, **put_kwargs)
+              result = original_put_nowait(item, *put_args, **put_kwargs)
+              try:
+                  request_type, request = item
+                  if request_type == EngineCoreRequestType.ADD:
+                      req = request[0] if isinstance(request, tuple) and request else request
+                      request_id = getattr(req, "request_id", "unknown")
+                      if os.getenv("ROLE") == "prefill":
+                          log_action("Start process request in prefill engine", request_id)
+                      else:
+                          log_action("Start to dispatch decode request", request_id)
+              except Exception:
+                  pass
+              return result
 
           self.input_queue.put_nowait = patched_put_nowait
           self._trace_input_queue_patched = True
@@ -364,12 +437,14 @@ targets:
 
           def patched_get(*get_args, **get_kwargs):
               value = original_get(*get_args, **get_kwargs)
-              if isinstance(value, bytes):
-                  return value
-              client_index, engine_core_outputs = value
-              for request in getattr(engine_core_outputs, "outputs", []):
-                  if os.getenv("ROLE") == "prefill":
-                      log_action("Start to send output in prefill stage", request.request_id)
+              try:
+                  if not isinstance(value, bytes):
+                      _client_index, engine_core_outputs = value
+                      for request in getattr(engine_core_outputs, "outputs", None) or ():
+                          if os.getenv("ROLE") == "prefill":
+                              log_action("Start to send output in prefill stage", getattr(request, "request_id", "unknown"))
+              except Exception:
+                  pass
               return value
 
           self.output_queue.get = patched_get

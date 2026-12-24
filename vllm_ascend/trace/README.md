@@ -103,10 +103,10 @@ the target is skipped with a warning and service startup continues.
 ## Output
 
 Trace logs are written under `TRACE_OUTPUT_DIRECTORY`, one log file per
-process/thread:
+process (every thread of the process appends through the same handler):
 
 ```text
-log_pid_<pid>_tid_<tid>.log
+log_pid_<pid>.log
 ```
 
 Action records keep the original report format:
@@ -114,6 +114,9 @@ Action records keep the original report format:
 ```text
 <<<Action: <action>; Timestamp:<seconds>; RequestID:<request_id>; Role:<role>_<ip>
 ```
+
+An unset `ROLE` is reported as `unknown`; a role may not contain `_` (it is
+the separator before the IP).
 
 Engine-step records use:
 
@@ -123,6 +126,20 @@ profile_mainmodel: ...
 profile_mtpmodel: ...
 ```
 
+## vLLM 0.35.0 notes
+
+- The chat entry point is `OpenAIServingChat.render_chat_request`; the
+  scheduler hook is installed on vLLM's own `Scheduler` base class (exposed as
+  `vllm_ascend.patch.platform.patch_trace:UpstreamScheduler`), so the async
+  schedulers that do not override `schedule()` are covered and a subclass
+  that calls `super().schedule()` records a step exactly once.
+- Step-level records are joined across the EngineCore -> worker IPC by a
+  key derived from the `SchedulerOutput` content (`vllm_ascend/trace/step_key.py`):
+  msgspec drops runtime attributes, and an attribute attached to the output
+  never reaches the worker. Synthetic steps (dummy runs, `is_profile` and the
+  V2 `warmup_kernels` requests) are filtered on both sides so they do not
+  shift the step counter.
+
 ## Parse Logs
 
 The parser is located at:
@@ -131,10 +148,9 @@ The parser is located at:
 tools/trace/parse_logs.py
 ```
 
-It is an optional log-analysis tool. The analysis environment needs `pandas`
-and `openpyxl` installed because the report is written as `.xlsx`.
-
-Run:
+It is an optional log-analysis tool. `pandas` and `openpyxl` are imported
+only when the `.xlsx` reports are written, so the log scanning also works
+without them. Run:
 
 ```bash
 python tools/trace/parse_logs.py /path/to/all_pd_logs_directory
@@ -146,3 +162,10 @@ Reports are generated in the input log directory:
 time_analysis.xlsx
 engine_step.xlsx
 ```
+
+Single-sided and API-only requests are kept in the report with
+a `STATUS` column (`complete` / `prefill_only` / `decode_only` / `api_only` /
+`unknown`); an engine id gets its `-<8 hex>` suffix removed only when the id
+in front of it appears as an API-level id in the same logs. After parsing,
+run `tools/trace/process_trace_model.py` from a directory holding
+`engine_step.xlsx` and `time_analysis.xlsx` to build `trace_model.xlsx`.
