@@ -45,7 +45,7 @@ from vllm_ascend.utils import vllm_version_is
 # MRV2 suffix decoding adds four launch adapters.
 # XPress adds two host wrappers.
 # DICE is optional until vllm-project/vllm#77536 is available.
-EXPECTED_OVERRIDE_COUNT = 29 + int(importlib.util.find_spec("vllm.v1.worker.gpu.spec_decode.dice") is not None)
+EXPECTED_OVERRIDE_COUNT = 29 + int(importlib.import_module("importlib.util").find_spec("vllm.v1.worker.gpu.spec_decode.dice") is not None)
 
 
 def _resolve(key: str):
