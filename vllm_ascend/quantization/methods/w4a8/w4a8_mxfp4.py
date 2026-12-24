@@ -25,11 +25,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import (
-    HardwareCapability,
-    WeightFormat,
-    get_current_hardware_profile,
-)
+from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
@@ -53,8 +49,6 @@ from ..registry import register_scheme
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
-# CANN ops-nn swiglu_group_quant enums: FLOAT8_E4M3FN=292, MX_QUANT_MODE=1.
-SWIGLU_MX_DST_TYPE_E4M3FN = 292
 
 
 @register_scheme("W4A8_MXFP", "linear")
@@ -550,27 +544,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             group_index = mlp_compute_input.group_list[-1:]
         else:
             group_index = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1)
-        if get_current_hardware_profile().supports(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED):
-            from cann_ops_nn import swiglu_group_quant
-
-            limit = mlp_compute_input.swiglu_limit
-            hidden_states, out_scale, _ = swiglu_group_quant(
-                hidden_states,
-                group_index=group_index,
-                dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
-                quant_mode=1,
-                round_scale=True,
-                clamp_limit=limit if limit > 0 else -1.0,
-            )
-        else:
-            hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
-                hidden_states,
-                topk_weight=None,
-                group_index=group_index,
-                dst_type=torch.float8_e4m3fn,
-                quant_mode=2,
-                clamp_value=mlp_compute_input.swiglu_limit,
-            )
+        hidden_states, out_scale, _ = DeviceOperator.swiglu_group_quant(
+            hidden_states,
+            group_index=group_index,
+            dst_type=torch.float8_e4m3fn,
+            quant_mode=2,
+            clamp_value=mlp_compute_input.swiglu_limit,
+        )
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):

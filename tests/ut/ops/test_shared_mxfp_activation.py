@@ -47,7 +47,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "MXFP8_ACTIVATION_GROUP_SIZE",
             "SWIGLU_MX_INPUT_ALIGNMENT",
             "SWIGLU_MX_QUANT_MODE",
-            "SWIGLU_MX_DST_TYPE_E4M3FN",
             "DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT",
             "DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH",
         }
@@ -81,6 +80,19 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.namespace: dict[str, Any] = {
             "torch": self.torch,
             "torch_npu": SimpleNamespace(npu_swiglu_mx_quant=self.fused_block),
+            "DeviceOperator": SimpleNamespace(
+                has_swiglu_group_quant=lambda: hasattr(self.torch.ops._C_ascend, "npu_swiglu_group_quant"),
+                swiglu_group_quant=lambda x, *, group_index=None, clamp_value=0.0, quant_mode=2, dst_type=None: (
+                    self.torch.ops._C_ascend.npu_swiglu_group_quant(
+                        x,
+                        topk_weight=None,
+                        group_index=group_index,
+                        dst_type=dst_type,
+                        quant_mode=quant_mode,
+                        clamp_value=clamp_value,
+                    )
+                ),
+            ),
             "QuantType": self.quant,
             "Enum": Enum,
             "auto": auto,
@@ -460,19 +472,18 @@ class TestSharedMXFPActivation(unittest.TestCase):
 
     def test_delivered_swiglu_group_quant_w8a8_mxfp_down_input(self):
         delivered = Mock(return_value=(self.quantized, "delivered_scale", None))
-        fake_mod = ModuleType("cann_ops_nn")
-        fake_mod.swiglu_group_quant = delivered  # type: ignore[attr-defined]
         del self.torch.ops._C_ascend.npu_swiglu_group_quant
-        self.executor._use_delivered_swiglu_group_quant = True
-        with patch.dict("sys.modules", {"cann_ops_nn": fake_mod}):
-            self.assertEqual(self.run_mlp(), 7)
+        self.namespace["DeviceOperator"] = SimpleNamespace(
+            has_swiglu_group_quant=lambda: True,
+            swiglu_group_quant=delivered,
+        )
+        self.assertEqual(self.run_mlp(), 7)
         delivered.assert_called_once_with(
             self.gate_up,
             group_index=None,
-            dst_type=292,
-            quant_mode=1,
-            round_scale=True,
-            clamp_limit=-1.0,
+            dst_type="fp8",
+            quant_mode=2,
+            clamp_value=0.0,
         )
         self.executor.layer.down_proj.assert_called_once_with(
             self.prepared_cls(self.quantized, "delivered_scale", "bf16")
@@ -480,13 +491,14 @@ class TestSharedMXFPActivation(unittest.TestCase):
 
     def test_delivered_swiglu_group_quant_a8_mxfp_mlp(self):
         delivered = Mock(return_value=(self.quantized, "delivered_scale", None))
-        fake_mod = ModuleType("cann_ops_nn")
-        fake_mod.swiglu_group_quant = delivered  # type: ignore[attr-defined]
-        self.executor._use_delivered_swiglu_group_quant = True
+        self.namespace["DeviceOperator"] = SimpleNamespace(
+            has_swiglu_group_quant=lambda: True,
+            swiglu_group_quant=delivered,
+        )
         self.executor.part2 = Mock(return_value="down_out")
 
-        for swiglu_limit, expected_clamp in ((0.0, -1.0), (7.0, 7.0)):
-            with self.subTest(swiglu_limit=swiglu_limit), patch.dict("sys.modules", {"cann_ops_nn": fake_mod}):
+        for swiglu_limit in (0.0, 7.0):
+            with self.subTest(swiglu_limit=swiglu_limit):
                 delivered.reset_mock()
                 self.executor.part2.reset_mock()
                 self.executor.swiglu_limit = swiglu_limit
@@ -495,10 +507,9 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 delivered.assert_called_once_with(
                     self.gate_up,
                     group_index=None,
-                    dst_type=292,
-                    quant_mode=1,
-                    round_scale=True,
-                    clamp_limit=expected_clamp,
+                    dst_type="fp8",
+                    quant_mode=2,
+                    clamp_value=swiglu_limit,
                 )
                 self.executor.part2.assert_called_once_with("input", (self.quantized, "delivered_scale"))
 

@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
@@ -65,9 +66,6 @@ from vllm_ascend.utils import (
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
-# CANN ops-nn swiglu_group_quant enums: FLOAT8_E4M3FN=292, MX_QUANT_MODE=1,
-# and clamp_limit=-1.0 disables clamping.
-SWIGLU_MX_DST_TYPE_E4M3FN = 292
 MXFP8_ACTIVATION_GROUP_SIZE = 32
 # SwiGLU halves the input width; MX scales are stored in pairs of groups.
 SWIGLU_MX_INPUT_ALIGNMENT = 4 * MXFP8_ACTIVATION_GROUP_SIZE
@@ -173,7 +171,6 @@ class AscendSharedExperts:
 
     _megamoe_shared_weights_disposed: bool = False
     _a8_int_fused_activation_supported: bool | None = None
-    _use_delivered_swiglu_group_quant: bool = False
 
     def __init__(
         self,
@@ -205,9 +202,6 @@ class AscendSharedExperts:
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.enable_block_fp8_swiglu_mx = False
-        self._use_delivered_swiglu_group_quant = get_current_hardware_profile().supports(
-            HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED
-        )
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
         if shared_expert_tp_enable():
@@ -1308,21 +1302,9 @@ class AscendSharedExperts:
                 activate_left=True,
                 dst_type=SITU_MX_DST_TYPE_E4M3FN,
             )
-        elif getattr(self, "_use_delivered_swiglu_group_quant", False):
-            from cann_ops_nn import swiglu_group_quant
-
-            quantized_x, swiglu_out_scale, _ = swiglu_group_quant(
-                submitted_gate_up.gate_up,
-                group_index=None,
-                dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
-                quant_mode=1,
-                round_scale=True,
-                clamp_limit=self.swiglu_limit if self.swiglu_limit > 0 else -1.0,
-            )
         else:
-            quantized_x, swiglu_out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            quantized_x, swiglu_out_scale, _ = DeviceOperator.swiglu_group_quant(
                 submitted_gate_up.gate_up,
-                topk_weight=None,
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=2,
@@ -1385,11 +1367,7 @@ class AscendSharedExperts:
             and gate_up.ndim == 2
             and gate_up.shape[-1] > 0
             and gate_up.shape[-1] % SWIGLU_MX_INPUT_ALIGNMENT == 0
-            and (
-                block_mx is not None
-                or getattr(self, "_use_delivered_swiglu_group_quant", False)
-                or hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
-            )
+            and (block_mx is not None or DeviceOperator.has_swiglu_group_quant())
         )
 
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
@@ -1406,28 +1384,13 @@ class AscendSharedExperts:
                 )
                 logger.info_once("Block-FP8 shared expert SwiGLU MX fusion active")
                 return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
-            if getattr(self, "_use_delivered_swiglu_group_quant", False):
-                from cann_ops_nn import swiglu_group_quant
-
-                # _can_fuse_w8a8_mxfp_activation guarantees swiglu_limit == 0.0;
-                # CANN swiglu_group_quant uses clamp_limit=-1.0 for unclamped mode.
-                quantized_x, scale, _ = swiglu_group_quant(
-                    gate_up,
-                    group_index=None,
-                    dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
-                    quant_mode=1,
-                    round_scale=True,
-                    clamp_limit=-1.0,
-                )
-            else:
-                quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
-                    gate_up,
-                    topk_weight=None,
-                    group_index=None,
-                    dst_type=torch.float8_e4m3fn,
-                    quant_mode=SWIGLU_MX_QUANT_MODE,
-                    clamp_value=0.0,
-                )
+            quantized_x, scale, _ = DeviceOperator.swiglu_group_quant(
+                gate_up,
+                group_index=None,
+                dst_type=torch.float8_e4m3fn,
+                quant_mode=SWIGLU_MX_QUANT_MODE,
+                clamp_value=0.0,
+            )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 
         shared_act = self.apply_activation(gate_up)

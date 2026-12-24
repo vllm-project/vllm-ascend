@@ -247,6 +247,7 @@ class HardwareCapability(Enum):
     # cann_ops_transformer.sparse_flash_attention instead of the in-tree custom op.
     SPARSE_FLASH_ATTENTION_DELIVERED = auto()
     # Route MX SwiGLU+quant through the CANN-delivered cann_ops_nn.swiglu_group_quant operator.
+    # TODO(a6): remove once #26274 retires custom npu_swiglu_group_quant.
     SWIGLU_GROUP_QUANT_DELIVERED = auto()
 
 

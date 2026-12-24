@@ -648,6 +648,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         import sys
         from types import ModuleType, SimpleNamespace
 
+        from vllm_ascend.device import device_op
         from vllm_ascend.device.hardware_profile import get_hardware_profile
         from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
         from vllm_ascend.utils import AscendDeviceType
@@ -676,7 +677,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         with (
             patch.dict(sys.modules, {"cann_ops_nn": fake_mod}),
             patch.object(
-                w4a8_mxfp4, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A6)
+                device_op, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A6)
             ),
             patch.object(w4a8_mxfp4, "dispose_tensor"),
             patch.object(w4a8_mxfp4.torch_npu, "npu_grouped_matmul", return_value=[gmm_out], create=True),

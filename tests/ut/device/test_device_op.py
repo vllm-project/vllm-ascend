@@ -749,7 +749,10 @@ def test_a6_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) 
     assert device_op.get_kv_quant_sparse_flash_attention_op() is custom_qsfa
 
 
-def test_a6_bf16_lightning_indexer_delivered_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("prepared_in_builder", [False, True])
+def test_a6_bf16_lightning_indexer_delivered_dispatch(
+    monkeypatch: pytest.MonkeyPatch, prepared_in_builder: bool
+) -> None:
     from vllm_ascend.device import device_op
 
     metadata_tensor = torch.zeros(1024, dtype=torch.int32)
@@ -764,34 +767,81 @@ def test_a6_bf16_lightning_indexer_delivered_dispatch(monkeypatch: pytest.Monkey
         lambda: SimpleNamespace(lightning_indexer_metadata=li_meta_op, lightning_indexer=li_op),
     )
 
+    spec = SimpleNamespace(cache_sparse_li_c4=False, cache_sparse_li_c8=False, dtype=torch.bfloat16)
+    hf_config = SimpleNamespace(index_n_heads=4, index_head_dim=8, index_topk=16)
+    config = A5DeviceAdaptor.get_indexer_metadata_config(spec, hf_config)
+    assert config == QLIMetadataConfig(4, 8, None, topk=16)
+
     q_li = torch.zeros((2, 4, 8), dtype=torch.bfloat16)
     k_cache = torch.zeros((2, 16, 1, 8), dtype=torch.bfloat16)
     weights = torch.ones((2, 4), dtype=torch.bfloat16)
-    attn_metadata = SimpleNamespace(block_table=torch.zeros((1, 2), dtype=torch.int32))
     actual_q = torch.tensor([2], dtype=torch.int32)
     actual_k = torch.tensor([2], dtype=torch.int32)
-
-    out = A5DeviceAdaptor.indexer_select_post_process(
-        q_li,
-        None,
-        None,
-        weights,
-        (k_cache,),
-        0,
-        1,
-        attn_metadata,
-        actual_q,
-        actual_k,
-        False,
-        False,
-        True,
-        topk=16,
+    prepared = (
+        QLIMetadataBuffers(config, max_num_reqs=4).build(
+            0, torch.tensor([0, 2], dtype=torch.int32), actual_k, BaseDeviceAdaptor.get_bf16_indexer_metadata_op()
+        )
+        if prepared_in_builder
+        else None
     )
-    assert out is expected_indices
-    li_meta_op.assert_called_once()
+    attn_metadata = SimpleNamespace(block_table=torch.zeros((1, 2), dtype=torch.int32), qli_inputs=prepared)
+
+    for _ in range(3):
+        out = A5DeviceAdaptor.indexer_select_post_process(
+            q_li,
+            None,
+            None,
+            weights,
+            (k_cache,),
+            0,
+            1,
+            attn_metadata,
+            actual_q,
+            actual_k,
+            False,
+            False,
+            True,
+            topk=16,
+        )
+        assert out is expected_indices
+
+    assert li_meta_op.call_count == (1 if prepared_in_builder else 3)
+    assert "quant_mode" not in li_meta_op.call_args.kwargs
     assert li_meta_op.call_args.kwargs["layout_k"] == "PA_BBND"
     assert li_meta_op.call_args.kwargs["num_heads_q"] == 4
     assert li_meta_op.call_args.kwargs["num_heads_k"] == 1
-    li_op.assert_called_once()
-    assert li_op.call_args.kwargs["metadata"] is metadata_tensor
+    assert li_op.call_count == 3
+    if prepared is not None:
+        assert li_op.call_args.kwargs["metadata"] is prepared.metadata
     assert li_op.call_args.kwargs["return_value"] == 0
+
+
+def test_a6_swiglu_group_quant_device_operator_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType
+
+    from vllm_ascend.device import device_op
+
+    delivered_op = mock.MagicMock(return_value=("q", "s", None))
+    custom_op = mock.MagicMock(return_value=("cq", "cs", None))
+    fake_mod = ModuleType("cann_ops_nn")
+    fake_mod.swiglu_group_quant = delivered_op  # type: ignore[attr-defined]
+    x = torch.zeros((2, 16), dtype=torch.bfloat16)
+
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", fake_mod)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_swiglu_group_quant", custom_op, raising=False)
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    assert BaseDeviceAdaptor.has_swiglu_group_quant() is True
+    assert BaseDeviceAdaptor.swiglu_group_quant(x, clamp_value=0.0) == ("q", "s", None)
+    delivered_op.assert_called_once_with(
+        x, group_index=None, dst_type=292, quant_mode=1, round_scale=True, clamp_limit=-1.0
+    )
+    delivered_op.reset_mock()
+    BaseDeviceAdaptor.swiglu_group_quant(x, clamp_value=7.0)
+    assert delivered_op.call_args.kwargs["clamp_limit"] == 7.0
+    custom_op.assert_not_called()
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    assert BaseDeviceAdaptor.swiglu_group_quant(x, clamp_value=0.0) == ("cq", "cs", None)
+    custom_op.assert_called_once()
