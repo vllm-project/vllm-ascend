@@ -96,7 +96,7 @@ class TestInkling2(unittest.TestCase):
     def test_piecewise_attention_writes_shared_prefix_before_reading(self):
         from vllm.forward_context import override_forward_context
 
-        from vllm_ascend.models.inkling2.loop import _refresh_requests
+        from vllm_ascend.models.inkling2.loop import GraphRequest, _refresh_requests
 
         cfg = {"num_attention_heads": 1, "num_key_value_heads": 1}
         with patch.object(attention, "get_tp_group", return_value=SimpleNamespace(world_size=1)):
@@ -124,7 +124,7 @@ class TestInkling2(unittest.TestCase):
             num_actual_tokens=2,
         )
         conv_md = sconv.ConvMetadata(block_table=md.block_tables.clone(), slot_mapping=md.slot_mapping.clone())
-        requests = []
+        requests: list[GraphRequest] = []
         indices = torch.empty(2, 2, dtype=torch.long)
         q = torch.zeros(2, 1, 1)
         v = torch.tensor([9.0, 6.0]).view_as(q)
