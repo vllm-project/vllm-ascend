@@ -164,7 +164,7 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
 - `num_reqs == 0` is supported as a no-op.
 - `vocab_size == 0` is rejected.
 - Individual `-inf` logits are supported and represent zero-mass tokens. Padded vocabulary lanes are masked to zero mass and cannot be sampled.
-- NaN, `+inf`, and rows containing only `-inf` do not receive a stronger exceptional-value contract than the previous Triton Gumbel resample path. Normal masked `-inf` entries are part of the supported path.
+- On vLLM main, a NaN draft log-sum-exp selects the full target distribution in both sampling passes. This includes all-NaN and all-negative-infinity draft rows. The v0.35.0 path retains the previous exceptional-value behavior. The compile-time REJECT_NAN_DRAFT setting is fixed per installed vLLM version.
 - Full-draft residual mass is fp32 `max(p - q, 0)`. Extremely small positive residuals can be lost when `p` and `q` are nearly equal; there is no fp64 residual mode in this Triton operator.
 - `pos` is cast to int32 for the current Ascend Philox path, so valid logical positions must fit in int32.
 - Callers own index validity. In particular:

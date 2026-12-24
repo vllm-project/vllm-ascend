@@ -110,6 +110,7 @@ def _probabilistic_rejection_kernel(
     HAS_DRAFT_LOGITS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    REJECT_NAN_DRAFT: tl.constexpr,
     USE_ENTROPY_VERIFY: tl.constexpr,
     POSTERIOR_THRESHOLD: tl.constexpr,
     POSTERIOR_ALPHA: tl.constexpr,
@@ -202,6 +203,9 @@ def _probabilistic_rejection_kernel(
                         )
                         denom = residual_mass + 1.0 - prefix_joint_ratio
                         h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
+                        if REJECT_NAN_DRAFT:
+                            invalid = (residual_mass != residual_mass) | (prefix_joint_ratio != prefix_joint_ratio)
+                            h = tl.where(invalid, 0.0, h)
                     else:
                         h = prefix_joint_ratio
                     if USE_ENTROPY_VERIFY:
@@ -624,6 +628,7 @@ def rejection_sample(
         HAS_DRAFT_LOGITS=has_draft_logits,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        REJECT_NAN_DRAFT=not vllm_version_is("0.35.0"),
         USE_ENTROPY_VERIFY=use_entropy_verify,
         POSTERIOR_THRESHOLD=posterior_threshold if use_entropy_verify else 1.0,
         POSTERIOR_ALPHA=posterior_alpha if use_entropy_verify else 0.0,
