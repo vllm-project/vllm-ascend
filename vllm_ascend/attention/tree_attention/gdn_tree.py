@@ -132,10 +132,9 @@ def _get_shared_spec_setup(
         return step.spec_setups[num_reqs]
     qsl_np = query_start_loc_cpu.numpy()
     draft_np = num_decode_draft_tokens_cpu.numpy()
-    # Requests that carry at least one draft token take the speculative path.
-    # A batch whose active rows all carry zero drafts keeps the plain
-    # prefill/decode split (mirrors the previous ge/sum/item semantics).
-    mask_np = draft_np >= 0 if np.any(draft_np > 0) else np.zeros(num_reqs, dtype=bool)
+    # Zero denotes a root-only decode that resumes the previous accepted node,
+    # including when every request is at its last available token.
+    mask_np = draft_np >= 0
     num_spec_decodes = int(mask_np.sum())
     query_lens_np = np.diff(qsl_np)
     non_spec_lens_np = query_lens_np[~mask_np]
@@ -2014,8 +2013,7 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             if bool(mask_np.any()):
                 spec_sequence_masks_cpu.numpy()[:] = mask_np
             else:
-                # Dynamic speculative decoding can be enabled while this batch
-                # carries no draft tokens. Keep the normal prefill/decode split.
+                # Only prefill and inactive rows remain.
                 spec_sequence_masks_cpu.numpy()[:].fill(False)
             num_spec_decodes = spec_setup["num_spec_decodes"]
             if num_spec_decodes == 0:

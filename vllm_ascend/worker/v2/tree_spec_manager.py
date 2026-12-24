@@ -199,11 +199,6 @@ class AscendTreeSpecManager:
             self.tree_layout.publish(state.input_batch.idx_mapping, runner.speculator.tree)
 
 
-_TRITON_DTYPE = {
-    torch.float16: tl.float16,
-    torch.bfloat16: tl.bfloat16,
-    torch.float32: tl.float32,
-}
 _BLOCK = 256
 
 
@@ -356,7 +351,7 @@ class TreeCommitCoordinator:
             L=kv["layers"],
             T=num_tensors,
             BLOCK=_BLOCK,
-            DTYPE=_TRITON_DTYPE[kv["dtype"]],
+            DTYPE=kv["triton_dtype"],
         )
 
     def _kv(self):
@@ -478,7 +473,9 @@ def _build_kv_tables(runner):
         "bt_width": torch.tensor([bt.shape[1] for bt, _, _ in groups], dtype=torch.int32, device=device),
         "layers": len(layers),
         "max_row": width,
-        "dtype": dtype,
+        # Resolve once when the tree runner binds its caches. CPU-only imports
+        # use a Triton stub without device dtypes.
+        "triton_dtype": {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype],
     }
 
 

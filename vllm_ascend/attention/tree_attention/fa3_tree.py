@@ -3,12 +3,10 @@
 
 """DFlash2 draft FA3 on Ascend, as a subclass of the stock FA3 backend.
 
-The draft keeps the merged ``flash_attention_v3`` backend for the paged
-layout, the cache write and the FA3 call, and adds only the machinery a
-speculative drafter needs: graph-keyed tiling buffers that
-``update_draft_decode_metadata`` recomputes in place per draft-graph replay,
-so the speculator can skip its eager draft metadata rebuild in FULL graph
-mode. The parent module imports the ``flash_attn_npu_3`` extension at module
+The draft uses the stock FA3 paged layout, cache write and attention call.
+DFlash builds metadata for the active batch before FULL replay. The builder
+updates that graph's tiling in place so the captured address stays stable.
+The parent module imports the ``flash_attn_npu_3`` extension at module
 level, and this module chain loads only in workers that select this backend.
 The verify side also runs FA3 here: the target's self-attention selects
 this backend too and masks tree verification with ``fa3_custom_mask``
@@ -66,11 +64,6 @@ class AscendTreeDraftFA3AttentionMetadata(AscendFlashAttentionMetadata):
 
 
 class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBuilder):
-    # This builder refreshes the draft graph's device inputs (the FA3 tiling)
-    # in place per replay via update_draft_decode_metadata, so the core
-    # speculator can skip its eager draft metadata rebuild in FULL graph mode.
-    supports_draft_decode_metadata_update = True
-
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -86,10 +79,6 @@ class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBui
             and vllm_config.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not speculative.enforce_eager
         )
-        # graph_key -> the metadata object built for that context. The
-        # per-replay in-place update recomputes each key's tiling from these
-        # objects' tensor views (which alias the runner's stable buffers).
-        self._graph_metadata: dict[tuple, AscendTreeDraftFA3AttentionMetadata] = {}
 
     def build(
         self,
@@ -149,7 +138,7 @@ class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBui
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
-        metadata = AscendTreeDraftFA3AttentionMetadata(
+        return AscendTreeDraftFA3AttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
             num_input_tokens=num_input_tokens,
             # MegaTree uses the dense, non-PCP draft cache path.
@@ -162,9 +151,6 @@ class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBui
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
         )
-        if is_graph_capture_size:
-            self._graph_metadata[graph_key] = metadata
-        return metadata
 
     def _compute_tiling(
         self,
@@ -197,35 +183,6 @@ class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBui
             has_softcap=softcap != 0.0,
             num_splits=0,
         )
-
-    def update_draft_decode_metadata(self) -> None:
-        """Refresh the draft graph's device inputs in place (per replay).
-
-        The fork's speculator rebuilds draft attention metadata eagerly every
-        step unless every draft group supports this in-place update. The
-        runner owns seq_lens/query_start_loc/block_tables and refreshes them
-        in place, and the captured graph reads those storages directly, so the
-        only input needing an explicit refresh is the FA3 tiling: recompute it
-        on the AICPU from the current length buffers and copy it into the
-        retained graph-keyed buffers (whose addresses the graph recorded).
-        """
-        for graph_key, m in self._graph_metadata.items():
-            scheduler_metadata = self.scheduler_buffers.get(graph_key)
-            if not scheduler_metadata:
-                continue
-            for spec, buffer in scheduler_metadata.items():
-                tiling = self._compute_tiling(
-                    spec,
-                    m.seq_lens.shape[0],
-                    m.query_start_loc,
-                    m.seq_lens,
-                    m.block_tables,
-                    m.max_query_len,
-                    m.causal,
-                )
-                if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
-                    raise RuntimeError("FA3 scheduler metadata exceeds its graph-stable buffer capacity")
-                buffer.resize_(tiling.shape).copy_(tiling)
 
 
 class AscendTreeDraftFA3AttentionImpl(AscendFlashAttentionImpl):
