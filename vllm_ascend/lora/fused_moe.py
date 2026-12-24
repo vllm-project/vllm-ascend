@@ -32,9 +32,11 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from vllm import envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.parallel_state import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
@@ -52,6 +54,37 @@ _MOE_LORA_INDEX_FIELDS = (
     "permuted_lora_indices",
     "exchanged_lora_indices",
 )
+
+
+def validate_moe_lora_slot(lora_manager, requests=(), *, failed: bool = False) -> None:
+    """Check the native single-slot ID once per forward, including idle expert owners."""
+    # Zero denotes an empty slot. Negative status propagates local errors before
+    # any peer enters device collectives. Base-only batches can have different caches.
+    slot_id = 0
+    status = 0
+    if not failed:
+        slots = lora_manager._adapter_manager.lora_index_to_id
+        if len(slots) != 1:
+            failed = True
+        else:
+            slot_id = slots[0] or 0
+            for request in requests:
+                status = 1
+                if slot_id <= 0 or request.lora_int_id != slot_id:
+                    failed = True
+                    break
+
+    group = get_ep_group().cpu_group
+    with torch.inference_mode(False):
+        local = torch.tensor([slot_id, -1 if failed else status], dtype=torch.int64, device="cpu")
+        states = [torch.empty_like(local) for _ in range(dist.get_world_size(group))]
+        dist.all_gather(states, local, group=group)
+
+    ids, statuses = zip(*(state.tolist() for state in states))
+    if -1 in statuses:
+        raise ValueError("Cross-DP MoE LoRA activation failed or the active slot does not match the request.")
+    if 1 in statuses and (0 in ids or len(set(ids)) != 1):
+        raise ValueError("Cross-DP MoE LoRA requires the same active adapter ID in slot 0 on every expert owner.")
 
 
 def has_lora(lora_context) -> bool:

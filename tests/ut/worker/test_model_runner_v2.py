@@ -1338,6 +1338,39 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
     assert torch.all(slots == -1)
 
 
+def test_moe_slot_check_follows_native_activation_and_includes_idle_peers():
+    runner = object.__new__(NPUModelRunner)
+    runner._check_moe_lora_slots = True
+    runner.lora_manager = Mock()
+    runner.model_state = SimpleNamespace()
+    runner.pcp_manager = None
+    runner._target_uses_flashmla = False
+    requests = {Mock(lora_int_id=11)}
+    with (
+        patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(None, None)),
+        patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)),
+        patch.object(GPUModelRunner, "_set_active_loras") as activate,
+        patch("vllm_ascend.worker.v2.model_runner.expert_offload.prepare_batch"),
+        patch("vllm_ascend.worker.v2.model_runner.validate_moe_lora_slot") as check,
+    ):
+        runner.prepare_dummy_attn(None)
+        runner._set_active_loras((), (), set())
+        check.assert_not_called()
+        runner.gather_batch_req_state(SimpleNamespace(), False)
+        runner._set_active_loras((11,), (11,), requests)
+        activate.assert_called_with((11,), (11,), requests)
+        check.assert_called_once_with(runner.lora_manager, requests)
+        with runner._runtime_idle_dp_context(True):
+            runner.prepare_dummy_attn(None)
+        check.assert_called_with(runner.lora_manager)
+        activate.side_effect = RuntimeError("load failed")
+        runner.gather_batch_req_state(SimpleNamespace(), False)
+        with pytest.raises(RuntimeError, match="load failed"):
+            runner._set_active_loras((11,), (11,), requests)
+        check.assert_called_with(runner.lora_manager, failed=True)
+        assert check.call_count == 3
+
+
 @pytest.mark.parametrize("valid_state_slots", [False, True])
 def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
     runner = _make_runner()
@@ -2601,6 +2634,7 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
 
     runner = _c8_mxfp_runner({"first": layer1, "second": layer2})
     _init_c8_zeroer(runner)
+    assert runner.kv_block_zeroer is not None
     runner.kv_block_zeroer.zero_block_ids([0, 1])
 
     for raw, expected in zip(raws, expecteds):
@@ -2658,6 +2692,7 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_shared):
         layers["qsa"] = owner
     runner = _c8_mxfp_runner(layers)
     delegate = _init_c8_zeroer(runner)
+    assert runner.kv_block_zeroer is not None
     if not with_shared:
         assert runner.kv_block_zeroer is delegate
 
@@ -2714,12 +2749,15 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner.kv_cache_config = SimpleNamespace(num_blocks=5856)
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
     exclusions = {("target", 4), ("target", 5), ("draft", 4), ("draft", 5)}
-    runner.sparse_kv_offload_manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
+    manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
 
-    with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
+    with (
+        patch.object(runner, "sparse_kv_offload_manager", manager, create=True),
+        patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls,
+    ):
         runner._init_kv_zero_meta()
 
-    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()
+    manager.get_topk_cache_components.assert_called_once_with()
     assert cls.call_args.kwargs["excluded_cache_components"] == exclusions
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 
@@ -2770,6 +2808,7 @@ def test_c8_scale_state_releases_pages_on_rebind_and_detach():
     layer.kv_cache = []
     assert new_pages() is None
     assert list(bound_mxfp_v_scales([layer])) == []
+    assert runner.kv_block_zeroer is not None
     runner.kv_block_zeroer.zero_block_ids([0])
 
 

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from vllm_ascend.lora import fused_moe
 from vllm_ascend.lora.fused_moe import _recover_moe_lora_routing_allgather
 from vllm_ascend.ops.fused_moe import prepare_finalize
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAll2All, PrepareAndFinalizeWithAllGather
@@ -63,8 +64,45 @@ class TestMoELoRAMetadata(TestCase):
 
     def test_rejects_ambiguous_cross_dp_slots(self):
         layer = object.__new__(PrepareAndFinalizeWithAllGather)
-        layer.lora_context = _context()
-        layer.lora_context.punica_wrapper.lora_config.max_loras = 2
+        ctx = _context()
+        ctx.punica_wrapper.lora_config.max_loras = 2
+        layer.lora_context = ctx
         layer.moe_config = SimpleNamespace(dp_size=2)
         with self.assertRaisesRegex(ValueError, "max-loras"):
             layer.prepare(torch.ones(2, 3), torch.ones(2, 2))
+
+    def test_single_slot_validation(self):
+        slots: list[int | None] = [None]
+        manager = SimpleNamespace(_adapter_manager=SimpleNamespace(lora_index_to_id=slots))
+        cases = [
+            # Local slot, local request, remote (slot, status), expected error.
+            (None, None, (0, 0), None),
+            (11, None, (12, 0), None),
+            (11, 11, (11, 0), None),
+            (11, None, (11, 1), None),
+            (12, 12, (12, 1), None),
+            (11, 11, (12, 1), "same active adapter ID"),
+            (11, 11, (0, 0), "same active adapter ID"),
+            (None, None, (11, 1), "same active adapter ID"),
+            (11, 12, (11, 1), "activation failed"),
+            (11, 11, (0, -1), "activation failed"),
+        ]
+
+        def gather(states, local, group):
+            states[0].copy_(local)
+            states[1].copy_(torch.tensor(peer))
+
+        with (
+            patch.object(fused_moe, "get_ep_group", return_value=SimpleNamespace(cpu_group=None)),
+            patch.object(fused_moe.dist, "get_world_size", return_value=2),
+            patch.object(fused_moe.dist, "all_gather", side_effect=gather),
+        ):
+            for slot, requested, peer, error in cases:
+                with self.subTest(slot=slot, requested=requested, peer=peer):
+                    slots[0] = slot
+                    requests = [] if requested is None else [SimpleNamespace(lora_int_id=requested)]
+                    if error is None:
+                        fused_moe.validate_moe_lora_slot(manager, requests)
+                    else:
+                        with self.assertRaisesRegex(ValueError, error):
+                            fused_moe.validate_moe_lora_slot(manager, requests)

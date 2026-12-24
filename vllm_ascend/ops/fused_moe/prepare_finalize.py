@@ -37,7 +37,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.lora.fused_moe import local_token_slots, prepare_lora_indices
+from vllm_ascend.lora.fused_moe import AscendMoELoRAContext, local_token_slots, prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
@@ -61,10 +61,10 @@ class PrepareAndFinalize(ABC):
 
     def __init__(self, moe_config: FusedMoEConfig):
         self.moe_config = moe_config
-        self.lora_context = None
+        self.lora_context: AscendMoELoRAContext | None = None
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg()
 
-    def set_lora_context(self, lora_context) -> None:
+    def set_lora_context(self, lora_context: AscendMoELoRAContext | None) -> None:
         self.lora_context = lora_context
 
     @abstractmethod
@@ -518,10 +518,10 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
-        cross_dp_lora = self.lora_context is not None and self.moe_config.dp_size > 1
+        cross_dp_lora = self.lora_context if self.lora_context is not None and self.moe_config.dp_size > 1 else None
         # Slot zero must hold the same resident adapter on every expert owner.
         # Multiple slots require translating rank-local indices before exchange.
-        if cross_dp_lora and self.lora_context.punica_wrapper.lora_config.max_loras != 1:
+        if cross_dp_lora is not None and cross_dp_lora.punica_wrapper.lora_config.max_loras != 1:
             raise ValueError("Cross-DP AllGather MoE LoRA requires --max-loras 1 and a shared resident adapter.")
 
         sequence_parallel = self._use_ep_sequence_parallel()
@@ -530,14 +530,14 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         else:
             output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
 
-        if cross_dp_lora:
+        if cross_dp_lora is not None:
             rows = hidden_states.shape[0]
             if sequence_parallel:
-                slots = local_token_slots(self.lora_context, rows * get_tensor_model_parallel_world_size())
+                slots = local_token_slots(cross_dp_lora, rows * get_tensor_model_parallel_world_size())
                 slots = sequence_parallel_chunk(slots.reshape(-1, 1)).reshape(-1)
             else:
-                slots = local_token_slots(self.lora_context, rows)
-            self.lora_context.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
+                slots = local_token_slots(cross_dp_lora, rows)
+            cross_dp_lora.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
         return output
 
     def _prepare_with_ep_group(

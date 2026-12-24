@@ -37,7 +37,9 @@ For full-graph expert LoRA, use the following settings.
 
 Cross-DP MoE AllGather currently requires `--max-loras 1`. With a single slot, every expert owner must have the same adapter active when any rank uses LoRA. This includes idle ranks and ranks serving only base requests. You can preload a shared adapter with `--lora-modules A=/path/to/A` or use vLLM's runtime adapter APIs when enabled. A base-only first batch does not lock the slot.
 
-Use the same checkpoint path and contents on all workers. After activation, workers compare the slot identity and in-place reload count before each forward, including graph replay. If an adapter is missing or inconsistent, the forward fails. The check does not copy missing weights, compare file contents or coordinate independent updates. Drain requests before replacing weights across workers.
+After activation, workers compare the adapter ID in slot 0 before each forward, including graph replay. When a request uses LoRA, a missing or different ID on any expert owner stops the forward. Base-only batches can use different caches.
+
+Use globally unique adapter IDs and keep the weights for each ID identical across workers. The check cannot detect different checkpoints or unsynchronized in-place updates under the same ID. Drain requests and complete updates on all workers before resuming inference.
 
 ## LoRA Parameters
 

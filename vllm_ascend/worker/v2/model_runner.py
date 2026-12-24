@@ -109,7 +109,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
-from vllm_ascend.lora.moe_residency import MoELoRAResidency
+from vllm_ascend.lora.fused_moe import validate_moe_lora_slot
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -180,8 +180,8 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
-    _moe_residency: MoELoRAResidency | None = None
-    _moe_requests: tuple | None = None
+    _check_moe_lora_slots = False
+    _moe_lora_check_pending = False
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -347,46 +347,32 @@ class NPUModelRunner(GPUModelRunner):
 
         model = super().load_lora_model(model, vllm_config, device)
         finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
-        self._moe_residency = None
-        if (
+        self._check_moe_lora_slots = (
             vllm_config.parallel_config.data_parallel_size > 1
             and vllm_config.lora_config is not None
             and vllm_config.lora_config.max_loras == 1
             and any(getattr(layer, "_ascend_moe_lora_context", None) is not None for layer in model.modules())
-        ):
-            self._moe_residency = MoELoRAResidency(self.lora_manager)
+        )
         return model
 
-    def add_lora(self, lora_request):
-        monitor = self._moe_residency
-        if monitor is None:
-            return super().add_lora(lora_request)
-        before = monitor.snapshot()
-        loaded = super().add_lora(lora_request)
-        monitor.record_loads(before, [lora_request])
-        return loaded
-
     def _set_active_loras(self, prompt_lora_mapping, token_lora_mapping, lora_requests, *args, **kwargs):
-        monitor, requests = self._moe_residency, self._moe_requests
-        if monitor is None or requests is None:
-            return super()._set_active_loras(prompt_lora_mapping, token_lora_mapping, lora_requests, *args, **kwargs)
-        self._moe_requests = None
+        check = self._moe_lora_check_pending
+        self._moe_lora_check_pending = False
         try:
-            before = monitor.snapshot()
             super()._set_active_loras(prompt_lora_mapping, token_lora_mapping, lora_requests, *args, **kwargs)
-            monitor.record_loads(before, lora_requests)
         except Exception:
-            # Peers must also leave before entering the device collectives.
-            monitor.check((), failed=True)
+            if check:
+                validate_moe_lora_slot(self.lora_manager, failed=True)
             raise
-        monitor.check(requests)
+        if check:
+            validate_moe_lora_slot(self.lora_manager, lora_requests)
 
     def prepare_dummy_attn(self, *args, **kwargs):
         result = super().prepare_dummy_attn(*args, **kwargs)
         # Idle ranks select dummy mappings before DP dispatch. Join busy peers
         # only after dispatch, at the same point before eager or graph execution.
-        if self._moe_residency is not None and getattr(self.model_state, "is_runtime_idle_dp_run", False):
-            self._moe_residency.check(())
+        if self._check_moe_lora_slots and getattr(self.model_state, "is_runtime_idle_dp_run", False):
+            validate_moe_lora_slot(self.lora_manager)
         return result
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
@@ -926,7 +912,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
-                self._moe_requests = None
+                self._moe_lora_check_pending = False
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
@@ -1037,13 +1023,8 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
-        if self._moe_residency is not None and not dummy_run:
-            # Preserve requests before vLLM deduplicates them by name and ID.
-            self._moe_requests = tuple(
-                request
-                for req_id in scheduler_output.num_scheduled_tokens
-                if (request := self.lora_state.lora_requests.get(req_id)) is not None
-            )
+        # Warmup and graph capture also activate adapters outside serving steps.
+        self._moe_lora_check_pending = self._check_moe_lora_slots and not dummy_run
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 
