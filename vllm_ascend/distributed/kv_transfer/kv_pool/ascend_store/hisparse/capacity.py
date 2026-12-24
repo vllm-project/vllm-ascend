@@ -8,33 +8,36 @@ if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, VllmConfig
 
 
-_DECODE_CONNECTORS = ("HiSparseConnector", "MooncakeConnectorV2", "AscendStoreConnector")
-
-
 def is_hisparse_decode_store(transfer: "KVTransferConfig") -> bool:
-    """Identify the Decode combination independently of its transport settings."""
-    return transfer.kv_role == "kv_consumer" and all(transfer.has_connector(name) for name in _DECODE_CONNECTORS)
+    """Identify a Decode candidate before validating its PD transport."""
+    return (
+        transfer.kv_role == "kv_consumer"
+        and transfer.has_connector("HiSparseConnector")
+        and transfer.has_connector("AscendStoreConnector")
+    )
 
 
 def validate_hisparse_decode_topology(config: "VllmConfig") -> None:
     """Validate the parent before MultiConnector replaces it with child configs."""
-    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+    from vllm_ascend.hisparse.host_pool import validate_hisparse_decode_transport
 
     transfer = config.kv_transfer_config
     if transfer is None:
         raise ValueError("HiSparse Decode capacity requires kv_transfer_config")
     children = transfer.kv_connector_extra_config["connectors"]
-    if tuple(child.get("kv_connector") for child in children) != _DECODE_CONNECTORS:
-        raise ValueError(f"HiSparse Decode capacity requires exactly these children in order: {_DECODE_CONNECTORS}")
+    if (
+        len(children) != 3
+        or children[0].get("kv_connector") != "HiSparseConnector"
+        or children[2].get("kv_connector") != "AscendStoreConnector"
+    ):
+        raise ValueError(
+            "HiSparse Decode capacity requires HiSparseConnector, one PD transport and AscendStoreConnector in order"
+        )
     if transfer.kv_connector_module_path or any(
         child.get("kv_role") != "kv_consumer" or child.get("kv_connector_module_path") for child in children
     ):
         raise ValueError("HiSparse Decode capacity requires built-in kv_consumer children")
-    if not uses_memfabric_pd(transfer):
-        raise ValueError("HiSparse Decode capacity requires Mooncake transfer_backend=memfabric")
-    pd = children[1].get("kv_connector_extra_config") or {}
-    if not isinstance(pd.get("use_layerwise", False), bool):
-        raise ValueError("HiSparse Decode requires a boolean Mooncake use_layerwise")
+    validate_hisparse_decode_transport(transfer, children[1])
     hisparse = config.attention_config.hisparse_config
     if hisparse is None or not hisparse.eager_host_mirror:
         raise ValueError("HiSparse Decode capacity requires eager_host_mirror=true")

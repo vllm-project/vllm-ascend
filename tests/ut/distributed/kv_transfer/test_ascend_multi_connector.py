@@ -272,9 +272,10 @@ def test_hisparse_store_rejects_pd_roles_before_constructing_children(target, pd
         child = transfer.kv_connector_extra_config["connectors"][0 if target == "hisparse" else 1]
         child["kv_role"] = pd_role
 
+    error = "one PD transport" if target == "outer" and pd_role == "kv_consumer" else "PD disaggregation is unsupported"
     with (
         patch.object(MultiConnector, "__init__") as initialize_children,
-        pytest.raises(ValueError, match="PD disaggregation is unsupported"),
+        pytest.raises(ValueError, match=error),
     ):
         AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
     initialize_children.assert_not_called()
@@ -993,6 +994,34 @@ def test_decode_capacity_rejects_active_or_incompatible_children(index, setting,
     ):
         AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
     factory.return_value.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["OtherPDConnector", "HiSparseConnector", "AscendStoreConnector"])
+def test_decode_capacity_rejects_unsupported_transport_before_creating_children(name):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import is_hisparse_decode_store
+
+    config = _decode_capacity_config()
+    transfer = config.kv_transfer_config
+    transfer.kv_connector_extra_config["connectors"][1]["kv_connector"] = name
+    assert is_hisparse_decode_store(transfer)
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="supported PD transport"):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    init.assert_not_called()
+
+
+def test_decode_capacity_delegates_transport_validation():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
+        validate_hisparse_decode_topology,
+    )
+    from vllm_ascend.hisparse import host_pool
+
+    config = _decode_capacity_config()
+    transfer = config.kv_transfer_config
+    children = transfer.kv_connector_extra_config["connectors"]
+    children[1] = {"kv_connector": "OtherPDConnector", "kv_role": "kv_consumer"}
+    with patch.object(host_pool, "validate_hisparse_decode_transport") as validate:
+        validate_hisparse_decode_topology(config)
+    validate.assert_called_once_with(transfer, children[1])
 
 
 @pytest.mark.parametrize("invalid", ["order", "duplicate", "role", "custom", "mirror"])
