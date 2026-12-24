@@ -34,6 +34,9 @@ from vllm.distributed.kv_events import BlockStored
 from tests.ut.distributed.ascend_store import test_request_lifecycle as lifecycle
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.outputs import KVConnectorOutput
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
@@ -1189,6 +1192,38 @@ class TestAscendStoreResetCache(unittest.TestCase):
         self.assertEqual(connector.connector_scheduler.load_specs, {})
         self.assertIsNone(connector._kv_cache_events)
         connector.connector_scheduler.reset_store.assert_called_once_with()
+
+    def test_refused_reset_keeps_events_until_last_writer_reports(self):
+        connector = _scheduler_connector()
+        connector._kv_cache_events = None
+        scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+        scheduler.client = MagicMock()
+        scheduler.load_specs = {"req-a": object()}
+        scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(2)
+        scheduler._in_flight_save_blocks.sending_events[1] = 1
+        connector.connector_scheduler = scheduler
+        block = _cpu_event(b"pending", group_idx=0)
+        connector.update_connector_output(
+            KVConnectorOutput(kv_cache_events=_merged_worker_events([[block], []], factors=(1,)))
+        )
+        self.assertEqual(list(connector.take_events()), [])
+
+        self.assertFalse(connector.reset_cache())
+        scheduler.client.reset.assert_not_called()
+
+        connector.update_connector_output(
+            KVConnectorOutput(kv_cache_events=_merged_worker_events([[], [block]], factors=(1,)))
+        )
+        self.assertEqual(list(connector.take_events()), [block])
+        self.assertEqual(list(connector.take_events()), [])
+        self.assertIn("req-a", connector.connector_scheduler.load_specs)
+
+    def test_failed_reset_rpc_still_invalidates_local_state(self):
+        connector = _scheduler_connector()
+        connector.connector_scheduler.reset_store.return_value = False
+        self.assertFalse(connector.reset_cache())
+        self.assertEqual(connector.connector_scheduler.load_specs, {})
+        self.assertIsNone(connector._kv_cache_events)
 
     def test_worker_role_returns_none(self):
         from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
