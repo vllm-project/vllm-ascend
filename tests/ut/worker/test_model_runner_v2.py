@@ -1585,6 +1585,54 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
         set_offloader(previous_offloader)
 
 
+def _init_runner_without_speculation(vllm_config, ascend_config, parent_init):
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
+        patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=None),
+        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
+        patch.object(GPUModelRunner, "__init__", parent_init),
+        patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
+        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
+        patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
+        patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
+        patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
+        patch(
+            "vllm_ascend.worker.v2.model_runner.breakable_cudagraph.is_breakable_cudagraph_enabled",
+            return_value=False,
+        ),
+        patch("torch.npu.Event", return_value="event"),
+        patch("torch.npu.Stream", return_value="stream"),
+        patch("torch.empty", return_value=torch.zeros(2, dtype=torch.int32)),
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor.RuntimeGuardProcessor.bind",
+            return_value=MagicMock(name="runtime_guard"),
+        ),
+    ):
+        return NPUModelRunner(vllm_config, torch.device("cpu"))
+
+
+def test_init_rejects_dump_startup_in_graph_mode():
+    vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=0,
+        parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=1),
+        offload_config=OffloadConfig(),
+    )
+    ascend_config = SimpleNamespace(
+        finegrained_tp_config=FinegrainedTPConfig(),
+        dump_config_path="msprobe_config.json",
+        dump_startup=True,
+    )
+
+    def parent_init(self, config, device):
+        _parent_init(self, config, device, full_graph=True)
+
+    with (
+        patch.dict("sys.modules", {"msprobe.pytorch": None}),
+        pytest.raises(ValueError, match="dump_startup requires eager msprobe dumping"),
+    ):
+        _init_runner_without_speculation(vllm_config, ascend_config, parent_init)
+
+
 @pytest.mark.parametrize(
     ("use_pp", "backend_name", "env_buffer_size"),
     [
@@ -1645,29 +1693,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.get_distributed_timeout_or_none", lambda: timeout)
     monkeypatch.setattr("vllm_ascend.utils.calculate_dp_buffer_size", lambda: 50)
 
-    with (
-        patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=None),
-        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
-        patch.object(GPUModelRunner, "__init__", parent_init),
-        patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
-        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
-        patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
-        patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
-        patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
-        patch(
-            "vllm_ascend.worker.v2.model_runner.breakable_cudagraph.is_breakable_cudagraph_enabled",
-            return_value=False,
-        ),
-        patch("torch.npu.Event", return_value="event"),
-        patch("torch.npu.Stream", return_value="stream"),
-        patch("torch.empty", return_value=torch.zeros(2, dtype=torch.int32)),
-        patch(
-            "vllm_ascend.observability.runtime_guard.processor.RuntimeGuardProcessor.bind",
-            return_value=MagicMock(name="runtime_guard"),
-        ),
-    ):
-        runner = NPUModelRunner(vllm_config, torch.device("cpu"))
+    runner = _init_runner_without_speculation(vllm_config, ascend_config, parent_init)
     assert runner.eplb == "eplb"
     assert not hasattr(runner.req_states, "num_computed_tokens_cpu")
     assert runner.input_buffers == "buf"

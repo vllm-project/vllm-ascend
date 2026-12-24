@@ -29,7 +29,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 from vllm import envs
-from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
+from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig, MultiModalConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -1532,6 +1532,16 @@ class TestAscendConfig(TestBase):
         test_vllm_config.additional_config = {"dump_startup": True}
 
         with self.assertRaisesRegex(ValueError, "requires dump_config or dump_config_path"):
+            init_ascend_config(test_vllm_config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_dump_startup_rejects_encoder_only(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.model_config.multimodal_config = MultiModalConfig(mm_encoder_only=True)
+        test_vllm_config.additional_config = {"dump_startup": True, "dump_config_path": "msprobe_config.json"}
+
+        with self.assertRaisesRegex(ValueError, "dump_startup is not supported for encoder-only serving"):
             init_ascend_config(test_vllm_config)
 
     @_clean_up_ascend_config
