@@ -3,6 +3,7 @@
 """PD completion and compact tails over the common pool executor."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
@@ -156,16 +157,16 @@ class PoolPDWorker:
     def start_load(self, metadata):
         self.transfer.start_load(metadata.pool)
         for request in metadata.releases:
-            try:
-                self._release_handoff(request)
-            except Exception:
-                logger.exception("Pool PD release failed for %s; leaving cleanup to TTL", request.request_id)
+            self._try_release_handoff(request)
         for request in metadata.receives:
             rid = request.request_id
             try:
                 if self.receiver is not None:
                     if rid not in self.receives:
-                        self.receives[rid] = self.receiver.submit(self._restore, request)
+                        future = self.receiver.submit(self._restore, request)
+                        self.receives[rid] = future
+                        if request.handoff_id:
+                            future.add_done_callback(partial(self._release_cancelled_handoff, request))
                     continue
                 self._restore(request)
             except Exception:
@@ -210,6 +211,18 @@ class PoolPDWorker:
             expected = self.transfer.describe_groups(request.store_tp)["handoff_schema"]
             if request.handoff_schema != expected:
                 raise ValueError("Incompatible pool PD cache schema for producer Store TP")
+
+    def _release_cancelled_handoff(self, request, future):
+        # Only queued jobs can be cancelled. Running copies release their
+        # references in _restore after the native read has completed.
+        if future.cancelled():
+            self._try_release_handoff(request)
+
+    def _try_release_handoff(self, request):
+        try:
+            self._release_handoff(request)
+        except Exception:
+            logger.exception("Pool PD release failed for %s; leaving cleanup to TTL", request.request_id)
 
     def _release_handoff(self, request):
         self._validate_handoff(request)
