@@ -246,6 +246,8 @@ class HeadParallelRowLinear(RowParallelLinear):
             else:
                 output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
+            # Only an explicit projection group (pcp_group=None) scatters these rows over TP.
+            # With a singleton PCP group, each TP rank keeps all token rows in their original order.
             if self.pcp_group is None and pcp_output_indices is not None:
                 output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
             else:
