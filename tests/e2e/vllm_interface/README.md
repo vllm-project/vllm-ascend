@@ -1,6 +1,7 @@
 # vLLM PR compatibility with vllm-ascend
 
-This directory is collected by vLLM's existing Ascend NPU job and contains only the interface compatibility test.
+This directory is collected by vLLM's existing Ascend NPU job. It contains the interface compatibility test and
+incubating behavioral contract tests (see [Incubating behavioral contract tests](#incubating-behavioral-contract-tests)).
 `test_vllm_pr_interface_compatibility.py` performs a source-only compatibility check between the checked-out vLLM PR
 and the vllm-ascend revision installed by that job. The analysis does not import either project and does not require NPU
 execution.
@@ -10,6 +11,7 @@ All implementation code for this check is kept in this directory:
 ```text
 tests/e2e/vllm_interface/
 ├── vllm_interface_contracts/  # source analyzer and CLI
+├── contract_incubation/       # incubating vendor-neutral contract tests (pure CPU)
 ├── test_vllm_pr_interface_compatibility.py
 └── README.md
 ```
@@ -151,4 +153,20 @@ python -m tests.e2e.vllm_interface.vllm_interface_contracts analyze-range \
   --expect-ascend-sha <ascend-sha> \
   --analysis-workers 3 \
   --index-workers 4
+```
+
+## Incubating behavioral contract tests
+
+`contract_incubation/` holds vendor-neutral, pure-CPU contract tests for vLLM itself (no `vllm_ascend`/`torch_npu`
+imports, no NPU execution, no fixtures). They incubate in this channel to accumulate a real-run track record, then
+graduate to vLLM upstream `tests/` with the `cpu_test` marker; the copy here is removed after the upstream PR merges.
+
+The upstream Ascend NPU job currently invokes only `test_vllm_pr_interface_compatibility.py` (single-file pytest), so
+files in this subdirectory are not collected by that job yet. Directory collection and the runtime installation they
+need will be proposed separately in vLLM's NPU job script, consistent with the note above.
+
+Run locally against an installed vLLM:
+
+```bash
+pytest -q tests/e2e/vllm_interface/contract_incubation/
 ```
