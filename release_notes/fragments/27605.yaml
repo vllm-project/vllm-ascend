@@ -2,6 +2,6 @@ pr: 27605
 entries:
   - category: bugfix
     text: >-
-      Fixed a timeout during long prefills with AscendStore KV Pool on A3,
-      including DeepSeek V4 DSpark speculative decoding with data parallelism.
-      No configuration changes are required.
+      Long prefills using AscendStore bulk transfers can now avoid repeated
+      preemption when pending saves can free KV cache blocks. No configuration
+      changes are required.

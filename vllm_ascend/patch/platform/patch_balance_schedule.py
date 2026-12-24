@@ -341,9 +341,6 @@ class BalanceScheduler(Scheduler):
                         # The request can be scheduled.
                         break
 
-                    if self.connector is not None and self.connector.has_pending_block_frees():
-                        break
-
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
                     if self.policy == SchedulingPolicy.PRIORITY:

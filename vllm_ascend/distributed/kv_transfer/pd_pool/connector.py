@@ -143,9 +143,6 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_push_work(self):
         return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())
 
-    def has_pending_block_frees(self) -> bool:
-        return bool(self.scheduler and self.scheduler.pool.has_pending_block_frees())
-
     def register_kv_caches(self, caches):
         self._get_worker().pool.register_kv_caches(caches)
 

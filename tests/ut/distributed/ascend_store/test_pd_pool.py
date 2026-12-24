@@ -146,11 +146,9 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     connector = object.__new__(LayerwisePoolConnector)
     connector.scheduler = PoolPDScheduler(scheduler)
     assert connector.has_pending_push_work()
-    assert not connector.has_pending_block_frees()
     # Simulate request finish/cancellation releasing its own allocation while
     # the save still owns one reference. Only the eighth ACK may release it.
     free([blocks[1]])
-    assert connector.has_pending_block_frees()
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
         worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})
@@ -161,7 +159,6 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
             SimpleNamespace(finished_recving=None, failed_recving=None, kv_connector_worker_meta=ack)
         )
         assert blocks[1].ref_cnt == (0 if rank == 7 else 1)
-        assert connector.has_pending_block_frees() == (rank < 7)
     assert not connector.has_pending_push_work()
     assert not scheduler._in_flight_save_blocks.has_tracked_blocks()
 

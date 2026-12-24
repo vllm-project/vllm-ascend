@@ -1066,30 +1066,6 @@ def test_balance_allocation_retry_waits_for_fence_then_succeeds(policy, failed_c
         assert tail.request_id in resumed.num_scheduled_tokens
 
 
-def test_balance_allocation_failure_preserves_prefill_while_connector_can_free_blocks():
-    scheduler = _make_deferring_balance_scheduler()
-    request = _create_requests(1, num_tokens=4 * _BLOCK_SIZE, max_tokens=8)[0]
-    scheduler.add_request(request)
-    first = _schedule_step(scheduler)
-    scheduler.update_from_output(first[0], _make_step_output(*first))
-    retained_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-
-    connector = MagicMock()
-    connector.has_pending_block_frees.return_value = True
-    connector.get_num_new_matched_tokens.return_value = (0, False)
-    scheduler.connector = connector
-    with _fail_one_allocation(scheduler, 1):
-        blocked = scheduler.schedule()
-
-    assert not blocked.preempted_req_ids
-    assert request.request_id not in blocked.num_scheduled_tokens
-    assert request.status == RequestStatus.RUNNING
-    assert scheduler.kv_cache_manager.get_block_ids(request.request_id) == retained_blocks
-
-    connector.has_pending_block_frees.return_value = False
-    assert request.request_id in scheduler.schedule().num_scheduled_tokens
-
-
 def test_balance_full_pool_does_not_cascade_preempt_on_deferred_free():
     def run(balance_enabled):
         # Long prompt chunked in two steps plus three short prompts: the first
