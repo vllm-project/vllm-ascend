@@ -1192,15 +1192,14 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.scheme.use_expert_weight_list = False
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         fallback_cases = (
-            ("lora", False, DynamicMXQuantScaleAlg.CEIL, True),
-            ("eplb_with_batched_weights", True, DynamicMXQuantScaleAlg.CEIL, True),
-            ("non_ceil", False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
-            ("nd_weight", False, DynamicMXQuantScaleAlg.CEIL, False),
+            ("lora", DynamicMXQuantScaleAlg.CEIL, True),
+            ("non_ceil", DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
+            ("nd_weight", DynamicMXQuantScaleAlg.CEIL, False),
         )
-        for name, enable_eplb, scale_alg, internal_fmt in fallback_cases:
+        for name, scale_alg, internal_fmt in fallback_cases:
             with self.subTest(case=name):
                 config = create_mock_vllm_config()
-                config.parallel_config.enable_eplb = enable_eplb
+                config.parallel_config.enable_eplb = False
                 config.lora_config = Mock() if name == "lora" else None
                 layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=128)
                 with (

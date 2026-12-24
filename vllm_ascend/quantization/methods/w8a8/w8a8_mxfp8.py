@@ -611,9 +611,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             weights = self._get_weights(layer, "w13_weight")
             k, n = weights[0].shape[-2:]
             is_nz = all(is_internal_npu_format(w) for w in weights)
-            self._swiglu_oai_weight_ready = is_nz and can_use_gmm_swiglu_oai_mx_quant(
-                vllm_config, n=n, k=k, mxfp8_expert_list=self.use_expert_weight_list
-            )
+            self._swiglu_oai_weight_ready = is_nz and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
         layer._already_called_process_weights_after_loading = True
 
     def _process_expert_weights(self, layer: torch.nn.Module, use_mega_moe: bool) -> None:
