@@ -105,8 +105,6 @@
 
 ## Multimodal Language Models
 
-The [Hy4.1-Flash draft deployment guide](../../tutorials/models/HY4.1-Flash.md) describes a proposed 950DT 4P8D configuration. Its checkpoints, runtime versions, and validation results are pending, so it is not included as a verified or experimental support entry in the matrix below.
-
 === "950PR&950DT Products"
 
     | Model | Support | Hardware | Prefill-decode Disaggregation | [Graph Mode](../../user_guide/feature_guide/graph_mode.md) |||| [Npugraph_ex](../../user_guide/feature_guide/graph_mode.md#using-npugraph_ex) || [CP](../../user_guide/feature_guide/context_parallel.md) || [KVPP(only P node)](../../user_guide/feature_guide/kvpp.md) | TP | PP | EP | DP | MLAPO | [EPLB](../../user_guide/feature_guide/expert_parallelism_load_balancer.md) | Multistream MoE(only D node) | Shared Expert DP | Fused MC2 | [Speculative Decoding](../../user_guide/feature_guide/speculative_decoding.md) |||| [Mooncake Backend Pool](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) ||| [Memcache Backend Pool](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) ||| [KV Cache Offloading](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md) || Prefix Cache | Weight nz | Async Scheduling | [CPU Binding](../../user_guide/feature_guide/cpu_binding.md) | flashcomm1(only P node) | [Fine-grained TP](../../user_guide/feature_guide/Fine_grained_TP.md) ||||
@@ -116,6 +114,7 @@ The [Hy4.1-Flash draft deployment guide](../../tutorials/models/HY4.1-Flash.md) 
     | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md) | ✅ | 950DT Products | ✅ | ✅ | ✅ | ❌ | 🟡 | ✅ | ✅ | ✅ | 🔵 | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | 5 | ❌ | ❌ | ❌ | 🟡 | 🟡 | 🟡 | 🟡 | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | 🟡 | 🟡 |
     | [GLM-5.4 (Experimental)](../../tutorials/models/GLM5.4.md) | 🔵 | 950DT Products | 🔵 | 🟡 | 🔵 | 🟡 | 🟡 | 🟡 | 🟡 | 🔵 | 🟡 | 🟡 | 🟡 | 🟡 | 🔵 | 🔵 | 🔵 | 🟡 | 🔵 | 🔵 | 🔵 | 5 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🔵 | 🟡 | 🟡 | 🔵 | 🔵 | 🔵 | 🔵 | 🟡 | 🔵 | 🔵 | 🟡 | 🟡 | 🟡 | 🔵 |
     | [Hy4-Flash](../../tutorials/models/HY4-Flash.md) | ✅ | 950DT Products | 🔵 | ❌ | ✅ | ❌ | ❌ | 🟡 | 🟡 | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | ✅ | 🟡 | ❌ | ✅ | 🟡 | ❌ | ❌ | ❌ | ❌ | ❌ | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | ✅ | 🟡 | ✅ | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 |
+    | [Hy4.1-Flash (Experimental)](../../tutorials/models/HY4.1-Flash.md) | 🟡 | 950DT Products | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 |
     | [Kimi-K3](../../tutorials/models/Kimi-K3.md) | ✅ | 950DT Products | ✅ | 🟡 | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | ❌ | ❌ | 3 | ❌ | ❌ | 🟡 | 🟡 | ❌ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | 🟡 | 🟡 |
     | [Kimi-K3.1-Pro](../../tutorials/models/Kimi-K3.1-Pro.md) | ✅ | 950DT Products | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ | ✅ | 🟡 | 🟡 | 3 | ❌ | ❌ | 🟡 | 🟡 | ❌ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
     | [MiniMax-M3](../../tutorials/models/MiniMax-M3.md) | ✅ | 950DT Products | ✅ | 🟡 | ✅ | 🟡 | 🟡 | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | 🟡 | ✅ | ✅ | 🟡 | ❌ | 3 | ❌ | ❌ | 🟡 | ✅ | ✅ | 🟡 | 🟡 | 🟡 | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | 🟡 | 🟡 |
