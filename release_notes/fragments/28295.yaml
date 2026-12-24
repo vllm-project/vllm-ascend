@@ -1,9 +1,0 @@
-pr: 28295
-entries:
-  - category: performance
-    text: >-
-      MiniMax M3.1 Flash decode on Ascend A5 now uses NZ for fused FP8 shared experts
-      with `enable_fused_mc2=3` and the default `weight_nz_mode=1` or mode 2.
-      On eight Ascend 950DT NPUs, this layout reduced median paired MegaMoE time
-      by 1.13% in continuous replay with 64 rows per rank.
-      Set `weight_nz_mode=2` to also use NZ for the BF16 LM head and DSpark Markov W2.
