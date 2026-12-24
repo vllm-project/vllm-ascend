@@ -13,28 +13,33 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
-@pytest.mark.parametrize(
-    ("device", "adaptor", "supported"),
-    [
-        (AscendDeviceType.A2, BaseDeviceAdaptor, True),
-        (AscendDeviceType.A3, BaseDeviceAdaptor, True),
-        (AscendDeviceType.A5, A5DeviceAdaptor, False),
-        (AscendDeviceType.A6, BaseDeviceAdaptor, False),
-        (AscendDeviceType._310P, Ascend310PDeviceAdaptor, False),
-    ],
-)
 @pytest.mark.parametrize("custom_ops,registered", [(True, True), (False, True), (True, False)])
-def test_get_hc_post_pre_norm_op(device, adaptor, supported, custom_ops, registered):
+def test_megamhc_custom_op_availability(custom_ops, registered):
     ops = SimpleNamespace()
+    x = torch.empty(1, 5120, dtype=torch.bfloat16)
+    residual = x[:, None].expand(-1, 4, -1)
+    op = mock.Mock(return_value=(x, None, residual, None, None, None))
     if registered:
-        ops.npu_hc_post_pre_norm = mock.Mock()
+        ops.npu_hc_post_pre_norm = op
     with (
-        mock.patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device),
         mock.patch("vllm_ascend.utils.enable_custom_op", return_value=custom_ops),
         mock.patch.object(torch.ops, "_C_ascend", ops),
     ):
-        op = adaptor.get_hc_post_pre_norm_op()
-    assert op is (ops.npu_hc_post_pre_norm if supported and custom_ops and registered else None)
+        result = BaseDeviceAdaptor.megamhc(
+            x,
+            residual,
+            SimpleNamespace(post=None, comb=None, pre=None),
+            None,
+            None,
+            None,
+            SimpleNamespace(weight=x[0], variance_epsilon=1e-6),
+            1e-6,
+            1e-6,
+            3,
+        )
+    expected = custom_ops and registered
+    assert (result is not None) == expected
+    assert op.call_count == int(expected)
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])

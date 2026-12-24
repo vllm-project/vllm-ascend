@@ -247,113 +247,78 @@ class BaseDeviceAdaptor:
             topk,
         )
 
+    @classmethod
+    def supports_hc_post_pre_norm(cls) -> bool:
+        # Only A2/A3 use the standard adaptor. Subclasses inherit the method, not support.
+        return cls is BaseDeviceAdaptor
+
     @staticmethod
-    def get_hc_post_pre_norm_op():
-        """Resolve the A2/A3 mHC kernel once during decoder initialization."""
-        from vllm_ascend.device.device_config import get_ascend_device_type
-        from vllm_ascend.device.hardware import AscendDeviceType
+    def megamhc(
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        transfer=None,
+        return_fp32=False,
+    ):
+        """Run A2/A3 HcPostPreNorm or let the model use its split path."""
         from vllm_ascend.utils import enable_custom_op
 
-        # A6 shares the standard adaptor and 310P inherits it.
-        if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3) or not enable_custom_op():
+        if (
+            x.shape[0] == 0
+            or residual.shape[1:] != (4, 5120)
+            or iterations < 1
+            or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16)
+        ):
             return None
-        return getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)
 
-    _HC_POST_PRE_NORM_HC_MULT = 4
-    _HC_POST_PRE_NORM_HIDDEN_SIZE = 5120
-
-    @classmethod
-    def init_dsv41_mhc(cls, layer, config, vllm_config, is_draft_layer):
-        layer.hc_post_pre_norm_op = None
         # Use the split path on both sides of a disaggregated deployment.
-        transfer = getattr(vllm_config, "kv_transfer_config", None)
         if transfer is not None:
             pd_roles = ("kv_producer", "kv_consumer")
             if transfer.kv_role in pd_roles or transfer.kv_connector == "DecodeBenchConnector":
-                return
+                return None
             # MultiConnector can expose kv_both while a child handles P/D transfer.
             if transfer.kv_connector == "MultiConnector" and any(
                 child.get("kv_role") in pd_roles for child in transfer.kv_connector_extra_config.get("connectors", [])
             ):
-                return
+                return None
 
-        if (
-            (not is_draft_layer or layer._supports_draft_hc_post_pre_norm)
-            and config.hc_mult == cls._HC_POST_PRE_NORM_HC_MULT
-            and config.hidden_size == cls._HC_POST_PRE_NORM_HIDDEN_SIZE
-            and config.hc_sinkhorn_iters >= 1
-        ):
-            layer.hc_post_pre_norm_op = cls.get_hc_post_pre_norm_op()
-
-    @staticmethod
-    def _supports_hc_post_pre_norm(layer, x, residual, norm):
-        return (
-            layer.hc_post_pre_norm_op is not None
-            and x.shape[0] > 0
-            and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
-        )
-
-    @classmethod
-    def forward_dsv41_ffn(cls, layer, x, residual, attn_mixes, input_ids, image_token_mask):
-        norm = layer.post_attention_layernorm
-        if not cls._supports_hc_post_pre_norm(layer, x, residual, norm):
-            return layer._forward_ffn_split(x, residual, attn_mixes, input_ids)
-
-        needs_fp32 = layer.mlp.needs_fp32_router_input
-        bias_loaded = getattr(norm, "bias_loaded", False)
-        x, x_fp32, residual, post, comb, pre = layer.hc_post_pre_norm_op(
-            x,
-            residual,
-            attn_mixes.post,
-            attn_mixes.comb,
-            attn_mixes.pre,
-            layer.hc_ffn_fn,
-            layer.hc_ffn_scale,
-            layer.hc_ffn_base,
-            norm.weight,
-            hc_sinkhorn_iters=layer.hc_sinkhorn_iters,
-            hc_eps=layer.hc_eps,
-            hc_norm_eps=layer.norm_eps,
-            ffn_norm_eps=norm.variance_epsilon,
-            return_fp32=needs_fp32 and not bias_loaded,
-        )
-        if bias_loaded:
-            # Match AscendRMSNorm's BF16 bias addition before widening for routing.
-            x.add_(norm.bias)
-            if needs_fp32:
-                x_fp32 = x.float()
-        return residual, layer._run_ffn(x, input_ids, x_fp32), post, comb, pre
-
-    @staticmethod
-    def can_fuse_dsv41_aux_input(layer):
-        """Whether the next layer can consume a fused input at an auxiliary-state boundary."""
-        return getattr(layer, "hc_post_pre_norm_op", None) is None
-
-    @classmethod
-    def try_fuse_dsv41_attention_input(cls, layer, x, residual, ffn_mixes, mhc_state):
-        norm = layer.input_layernorm
-        if not cls._supports_hc_post_pre_norm(layer, x, residual, norm):
+        if not enable_custom_op():
+            return None
+        op = getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)
+        if op is None:
             return None
 
-        x, _, residual, post, comb, pre = layer.hc_post_pre_norm_op(
+        bias_loaded = getattr(norm, "bias_loaded", False)
+        hidden, fp32, residual, post, comb, pre = op(
             x,
             residual,
-            ffn_mixes.post,
-            ffn_mixes.comb,
-            ffn_mixes.pre,
-            layer.hc_attn_fn,
-            layer.hc_attn_scale,
-            layer.hc_attn_base,
+            mixes.post,
+            mixes.comb,
+            mixes.pre,
+            projection,
+            scale,
+            base,
             norm.weight,
-            hc_sinkhorn_iters=layer.hc_sinkhorn_iters,
-            hc_eps=layer.hc_eps,
-            hc_norm_eps=layer.norm_eps,
+            hc_sinkhorn_iters=iterations,
+            hc_eps=hc_eps,
+            hc_norm_eps=norm_eps,
             ffn_norm_eps=norm.variance_epsilon,
-            return_fp32=False,
+            return_fp32=return_fp32 and not bias_loaded,
         )
-        if getattr(norm, "bias_loaded", False):
-            x.add_(norm.bias)
-        return residual, x, post, comb, pre
+        if bias_loaded:
+            # Match AscendRMSNorm: add the bias in BF16 before widening for routing.
+            hidden.add_(norm.bias)
+            if return_fp32:
+                fp32 = hidden.float()
+        return hidden, fp32, residual, post, comb, pre
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
@@ -1519,89 +1484,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
-
-    @staticmethod
-    def get_hc_post_pre_norm_op() -> None:
-        # A5 uses the existing DeepGEMM MegaMHC path.
-        return None
-
-    @staticmethod
-    def init_dsv41_mhc(layer, config, vllm_config, is_draft_layer):
-        from vllm_ascend.models.deepseek_v41.model import _uses_masked_mc2_graph
-        from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
-
-        layer.use_deepgemm_mega_mhc = (
-            config.hc_mult == 4
-            and config.hidden_size % 1024 == 0
-            and config.hc_sinkhorn_iters >= 1
-            and supports_deepgemm_mega_mhc()
-            and not _uses_masked_mc2_graph(vllm_config, layer.mlp.experts.moe_config, is_draft_layer)
-        )
-
-    @staticmethod
-    def _supports_deepgemm_mega_mhc(layer, x, residual, norm):
-        return layer.use_deepgemm_mega_mhc and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
-
-    @classmethod
-    def forward_dsv41_ffn(cls, layer, x, residual, attn_mixes, input_ids, image_token_mask):
-        from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc
-
-        norm = layer.post_attention_layernorm
-        if not cls._supports_deepgemm_mega_mhc(layer, x, residual, norm):
-            return layer._forward_ffn_split(x, residual, attn_mixes, input_ids)
-
-        args = layer._mega_mhc_args(
-            x,
-            residual,
-            attn_mixes,
-            projection=layer.hc_ffn_fn,
-            scale=layer.hc_ffn_scale,
-            base=layer.hc_ffn_base,
-            norm=norm,
-        )
-        # A direct write into the expert buffer needs the unchanged local token layout.
-        fused_ffn = getattr(layer.mlp, "forward_after_mega_mhc", None)
-        if (
-            fused_ffn is not None
-            and not layer.use_sequence_parallel
-            and not layer.use_pcp
-            and layer.mlp.tp_size == 1
-            and x.shape[0] > 0
-        ):
-            outputs = fused_ffn(*args, input_ids=input_ids, image_token_mask=image_token_mask)
-            if outputs is not None:
-                return outputs
-        residual, x, post, comb, pre = mega_mhc(*args)
-        return residual, layer._run_ffn(x, input_ids), post, comb, pre
-
-    @staticmethod
-    def can_fuse_dsv41_aux_input(layer):
-        """Whether the next layer can consume a fused input at an auxiliary-state boundary."""
-        return True
-
-    @classmethod
-    def try_fuse_dsv41_attention_input(cls, layer, x, residual, ffn_mixes, mhc_state):
-        from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
-
-        norm = layer.input_layernorm
-        if not cls._supports_deepgemm_mega_mhc(layer, x, residual, norm):
-            return None
-
-        args = layer._mega_mhc_args(
-            x,
-            residual,
-            ffn_mixes,
-            projection=layer.hc_attn_fn,
-            scale=layer.hc_attn_scale,
-            base=layer.hc_attn_base,
-            norm=norm,
-        )
-        if layer._can_emit_packed_attention_input(x):
-            residual, x, post, comb, pre, activation, scale = mega_mhc_qkv(*args)
-            mhc_state.attention_qkv = (activation, scale)
-        else:
-            residual, x, post, comb, pre = mega_mhc(*args)
-        return residual, x, post, comb, pre
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:

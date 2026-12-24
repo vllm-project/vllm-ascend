@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 
+from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model, MHCMixes
@@ -305,6 +306,7 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     seen = []
     fused_layers = []
+    monkeypatch.setattr(model_mod, "DeviceOperator", BaseDeviceAdaptor)
 
     class Layer:
         engram = None
@@ -312,7 +314,7 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
         def __init__(self, index):
             self.layer_idx = index
 
-        hc_post_pre_norm_op = object() if cross_layer_fusion else None
+        fuse = cross_layer_fusion
 
         def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, *, next_layer, mhc_state):
             seen.append((self.layer_idx, positions.tolist()))
@@ -320,9 +322,7 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
                 fused_layers.append(self.layer_idx)
             hidden = hidden + 1
             mhc_state.attention_inputs = (
-                (hidden, MHCMixes(mix, mix, mix))
-                if next_layer is not None and next_layer.hc_post_pre_norm_op is not None
-                else None
+                (hidden, MHCMixes(mix, mix, mix)) if next_layer is not None and next_layer.fuse else None
             )
             return hidden, mix
 
@@ -429,7 +429,7 @@ def test_model_replays_only_layers_after_kv_sources(
     # Compare its active rows directly with the unfused forward on the same input.
     model.decoder_replay_layers = None
     for layer in model.layers:
-        layer.hc_post_pre_norm_op = None
+        layer.fuse = False
     regular = _forward_replay_model(model)
     regular_aux = regular[1] if selected else []
     for actual, reference, index in zip(aux, regular_aux, selected):
