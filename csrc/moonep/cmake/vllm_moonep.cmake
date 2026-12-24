@@ -28,7 +28,7 @@ find_library(MOONEP_TORCH_PYTHON torch_python HINTS "${MOONEP_TORCH_LIBRARY_DIR}
 target_link_libraries(vllm_moonep_C PRIVATE
   ${TORCH_LIBRARIES} "${MOONEP_TORCH_PYTHON}" torch_npu ascendcl runtime opapi dl
   "${MOONEP_SHMEM_DIR}/lib/libshmem.so")
-set(MOONEP_INSTALL_DIR "${VLLM_ASCEND_INSTALL_PATH}/moonep")
+set(MOONEP_INSTALL_DIR "${VLLM_ASCEND_INSTALL_PATH}/distributed/moonep")
 install(TARGETS vllm_moonep_C DESTINATION "${MOONEP_INSTALL_DIR}" COMPONENT moonep)
 # SHMEM v1.8.0 uses the config store plugin for both UID and IP/port bootstrap.
 install(FILES

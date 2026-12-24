@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.moonep._common import create_sym_tensor_from_ptr
+from vllm_ascend.distributed.moonep._common import create_sym_tensor_from_ptr
 
 
 @pytest.mark.parametrize(

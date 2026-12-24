@@ -9,7 +9,7 @@ import torch
 
 @pytest.fixture
 def native_ops():
-    from vllm_ascend.moonep import _C
+    from vllm_ascend.distributed.moonep import _C
 
     if _C is None:
         pytest.skip("requires the compiled A5 MoonEP extension")
@@ -17,7 +17,7 @@ def native_ops():
 
 
 def test_vmm_registration_and_release(native_ops, monkeypatch):
-    from vllm_ascend.moonep import buffer_c
+    from vllm_ascend.distributed.moonep import buffer_c
 
     monkeypatch.setattr(buffer_c, "_VMM_REGISTRY", [])
     monkeypatch.setattr(buffer_c, "_SHMEM_BACKING_LOCKED", False)
@@ -49,8 +49,8 @@ def test_vmm_registration_and_release(native_ops, monkeypatch):
 @pytest.mark.parametrize("ip_port", [None, "tcp://127.0.0.1:12345"])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_shmem_bootstrap_protects_registered_buffers(native_ops, monkeypatch, ip_port, overlap):
-    from vllm_ascend.moonep import buffer_c
-    from vllm_ascend.moonep._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
+    from vllm_ascend.distributed.moonep import buffer_c
+    from vllm_ascend.distributed.moonep._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
 
     monkeypatch.setattr(buffer_c, "_SHMEM_BACKING_LOCKED", False)
     uid = b"binary\x00uid" if ip_port is None else None
@@ -94,7 +94,7 @@ def test_shmem_bootstrap_protects_registered_buffers(native_ops, monkeypatch, ip
 
 
 def test_shmem_keeps_cpp_symbols_private(native_ops):
-    from vllm_ascend.moonep.runtime_audit import audit_loaded_shmem_library
+    from vllm_ascend.distributed.moonep.runtime_audit import audit_loaded_shmem_library
 
     library = audit_loaded_shmem_library()["realpath"]
     symbols = subprocess.check_output(["nm", "-D", "--defined-only", "--format=posix", library], text=True)
@@ -114,7 +114,7 @@ def _projection_inputs(buffer_c):
 
 
 def test_projection_rolls_back_mappings_when_access_fails(native_ops, monkeypatch):
-    from vllm_ascend.moonep import buffer_c
+    from vllm_ascend.distributed.moonep import buffer_c
 
     home, slot = _projection_inputs(buffer_c)
     monkeypatch.setattr(buffer_c, "acl_vmm_granularity", lambda device: 4096)
@@ -137,7 +137,7 @@ def test_projection_rolls_back_mappings_when_access_fails(native_ops, monkeypatc
 
 
 def test_projection_rolls_back_mappings_when_view_creation_fails(native_ops, monkeypatch):
-    from vllm_ascend.moonep import buffer_c
+    from vllm_ascend.distributed.moonep import buffer_c
 
     home, slot = _projection_inputs(buffer_c)
     monkeypatch.setattr(buffer_c, "acl_vmm_granularity", lambda device: 4096)
@@ -161,7 +161,7 @@ def test_projection_rolls_back_mappings_when_view_creation_fails(native_ops, mon
 
 
 def test_finalize_clears_views_and_prunes_destroyed_allocations(native_ops, monkeypatch):
-    from vllm_ascend.moonep import buffer_c
+    from vllm_ascend.distributed.moonep import buffer_c
 
     live = SimpleNamespace(_destroyed=False)
     destroyed = SimpleNamespace(_destroyed=True)

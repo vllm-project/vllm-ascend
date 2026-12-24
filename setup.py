@@ -392,7 +392,7 @@ class cmake_build_ext(build_ext):
 
         # A reused wheel staging directory can already contain binaries from
         # a different build. Never silently ship them or delete user files.
-        for directory in (package_dir, package_dir / "moonep", package_dir / "moonep" / "lib"):
+        for directory in (package_dir, package_dir / "distributed" / "moonep", package_dir / "distributed" / "moonep" / "lib"):
             for library in directory.glob("*.so*"):
                 if ".so" in library.suffixes and library not in installed:
                     raise RuntimeError(f"Found untracked native library {library}. Use a clean build directory.")
