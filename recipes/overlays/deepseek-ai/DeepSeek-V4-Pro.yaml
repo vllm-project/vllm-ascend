@@ -124,6 +124,7 @@ variants:
   default:
     hardware_overrides:
       ascend_950dt: &pro_950dt_image
+        docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_shm_size: "512g"
         docker_serve_command: "vllm serve"
