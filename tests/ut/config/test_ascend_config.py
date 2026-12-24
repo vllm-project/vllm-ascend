@@ -2275,6 +2275,44 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_unsupported_megamoe_downgrade_clears_flags_and_preserves_mode3_validation(self, mock_fix):
+        def _fake_find_spec(name, *args, **kwargs):
+            if name == "cann_ops_transformer":
+                return object()
+            return real_find_spec(name, *args, **kwargs)
+
+        # Unsupported model config on A3 downgrades mode 2 and clears derived MegaMoE flags.
+        vc = VllmConfig()
+        vc.additional_config = {"enable_fused_mc2": 2}
+        with (
+            patch("vllm_ascend.ascend_config.importlib.util.find_spec", side_effect=_fake_find_spec),
+            patch(
+                "vllm_ascend.ascend_config.get_current_hardware_profile",
+                return_value=get_hardware_profile(AscendDeviceType.A3),
+            ),
+        ):
+            config = init_ascend_config(vc)
+
+        self.assertEqual(config.enable_fused_mc2, 0)
+        self.assertFalse(is_mega_moe_supported())
+        self.assertFalse(config.megamoe_shared_expert_fusion)
+
+        # Mode 3 on unsupported hardware must still fail fast instead of being silently downgraded.
+        clear_ascend_config()
+        vc_mode3 = VllmConfig()
+        vc_mode3.additional_config = {"enable_fused_mc2": 3}
+        with (
+            patch("vllm_ascend.ascend_config.importlib.util.find_spec", side_effect=_fake_find_spec),
+            patch(
+                "vllm_ascend.ascend_config.get_current_hardware_profile",
+                return_value=get_hardware_profile(AscendDeviceType._310P),
+            ),
+            self.assertRaisesRegex(NotImplementedError, "enable_fused_mc2=3"),
+        ):
+            init_ascend_config(vc_mode3)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_minimax_m3_draft_validates_its_own_mc2_mode(self, mock_fix):
         vc = VllmConfig()
         vc.model_config.architectures = ["MiniMaxM3SparseForCausalLM"]
