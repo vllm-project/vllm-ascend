@@ -309,6 +309,11 @@ def _apply_nav_titles(items, lang):
     for item in items:
         if item.is_page:
             continue
+        if item.is_link and item.title == "Blog":
+            # Point the Blog nav entry to the blog/ directory published alongside
+            # the current documentation build (PR previews, tagged releases, and
+            # both en/zh-cn builds) rather than a hardcoded production URL.
+            item.url = "blog/"
         titles = NAV_TITLES.get(item.title)
         if titles and titles.get(lang):
             item.title = titles[lang]
