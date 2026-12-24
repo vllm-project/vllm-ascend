@@ -87,6 +87,7 @@ class AscendInkling2Attention(nn.Module):
             out[rows].copy_(
                 self._attend_cached(cache, q[rows], k[rows], v[rows], r[rows], projection, sink[rows], offset)
             )
+            cache.release_attention_prefix()
 
     def _attend_cached(self, cache, q, k, v, r, projection, sink, offset):
         if "key" in cache:

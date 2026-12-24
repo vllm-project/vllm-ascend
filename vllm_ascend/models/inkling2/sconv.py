@@ -118,6 +118,12 @@ class SplitVisitCache(dict):
             self["key"] = key[blocks, offsets]
             self["value"] = value[blocks, offsets]
 
+    def release_attention_prefix(self):
+        """Drop temporary gathered K/V after the attention output is materialized."""
+        self.pop("key", None)
+        self.pop("value", None)
+        self.attention_prefix = None
+
     def write_kv(self, k, v):
         if self.attention is not None:
             active, blocks, offsets = self.kv_indices

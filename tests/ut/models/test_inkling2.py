@@ -134,3 +134,5 @@ class TestInkling2(unittest.TestCase):
             batch = sconv.GraphVisitCache(owner, state, requests, indices)
             layer._attend_batch(batch, q, q, v, q, torch.zeros(1, 1), q.squeeze(-1), out)
         torch.testing.assert_close(out.flatten(), torch.tensor([5.0, 3.0]))
+        self.assertNotIn("key", batch.caches[0][2])
+        self.assertNotIn("value", batch.caches[0][2])
