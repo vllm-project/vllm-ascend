@@ -695,3 +695,103 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+def test_a6_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.device import device_op
+
+    delivered_sfa = mock.MagicMock()
+    delivered_qsfa = mock.MagicMock(return_value="delivered_qsfa_out")
+    custom_sfa = object()
+    custom_qsfa = object()
+    pta_qsfa = mock.MagicMock(return_value="pta_qsfa_out")
+    monkeypatch.setattr(
+        device_op,
+        "cann_transformer_ops",
+        lambda: SimpleNamespace(
+            sparse_flash_attention=delivered_sfa,
+            kv_quant_sparse_flash_attention=delivered_qsfa,
+        ),
+    )
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_attention", custom_sfa, raising=False)
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_kv_quant_sparse_flash_attention_vllm",
+        custom_qsfa,
+        raising=False,
+    )
+    monkeypatch.setattr(torch_npu, "npu_kv_quant_sparse_flash_attention", pta_qsfa, raising=False)
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    assert device_op.get_sparse_flash_attention_op() is delivered_sfa
+    assert device_op.get_kv_quant_sparse_flash_attention_op() is delivered_qsfa
+
+    # On A6, even non-Kimi/non-GLM QSFA calls route to delivered op rather than PTA.
+    sfa_impl = SimpleNamespace(scale=1.0, qk_rope_head_dim=64, is_kimi_k31=False, use_glm_int8_qsfa=False)
+    out = BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
+        sfa_impl,
+        ql_nope=torch.zeros(2, 4, 8),
+        q_pe=torch.zeros(2, 4, 64),
+        kv=torch.zeros(1, 16, 1, 72),
+        topk_indices=torch.zeros(2, 1, 16, dtype=torch.int32),
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        actual_seq_lengths_query=torch.tensor([2], dtype=torch.int32),
+        actual_seq_lengths_key=torch.tensor([2], dtype=torch.int32),
+        sparse_mode=3,
+        return_lse=False,
+    )
+    assert out == "delivered_qsfa_out"
+    delivered_qsfa.assert_called_once()
+    pta_qsfa.assert_not_called()
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    assert device_op.get_sparse_flash_attention_op() is custom_sfa
+    assert device_op.get_kv_quant_sparse_flash_attention_op() is custom_qsfa
+
+
+def test_a6_bf16_lightning_indexer_delivered_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.device import device_op
+
+    metadata_tensor = torch.zeros(1024, dtype=torch.int32)
+    expected_indices = torch.zeros((2, 1, 16), dtype=torch.int32)
+    li_meta_op = mock.MagicMock(return_value=metadata_tensor)
+    li_op = mock.MagicMock(return_value=(expected_indices, None))
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    monkeypatch.setattr(
+        device_op,
+        "cann_transformer_ops",
+        lambda: SimpleNamespace(lightning_indexer_metadata=li_meta_op, lightning_indexer=li_op),
+    )
+
+    q_li = torch.zeros((2, 4, 8), dtype=torch.bfloat16)
+    k_cache = torch.zeros((2, 16, 1, 8), dtype=torch.bfloat16)
+    weights = torch.ones((2, 4), dtype=torch.bfloat16)
+    attn_metadata = SimpleNamespace(block_table=torch.zeros((1, 2), dtype=torch.int32))
+    actual_q = torch.tensor([2], dtype=torch.int32)
+    actual_k = torch.tensor([2], dtype=torch.int32)
+
+    out = A5DeviceAdaptor.indexer_select_post_process(
+        q_li,
+        None,
+        None,
+        weights,
+        (k_cache,),
+        0,
+        1,
+        attn_metadata,
+        actual_q,
+        actual_k,
+        False,
+        False,
+        True,
+        topk=16,
+    )
+    assert out is expected_indices
+    li_meta_op.assert_called_once()
+    assert li_meta_op.call_args.kwargs["layout_k"] == "PA_BBND"
+    assert li_meta_op.call_args.kwargs["num_heads_q"] == 4
+    assert li_meta_op.call_args.kwargs["num_heads_k"] == 1
+    li_op.assert_called_once()
+    assert li_op.call_args.kwargs["metadata"] is metadata_tensor
+    assert li_op.call_args.kwargs["return_value"] == 0

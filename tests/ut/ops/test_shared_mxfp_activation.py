@@ -32,6 +32,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "_can_fuse_w8a8_mxfp_activation",
             "_prepare_w8a8_mxfp_down_input",
             "_prepare_gate_up_input",
+            "_run_a8_mxfp_mlp",
             "_supports_a8_int_fused_activation",
             "enqueue_gate_up_after_router",
             "_finish_linear_wrapped_mlp",
@@ -46,6 +47,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "MXFP8_ACTIVATION_GROUP_SIZE",
             "SWIGLU_MX_INPUT_ALIGNMENT",
             "SWIGLU_MX_QUANT_MODE",
+            "SWIGLU_MX_DST_TYPE_E4M3FN",
             "DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT",
             "DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH",
         }
@@ -455,6 +457,50 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.assertEqual(qmm.call_args.kwargs["pertoken_scale"], "scale")
         self.assertEqual(qmm.call_args.kwargs["output_dtype"], "bf16")
         self.assertEqual(qmm.call_args.kwargs["group_sizes"], [1, 1, 32])
+
+    def test_delivered_swiglu_group_quant_w8a8_mxfp_down_input(self):
+        delivered = Mock(return_value=(self.quantized, "delivered_scale", None))
+        fake_mod = ModuleType("cann_ops_nn")
+        fake_mod.swiglu_group_quant = delivered  # type: ignore[attr-defined]
+        del self.torch.ops._C_ascend.npu_swiglu_group_quant
+        self.executor._use_delivered_swiglu_group_quant = True
+        with patch.dict("sys.modules", {"cann_ops_nn": fake_mod}):
+            self.assertEqual(self.run_mlp(), 7)
+        delivered.assert_called_once_with(
+            self.gate_up,
+            group_index=None,
+            dst_type=292,
+            quant_mode=1,
+            round_scale=True,
+            clamp_limit=-1.0,
+        )
+        self.executor.layer.down_proj.assert_called_once_with(
+            self.prepared_cls(self.quantized, "delivered_scale", "bf16")
+        )
+
+    def test_delivered_swiglu_group_quant_a8_mxfp_mlp(self):
+        delivered = Mock(return_value=(self.quantized, "delivered_scale", None))
+        fake_mod = ModuleType("cann_ops_nn")
+        fake_mod.swiglu_group_quant = delivered  # type: ignore[attr-defined]
+        self.executor._use_delivered_swiglu_group_quant = True
+        self.executor.part2 = Mock(return_value="down_out")
+
+        for swiglu_limit, expected_clamp in ((0.0, -1.0), (7.0, 7.0)):
+            with self.subTest(swiglu_limit=swiglu_limit), patch.dict("sys.modules", {"cann_ops_nn": fake_mod}):
+                delivered.reset_mock()
+                self.executor.part2.reset_mock()
+                self.executor.swiglu_limit = swiglu_limit
+                out = self.executor._run_a8_mxfp_mlp(self.submitted, self.events)
+                self.assertEqual(out, "down_out")
+                delivered.assert_called_once_with(
+                    self.gate_up,
+                    group_index=None,
+                    dst_type=292,
+                    quant_mode=1,
+                    round_scale=True,
+                    clamp_limit=expected_clamp,
+                )
+                self.executor.part2.assert_called_once_with("input", (self.quantized, "delivered_scale"))
 
 
 if __name__ == "__main__":

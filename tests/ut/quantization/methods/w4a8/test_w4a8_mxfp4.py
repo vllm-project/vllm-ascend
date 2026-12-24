@@ -643,3 +643,53 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             shared_experts_input=None,
         )
         mock_comm.fused_experts.assert_called_once()
+
+    def test_a6_swiglu_group_quant_delivered_dispatch(self):
+        import sys
+        from types import ModuleType, SimpleNamespace
+
+        from vllm_ascend.device.hardware_profile import get_hardware_profile
+        from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
+        from vllm_ascend.utils import AscendDeviceType
+
+        gmm_out = torch.zeros((2, 16), dtype=torch.bfloat16)
+        quant_out = torch.zeros((2, 8), dtype=torch.uint8)
+        scale_out = torch.arange(4, dtype=torch.uint8).reshape(2, 2)
+        delivered_op = Mock(return_value=(quant_out, scale_out, None))
+        fake_mod = ModuleType("cann_ops_nn")
+        fake_mod.swiglu_group_quant = delivered_op  # type: ignore[attr-defined]
+
+        method = w4a8_mxfp4.AscendW4A8MXFPDynamicFusedMoEMethod.__new__(w4a8_mxfp4.AscendW4A8MXFPDynamicFusedMoEMethod)
+        method.group_size = 32
+        method._quant_hidden_states = lambda h, _s: (h, None)  # type: ignore[method-assign]
+        method._get_mlp_weights = lambda _layer: ([None], [None], None, None)  # type: ignore[method-assign]
+        mlp_input = SimpleNamespace(
+            hidden_states=torch.zeros((2, 16), dtype=torch.bfloat16),
+            dynamic_scale=None,
+            layer=object(),
+            activation=w4a8_mxfp4.MoEActivation.SILU,
+            group_list=torch.tensor([2], dtype=torch.int64),
+            group_list_type=0,
+            swiglu_limit=0.0,
+        )
+
+        with (
+            patch.dict(sys.modules, {"cann_ops_nn": fake_mod}),
+            patch.object(
+                w4a8_mxfp4, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A6)
+            ),
+            patch.object(w4a8_mxfp4, "dispose_tensor"),
+            patch.object(w4a8_mxfp4.torch_npu, "npu_grouped_matmul", return_value=[gmm_out], create=True),
+            patch.object(w4a8_mxfp4.torch_npu, "float8_e8m0fnu", torch.uint8, create=True),
+            patch.object(w4a8_mxfp4.torch_npu, "float4_e2m1fn_x2", torch.uint8, create=True),
+        ):
+            out, scale = method.apply_gmm1_act_quant(mlp_input)
+
+        self.assertIs(out, quant_out)
+        # Verify real maybe_normalize_mxfp_scale_layout reshaped (2, 2) -> (2, 1, 2).
+        self.assertEqual(tuple(scale.shape), (2, 1, 2))
+        delivered_op.assert_called_once()
+        self.assertEqual(delivered_op.call_args.kwargs["dst_type"], 292)
+        self.assertEqual(delivered_op.call_args.kwargs["quant_mode"], 1)
+        self.assertIs(delivered_op.call_args.kwargs["round_scale"], True)
+        self.assertEqual(delivered_op.call_args.kwargs["clamp_limit"], -1.0)

@@ -856,7 +856,10 @@ class BaseDeviceAdaptor:
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
         use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
-        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
+        use_delivered_qsfa = get_current_hardware_profile().supports(
+            HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED
+        )
+        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path or use_delivered_qsfa:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return get_kv_quant_sparse_flash_attention_op()(**kwargs, return_softmax_lse=use_kimi_path or return_lse)
         return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
@@ -2120,8 +2123,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         ):
             # A6 has no PTA ``npu_lightning_indexer`` op-plugin configuration
             # (EZ1009); route the BF16 indexer through the delivered CANN ops.
-            # BF16 indexer paths do not allocate shared QLIMetadataBuffers
-            # (which only serve quantized C4/C8 QLI), so build metadata inline.
+            # ``get_indexer_metadata_config`` currently allocates shared
+            # QLIMetadataBuffers only for quantized C4/C8 QLI; build BF16
+            # metadata inline for eager bring-up (graph-stable reuse will be
+            # wired when ACLGraph support is enabled for A6).
             query = q_li if q_li_shape_ori is None else q_li.view(q_li_shape_ori)
             key = kv_cache[indexer_cache_idx]
             weights = weights.float()
