@@ -36,11 +36,16 @@ across requests.
 
 ### Constraints and Limitations
 
-| Category | Constraint |
+| Category | Supported scope and constraints |
 | --- | --- |
 | Hardware and software | A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
-| Cache formats | A3 sparse MLA: INT8 C8. BF16 QSA P/D transfer is also supported on A3. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
+| A3 cache formats | Sparse MLA: INT8 C8. QSA P/D: ordinary FP16/BF16 KV pages, with one or multiple KV heads per rank. Quantized multi-head P/D transfer is unsupported. |
+| 950PR&950DT cache formats | BF16 or native E4M3FN C8. |
+| Unsupported cache formats | C4 and TurboQuant. |
+| Single-instance parallelism | PCP request sharding is supported; DCP is unsupported on HiSparse instances. |
+| SFA P/D Pull | Decode requires PCP=DCP=1; Prefill may enable DCP without HiSparse. |
+| Layerwise P/D | Eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
+| QSA P/D | Matching TP sizes and PCP=DCP=1 on both endpoints. Multi-head NHD requires TP1 on both endpoints; unequal TP requires HND in Mooncake. Decode's cache layout is unchanged. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
 | Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
@@ -101,14 +106,10 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
-QSA HiSparse P/D supports one or multiple KV heads per rank with ordinary FP16/BF16
-KV pages. Both endpoints require matching TP sizes and PCP=DCP=1. For P/D TP1,
-set `tp_size: 1` in both `prefill` and `decode` entries of Mooncake's existing
-`kv_connector_extra_config` to keep the backend's default layout; no
-`VLLM_KV_CACHE_LAYOUT` override is needed. Multi-head NHD requires TP1 on both
-endpoints; unequal TP still requires HND. Pull pairs separate K/V planes into Host
-rows without a head/token transpose for NHD; Push writes directly into those rows.
-Decode's cache layout is unchanged. Quantized multi-head transfer is unsupported.
+For QSA HiSparse P/D with TP1, set `tp_size: 1` in both `prefill` and `decode`
+entries of Mooncake's `kv_connector_extra_config`. This keeps the backend's default
+layout without a `VLLM_KV_CACHE_LAYOUT` override. See the support table above for
+cache-format and parallelism constraints.
 
 #### Prefill DCP with HiSparse on Decode
 
