@@ -1564,7 +1564,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             bool(vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory)
         )
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
-        self.engram_offload_pool = None
+        self.engram_offload_pool: EngramOffloadPool | MooncakeEngramPool | None = None
         shared_config = get_ascend_config().shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
@@ -1641,19 +1641,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         raise ValueError("Engram offload requires a uniform storage dtype across tables")
                     device = torch.device("npu", torch.npu.current_device())
                     dtype = next(iter(storage_dtypes.values()))
-                    if offload_config.mooncake_bm_id is not None:
-                        from vllm.distributed.parallel_state import get_world_group
-
-                        world = get_world_group()
-                        if world.world_size != offload_config.world_size:
-                            raise ValueError("Mooncake BM requires a single distributed world spanning all workers")
+                    if offload_config.mooncake_group is not None:
                         self.engram_offload_pool = MooncakeEngramPool(
                             offload_config,
-                            self.engram_layout,
+                            list(config.engram_num_embeddings),
                             dtype,
                             config.engram_head_dim,
                             checkpoint_identity(self.engram_weight_root),
-                            world.rank_in_group,
                             device,
                         )
                     else:
@@ -1765,7 +1759,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)
         pool = getattr(self, "engram_offload_pool", None)
         if isinstance(pool, MooncakeEngramPool):
-            pool.publish(tables, self._engram_max_tokens)
+            pool.publish(tables)
             return
         row_tables = tuple(table for table in tables if getattr(table, "edp_row_sharded", False))
         if not row_tables:

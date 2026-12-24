@@ -268,6 +268,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             self.vocab_start_idx = sum(head_sizes[: self.head_start])
             self.vocab_end_idx = sum(head_sizes[: self.head_start + self.part_n_hash_cols])
             self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+        self.storage_start_idx: int
+        self.storage_end_idx: int
         self.storage_start_idx, self.storage_end_idx = (
             offload_pool.owner_range(layer_hash_index)
             if offload_pool is not None
