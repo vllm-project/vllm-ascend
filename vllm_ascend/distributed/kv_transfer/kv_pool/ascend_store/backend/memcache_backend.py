@@ -467,13 +467,11 @@ class MemcacheBackend(Backend):
         torch.npu.set_device(self.device_id)
 
     strict_get_results = True
+    # Only workers have the runtime topology and local MemCache protocol.
+    hisparse_validation_worker_only = True
 
     @classmethod
-    def validate_hisparse_colocated_config(cls, *, worker: bool) -> None:
-        # Only workers have the runtime topology and local MemCache protocol.
-        if not worker:
-            return
-
+    def validate_hisparse_colocated_config(cls) -> None:
         from vllm.distributed.parallel_state import get_node_count
 
         protocol = _get_memcache_protocol(reject_duplicates=True)
