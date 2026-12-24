@@ -15,7 +15,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiCo
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
-    HiSparseDecodeStore,
     validate_hisparse_decode_store,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
@@ -82,16 +81,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         has_hisparse = transfer.has_connector("HiSparseConnector")
         children = super()._get_connector_classes_and_configs(vllm_config)
         for index, (connector_cls, config) in enumerate(children):
-            if (
-                has_hisparse
-                and transfer.kv_role == "kv_consumer"
-                and config.kv_transfer_config is not None
-                and config.kv_transfer_config.kv_connector == "AscendStoreConnector"
-            ):
-                # The parent validated this topology before child construction.
-                # Keep the Store metadata slot, without exposing request KV.
-                children[index] = (HiSparseDecodeStore, config)
-            elif connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
+            if connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
                 assert config.kv_transfer_config is not None
                 child_transfer = config.kv_transfer_config
                 # An explicit Pull entry must retain ordinary Pull selection.

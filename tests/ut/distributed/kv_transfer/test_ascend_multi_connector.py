@@ -1034,7 +1034,6 @@ def test_decode_capacity_uses_pull_without_store_views():
     from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import HiSparseDecodeStore
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
@@ -1048,41 +1047,31 @@ def test_decode_capacity_uses_pull_without_store_views():
         side_effect=[HiSparseConnector, MooncakeConnectorV2, AscendStoreConnector],
     ):
         children = AscendMultiConnector._get_connector_classes_and_configs(config)
-    assert [cls for cls, _ in children] == [HiSparseConnector, _HiSparseMooncakePullConnector, HiSparseDecodeStore]
+    assert [cls for cls, _ in children] == [HiSparseConnector, _HiSparseMooncakePullConnector, AscendStoreConnector]
     assert config.kv_transfer_config.kv_connector == "MultiConnector"
     child_config = children[-1][1]
     assert child_config.kv_transfer_config.kv_connector == "AscendStoreConnector"
-    scheduler = HiSparseDecodeStore(child_config, KVConnectorRole.SCHEDULER, None)
-    assert scheduler.get_num_new_matched_tokens(None, 0) == (0, False)
-    assert scheduler.request_finished_all_groups(None, ([1], [2])) == (False, None)
-    scheduler.shutdown()
+    child_config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    cache = SimpleNamespace(hisparse_host_num_blocks=8)
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
+    with patch(f"{module}.create_kv_pool_scheduler"):
+        scheduler = AscendStoreConnector(child_config, KVConnectorRole.SCHEDULER, cache)
+        assert not scheduler.can_put
+        assert not scheduler.requires_mamba_state_copy_after_load
+        scheduler.shutdown()
 
 
 def test_decode_capacity_worker_does_not_register_or_transfer_request_kv():
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import memcache_backend
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import HiSparseDecodeStore
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
-    config = _decode_capacity_config()
-    config.kv_transfer_config = KVTransferConfig(**config.kv_transfer_config.kv_connector_extra_config["connectors"][2])
-    with (
-        patch.object(memcache_backend, "MemcacheBackend") as backend,
-        patch(
-            "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-            return_value=SimpleNamespace(memcache_requires_standalone=False),
-        ),
-        patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.supports_eager_pool_init"),
-    ):
-        worker = HiSparseDecodeStore(config, KVConnectorRole.WORKER, None)
-        worker.register_kv_caches({"layer": object()})
-        worker.start_load_kv(None)
-        worker.save_kv_layer("layer", None, None)
-        worker.wait_for_save()
-        worker.shutdown()
-        worker.shutdown()
-    backend.assert_called_once_with(
-        config.parallel_config, extra_config=config.kv_transfer_config.kv_connector_extra_config
-    )
-    assert backend.return_value.mock_calls == [call.close()]
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.capacity_only = True
+    worker.kv_cache_config = SimpleNamespace(hisparse_host_num_blocks=8)
+    worker.use_recoverssm = False
+    worker.m_store = MagicMock()
+    worker.register_kv_caches({"layer": object()})
+    worker.m_store.register_buffer.assert_not_called()
+    assert worker._transfer_layout is None
 
 
 @pytest.mark.parametrize("fail_init", [False, True])

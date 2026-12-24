@@ -113,7 +113,8 @@ On Prefill, use a `kv_producer` MultiConnector with `MooncakeConnectorV2`
 (`backend=memcache`, `enable_lookup=true`). Keep HiSparse on Decode only.
 Use the same block size and MemFabric protocol on both endpoints.
 
-On Decode, set `PP=PCP=DCP=1`, enable `eager_host_mirror` and omit speculative
+On Decode, disable local prefix caching with `--no-enable-prefix-caching`.
+Set `PP=PCP=DCP=1`, enable `eager_host_mirror` and omit speculative
 decoding. Use the following built-in connectors in this order with
 `--kv-transfer-config`. Choose the Host pool size for your workload.
 

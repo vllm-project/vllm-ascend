@@ -459,6 +459,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         # Backends still decide whether their transport supports lazy initialization.
         if supports_eager_pool_init(self.kv_role):
             backend_kwargs["lazy_init"] = False
+        elif self.capacity_only and has_hisparse_cache_layout(self.kv_cache_config):
+            raise ValueError("Cannot verify driver support for a capacity-only Decode pool")
         else:
             cache_dtype = self.vllm_config.cache_config.cache_dtype
             packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
@@ -772,6 +774,10 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         excluded_layer_names = None
         self._transfer_layout = None
         if has_hisparse_cache_layout(self.kv_cache_config):
+            if self.capacity_only:
+                # Pull owns the request buffers. MemCache already joined during backend initialization.
+                logger.info("AscendStoreConnector joined MemCache in capacity-only mode without HiSparse buffers.")
+                return
             assert self.kv_cache_config is not None
             self._transfer_layout, kv_caches, excluded_layer_names = plan_hisparse_store_views(
                 self.kv_cache_config,

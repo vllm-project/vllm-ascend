@@ -211,7 +211,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
         self.backend_name = extra_config.get("backend", "mooncake").lower()
-        if has_hisparse_cache_layout(kv_cache_config):
+        capacity_only = is_capacity_only(vllm_config)
+        if has_hisparse_cache_layout(kv_cache_config) and not capacity_only:
             incompatibilities = []
             if self.use_layerwise or self.kv_role != "kv_both":
                 incompatibilities.append("requires whole-block transfers with kv_role=kv_both")
@@ -258,7 +259,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
-        capacity_only = is_capacity_only(vllm_config)
         self.requires_mamba_state_copy_after_layer_load = not capacity_only and self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
         self.requires_mamba_state_copy_after_load = (
