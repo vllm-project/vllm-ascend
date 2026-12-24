@@ -32,7 +32,7 @@ concurrency:
 jobs:
   linkcheck:
     name: Markdown link check
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
       # Lychee v0.24.2 requires GLIBC 2.39; Bookworm only provides 2.36.
       image: python:3.12-slim-trixie

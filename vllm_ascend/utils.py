@@ -40,7 +40,7 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
@@ -1703,20 +1703,29 @@ def is_decoder_append_prefill_scheduler(scheduler_cls: str | type | None) -> boo
     }
 
 
+def requires_collective_draft_step(vllm_config: VllmConfig) -> bool:
+    """Whether skipping draft execution on one DP rank can deadlock peers."""
+    spec = vllm_config.speculative_config
+    if spec is None or spec.draft_model_config is None:
+        return False
+    parallel = vllm_config.parallel_config
+    if parallel.data_parallel_size <= 1:
+        return False
+    if parallel.enable_expert_parallel and is_drafter_moe_model(vllm_config):
+        return True
+    return spec.method == "dfly" and embedding_tp_enable()
+
+
 def should_skip_allreduce_across_dp_group(
-    vllm_config: VllmConfig, is_draft_model: bool = False, *, includes_draft_vote: bool = False
+    vllm_config: VllmConfig, is_draft_model: bool = False, *, require_fused_mc2_for_decode: bool = False
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
     ``is_draft_model`` selects the model whose MoE communication policy is
-    queried: False for the target, True for the drafter. ``includes_draft_vote``
-    indicates whether the DP metadata being reduced carries the upstream
-    ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
-    respectively: the target step decides whether all ranks can skip the
-    subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
-    MC2 capacity selection and decoder replay do not carry it.
+    queried: False for the target, True for the drafter. Require FUSED_MC2
+    for decode when ordinary MC2 could fall back to ALLTOALL on a busier rank.
 
-    Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
+    Skipping is applicable for dense models and for MoE models only on ranks
     that act as KV consumers. We skip the DP all-reduce when either:
     - Prefill and decode both use MC2 (or FUSED_MC2) with a shared graph mode, or
     - Decode uses MC2 (or FUSED_MC2) and Recompute runs without decoder append-prefill.
@@ -1726,28 +1735,26 @@ def should_skip_allreduce_across_dp_group(
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    MegaMoE profiles that require uniform batches also keep DP synchronization
+    for the target and drafter, with or without shared-expert fusion.
     FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
-    # MRV2 target dispatch carries upstream's skip_drafts vote in the DP
-    # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
-    if (
-        includes_draft_vote
-        and vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.draft_model_config is not None
-        and vllm_config.parallel_config.data_parallel_size > 1
-    ):
-        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
-            return False
-        # DFly also needs the group vote when only the embedding is sharded.
-        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
-            return False
-
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
+        return False
+
+    # Check the worker's active MegaMoE setting before the dense drafter fast path.
+    # Requiring enable_fused_mc2 prevents downgraded or non-MegaMoE configs from
+    # inheriting a stale package-presence probe.
+    if (
+        get_current_hardware_profile().megamoe_requires_dp_sync
+        and getattr(ascend_config, "enable_fused_mc2", False)
+        and is_mega_moe_supported()
+    ):
         return False
 
     # For dense models, since we don't actually need dp communication, we simply skip it.
@@ -1779,20 +1786,22 @@ def should_skip_allreduce_across_dp_group(
 
     mc2_methods = {MoECommType.MC2, MoECommType.FUSED_MC2}
 
-    def needs_mc2(n: int) -> bool:
+    def needs_mc2(n: int, methods: set[MoECommType]) -> bool:
         if is_draft_model:
             default_route, layer_routes = select_draft_moe_comm_routes(n, vllm_config)
-            return all(route in mc2_methods for route in (layer_routes.values() if layer_routes else (default_route,)))
-        return select_moe_comm_method(n, vllm_config) in mc2_methods
+            return all(route in methods for route in (layer_routes.values() if layer_routes else (default_route,)))
+        return select_moe_comm_method(n, vllm_config) in methods
 
     scheduler_config = vllm_config.scheduler_config
     # potential_max_tokens is read from the set/get global (computed once in init).
     # if mc2 is used in decode max potential tokens case, we can skip allreduce in decode only case.
-    decode_can_skip = needs_mc2(get_potential_max_tokens())
+    decode_can_skip = needs_mc2(
+        get_potential_max_tokens(), {MoECommType.FUSED_MC2} if require_fused_mc2_for_decode else mc2_methods
+    )
     # For prefill, use the scheduler's max_num_batched_tokens for a single batch.
     # if mc2 is used in prefill max potential tokens case and prefill and decode have the same cudagraph mode,
     # we can skip allreduce in chunked prefill case.
-    prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens)
+    prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens, mc2_methods)
     uniform_cudagraph_mode = not vllm_config.compilation_config.cudagraph_mode.separate_routine()
     chunked_prefill_can_skip = prefill_must_use_mc2 and uniform_cudagraph_mode
     # Append-prefill can put a long local prefill on one EP rank while a peer

@@ -113,7 +113,12 @@ defaults:
 
 concurrency:
   group: ascend-nightly-${{ github.ref }}-a3-${{ inputs.vllm_ascend_branch }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}${{ inputs.image_repo_suffix }}
-  cancel-in-progress: true
+  # Only cancel in-progress runs for PR-triggered / manual rerun requests (which
+  # carry a request_id). Scheduled nightly runs must not be preempted by a newer
+  # scheduled run with the same parameters: with recent runner-pool congestion the
+  # newer run can start first and then be fully cancelled by the older queued
+  # request (run 51401392843 lost 14 jobs this way on Dec 23).
+  cancel-in-progress: ${{ inputs.request_id != '' }}
 
 env:
   # Single source of truth for all shared variables across jobs.
@@ -158,9 +163,9 @@ jobs:
   setup-vars:
     name: Export global env vars as job outputs
     needs: parse-trigger
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       ascend_log_prefix: ${{ steps.export.outputs.ascend_log_prefix }}
       vllm_ascend_branches: ${{ steps.export.outputs.vllm_ascend_branches }}
@@ -642,7 +647,7 @@ jobs:
       always() &&
       github.event_name == 'workflow_dispatch' &&
       needs.parse-trigger.result == 'success'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     steps:
       - name: Merge all benchmark result artifacts
         continue-on-error: true
