@@ -2239,6 +2239,24 @@ class TestTopLevelSwitchTypeValidation(TestBase):
                 self.assertFalse(config.megamoe_shared_expert_fusion)
 
     @_clean_up
+    @patch("vllm_ascend.ascend_config.logger.warning_once")
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_fused_mc2_warns_for_dense_model(self, mock_fix, mock_warning):
+        vc = VllmConfig()
+        vc.model_config.is_moe = False
+        vc.additional_config = {"enable_fused_mc2": 1}
+
+        config = init_ascend_config(vc)
+
+        self.assertEqual(config.enable_fused_mc2, 1)
+        self.assertTrue(
+            any(
+                "only supported for MoE models" in str(call.args[0])
+                for call in mock_warning.call_args_list
+            )
+        )
+
+    @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_minimax_m3_rejects_fused_mc2_dispatch_ffn_combine(self, mock_fix):
         vc = VllmConfig()
