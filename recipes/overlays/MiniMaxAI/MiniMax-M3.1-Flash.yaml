@@ -670,10 +670,6 @@ presets:
 
   ascend_a3_w4a8_1m_pd:
     label: A3 W4A8 1M PD (1P1D, 3 nodes)
-    description: >-
-      Use the Runbook container command with --ulimit memlock=-1 on Prefill
-      and both Decode hosts. Add the same option before the image name if
-      using the generated docker run commands.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8]
@@ -681,37 +677,6 @@ presets:
       label: MiniMax-M3.1-Flash 5.5 (A3)
       href: https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2515
     runbook: |
-      **Create the containers on P, D1 and D2.** Decode prefetches weights
-      from CPU and needs pinned host memory. A low memlock limit can cause
-      `aclrtMallocHostWithCfg 207001` during startup.
-
-      To use the [tutorial containers in section 4.1](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L82-L103), replace both path
-      placeholders and run this block on each host.
-
-      ```bash
-      export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler"
-      export CONTAINER_NAME=minimax_m31_flash
-      export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
-      export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
-      mkdir -p "$WORK_DIR"
-
-      docker run -it --name "$CONTAINER_NAME" \
-          -e ASCEND_VISIBLE_DEVICES=0-15 \
-          --network host --shm-size=100g \
-          --ulimit memlock=-1 \
-          -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
-          -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
-          -v /usr/local/sbin:/usr/local/sbin:ro \
-          -v /etc/hccn.conf:/etc/hccn.conf:ro \
-          -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W4A8:ro \
-          -v "$WORK_DIR":/workspace \
-          -w /workspace "$IMAGE" bash
-      ```
-
-      Check that `ulimit -l` prints `unlimited` inside each container.
-      If you use the generated `docker run` commands instead, add
-      `--ulimit memlock=-1` before the image name on all three hosts.
-
       **Generated commands.** Both Decode hosts receive `kv_port=21000`.
       The HTTP ports match the tutorial. To assign the tutorial's per-rank KV
       bases, use [launch_online_dp.py and the A3 templates](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2565-L2578)
@@ -1653,15 +1618,6 @@ hardware_notes:
       label: Ascend deployment
       href: '#ascend-deployment'
 notes:
-  - title: Container setup for A3 and 950DT
-    when:
-      hardware: [ascend_910c, ascend_950dt_8x]
-    body: >-
-      The generated Docker commands use --privileged and manual device
-      mappings. For the tutorial's setup without --privileged, create
-      containers with Ascend Docker Runtime as shown in section 4.1 and
-      run the matching section 5 scripts inside them. For A3 1M, use the
-      Runbook container command with --ulimit memlock=-1 on all three hosts.
   - title: Ascend PD requires the qualified preset
     when:
       hardware: [ascend_910c, ascend_950dt_8x, ascend_910b]
@@ -1683,10 +1639,8 @@ guide_sections:
     the working directory at /workspace and run `npu-smi info` there.
     For PD, start one router after all serving endpoints are healthy.
 
-    **A3 and 950DT container setup.** The generated `docker run` commands use
-    `--privileged`, explicit device mappings and a ModelScope cache. Removing
-    `--privileged` alone does not reproduce the tutorial setup. Use the
-    complete section 4.1 command with the matching section 5 scripts.
+    **A3 and 950DT container setup.** Use the section 4.1 container command
+    for your hardware with the matching service scripts in section 5.
 
     | Host | `ASCEND_VISIBLE_DEVICES` | Read-only checkpoint mount |
     | --- | --- | --- |
@@ -1695,8 +1649,7 @@ guide_sections:
 
     Mount each 950DT host's own `/etc/hixlep` read-only, including for
     single-node serving. For MemCache, check the additional device and
-    configuration mounts below before creating containers. For A3 1M,
-    use the [Runbook command](#preset-ascend_a3_w4a8_1m_pd) on all three hosts.
+    configuration mounts below before creating containers.
 
     #### Atlas 800I A3
 
@@ -1797,11 +1750,9 @@ guide_sections:
     execution without DSpark, asynchronous scheduling or prefix caching.
     Use TP8 with two Prefill stages and four Decode ranks. Decode prefetches
     router and attention weights from CPU.
-    Use the `docker run` command in the [A3 1M Runbook](#preset-ascend_a3_w4a8_1m_pd)
-    on all three hosts. It sets `--ulimit memlock=-1` for pinned host memory.
 
-    Both Decode hosts serve 31260 and 31261. The Runbook covers the
-    per-rank KV bases, launch order and single-worker proxy.
+    Both Decode hosts serve 31260 and 31261. The [A3 1M Runbook](#preset-ascend_a3_w4a8_1m_pd)
+    covers the per-rank KV bases, launch order and single-worker proxy.
 
     Unset inherited proxy variables and clear VLLM_PP_LAYER_PARTITION on
     Decode. Add any required Mooncake libraries to LD_LIBRARY_PATH and
