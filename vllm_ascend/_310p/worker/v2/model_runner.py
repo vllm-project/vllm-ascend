@@ -916,7 +916,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         )
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
-            self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
         if vllm_version_is("0.35.0"):
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
         else:
@@ -969,6 +968,11 @@ class NPUModelRunner310V2(NPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         self.kv_block_zeroer = AscendKVBlockZeroer310V2(self.device, is_pin_memory_available())
+        self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(self.kv_cache_config)
+        # QSA index caches are single tensors. Only inspect separate K/V pages
+        # when the 310P speculative decoding path actually needs zeroing.
+        if not self.kv_block_zeroer.enabled:
+            return
         self.kv_block_zeroer.init_meta(
             attn_groups_iter=(group for groups in self.attn_groups for group in groups),
             kernel_block_sizes=self.kernel_block_sizes,
@@ -976,7 +980,6 @@ class NPUModelRunner310V2(NPUModelRunner):
             runner_only_attn_layers=getattr(self, "runner_only_attn_layers", set()),
             static_forward_context=self.compilation_config.static_forward_context,
         )
-        self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(self.kv_cache_config)
 
     def _allocate_kv_cache_tensors(
         self,

@@ -185,6 +185,17 @@ def test_kv_zeroing_uses_narrow_310p_gate(
 
     assert runner._needs_kv_cache_zeroing_310p(kv_cache_config) is expected
 
+    runner.device = torch.device("cpu")
+    runner.kv_cache_config = kv_cache_config
+    runner.kernel_block_sizes = [128]
+    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.attn_groups = []
+    with patch.object(model_runner_module.AscendKVBlockZeroer310V2, "init_meta") as init_meta:
+        runner._init_kv_zero_meta()
+    assert runner.kv_block_zeroer.enabled is expected
+    assert init_meta.call_count == int(expected)
+
 
 def test_update_requests_filters_unneeded_upstream_zeroing() -> None:
     runner = object.__new__(NPUModelRunner310V2)
