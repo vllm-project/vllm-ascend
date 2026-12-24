@@ -54,6 +54,7 @@ else:
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
     from vllm_ascend.ascend_config import AscendConfig
 
 
