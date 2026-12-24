@@ -241,6 +241,11 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     kernel_block_sizes=kernel_block_sizes,
                 )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
+            text = getattr(self.vllm_config.model_config, "hf_text_config", None)
+            if getattr(text, "model_type", None) == "glm_loop_text":
+                from vllm_ascend.models.glm54_spec_decode import check_draft_bindings, draft_group_layouts
+
+                check_draft_bindings(self, draft_group_layouts(self, kv_cache_config))
             # npu needs attn_backends to update full graph params in run_fullgraph.
             attn_backends: dict[str, type[AttentionBackend]] = {}
             active_layer_names = self.draft_attn_layer_names

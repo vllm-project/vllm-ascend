@@ -27,8 +27,27 @@ git apply /pr/examples/glm54_spec_decode/target.patch
 
 The model still uses its original target, indexers, loop windows, quantization and gates.
 DFlash2 requests coda boundaries 82, 88, 94, 100 and 106. The first is the committed second
-cycle output. The last is the residual before the final RMSNorm. The draft owns separate
-dense K/V pages or MLA latent and RoPE pages. Plain decoding and MTP retain the original forward path.
+cycle output. The last is the residual before the final RMSNorm. The draft owns
+its own logical block tables. Plain decoding and MTP retain the original forward path.
+
+### Draft cache placement
+
+The image patch groups compatible draft layers separately from target MLA,
+indexers and loop windows. Different manager policies or window sizes keep
+separate groups. The hybrid manager assigns disjoint live block IDs across
+groups. Layers in one group must use distinct physical slots.
+
+Dense BF16 drafts can reuse an unpacked BF16 MLA latent buffer. K and V
+share each kernel page with the original latent block stride. The target
+RoPE buffer stays separate. MLA DSpark can reuse both components only with
+matching latent and RoPE dimensions. Packed C8 targets, incompatible layouts
+and excess draft layers use private draft allocations.
+
+For five layers with three BF16 KV heads of size 64 and 128 tokens per block,
+private K/V storage adds 480 KiB per pool block per rank. Five compatible
+slots eliminate that increment. Draft requests still consume block IDs.
+This is layout accounting. Validate actual memory use and strided cache
+reads and writes on the intended NPU before deployment.
 
 The plugin uses the shared GLM Loop draft validator when installed. The
 image's pinned vLLM lacks that module, so a local validator supports the

@@ -143,13 +143,9 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
         super().set_attn(model_state, kv_cache_config, *args, **kwargs)
         if self.vllm_config.model_config.hf_text_config.model_type != "glm_loop_text":
             return
-        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-        from vllm_ascend.models.glm54_spec_decode import check_dflash2_runtime
+        from vllm_ascend.models.glm54_spec_decode import check_dflash2_runtime, draft_group_layouts
 
-        layouts = {
-            gid: get_group_layer_layouts(kv_cache_config.kv_cache_groups[gid]) for gid in self.draft_kv_cache_group_ids
-        }
-        check_dflash2_runtime(self, layouts)
+        check_dflash2_runtime(self, draft_group_layouts(self, kv_cache_config))
 
     def _store_hidden_states(
         self,

@@ -251,24 +251,148 @@ def validate_ascend_draft(vllm_config, layout):
         raise ValueError(f"Draft head layout ({draft.num_attention_heads} Q, {kv} KV) is incompatible with TP={tp}")
 
 
+def draft_group_layouts(runner, cache_config):
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+
+    layouts = {}
+    for gid in runner.draft_kv_cache_group_ids:
+        if not 0 <= gid < len(cache_config.kv_cache_groups):
+            raise ValueError("Invalid GLM-5.4 draft group ID")
+        group = cache_config.kv_cache_groups[gid]
+        layouts[gid] = get_group_layer_layouts(group)
+        if set(layouts[gid]) != set(group.layer_names):
+            raise ValueError("Missing GLM-5.4 draft layer layout")
+    return layouts
+
+
+def check_draft_bindings(runner, layouts):
+    """Validate the final MRV2 group ordering, including the implicit single-group map."""
+    names = runner.model.get_draft_kv_cache_layer_names()
+    groups = tuple(runner.draft_kv_cache_group_ids)
+    if not names or len(set(names)) != len(names) or len(set(groups)) != len(groups):
+        raise ValueError("Missing or duplicate draft KV owner")
+    if any(g < 0 for g in groups) or set(groups) != set(layouts):
+        raise ValueError("Invalid draft KV group IDs")
+    if runner._context_slot_mappings.ndim != 2 or runner._context_slot_mappings.shape[0] != len(groups):
+        raise ValueError("Missing draft KV slot mappings")
+    indices = runner._layer_group_idx
+    if indices is None and len(groups) == 1:
+        indices = [0] * len(names)
+    if indices is None or len(indices) != len(names) or set(indices) != set(range(len(groups))):
+        raise ValueError("Invalid layer to KV group mapping")
+    for i, gid in enumerate(groups):
+        members = {name for name, idx in zip(names, indices) if idx == i}
+        if set(layouts[gid]) != members:
+            raise ValueError(f"Unexpected draft KV members for group {gid}")
+        sizes = getattr(getattr(runner, "block_tables", None), "block_sizes", None)
+        if sizes is not None and (gid >= len(sizes) or any(p.block_size != sizes[gid] for p in layouts[gid].values())):
+            raise ValueError(f"Draft block table size mismatch for group {gid}")
+        check_c8_draft_cache(runner.vllm_config, layouts[gid], members)
+    return names, [layouts[groups[idx]][name] for name, idx in zip(names, indices)]
+
+
+def _split_mla_geometry(spec, source=(None, None)):
+    """Only unpacked BF16 latent/RoPE storage can back another BF16 group."""
+    import torch
+
+    # Loop windows inherit the physical owner's split and do not repeat these fields.
+    rank = getattr(spec, "kv_lora_rank", None) or source[0]
+    rope = getattr(spec, "qk_rope_head_dim", None) or source[1]
+    if (
+        not rank
+        or not rope
+        or spec.dtype != torch.bfloat16
+        or spec.head_size != rank + rope
+        or spec.num_kv_heads != 1
+        or spec.page_size_bytes != spec.block_size * spec.head_size * 2
+        or getattr(spec, "num_states", spec.block_size) != spec.block_size
+        or any(
+            getattr(spec, key, False)
+            for key in (
+                "uses_packed_sfa_main_cache",
+                "cache_sparse_sfa_c8",
+                "cache_sparse_sfa_turboquant",
+                "cache_sparse_sfa_hif8",
+                "store_on_host",
+                "dcp_sharded",
+            )
+        )
+    ):
+        return None
+    return rank, rope, spec.block_size
+
+
+def place_draft_slots(slots, layouts, draft_groups, dense):
+    """Match distinct draft owners within a group to disjoint pool slots.
+
+    GLM's hybrid allocator already shares physical IDs across groups. Only
+    different groups with disjoint live block IDs may use a common slot.
+    """
+    import torch
+
+    if not draft_groups:
+        return
+    candidates = {}
+    for key, owners in slots.items():
+        if key[0] != "mla":
+            continue
+        geometry = _split_mla_geometry(layouts[owners[0]])
+        if geometry and all(_split_mla_geometry(layouts[n], geometry) == geometry for n in owners):
+            candidates[key] = geometry
+
+    for group in draft_groups:
+        free = dict(candidates)
+        for name in sorted(group, key=lambda n: -layouts[n].page_size_bytes):
+            spec = layouts[name]
+            size = spec.page_size_bytes
+            if dense(spec):
+                if spec.head_size != spec.head_size_v or size != spec.real_page_size_bytes:
+                    raise ValueError("GLM-5.4 draft attention needs equal, unpadded K and V pages")
+                compatible = (
+                    spec.dtype == torch.bfloat16
+                    and not getattr(spec, "dcp_sharded", False)
+                    and getattr(spec, "num_states", spec.block_size) == spec.block_size
+                    and size == 4 * spec.block_size * spec.num_kv_heads * spec.head_size
+                )
+                fits = [
+                    key
+                    for key, (rank, _, block) in free.items()
+                    if compatible and block == spec.block_size and 2 * block * rank >= size
+                ]
+            else:
+                geometry = _split_mla_geometry(spec)
+                fits = [key for key, shape in free.items() if shape == geometry]
+            if fits:
+                key = min(fits, key=lambda k: free[k][0])
+                del free[key]
+            else:
+                key = ("draft", size, name, 0)
+            slots.setdefault(key, []).append(name)
+
+
+class SharedDraftKV:
+    """One dense draft view over a split MLA latent allocation (never the RoPE component)."""
+
+    def __init__(self, latent, num_blocks, spec):
+        if num_blocks <= 0 or latent.element_size() != 1 or not latent.is_contiguous():
+            raise ValueError("Invalid GLM-5.4 latent storage")
+        self.raw = latent
+        self.stride, remainder = divmod(latent.numel(), num_blocks)
+        if remainder or self.stride < spec.page_size_bytes or self.stride % spec.dtype.itemsize:
+            raise ValueError("Invalid GLM-5.4 draft block stride")
+
+
 def check_dflash2_runtime(runner, layouts):
     """Check the actual bindings after attention setup, before writing the first block."""
     import torch
 
     spec = runner.vllm_config.speculative_config
     draft = runner.model.config
-    names = runner.model.get_draft_kv_cache_layer_names()
-    if len(names) != draft.num_hidden_layers or len(set(names)) != len(names):
+    names, pages = check_draft_bindings(runner, layouts)
+    if len(names) != draft.num_hidden_layers:
         raise ValueError("GLM-5.4 DFlash2 requires one KV owner per draft layer")
-    groups = runner.draft_kv_cache_group_ids
-    if runner._context_slot_mappings.shape[0] != len(groups):
-        raise ValueError("Missing draft KV slot mappings")
-    indices = runner._layer_group_idx
-    if indices is None or len(indices) != len(names) or any(i < 0 or i >= len(groups) for i in indices):
-        raise ValueError("Invalid layer to KV group mapping")
     for i, name in enumerate(names):
-        group = groups[indices[i]]
-        page = layouts[group].get(name)
+        page = pages[i]
         layer = runner.model.model.layers[i].self_attn
         if page is None or page.num_kv_heads != layer.num_kv_heads or page.head_size != layer.head_dim:
             raise ValueError(f"GLM-5.4 draft KV layout mismatch for {name}")
@@ -295,7 +419,7 @@ def check_c8_draft_cache(config, specs, names):
     import torch
 
     for name in names:
-        if specs[name].dtype != torch.bfloat16:
+        if specs[name].dtype != torch.bfloat16 or getattr(specs[name], "uses_packed_sfa_main_cache", False):
             raise ValueError(f"GLM-5.4 C8 requires BF16 draft cache pages for {name}")
 
 
