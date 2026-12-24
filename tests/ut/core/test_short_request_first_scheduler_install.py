@@ -108,6 +108,47 @@ def test_cached_long_request_ages_across_fcfs_reorders():
             assert queue.pop_request() is (short if step < 4 else long)
 
 
+@pytest.mark.parametrize(
+    "now, short_waiting, expected",
+    [
+        (0.120, True, "cold"),
+        (0.210, True, "cold"),
+        (0.120, False, "warm"),
+    ],
+)
+def test_oldest_long_request_promoted_after_cache_reorder(now, short_waiting, expected):
+    scheduler = make_scheduler()
+    scheduler.cache_aware_window = 3
+    scheduler.cache_aware_threshold = 0.5
+    cold = make_request("cold", 1281)
+    warm = make_request("warm", 1281)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        usage=0.75, get_num_cached_tokens=lambda req: 640 if req is warm else 0
+    )
+
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue = install_short_request_first_waiting_queue(scheduler, threshold=640, long_max_wait_ms=100)
+        queue.add_request(cold)
+        clock.monotonic.return_value = 0.090
+        queue.add_request(warm)
+        short = make_request("short", 639)
+        queue.add_request(short)
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        assert queue.pop_request() is short
+        assert list(queue) == [warm, cold]
+
+        clock.monotonic.return_value = now
+        if short_waiting:
+            queue.add_request(make_request("next-short", 639))
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        selected = queue.peek_request()
+        assert selected.request_id == expected
+        assert list(queue)[-2:] == [warm, cold]
+        assert queue.pop_request() is selected
+        assert list(queue)[-1] is (warm if selected is cold else cold)
+
+
 def test_install_is_idempotent():
     scheduler = make_scheduler()
     queue = install_short_request_first_waiting_queue(
