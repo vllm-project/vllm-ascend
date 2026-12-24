@@ -300,10 +300,24 @@ def two_bank_mla(
     return output
 
 
+def _scale_window_slots(slots: torch.Tensor, page: int, stride: int) -> torch.Tensor:
+    return torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
+
+
 class LoopAttentionImpl:
     """Slot-local execution with projections prepared by the first-cycle owner."""
 
     forward = AscendSFAImpl.forward
+
+    # Bind ordinary preprocessing to this slot so Window writes cannot
+    # dispatch into the source's HiSparse Main-cache hooks.
+    preprocess_kv_reuse = AscendSFAImpl.preprocess_kv_reuse
+    exec_kv = AscendSFAImpl.exec_kv
+    _exec_kv_local = AscendSFAImpl._exec_kv_local
+    _finish_native_qkv = AscendSFAImpl._finish_native_qkv
+    _store_packed_kv_cache = AscendSFAImpl._store_packed_kv_cache
+    _sfa_preprocess_prolog_v3 = AscendSFAImpl._sfa_preprocess_prolog_v3
+    _sync_pcp_kv_cache = AscendSFAImpl._sync_pcp_kv_cache
 
     def __init__(self, cache):
         self._cache_ref = weakref.ref(cache)
@@ -375,6 +389,11 @@ class LoopKVCache(AscendMLAAttention):
         self.impl = LoopAttentionImpl(self)
         self.window = window
         self.window_sinks: torch.Tensor | None = None
+        self.hisparse_block_stride = 1
+        self.saved_physical_indices = None
+        self.use_hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        if self.use_hisparse:
+            source.impl.on_hisparse_decode_selected = self.save_physical_topk
         context = vllm_config.compilation_config.static_forward_context
         if prefix in context:
             raise ValueError(f"Duplicate loop cache: {prefix}")
@@ -391,7 +410,7 @@ class LoopKVCache(AscendMLAAttention):
 
     def get_attn_backend(self):
         source = self._source_ref()
-        if isinstance(source.impl, AscendSFADCPImpl):
+        if self.use_hisparse or isinstance(source.impl, AscendSFADCPImpl):
             return Glm54WindowSFABackend
         return source.get_attn_backend()
 
@@ -407,7 +426,8 @@ class LoopKVCache(AscendMLAAttention):
             dtype=source.dtype,
             cache_dtype_str=source.cache_dtype_str,
             sliding_window=self.window,
-            uses_packed_sfa_main_cache=getattr(source, "uses_packed_sfa_main_cache", False),
+            uses_packed_sfa_main_cache=self.use_hisparse or getattr(source, "uses_packed_sfa_main_cache", False),
+            block_stride_alignment=source.block_size * source.head_size if self.use_hisparse else None,
             dcp_sharded=False,
             source_layer_index=extract_layer_index(layer.layer_name),
         )
@@ -423,6 +443,41 @@ class LoopKVCache(AscendMLAAttention):
     def process_weights_after_loading(self, act_dtype=None):
         # The physical layer owns projection weights and their postprocessing.
         pass
+
+    def save_physical_topk(self, indices: torch.Tensor, mapped: bool) -> None:
+        self.saved_physical_indices = (indices.clone(), mapped)
+
+    def _hisparse_main(self, impl, q, rope, indices, metadata, positions):
+        # Reuse the first pass's resolution. Resolving twice would advance
+        # HiSparse residency twice and could evict the selected rows.
+        decode = min(metadata.num_decode_tokens, len(q))
+        parts = []
+        selection, self.saved_physical_indices = self.saved_physical_indices, None
+        if decode:
+            if selection is None or selection[0].shape[0] != decode:
+                raise RuntimeError("GLM-5.4 missing first-pass HiSparse selection")
+            physical, mapped = selection
+            cache = impl.index_group.physical_kv_cache(impl.index_group_index)
+            parts.append(
+                impl._c8_physical_attention(
+                    q[:decode], rope[:decode], cache, physical, indices_are_mapped=mapped, return_lse=True
+                )
+            )
+        if metadata.num_prefills:
+            selected = indices[decode:].flatten(1)
+            selected = selected.masked_fill(selected > positions[decode:, None], -1)
+            if metadata.prefill_valid_token_mask is not None:
+                selected = torch.where(metadata.prefill_valid_token_mask[decode : len(q)], selected, -1)
+            cache, table, requests = impl._stage_prefill_rows(metadata)
+            physical = impl._map_prefill_rows(selected, metadata, table, requests)
+            parts.append(impl._c8_physical_attention(q[decode:], rope[decode:], cache, physical, return_lse=True))
+        outputs = [out for out, _, _ in parts]
+        lses = [sfa_softmax_lse(maximum, mass) for _, maximum, mass in parts]
+        if not outputs:
+            return torch.zeros_like(q), q.new_full((*q.shape[:-1], 1), -torch.inf, dtype=torch.float32)
+        if len(outputs) == 1:
+            return outputs[0], lses[0]
+        return torch.cat(outputs), torch.cat(lses)
 
     def _attend_cp(self, impl, q_latent, q_rope, main_cache, metadata, window_metadata):
         # PCP rows can be discontiguous within a request. Use their absolute
@@ -450,7 +505,9 @@ class LoopKVCache(AscendMLAAttention):
             )
             return output, sfa_softmax_lse(maximum, mass)
 
-        if isinstance(impl, AscendSFADCPImpl):
+        if getattr(self, "use_hisparse", False):
+            main, main_lse = self._hisparse_main(impl, q_latent, q_rope, indices, metadata, positions)
+        elif isinstance(impl, AscendSFADCPImpl):
             # DCP owns index remapping and combines the main bank across
             # ranks. The replicated window must enter the softmax only once.
             main, main_lse = impl._execute_sparse_flash_attention_process(
@@ -497,7 +554,8 @@ class LoopKVCache(AscendMLAAttention):
     def attend(self, hidden_states, main_cache, metadata, output):
         wait_for_kv_layer_from_connector(self.layer_name)
         result = self._attend(hidden_states, main_cache, metadata, output)
-        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        window_caches = [self.kv_cache] if isinstance(self.kv_cache, torch.Tensor) else list(self.kv_cache)
+        maybe_save_kv_layer_to_connector(self.layer_name, window_caches)
         return result
 
     def _attend(self, hidden_states, main_cache, metadata, output):
@@ -514,7 +572,19 @@ class LoopKVCache(AscendMLAAttention):
         )
         cos, sin = metadata.cos[:input_tokens], metadata.sin[:input_tokens]
         local_cache = self.kv_cache
-        q_latent, q_rope = impl.preprocess_kv_reuse(
+        prolog = impl
+        hisparse = getattr(self, "use_hisparse", False)
+        if hisparse:
+            prolog = self.impl
+            if self.hisparse_block_stride != 1:
+                local_metadata = copy(local_metadata)
+                local_metadata.block_table = local_metadata.block_table * self.hisparse_block_stride
+                slots = _scale_window_slots(slots, local_cache[0].shape[1], self.hisparse_block_stride)
+            if graph:
+                slots = slots.masked_fill(
+                    torch.arange(input_tokens, device=slots.device) >= metadata.query_start_loc[-1:], -1
+                )
+        q_latent, q_rope = prolog.preprocess_kv_reuse(
             hidden_states[:input_tokens],
             cos,
             sin,
@@ -540,7 +610,7 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if isinstance(impl, AscendSFADCPImpl) or metadata.pcp_partitioned or graph:
+        if isinstance(impl, AscendSFADCPImpl) or metadata.pcp_partitioned or graph or hisparse:
             latent_output = self._attend_cp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
             if graph:
                 latent_output.masked_fill_(local_metadata.positions[:num_tokens, None, None] < 0, 0)

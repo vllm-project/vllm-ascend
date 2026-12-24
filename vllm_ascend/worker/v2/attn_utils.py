@@ -939,7 +939,10 @@ def _allocate_kv_cache(
     """
     vllm_config = get_current_vllm_config()
     # init kv cache tensors
-    if is_glm54_model(vllm_config):
+    if (
+        is_glm54_model(vllm_config)
+        and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is None
+    ):
         return allocate_glm54_cache(
             vllm_config,
             kv_cache_config,

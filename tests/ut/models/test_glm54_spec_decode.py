@@ -464,6 +464,11 @@ def test_dflash2_block_cache_bindings():
     )
     pages = {3: {name: SimpleNamespace(num_kv_heads=3, head_size=64) for name in names}}
     check_dflash2_runtime(runner, pages)
+    runner.context_kv_only = True
+    runner.draft_logits = None
+    check_dflash2_runtime(runner, pages)
+    runner.context_kv_only = False
+    runner.draft_logits = cache
     cache.row_mapping = torch.tensor([1, 0])
     with pytest.raises(ValueError, match="replicated"):
         check_dflash2_runtime(runner, pages)

@@ -106,8 +106,11 @@ class Glm54Model(DeepseekV2Model, interfaces.EagleModelMixin):
         slot_config = copy(self.config)
         slot_config.indexer_types = ["full" if kind == "F" else "shared" for kind in pattern]
 
+        hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        index_group_builder = None
+
         def build_slot(prefix):
-            nonlocal current_buffer
+            nonlocal current_buffer, index_group_builder
             slot = extract_layer_index(prefix)
             physical = layout.physical_layer(slot)
             if layout.first_loop_end <= slot < layout.coda_start:
@@ -116,12 +119,21 @@ class Glm54Model(DeepseekV2Model, interfaces.EagleModelMixin):
                 current_buffer = buffers[layout.first_loop_end - 1]
             if pattern[slot] == "F":
                 current_buffer = torch.empty_like(buffer) if slot in retained else buffer
+                if hisparse:
+                    from vllm.v1.attention.backends.mla.index_group import (
+                        SparseMLAIndexGroupBuilder,
+                        get_sparse_mla_index_group_max_rows,
+                    )
+
+                    index_group_builder = SparseMLAIndexGroupBuilder(
+                        current_buffer, get_sparse_mla_index_group_max_rows(vllm_config)
+                    )
             layer = DeepseekV2DecoderLayer(
                 vllm_config=vllm_config,
                 config=slot_config,
                 prefix=prefix,
                 topk_indices_buffer=current_buffer,
-                index_group_builder=None,
+                index_group_builder=index_group_builder,
             )
             if slot in retained:
                 layer.self_attn.mla_attn.mla_attn.impl.use_index_cache = True

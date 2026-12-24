@@ -1563,7 +1563,13 @@ class NPUWorker(GPUWorker):
             speculative is not None
             and speculative.method == "dflash"
             and speculator is not None
-            and get_layerwise_gva_config(self.vllm_config.kv_transfer_config) is not None
+            and (
+                get_layerwise_gva_config(self.vllm_config.kv_transfer_config) is not None
+                or (
+                    is_glm54_model(self.vllm_config)
+                    and get_layerwise_ascend_store_config(self.vllm_config.kv_transfer_config) is not None
+                )
+            )
         ):
             kv_cache_config.dflash_draft_layer_names = tuple(sorted(speculator.draft_attn_layer_names))
         # Plan from this rank's native descriptors before connectors bind to the cache.

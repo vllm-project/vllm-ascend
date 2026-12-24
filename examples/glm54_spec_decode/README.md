@@ -5,6 +5,40 @@ at `3fd0b273`. With this checkout installed, run the offline examples directly
 from the repository root, replacing `/pr` with the checkout path. Use colocated inference with PP=1 or PP=4. PCP and DCP default to 1. The decoder captures committed residuals
 inside the loop pass context. The public target accepts DFlash2 and DSpark.
 
+### Experimental layerwise PD (native checkout only)
+
+Use the [section 5.2 deployment layouts](https://docs.vllm.ai/projects/ascend/zh-cn/latest/tutorials/models/GLM5.4.html#52-pd)
+with PP1 and DCP1. Keep the documented DP, EP and TP settings, packed target
+KV, PCP8/16 on Prefill and PCP1 on Decode. Keep the existing MultiConnector
+order and use layerwise MooncakeConnectorV2 with MemFabric. Prefill pairs it
+with AscendStore, Decode puts HiSparse first. Do not enable PP4 here.
+
+Replace the MTP configuration on **both** roles with the same draft checkpoint
+and method. For DFlash2, a Prefill example is
+
+```json
+{"method":"dflash","model":"/models/GLM-5.4-DFlash2","num_speculative_tokens":7,"prefill_context_kv_only":true,"kv_cache_dtype":"auto","enforce_eager":true}
+```
+
+For Decode use `prefill_context_kv_only=false` and `enforce_eager=false` with
+`FULL_DECODE_ONLY`. For DSpark use `method=dspark`, a compatible DSpark
+checkpoint and its proposal count. Keep draft KV in BF16. Use separate Store
+namespaces when changing draft checkpoints so a prefix hit cannot reuse
+incompatible draft pages.
+
+The native speculator projects the restored Prefill features into draft KV.
+Mooncake transfers the resulting pages, not raw hidden states. The runner
+defers finalization until the draft has written its context. The window
+uses its own device pages while Decode reads the first pass's HiSparse Hot
+selection again. Overlapped C8 refill is disabled for GLM Loop.
+
+The image core at `65ada0c4` has the context-only and deferred-finalization
+interfaces. Its bundled GLM-5.4 plugin restricts speculation to MTP. The
+legacy image patch below remains for local eager runs. Multi-node PD needs
+hardware validation, including cold and warm prefixes, cancellation, short
+final chunks, TP1 to TP4 redistribution and graph replay. Compare greedy
+tokens against a colocated run before measuring throughput or acceptance.
+
 ### Experimental ACL Graph decode (native checkout only)
 
 With Model Runner V2, add `--acl-graph` to the offline example for either

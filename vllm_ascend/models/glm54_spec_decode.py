@@ -204,7 +204,7 @@ def validate_context_parallel(vllm_config, *, allow_acl_graph=False):
         raise ValueError("GLM-5.4 requires draft_decode_context_parallel_size=1 for this draft layout")
 
 
-def validate_ascend_draft(vllm_config, layout, *, allow_acl_graph=False):
+def validate_ascend_draft(vllm_config, layout, *, allow_acl_graph=False, native_pd=False):
     spec = vllm_config.speculative_config
     if spec is None or getattr(spec, "method", None) == "mtp":
         return
@@ -243,7 +243,7 @@ def validate_ascend_draft(vllm_config, layout, *, allow_acl_graph=False):
         raise ValueError("GLM-5.4 draft decoding requires PP=1 or PP=4")
     _validate_execution(vllm_config, allow_acl_graph)
     validate_context_parallel(vllm_config, allow_acl_graph=allow_acl_graph)
-    if (
+    if not native_pd and (
         vllm_config.kv_transfer_config is not None
         or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
     ):
@@ -437,7 +437,8 @@ def check_dflash2_runtime(runner, layouts):
         layer = runner.model.model.layers[i].self_attn
         if page is None or page.num_kv_heads != layer.num_kv_heads or page.head_size != layer.head_dim:
             raise ValueError(f"GLM-5.4 draft KV layout mismatch for {name}")
-    if spec.draft_sample_method != "probabilistic":
+    # Context-only Prefill stores draft KV without allocating sampling logits.
+    if getattr(runner, "context_kv_only", False) or spec.draft_sample_method != "probabilistic":
         return
     cache = runner.draft_logits
     if cache is None or getattr(cache, "row_mapping", None) is not None:

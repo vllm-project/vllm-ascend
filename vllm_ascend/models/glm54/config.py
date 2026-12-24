@@ -198,11 +198,14 @@ def validate_glm54_config(vllm_config):
 
         if getattr(vllm_config.speculative_config, "method", None) not in ("dflash", "dspark"):
             raise ValueError("GLM-5.4 supports DFlash2 and DSpark speculative decoding")
-        validate_ascend_draft(vllm_config, Glm54Layout.from_config(config), allow_acl_graph=True)
-    if vllm_config.kv_transfer_config is not None:
-        raise ValueError("GLM-5.4 text generation requires colocated KV cache")
-    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-        raise ValueError("GLM-5.4 text generation does not support HiSparse")
+        validate_ascend_draft(vllm_config, Glm54Layout.from_config(config), allow_acl_graph=True, native_pd=True)
+    if (
+        vllm_config.kv_transfer_config is not None
+        or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+    ):
+        from vllm_ascend.models.glm54.pd import validate_pd
+
+        validate_pd(vllm_config)
     if vllm_config.speculative_config is None:
         from vllm_ascend.models.glm54_spec_decode import validate_context_parallel
 

@@ -151,10 +151,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+        from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+
+        self.glm54_window_groups = frozenset(
+            i
+            for i, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ()))
+            if any(isinstance(spec, Glm54WindowCacheSpec) for spec in get_group_layer_layouts(group).values())
+        )
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
             frozenset(getattr(kv_cache_config, "dflash_draft_layer_names", ()))
-            if self.use_layerwise_transfer
+            if self.use_layerwise_transfer or self.glm54_window_groups
             else frozenset()
         )
         self._dflash_save_pending = False
@@ -1662,6 +1670,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if store_masks is None:
             store_masks = [self._compute_reachable_store_masks(request) for request in requests]
         for request, masks in zip(requests, store_masks, strict=True):
+            if request.can_save and getattr(self, "glm54_window_groups", None):
+                # Keep Store's continuation/checkpoint policy but never publish
+                # a window page already released by the sliding-window manager.
+                live = list(masks) if masks is not None else [None] * self.num_kv_cache_groups
+                for group in self.glm54_window_groups:
+                    selected = live[group]
+                    live[group] = [
+                        block > 0 and (selected is None or i >= len(selected) or selected[i])
+                        for i, block in enumerate(request.block_ids_by_group[group])
+                    ]
+                masks = tuple(live)
             request.transfer.store_masks = masks
         if prefetch_first_layer:
             assert isinstance(self._data_plane, BlockKeyDataPlane)

@@ -255,7 +255,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
             speculative = getattr(vllm_config, "speculative_config", None)
-            if speculative is not None and speculative.method == "dspark":
+            if speculative is not None and (
+                speculative.method == "dspark"
+                or (
+                    speculative.method == "dflash" and is_glm54_model(vllm_config) and _is_hisparse_enabled(vllm_config)
+                )
+            ):
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
@@ -264,6 +269,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def _get_native_groups(self, vllm_config, configs):
         if _is_hisparse_enabled(vllm_config):
+            if is_glm54_model(vllm_config):
+                from vllm_ascend.models.glm54_spec_decode import check_c8_draft_cache
+
+                check_c8_draft_cache(
+                    vllm_config,
+                    {name: layer.spec for name, layer in configs.items()},
+                    [name for name, layer in configs.items() if layer.is_draft],
+                )
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
                 hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
@@ -473,7 +486,7 @@ def _annotate_dspark_groups(groups, layer_configs):
     return [
         _DSparkKVCacheGroup(
             **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
-            draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
+            draft_prefix_only=all(name in layer_configs and layer_configs[name].is_draft for name in group.layer_names),
             resident_context=i in resident_groups,
         )
         for i, group in enumerate(groups)
