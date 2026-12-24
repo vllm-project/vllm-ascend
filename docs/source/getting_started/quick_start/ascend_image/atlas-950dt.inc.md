@@ -22,7 +22,7 @@
         docker pull "$IMAGE"
         ```
 
-    #### Start the container {: #quick-start-atlas-950dt-container }
+    #### Start the Container {: #quick-start-atlas-950dt-container }
 
     === "Ubuntu"
 

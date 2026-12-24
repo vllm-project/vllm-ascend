@@ -15,13 +15,15 @@ import torch
 
 @pytest.fixture
 def selector_runtime(monkeypatch):
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/platform.py"
+    root = Path(__file__).resolve().parents[3]
+    source = root / "vllm_ascend/attention/backend_selector.py"
     tree = ast.parse(source.read_text())
     names = {"_is_supported_flash_attn_draft", "_validate_flash_attn_backend", "_validate_minimax_dspark_flash_attn"}
     nodes: list[ast.stmt] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    model_tree = ast.parse((root / "vllm_ascend/models/config.py").read_text())
     nodes.extend(
         node
-        for node in tree.body
+        for node in model_tree.body
         if isinstance(node, ast.Assign)
         and any(getattr(t, "id", "") == "_MINIMAX_M3_ARCHITECTURES" for t in node.targets)
     )
@@ -48,6 +50,9 @@ def selector_runtime(monkeypatch):
     runtime.select = namespace["_validate_flash_attn_backend"]
     runtime.backends = backends
     runtime.config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForConditionalGeneration"])
+        ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
         ),
@@ -80,8 +85,19 @@ def selector_runtime(monkeypatch):
 
 @pytest.mark.parametrize("architecture", ["MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_flash_draft_selection(selector_runtime, architecture, dtype):
+@pytest.mark.parametrize("model_type", ["minimax_m3_text", "minimax_m3_vl_text"])
+def test_flash_draft_selection(selector_runtime, architecture, dtype, model_type):
     r = selector_runtime
     r.config.speculative_config.draft_model_config.architectures = [architecture]
+    r.config.speculative_config.target_model_config.hf_text_config.model_type = model_type
     r.selector.dtype = dtype
     assert r.select((False, False, False), r.selector)
+
+
+def test_flash_draft_selection_preserves_physical_pcp_when_selector_clears_use_pcp(selector_runtime):
+    r = selector_runtime
+    r.config.parallel_config.prefill_context_parallel_size = 4
+    r.selector.use_pcp = False
+    assert r.select((False, False, False), r.selector)
+    r.selector.use_pcp = True
+    assert not r.select((False, False, False), r.selector)

@@ -30,7 +30,7 @@ from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -56,6 +56,7 @@ from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_acr
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
+_MIN_MXFP4_ROUTING_ELEMENTS = 4 * 1024 * 1024
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
@@ -109,7 +110,7 @@ class MoETokenDispatcher(ABC, Generic[TMoECombineMetadata]):
 
 
 class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
-    def __init__(self, **kwargs):
+    def __init__(self, *, fused_mc2: bool = False, **kwargs):
         super().__init__(**kwargs)
         device_group = get_mc2_group().device_group
         # TODO: Try local_rank = ep_group.rank_in_group
@@ -131,7 +132,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         vllm_config = get_current_vllm_config()
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         tp_size = vllm_config.parallel_config.tensor_parallel_size
-        mc2_tokens_capacity = get_mc2_tokens_capacity()
+        mc2_tokens_capacity = get_mc2_tokens_capacity() if fused_mc2 else get_standard_mc2_capacity(tp_size)
         num_tokens_per_tp_rank = mc2_tokens_capacity // tp_size
         # Surface the per-rank capacity for CANN MegaMoe's get_symm_buffer
         # sizing (used by FusedMC2CommImpl._get_cann_symm_buffer). Without
@@ -382,10 +383,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         quant_type = token_dispatch_input.quant.quant_type
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
-        # Without prepare-stage scales, MXFP4 stays unquantized in dispatch and
-        # is quantized again inside the MLP path.
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
-        with_quant = with_quant and not unquantized_mxfp4_dispatch
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
             validate_quant_moe_lora_activation_input(
                 quant_type=quant_type,
@@ -426,7 +424,14 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         # dispatch_with_quant is on but got a None dynamic_scale.
         if with_quant and dynamic_scale is None:
             if quant_type == QuantType.W4A4MXFP:
-                quant_mode = 9
+                # Packed FP4 makes GMM2 return BF16. Mode 9 only supports MAX_EXPONENT.
+                with_quant = (
+                    expert_map is None
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.numel() * self.top_k >= _MIN_MXFP4_ROUTING_ELEMENTS
+                    and get_dynamic_mx_quant_scale_alg() == DynamicMXQuantScaleAlg.MAX_EXPONENT
+                )
+                quant_mode = 9 if with_quant else -1
             else:
                 quant_mode = 3 if is_mxfp else 1
         else:

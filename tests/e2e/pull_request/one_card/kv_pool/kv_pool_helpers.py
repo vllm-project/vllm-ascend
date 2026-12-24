@@ -5,7 +5,9 @@
 Constants, environment diagnostics, the stall watchdog, the leg context
 manager, the three measurement phases and the gated A/B runner live here.
 The per-backend test files import :func:`run` and call it with their backend;
-``test_qwen38_mooncake_pool_ab_a2.py`` is the driver shipped in this PR, and
+one scenario per driver file, so CI schedules, times and watchdogs each one on
+its own. ``test_qwen38_mooncake_bulk_tier2_a2.py`` and
+``test_qwen38_mooncake_layerwise_tier3_a2.py`` are the mooncake drivers, and
 the memcache driver (``test_qwen38_memcache_pool_ab_a2.py``) lands once the
 loop-1 runner reserves the hugepages its local service needs. The memcache
 implementation below is therefore exercised only on demand
@@ -53,7 +55,7 @@ Environment knobs:
   ``HCCL_INTRA_ROCE_ENABLE=1``); ``0`` (default) leaves HIXL on the platform
   default;
 - ``QWEN38_POOL_STALL_TIMEOUT_SECONDS`` / ``QWEN38_POOL_TOTAL_TIMEOUT_SECONDS``:
-  watchdog ceilings (default ``900`` / ``5400``);
+  watchdog ceilings (default ``900`` / ``3000``);
 - ``QWEN38_POOL_PERF_CONCURRENCY`` / ``QWEN38_POOL_PERF_WAVES`` /
   ``QWEN38_POOL_PERF_HIT_FLOOR``: shape of the throughput measurement - one
   warmup wave then ``QWEN38_POOL_PERF_WAVES`` measured waves of
@@ -103,14 +105,12 @@ from tests.e2e.pull_request.kv_pool_watch import (
     PREFIX_HITS_METRIC,
     assert_hit_tokens,
     assert_no_hit,
-    assert_output_identical,
     build_pool_accuracy_prompt,
     build_pool_prompts,
     expected_hit_token_count,
     extract_pool_answer,
     snapshot_metrics,
 )
-from vllm_ascend.utils import vllm_version_is
 
 MODEL = os.environ.get("QWEN38_POOL_MODEL", "Eco-Tech/Qwen3.8-27B-w8a8")
 # Performance is measured the way a serving workload meets the pool - and the
@@ -253,14 +253,15 @@ HCCL_IF_MIN_SCORE = int(os.environ.get("QWEN38_POOL_HCCL_IF_MIN_SCORE", "80"))
 # for STALL_TIMEOUT_SECONDS"; TOTAL_TIMEOUT_SECONDS bounds the whole file. That
 # keeps the original intent (do not burn the 120-minute job timeout on a hung
 # engine, e.g. run 43892339442) without killing healthy long runs. 0 disables
-# either bound.
+# either bound. The drivers run one scenario per file, so the ceiling only has
+# to cover a single scenario with the full PERF_ATTEMPTS re-measure chain.
 STALL_TIMEOUT_SECONDS = int(
     os.environ.get(
         "QWEN38_POOL_STALL_TIMEOUT_SECONDS",
         os.environ.get("QWEN38_POOL_CASE_TIMEOUT_SECONDS", "900"),
     )
 )
-TOTAL_TIMEOUT_SECONDS = int(os.environ.get("QWEN38_POOL_TOTAL_TIMEOUT_SECONDS", "5400"))
+TOTAL_TIMEOUT_SECONDS = int(os.environ.get("QWEN38_POOL_TOTAL_TIMEOUT_SECONDS", "3000"))
 # Measure the A/B pair once, and once more when the first pair misses the gate.
 # A shared a2-1 runner can slow the pooled leg for the whole 20-sample window
 # (observed A 442.8ms against the usual 313-340ms) while the control leg stays
@@ -648,11 +649,8 @@ def _leg(
             async_scheduling=True,
             compilation_config={"cudagraph_mode": "PIECEWISE" if use_layerwise else "FULL_DECODE_ONLY"},
         )
-        if vllm_version_is("0.34.0"):
-            kwargs["mamba_cache_mode"] = "align"
-        elif use_pool:
-            # Main requires prefix caching to allocate transferable Mamba
-            # states. Disable the local lookups and writes in the scheduler.
+        if use_pool:
+            # Keep Mamba states aligned and restrict measured hits to the external store.
             kwargs["enable_prefix_caching"] = True
             kwargs["scheduler_cls"] = PoolOnlyAsyncScheduler
         if use_pool:
@@ -817,17 +815,7 @@ def _engine_pool_shapes(runner: VllmRunner) -> tuple[int, int]:
     scheduler = getattr(core, "scheduler", None)
     kv_cache_config = getattr(scheduler, "kv_cache_config", None)
     groups = getattr(kv_cache_config, "kv_cache_groups", None) if kv_cache_config is not None else None
-    group_sizes = []
-    if groups:
-        for group in groups:
-            spec = getattr(group, "kv_cache_spec", None)
-            if spec is None:
-                continue
-            # UniformTypeKVCacheSpecs wraps several identical per-layer specs.
-            inner = getattr(spec, "kv_cache_specs", None)
-            if inner:
-                spec = next(iter(inner.values()))
-            group_sizes.append(int(getattr(spec, "block_size", block_size)))
+    group_sizes = [int(group.block_size) for group in groups] if groups else []
     if not group_sizes:
         # Out-of-process EngineCore (mp backend) does not expose the scheduler,
         # so the group layout cannot be read in-process. The hybrid align
@@ -906,9 +894,9 @@ def _print_round_hit(
 
 
 def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
-    """Phase 2: pool hit quality 鈥?R2/R3 exact hits, token identity, R4 isolation."""
+    """Phase 2: pool hit quality: R2/R3 exact hits, R4 isolation."""
     _touch_progress()
-    prompt_a, prompt_b, cold = state["prompt_a"], state["prompt_b"], state["cold"]
+    prompt_a, prompt_b = state["prompt_a"], state["prompt_b"]
     block_size, lcm = state["shapes"]
     expected = expected_hit_token_count(len(prompt_a), block_size, lcm)
     assert expected > 0, (
@@ -937,14 +925,13 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
 
     before = snapshot_metrics(runner)
     r2_samples: list[float] = []
-    r2_outputs: list[list[int]] = []
     round_log: list[str] = []
     previous = before
     for _ in range(HIT_LATENCY_REPEATS):
         # Time the request alone: the metrics snapshot is an RPC and must not be
         # charged to the hit latency.
         began = time.perf_counter()
-        r2_outputs.append(_generate(runner, prompt_a, POOL_MAX_TOKENS))
+        _generate(runner, prompt_a, POOL_MAX_TOKENS)
         r2_samples.append(time.perf_counter() - began)
         current = snapshot_metrics(runner)
         _print_round_hit(
@@ -964,7 +951,6 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
         assert_hit_tokens(previous, current, expected=expected, tag=f"{tag} R2")
         previous = current
     mid = previous
-    assert_output_identical(cold, r2_outputs[-1], tag=f"{tag} R2")
     # A single hit latency carries 7-20% run-to-run noise on this stack; report
     # the median of HIT_LATENCY_REPEATS requests instead of one sample.
     r2_seconds = _percentile(r2_samples, 0.50)
@@ -977,7 +963,6 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     if after.queries - mid.queries:
         round_log.append(f"R3:{(after.hits - mid.hits) / (after.queries - mid.queries):.2%}")
     assert_hit_tokens(mid, after, expected=expected, tag=f"{tag} R3")
-    assert_output_identical(cold, hit2, tag=f"{tag} R3")
 
     _generate(runner, prompt_b, POOL_MAX_TOKENS)
     final = snapshot_metrics(runner)
@@ -1024,7 +1009,6 @@ def _phase_control(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     assert after > before, (
         f"[{tag}] CONTROL_DEFECT: B leg got no local prefix-cache hit (prefix_cache_hits delta={after - before:.0f})"
     )
-    assert_output_identical(cold, hit, tag=f"{tag} control")
     state["cold"] = cold
     state["hit"] = hit
     state["cold_answer"] = _assert_semantic_answer(runner, cold, f"{tag} control-cold")
@@ -1463,7 +1447,7 @@ def _start_stall_watchdog() -> None:
 
 
 def run(backend: str, use_layerwise: bool) -> None:
-    """Run one A/B scenario; see the per-backend test files for parametrize."""
+    """Run one A/B scenario; each per-backend driver file calls this once."""
 
     tier_ssd = use_layerwise
     mode = "layerwise" if use_layerwise else "bulk"

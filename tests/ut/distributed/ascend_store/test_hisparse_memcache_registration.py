@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -12,6 +12,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayout,
     KVCacheTensor,
@@ -19,7 +20,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
@@ -239,6 +239,51 @@ def aligned_tensor(size: int) -> torch.Tensor:
     return backing[offset : offset + size]
 
 
+class _DirectStore:
+    direct_registration_alignment = SLAB_ALIGNMENT
+
+
+@pytest.mark.parametrize("direct,hisparse", [(True, True), (True, False), (False, True)])
+def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse):
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.m_store = _DirectStore() if direct else Mock()
+    worker.use_hybrid = True
+    worker._transfer_layout = SimpleNamespace(host_storage_base_ptrs=set()) if hisparse else None
+    slab = aligned_tensor(2 * SLAB_ALIGNMENT)
+    first, second = slab[13:30], slab[SLAB_ALIGNMENT + 29 : SLAB_ALIGNMENT + 63]
+    regions: dict[int, tuple[int, int]] = {}
+    for view in (first, second):
+        worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
+    if direct and hisparse:
+        start, end = slab.data_ptr(), slab.data_ptr() + slab.numel()
+    else:
+        start, end = first.data_ptr(), second.data_ptr() + second.numel()
+    assert regions == {slab.untyped_storage().data_ptr(): (start, end)}
+    if direct and hisparse:
+        tracked = MagicMock(spec=dict, wraps=regions)
+        worker._align_kv_ptrs(tracked)
+        tracked.__iter__.assert_not_called()
+    else:
+        worker._align_kv_ptrs(regions)
+        assert regions == {slab.untyped_storage().data_ptr(): (slab.data_ptr(), end)}
+
+
+@pytest.mark.parametrize("trim_start,trim_end", [(1, 0), (0, 1)])
+def test_direct_registration_rejects_padding_outside_storage(trim_start, trim_end):
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.m_store = _DirectStore()
+    worker._transfer_layout = object()
+    slab = aligned_tensor(SLAB_ALIGNMENT)
+    start = slab.storage_offset()
+    # set_ retains precisely the sliced owner, as in the Runner's device layout.
+    owner = slab.untyped_storage()[start + trim_start : start + SLAB_ALIGNMENT - trim_end]
+    view = torch.empty(0, dtype=torch.int8).set_(owner, 17, (32,), (1,))
+    regions: dict[int, tuple[int, int]] = {}
+    with pytest.raises(ValueError, match="owning cache storage"):
+        worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
+    assert regions == {}
+
+
 @pytest.fixture
 def memcache_backend() -> MemcacheBackend:
     backend = MemcacheBackend.__new__(MemcacheBackend)
@@ -294,14 +339,10 @@ def test_hisparse_groups_register_with_independent_host_blocks(
         speculative_config=None,
     )
     specs = {source_name: replace(source_spec, cache_role=SparseCacheRole.SPARSE), indexer_name: indexer_spec}
-    if vllm_version_is("0.34.0"):
-        groups = get_hisparse_kv_cache_groups(config, specs)
-        assert groups is not None
-    else:
-        groups = get_hisparse_kv_cache_groups(
-            config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-        )
-        assert groups is not None
+    groups = get_hisparse_kv_cache_groups(
+        config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    )
+    assert groups is not None
     resident_name = groups[2].layer_names[0]
     hot_name = groups[3].layer_names[0]
     indexer_stride = 17408 if indexer_c8 else 98304
@@ -426,15 +467,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     assert pool_key() != original_key
     worker.kv_cache_config.kv_cache_tensors[1].block_stride -= 512
     replacement = replace(indexer_spec, block_size=64)
-    if vllm_version_is("0.34.0"):
-        spec = groups[1].kv_cache_spec
-        groups[1].kv_cache_spec = (
-            replace(spec, block_size=64, kv_cache_specs={indexer_name: replacement})
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else replacement
-        )
-    else:
-        groups[1] = replace(groups[1], block_size=64, kv_cache_specs={indexer_name: replacement})
+    groups[1] = replace(groups[1], block_size=64, kv_cache_specs={indexer_name: replacement})
     assert pool_key() != original_key
 
 
@@ -481,13 +514,12 @@ def test_buffer_descriptor_rejects_invalid_geometry(overrides, message):
 
 def test_register_hisparse_views_requires_sized_host_pool():
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
-    if vllm_version_is("0.34.0"):
-        source = KVCacheGroupSpec(["source"], spec, host_resident=True, role=KVCacheGroupRole.HISPARSE_SOURCE)
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
     else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
 
-        source = KVCacheGroup.from_layers({"source": HiSparseSourceManager.layer_config(spec)}, host_resident=True)
+    source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.use_recoverssm = False
     worker.kv_cache_config = KVCacheConfig(1, [], [source])
@@ -507,7 +539,9 @@ def test_hisparse_late_view_failure_leaves_all_bindings_untouched(failure):
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
     )
     tensors = [KVCacheTensor(size, names[:2], 32768, size), KVCacheTensor(size, names[2:], 32768, size)]
-    config = KVCacheConfig(1, tensors, [KVCacheGroupSpec(names, spec)])
+    config = KVCacheConfig(
+        1, tensors, [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names})]
+    )
     slab = torch.zeros(padded_size, dtype=torch.int8)
     typed = slab[:size].view(torch.bfloat16).view(3, 1, 1, 128, 128)
     original = dict(zip(names, typed.unbind(), strict=True))
@@ -680,15 +714,9 @@ def test_hisparse_rejects_partial_chunk_saves():
         AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
 
 
-@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
-@pytest.mark.parametrize(
-    ("extra_config", "error"),
-    [
-        pytest.param({}, r"timed-out PUT.*backend=memcache.*host_tcp", id="default-mooncake"),
-        pytest.param({"backend": "yuanrong"}, "does not support mixed Host/Device bulk transfers", id="yuanrong"),
-    ],
-)
-def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, extra_config, error):
+@pytest.fixture
+def hisparse_pool(request):
+    extra_config = request.param
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(rank=1),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
@@ -703,8 +731,79 @@ def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, extra_
     with (
         patch(f"{module}.create_kv_pool_scheduler") as scheduler,
         patch(f"{module}.create_kv_pool_worker") as worker,
-        pytest.raises(ValueError, match=error),
     ):
+        yield config, cache, scheduler, worker
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("hisparse_pool", [{}, {"backend": "mooncake"}], indirect=True, ids=["default", "explicit"])
+@pytest.mark.parametrize(
+    "resources",
+    [
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub_ctp"}',
+        '{"comm_resource_config.protocol_desc":"ub_ctp"}',
+        '{"store":{"comm_resource_config.protocol_desc":"ub_ctp"}}',
+        '{"comm_resource_config.protocol_desc":"ub","store":{"comm_resource_config.protocol_desc":"ub_ctp"}}',
+        '{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}',
+        '{"store":{"comm_resource_config.protocol_desc":["ub_ctp:host","ub_ctp:device"]}}',
+    ],
+)
+def test_hisparse_accepts_mooncake_ub_ctp(role, hisparse_pool, resources, monkeypatch):
+    monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", resources)
+    config, cache, scheduler, worker = hisparse_pool
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
+        connector = AscendStoreConnector(config, role, cache)
+    log.warning.assert_not_called()
+    assert connector.backend_name == "mooncake"
+    if role == KVConnectorRole.SCHEDULER:
+        assert connector.connector_scheduler is scheduler.return_value
+        worker.assert_not_called()
+    else:
+        assert connector.connector_worker is worker.return_value
+        scheduler.assert_not_called()
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("hisparse_pool", [{}], indirect=True)
+@pytest.mark.parametrize(
+    "resources",
+    [
+        None,
+        "[]",
+        '{"store":null}',
+        '{"store":{"comm_resource_config.protocol_desc":["ub_ctp:device"]}}',
+        '{"comm_resource_config.link_priority":"PEER2PEER"}',
+        '{"comm_resource_config.protocol_desc":["ub_ctp:device"]}',
+        '{"comm_resource_config.protocol_desc":["ub_ctp:host"]}',
+        '{"comm_resource_config.protocol_desc":"ub_ctp","store":{"comm_resource_config.qos":4}}',
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub"}',
+    ],
+)
+def test_hisparse_warns_on_other_mooncake_transports(role, hisparse_pool, resources, monkeypatch):
+    if resources is None:
+        monkeypatch.delenv("ASCEND_GLOBAL_RESOURCE_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", resources)
+    config, cache, scheduler, worker = hisparse_pool
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
+        AscendStoreConnector(config, role, cache)
+    log.warning.assert_called_once()
+    assert "ub_ctp:host and ub_ctp:device" in log.warning.call_args.args[0]
+    (scheduler if role == KVConnectorRole.SCHEDULER else worker).assert_called_once()
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize(
+    ("hisparse_pool", "error"),
+    [
+        pytest.param({"backend": "mooncake_memfabric"}, "timed-out PUT", id="direct-memfabric"),
+        pytest.param({"backend": "yuanrong"}, "does not support mixed Host/Device bulk transfers", id="yuanrong"),
+    ],
+    indirect=["hisparse_pool"],
+)
+def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, hisparse_pool, error):
+    config, cache, scheduler, worker = hisparse_pool
+    with pytest.raises(ValueError, match=error):
         AscendStoreConnector(config, role, cache)
     scheduler.assert_not_called()
     worker.assert_not_called()
@@ -936,7 +1035,7 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
 def test_pcp_sharding_uses_cacheable_groups():
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.pcp_size, worker.tp_size = 2, 4
-    source_role = KVCacheGroupRole.HISPARSE_SOURCE if vllm_version_is("0.34.0") else KVCacheGroupRole.DEFAULT
+    source_role = KVCacheGroupRole.DEFAULT
     worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             SimpleNamespace(role=source_role, host_resident=True),

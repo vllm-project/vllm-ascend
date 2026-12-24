@@ -7,6 +7,9 @@
 # without merging to main.
 # Every A2/A3 multi-node case must set `config_base_path` to its internal_dp/config
 # or external_dp/config directory.
+# Runner labels in PR-derived entries are validated against the trusted
+# base-checkout .github/actionlint.yaml allowlist by resolve_nightly_tests.py;
+# dispatch-box (-0) and CPU/build-pool labels are rejected for PR entries.
 
 a2:
   single_node:
@@ -32,6 +35,8 @@ a2:
         os: linux-aarch64-a2b3-2
         config_file_path: Qwen3.8-27B-w8a8-A2.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
+        # nightly_recipe.py renders single-node, single-node PD and dual-node PD cases.
+        run-on-recipe: true
   multi_node:
     test_config:
   accuracy:
@@ -89,6 +94,10 @@ a3:
         config_file_path: MiniMax-M3_1-Flash-w4a8-PP-prefix-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
         size: 3
+      - name: Kimi-K3-MRV2-A3
+        config_file_path: Kimi-K3-MRV2-A3.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 4
   double_node:
     test_config:
       - name: Kimi-K3-W4A8-E256-A3-PD-Accu-First100
@@ -111,6 +120,8 @@ a3:
         config_file_path: DeepSeek-V4.1-Flash-w4a8-PD-MRV2.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
         size: 2
+        # Trigger Recipe validation with /nightly DeepSeek-V4.1-Flash-w4a8-PD-MRV2.
+        run-on-recipe: true
       - name: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2
         config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
@@ -130,12 +141,13 @@ a3:
 a3-560t:
   single_node:
     test_config:
-      - name: singlecard-ops-a3
-        os: linux-aarch64-a3-800i-8
-        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
       - name: mr-v2-mtp-logprobs-a3
         os: linux-aarch64-a3-800i-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
+      - name: Qwen3.8-Flash-Next-w4a8-A3
+        os: linux-aarch64-a3-800i-16
+        config_file_path: Qwen3.8-Flash-Next-w4a8-A3.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.8-27B-w8a8-A3
         os: linux-aarch64-a3-800i-2
         config_file_path: Qwen3.8-27B-w8a8-A3.yaml
@@ -152,9 +164,16 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-W8A8-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        # Render the published Recipe launch config. Trigger with:
+        # /nightly DeepSeek-V4-Flash-W8A8-A3
+        run-on-recipe: true
       - name: DeepSeek-V4-Flash-W8A8-A3-MRV2
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-W8A8-A3-MRV2.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+      - name: DeepSeek-V4-Flash-DSpark-BF16-A3
+        os: linux-aarch64-a3-800i-16
+        config_file_path: DeepSeek-V4-Flash-DSpark-BF16-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: MiniMax-M3-BF16-A3
         os: linux-aarch64-a3-800i-16
@@ -184,6 +203,10 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-w8a8-sleep-wakeup.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
+      - name: GLM-5.2-W4A8-DSpark-A3-V2
+        os: linux-aarch64-a3-800i-16
+        config_file_path: GLM-5.2-W4A8-DSpark-A3-V2.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
   multi_card:
     test_config:
       # pytest-driven tests
@@ -230,12 +253,14 @@ a3-560t:
         config_base_path: tests/SIT/cases/models/configs/Qwen
 
 a5:
-#  multi_node:
-#    test_config:
-#      - name: DeepSeek-V4.1-Flash-A5-PD
-#        config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
-#        config_base_path: tests/SIT/cases/models/configs/DeepSeek
-#        size: 2
+  multi_node:
+    test_config:
+      - name: DeepSeek-V4.1-Flash-A5-PD
+        config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 2
+        # /nightly DeepSeek-V4.1-Flash-A5-PD
+        run-on-recipe: true
 #      - name: GLM-5.3-Flash-W8A8-MXFP8-A5-PD
 #        config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PD.yaml
 #        config_base_path: tests/SIT/cases/models/configs/GLM
@@ -255,69 +280,84 @@ a5:
   single_node:
     test_config:
       - name: Kimi-K3-W4A8-E256-A5-GSM8K-First100
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
       - name: qwen3.6-27B-w8a8c8-A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: qwen3.6-27B-w8a8c8-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
+        # Render the published Recipe launch config. Trigger with:
+        # /nightly qwen3.6-27B-w8a8c8-A5
+        run-on-recipe: true
+      - name: Qwen4-35B-A3B-W4A8C8-A5-PD
+        os: linux-a5-8
+        config_file_path: Qwen4-35B-A3B-W4A8C8-A5-PD.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+        # Single-node 1P1D PD Recipe on one A5 host. Trigger with:
+        # /nightly Qwen4-35B-A3B-W4A8C8-A5-PD
+        run-on-recipe: true
       - name: qwen3.6-35B-W4A8-A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: qwen3.6-35B-W4A8-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
-      - name: singlecard-ops-a5
-        os: linux-aarch64-a5-8
-        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
+      - name: Qwen3.8-Flash-Next-w4a8-mxfp-A5
+        os: linux-a5-8
+        config_file_path: Qwen3.8-Flash-Next-w4a8-mxfp-A5.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: mr-v2-mtp-logprobs-a5
-        os: linux-aarch64-a5-2
+        os: linux-a5-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
       - name: glm-5.2-w4a4c8-dspark-gqa-a5-v2
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: GLM-5.2-W4A4C8-DSpark-GQA-A5-V2.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
       - name: glm-5.3-w4a4c8-mtp-a5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: GLM-5.3-W4A4C8-MTP-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
       # PCP8 baseline calibrated from three independent A5 restarts.
       - name: glm-5.3-flash-w8a8-mxfp8-a5-pcp8
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PCP8.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
       - name: Qwen3_6_27b_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: Qwen3_6_27b_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3_6_27B_W8A8_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: Qwen3_6_27B_W8A8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3_5_35B_A3B_FP8_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: Qwen3_5_35B_A3B_FP8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: DeepSeek_V4_Flash_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: DeepSeek_V4_Flash_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: DeepSeek_V41_Flash_FP8_A5_Mixed
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: DeepSeek_V41_Flash_FP8_A5_Mixed.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: Gemma4_26B_A4B_W4A4_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: Gemma4_26B_A4B_W4A4_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Gemma
       - name: Gemma4_31B_W4A4_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: Gemma4_31B_W4A4_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Gemma
       - name: DeepSeek_V4_Flash_K5_dspark_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: DeepSeek_V4_Flash_K5_dspark_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: Step3_7_Flash_W8A8_A5
-        os: linux-aarch64-a5-8
+        os: linux-a5-8
         config_file_path: Step3_7_Flash_W8A8_A5.yaml
+        config_base_path: tests/SIT/cases/models/configs/Step
+      - name: Step-5-Preview-w8a8-mxfp8-E176
+        os: linux-a5-8
+        config_file_path: Step-5-Preview-w8a8-mxfp8-E176.yaml
         config_base_path: tests/SIT/cases/models/configs/Step

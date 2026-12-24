@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
 variants:
   ascend_bf16:
+    hub: modelscope
     precision: bf16
     tp: 1
     label: BF16 · Ascend A2 graph
@@ -30,7 +31,6 @@ variants:
           - '--compilation-config'
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
         extra_env:
-          VLLM_USE_MODELSCOPE: 'True'
           TASK_QUEUE_ENABLE: '0'
           CPU_AFFINITY_CONF: '1'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True

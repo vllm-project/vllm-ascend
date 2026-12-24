@@ -1,0 +1,9 @@
+pr: 25663
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 on Ascend 950 can use MQA and DeepSelect for eager, causal
+      prefill with the deep_select indexer backend. Long C2 prefill batches
+      can use contiguous keys and scales while decode keeps paged MQA.
+    model: DeepSeek V4.1
+    hardware: [A5]

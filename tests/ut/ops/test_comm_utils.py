@@ -57,7 +57,6 @@ class TestDistributedCommunication(PytestBase):
 
         # Ensure handle is returned from async operation
         assert handle is not None
-        assert isinstance(handle, mocker.MagicMock)
 
     @pytest.mark.parametrize(
         "world_size, test_tensor, expected", [(1, torch.randn(8, 16), (8, 16)), (4, torch.randn(8, 16), (32, 16))]

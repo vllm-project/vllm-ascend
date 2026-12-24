@@ -1,0 +1,10 @@
+pr: 26451
+entries:
+  - category: performance
+    text: >-
+      Accelerated dynamic STAIR EPLB rebalance planning for MoE models with
+      redundant experts under default HIXL unlimited transfer budgets
+      (--enable-eplb). On 4-card Ascend A3 serving Qwen3-30B-A3B-W8A8
+      (TP4/EP4, 8 redundant experts), live planning latency drops from 12.1 s
+      to 1.2 s (9.9x faster), applying the first updated routing table 11.1 s
+      earlier with identical placements and no configuration change required.

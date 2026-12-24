@@ -23,12 +23,14 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.moe_utils import enable_fusion_gmmswigluquant
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
@@ -138,12 +140,23 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
         self.quant_method = vllm_config.quant_config.get_name()
-        self.tp_size = (
-            1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
-        )
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.enable_expert_parallel:
+            self.tp_size = 1
+        else:
+            self.tp_size = (
+                get_tensor_model_parallel_world_size()
+                * parallel_config.data_parallel_size
+                * parallel_config.prefill_context_parallel_size
+            )
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
-        if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
-            raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
+            if self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
+                raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+            if _MODELSLIM_SCALE_BIAS_PARTITIONS % self.tp_size != 0:
+                raise ValueError(
+                    f"ModelSlim W4A8 MoE TP size ({self.tp_size}) must divide {_MODELSLIM_SCALE_BIAS_PARTITIONS}."
+                )
 
         try:
             device_group = get_mc2_group().device_group
@@ -328,7 +341,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             "w13_scale_bias",
             "w2_scale_bias",
         )
-        use_mega_moe = use_cann_megamoe(get_current_vllm_config())
+        use_mega_moe = not draft_megamoe_requires_mxfp() and use_cann_megamoe(get_current_vllm_config())
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)
@@ -338,8 +351,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 setattr(layer, f"{tensor_name}_list", expert_list)
                 delattr(layer, tensor_name)
         elif use_mega_moe:
-            layer.cann_mega_moe_w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-            layer.cann_mega_moe_w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
+            # The non-fused prefill path reads the stacked weights; the
+            # per-expert lists are views over the same storage.
+            layer.cann_mega_moe_w13_weight_list = list(layer.w13_weight.data.unbind(dim=0))
+            layer.cann_mega_moe_w2_weight_list = list(layer.w2_weight.data.unbind(dim=0))
 
             layer.cann_mega_moe_w13_weight_scale_list = [
                 t.reshape(-1) for t in layer.w13_weight_scale.data.unbind(dim=0)
@@ -351,8 +366,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.cann_mega_moe_w2_scale_bias_list = [
                 t.reshape(-1).to(torch.float32) for t in layer.w2_scale_bias.data.unbind(dim=0)
             ]
-            for tensor_name in tensor_names:
-                delattr(layer, tensor_name)
+            # Same storage as the int8 views, only the dtype differs.
+            layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
+            layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
         else:
             layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
@@ -370,10 +386,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
         w13_bias = update_bias_compressed_tensors(layer.w13_weight.data, layer.w13_weight_scale.data)
         w2_bias = update_bias_compressed_tensors(layer.w2_weight.data, layer.w2_weight_scale.data)
-        w13_scale_bias = torch.nn.Parameter(w13_bias, requires_grad=False)
-        layer.register_parameter("w13_scale_bias", w13_scale_bias)
-        w2_scale_bias = torch.nn.Parameter(w2_bias, requires_grad=False)
-        layer.register_parameter("w2_scale_bias", w2_scale_bias)
+        replace_parameter(layer, "w13_scale_bias", w13_bias)
+        replace_parameter(layer, "w2_scale_bias", w2_bias)
 
         # Keep w2's scale unsqueezed for npu_grouped_matmul.
         layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
@@ -513,7 +527,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
         if not super().supports_fused_activation(activation):
             return False
-        if MoEActivation(activation) == MoEActivation.SITU:
+        activation = MoEActivation(activation)
+        if activation == MoEActivation.SILU and (getattr(self, "tp_size", 1) > 1 or not enable_fusion_gmmswigluquant()):
+            return False
+        if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
         return True
 

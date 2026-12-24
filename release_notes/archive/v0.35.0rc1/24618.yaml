@@ -1,0 +1,13 @@
+pr: 24618
+entries:
+  - category: bugfix
+    text: >-
+      Fixed prefill/decode disaggregated serving of Qwen3.8-Flash-Next C8
+      returning HTTP 500 on requests when prefill and decode selected
+      different block sizes (for example 512 and 896), because KV transfer
+      reported "MooncakeConnector does not support different local and remote
+      kernel block size". Under KV transfer, the enlarged 512-token
+      LightningIndexerV2 page is now used only when every role is given an
+      explicit --block-size that is a multiple of 512; otherwise the 128-token
+      page is used.
+    model: qwen3.8-flash-next

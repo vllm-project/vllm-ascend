@@ -18,22 +18,22 @@ requires = [
     "setuptools>=64",
     "setuptools-scm>=8",
     "transformers==5.19.0",
-    "torch-npu==2.10.0.post7",
-    "torch==2.10.0",
+    "torch-npu==2.13.0.post1+dev20261216",
+    "torch==2.13.0+cpu",
     "torchvision",
     "wheel",
     "msgpack",
     "quart",
-    "mindie-motor-coord==3.3.0.dev20261201",
+    "mindie-motor-coord==3.3.0.dev20261217",
     "numba",
-    "xgrammar>=0.1.30",
+    "xgrammar>=0.2.9",
     "fastapi>=0.133.0,<0.137.0",
-    "fastokens==0.3.5",
+    "fastokens==0.3.6",
     "compressed_tensors>=0.11.0",
     "arctic-inference==0.1.1",
-    "memfabric-hybrid===1.5.0.dev20261201",
-    "memcache-hybrid===1.5.0.dev20261201",
-    "triton-ascend===3.6.0.post2"
+    "memfabric-hybrid===1.5.0.dev20261221",
+    "memcache-hybrid===1.5.0.dev20261221",
+    "triton-ascend===3.6.0+dev20261215"
 ]
 build-backend = "setuptools.build_meta"
 
@@ -96,6 +96,29 @@ docstring-code-format = true
 
 [tool.pytest.ini_options]
 markers = [
+    "spec_decode(hccl_buffsize=None): use a 300s default HCCL timeout and optional buffer size (MB) for speculative decoding",
+    "cpu_test: test runs on CPU (no NPU device needed)",
     "e2e_model: E2E test model identifier(s)",
     "e2e_coverage: E2E test coverage dimensions (arch, feature, parallel, deploy, hardware, quantization, graph_mode)",
+]
+filterwarnings = [
+    # Third-party deprecations we cannot act on from this repo; fix at the
+    # source (torch/vllm/CANN) and delete the entry when the toolchain stops
+    # emitting them.
+    # torch.jit.script_method deprecation, emitted hundreds of times per run.
+    "ignore:`torch.jit.script_method` is deprecated:DeprecationWarning",
+    # CANN ops override previously registered PrivateUse1 kernels; expected
+    # when vllm_ascend and CANN ship overlapping ops.
+    "ignore:Warning only once for all operators:UserWarning",
+    "ignore:Set seed for `npu` device does not take effect:UserWarning",
+    # vllm / torch deprecations and internal-size notices surfaced by tests
+    # that deliberately exercise those paths.
+    "ignore:TypedStorage is deprecated:UserWarning",
+    "ignore:`torch.distributed.all_gather_into_tensor` is deprecated:FutureWarning",
+    "ignore:.*is multi-threaded, use of fork.. may lead to deadlocks:DeprecationWarning",
+    "ignore:.*has size .* bytes, which exceeds buffer_size_bytes:UserWarning",
+    "ignore:The use of `x.T` on tensors of dimension other than 2 to reverse their shape is deprecated:UserWarning",
+    "ignore:max_tokens is deprecated in favor of the max_completion_tokens:DeprecationWarning",
+    # slipcover instruments modules after pytest's assert rewriting saw them.
+    "ignore:Module already imported so cannot be rewritten; slipcover:pytest.PytestAssertRewriteWarning",
 ]

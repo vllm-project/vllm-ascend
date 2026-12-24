@@ -3,7 +3,7 @@
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -21,6 +21,7 @@ from vllm_ascend.models.deepseek_v4.indexer import (
     hadamard_scale,
     rotate_activation,
 )
+from vllm_ascend.utils import super_kernel_scope
 
 
 def _make_indexer(topk_indices_buffer: torch.Tensor | None) -> DeepseekV4Indexer:
@@ -261,6 +262,36 @@ class TestIndexerForward:
             ]
             multistream_compute.assert_not_called()
             multistream_select.assert_not_called()
+
+    @pytest.mark.parametrize(("capture", "fail"), [(False, False), (True, False), (True, True)])
+    def test_multistream_exclusion_only_during_superkernel_capture(self, capture, fail):
+        indexer = _make_indexer(None)
+        indexer.skip_topk = False
+        indexer.use_index_cache = False
+        indexer._cv_compute_query_and_update_cache_multistream = MagicMock()
+        topk = torch.zeros((2, 1, 3), dtype=torch.int32)
+        indexer._select_topk_multistream = MagicMock(
+            return_value=topk, side_effect=RuntimeError("indexer failure") if fail else None
+        )
+        metadata, _, _ = _make_forward_metadata()
+        overlap_plan = IndexerOverlapPlan(
+            compute_attention_compressed_kv=MagicMock(return_value=(torch.empty(0), torch.empty(0))),
+            scatter_attention_compressed_kv=MagicMock(),
+            aux_stream=object(),
+        )
+        with (
+            patch.object(torch.npu, "super_kernel_scope_begin") as begin,
+            patch.object(torch.npu, "super_kernel_scope_end") as end,
+        ):
+            with super_kernel_scope("full_model", capture):
+                if fail:
+                    with pytest.raises(RuntimeError, match="indexer failure"):
+                        indexer("layer", torch.ones((2, 4)), torch.ones((2, 4)), (), metadata, overlap_plan)
+                else:
+                    assert indexer("layer", torch.ones((2, 4)), torch.ones((2, 4)), (), metadata, overlap_plan) is topk
+
+            assert begin.call_args_list == ([call("full_model"), call(None)] if capture else [])
+            assert end.call_args_list == ([call(None), call("full_model")] if capture else [])
 
     def test_skip_topk_reuses_cache_and_updates_attention_cache(self):
         topk_indices_buffer = torch.tensor(

@@ -149,9 +149,14 @@ __aicore__ inline void GMMA4W4PostProcess::MulPertokenScale(uint32_t loopIdx, Ve
         mmLocal_fp32 = mmOutQueue.DeQue<float>();
     }
     float scale = perTokenScaleGM.GetValue(loopIdx + workspaceSplitConfig.leftMatrixStartIndex + vecConfig.startIdx);
-    PipeBarrier<PIPE_V>();
+    // MulPertokenScale() reads scale on S before vector Muls consumes it.
+    GmmsqSetWaitFlag<HardEvent::S_V>();
     Muls(mmLocal_fp32[loopIdx * gmmSwigluQuantV2->tokenLen], mmLocal_fp32[loopIdx * gmmSwigluQuantV2->tokenLen], scale,
          gmmSwigluQuantV2->tokenLen);
+    // MulPertokenScale() uses vector Muls to update the current row of mmLocal_fp32 in place.
+    // Swiglu() reads the two halves of that row through src0Local and src1Local,
+    // first in vector clipping if enabled, otherwise in SwiGLU.
+    PipeBarrier<PIPE_V>();
 }
 
 __aicore__ inline void GMMA4W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &vecConfig)
@@ -175,6 +180,8 @@ __aicore__ inline void GMMA4W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &v
     DataCopyParams repeatParams{
         1, static_cast<uint16_t>((gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR) / ALIGN_8_ELE), 0, 0};
     DataCopy(mmLocal_fp32[loopIdx * gmmSwigluQuantV2->tokenLen], workspaceLocal, repeatParams);
+    // Swiglu() copies workspaceLocal into mmLocal_fp32 on V. ApplySmoothScale() and Quant() read that row.
+    PipeBarrier<PIPE_V>();
 }
 
 __aicore__ inline void GMMA4W4PostProcess::ApplySmoothScale(uint32_t loopIdx, VecConfig &vecConfig,
@@ -213,6 +220,9 @@ __aicore__ inline void GMMA4W4PostProcess::ApplySmoothScale(uint32_t loopIdx, Ve
 
     if (smoothScaleDimNum == NUM_2) {
         // smoothScale形状为 (E, N/2)，只需要当前group的那一行
+        // Swiglu() uses DataCopy on V to copy workspaceLocal into the first half of the current mmLocal_fp32 row.
+        // ApplySmoothScale() reads those activations on S with mmLocal_fp32.GetValue(preOffset + j).
+        GmmsqSetWaitFlag<HardEvent::V_S>();
         for (uint32_t j = 0; j < halfTokenLen; j++) {
             float scale = smoothScaleGM.GetValue(groupIdx * halfTokenLen + j);
             float val = mmLocal_fp32.GetValue(preOffset + j);
@@ -221,8 +231,11 @@ __aicore__ inline void GMMA4W4PostProcess::ApplySmoothScale(uint32_t loopIdx, Ve
     } else if (smoothScaleDimNum == 1) {
         // smoothScale形状为 (E,)，需要广播到 (N/2)
         float scale = smoothScaleGM.GetValue(groupIdx);
-        PipeBarrier<PIPE_V>();
+        // ApplySmoothScale() reads scale on S before vector Muls consumes it.
+        GmmsqSetWaitFlag<HardEvent::S_V>();
         Muls(mmLocal_fp32[preOffset], mmLocal_fp32[preOffset], scale, halfTokenLen);
+        // Quant() reads the smoothed mmLocal_fp32 row with vector Abs.
+        PipeBarrier<PIPE_V>();
     }
 }
 
@@ -230,7 +243,10 @@ __aicore__ inline void GMMA4W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
 {
     uint64_t preOffset = loopIdx * gmmSwigluQuantV2->tokenLen;
     uint64_t halfTokenLen = gmmSwigluQuantV2->tokenLen / BISECT;
-    PipeBarrier<PIPE_V>();
+    if (gmmSwigluQuantV2BaseParams->smoothScaleDimNum == NUM_2) {
+        // ApplySmoothScale() writes mmLocal_fp32 with scalar SetValue before Quant() reads it with vector Abs.
+        GmmsqSetWaitFlag<HardEvent::S_V>();
+    }
     Abs(mmLocal_fp32[preOffset + gmmSwigluQuantV2->tokenLen / BISECT], mmLocal_fp32[preOffset], halfTokenLen);
     PipeBarrier<PIPE_V>();
     // reduceMax
@@ -241,10 +257,17 @@ __aicore__ inline void GMMA4W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
         FLOAT_UB_BLOCK_UNIT_SIZE, halfTokenLen * sizeof(float) + UB_BLOCK_UNIT_SIZE);
     ReduceMaxTemplate(reduceResLocal, workLocal, mmLocal_fp32[preOffset + gmmSwigluQuantV2->tokenLen / BISECT],
                       reduceTmpLocal, static_cast<uint32_t>(halfTokenLen));
+    // In Quant(), ReduceMaxTemplate() writes the row maximum to reduceResLocal[0] on V.
+    // Quant() reads that value on S with reduceResLocal.GetValue(0) to compute
+    // the output scale and the quantization multiplier.
+    GmmsqSetWaitFlag<HardEvent::V_S>();
     float quantScale = reduceResLocal.GetValue(0) / QUANT_SCALE_INT8;
     LocalTensor<float> quantScaleLocal = quantScaleOutQueue.DeQue<float>();
     quantScaleLocal.SetValue(loopIdx, quantScale);
     quantScale = QUANT_SCALE_INT8 / reduceResLocal.GetValue(0);
+    // Quant() computes quantScale on S for vector Muls. Its scalar SetValue also writes quantScaleLocal
+    // before the V-to-MTE3 handoff that lets customDataCopyOut() copy those scales to quantScaleOutputGM.
+    GmmsqSetWaitFlag<HardEvent::S_V>();
     Muls(mmLocal_fp32[preOffset], mmLocal_fp32[preOffset], quantScale, halfTokenLen);
     PipeBarrier<PIPE_V>();
     LocalTensor<int8_t> quantLocal = quantOutQueue.DeQue<int8_t>();
@@ -253,6 +276,8 @@ __aicore__ inline void GMMA4W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
     int32_t tempCount = static_cast<int32_t>(halfTokenLen);
     LocalTensor<int8_t> castSpace = reduceWorkspace.Get<int8_t>(UB_BLOCK_UNIT_SIZE);
     CastFp32ToInt8Template(quantLocal, mmLocal_fp32, castSpace, dstTempOffset, srcTempOffset, tempCount);
+    // Quant() finishes vector casts from mmLocal_fp32 into quantLocal before the buffers are queued for reuse.
+    PipeBarrier<PIPE_V>();
     mmOutQueue.EnQue(mmLocal_fp32);
     quantOutQueue.EnQue(quantLocal);
     quantScaleOutQueue.EnQue(quantScaleLocal);

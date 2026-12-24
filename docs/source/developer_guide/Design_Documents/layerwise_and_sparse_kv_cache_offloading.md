@@ -4,6 +4,10 @@ This document explains why Prefill and Decode use different KV cache offload
 strategies, how the two strategies work, and how they preserve correctness when
 used together.
 
+The combined data path described here uses `SfaRemoteD2HConnector`. The
+deployment guide also covers layerwise Prefill offload with Mooncake PD
+transfer and a device-resident Decode KV cache.
+
 For installation and configuration, see
 [Layerwise and Sparse KV Cache Offloading Guide](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md).
 
@@ -31,11 +35,11 @@ full main-KV history stays in host memory, while the full indexer cache and
 sparse main-KV selections remain on the NPU. Device memory in the RFC figures
 corresponds to NPU HBM in this implementation.
 
-![Layerwise Prefill KV cache offload concept](../../assets/layerwise_kv_offload_concept.png)
+![Layerwise Prefill KV cache offload concept: complete layers rotate through a few reusable NPU buffers while transfer overlaps compute](../../assets/layerwise_kv_offload_concept.png)
 
 *Layerwise Prefill Offload. Source: [RFC #48203](https://github.com/vllm-project/vllm/issues/48203).*
 
-![Sparse Decode KV cache offload concept](../../assets/sparse_kv_offload_concept.png)
+![Sparse Decode KV cache offload concept: full main KV history in host memory, indexer cache and hot top-k rows on NPU](../../assets/sparse_kv_offload_concept.png)
 
 *Sparse Decode Offload. Source: [RFC #48203](https://github.com/vllm-project/vllm/issues/48203).*
 
@@ -121,9 +125,9 @@ buffers. It describes only main-KV storage and does not include the indexer or
 other fixed NPU allocations.
 
 Reusable layers are assigned to the shared buffers in round-robin order.
-Layers with incompatible main KV specifications do not share a physical
-buffer. MTP layers participate in the same planning. Optional indexer caches
-follow their main buffer assignment and are allocated only where needed.
+Compatible KV entries participate in buffer rotation according to the model's
+reuse policy. Dedicated layers and MTP draft caches keep resident buffers.
+Indexer cache reuse depends on the model's cache layout.
 
 Before tensor descriptors are merged, the planner validates cache
 specifications, tensor sizes, and optional indexer layouts. An incompatible
@@ -146,8 +150,9 @@ is why full-layer transfer is suitable for this stage.
 ### Reuse invariant
 
 A physical buffer cannot be reused until every consumer of its previous
-contents has finished. Its Memcache save must complete before reuse. In the
-joint deployment, the Decode-side remote read must also complete.
+contents has finished. The Store save and outstanding PD transfer must
+complete before reuse. In the Remote D2H path, Decode signals completion of
+the remote read.
 
 The implementation tracks completion by physical storage slot rather than only
 by logical layer name. This matters because several logical layers can refer to
@@ -304,17 +309,18 @@ sender thread remains alive, Prefill may continue waiting.
   keep-device-cache and overlap paths. Config validation checks the installed
   build's device metadata before offload allocation; it does not require NPU
   initialization or a runtime SoC query.
-- Layerwise Prefill Offload requires the Memcache backend and eager mode.
+- The combined Remote D2H example uses Memcache. Other
+  layerwise Prefill deployments can use a supported backend for the model.
+  In graph mode, layerwise AscendStore requires `PIECEWISE`.
 - Sparse Decode Offload supports an SFA/MLA
-  sparse-attention model. The main KV cache must use BF16; packed main caches
-  (C8 or TQ4) are rejected. LIC8 quantization is supported separately for the
-  device-resident indexer cache.
-- Hybrid KV cache layouts are not supported.
+  sparse-attention model. The main KV cache must use BF16. LIC8 quantization
+  is supported separately for the device-resident indexer cache.
+- The Remote D2H example uses a single main SFA KV group on Decode.
 - Sparse Decode Offload supports DP and TP; CP and PP are not supported.
 - Joint deployment requires Prefill TP to be greater than or equal to, and
   divisible by, Decode TP.
 - MemFabric is the only supported Remote D2H transfer backend.
-- Layerwise buffer reuse cannot currently be combined with
-  `MooncakeLayerwiseConnector` because it does not provide a per-buffer transfer
-  completion gate. Support is planned in a follow-up update.
+- In `MultiConnector`, the PD transfer connector must report when each shared
+  buffer is safe to overwrite. Mooncake V2 layerwise Push and SFA Remote D2H
+  provide this completion signal.
 - Connector-level data-read retry is not implemented.

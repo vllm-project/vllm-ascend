@@ -20,13 +20,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 from vllm_ascend.utils import (
     get_rotation_matrix,
     get_rotation_path,
-    is_rot_weight_used,
     lmhead_tp_enable,
 )
 
 logger = logging.getLogger(__name__)
-
-CONVENTIONAL_ROTATION_RELPATH = Path("optional") / "quarot.safetensors"
 
 TARGET_EMBED_WEIGHT_NAMES = (
     "language_model.model.embed_tokens.weight",
@@ -42,6 +39,7 @@ TARGET_LM_HEAD_WEIGHT_NAMES = (
 def _find_safetensors_weight(
     model_path: Path,
     weight_names: tuple[str, ...],
+    fallback_weight_names: tuple[str, ...] = (),
 ) -> tuple[Path, str]:
     """Locate one target tensor without loading unrelated checkpoint shards."""
     for index_path in sorted(model_path.glob("*.safetensors.index.json")):
@@ -58,6 +56,9 @@ def _find_safetensors_weight(
             if weight_name in shard_keys:
                 return shard_path, weight_name
 
+    # Prefer an explicit head in any shard over a tied embedding.
+    if fallback_weight_names:
+        return _find_safetensors_weight(model_path, fallback_weight_names)
     raise KeyError(f"None of {weight_names!r} was found in the target checkpoint at {model_path}.")
 
 
@@ -68,15 +69,13 @@ def load_quarot_target_layer(
     weight_names: tuple[str, ...],
     rotation: torch.Tensor | None,
     label: str,
+    *,
+    fallback_weight_names: tuple[str, ...] = (),
 ) -> None:
     """Load one target vocab shard into the draft's unrotated hidden basis.
 
     ``rotation=None`` loads the shard unchanged (no QuaRot alignment)."""
-    target_model_path = Path(target_model_path)
-    shard_path, weight_name = _find_safetensors_weight(
-        target_model_path,
-        weight_names,
-    )
+    shard_path, weight_name = _find_safetensors_weight(Path(target_model_path), weight_names, fallback_weight_names)
     shard_indices = getattr(layer, "shard_indices", None)
     if shard_indices is None:
         start_index = 0
@@ -134,117 +133,10 @@ def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
     return processed_weight.to(ori_dtype)
 
 
-def _warn_rotation_once(key: str, message: str, *args) -> None:
-    warnings = getattr(_warn_rotation_once, "_warnings", None)
-    if warnings is None:
-        warnings = set()
-        _warn_rotation_once._warnings = warnings  # type: ignore[attr-defined]
-    if key not in warnings:
-        warnings.add(key)
-        logger.warning(message, *args)
-
-
-def _rotation_shape_matches(rotation_path: Path, hidden_size: int | None) -> bool:
-    """Validate the conventional fallback tensor against the target hidden size.
-
-    Reads only the safetensors header, never the matrix body."""
-    if hidden_size is None:
-        return True
-    try:
-        with safe_open(rotation_path, framework="pt", device="cpu") as shard:
-            shape = shard.get_slice("global_rotation").get_shape()
-    except Exception as e:
-        _warn_rotation_once(
-            f"{rotation_path}:unreadable",
-            "[spec_decode/quarot] Conventional rotation fallback %s cannot be read as a "
-            "'global_rotation' tensor (%s); draft rotation alignment is skipped and "
-            "speculative decoding will accept ~0 tokens.",
-            rotation_path,
-            e,
-        )
-        return False
-    if tuple(shape) != (hidden_size, hidden_size):
-        _warn_rotation_once(
-            f"{rotation_path}:shape",
-            "[spec_decode/quarot] Conventional rotation fallback %s has shape %s, expected "
-            "(%d, %d) for the target hidden size; refusing to align with it and skipping "
-            "draft rotation alignment. Update quant_model_description.json to declare the "
-            "correct rotation_map.",
-            rotation_path,
-            tuple(shape),
-            hidden_size,
-            hidden_size,
-        )
-        return False
-    return True
-
-
-def resolve_rotation_path(vllm_config, *, allow_fallback: bool = False) -> Path | None:
-    """Resolve the QuaRot global-rotation path for draft alignment.
-
-    Behaves like :func:`vllm_ascend.utils.get_rotation_path` unless the target
-    sets ``is_rot_used`` without declaring ``optional.quarot.rotation_map`` in
-    its quant_model_description.json. Draft alignment would then be silently
-    skipped and speculative decoding would accept ~0 tokens, so with
-    ``allow_fallback=True`` the conventional ``optional/quarot.safetensors``
-    checkpoint file is used instead, after a header-only shape check and with
-    a warning. Callers that must not change behavior keep the default
-    ``allow_fallback=False``, which stays fully silent.
-    """
-    rotation_path = get_rotation_path(vllm_config)
-    if rotation_path is not None:
-        return rotation_path
-    if getattr(vllm_config, "quant_config", None) is None or not is_rot_weight_used(vllm_config):
-        return None
-    if not allow_fallback:
-        return None
-    model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None or getattr(model_config, "model", None) is None:
-        return None
-    fallback = Path(model_config.model) / CONVENTIONAL_ROTATION_RELPATH
-    if not fallback.is_file():
-        _warn_rotation_once(
-            f"{fallback}:missing",
-            "[spec_decode/quarot] %s sets is_rot_used=true but quant_model_description.json has "
-            "no optional.quarot.rotation_map.global_rotation and %s does not exist; draft "
-            "rotation alignment is skipped and speculative decoding will accept ~0 tokens. "
-            "Update quant_model_description.json from the upstream model revision to fix this.",
-            model_config.model,
-            fallback,
-        )
-        return None
-    hidden_size = getattr(getattr(model_config, "hf_text_config", None), "hidden_size", None)
-    if not _rotation_shape_matches(fallback, hidden_size):
-        return None
-    _warn_rotation_once(
-        f"{fallback}:used",
-        "[spec_decode/quarot] %s sets is_rot_used=true but quant_model_description.json has no "
-        "optional.quarot.rotation_map.global_rotation; falling back to the conventional %s for "
-        "draft rotation alignment.",
-        model_config.model,
-        fallback,
-    )
-    return fallback
-
-
 @torch.no_grad()
-def align_draft_weights(
-    model,
-    projection,
-    vllm_config,
-    *,
-    allow_fallback: bool = True,
-    rotation_path: Path | None = None,
-):
-    """Align draft inputs with the rotated target without modifying shared weights.
-
-    All draft families routing through here (Qwen3/GLM5/Kimi DSpark and
-    DFlash2) recover from a QuaRot target whose quant_model_description.json
-    lost the rotation-map entry; pass allow_fallback=False to restore the
-    silently-skip behavior. Callers that already resolved the path can pass
-    ``rotation_path`` to avoid resolving it again."""
-    if rotation_path is None:
-        rotation_path = resolve_rotation_path(vllm_config, allow_fallback=allow_fallback)
+def align_draft_weights(model, projection, vllm_config):
+    """Align draft inputs with the rotated target without modifying shared weights."""
+    rotation_path = get_rotation_path(vllm_config)
     if rotation_path is not None:
         rotation = get_rotation_matrix(rotation_path).cpu()
         weight = projection.weight
@@ -280,7 +172,15 @@ def align_draft_weights(
                 params_dtype=weight.dtype,
                 prefix=prefix,
             )
-        load_quarot_target_layer(layer, vllm_config.model_config.model, weight_names, rotation, f"draft {name}.weight")
+        tied_head = name == "lm_head" and getattr(target_config, "tie_word_embeddings", False)
+        load_quarot_target_layer(
+            layer,
+            vllm_config.model_config.model,
+            weight_names,
+            rotation,
+            f"draft {name}.weight",
+            fallback_weight_names=TARGET_EMBED_WEIGHT_NAMES if tied_head else (),
+        )
         layer.quant_method.process_weights_after_loading(layer)
         setattr(owner, name, layer)
         setattr(model, own_flag, True)

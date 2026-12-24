@@ -1,0 +1,12 @@
+pr: 25237
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Runtime Guard incident report and KV cache dump writes failing with
+      `FileNotFoundError` or writing outside the configured output directory
+      when client-supplied request IDs (`X-Request-Id` / `request_id`) contain
+      path separators, `..`, or absolute path prefixes. Non-standard request IDs
+      and layer names are now encoded into single safe path segments with a
+      `~<16-hex SHA-256>` suffix while standard ASCII request IDs keep their
+      existing on-disk paths; deployments with Runtime Guard enabled should
+      upgrade.

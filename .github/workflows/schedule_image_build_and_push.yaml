@@ -1,14 +1,11 @@
-# This is a docker build check and publish job:
-# 1. PR Triggered docker image build check
-#   - 'image-build' label should be added
-#   - is for image build check
-#   - Enable on main/releases branches
-#   - push: ${{ github.event_name != 'pull_request' }} ==> false
-# 2. manual dispatch builds the selected branch
+# This is a docker build and publish job:
+# 1. manual dispatch builds the selected branch
 #   - publishes nightly-<branch>[-suffix]
-# 3. tags push trigger image publish
+# 2. tags push trigger image publish
 #   - is for final release image
 #   - Publish when tag with v* (pep440 version)  ===>  vllm-ascend:v1.2.3 / vllm-ascend:v1.2.3rc1
+# Note: PR build-only verification is handled by pr_image_command.yml via `/image build`
+# (requires the `image-build` label on the PR).
 # Note: single-arch images are built and pushed to swr.cn-north-12, merged into a
 # multi-arch manifest and pushed to swr.cn-north-12 (same repo path as quay.io);
 # the sync tool then mirrors swr.cn-north-12 -> quay.io.
@@ -21,11 +18,6 @@ on:
   push:
     tags:
       - 'v*'
-  pull_request:
-    branches:
-      - 'main'
-      - 'releases/*'
-    types: [ labeled ]
   workflow_dispatch:
     inputs:
       docker_ref:
@@ -35,6 +27,9 @@ on:
         type: choice
         options:
           - 'main'
+          - 'releases/v0.35.0rc'
+          - 'releases/v0.34.0'
+          - 'releases/v0.32.0rc'
           - 'releases/v0.30.0'
           - 'releases/v0.29.0rc'
           - 'releases/v0.28.0rc'
@@ -55,8 +50,7 @@ permissions:
 
 jobs:
   setup-matrix:
-    runs-on: linux-amd64-cpu-1-hk
-    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'image-build' }}
+    runs-on: linux-cpu-1
     outputs:
       build_meta: ${{ steps.matrix.outputs.build_meta }}
     steps:
@@ -78,7 +72,6 @@ jobs:
   image_build:
     name: ${{ matrix.build_meta.name }}
     needs: setup-matrix
-    if: ${{ !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'image-build')) }}
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -89,7 +82,7 @@ jobs:
       dockerfile: ${{ matrix.build_meta.dockerfile }}
       suffix: ${{ matrix.build_meta.suffix }}
       soc: ${{ matrix.build_meta.soc }}
-      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event_name != 'pull_request' }}
+      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       branch_ref: ${{ inputs.docker_ref }}
       schedule_tag_pattern: 'main'
     secrets:
@@ -104,7 +97,7 @@ jobs:
       contents: read
     # Check the reports even if a matrix leg failed or was skipped. The
     # collector fails until every image expected from this run is published.
-    if: ${{ always() && needs.setup-matrix.result == 'success' && github.repository == 'vllm-project/vllm-ascend' && github.event_name != 'pull_request' }}
+    if: ${{ always() && needs.setup-matrix.result == 'success' && github.repository == 'vllm-project/vllm-ascend' }}
     uses: ./.github/workflows/_collect_build_info.yaml
     with:
       branch: ${{ github.event_name == 'workflow_dispatch' && inputs.docker_ref || github.ref_name }}

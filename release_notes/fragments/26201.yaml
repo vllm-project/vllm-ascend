@@ -1,0 +1,10 @@
+pr: 26201
+entries:
+  - category: config
+    text: >-
+      Breakable CUDAGraph on Ascend now stays off by default via an
+      Ascend-managed architecture allowlist (empty for now) instead of the
+      platform force-setting `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. The
+      `VLLM_USE_BREAKABLE_CUDAGRAPH` environment variable is no longer
+      pre-seeded and works purely as an explicit override; the startup
+      opt-in log line was removed. No action is required.

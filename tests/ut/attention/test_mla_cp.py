@@ -8,7 +8,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -29,6 +28,12 @@ from vllm_ascend.attention.mla_v1 import (
     DecodeMLAPreprocessResult,
 )
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 def test_mla_dcp_extends_v1_backend() -> None:
@@ -63,11 +68,12 @@ def test_mla_dcp_passes_runner_v2_cp_compatibility(dcp_size) -> None:
         ),
         speculative_config=None,
     )
-    with patch(
-        "vllm.v1.worker.cp_utils.get_layers_from_vllm_config",
+    with patch.object(
+        cp_utils,
+        "get_layers_from_vllm_config",
         return_value={"attention": SimpleNamespace(impl=impl)},
     ):
-        check_attention_cp_compatibility(config)
+        cp_utils.check_attention_cp_compatibility(config)
 
 
 @pytest.mark.parametrize("num_decodes", [1, 2], ids=["v1-padding", "v2-empty-row"])
@@ -102,6 +108,34 @@ def test_mla_dcp_consumes_local_lengths_and_only_partitions_history(num_decodes)
     assert result.cp_history_seq_len == [8, 0]
     assert result.actual_seq_lengths_q == [4, 8]
     assert result.dcp_mtp_attn_mask is None
+
+
+@pytest.mark.parametrize(("rank", "local_length"), [(0, 12), (1, 8)])
+def test_mla_dcp_derives_host_local_lengths_without_common_cpu_lens(rank: int, local_length: int) -> None:
+    lengths = torch.tensor([20, 0], dtype=torch.int32)
+    decode = AscendMLADCPDecodeMetadata(
+        input_positions=torch.arange(8),
+        block_table=torch.ones((2, 2), dtype=torch.int32),
+        seq_lens=lengths,
+        max_seq_lens=20,
+        seq_lens_list=lengths.tolist(),
+        actual_seq_lengths_q=[4, 8],
+    )
+    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
+    builder.num_decodes = 2
+    builder.dcp_size = 2
+    builder.dcp_rank = rank
+    builder.cp_local_block_size = 4
+    builder.seq_lens = lengths
+    builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
+    # Draft-speculator builds (draft DCP=1 reusing target-DCP builders) carry
+    # no device dcp_local_seq_lens, so the common CPU lens stay unset.
+    common = SimpleNamespace(dcp_local_seq_lens_cpu=None)
+    with patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode):
+        result = builder.build_decode_metadata(0, common)
+    # Both ranks own eight of the 16 history tokens. The empty row has no KV.
+    assert result.cp_seq_len == [local_length, 0]
+    assert result.cp_history_seq_len == [8, 0]
 
 
 @pytest.mark.parametrize("num_prefills,dcp_size", [(1, 2), (31, 8)])

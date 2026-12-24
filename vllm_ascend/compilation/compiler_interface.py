@@ -174,9 +174,6 @@ def _configure_backend(
                 options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
-                options["super_kernel_optimize_options"] = {
-                    "dcci_after_kernel_end": [".*"],
-                }
         process_kwargs_options(config, {"options": options})
     else:
         # torchair (reduce-overhead): use nested config structure directly.
@@ -247,13 +244,15 @@ def npugraph_ex_compile(
             return compiled_gm
 
         nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-        backend = nge.get_npu_backend(compiler_config=config)
-        # torch.compile requires the output of the fx graph to be a tuple
-        if not graph_returns_tuple(graph):
-            compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
-        else:
-            compiled_fn = backend(graph, example_inputs)
-        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
+        try:
+            backend = nge.get_npu_backend(compiler_config=config)
+            # torch.compile requires the output of the fx graph to be a tuple
+            if not graph_returns_tuple(graph):
+                compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            else:
+                compiled_fn = backend(graph, example_inputs)
+        finally:
+            nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
         return compiled_fn, (key, cache_path)
     except ImportError:
         import torchair

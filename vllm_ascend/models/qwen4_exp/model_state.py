@@ -23,11 +23,17 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
@@ -40,18 +46,33 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     preparation from :class:`Qwen4ExpModelState`, while ``prepare_attn``
     resolves to :class:`AscendMambaHybridModelState`, which builds Ascend
     attention metadata and stores it on the state for FULL aclgraph replay
-    (``update_full_graph_params`` reads ``model_state.attn_metadata``).
+    (UpdatableGraph task resolution reads model_state.attn_metadata).
     """
 
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
+    recoverssm: Any
 
     def __init__(
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
-        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
+        if self.uses_ngram_embedding:
+            # MRV2 constructs model state inside the discardable weights pool.
+            # Expose immutable PLE offsets to the worker's level-2 buffer backup.
+            model.register_buffer("_qwen4_exp_ngram_context_offsets", self.ngram_context_offsets, persistent=False)
+        from vllm.config import get_layers_from_vllm_config
+
+        from .qsa import AscendQwen4ExpQSAAttention
+
+        layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
+        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        self._use_triton_indexer_metadata = (
+            any(layer.hisparse_cache is not None for layer in layers.values())
+            and (vllm_config.speculative_config is None or vllm_config.speculative_config.method == "mtp")
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -105,39 +126,106 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer.ngram_embedding.clear_prepared_rows()
         return model_inputs
 
-    def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        metadata = super().prepare_attn(*args, **kwargs)
-        cudagraph_mode = kwargs.get("cudagraph_mode")
-        if cudagraph_mode is None and len(args) > 1:
-            cudagraph_mode = args[1]
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(
-            metadata,
-            full_graph=cudagraph_mode == CUDAGraphMode.FULL,
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        if is_qsa_hisparse_enabled(self.vllm_config):
+            from .hisparse import bind_qsa_hisparse_kv_caches
+
+            layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
+            bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.recoverssm is not None:
+            from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
+
+            # The V2 runner keeps the registry active across the entire upstream
+            # initialization. Mamba cache views now have their final strides.
+            prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
+
+    def _should_use_triton_indexer(self, batch: AscendInputBatch, mode: CUDAGraphMode, for_capture: bool) -> bool:
+        if not self._use_triton_indexer_metadata:
+            return False
+        # Idle DP ranks prepare metadata as dummy captures. The Indexer
+        # builder checks uniformity and masks padded rows on every rank.
+        if mode == CUDAGraphMode.FULL and self.vllm_config.parallel_config.data_parallel_size > 1:
+            return True
+        if for_capture or batch.is_dummy:
+            return False
+        return mode == CUDAGraphMode.NONE or (
+            mode == CUDAGraphMode.FULL and batch.num_tokens == batch.num_tokens_after_padding
         )
+
+    def prepare_attn(
+        self,
+        input_batch: AscendInputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
+        from .qsa import qsa_metadata_build_scope
+
+        full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
+        use_triton_indexer = self._should_use_triton_indexer(input_batch, cudagraph_mode, for_capture)
+        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+            metadata = super().prepare_attn(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
+        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:
         return True
 
     def _prepare_ngram_context(self, input_batch, req_states):
-        if input_batch.pcp is None or getattr(input_batch, "is_dummy", False):
-            return super()._prepare_ngram_context(input_batch, req_states)
+        use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
         num_reqs = input_batch.num_reqs
-        context = self.ngram_context[: input_batch.num_reqs_after_padding]
+        context = self.ngram_context
+        if use_pcp:
+            context = context[: input_batch.num_reqs_after_padding]
         context.fill_(self.ngram_eos_token_id)
-        if num_reqs:
+        if num_reqs == 0:
+            return context
+
+        requests = input_batch.idx_mapping[:num_reqs].long()
+        if use_pcp:
             # Each local segment starts at its own position in the request.
             starts = input_batch.seq_lens[:num_reqs] - input_batch.query_start_loc[: num_reqs + 1].diff()
-            indices = starts.long().unsqueeze(1) + self.ngram_context_offsets
-            requests = input_batch.idx_mapping[:num_reqs].long().unsqueeze(1)
-            history = req_states.all_token_ids.gpu[requests, indices.clamp_min(0)]
-            context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
+        else:
+            starts = req_states.num_computed_tokens.gpu.index_select(0, requests)
+
+        indices = starts.long().unsqueeze(1) + self.ngram_context_offsets
+        token_ids = req_states.all_token_ids.gpu
+        # On Ascend, two-dimensional advanced indexing can return -1 for
+        # valid entries in the NPU view of pinned host token history.
+        # `all_token_ids.gpu` is a fixed contiguous 2D buffer and
+        # `ngram_context_offsets <= 0` keeps flattened indices within each row.
+        flat_indices = requests.unsqueeze(1) * token_ids.shape[1] + indices.clamp_min(0)
+        history = token_ids.view(-1).index_select(0, flat_indices.flatten()).view_as(indices)
+        context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
         return context
 
     def initialize_spec_cpu_length_sync(self, runner: Any) -> None:
         """Bind length consumers once, after target and draft KV initialization."""
         from vllm_ascend.models.qwen4_exp.cpu_length_sync import can_skip_qwen_cpu_length_sync
 
+        drafter = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
+        draft_model = getattr(drafter, "model", None)
+        if isinstance(draft_model, nn.Module):
+            from .qsa import AscendQwen4ExpQSAAttention
+
+            layers = (layer for layer in draft_model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention))
+            self.qsa_prepared_input_adapter.register_layers(layers, is_draft=True)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return

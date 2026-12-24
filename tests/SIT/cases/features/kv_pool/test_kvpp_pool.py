@@ -30,7 +30,9 @@ pytestmark = pytest.mark.e2e_model(MODEL)
 @wait_until_npu_memory_free()
 def test_kvpp_memcache_reload(tmp_path, pcp_size):
     pytest.importorskip("memcache_hybrid")
+    worker_count = TP_SIZE * pcp_size
     config = MemcacheKVPoolConfig(
+        standalone_dram_size=f"{worker_count}GB",
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={
@@ -40,7 +42,7 @@ def test_kvpp_memcache_reload(tmp_path, pcp_size):
             },
             "local": {
                 "ock.mmc.log_level": "info",
-                "ock.mmc.local_service.world_size": TP_SIZE * pcp_size,
+                "ock.mmc.local_service.world_size": worker_count + 1,
                 "ock.mmc.local_service.protocol": "device_sdma",
                 "ock.mmc.local_service.dram.size": "1GB",
             },

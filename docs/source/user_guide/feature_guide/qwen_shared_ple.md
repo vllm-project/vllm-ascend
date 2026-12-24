@@ -1,5 +1,7 @@
 # Shared Qwen PLE Table
 
+This document introduces the Shared Qwen PLE Table feature, which lets independent Qwen3.8-Flash-Next services read one immutable BF16 PLE table from a separate owner process instead of reserving a private PLE host table per rank, and describes its working principle, constraints, usage examples, configuration parameters and tuning suggestions for vLLM-Ascend users on A2/A3/A5.
+
 ## Feature Introduction
 
 The Shared Qwen PLE Table feature lets independent Qwen3.8-Flash-Next services read one immutable BF16 PLE table from a separate owner process. Each consumer keeps its own request state, TP/DP layout and KV cache, and materializes only the PLE rows selected by its tokens. The table owner holds one copy of the PLE table in host memory and serves consumers through MemFabric BM on A3 or HIXL on A2/A5.
@@ -49,7 +51,7 @@ This feature applies to a single immutable BF16 PLE layer. It does not cover mul
 
 | Category | Description |
 |---|---|
-| Hardware | Atlas 800I A2, Atlas 800 A3 and Ascend 950 (A5). A5 requires device UB resources. |
+| Hardware | Atlas 800I A2, Atlas 800I A3 and Ascend 950 (A5). A5 requires device UB resources. |
 | Engine | vLLM-Ascend with Model Runner V2. |
 | Model | Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration`) with one BF16 PLE layer. |
 | Checkpoint | Immutable checkpoint with BF16 PLE shards. The owner and every consumer must use the same checkpoint identity. |
@@ -186,15 +188,15 @@ The consumer registers one receive buffer per worker. A larger capacity increase
 
 ## FAQs
 
-### `Shared PLE HIXL row capacity is insufficient`
+### Shared PLE HIXL row capacity is insufficient
 
 Increase `shared_engram.capacity`, or lower `max_num_batched_tokens`. The value must cover `max_total_tokens × ngram_heads` for the rank.
 
-### `HIXL RegisterMem rc=503900`
+### HIXL RegisterMem rc=503900
 
 On A2, register the buffer with `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` and retry. Capacity `131072` is validated with this setting.
 
-### `engram_hixl_create_v2` is missing
+### engram_hixl_create_v2 is missing
 
 Use the rebuilt or image-provided `libengram_hixl.so`. The older NFS library exposes only `engram_hixl_create` and is not compatible with this consumer.
 

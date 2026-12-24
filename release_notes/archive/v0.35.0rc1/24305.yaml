@@ -1,0 +1,18 @@
+pr: 24305
+entries:
+  - category: performance
+    text: >-
+      Mooncake V2 layerwise transfers reduce repeated host-side preparation and
+      temporary allocations for long cached prefixes, and omit evicted
+      sliding-window history from KV transfers. Decode metadata requests can
+      remain in flight without occupying a dedicated thread per request or
+      waiting behind the previous 32-thread limit. No configuration changes are
+      required.
+      Requests completing together also share completion notifications, reducing
+      short-lived control connections. Upgrade both prefill and decode instances
+      to versions supporting batched completion notifications.
+      Prefill steps wait for KV writes to finish but no longer wait for completion
+      acknowledgements, allowing subsequent prefill work to proceed sooner.
+      The Push transfer pool now defaults to 64 threads per prefill worker.
+      Set `transfer_max_workers` to `32` in `kv_connector_extra_config` to retain
+      the previous limit. The Pull default remains unchanged.

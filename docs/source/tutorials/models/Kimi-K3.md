@@ -1,16 +1,18 @@
 # Kimi-K3
 
-## 1 Introduction
+## 1 Introduction {: #1-introduction}
 
 !!! note
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
     
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Kimi K3 is a native multimodal Mixture-of-Experts (MoE) model. Its language backbone combines Kimi Delta Attention (KDA) with periodic Gated Multi-head Latent Attention (MLA), and uses Stable LatentMoE for expert computation. The model also integrates a MoonViT vision encoder and supports text, image understanding, reasoning, and tool calling.
 
 This document will show the main verification steps of the model, including supported features, feature configuration, environment preparation, multi-node deployment on 950DT products, Atlas 800I A3, and Atlas 800I A2, functional verification, and AISBench evaluation.
+
+The validated versions for Kimi K3 on Atlas 800I A3 and 950DT products are **vLLM {{ vllm_version }}** and **vLLM Ascend {{ vllm_ascend_version }}**.
 
 The current release includes a subset of the Kimi K3 optimization features that have been validated for this version. To provide a reproducible and supportable baseline, this guide uses fixed deployment configurations instead of exposing every tunable optimization.
 
@@ -33,8 +35,8 @@ Refer to [feature guide](../../user_guide/feature_guide/index.md) to get the fea
 | Weight Version | Hardware Requirements | Download Links | Notes |
 | --- | --- | --- | --- |
 | `Kimi-K3-w4a8` (W4A8) | • Mixed deployment: 4 × Atlas 800I A3 (64GB × 16 per node) or 8 × Atlas 800I A2 (64GB × 8 per node).<br>• PD deployment: 8 × Atlas 800I A3. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8) | Target model quantized with ModelSlim W4A8. See [Section 5](#5-online-service-deployment) for deployment topologies and configurations. |
-| `Kimi-K3-w4a8-mxfp-QuaRot` (W4A8 MXFP) | 950DT products (A5 only, 8 devices per node).<br>• Mixed deployment: 4 nodes.<br>• PD deployment: 8 nodes. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot) | Target model with W4A8 MXFP quantization and QuaRot rotation. |
-| `Kimi-K3-DSpark-MLA-NPU` | Atlas 800I A3 | [ModelScope](https://modelscope.cn/models/Eco-Tech/Kimi-K3-DSpark-MLA-NPU) | Draft model for DSpark speculative decoding; further trained by Ant Group. Download in addition to the target model. |
+| `Kimi-K3-w4a8-mxfp-QuaRot` (W4A8 MXFP) | 950DT products (8 devices per node).<br>• Mixed deployment: 4 nodes.<br>• PD deployment: 8 nodes. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot) | Target model with W4A8 MXFP quantization and QuaRot rotation. |
+| `Kimi-K3-DSpark-MLA-NPU` | Atlas 800I A3 | [ModelScope](https://modelscope.cn/models/Eco-Tech/Kimi-K3-DSpark-MLA-NPU) | Draft model for DSpark speculative decoding; further trained by a third-party partner. Download in addition to the target model. |
 | `Kimi-K3-DSpark-Block5` | 950DT products | [ModelScope](https://modelscope.cn/models/Inferact/Kimi-K3-DSpark-Block5) | Draft model for DSpark speculative decoding. Download in addition to the target model. |
 
 The target checkpoint directory must contain the model configuration, tokenizer, image processor, and model weight files required by the published Kimi K3 package. For DSpark speculative decoding in mixed, PD separation, or pooled PD deployments, select the draft-model checkpoint for your platform from the table above.
@@ -50,6 +52,8 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 ### 4.1 Docker Image Installation
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
 Select an image based on your host operating system and start it on every node. For more container options, refer to [installation requirements](../../getting_started/installation.md#installation-requirements).
 
@@ -157,13 +161,13 @@ Select an image based on your host operating system and start it on every node. 
 
 ### 4.2 Source Code Installation
 
-If you don't want to use the docker image as above, you can also build all from source:
+If you don't want to use the Docker image as above, you can also build all from source:
 
 - Install `vllm-ascend` from source; refer to [installation](../../getting_started/installation.md).
 
 If you want to deploy multi-node environment, you need to set up environment on each node.
 
-Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsing are registered by vLLM Ascend. Use a vLLM and vLLM Ascend source revision that matches the validated version in this document.
+Kimi K3 configuration, multimodal processing, reasoning parsing, and tool parsing are registered by vLLM Ascend. For Atlas 800I A3 and 950DT products, check out the vLLM and vLLM Ascend tags listed in [Section 1](#1-introduction) on every node before building from source.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
@@ -700,7 +704,7 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
 ### 5.2 Basic Eight-Node PD Separation Deployment
 
-The validated PD separation topology uses eight nodes: four Prefill nodes and four Decode nodes. 950DT products uses DP1/TP8/PP4 on Prefill with layer partition `24,24,24,21`, and DP4/TP8 on Decode. Atlas 800I A3 uses DP1/TP16/PP4 on Prefill with layer partition `25,25,24,19`, and DP4/TP16 on Decode.
+The validated PD separation example uses one Prefill (P) instance on P0–P3 and one Decode (D) instance on D0–D3, with four nodes per instance and eight nodes in total. The example uses a 1:1 ratio. Choose the number of Prefill and Decode instances independently to match your workload. 950DT products uses DP1/TP8/PP4 on Prefill with layer partition `24,24,24,21`, and DP4/TP8 on Decode. Atlas 800I A3 uses DP1/TP16/PP4 on Prefill with layer partition `25,25,24,19`, and DP4/TP16 on Decode.
 
 Refer to [PD Disaggregation with Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general service workflow.
 
@@ -1101,7 +1105,7 @@ On every Prefill node, including rank 0, `<PD_MASTER_IP>` and `<DP_RPC_PORT>` ar
 
 Configure independent master addresses, RPC ports, and vLLM port ranges for the Prefill and Decode groups.
 
-After the engines start, configure and start the load-balancing proxy as described in [PD Disaggregation with Mooncake](../features/pd_disaggregation_mooncake_multi_node.md#start-the-service).
+Once all engines are ready, configure and start the load-balancing proxy using the **Non-layerwise** tab in [Example Proxy for Deployment](../features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment). Send client requests to the proxy endpoint.
 
 Key PD settings:
 
@@ -1125,7 +1129,7 @@ Key PD settings:
 
 ### 5.3 Long-Context and 1M PD Separation Deployment
 
-This deployment uses the same eight-node topology as [Section 5.2](#52-basic-eight-node-pd-separation-deployment): four Prefill nodes and four Decode nodes. Compared with the basic 256k configuration, set `--max-model-len 1048576` on both roles and enable DCP on Decode (`8` on 950DT products or `16` on A3). All other service parameters remain the same.
+This deployment uses the same layout as [Section 5.2](#52-basic-eight-node-pd-separation-deployment), with one four-node Prefill instance and one four-node Decode instance in the example. Choose the number of instances for each role to match your workload. Compared with the basic 256k configuration, set `--max-model-len 1048576` on both roles. In the `vllm serve` command in `run_dp_template.sh` on each Decode node, set `--decode-context-parallel-size 8` on 950DT products or `--decode-context-parallel-size 16` on A3. All other service parameters remain the same.
 
 When the total input and output length is greater than **65536 tokens**, we recommend enabling DCP on Decode. The 1M limit of `1048576` tokens includes both input and output; reserve space for the generated response.
 
@@ -1512,7 +1516,7 @@ On every Prefill node, including rank 0, `<PD_MASTER_IP>` and `<DP_RPC_PORT>` ar
 
 Configure independent master addresses, RPC ports, and vLLM port ranges for the Prefill and Decode groups.
 
-After the engines start, configure and start the load-balancing proxy as described in [PD Disaggregation with Mooncake](../features/pd_disaggregation_mooncake_multi_node.md#start-the-service).
+Once all engines are ready, configure and start the load-balancing proxy using the **Non-layerwise** tab in [Example Proxy for Deployment](../features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment). Send client requests to the proxy endpoint.
 
 Key PD settings:
 
@@ -1540,7 +1544,7 @@ Wait until the Prefill and Decode engines are ready, then start the proxy using 
 
 ### 5.4 Pooled PD Separation Deployment
 
-This deployment extends the A3 and 950DT products four-Prefill-node, four-Decode-node configurations in [Section 5.2](#52-basic-eight-node-pd-separation-deployment) with MemCache-backed KV Cache Pool. Prefill uses DP1/PP4 and Decode uses DP4; TP is `16` on A3 and `8` on 950DT products.
+This deployment extends the A3 and 950DT products configurations in [Section 5.2](#52-basic-eight-node-pd-separation-deployment) with MemCache-backed KV Cache Pool. The example uses one four-node Prefill instance and one four-node Decode instance. Choose the number of instances for each role to match your workload. Prefill uses DP1/PP4 and Decode uses DP4; TP is `16` on A3 and `8` on 950DT products.
 
 #### 5.4.1 Install MF
 
@@ -1582,7 +1586,7 @@ ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
-Use [`mem_scan.py`](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine the available memory on every node. Assuming the scan reports at least 600 GB of available memory, manually create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` on every node with the following content; Replace `<META_SERVICE_IP>` with the MetaService node IP and change the DRAM capacity to values validated for that node:
+Use [`mem_scan.py`](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py) to determine the available memory on every node. Assuming the scan reports at least 600 GB of available memory, manually create `<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf` on every node with the following content. Replace `<META_SERVICE_IP>` with the MetaService node IP and change the DRAM capacity to values validated for that node:
 
 ```ini
 # MetaService node IP
@@ -1647,7 +1651,7 @@ python3 memcache_standalone.py
 
 Wait until every node prints `Successfully initialized MemCache.` before starting the vLLM engines.
 
-#### 5.4.5 Create the pooled vLLM engine templates
+#### 5.4.5 Create the pooled vLLM engine templates {: #545-create-the-pooled-vllm-engine-templates}
 
 The pooled templates use the A3 and 950DT products service settings from [Section 5.2](#52-basic-eight-node-pd-separation-deployment), with `MultiConnector` combining `MooncakeConnectorV2` for PD transfer and `AscendStoreConnector` for the MemCache-backed pool. Keep `MMC_LOCAL_CONFIG_PATH` set to the local MemCache configuration file. Prefill and Decode must use equal TP: `8` on 950DT products or `16` on A3, passed as the seventh template argument (`$7`).
 
@@ -2110,7 +2114,7 @@ On every Prefill node, including rank 0, `<PD_MASTER_IP>` and `<DP_RPC_PORT>` ar
 
 Configure independent master addresses, RPC ports, and vLLM port ranges for the Prefill and Decode groups.
 
-After all engines are ready, start the load-balancing proxy as described in [PD Disaggregation with Mooncake](../features/pd_disaggregation_mooncake_multi_node.md#start-the-service).
+Once all engines are ready, configure and start the load-balancing proxy using the **Non-layerwise** tab in [Example Proxy for Deployment](../features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment). Send client requests to the proxy endpoint.
 
 ## 6 Functional Verification
 
@@ -2230,7 +2234,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 Use `vllm bench serve` to measure the online serving performance of the Kimi K3 service. The following is a minimal example for eight 128K-input, 1K-output requests. Replace the service address, model path, dataset path, and result directory for the target environment.
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ```shell
 export DATA_NUM=8
@@ -2286,3 +2290,7 @@ A: Configure `--tokenizer-mode kimi_k3`, `--enable-auto-tool-choice`, `--reasoni
 A: TP size must divide the checkpoint's attention-head count. It also affects KDA state layout and expert placement, so validate memory capacity and communication performance together.
 - **Q: How is DSpark enabled in PD separation?**
 A: Download the platform-specific DSpark checkpoint listed in [Section 3.1](#31-model-weight), and set `DRAFT_MODEL_PATH` on both Prefill and Decode nodes to its local directory. Use the role-specific `--speculative-config` shown in Sections 5.2, 5.3, or 5.4, keeping the same draft checkpoint and `num_speculative_tokens` on both sides. Prefill must retain `--enforce-eager`.
+
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

@@ -1,5 +1,7 @@
 # ACL Graph
 
+ACL Graph is the Ascend realization of vLLM static graph execution. This document introduces the platform integration points, the extra constraints introduced by ACL graph capture, and the attention parameter update mechanisms used during replay, and is intended for developers who need to understand or extend graph mode support in vllm-ascend.
+
 ## Overview
 
 ACL Graph is the Ascend realization of vLLM static graph execution. Upstream vLLM and PyTorch documents already describe the generic graph model, including `CUDAGraphMode`, runtime dispatch, batch descriptors, bucketing and padding, and the definitions of full graph and piecewise graph. This document focuses on what is specific to Ascend in `vllm-ascend`: the platform integration points, the extra constraints introduced by ACL graph capture, and the mechanisms used to keep attention parameters correct during replay.

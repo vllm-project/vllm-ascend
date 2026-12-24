@@ -18,7 +18,7 @@ The xxx feature is supported since vLLM-Ascend x.x.x / MindIE x.x.x. Through the
 | Core Function | Description |
 |----------|------|
 | Multi-medium awareness | Supports NPU HBM / CPU / Disk three-tier cache hit query, with weighted scoring by medium weight |
-| Dynamic probe interval | Dynamically adjusts the probe period based on NPU AI Cube utilization (20s when busy, 5s when idle) |
+| Dynamic probe interval | Dynamically adjusts the probe period based on NPU AI Core utilization (20s when busy, 5s when idle) |
 
 ### Working Principle (Optional)
 
@@ -41,9 +41,9 @@ The xxx feature is supported since vLLM-Ascend x.x.x / MindIE x.x.x. Through the
 └──────────┘                └──────────┘                └──────────┘
 ```
 
-1. **xxx**：xxx.
-2. **xxx**：xxx.
-3. **xxx**：xxx.
+1. **xxx**: xxx.
+2. **xxx**: xxx.
+3. **xxx**: xxx.
 
 *For example: automatic elastic scaling, virtual push health probing, KV Cache affinity scheduling capability deployment*
 
@@ -92,7 +92,7 @@ This feature applies to the following scenarios:
 | Model | Verified Qwen3-8B, Qwen3-30B-A3B, DeepSeek-V3.1-W8A8 |
 | Feature Mutual Exclusion | Does not support simultaneous use with xx feature |
 | Software Dependencies | CANN >= 8.5.0, HDK >= 25.5, Mooncake >= 0.3.11.post1 |
-| Other Limitations | Requires explicit device mapping; inter-node network requires 10Gbps+ |
+| Other Limitations | Requires explicit device mapping; inter-node network requires 10Gbit/s+ |
 | Solution Constraints | RFC-001: xxx function is limited, refer to `http://xxx/rfc/001` |
 
 ## Feature Usage
@@ -131,7 +131,7 @@ This feature applies to the following scenarios:
 
 *Scenario description: Corresponds to Scenario 1 in "Usage Scenarios", applicable to xxx conditions.*
 
-**Online Inference（Server Mode）**：
+**Online Inference (Server Mode)**:
 
 ```bash
 vllm serve Qwen/Qwen3-8B \
@@ -144,7 +144,7 @@ Key parameter description:
 |------|------|
 | `xxx_config.enabled` | Enables this feature, default false |
 
-**Offline Inference（Python API）**：
+**Offline Inference (Python API)**:
 
 ```python
 from vllm import LLM
@@ -213,7 +213,7 @@ outputs = llm.generate("Hello, how are you?")
 
 *Note that every operation step should be presented, avoiding situations where users are assumed to already know certain steps and they are not provided, for example: the command to enter a directory.*
 
-> **Writing Requirements**
+> **Writing Requirements**:
 >
 > - Provide clear verification commands (e.g., `curl`, `kubectl`, log keyword checks, API requests).
 > - Give the expected output or success indicators (e.g., HTTP 200, a specific keyword appearing in logs, a response containing a specific field).

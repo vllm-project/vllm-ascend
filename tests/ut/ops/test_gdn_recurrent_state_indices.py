@@ -76,7 +76,7 @@ def test_decode_indices_match_request_slot_layout(query_lens, num_padding):
     indices_full = block_table[:, 0]
 
     scheduled = np.array(query_lens + [0] * num_padding, dtype=np.int64)
-    req_indices = np.repeat(np.arange(total_rows), scheduled)
+    req_indices: np.ndarray = np.repeat(np.arange(total_rows), scheduled)
     num_decode_tokens = sum(1 for q in query_lens if q == 1)
 
     flattened = _flatten_recurrent_state_indices(indices_full, num_decode_tokens)

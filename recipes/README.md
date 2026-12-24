@@ -11,6 +11,14 @@ The [recipes renderer](https://github.com/vllm-project/recipes) owns the site,
 command builder, JSON API, schema, and shared vocabulary. Adding this
 directory does not register a website source or change published pages.
 
+## Overlay templates
+
+Start with the [English template](recipe-overlay-template.yaml) or the
+[Chinese template](recipe-overlay-template.zh-CN.yaml). Both use the same
+example IDs. Copy the active A01 example into the overlay for your model,
+replace the placeholders, and merge only the sections you need. The renderer
+skips these templates when it assembles published recipes.
+
 ## Layout and ownership
 
 ```text

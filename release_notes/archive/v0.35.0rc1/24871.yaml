@@ -1,0 +1,8 @@
+pr: 24871
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3 Union prefill avoids repeated per-layer counting and sorting
+      on supported CANN fused TopK batches with A3 BF16 or A5 BF16/FP8 KV
+      caches. With A5 FP8 KV caches, fused query preparation now produces FP8
+      queries directly for GBSA decode and Union prefill.

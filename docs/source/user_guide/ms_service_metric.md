@@ -28,7 +28,7 @@ The output can be scraped by Prometheus and visualized in Grafana. Use `ms-servi
 
 ## Metric Level
 
-Ascend-owned handlers record a `MetricSpec` only when its `level` is less than or equal to the active level. Hooks stay installed for the life of the process. The next sample in that process uses the new level.
+Ascend-owned handlers record a `MetricSpec` only when its `level` is less than or equal to the active level. Hooks stay installed for the life of the process, so when the level changes, the next sample in that process uses the new level.
 
 | Value | Name | Recorded metrics |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ The API server sends a utility RPC to every EngineCore, the same path as `POST /
 
 > **Do not mix the two channels.** The endpoint sets the level **in memory only**; it does not write `metrics.level` back to `runtime_config.json`. The file and the endpoint are separate channels — pick one per deployment. If you use the endpoint and then edit `runtime_config.json` afterwards (even an unrelated key), the file edit changes the digest, the next poll re-applies the whole file, and `metrics.level` silently resets to the file's stale value with no trace in the changes log. To make a level survive a restart or a file edit, put it in `runtime_config.json` (or `additional_config.runtime_config`) instead of calling the endpoint.
 
-This level applies to handlers that record through `vllm_ascend.observability.ms_metrics.handlers.common`. Metrics emitted by `ms_service_metric.provider_handlers` (scheduler, model-runner phase, and memory) follow the `ms-service-metric` on/off switch. Lowering the level stops new samples. Series already created in the Prometheus registry remain until the process exits.
+This level applies to handlers that record through `vllm_ascend.observability.ms_metrics.handlers.common`. Metrics emitted by the framework - the provider handlers in `ms_service_metric.provider_handlers` (scheduler, model-runner phase, memory) and the framework's default handler - follow the `ms-service-metric` on/off switch. Lowering the level stops new samples. Series already created in the Prometheus registry remain until the process exits.
 
 Declare `level` on a new expensive metric. The default is `basic`:
 
@@ -97,10 +97,12 @@ vLLM Ascend-owned metric configurations are stored as YAML files in `vllm_ascend
 
 1. Identify the target function and add its fully qualified `module:Class.method` name as `symbol`.
 2. Reuse a stable handler from `ms_service_metric.provider_handlers` when it provides the required data processing.
-3. For Ascend-specific processing, add a handler module `vllm_ascend/observability/ms_metrics/handlers/<feature>.py`, re-export the handler in `handlers/__init__.py`, and reference it as `vllm_ascend.observability.ms_metrics.handlers:function_name`. Reuse the shared helpers in `handlers/common.py` instead of re-implementing them: declare each metric as a `MetricSpec` (name, type, label names, and optional `level`) and pass the specs to `register_metrics`. Pick the `level` by the rule in [Metric Level](#metric-level) — overhead versus how often the metric is consulted. Record samples with `record_metric`, and skip expensive collection when `metric_enabled(spec)` is false. Wrap recording code in `safe_recording` for failure isolation. `common.py` is the only module that imports `ms_service_metric`, so feature handlers take `MetricType` and the helpers from there.
-4. Since we are using a custom handler, metrics cannot be configured in the YAML file. Declare the metric in code as a `MetricSpec` (step 3) — a custom handler entry must contain only `symbol` and `handler`. Then update `tests/ut/observability/test_ms_metrics_provider.py`.
+3. If the point needs no processing of its own - a counter of one per call - leave the `handler` field out and declare the metric in the `metrics` block. The framework's default handler follows the factory convention, so it takes the metric from the YAML: a `counter` without an `expr` counts one per call. Do not declare a `labels` block on such an entry: a label asks the default handler for the locals of the hooked function, and the framework captures the locals by injecting bytecode into the function. The injection inserts its exit hook before `RETURN_VALUE`, and Python 3.12 - the version of the deployment images - emits `RETURN_CONST` instead, so the exit hook is never inserted and the counter stays at zero without a word in the logs.
+4. If the point needs a label, use `ms_service_metric.provider_handlers:phase_all_handler` and keep the `metrics` block with the label. It counts one per call for a `counter` without an `expr` and evaluates the label expressions against the return value of the hooked function, so it stays on the wrap path and the label is recorded.
+5. For Ascend-specific processing, add a handler module `vllm_ascend/observability/ms_metrics/handlers/<feature>.py`, re-export the handler in `handlers/__init__.py`, and reference it as `vllm_ascend.observability.ms_metrics.handlers:function_name`. Reuse the shared helpers in `handlers/common.py` instead of re-implementing them: declare each metric as a `MetricSpec` (name, type, label names, and optional `level`) and pass the specs to `register_metrics`. Pick the `level` by the rule in [Metric Level](#metric-level) — overhead versus how often the metric is consulted. Record samples with `record_metric`, and skip expensive collection when `metric_enabled(spec)` is false. Wrap recording code in `safe_recording` for failure isolation. `common.py` is the only module that imports `ms_service_metric`, so feature handlers take `MetricType` and the helpers from there.
+6. Since we are using a custom handler, metrics cannot be configured in the YAML file. Declare the metric in code as a `MetricSpec` (step 5) — a custom handler entry must contain only `symbol` and `handler`. Then update `tests/ut/observability/test_ms_metrics_provider.py`.
 
-A `metrics` block is only valid for entries that reference a provider built-in handler (e.g. `ms_service_metric.provider_handlers:*`), which follows the framework's factory convention. A custom handler with a `metrics` block is treated as a factory, fails the factory call, and silently falls back to a pass-through hook, so the metric is never recorded.
+A `metrics` block is valid for entries that reference a provider built-in handler (e.g. `ms_service_metric.provider_handlers:*`) and for entries without a `handler`, because both follow the framework's factory convention. A custom handler with a `metrics` block is treated as a factory, fails the factory call, and silently falls back to a pass-through hook, so the metric is never recorded.
 
 Example of a custom handler entry:
 
@@ -117,6 +119,19 @@ Example of a provider built-in entry, which keeps its `metrics` block:
   metrics:
     - name: executor:model_runner_execute_model:duration
       type: histogram
+```
+
+Example of a provider built-in entry that carries a label:
+
+```yaml
+- symbol: vllm_ascend.core.recompute_scheduler:RecomputeScheduler._finish_recomputed_request
+  handler: ms_service_metric.provider_handlers:phase_all_handler
+  metrics:
+    - name: scheduler:ascend_preempt_outcome_total
+      type: counter
+      labels:
+        - name: reason
+          expr: "'recompute'"
 ```
 
 Keep configurations and handlers aligned with the vLLM Ascend implementation. A missing symbol disables only the affected metric and must not affect inference.

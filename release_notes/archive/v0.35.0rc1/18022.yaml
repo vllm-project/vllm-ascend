@@ -1,0 +1,9 @@
+pr: 18022
+entries:
+  - category: breaking
+    text: >-
+      AscendStoreConnector now submits full layerwise transfer batches without an
+      artificial host-to-device delay. Remove `layerwise_max_transfer_blocks`,
+      `layerwise_max_transfer_bytes`, and `h2d_stagger_us` from
+      `kv_connector_extra_config` when upgrading because these settings are now ignored.
+      Deployments using the previous defaults already used full batches and zero delay.

@@ -40,7 +40,6 @@ import os
 import sys
 import types
 import weakref
-from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -53,6 +52,7 @@ from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
     NPUIPCWeightTransferEngine,
 )
 from vllm_ascend.distributed.weight_transfer.packed_tensor import NPUPackedIpcChunk
+from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.npu_ipc_engine"
 
@@ -115,7 +115,10 @@ def test_unpacked_send_stores_reduce_tensor_args_only():
     rebuild_args = (None, None, None, None, None, None, 999, None)
     fake_reduce = MagicMock(return_value=("rebuild_func_sentinel", rebuild_args))
 
-    with patch("vllm.distributed.weight_transfer.ipc_engine.reduce_tensor", fake_reduce):
+    with (
+        patch("vllm.distributed.weight_transfer.ipc_engine.reduce_tensor", fake_reduce),
+        patch("torch.accelerator.synchronize"),
+    ):
         from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
             NPUIPCTrainerWeightTransferEngine,
         )
@@ -156,14 +159,12 @@ def test_receive_weights_rebuilds_with_rebuild_npu_tensor():
     # Sender stores 999 at index 6; the receiver must overwrite it.
     rebuild_args = (None, None, None, None, None, None, 999, None)
 
-    kwargs = dict(
+    update_info = NPUIPCWeightTransferEngine.update_info_cls(
         names=["model.weight"],
         dtype_names=["float32"],
         shapes=[[3]],
         ipc_handles=[{npu_uuid: rebuild_args}],
     )
-
-    update_info = NPUIPCWeightTransferEngine.update_info_cls(**kwargs)
 
     engine = object.__new__(NPUIPCWeightTransferEngine)
     received: dict[str, list[tuple[str, torch.Tensor]]] = {}
@@ -202,13 +203,17 @@ def test_finish_weight_update():
     engine.model = MagicMock()
     engine.model_config = MagicMock()
     engine.device = torch.device("cpu")
+    engine.config = types.SimpleNamespace(allow_partial_updates=False)
     engine._packed_importer = MagicMock()
     mock_finalize = MagicMock()
 
     with _patch_reload_module(finalize=mock_finalize):
         engine.finish_weight_update()
 
-    mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device)
+    if vllm_version_is("0.35.0"):
+        mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device)
+    else:
+        mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device, allow_partial=False)
     engine._packed_importer.close.assert_called_once_with()
 
 
@@ -372,6 +377,7 @@ def test_packed_export_imported_once_with_fresh_payload_and_release(cleanup):
     """Multiple chunks share an import, but load fresh independent weights."""
 
     def fake_base_init(self, config, vllm_config, device, model):
+        self.config = types.SimpleNamespace(allow_partial_updates=False)
         self.device, self.model = device, model
         self.model_config = None
 
@@ -414,7 +420,13 @@ def test_packed_export_imported_once_with_fresh_payload_and_release(cleanup):
         assert imports[0]() is None
         # Cleanup is idempotent; a later update must open a new mapping.
         getattr(engine, cleanup)()
-        next_info = replace(info, ipc_handles={"node-0": (None,) * 6 + (999, "export-2")})
+        next_info = engine.update_info_cls(
+            names=["w"],
+            dtype_names=["float32"],
+            shapes=[[2]],
+            tensor_sizes=[8],
+            ipc_handles={"node-0": (None,) * 6 + (999, "export-2")},
+        )
         engine.receive_weights(next_info)
         assert len(imports) == 2
         engine.shutdown()

@@ -1,5 +1,7 @@
 # CPU Binding
 
+This document introduces CPU binding, an Ascend-native host-side optimization that controls CPU placement for vLLM workers on ARM servers, covering strategy selection, CPU pool construction, role split and conditional host tuning, and applies to operators deploying inference services on multi-socket ARM servers.
+
 ## Overview
 
 CPU binding is an **Ascend-native host-side optimization** for vLLM workers on
@@ -236,7 +238,7 @@ This avoids overlapping CPU pools even when the two workers are launched as inde
 
 The allocator logs the selected mode and allocation plan:
 
-```text
+```output
 [cpu_bind_mode] mode=topo_affinity rank=0 visible_npus=[0]
 The CPU allocation plan is as follows:
 NPU0: main=[...] acl=[...] release=[...]
@@ -246,7 +248,7 @@ NPU0: main=[...] acl=[...] release=[...]
 release fields. UVB polling thread binding is reported separately when matching
 threads are found:
 
-```text
+```output
 [cpu_bind_mode] mode=topo_affinity rank=0 visible_npus=[0]
 The CPU allocation plan is as follows:
 Ascend 950 NPU0: worker=[...]

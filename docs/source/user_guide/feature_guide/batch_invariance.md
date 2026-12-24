@@ -10,7 +10,7 @@
     To install the batch invariance custom operator library, set `VLLM_BATCH_INVARIANT=1` before building vllm-ascend.
     For installation instructions, see [installing in an existing CANN environment](../../getting_started/installation.md#installation-existing-cann-install).
 
-This document shows how to enable batch invariance in vLLM-Ascend. Batch invariance ensures that the output of a model is deterministic and independent of the batch size or the order of requests in a batch.
+This document shows how to enable batch invariance in vLLM Ascend. Batch invariance ensures that the output of a model is deterministic and independent of the batch size or the order of requests in a batch.
 
 ## Motivation
 
@@ -31,7 +31,7 @@ Batch invariance requires custom operators for Atlas A2, A3, and 950PR&950DT Pro
 
 The `batch_invariant_ops` build and installation process consists of two stages as in the [build_batch_invariant_ops.sh](https://github.com/vllm-project/vllm-ascend/blob/main/csrc/build_batch_invariant_ops.sh), which must run in order:
 
-1. Install the operator run package. It provides the device-side batch-invariant operators implemented with AscendC.
+1. Install the operator run package. It provides the device-side batch-invariant operators implemented with Ascend C.
 2. Build and install the `batch_invariant_ops` wheel. It provides the PyTorch extension interfaces that invoke the AscendC operators.
 
 !!! note

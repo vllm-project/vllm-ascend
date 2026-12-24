@@ -26,7 +26,18 @@ success. Metric declaration stays solely in code via :class:`MetricSpec`
 (``label_names`` and ``level`` cannot be expressed in the yaml block anyway).
 Entries that point at provider built-ins (e.g.
 ``ms_service_metric.provider_handlers:phase_all_handler``) do follow the
-factory convention and keep their ``metrics`` blocks.
+factory convention and keep their ``metrics`` blocks. An entry without a
+``handler`` uses the framework's default handler, which is a factory as
+well: it declares the metric in the yaml and keeps its ``metrics`` block.
+Such an entry must not declare a ``labels`` block: a label asks the default
+handler for the locals of the hooked function, and the framework captures
+the locals by injecting bytecode into the function. The injection inserts its
+exit hook before ``RETURN_VALUE``, and Python 3.12 - the version of the
+deployment images - emits ``RETURN_CONST`` instead, so the exit hook is never
+inserted and the counter stays at zero. Use
+``ms_service_metric.provider_handlers:phase_all_handler`` for an entry that
+needs a label: it evaluates the label expressions against the return value of
+the hooked function, so it stays on the wrap path.
 """
 
 import contextlib
@@ -36,7 +47,29 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from ms_service_metric.provider_api import MetricType, get_metric_recorder  # type: ignore[import-not-found]
+try:
+    from ms_service_metric.provider_api import MetricType, get_metric_recorder  # type: ignore[import-not-found]
+
+    PROVIDER_AVAILABLE = True
+except ImportError:
+    # ms_service_metric is optional: vLLM Ascend runs inference without it.
+    # Degrade here rather than raising, because CPython never caches a failed
+    # import. A call site that imports a handler module per step would
+    # otherwise re-walk sys.meta_path and raise on every single step.
+    class _AbsentMetricType:
+        """Stand-in for the members handlers reference at import time."""
+
+        COUNTER = "counter"
+        GAUGE = "gauge"
+        HISTOGRAM = "histogram"
+
+    MetricType = _AbsentMetricType  # type: ignore[misc,assignment]
+    PROVIDER_AVAILABLE = False
+
+    def get_metric_recorder():  # type: ignore[misc]
+        """Return no recorder so every recording path stays dark."""
+        return None
+
 
 from vllm_ascend.observability.ms_metrics.level import (
     METRIC_LEVEL_BASIC,
@@ -50,6 +83,7 @@ __all__ = [
     "METRIC_LEVEL_DETAIL",
     "MetricSpec",
     "MetricType",
+    "PROVIDER_AVAILABLE",
     "get_metric_level",
     "invoke_original",
     "metric_enabled",
@@ -78,8 +112,12 @@ class MetricSpec:
 
 
 def metric_enabled(spec: MetricSpec) -> bool:
-    """Return whether ``spec`` should be sampled at the active level."""
-    return spec.level <= get_metric_level()
+    """Return whether ``spec`` should be sampled at the active level.
+
+    Also false without the provider, so handlers skip their host-side work
+    instead of recording into a recorder that cannot exist.
+    """
+    return PROVIDER_AVAILABLE and spec.level <= get_metric_level()
 
 
 def register_metrics(

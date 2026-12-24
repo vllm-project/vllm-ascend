@@ -67,9 +67,9 @@ concurrency:
 
 jobs:
   select-all-tests:
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.full-scope.outputs.has_tests }}
       test_groups: ${{ steps.full-scope.outputs.test_groups }}
@@ -110,7 +110,7 @@ jobs:
             echo "::error file=.github/vllm-main-verified.commit::invalid vLLM main commit: ${main_commit}"
             exit 1
           }
-          [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]] || {
+          [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$ ]] || {
             echo "::error file=.github/vllm-release-tag.commit::invalid vLLM release tag: ${release_tag}"
             exit 1
           }
@@ -122,7 +122,6 @@ jobs:
       - name: Select all tests
         id: full-scope
         run: |
-          pip install regex pyyaml
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/select_tests.py --all-tests
 
@@ -161,9 +160,9 @@ jobs:
       upload_timing: ${{ inputs.update_est_times }}
 
   daily-select-tests:
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_daily_a2: ${{ steps.resolve.outputs.has_daily_a2 }}
       daily_a2_tests: ${{ steps.resolve.outputs.daily_a2_tests }}
@@ -192,7 +191,6 @@ jobs:
             }}
         run: |
           set -euo pipefail
-          pip install pyyaml -q
           if [ -n "$DAILY_CONFIG_INPUT" ]; then
             printf '%s' "$DAILY_CONFIG_INPUT" > daily_config.yaml
             echo "source=inline" >> "$GITHUB_OUTPUT"
@@ -219,19 +217,10 @@ jobs:
     name: Dispatch Nightly-A2 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a2 == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a2 with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -249,19 +238,10 @@ jobs:
     name: Dispatch Nightly-A3 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a3 == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a3 with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -279,19 +259,10 @@ jobs:
     name: Dispatch Nightly-A3-560T daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a3_560t == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a3-560t with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -309,19 +280,10 @@ jobs:
     name: Dispatch Nightly-A5 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a5 == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install gh
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch nightly-a5 with daily subset
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -338,7 +300,9 @@ jobs:
   update-estimated-times:
     needs: [run-all-tests]
     if: ${{ !cancelled() && inputs.update_est_times }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - uses: actions/checkout@v7
         with:
@@ -350,29 +314,27 @@ jobs:
           path: timing-artifacts/
           merge-multiple: false
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: pip install pyyaml
-
       - name: Update estimated_times from timing data
         run: |
           python3 .github/workflows/scripts/update_estimated_times.py \
             --timing-dir timing-artifacts/ \
-            --config .github/workflows/scripts/estimated_times.yaml
+            --config .github/workflows/configs/estimated_times.yaml
 
       - name: Check for changes
         id: check
         run: |
-          if git diff --quiet .github/workflows/scripts/estimated_times.yaml; then
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if git diff --quiet .github/workflows/configs/estimated_times.yaml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No changes to estimated_times.yaml."
           else
+            status=$?
+            if (( status != 1 )); then
+              exit "$status"
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "estimated_times.yaml has been updated:"
-            git diff .github/workflows/scripts/estimated_times.yaml
+            git diff .github/workflows/configs/estimated_times.yaml
           fi
 
       - name: Setup git remote
@@ -389,7 +351,7 @@ jobs:
         run: |
           BRANCH="auto/update-estimated-times-${{ github.run_id }}"
           git checkout -b "$BRANCH"
-          git add .github/workflows/scripts/estimated_times.yaml
+          git add .github/workflows/configs/estimated_times.yaml
           git commit -s -m "[CI] Auto-update estimated test times in estimated_times.yaml"
           git push -f fork "$BRANCH"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
@@ -416,7 +378,7 @@ jobs:
                   'This PR was auto-generated by the **Update estimated test times** ' +
                   '[workflow](' + process.env.RUN_URL + ').\n\n' +
                   'It updates the `estimated_times` values in ' +
-                  '`.github/workflows/scripts/estimated_times.yaml` based on actual elapsed ' +
+                  '`.github/workflows/configs/estimated_times.yaml` based on actual elapsed ' +
                   'times collected from CI workflow runs.\n\n' +
                   '### Methodology\n\n' +
                   '- Each test job uploads its elapsed time as a `timing-data-*` ' +
