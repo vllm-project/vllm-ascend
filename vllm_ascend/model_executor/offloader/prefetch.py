@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 import torch_npu
 from vllm.logger import logger
-from vllm.model_executor.offloader.base import get_offloader
 from vllm.model_executor.offloader.prefetch import (
     ParamInfo as VllmParamInfo,
 )
@@ -26,20 +25,6 @@ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 # mark
 _ASCEND_PREFETCH_NZ_WEIGHT_ATTR = "_vllm_ascend_prefetch_offload_nz_weight"
-
-
-def find_prefetched_parameter(params: dict[str, nn.Parameter]) -> str | None:
-    """Check actual slot assignments for both vLLM auto and Ascend prefetch."""
-    offloader = get_offloader()
-    if not isinstance(offloader, PrefetchOffloader):
-        return None
-
-    names = {param: name for name, param in params.items()}
-    for module in offloader.module_offloaders:
-        for entry in module._param_offloaders.values():
-            if entry._gpu_buffer is not None and entry._param in names:
-                return names[entry._param]
-    return None
 
 
 def mark_prefetch_offload_nz_weight(param: nn.Parameter) -> None:

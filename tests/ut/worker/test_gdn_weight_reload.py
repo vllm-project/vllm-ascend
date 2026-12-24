@@ -90,7 +90,6 @@ def _make_worker(model, use_v2=True):
     worker.use_v2_model_runner = use_v2
     config = SimpleNamespace(
         model_config=SimpleNamespace(quantization=None),
-        speculative_config=None,
         load_config=SimpleNamespace(release_weight_page_cache=False),
         lora_config=None,
     )

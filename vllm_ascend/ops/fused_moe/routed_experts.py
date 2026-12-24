@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 from collections.abc import Iterable
-from functools import lru_cache, wraps
+from functools import lru_cache
 from typing import cast
 
 import torch
@@ -28,7 +28,6 @@ from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoERou
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -60,11 +59,6 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRo
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.weight_reload import (
-    finalize_expert_weight_reload,
-    load_expert_weight,
-    prepare_expert_weight_reload,
-)
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     _should_trans_nz,
@@ -395,7 +389,7 @@ class EplbExpertTensorList(list[torch.Tensor]):
         return NotImplemented
 
 
-class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore[no-redef]
+class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     """Ascend-owned routed expert container.
 
     This keeps Ascend quant-method selection with the expert weight owner,
@@ -446,26 +440,6 @@ class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore
                     f"{type(scheme).__name__} does not support non-gated activation {moe_config.activation.value}."
                 )
         return method
-
-    def validate_weight_reload(self) -> None:
-        prepare_expert_weight_reload(self)
-
-    @wraps(RoutedExperts.weight_loader)
-    def weight_loader(
-        self,
-        param: torch.nn.Parameter,
-        loaded_weight: torch.Tensor,
-        weight_name: str,
-        shard_id: str,
-        expert_id: int,
-        return_success: bool = False,
-    ) -> bool | None:
-        return load_expert_weight(
-            self, super().weight_loader, param, loaded_weight, weight_name, shard_id, expert_id, return_success
-        )
-
-    def process_weights_after_loading(self) -> None:
-        finalize_expert_weight_reload(self)
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:
