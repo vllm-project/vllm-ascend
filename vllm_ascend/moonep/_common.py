@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 import torch
 
 ACLSHMEM_DATA_OP_MTE = 0x01
