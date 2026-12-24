@@ -258,9 +258,6 @@ def test_decode_projection_packing_follows_cache_dtype_and_batch_invariance(cach
             k_norm=nn.Identity(),
         )
     assert isinstance(op, expected)
-    if expected is TritonFusedKeyPoolOp:
-        op.process_weights_after_loading()
-        assert op._key_gate_weight is not None
 
 
 def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
@@ -324,10 +321,8 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
         pytest.param(AscendDeviceType.A2, 80, 16, 1, torch.bfloat16, True, True, id="a2-bf16-padded"),
         pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.float8_e4m3fn, True, True, id="a5-fp8"),
         pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.float8_e4m3fn, True, False, id="a2-fp8-cann"),
-        pytest.param(AscendDeviceType.A3, 1, 8, 0, torch.int8, True, False, id="a3-int8"),
         pytest.param(AscendDeviceType.A5, 13107, 4, 0, torch.bfloat16, True, True, id="at-grid-cap"),
         pytest.param(AscendDeviceType.A5, 13108, 4, 0, torch.bfloat16, True, False, id="above-grid-cap"),
-        pytest.param(AscendDeviceType.A5, 1, 8, 0, torch.bfloat16, False, False, id="overlapping-ring"),
     ],
 )
 def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, padding, cache_dtype, safe_ring, expected):

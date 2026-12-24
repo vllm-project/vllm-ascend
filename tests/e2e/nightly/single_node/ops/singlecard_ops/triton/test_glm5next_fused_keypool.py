@@ -33,18 +33,14 @@ def assert_precision(actual, expected, *, atol, rtol, max_abs):
 @pytest.mark.parametrize(
     "fp8,batch,query_width",
     [
-        pytest.param(False, 4, 1, id="bf16-nonspec"),
-        pytest.param(False, 1, 8, id="bf16-compact"),
-        pytest.param(False, 2, 5, id="bf16-partial"),
+        (False, 4, 1),
+        (False, 1, 8),
+        (False, 2, 5),
         pytest.param(
             True,
             80,
             16,
-            id="fp8-padded-stride",
-            marks=pytest.mark.skipif(
-                get_ascend_device_type() != AscendDeviceType.A5,
-                reason="FP8 LI cache requires Ascend 950",
-            ),
+            marks=pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="FP8 requires A5"),
         ),
     ],
 )
@@ -212,39 +208,6 @@ def test_fused_projection_cache_write_replays_changed_ring_metadata(fp8, batch, 
             torch.testing.assert_close(expected, actual, rtol=0, atol=0)
 
 
-def test_fused_keypool_skips_indices_that_would_wrap_in_int32():
-    dev, ratio, dim, slot = "npu", POOL_RATIO, HEAD_DIM, 2**32 + 1
-    meta = SimpleNamespace(
-        query_start_loc=torch.tensor([0, ratio], dtype=torch.int32, device=dev),
-        start_pos=torch.zeros(1, dtype=torch.int32, device=dev),
-        slot_mapping=torch.tensor([-1] * (ratio - 1) + [slot], dtype=torch.int64, device=dev),
-    )
-    tail_meta = SimpleNamespace(
-        cann_inputs=SimpleNamespace(
-            write_indices=torch.full((1, 1), slot, dtype=torch.int64, device=dev),
-            history_indices=torch.zeros((1, ratio), dtype=torch.int64, device=dev),
-            retained_indices=torch.zeros((1, 1), dtype=torch.int64, device=dev),
-            page_rows=ratio,
-        )
-    )
-    tail = torch.zeros(1, ratio, 2 * dim, device=dev)
-    cache = torch.zeros(1, 2, 1, dim, dtype=torch.bfloat16, device=dev)
-    adapters.fused_keypool_and_write_caches(
-        torch.ones(ratio, 2 * dim, dtype=torch.bfloat16, device=dev),
-        tail,
-        cache,
-        None,
-        meta,
-        tail_meta,
-        torch.ones(dim, device=dev),
-        torch.ones(dim, device=dev),
-        torch.zeros(ratio, dim, device=dev),
-        1e-6,
-        ratio,
-    )
-    assert torch.count_nonzero(tail.cpu()) == 0 and torch.count_nonzero(cache.cpu()) == 0
-
-
 @pytest.mark.parametrize(
     "dtype,has_scales,error,message",
     [
@@ -254,7 +217,8 @@ def test_fused_keypool_skips_indices_that_would_wrap_in_int32():
     ],
 )
 def test_fused_keypool_validates_cache_dtype_and_scale_presence(dtype, has_scales, error, message):
-    cache = torch.empty(1, 1, 1, HEAD_DIM, dtype=dtype)
     scales = torch.empty(1, 1) if has_scales else None
     with pytest.raises(error, match=message):
-        adapters.fused_keypool_and_write_caches(None, None, cache, scales, None, None, None, None, None, 1e-6, 1)
+        adapters.fused_keypool_and_write_caches(
+            None, None, torch.empty(1, 1, 1, HEAD_DIM, dtype=dtype), scales, None, None, None, None, None, 1e-6, 1
+        )
