@@ -12,6 +12,7 @@ from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
 from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.device.device_op import A5DeviceAdaptor
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
 
@@ -55,6 +56,10 @@ def make_builder(cls, ratio=0):
     builder.start_pos_prefill = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_seqused_k = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_cmp_residual_k = torch.full((4,), -1, dtype=torch.int32)
+    # QLI metadata resolves its quantization mode from the indexer cache spec.
+    builder.kv_cache_spec = SimpleNamespace(
+        dtype=torch.float8_e4m3fn, scale_dtype=torch.float32, scale_dim=1, head_size=8
+    )
     builder.sas_metadata_buffer_size = dsa_v1.SAS_METADATA_BUFFER_SIZE
     builder.sas_metadata_buffer = torch.zeros(builder.sas_metadata_buffer_size, dtype=torch.int32)
     builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
@@ -143,7 +148,7 @@ class TestDSAMetadataBuilders(TestCase):
                 SimpleNamespace(
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
-                    get_dsa_indexer_quant_mode=lambda: 0,
+                    dsa_indexer_uses_packaged_metadata=lambda layout: False,
                 ),
             )
         )
@@ -321,6 +326,63 @@ class TestDSAMetadataBuilders(TestCase):
         self.qli_op.assert_called_once()
         self.sas_op.assert_not_called()
         self.indices_op.assert_not_called()
+
+    def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
+        builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
+        builder.kv_cache_spec = SimpleNamespace(dtype=torch.uint8, scale_dtype=torch.uint8, scale_dim=4, head_size=64)
+        builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZES["packaged"], dtype=torch.int32)
+        packaged_op = Mock(return_value=torch.zeros(1024, dtype=torch.int32))
+
+        with patch.object(
+            dsa_v1,
+            "DeviceOperator",
+            SimpleNamespace(
+                get_packaged_indexer_metadata_op=lambda: packaged_op,
+                dsa_indexer_uses_packaged_metadata=lambda layout: True,
+            ),
+        ):
+            result = builder._build_qli_metadata(
+                {},
+                torch.tensor([0, 1], dtype=torch.int32),
+                torch.tensor([9], dtype=torch.int32),
+                1,
+                36,
+            )
+            # The packed cache layout binds the packaged metadata ABI as well;
+            # its buffer is sized to the widest word count that ABI declares.
+            self.assertEqual(builder.qli_metadata_abi, "packaged")
+            self.assertEqual(builder.qli_metadata_size, dsa_v1.QLI_METADATA_BUFFER_SIZES["packaged"])
+
+        # The packaged producer/consumer pair must stay together: its metadata
+        # ABI declares up to 2048 words, while the in-tree operator validates
+        # exactly 1024.
+        self.qli_op.assert_not_called()
+        packaged_op.assert_called_once()
+        kwargs = packaged_op.call_args.kwargs
+        self.assertEqual(kwargs["quant_mode"], 5)
+        self.assertEqual(kwargs["cmp_ratio"], 4)
+        self.assertNotIn("device", kwargs)
+        torch.testing.assert_close(kwargs["seqused_k"], torch.tensor([2], dtype=torch.int32))
+        torch.testing.assert_close(kwargs["cmp_residual_k"], torch.tensor([1], dtype=torch.int32))
+        self.assertIs(result, builder.qli_metadata_buffer)
+
+    def test_metadata_buffer_size_follows_the_operator_abi_not_the_cache_dtype(self):
+        builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
+        builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.float8_e4m3fn, scale_dtype=torch.float32, scale_dim=1, head_size=128
+        )
+        builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+
+        # On A5 the FP8 layout is served by the packaged pair too, so the cache
+        # dtype alone does not imply the in-tree metadata ABI or its 1024-word buffer.
+        with patch.object(dsa_v1, "DeviceOperator", A5DeviceAdaptor):
+            self.assertEqual(builder.qli_metadata_abi, "packaged")
+            self.assertEqual(builder.qli_metadata_size, dsa_v1.QLI_METADATA_BUFFER_SIZES["packaged"])
+
+        # INT8 stays on the in-tree pair (A2/A3).
+        builder.kv_cache_spec = SimpleNamespace(dtype=torch.int8, scale_dtype=torch.float16, scale_dim=1, head_size=128)
+        self.assertEqual(builder.qli_metadata_abi, "in_tree")
+        self.assertEqual(builder.qli_metadata_size, dsa_v1.QLI_METADATA_BUFFER_SIZE)
 
     def test_compressed_attention_skips_qli_and_shares_start_positions(self):
         first_builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
