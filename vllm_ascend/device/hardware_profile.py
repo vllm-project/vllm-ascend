@@ -243,8 +243,6 @@ class HardwareCapability(Enum):
     # Route BF16 lightning indexer through CANN cann_ops_transformer
     # (lightning_indexer / lightning_indexer_metadata) instead of PTA npu_lightning_indexer.
     LIGHTNING_INDEXER_DELIVERED = auto()
-    # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
-    MHC_DELIVERED = auto()
     # Route BF16 sparse flash attention through CANN
     # cann_ops_transformer.sparse_flash_attention instead of the in-tree custom op.
     SPARSE_FLASH_ATTENTION_DELIVERED = auto()
@@ -648,8 +646,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
             # Explicit whitelist of capabilities verified on Ascend 960 (DT) for
-            # baseline runtime plus Qwen3.5 (GDN) and GLM5.3 (delivered mHC,
-            # SwiGLU, SFA/QSFA, BF16 lightning indexer). Other model-specific or
+            # baseline runtime plus Qwen3.5 (GDN) and GLM5.3 (delivered SwiGLU,
+            # SFA/QSFA, BF16 lightning indexer). Other model-specific or
             # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
             # Engram, Kimi/MiniMax/Qwen4Exp, etc.) remain omitted until validated
             # in follow-up PRs.
@@ -668,7 +666,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED,
                     HardwareCapability.LIGHTNING_INDEXER_DELIVERED,
-                    HardwareCapability.MHC_DELIVERED,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED,
                     HardwareCapability.STANDARD_MAMBA_PATCH,

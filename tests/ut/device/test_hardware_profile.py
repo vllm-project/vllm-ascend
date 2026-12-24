@@ -183,7 +183,6 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED,
             HardwareCapability.LIGHTNING_INDEXER_DELIVERED,
-            HardwareCapability.MHC_DELIVERED,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED,
             HardwareCapability.STANDARD_MAMBA_PATCH,

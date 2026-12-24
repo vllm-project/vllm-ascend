@@ -16,7 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from functools import cache, lru_cache
+from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
@@ -288,73 +288,6 @@ class BaseDeviceAdaptor:
             if op is not None:
                 return op(x, weight, epsilon)
         return None
-
-    @staticmethod
-    @cache
-    def _load_cann_transformer_op(op_name: str):
-        try:
-            import_module("cann_ops_transformer")
-        except ImportError:
-            return None
-        return getattr(torch.ops.cann_ops_transformer, op_name, None)
-
-    @staticmethod
-    def mhc_pre(
-        x: torch.Tensor,
-        hc_fn: torch.Tensor,
-        hc_scale: torch.Tensor,
-        hc_base: torch.Tensor,
-        hc_mult: int,
-        sinkhorn_iters: int,
-        norm_eps: float,
-        hc_eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Dispatch mHC pre-layer Sinkhorn to CANN delivered op or in-tree custom op."""
-        if get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
-            op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_pre_sinkhorn")
-            if op is None:
-                raise RuntimeError("cann_ops_transformer.mhc_pre_sinkhorn is required when MHC_DELIVERED is enabled.")
-            # CANN mhc_pre_sinkhorn schema (aligned with #24409):
-            #   (x, phi, alpha, bias, hcMult, numIters, hcEps, normEps, outFlag, pre_mix)
-            # Note: hcEps precedes normEps (reversed vs in-tree npu_hc_pre_v2),
-            # outFlag=False returns 8 tensors whose first 3 are (hin, h_post, h_res),
-            # and h_res has flattened trailing dim (hc_mult * hc_mult).
-            hin, h_post, h_res = op(
-                x,
-                hc_fn,
-                hc_scale,
-                hc_base,
-                hc_mult,
-                sinkhorn_iters,
-                hc_eps,
-                norm_eps,
-                False,
-                None,
-            )[:3]
-            return hin, h_post, h_res.unflatten(-1, (hc_mult, hc_mult))
-        return torch.ops._C_ascend.npu_hc_pre_v2(x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps)
-
-    @staticmethod
-    def mhc_post(
-        x: torch.Tensor,
-        residual: torch.Tensor,
-        post: torch.Tensor,
-        comb: torch.Tensor,
-    ) -> torch.Tensor:
-        """Dispatch mHC post-layer residual update to CANN delivered op or in-tree custom op."""
-        if get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
-            op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_post")
-            if op is None:
-                raise RuntimeError("cann_ops_transformer.mhc_post is required when MHC_DELIVERED is enabled.")
-            # CANN mhc_post schema (aligned with #24409): (x=residual, h_res=comb, h_out=x, h_post=post).
-            return op(residual, comb, x, post)
-        y = torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(dim=0),
-            residual.unsqueeze(dim=0),
-            post.unsqueeze(dim=0),
-            comb.unsqueeze(dim=0),
-        )
-        return y.squeeze(dim=0)
 
     @staticmethod
     def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):

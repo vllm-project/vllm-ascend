@@ -79,7 +79,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
@@ -545,7 +544,7 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_eps: float = 0.0,
         norm_linear: MergedColumnParallelLinear | None = None,
     ):
-        layer_input, post_mix, res_mix = DeviceOperator.mhc_pre(
+        layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
             x,
             hc_fn,
             hc_scale,
@@ -569,7 +568,9 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
-        return DeviceOperator.mhc_post(x, residual, post.squeeze(-1), comb)
+        return torch.ops._C_ascend.npu_hc_post(
+            x.unsqueeze(0), residual.unsqueeze(0), post.squeeze(-1).unsqueeze(0), comb.unsqueeze(0)
+        ).squeeze(0)
 
     def hc_post_pre(
         self,
@@ -701,7 +702,12 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if post is None:
             return hidden_states
         assert residual is not None and comb is not None
-        completed = DeviceOperator.mhc_post(hidden_states, residual, post.squeeze(-1), comb)
+        completed = torch.ops._C_ascend.npu_hc_post(
+            hidden_states.unsqueeze(0),
+            residual.unsqueeze(0),
+            post.squeeze(-1).unsqueeze(0),
+            comb.unsqueeze(0),
+        ).squeeze(0)
         return hc_contract(completed, self.config.hc_mult)
 
     def make_empty_intermediate_tensors(
