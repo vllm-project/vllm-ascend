@@ -66,6 +66,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
     - tests/e2e/pull_request/four_card/test_muse_glimmer.py
+    - tests/e2e/pull_request/one_card/test_mla_empty_context.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
     - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
     - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
@@ -180,6 +181,9 @@ runner_mapping:
     default: a2-1
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2\.py$:
     default: a2-1
+  # Exercise the 12-head concatenated Q/K FIA path that leaves empty KV rows unwritten on A5.
+  tests/e2e/pull_request/one_card/test_mla_empty_context\.py$:
+    default: a5-4
   # Native padded-head Q_B packing regressed on A3; keep its numerical test there.
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding\.py$:
     default: a3-2
