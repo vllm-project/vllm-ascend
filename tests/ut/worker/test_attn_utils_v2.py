@@ -4823,3 +4823,249 @@ def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_erro
             [128],
             {},
         )
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_shape", "v_head_size", "dtype", "num_blocks_per_kv_block"),
+    [
+        ((2, 4, 128, 2, 64), None, torch.bfloat16, 1),  # LBNHC GQA BF16
+        ((2, 4, 2, 128, 64), None, torch.bfloat16, 1),  # LBHNC (HND) GQA BF16
+        ((2, 4, 128, 8, 64), 32, torch.float16, 1),  # MHA asymmetric K/V dims
+        ((2, 6, 128, 2, 64), None, torch.bfloat16, 2),  # Multi-kernel-block per manager block
+        ((2, 4, 128, 2, 64), None, torch.int8, 1),  # INT8 KV cache
+        ((2, 4, 128, 2, 64), None, torch.float8_e4m3fn, 1),  # FP8 KV cache
+    ],
+)
+def test_mrv2_attention_views_planar_layout_contiguous_and_isolated(
+    kv_cache_shape, v_head_size, dtype, num_blocks_per_kv_block
+):
+    dtype_size = get_dtype_size(dtype)
+    k_shape = kv_cache_shape[1:]
+    v_shape = k_shape if v_head_size is None else (*k_shape[:-1], v_head_size)
+    k_block_bytes = (torch.Size(k_shape[1:]).numel()) * dtype_size
+    v_block_bytes = (torch.Size(v_shape[1:]).numel()) * dtype_size
+    page_stride_bytes = (k_block_bytes + v_block_bytes) * num_blocks_per_kv_block
+    raw = torch.zeros(k_shape[0] * (k_block_bytes + v_block_bytes), dtype=torch.int8)
+
+    key, value = attn_utils._reshape_combined_attention_kv_cache(
+        raw,
+        kv_cache_shape,
+        dtype,
+        page_stride_bytes,
+        num_blocks_per_kv_block=num_blocks_per_kv_block,
+        v_head_size=v_head_size,
+        use_planar_layout=True,
+    )
+
+    assert key.shape == k_shape
+    assert value.shape == v_shape
+    assert key.dtype == dtype
+    assert value.dtype == dtype
+    assert key.is_contiguous()
+    assert value.is_contiguous()
+    assert key.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
+    assert value.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
+    assert key.data_ptr() == raw.data_ptr()
+    assert value.data_ptr() == key.data_ptr() + key.nbytes
+
+    # Verify strict write isolation across K and V planes and across blocks.
+    key[1].fill_(3)
+    value[2].fill_(5)
+    assert torch.all(key[1].to(torch.float32) == 3)
+    assert torch.count_nonzero(key[0].to(torch.float32)) == 0
+    assert torch.count_nonzero(key[2:].to(torch.float32)) == 0
+    assert torch.all(value[2].to(torch.float32) == 5)
+    assert torch.count_nonzero(value[:2].to(torch.float32)) == 0
+    assert torch.count_nonzero(value[3:].to(torch.float32)) == 0
+
+
+def test_mrv2_attention_views_planar_layout_falls_back_on_padded_or_non_contiguous_raw():
+    num_blocks, block_size, num_heads, head_size = 3, 2, 1, 4
+    logical_elements = 2 * block_size * num_heads * head_size
+    padded_elements = logical_elements + 8
+    padded_raw = torch.full((num_blocks * padded_elements * torch.float16.itemsize,), 7, dtype=torch.int8)
+    before = padded_raw.clone()
+
+    # Padded physical pages must fall back to block-interleaved strided views.
+    key, value = attn_utils._reshape_combined_attention_kv_cache(
+        padded_raw,
+        (2, num_blocks, block_size, num_heads, head_size),
+        torch.float16,
+        padded_elements * torch.float16.itemsize,
+        use_planar_layout=True,
+    )
+    assert not key.is_contiguous()
+    assert not value.is_contiguous()
+    assert key.stride(0) == value.stride(0) == padded_elements
+    key[1].fill_(1)
+    value[1].fill_(2)
+    page_bytes = padded_elements * torch.float16.itemsize
+    logical_bytes = logical_elements * torch.float16.itemsize
+    torch.testing.assert_close(
+        padded_raw[page_bytes + logical_bytes : 2 * page_bytes], before[page_bytes + logical_bytes : 2 * page_bytes]
+    )
+
+    # Non-contiguous raw_cache must fall back safely without raising.
+    backing = torch.zeros(num_blocks * logical_elements * 2, dtype=torch.float16)
+    non_contig_raw = backing.view(num_blocks, logical_elements * 2)[:, :logical_elements]
+    assert not non_contig_raw.is_contiguous()
+    nc_key, nc_value = attn_utils._reshape_combined_attention_kv_cache(
+        non_contig_raw,
+        (2, num_blocks, block_size, num_heads, head_size),
+        torch.float16,
+        logical_elements * torch.float16.itemsize,
+        use_planar_layout=True,
+    )
+    assert not nc_key.is_contiguous()
+    assert not nc_value.is_contiguous()
+
+
+@pytest.mark.parametrize(
+    ("bi_env", "kv_transfer", "expect_planar"),
+    [
+        ("0", False, False),
+        ("1", False, True),
+        ("1", True, False),
+    ],
+)
+def test_main_allocator_uses_planar_kv_under_batch_invariant(monkeypatch, bi_env, kv_transfer, expect_planar):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", bi_env)
+    layer0 = "model.layers.0.self_attn.attn"
+    layer1 = "model.layers.1.self_attn.attn"
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    num_blocks = 3
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * num_blocks * spec.page_size_bytes,
+                layers=[layer0, layer1],
+                layer_stride=num_blocks * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+                offset=0,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer0, layer1], kv_cache_spec=spec)],
+    )
+    impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    impl.sliding_window = None
+    layers = {
+        name: SimpleNamespace(
+            get_attn_backend=lambda: AscendAttentionBackend,
+            kv_sharing_target_layer_name=None,
+            num_heads=8,
+            impl=impl,
+        )
+        for name in (layer0, layer1)
+    }
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None),
+        kv_transfer_config=object() if kv_transfer else None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        quant_config=None,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args, **_kwargs: False)
+
+    kv_caches = attn_utils.allocate_kv_cache_main(
+        kv_cache_config,
+        device=torch.device("cpu"),
+        layout=KVCacheLayout.LBNHC,
+        kernel_block_sizes=[128],
+    )
+
+    k0, v0 = kv_caches[layer0]
+    k1, v1 = kv_caches[layer1]
+    assert k0.untyped_storage().data_ptr() == v0.untyped_storage().data_ptr()
+    assert k0.untyped_storage().data_ptr() != k1.untyped_storage().data_ptr()
+    expected_bytes = num_blocks * spec.page_size_bytes + (2 * 1024 * 1024 if kv_transfer else 0)
+    assert k0.untyped_storage().nbytes() == expected_bytes
+    if expect_planar:
+        assert k0.is_contiguous() and v0.is_contiguous()
+        assert k1.is_contiguous() and v1.is_contiguous()
+        assert v0.data_ptr() == k0.data_ptr() + k0.nbytes
+    else:
+        assert not k0.is_contiguous() and not v0.is_contiguous()
+        if kv_transfer:
+            assert k0.data_ptr() % (2 * 1024 * 1024) == 0
+
+
+def test_hybrid_shared_backing_keeps_interleaved_kv_under_batch_invariant(monkeypatch):
+    """Shared Attention/Mamba backing must never switch to planar layout,
+    because planar views would alias blocks belonging to the other group."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    attn_name = "model.layers.0.self_attn.attn"
+    mamba_name = "model.layers.1.linear_attn"
+    attn_spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16)
+    mamba_spec = MambaSpec(block_size=2, shapes=((2, 4),), dtypes=(torch.float32,))
+    assert attn_spec.page_size_bytes == mamba_spec.page_size_bytes
+    num_blocks = 3
+    backing_size = num_blocks * attn_spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=backing_size,
+                layers=[name],
+                layer_stride=backing_size,
+                block_stride=spec.page_size_bytes,
+                offset=0,
+            )
+            for name, spec in ((attn_name, attn_spec), (mamba_name, mamba_spec))
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)
+            for name, spec in ((attn_name, attn_spec), (mamba_name, mamba_spec))
+        ],
+    )
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None),
+        quant_config=None,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
+    raw_caches = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    assert raw_caches[attn_name].data_ptr() == raw_caches[mamba_name].data_ptr()
+
+    groups = [
+        SimpleNamespace(
+            kernel_block_size=None,
+            kv_cache_group_id=0,
+            kv_cache_spec=attn_spec,
+            backend=AscendAttentionBackend,
+            layer_names=[attn_name],
+        ),
+        SimpleNamespace(
+            kernel_block_size=None,
+            kv_cache_group_id=1,
+            kv_cache_spec=mamba_spec,
+            backend=AscendGDNAttentionBackend,
+            layer_names=[mamba_name],
+        ),
+    ]
+    kv_caches = attn_utils._reshape_kv_cache_v2(
+        attn_groups=groups,
+        kv_cache_raw_tensors=raw_caches,
+        cache_dtype="auto",
+        kernel_block_sizes=[attn_spec.block_size, mamba_spec.block_size],
+        shared_kv_cache_layers={},
+        kv_cache_config=config,
+    )
+
+    k_cache, v_cache = kv_caches[attn_name]
+    (mamba_state,) = kv_caches[mamba_name]
+    assert not k_cache.is_contiguous() and not v_cache.is_contiguous()
+    # Writing block 2 in Attention must not overwrite block 0 owned by Mamba.
+    mamba_state[0].fill_(42.0)
+    k_cache[2].fill_(1.0)
+    v_cache[2].fill_(2.0)
+    assert torch.all(mamba_state[0] == 42.0)
