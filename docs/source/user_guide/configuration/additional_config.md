@@ -74,6 +74,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
+| `engram_cpu_gather_min_tokens` | int | `0` | Batch MXFP8 row reads on the CPU for eligible eager steps with at least this many tokens per rank. Zero disables batching. |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
@@ -132,6 +133,18 @@ For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
+
+For DeepSeek V4.1 on Ascend 950, you can batch reads from local DP-shared MXFP8 tables.
+Keep `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` and set
+`--additional-config '{"engram_cpu_gather_min_tokens":1024}'` to try CPU gathering
+on eager steps with at least 1,024 tokens per rank. The default is `0` (disabled).
+
+This path requires unsharded tables (TP1, group size 32). It copies the hashes
+to the host once per step, gathers quantized rows into pinned buffers and
+transfers them to the NPU for dequantization. It synchronizes the producer
+stream and consumes CPU and pinned memory. Compare latency and throughput with
+your workload. Smaller batches, graph execution and unsupported layouts keep
+their existing lookup paths.
 
 Configure Engram in one `--additional-config` object. Generic storage options
 reuse vLLM's `EngramConfig` defaults and validation. For example,

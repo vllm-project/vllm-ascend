@@ -850,6 +850,8 @@ class AscendConfig:
             get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         )
     )
+    # Zero keeps device-side lookup for every batch.
+    engram_cpu_gather_min_tokens: int = Field(default=0, ge=0)
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
@@ -992,6 +994,17 @@ class AscendConfig:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
+        if self.engram_cpu_gather_min_tokens:
+            if (
+                shared_config is not None
+                or engram_config is None
+                or not engram_config.cpu_offload
+                or not engram_config.dp_shared_memory
+                or not has_deepseek_v41_engram(vc)
+            ):
+                raise ValueError(
+                    "engram_cpu_gather_min_tokens requires local DeepSeek V4.1 cpu_offload and dp_shared_memory"
+                )
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
