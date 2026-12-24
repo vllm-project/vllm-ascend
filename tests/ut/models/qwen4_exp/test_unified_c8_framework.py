@@ -16,10 +16,9 @@ from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBack
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.models.test_qwen4_exp_cache_config import _groups
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
+from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.qwen4_exp import oscar, qsa, union_layout

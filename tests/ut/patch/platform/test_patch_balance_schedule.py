@@ -66,7 +66,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
 
 _UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
@@ -551,7 +551,7 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.structured_output import StructuredOutputManager
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.patch.platform import patch_balance_schedule as pbs
 
     ascend_config = SimpleNamespace(

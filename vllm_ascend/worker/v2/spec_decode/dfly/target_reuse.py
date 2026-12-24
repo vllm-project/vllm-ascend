@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts
 
 from .attention_metadata import DFlyAttentionMetadataBuilder
 

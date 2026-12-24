@@ -14,6 +14,11 @@ from tests.ut.kvpp_utils import (
     make_kvpp_specs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+from vllm_ascend.worker.kv_cache_placement import (
+    apply_kvpp_kv_cache_plan,
+    create_kvpp_cache_allocation_plan,
+)
+from vllm_ascend.worker.v2 import attn_utils
 
 
 class TestKVPPAllocation(TestCase):

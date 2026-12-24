@@ -65,21 +65,14 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAtt
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.attention.utils import (
-    AscendCommonAttentionMetadata,
-    requires_contiguous_pa_kv_cache,
-    supports_strided_mla_cache,
-    use_component_major_mla_pd_layout,
-)
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendCacheComponents,
     AscendMLAAttentionSpec,
     AscendPackedAttentionSpec,
@@ -89,10 +82,16 @@ from vllm_ascend.core.kv_cache_interface import (
     is_dense_kv_spec,
     split_cache_pages,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     create_contiguous_cache_component_views as create_contiguous_cache_component_views,
 )
-from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    requires_contiguous_pa_kv_cache,
+    supports_strided_mla_cache,
+    use_component_major_mla_pd_layout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -114,6 +113,7 @@ from vllm_ascend.utils import (
     kv_cache_spec_uses_packed_sfa_main_cache,
     vllm_version_is,
 )
+from vllm_ascend.worker.kv_cache_placement import get_kvpp_allocation_plan
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
@@ -124,70 +124,50 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Slid
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
-from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
+from vllm_ascend.attention.kv_cache_compat import bridge_attention_layout
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
 
 
-def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
-    """Build Ascend-specific KV cache specs for v2 worker patching."""
-    return {name: config.spec for name, config in get_kv_cache_layer_configs(vllm_config).items()}
-
-
-def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
-    """Publish one layout per layer, including the HiSparse storage groups."""
-    configs: dict[str, KVCacheLayerConfig] = {}
-    attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    for layer_name, attn_module in attn_layers.items():
-        if getattr(attn_module, "kv_sharing_target_layer_name", None):
-            continue
-
-        config = attn_module.get_kv_cache_config(vllm_config)
-        if config is None:
-            continue
+def adapt_kv_cache_layer_configs(
+    vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]
+) -> dict[str, KVCacheLayerConfig]:
+    """Attach Ascend storage layouts to Core's collected and customized layer configs."""
+    for name, config in configs.items():
         spec = config.spec
-        sliding = issubclass(config.manager_cls, SlidingWindowManager)
+        if type(spec) not in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec):
+            continue
+        layer = vllm_config.compilation_config.static_forward_context[name]
         if (
-            isinstance(attn_module, Attention)
-            and attn_module.is_draft_layer
-            and sliding
-            and spec is not None
+            config.is_draft
+            and issubclass(config.manager_cls, SlidingWindowManager)
+            and isinstance(layer, Attention)
             and spec.page_size_padded is not None
             and spec.page_size_padded < spec.real_page_size_bytes
         ):
-            # The draft must fit one kernel block; target padding can be smaller.
-            layer_config = copy(vllm_config)
-            layer_config.cache_config = copy(vllm_config.cache_config)
-            layer_config.cache_config.skip_page_size_padded = None
-            config = attn_module.get_kv_cache_config(layer_config)
-            assert config is not None
+            # v0.35 can give a draft the target's undersized page. Recompute
+            # the kernel block size without changing the target configuration.
+            draft_config = copy(vllm_config)
+            draft_config.cache_config = copy(vllm_config.cache_config)
+            draft_config.cache_config.skip_page_size_padded = None
+            draft = layer.get_kv_cache_config(draft_config)
+            assert draft is not None
+            draft = customize_layer_config(layer.get_attn_backend(), draft, name)
+            config = replace(draft, is_draft=True, spec=replace(draft.spec, dcp_sharded=spec.dcp_sharded))
             spec = config.spec
-        if spec is None:
-            continue
 
-        if attn_module.is_draft_layer:
-            config = replace(config, is_draft=True)
         full_spec_cls: type[FullAttentionSpec] = FullAttentionSpec
-        if isinstance(spec, AttentionSpec):
-            backend = attn_module.get_attn_backend()
-            config = customize_layer_config(backend, config, layer_name)
-            # A sliding-window manager can also expose a plain AttentionSpec.
-            if type(config.spec) is AttentionSpec and config.manager_cls is FullAttentionManager:
-                if backend is AscendC8MXFPAttentionBackend:
-                    full_spec_cls = AscendMXFP8CacheSpec
-                elif config.spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
-                    config = replace(config, spec=qfa_int8_cache_spec(config.spec))
-                    full_spec_cls = AscendQFAInt8CacheSpec
-        spec = bridge_attention_layout(config, full_spec_cls)
-        if type(spec) is FullAttentionSpec and requires_contiguous_pa_kv_cache(attn_module, vllm_config, spec):
-            spec = replace(spec, contiguous_cache_components=True)
-        configs[layer_name] = replace(config, spec=spec)
-
-    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-        from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
-
-        specs = {name: config.spec for name, config in configs.items()}
-        _, configs = resolve_ascend_hisparse_specs(vllm_config, specs, attn_layers, configs=configs)
+        if type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager:
+            if layer.get_attn_backend() is AscendC8MXFPAttentionBackend:
+                full_spec_cls = AscendMXFP8CacheSpec
+            elif spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
+                config = replace(config, spec=qfa_int8_cache_spec(spec))
+                full_spec_cls = AscendQFAInt8CacheSpec
+        layout = bridge_attention_layout(config, full_spec_cls)
+        if type(layout) is FullAttentionSpec and requires_contiguous_pa_kv_cache(layer, vllm_config, layout):
+            layout = replace(layout, contiguous_cache_components=True)
+        if layout is not configs[name].spec:
+            configs[name] = replace(config, spec=layout)
     return configs
 
 

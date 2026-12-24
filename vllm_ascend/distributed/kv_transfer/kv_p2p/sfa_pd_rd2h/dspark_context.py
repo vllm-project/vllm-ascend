@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import get_group_layout
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.worker.dspark_utils import get_dspark_aux_layer_ids
 
 if TYPE_CHECKING:

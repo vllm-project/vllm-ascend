@@ -8,8 +8,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
 )

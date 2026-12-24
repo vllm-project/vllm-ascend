@@ -9,7 +9,7 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata,
 
 from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from tests.ut.ops.test_kimi_kda_recoverssm import make_layer
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,

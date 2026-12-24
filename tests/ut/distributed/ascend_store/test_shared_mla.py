@@ -171,7 +171,7 @@ def test_target_keys_preserve_cache_group_across_tp(group_id):
 
 
 def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
     main = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32)
@@ -212,7 +212,7 @@ def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
 
 
 def test_quantization_semantics_are_not_inferred_from_equal_payload_size():
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     keys = []
     for quantized in (False, True):

@@ -14,17 +14,13 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_interface import (
-    AlignedKVCacheTensor,
-    AscendIndexerKPoolTailSpec,
-    AscendMLAAttentionSpec,
-    AscendSFAIndexerCacheSpec,
-)
+from vllm_ascend.attention.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 
@@ -174,15 +170,17 @@ def align_hisparse_indexer_specs(
 
 def resolve_ascend_hisparse_specs(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
+    layer_configs: dict[str, KVCacheLayerConfig],
     attn_layers: Mapping[str, Any],
-    configs: dict[str, Any],
-) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
-    """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
+) -> dict[str, KVCacheLayerConfig]:
+    """Align Ascend source rows before Core derives device and hot pages."""
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    kv_cache_spec = {name: config.spec for name, config in layer_configs.items()}
     layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(
-        vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
+        vllm_config, kv_cache_spec, attn_layers, layer_configs, c8_sources
     )
     row_widths = {spec.head_size for spec in c8_sources.values()}
     if len(row_widths) > 1:
@@ -190,8 +188,7 @@ def resolve_ascend_hisparse_specs(
     row_bytes = next(iter(row_widths)) if row_widths else None
     aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=row_bytes)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
-    resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
-    return final_specs, resolved_configs
+    return {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
 
 
 def get_hisparse_indexer_specs(

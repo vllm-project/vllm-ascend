@@ -21,17 +21,12 @@ import torch
 from vllm.v1.core import kv_cache_planning
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
-)
-from vllm_ascend.core.kv_cache_config_builder import (
-    AscendKVCacheConfigBuilder,
-    _get_kv_cache_config_deepseek_v4_main,
-    get_ascend_kv_cache_config_from_groups,
 )
 from vllm_ascend.models.deepseek_v4.cache_config import (
     DeepseekV4CacheLayout,
@@ -40,6 +35,10 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     get_deepseek_v4_cache_layout,
     group_and_unify_kv_cache_specs,
     is_deepseek_v4_groups,
+)
+from vllm_ascend.models.kv_cache_config_builder import (
+    AscendKVCacheConfigBuilder,
+    _get_kv_cache_config_deepseek_v4_main,
 )
 
 # dtype itemsize used throughout: torch.float16 -> 2 bytes.
@@ -292,7 +291,7 @@ def test_aliased_groups_materialize_the_same_tuple_slot(entry_point):
             vllm_config, _builder_groups(groups), num_blocks=5
         )
     else:
-        config = get_ascend_kv_cache_config_from_groups(vllm_config, groups, num_blocks=5)
+        config = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=5)
 
     assert config.num_blocks == 5
     assert len(config.kv_cache_tensors) == 4
@@ -368,17 +367,18 @@ def test_unequal_rank_budgets_share_admission_and_descriptor_geometry():
     config.cache_config.prefix_cache_retention_interval = None
     config.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
     builder = AscendKVCacheConfigBuilder()
-    divisor = builder._get_pool_bytes_per_block(config, _builder_groups(groups))
+    groups = _builder_groups(groups)
+    divisor = builder._get_pool_bytes_per_block(config, groups)
     assert divisor == 768
     budgets = [3840, 6143]
-    rank_configs = [get_ascend_kv_cache_config_from_groups(config, groups, budget // divisor) for budget in budgets]
+    rank_configs = [builder.get_kv_cache_config_from_groups(config, groups, budget // divisor) for budget in budgets]
     assert [rank.num_blocks for rank in rank_configs] == [5, 7]
-    assert get_ascend_kv_cache_config_from_groups(config, groups, (budgets[0] - 1) // divisor).num_blocks == 4
+    assert builder.get_kv_cache_config_from_groups(config, groups, (budgets[0] - 1) // divisor).num_blocks == 4
     for rank in rank_configs:
         assert {tensor.size for tensor in rank.kv_cache_tensors} == {divisor * rank.num_blocks}
     minimum = min(rank.num_blocks for rank in rank_configs)
     for rank in rank_configs:
-        normalized = builder.get_kv_cache_config_from_groups(config, _builder_groups(rank.kv_cache_groups), minimum)
+        normalized = builder.get_kv_cache_config_from_groups(config, rank.kv_cache_groups, minimum)
         assert normalized.num_blocks == 5
         assert {
             tuple(t.layers): (t.size, t.offset, t.layer_stride, t.block_stride) for t in normalized.kv_cache_tensors

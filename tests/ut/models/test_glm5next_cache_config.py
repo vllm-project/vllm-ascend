@@ -11,16 +11,15 @@ from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
-from tests.kv_cache_utils import create_kv_cache_runtime_views
+from tests.kv_cache_utils import create_kv_cache_runtime_views, get_kv_cache_layer_configs
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
-    register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
@@ -69,7 +68,7 @@ def test_platform_builder_accounts_for_both_glm_page_classes(pool, speculative_b
 
 def test_platform_builder_preserves_default_non_glm_accounting():
     pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     groups = [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=make_specs()["model.layers.3.attn"])]
     groups[0].kv_cache_spec = replace(groups[0].kv_cache_spec, model_version=None)
@@ -144,16 +143,10 @@ def make_specs(pool: int = 16):
     return specs
 
 
-@pytest.fixture(autouse=True)
-def register_cache_specs():
-    # Match production: vLLM registers built-in specs before the Ascend hook.
-    register_all_kvcache_specs(None)
-
-
 @pytest.mark.parametrize("pool", [4, 16])
 def test_groups_share_block_ids_and_pack_two_page_classes(pool):
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -397,7 +390,7 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     ids=["no-speculation", "mtp", "dflash2"],
 )
 def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method, num_speculative_tokens):
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.worker.v2 import attn_utils
 
     config = make_config()
@@ -438,8 +431,8 @@ def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method,
         for name, spec in (specs | draft_specs).items()
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "customize_layer_config", lambda _backend, config, _name: config)
-    get_layer_caches = attn_utils.get_kv_cache_layer_configs
+    monkeypatch.setattr("vllm.v1.worker.gpu.attn_utils.customize_layer_config", lambda _backend, config, _name: config)
+    get_layer_caches = get_kv_cache_layer_configs
 
     worker_caches = get_layer_caches(config)
     kda_cache = worker_caches[kda_name]
@@ -479,7 +472,8 @@ def test_misaligned_logical_block_is_rejected():
 @pytest.mark.parametrize("packed_main", [False, True])
 def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.worker.worker import NPUWorker
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -518,7 +512,7 @@ def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
 
 def test_glm5_next_collector_aligned_planner_characterization():
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -567,7 +561,7 @@ def test_glm53_flash_small_pool_does_not_pad_main_pool():
 
 def test_glm5_next_planner_is_identical_and_pure_across_raw_and_aligned_specs():
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)

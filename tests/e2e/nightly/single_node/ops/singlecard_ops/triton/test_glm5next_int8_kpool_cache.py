@@ -10,8 +10,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import create_kv_cache_runtime_views
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.glm5_next_cann_keypool import write_keypool_caches

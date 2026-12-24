@@ -10,9 +10,32 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.core.kv_cache_placement import prepare_kv_cache_placement
 from vllm_ascend.patch.worker.patch_model_runner import _init_kv_cache
+from vllm_ascend.worker.kv_cache_placement import prepare_kv_cache_placement
 from vllm_ascend.worker.v2 import attn_utils
+
+
+def get_kv_cache_layer_configs(config):
+    """Run Core collection against the lightweight layer doubles used by CPU fixtures."""
+    layers = attn_utils.get_layers_from_vllm_config(config, attn_utils.AttentionLayerBase)
+    for layer in layers.values():
+        if not hasattr(layer, "kv_sharing_target_layer_name"):
+            layer.kv_sharing_target_layer_name = None
+    if not hasattr(getattr(config, "attention_config", None), "hisparse_config"):
+        config = copy(config)
+        config.attention_config = copy(getattr(config, "attention_config", None)) or SimpleNamespace()
+        config.attention_config.hisparse_config = None
+    compilation = copy(getattr(config, "compilation_config", None)) or SimpleNamespace()
+    compilation.static_forward_context = layers
+    with (
+        patch.object(config, "compilation_config", compilation, create=True),
+        patch.object(core_attn, "get_layers_from_vllm_config", return_value=layers),
+    ):
+        return attn_utils.adapt_kv_cache_layer_configs(config, core_attn.get_kv_cache_layer_configs(config))
+
+
+def get_kv_cache_spec(config):
+    return {name: layer.spec for name, layer in get_kv_cache_layer_configs(config).items()}
 
 
 def cache_groups(config, layers, shared=()):

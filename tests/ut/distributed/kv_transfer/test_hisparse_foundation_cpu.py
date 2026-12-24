@@ -37,14 +37,14 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention import sfa_hisparse
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts, get_group_layout
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.sfa_hisparse import (
     AscendHiSparseImpl,
     AscendHiSparseMetadataBuilder,
     finish_hisparse_kv_update,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse import cache_ops as hisparse_ops
 from vllm_ascend.hisparse import host_pool
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
@@ -810,13 +810,9 @@ def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, 
         lambda _cfg, layer_cfgs, _layers: {**layer_cfgs, "res": _LayerCfg(spec=resident, tag="res")},
     )
 
-    aligned_specs, aligned_configs = ascend_binding.resolve_ascend_hisparse_specs(
-        NS(),
-        {"src": c8_source, "idx": c8_indexer},
-        {},
-        configs=initial_configs,
-    )
-    assert {name: cfg.spec for name, cfg in aligned_configs.items()} == aligned_specs
+    aligned_configs = ascend_binding.resolve_ascend_hisparse_specs(NS(), initial_configs, {})
+    assert {name: cfg.tag for name, cfg in aligned_configs.items()} == {"src": "src", "idx": "idx", "res": "res"}
+    assert initial_configs["idx"].spec.page_size_padded is None
     assert aligned_configs["idx"].spec.page_size_padded == 128 * (128 + 4)
     assert aligned_configs["res"].spec.get_block_stride_alignment() % C8_ROW_BYTES == 0
 

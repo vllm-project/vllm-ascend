@@ -18,7 +18,7 @@ from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa: F401
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 

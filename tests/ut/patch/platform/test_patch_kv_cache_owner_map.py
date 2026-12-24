@@ -5,6 +5,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from vllm.v1 import kv_cache_interface as kvi
+from vllm.v1.core import kv_cache_planning
+from vllm.v1.engine import core as engine_core
+
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 
 

@@ -14,8 +14,8 @@ from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_cache_spec_follows_producer_dcp_path(dcp):
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+    from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
     from vllm_ascend.models.deepseek_v41.cache_config import make_folded_index_cache_spec
 
     config = SimpleNamespace(

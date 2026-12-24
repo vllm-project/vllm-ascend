@@ -15,8 +15,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.kv_cache_utils import cache_groups
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,

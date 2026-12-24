@@ -12,6 +12,7 @@ from vllm.config.cache import _layout_from_name
 from vllm.config.utils import hash_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
@@ -21,12 +22,12 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     declared_kwarg,
@@ -35,6 +36,13 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+
+
+class AscendCircularBufferManager(CircularBufferManager):
+    # Ring allocations can reuse pages previously owned by attention groups.
+    # Report those IDs to the worker so it zeros the shared backing.
+    zeroes_new_blocks = True
+
 
 STATE_RING_ROWS = 32
 

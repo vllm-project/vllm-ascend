@@ -12,15 +12,14 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, compute_layout_strides
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
     is_kv_cache_spec_uniform,
     legacy_manager_config,
-    register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -166,10 +165,9 @@ def test_sliding_window_mla_storage_and_page_size():
 
 @pytest.mark.parametrize("ascend", [False, True])
 @pytest.mark.parametrize("zeroing", [False, True])
-def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zeroing):
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+def test_circular_manager_preserves_spec_and_reports_recycled_pages(ascend, zeroing):
+    from vllm_ascend.models.deepseek_v41.cache_config import AscendCircularBufferManager
 
-    register_all_kvcache_specs(None)
     spec_type = AscendCircularBufferSpec if ascend else CircularBufferSpec
     spec = spec_type(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
     merged = spec_type.merge([spec, spec])

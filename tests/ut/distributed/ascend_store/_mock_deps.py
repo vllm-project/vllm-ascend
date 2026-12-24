@@ -124,7 +124,6 @@ _vllm_mock_modules = [
     "vllm.v1.core.sched.output",
     "vllm.v1.core.single_type_kv_cache_manager",
     "vllm.v1.kv_cache_interface",
-    "vllm.v1.kv_cache_spec_registry",
     "vllm.v1.metrics",
     "vllm.v1.metrics.utils",
     "vllm.v1.outputs",
@@ -463,17 +462,6 @@ _kv_interface_mod.KVCacheGroupSpec = _FakeKVCacheGroupSpec  # type: ignore[attr-
 _kv_interface_mod.KVCacheConfig = _FakeKVCacheConfig  # type: ignore[attr-defined]
 _kv_interface_mod.KVCacheTensor = _FakeKVCacheTensor  # type: ignore[attr-defined]
 
-
-class _FakeKVCacheSpecRegistry:
-    @classmethod
-    def get_manager_class(cls, kv_cache_spec):
-        if isinstance(kv_cache_spec, _FakeSlidingWindowSpec):
-            return _FakeSlidingWindowManager
-        return _FakeSingleTypeKVCacheManager
-
-
-if _MOCK_VLLM_DEPS:
-    sys.modules["vllm.v1.kv_cache_spec_registry"].KVCacheSpecRegistry = _FakeKVCacheSpecRegistry  # type: ignore[attr-defined]
 
 _sched_output_mod: Any = sys.modules["vllm.v1.core.sched.output"] if _MOCK_VLLM_DEPS else types.SimpleNamespace()
 _sched_output_mod.NewRequestData = MagicMock  # type: ignore[attr-defined]
