@@ -575,10 +575,14 @@ jobs:
             --summary-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Upload diff coverage report
+        # Artifact names must be unique within a workflow run: the CPU UT
+        # matrix now runs several partitions per vllm version, and a fixed
+        # name would 409 ("An artifact with this name already exists") on the
+        # second upload. post_fork_coverage_comment.yaml matches coverage-report*.
         if: ${{ !cancelled() && matrix.group.npu_type == 'cpu' && inputs.enable-coverage != true && steps.filter.outputs.src == 'true' && github.base_ref != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report
+          name: coverage-report-vllm-${{ inputs.vllm }}-${{ matrix.group.npu_type }}-${{ matrix.group.num_npus }}card-${{ matrix.group.partition }}
           path: |
             ./tests/diff_coverage.md
             ./tests/coverage_comment.md
@@ -904,3 +908,100 @@ jobs:
             print(f'Uploaded extra_recommended_tests.yaml -> {obs_path}')
             print('https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/' + obs_path)
             EOF
+
+  coverage-summary:
+    # Merge the per-partition coverage reports into the single input that
+    # post_fork_coverage_comment.yaml posts as the PR comment. The merge runs
+    # here rather than there: that workflow is triggered by workflow_run with
+    # pull-requests: write and is forbidden from touching the fork's code,
+    # while diff-cover needs the rebased PR history to re-run.
+    # Skipped for the legacy enable-coverage path, which produces no
+    # coverage-report-* artifacts, and outside PR runs where base_ref is empty.
+    if: ${{ !cancelled() && inputs.enable-coverage != true && github.base_ref != '' }}
+    needs: selected-tests
+    timeout-minutes: 15
+    runs-on: linux-cpu-2
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+    continue-on-error: true
+    env:
+      BASE_REF: ${{ inputs.base_ref }}
+      FIXED_BASE_SHA: ${{ inputs.base_sha }}
+    steps:
+      - name: Checkout vllm-ascend source code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          # diff-cover diffs against the base branch, so the full history must
+          # be present. Submodules are irrelevant to coverage and are left out
+          # to keep this job short.
+          fetch-depth: 0
+
+      - name: Rebase on ${{ inputs.base_ref }} snapshot
+        run: |
+          # Reproduce the partitions' rebase so the re-run diff-cover judges the
+          # same base..HEAD range. No csrc cache check here: this job restores
+          # no cache, so a moved base cannot desynchronise anything.
+          git config user.name "vllm-ascend-ci"
+          git config user.email "vllm-ascend-ci@users.noreply.github.com"
+          git fetch origin "$BASE_REF"
+          FRESH_BASE_SHA=$(git rev-parse FETCH_HEAD)
+          BASE_SHA="$FIXED_BASE_SHA"
+          if [ -z "$BASE_SHA" ]; then
+            BASE_SHA="$FRESH_BASE_SHA"
+          fi
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git rebase "$BASE_SHA"
+
+      - name: Install coverage tooling
+        run: |
+          # lite-tools ships PyYAML, regex and the OBS SDK only; slipcover
+          # unions the shard line sets and diff-cover re-runs the diff.
+          python3 -m pip install --no-cache-dir slipcover diff-cover
+
+      - name: Download per-partition coverage reports
+        uses: actions/download-artifact@v8
+        with:
+          path: coverage-artifacts
+          pattern: coverage-report-*
+          # Keep one directory per artifact: merge_coverage_reports.py groups
+          # the coverage.json files by the vllm version in the artifact name.
+          # download-artifact@v8 removed if-no-files-found; when the pattern
+          # matches nothing it logs "Total of 0 artifact(s) downloaded" and
+          # the merge step below notices the missing refs.json and skips.
+          merge-multiple: false
+
+      - name: Merge coverage reports
+        id: merge
+        run: |
+          python3 .github/workflows/scripts/merge_coverage_reports.py \
+            --artifacts-root coverage-artifacts \
+            --work-dir coverage-merged \
+            --compare-branch "origin/${BASE_REF}"
+          if [ -f coverage-merged/refs.json ]; then
+            echo "has_refs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_refs=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No per-partition coverage reports to merge; no coverage comment will be posted."
+          fi
+
+      - name: Generate PR coverage comment
+        if: ${{ steps.merge.outputs.has_refs == 'true' }}
+        run: |
+          python3 .github/workflows/scripts/coverage_comment.py \
+            --input-json coverage-merged/coverage.json \
+            --input-diff coverage-merged/diff_coverage.md \
+            --output coverage-merged/coverage_comment.md \
+            --summary-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --refs-json coverage-merged/refs.json
+
+      - name: Upload merged coverage report
+        if: ${{ steps.merge.outputs.has_refs == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-merged
+          path: |
+            coverage-merged/coverage_comment.md
+            coverage-merged/diff_coverage.md
+            coverage-merged/refs.json
+          if-no-files-found: ignore

@@ -174,7 +174,12 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 `estimated_times.yaml` holds per-file estimated seconds for load-balanced
 partitioning. The selector uses that estimate first, including for selected
 pytest node IDs, and falls back to 45 seconds for operator files under
-`two_card/ops/` without an estimate. New PR E2E files still need an entry.
+`two_card/ops/` without an estimate. Unlisted files fall back to 600s for
+`tests/e2e/` and 2s for `tests/ut/`. New PR E2E files still need an entry.
+The mapping is split into two blocks: `ST` (NPU-backed files under
+`tests/e2e/`, every file listed) and `UT` (CPU files under `tests/ut/`,
+listed only when the measured median exceeds 4s). `update_estimated_times.py`
+rewrites both blocks in that order.
 The timing file is separate so timing-only PRs do not trigger the full suite;
 changes to `test_config.yaml` still do.
 

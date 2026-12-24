@@ -238,6 +238,8 @@ partition:
   a3-4:
     runner_label: linux-aarch64-a3-800i-4
     count: 5
+  # CPU UT parallelism: count > 1 splits tests/ut into that many
+  # load-balanced groups, each running on its own linux-cpu-8 runner.
   cpu-0:
     runner_label: linux-cpu-8
-    count: 1
+    count: 2

@@ -44,6 +44,20 @@ Diff Coverage column. The output is a 4x3 markdown table:
 
 Coverage cells render as highlighted strikethrough-bold-italic when below
 the threshold (Total < 70%, Diff < 80%), plain when at/above.
+
+With --refs-json, a per-vllm-ref breakdown appends one row per version at
+the bottom of the table (the version's Total and Diff coverage), so a single
+table covers all versions in a sharded run:
+
+    |              | Total Coverage   | Diff Coverage |
+    | ------------ | --------------   | ------------- |
+    | **Total**    | 145055 lines     | 191 lines     |
+    | **Missing**  | 41592 lines      | 85 lines      |
+    | **Coverage** | 71% | <mark>~~***55%***~~<mark> |
+    | 99330f37     | 71% | 58% |
+    | v0.35.0      | 70% | <mark>~~***52%***~~<mark> |
+
+Omit --refs-json for the exact legacy output (no per-version rows).
 """
 
 import argparse
@@ -128,6 +142,35 @@ def extract_total_coverage(json_text: str) -> dict | None:
     }
 
 
+def extract_refs(json_text: str) -> list | None:
+    """Parse the per-vllm-ref breakdown supplied via --refs-json.
+
+    Expected shape: [{"ref": str, "covered": int, "missing": int,
+    "diff_pct": float}, ...]. Malformed entries are dropped; None is returned
+    when nothing usable remains, so callers can fall back to the legacy table.
+    """
+    try:
+        parsed = json.loads(json_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list) or not parsed:
+        return None
+    refs = []
+    for item in parsed:
+        try:
+            refs.append(
+                {
+                    "ref": str(item["ref"]),
+                    "covered": int(item["covered"]),
+                    "missing": int(item["missing"]),
+                    "diff_pct": float(item["diff_pct"]),
+                }
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return refs or None
+
+
 def _fmt_coverage(display: float, data: float, threshold: float) -> str:
     """Format a coverage cell.
 
@@ -143,8 +186,15 @@ def _fmt_coverage(display: float, data: float, threshold: float) -> str:
     return pct_str
 
 
-def build_table(total: dict, diff: dict | None, summary_url: str = "") -> str:
-    """Render the 4x3 markdown table with conditional formatting."""
+def build_table(total: dict, diff: dict | None, summary_url: str = "", refs: list | None = None) -> str:
+    """Render the 4x3 markdown table with conditional formatting.
+
+    When ``refs`` is non-empty, each entry appends one row at the bottom of
+    the table showing that vllm ref's Total and Diff coverage. The Total cell
+    is recomputed from covered/missing and formatted with the same Total
+    threshold (70); the Diff cell uses the supplied diff_pct with the Diff
+    threshold (80).
+    """
     # Threshold is judged on the raw percentage (coverage_data); the cell shows
     # the display percentage (coverage_pct) when available, else the raw value.
     total_cell = _fmt_coverage(total["coverage_pct"], total["coverage_data"], 70)
@@ -165,6 +215,16 @@ def build_table(total: dict, diff: dict | None, summary_url: str = "") -> str:
         f"| **Missing**  | {total['missing']}     | {diff_missing} |\n"
         f"| **Coverage** | {total_cell}       | {diff_cell} |\n"
     )
+    if refs:
+        for item in refs:
+            covered = item["covered"]
+            missing = item["missing"]
+            total_pct = 0.0
+            if covered + missing > 0:
+                total_pct = covered / (covered + missing) * 100
+            ref_total_cell = _fmt_coverage(round(total_pct, 2), total_pct, 70)
+            ref_diff_cell = _fmt_coverage(item["diff_pct"], item["diff_pct"], 80)
+            out += f"| {item['ref']} | {ref_total_cell}       | {ref_diff_cell} |\n"
     if summary_url:
         out += f"\nMore info see: [Summary]({summary_url})\n"
     return out
@@ -176,6 +236,12 @@ def main() -> int:
     parser.add_argument("--input-diff", required=True, help="Path to diff_coverage.md")
     parser.add_argument("--output", required=True, help="Path to write coverage_comment.md")
     parser.add_argument("--summary-url", default="", help="URL to the cpu-ut job execution page")
+    parser.add_argument(
+        "--refs-json",
+        default="",
+        help="Optional path to the per-vllm-ref breakdown JSON; adds one row per version. "
+        "Omit for the legacy single-table output.",
+    )
     args = parser.parse_args()
 
     json_path = Path(args.input_json)
@@ -194,7 +260,15 @@ def main() -> int:
     else:
         print(f"::warning::input file {diff_path} not found; diff coverage will show N/A", file=sys.stderr)
 
-    comment = build_table(total, diff, args.summary_url)
+    refs = None
+    if args.refs_json:
+        refs_path = Path(args.refs_json)
+        if refs_path.exists():
+            refs = extract_refs(refs_path.read_text(encoding="utf-8"))
+        else:
+            print(f"::warning::refs json file {refs_path} not found; per-version rows omitted", file=sys.stderr)
+
+    comment = build_table(total, diff, args.summary_url, refs)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
