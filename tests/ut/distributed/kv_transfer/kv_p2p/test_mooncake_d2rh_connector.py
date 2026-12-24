@@ -395,6 +395,7 @@ class TestKVCacheRecvingThreadHop2:
     def _thread(block_map_by_req):
         thread = object.__new__(d2rh.KVCacheRecvingThread)
         thread.remote_local_block_map = block_map_by_req
+        thread._host_page_scales = {}
         thread.cpu_host = "127.0.0.1"
         # Match the worker state used by the full-block-map diagnostic path.
         thread.log_full_block_map = False
@@ -429,6 +430,21 @@ class TestKVCacheRecvingThreadHop2:
         assert transferred_meta["remote_engine_id"] == d2rh.CPU_STAGING_ENGINE_ID
         assert transferred_meta["remote_handshake_port"] == d2rh.CPU_STAGING_HANDSHAKE_PORT
         assert transferred_meta["remote_host"] == "127.0.0.1"
+
+    def test_hop2_preserves_offsets_across_noncontiguous_host_pages(self):
+        thread = self._thread({"remote-req": {(0, 7, 0): 3, (0, 8, 0): 1, (1, 7): 9, (2, 7): 4}})
+        thread._host_page_scales = thread._get_host_page_scales(
+            {
+                0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
+                1: ({"kv_cache_spec_type": "MambaSpec"}, [1]),
+                2: ({"kv_cache_spec_type": "AttentionSpec", "is_circular": True}, [2]),
+            },
+            [[5], [2], [3]],
+        )
+        meta = self._req_meta(remote_block_ids=([35, 38, 39, 40, 41], [7], [7]))
+        with patch.object(thread, "_transfer_staged_kv_cache_all_groups") as transfer:
+            thread._transfer_kv_cache_all_groups(meta)
+        assert transfer.call_args.args[0]["remote_block_ids"] == ([15, 18, 19, 5, 6], [9], [4])
 
     def test_prefers_offset_qualified_keys_over_legacy(self):
         thread = self._thread({"remote-req": {(0, 10, 2): 7, (0, 10): 3}})
@@ -886,3 +902,75 @@ class TestRegisterKvCaches:
         assert kwargs["handshake_port"] == 30007
         assert kwargs["engine_id"] == "engine"
         assert worker.xfer_handshake_metadata is mock_metadata.return_value
+
+
+@pytest.mark.parametrize(("producer_k", "local_hit"), [(1, 0), (2, 0), (2, 4)])
+@pytest.mark.parametrize("source", ["decode", "prefill"])
+def test_window_checked_before_host_staging(producer_k, local_hit, source):
+    s = object.__new__(d2rh.MooncakeConnectorScheduler)
+    s.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
+    s.kv_cache_config = SimpleNamespace(hash_block_size=2)
+    s.pcp_size = s.dcp_size = s._decode_tp_size = 1
+    s.need_truncate = True
+    s.host_cache_hash_source = source
+    s.group_transfer_info = [SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0)]
+    s.all_requests = set()
+    s.listeningthread = SimpleNamespace(ready_lock=threading.Lock(), ready_request=set())
+    s._build_start_pull_params = lambda rid, params, rank: params.copy()
+    sent = []
+
+    def ack(rid, params, port):
+        sent.append(params)
+        s.listeningthread.ready_request.add(rid)
+        return b"ACK"
+
+    s._send_start_pull = ack
+    params = {
+        "do_remote_prefill": True,
+        "remote_hash_lookahead": producer_k,
+        "remote_block_ids": ([7, 8],),
+        "last_token_id": 5,
+        "d2rh_block_hashes": (["a", None],),
+    }
+    req = SimpleNamespace(
+        request_id="r",
+        prompt_token_ids=[1, 2, 3, 4, 5],
+        block_hashes=[b"A", b"B"],
+        kv_transfer_params=params,
+        prompt_embeds=None,
+        mm_features=None,
+    )
+    with patch.object(d2rh, "get_d2rh_zmq_port", return_value=38100):
+        result = s.get_num_new_matched_tokens(req, local_hit)
+        assert s.get_num_new_matched_tokens(req, 0) == result
+    assert len(sent) == 1
+    cacheable = any(key for call in sent for group in call["d2rh_block_hashes"] for key in group)
+
+    if producer_k == 1:
+        assert result == (4, True) and cacheable
+    else:
+        assert result == (0, False)
+        assert not cacheable and not sent[0]["remote_block_ids"]
+
+
+def test_release_only_pull_acknowledges_each_producer_without_copy():
+    sender = object.__new__(d2rh.D2RHThread)
+    sender.remote_local_block_map = {"remote-req": {}, "req": {}}
+    sender.log_full_block_map = False
+    meta = TestKVCacheRecvingThreadHop2._req_meta(remote_block_ids=())
+    meta.update(
+        remote_port=30000,
+        remote_handshake_ports=[30000, 30001],
+        remote_multi_nodes_meta_mapping={"1": {"host": "second"}},
+        group_pulls_by_port=[[], []],
+        local_block_ids=[],
+    )
+    with patch.object(sender, "_send_done_recv_signal") as done:
+        sender._transfer_kv_cache_all_groups(meta)
+        assert done.call_count == 2
+        done.assert_any_call("remote-req", "p-host", 30000, None)
+        done.assert_any_call("remote-req", "second", 30001, None)
+    receiver = TestKVCacheRecvingThreadHop2._thread(sender.remote_local_block_map)
+    with patch.object(receiver, "_transfer_staged_kv_cache_all_groups") as transfer:
+        receiver._transfer_kv_cache_all_groups(meta)
+        transfer.assert_not_called()
