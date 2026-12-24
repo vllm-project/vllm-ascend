@@ -122,8 +122,10 @@ def _write_mxfp4_indexer_cache_kernel(
     token_heads,
     DATA_PAGE_STRIDE,
     DATA_ROW_STRIDE,
+    DATA_COL_STRIDE,
     SCALE_PAGE_STRIDE,
     SCALE_ROW_STRIDE,
+    SCALE_COL_STRIDE,
     folded_page_stride,
     folded_group_stride,
     FoldRows: tl.constexpr,
@@ -177,7 +179,7 @@ def _write_mxfp4_indexer_cache_kernel(
         exponent3,
     )
     scale_base = page * SCALE_PAGE_STRIDE + slot * SCALE_ROW_STRIDE
-    tl.store(scale_cache_ptr + scale_base + group_offsets, exponents, mask=valid)
+    tl.store(scale_cache_ptr + scale_base + group_offsets.to(tl.int64) * SCALE_COL_STRIDE, exponents, mask=valid)
 
     pair_offsets = tl.arange(0, BLOCK_WIDTH // 2)
     even_offsets = pair_offsets * 2
@@ -202,7 +204,7 @@ def _write_mxfp4_indexer_cache_kernel(
     odd = tl.load(input_ptr + row * BLOCK_WIDTH + odd_offsets).to(tl.float32) / odd_scale
     packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) << 4)
     data_base = page * DATA_PAGE_STRIDE + slot * DATA_ROW_STRIDE
-    tl.store(data_cache_ptr + data_base + pair_offsets, packed, mask=valid)
+    tl.store(data_cache_ptr + data_base + pair_offsets.to(tl.int64) * DATA_COL_STRIDE, packed, mask=valid)
     if FoldRows:
         group = slot // FoldRows
         lane = slot % FoldRows
@@ -305,8 +307,10 @@ def write_mxfp4_indexer_cache(
             heads * x.shape[0] if heads else 0,
             data_cache.stride(0),
             data_cache.stride(1),
+            data_cache.stride(3),
             scale_cache.stride(0),
             scale_cache.stride(1),
+            scale_cache.stride(3),
             folded.stride(0) if folded is not None else 0,
             folded.stride(1) if folded is not None else 0,
             FoldRows=FOLDED_GROUP_ROWS if folded is not None else 0,

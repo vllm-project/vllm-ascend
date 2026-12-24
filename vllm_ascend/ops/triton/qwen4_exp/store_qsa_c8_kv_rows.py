@@ -31,6 +31,7 @@ _INT8_VALUE_MIN = -128.0
         "ks_page_stride",
         "ks_token_stride",
         "ks_head_stride",
+        "vs_head_stride",
         "num_rows",
         "capacity",
     )
@@ -53,12 +54,16 @@ def _store_c8_kv_rows(
     kc_page_stride,
     kc_token_stride,
     kc_head_stride,
+    kc_dim_stride,
     vc_page_stride,
     vc_token_stride,
     vc_head_stride,
+    vc_dim_stride,
     ks_page_stride,
     ks_token_stride,
     ks_head_stride,
+    vs_head_stride,
+    vs_dim_stride,
     num_rows,
     capacity,
     PAGE: tl.constexpr,
@@ -74,7 +79,11 @@ def _store_c8_kv_rows(
     dmask = dim < DIM
     total = num_rows * HEADS
     if HEADS == 1:
-        vs_cached = tl.load(v_scale + dim) if EVEN_DIM else tl.load(v_scale + dim, dmask, other=1)
+        vs_cached = (
+            tl.load(v_scale + dim * vs_dim_stride)
+            if EVEN_DIM
+            else tl.load(v_scale + dim * vs_dim_stride, dmask, other=1)
+        )
     for idx in range(tl.program_id(0), total, tl.num_programs(0)):
         head = idx % HEADS
         row = idx // HEADS
@@ -91,31 +100,35 @@ def _store_c8_kv_rows(
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
                 k_q = round_c8_symmetric(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
-                tl.store(key_codes + kc_dst + dim, k_q)
+                tl.store(key_codes + kc_dst + dim * kc_dim_stride, k_q)
                 tl.store(
                     key_scales + page * ks_page_stride + token * ks_token_stride + head * ks_head_stride,
                     k_sc,
                 )
                 v_val = tl.load(values + v_src + dim * v_dim_stride).to(tl.float32)
-                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim)
+                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * vs_head_stride + dim * vs_dim_stride)
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
                 v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
-                tl.store(value_codes + vc_dst + dim, v_q)
+                tl.store(value_codes + vc_dst + dim * vc_dim_stride, v_q)
             else:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride, dmask, other=0).to(tl.float32)
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
                 k_q = round_c8_symmetric(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
-                tl.store(key_codes + kc_dst + dim, k_q, dmask)
+                tl.store(key_codes + kc_dst + dim * kc_dim_stride, k_q, dmask)
                 tl.store(
                     key_scales + page * ks_page_stride + token * ks_token_stride + head * ks_head_stride,
                     k_sc,
                 )
                 v_val = tl.load(values + v_src + dim * v_dim_stride, dmask, other=0).to(tl.float32)
-                vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim, dmask, other=1)
+                vs_row = (
+                    vs_cached
+                    if HEADS == 1
+                    else tl.load(v_scale + head * vs_head_stride + dim * vs_dim_stride, dmask, other=1)
+                )
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
                 v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
-                tl.store(value_codes + vc_dst + dim, v_q, dmask)
+                tl.store(value_codes + vc_dst + dim * vc_dim_stride, v_q, dmask)
 
 
 def store_qsa_c8_kv_rows(
@@ -142,6 +155,8 @@ def store_qsa_c8_kv_rows(
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
     cores = min(updates * keys.shape[1], get_vectorcore_num())
+    vs_head_stride = v_scale.stride(0) if v_scale.ndim >= 2 else 0
+    vs_dim_stride = v_scale.stride(-1)
     _store_c8_kv_rows[(cores,)](
         keys,
         values,
@@ -153,9 +168,11 @@ def store_qsa_c8_kv_rows(
         slots.stride(0),
         *keys.stride(),
         *values.stride(),
-        *key_cache.stride()[:3],
-        *value_cache.stride()[:3],
+        *key_cache.stride(),
+        *value_cache.stride(),
         *scales_view.stride(),
+        vs_head_stride,
+        vs_dim_stride,
         updates,
         key_cache.shape[0] * key_cache.shape[1],
         PAGE=key_cache.shape[1],
