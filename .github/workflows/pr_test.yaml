@@ -646,6 +646,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
+      image: ${{ steps.select.outputs.image }}
     steps:
       # On pull_request events dorny/paths-filter reads the changed files via
       # the API, so it needs no checkout. The filters key on the file types
@@ -681,6 +682,7 @@ jobs:
       - name: Select CodeQL languages
         id: select
         env:
+          IMAGE_REPO: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci
           CHANGED_PYTHON: ${{ steps.filter.outputs.python }}
           CHANGED_ACTIONS: ${{ steps.filter.outputs.actions }}
           CHANGED_JS_TS: ${{ steps.filter.outputs.javascript_typescript }}
@@ -699,26 +701,25 @@ jobs:
               entries.append({"language": "javascript-typescript"})
           if os.environ["CHANGED_CPP"] == "true":
               entries.append({"language": "cpp", "build-mode": "none"})
+          # Match the target branch tag from schedule_codeql_image_build.yaml.
+          base_ref = os.environ["GITHUB_BASE_REF"]
+          tag = "codeql-" + base_ref.replace("/", "-") if base_ref.startswith("releases/") else "codeql-main"
           # Keep one green matrix leg when no analyzed language changed (for
           # example docs-only PRs) so needs.codeql.result stays 'success'.
           if not entries:
               entries.append({"language": "none"})
+              tag = "lite-tools"  # Avoid pulling CodeQL for the no-op job.
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"image={os.environ['IMAGE_REPO']}:{tag}\n")
               output.write(f"matrix={json.dumps(entries)}\n")
           PY
 
   codeql:
-    # Shift-left CodeQL so code scanning alerts show up on the PR instead of
-    # on main after merge. Runs in parallel with pre-commit: the only
-    # dependency is check-revert-waiver, and the label/state and waiver
-    # conditions below mirror pre-commit's exactly. CodeQL always analyzes
-    # the full tree (diff-only analysis is not supported); "introduced by
-    # this PR" is decided at the alert level by codeql_gate.py, which diffs
-    # the SARIF saved via the analyze `output:` input against the alerts
-    # already open on the base branch. The matrix only contains languages
-    # with changed files, selected by codeql-detect; docs-only PRs still get
-    # a single skipped 'none' leg so the job result is green for the gate.
+    # Keep diff-informed queries enabled for incremental overlay analysis.
+    # The gate compares raw SARIF results with open base-branch alerts by
+    # rule ID and file path. It does not filter results by changed lines.
+    # Docs-only PRs keep the green 'none' leg required by ci-gate.
     # The language filters are deliberately CodeQL-specific rather than the
     # pre-commit src filter: src excludes examples/**, which CodeQL does
     # analyze - one of the alerts fixed in #22965 lived in examples/rfork/.
@@ -737,13 +738,9 @@ jobs:
       # Reading the base-ref alert list for the new-alert diff; nothing is
       # uploaded, so read is enough.
       security-events: read
-    # Disable codeql-action's diff-informed analysis for PRs so this job runs
-    # the same full-tree analysis with the default query suite as the default
-    # setup's main push/scheduled scans; otherwise queries adapted to the
-    # restrictAlertsTo predicate omit alerts outside the PR's changed lines.
-    # The gate does its own new-vs-base diff on the full result set.
     env:
-      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
+      # Must match ARG CODEQL_BUNDLE_VERSION in Dockerfile.codeql.
+      CODEQL_BUNDLE_VERSION: "2.27.7"
     needs: [check-revert-waiver, codeql-detect]
     # Mirrors the pre-commit job's condition: unrelated labels skip CI; an
     # ineligible or failed waiver falls back to regular CI.
@@ -753,8 +750,10 @@ jobs:
            contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
-    runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 20
+    runs-on: ${{ matrix.language == 'python' && 'linux-amd64-cpu-4-hk' || 'linux-amd64-cpu-2-hk' }}
+    container:
+      image: ${{ needs.codeql-detect.outputs.image }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -767,20 +766,58 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Prepare CodeQL workspace
+        if: matrix.language != 'none'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Keep the database on the job container's filesystem, outside runner temp.
+          db=$(mktemp -d /tmp/codeql.XXXXXXXX)
+          echo "CODEQL_DB_DIR=$db" >> "$GITHUB_ENV"
+
+      - name: Register prebuilt CodeQL toolcache
+        if: matrix.language != 'none'
+        env:
+          PREBUILT_CODEQL_TOOLCACHE: /opt/codeql-toolcache
+        run: |
+          src="$PREBUILT_CODEQL_TOOLCACHE/CodeQL/${CODEQL_BUNDLE_VERSION}/x64"
+          dst="$RUNNER_TOOL_CACHE/CodeQL/${CODEQL_BUNDLE_VERSION}/x64"
+          if [ ! -x "$src/codeql/codeql" ]; then
+            echo "::warning::prebuilt CodeQL toolcache not found at $src; falling back to downloading the bundle"
+            exit 0
+          fi
+          mkdir -p "$(dirname "$dst")"
+          rm -rf "$dst" "${dst}.complete"
+          ln -s "$src" "$dst"
+          : > "${dst}.complete"
+
+      - name: Register prebuilt overlay-base database
+        if: matrix.language == 'python'
+        env:
+          PREBUILT_OVERLAY_BASE: /opt/codeql-overlay-base
+        run: |
+          src="$PREBUILT_OVERLAY_BASE"
+          if [ ! -d "$src/python" ] || [ ! -f "$src/base-database-oids.json" ]; then
+            echo "::notice::prebuilt overlay-base database not found at $src; running a full CodeQL scan"
+            exit 0
+          fi
+          start=$(date +%s)
+          cp -a "$src/." "${CODEQL_DB_DIR:?}/"
+          elapsed=$(( $(date +%s) - start ))
+          size=$(du -sh "$CODEQL_DB_DIR" | cut -f1)
+          files=$(find "$CODEQL_DB_DIR" -type f | wc -l)
+          echo "Copied Python overlay base in ${elapsed}s ($size, $files files)"
+          echo "CODEQL_OVERLAY_DATABASE_MODE=overlay" >> "$GITHUB_ENV"
+
       - name: Initialize CodeQL
         if: matrix.language != 'none'
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          # Use the CodeQL bundle linked to the action (2.27.7 today) instead
-          # of searching toolcache paths on the self-hosted runner, so the
-          # PR gate runs the same tool and default query suite as the
-          # default setup scans. (The tools input accepts only a tarball
-          # path/URL, "linked" or "nightly" - not a bare version number.)
+          db-location: ${{ env.CODEQL_DB_DIR }}
           tools: linked
-          ram: 3072
-          threads: 2
+          # Auto-detection can see host CPUs instead of the job pod's quota.
+          threads: ${{ matrix.language == 'python' && 4 || 2 }}
 
       - name: Perform CodeQL analysis
         if: matrix.language != 'none'
@@ -788,46 +825,29 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
           output: sarif-results
-          # Never upload: default setup is enabled and would reject the
-          # SARIF, failing this step. The gate works off the local output
-          # instead; default setup keeps covering main on push/schedule.
           upload: never
           upload-database: false
-          ram: 3072
-          threads: 2
-
-      # Run the gate script from the base commit, like revert_waiver.py and
-      # codeowner_gate.py in this workflow: the script deciding whether the PR
-      # is blocked must not be the PR's own (tamperable) copy. Checked out
-      # AFTER the analysis so the base tree copy never enters CodeQL's source
-      # root (duplicate findings would be keyed as base-scripts/... and never
-      # match the base alerts). Non-cone mode limits the checkout to the
-      # scripts directory.
-      - name: Checkout gate script from the base commit
-        if: matrix.language != 'none'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          sparse-checkout: |
-            .github/workflows/scripts
-          sparse-checkout-cone-mode: false
-          path: base-scripts
-          persist-credentials: false
+          threads: ${{ matrix.language == 'python' && 4 || 2 }}
 
       - name: Fail on alerts introduced by this PR
         if: matrix.language != 'none'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          gate=base-scripts/.github/workflows/scripts/codeql_gate.py
-          if [ -f "$gate" ]; then
-            python3 "$gate" sarif-results
-          else
-            # The base commit doesn't have the gate yet (this PR introduces it).
-            echo "::notice::No codeql_gate.py on the base commit; running the PR copy for this run."
-            python3 .github/workflows/scripts/codeql_gate.py sarif-results
+          # Fetch only the trusted gate, without a second checkout and its post-job hook.
+          gate=$(mktemp /tmp/codeql-gate.XXXXXXXX)
+          trap 'rm -f "$gate"' EXIT
+          status=$(curl -sS --retry 2 --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
+            -o "$gate" -w '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/codeql_gate.py?ref=${BASE_SHA:?}")
+          if [ "$status" != 200 ] || [ ! -s "$gate" ]; then
+            echo "::error::Could not load codeql_gate.py from $BASE_SHA (HTTP $status)"
+            exit 1
           fi
+          python3 -I "$gate" sarif-results
 
       - name: Upload CodeQL SARIF results
         # always() so the raw SARIF is still published when the gate step
