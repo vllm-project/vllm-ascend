@@ -169,6 +169,36 @@ Engram validation. Only one shared pool may be configured per instance; model
 and backend requirements continue to use their existing validation. Other
 additional configuration keys are preserved.
 
+**Experimental Mooncake BM tables for DeepSeek V4.1**
+
+To place Engram tables in NPU HBM on one node, select the Mooncake backend
+inside `engram_config.embedded_pool`. This example uses eight workers.
+
+```shell
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://127.0.0.1:8570","world_size":8,"contribute":true,"mooncake_bm_id":0,"mooncake_group":"run-001"}}}'
+```
+
+| Field | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `mooncake_bm_id` | integer | unset | Selects Mooncake and opts into experimental direct AICore reads. Reserve a unique BM ID from 0 to 63. |
+| `mooncake_group` | string | unset | Required with the BM ID. Use a fresh group name for each launch, shared by all workers. |
+
+Install Mooncake with [BM Engram support](https://github.com/kvcache-ai/Mooncake/pull/6039)
+and its matching Master and Python extension. Set `MOONCAKE_MASTER` to the
+Master RPC endpoint. Start a separate MemFabric config store at `store_url`.
+The worker needs MemFabric Hybrid device headers, `MEMFABRIC_HYBRID_HOME_PATH`
+and the CANN `bisheng` compiler. Verify peer reads on the target topology
+before serving. An incompatible mapping can cause a device fault.
+
+Use PP=1 and one distributed world with as many workers as `world_size`.
+All workers contribute. The existing `cpu_offload` option enables checkpoint
+staging on the host. After publication, BM holds the immutable rows in HBM.
+Budget for this allocation when sizing the KV cache. Each layer needs at
+least one hash head per worker. Use 256-wide BF16, INT8 or MXFP8 rows.
+Sleep mode, dummy loading and online weight updates are unsupported.
+With TP alone, storage and lookup heads may all be local. Check the logged
+peer head counts before interpreting a benchmark as a cross-card test.
+
 **embedded_pool: MemFabric worker pools**
 
 Set `cpu_offload=true` and configure `embedded_pool` inside

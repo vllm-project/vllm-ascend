@@ -110,6 +110,7 @@ class EngramSharedLoadError(RuntimeError):
 
 
 if TYPE_CHECKING:
+    from .mooncake import MooncakeEngramPool
     from .offload import EngramOffloadPool
 
 
@@ -133,7 +134,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_key: str | None = None,
         checkpoint_layer_id: int | None = None,
         dummy: bool = False,
-        offload_pool: "EngramOffloadPool | None" = None,
+        offload_pool: "EngramOffloadPool | MooncakeEngramPool | None" = None,
         shared_pool_timeout: int | None = None,
         deep_ep_offload: bool = False,
     ) -> None:
@@ -289,7 +290,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 for param, value in ((self.weight, 0), (self.weight_scale_inv, scale_one)):
                     if param is not None:
                         set_weight_attrs(param, {"dummy_weight_value": value, SKIP_DUMMY_INIT_ATTR: skip_dummy_init})
-            if cpu_offload and remote_reader is None:
+            if cpu_offload and remote_reader is None and offload_pool is None:
                 logger.info(
                     "Engram table offloaded to %s host memory: %d rows x %d, %.2f GiB per rank",
                     "DeepEP staging" if deep_ep_offload else ("VMM-mapped" if self.local_vmm else "registered"),
