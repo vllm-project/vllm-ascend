@@ -16,6 +16,8 @@
 #
 
 from enum import IntEnum
+from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,11 +36,130 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationConfig
 
+# HiFloat4 dtypes are newer torch_npu symbols than the MXFP ones above: guard
+# with getattr so older torch_npu builds without hifloat4 support still import
+# this module (they simply cannot run HiFloat4 workloads). The scale is a
+# plain float32 tagged `hifloat4_scale` (vs MXFP4's uint8 e8m0).
+# TODO(hif4): drop the guards once torch_npu with hifloat4 dtypes is the
+# minimum supported version.
+HIFLOAT4_X2_DTYPE = getattr(torch_npu, "hifloat4_x2", getattr(torch, "hifloat4_x2", None))
+HIFLOAT4_SCALE_DTYPE = getattr(torch_npu, "hifloat4_scale", getattr(torch, "hifloat4_scale", None))
+
 # TODO(zzzzzz198): Currently three formats(float8_e8m0fnu, float4_e2m1fn_x2, hifloat8) have to be
 # specified for some operators like GMM in Ascend950, while float8_e4m3fn does not. Remove these
 # filterations when operators allow to pass data with these three dtypes directly.
 QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
 SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
+
+# HiFloat4 activation quantization is served by the delivered ``cann_ops_nn``
+# package: ``torch.ops.cann_ops_nn.dynamic_hi_f4_quant``. Its generated C++
+# wrapper allocates the hifloat4 / hifloat4_scale outputs internally and hands
+# back the packed bytes as ``uint8`` plus a ``float32`` per-token scale -- the
+# contract every consumer in this tree already expects, and the same one the
+# unit tests mock. It must be used instead of ``torch_npu.npu_dynamic_hi_f4_quant``:
+# the torch_npu wrapper forwards straight to ``aclnnDynamicHiF4Quant``, whose
+# OpDef declares ``hifloat4`` / ``hifloat4_scale`` outputs. This torch build
+# registers neither as an allocatable dtype, so the output aclTensor is built
+# with nil storage and the call segfaults inside ``NnopbaseAddOutput``.
+_CANN_OPS_NN_PACKAGE = "cann_ops_nn"
+_HIF4_QUANT_OP_NAME = "dynamic_hi_f4_quant"
+
+# The fused SwiGLU + HiFloat4 requant carries the same hazard, and CANN 9.3.0
+# turned it into a hard failure: ``aclnnSwigluHiF4QuantGetWorkspaceSize`` grew
+# an ``int64_t scaleAlg`` argument, while ``torch_npu`` still ships the wrapper
+# compiled against the pre-9.3.0 prototype (nine arguments, no ``scaleAlg``).
+# The call then misaligns everything after ``axis`` and the kernel reads an
+# ``int64_t`` where it expects the output aclTensor, segfaulting inside
+# ``NnopbaseAddOutput`` -> ``aclTensor::GetStorageFormat``. The delivered
+# package tracks the CANN header (9.3.0 exposes
+# ``cann_ops_nn::swiglu_hi_f4_quant(..., int scale_alg=0)``), so prefer it and
+# fall back to torch_npu for older packages that do not ship the op yet.
+_HIF4_SWIGLU_OP_NAME = "swiglu_hi_f4_quant"
+
+
+# The package is resolved on first use through ``import_module``: a tree without
+# it must still import this module, and a dynamic import keeps the type checker
+# from requiring stubs for a delivered package.
+@lru_cache
+def _load_hif4_dynamic_quant_op():
+    """Return the delivered HiFloat4 dynamic-quant op, importing its package once."""
+    try:
+        import_module(_CANN_OPS_NN_PACKAGE)
+        return getattr(getattr(torch.ops, _CANN_OPS_NN_PACKAGE), _HIF4_QUANT_OP_NAME)
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError(
+            f"HiFloat4 activation quantization requires {_CANN_OPS_NN_PACKAGE}.{_HIF4_QUANT_OP_NAME} "
+            "from a matching ops-nn package."
+        ) from exc
+
+
+def hif4_dynamic_quant(hidden_states: torch.Tensor, axis: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize activations to HiFloat4.
+
+    Returns the packed activation (``uint8``, two HiFloat4 codes per byte) and the
+    per-token ``float32`` scale carrying the trailing block dim, ready for the
+    matmul calls that label them ``hifloat4_x2`` / ``hifloat4_scale``.
+    """
+    return _load_hif4_dynamic_quant_op()(hidden_states, axis=axis)
+
+
+@lru_cache
+def _load_hif4_swiglu_op():
+    """Return the delivered SwiGLU+HiFloat4 op, or ``None`` when the package lacks it.
+
+    Unlike the dynamic-quant op, this one is optional: CANN 9.2.0's package does
+    not ship it and the torch_npu wrapper is unambiguous there, so the caller
+    falls back instead of failing. A package that imports but registers no
+    ``torch.ops`` namespace lands in the same branch as a missing package: the
+    namespace lookup raises ``AttributeError``, which the dynamic-quant loader
+    already treats as part of this load path.
+    """
+    try:
+        import_module(_CANN_OPS_NN_PACKAGE)
+        return getattr(getattr(torch.ops, _CANN_OPS_NN_PACKAGE), _HIF4_SWIGLU_OP_NAME, None)
+    except (ImportError, AttributeError):
+        return None
+
+
+def hif4_swiglu_quant(
+    hidden_states: torch.Tensor,
+    *,
+    activate_dim: int = -1,
+    activate_left: bool = True,
+    swiglu_mode: int = 0,
+    clamp_limit: float,
+    glu_alpha: float = 1.702,
+    glu_bias: float = 1.0,
+    axis: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SwiGLU fused with the HiFloat4 requant, returning (packed activation, scale).
+
+    The delivered op is preferred because it is built against the installed CANN
+    header; ``torch_npu``'s wrapper is kept as the fallback for CANN 9.2.0.
+    """
+    op = _load_hif4_swiglu_op()
+    if op is not None:
+        return op(
+            hidden_states,
+            activate_dim=activate_dim,
+            activate_left=activate_left,
+            swiglu_mode=swiglu_mode,
+            clamp_limit=clamp_limit,
+            glu_alpha=glu_alpha,
+            glu_bias=glu_bias,
+            axis=axis,
+        )
+
+    return torch_npu.npu_swiglu_hi_f4_quant(
+        hidden_states,
+        activate_dim=activate_dim,
+        activate_left=activate_left,
+        swiglu_mode=swiglu_mode,
+        clamp_limit=clamp_limit,
+        glu_alpha=glu_alpha,
+        glu_bias=glu_bias,
+        axis=axis,
+    )
 
 
 def is_fused_moe_layer(layer: torch.nn.Module) -> bool:

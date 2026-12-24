@@ -1,6 +1,8 @@
 import torch
 import torch_npu
 
+from vllm_ascend.quantization.utils import HIFLOAT4_SCALE_DTYPE, HIFLOAT4_X2_DTYPE
+
 
 class QuantTypeMapping:
     quant_configs = {
@@ -20,6 +22,18 @@ class QuantTypeMapping:
             "act_quant_type": torch.float8_e4m3fn,
             "weight_quant_type": torch_npu.float4_e2m1fn_x2,
             "scale_dtype": torch_npu.float8_e8m0fnu,
+            "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
+        },
+        "W4A4_HIF4": {
+            "act_quant_type": HIFLOAT4_X2_DTYPE,
+            "weight_quant_type": HIFLOAT4_X2_DTYPE,
+            "scale_dtype": HIFLOAT4_SCALE_DTYPE,
+            "per_token_scale_dtype": HIFLOAT4_SCALE_DTYPE,
+        },
+        "W4A8_HIFP4_MXFP8": {
+            "act_quant_type": torch.float8_e4m3fn,
+            "weight_quant_type": HIFLOAT4_X2_DTYPE,
+            "scale_dtype": HIFLOAT4_SCALE_DTYPE,
             "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
         },
         "W4A16_MXFP4": {
