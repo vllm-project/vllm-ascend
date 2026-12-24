@@ -2144,29 +2144,24 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         b.store.batch_is_exist.return_value = [1]
         self.assertEqual(b.exists(["k1"]), [1])
 
-    def test_batch_is_readable_accepts_dram_and_ssd_without_rewarming(self):
+    def test_batch_is_readable_accepts_non_first_valid_gva(self):
         b = self._make_backend()
         ssd_and_dram = SimpleNamespace(size=lambda: 64, type_list=lambda: [2, 1], gva_list=lambda: [0, 0x2000])
         ssd_only = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
-        sentinel_only = SimpleNamespace(size=lambda: 64, type_list=lambda: [1], gva_list=lambda: [(1 << 64) - 1])
         null_gvas = SimpleNamespace(size=lambda: 64, type_list=lambda: [], gva_list=lambda: None)
-        b.store.batch_get_key_info.return_value = [ssd_and_dram, ssd_only, sentinel_only, null_gvas]
-        self.assertEqual(b.batch_is_readable(["k-both", "k-ssd", "k-sentinel", "k-null"]), [True, True, False, False])
-        b.store.batch_get_key_info.assert_called_once_with(["k-both", "k-ssd", "k-sentinel", "k-null"], flag=0)
+        b.store.batch_get_key_info.return_value = [ssd_and_dram, ssd_only, null_gvas]
+        self.assertEqual(b.batch_is_readable(["k-both", "k-ssd", "k-null"]), [True, False, False])
 
     def test_batch_is_readable_uses_valid_gva_metadata(self):
         b = self._make_backend()
         readable = MagicMock()
         readable.size.return_value = 64
-        readable.type_list.return_value = [1]
         readable.gva_list.return_value = [0x1000]
         missing = MagicMock()
         missing.size.return_value = 0
-        missing.type_list.return_value = [2]
         missing.gva_list.return_value = []
         no_gva = MagicMock()
         no_gva.size.return_value = 64
-        no_gva.type_list.return_value = []
         no_gva.gva_list.return_value = []
         b.store.batch_get_key_info.return_value = [readable, missing, no_gva]
 
@@ -2174,20 +2169,19 @@ class TestMemcacheBackendMethods(unittest.TestCase):
 
     def test_batch_is_readable_treats_absent_key_as_miss(self):
         b = self._make_backend()
-        readable = SimpleNamespace(size=lambda: 64, type_list=lambda: [1], gva_list=lambda: [0x1000])
-        writing = SimpleNamespace(size=lambda: 64, type_list=lambda: [], gva_list=lambda: [0])
+        readable = SimpleNamespace(size=lambda: 64, gva_list=lambda: [0x1000])
+        writing = SimpleNamespace(size=lambda: 64, gva_list=lambda: [0])
         b.store.batch_get_key_info.return_value = [readable, None, writing]
 
         self.assertEqual(b.batch_is_readable(["hit", "missing", "writing"]), [True, False, False])
-        b.store.batch_get_key_info.assert_called_once_with(["hit", "missing", "writing"], flag=0)
+        b.store.batch_get_key_info.assert_called_once_with(["hit", "missing", "writing"])
         b.store.batch_get_into.assert_not_called()
 
     def test_batch_is_readable_rejects_malformed_non_null_metadata(self):
         for info in (
             object(),
-            SimpleNamespace(size=lambda: "invalid", type_list=lambda: [1], gva_list=lambda: [0x1000]),
-            SimpleNamespace(size=lambda: 64, type_list=lambda: ["invalid"], gva_list=lambda: [0x1000]),
-            SimpleNamespace(size=lambda: 64, type_list=lambda: [1], gva_list=lambda: ["invalid"]),
+            SimpleNamespace(size=lambda: "invalid", gva_list=lambda: [0x1000]),
+            SimpleNamespace(size=lambda: 64, gva_list=lambda: ["invalid"]),
         ):
             with self.subTest(info=info):
                 b = self._make_backend()

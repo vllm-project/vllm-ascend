@@ -581,8 +581,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        if getattr(self, "use_scheduler_lookup", False):
-            # Probe committed keys here and resolve the leased addresses once when building the step.
+        if getattr(self, "use_scheduler_lookup", False) or (
+            getattr(self, "backend_name", None) == "memcache" and self.layerwise_offload
+        ):
+            # Bound APC by committed DRAM/SSD keys without waiting for SSD promotion.
+            # The configured lease owner resolves readable GVAs before the transfer.
             existence_statuses = self.store_scheduler.exists(all_keys)
             if existence_statuses is None or len(existence_statuses) != len(all_keys):
                 logger.warning("MemCache existence probe failed for %d keys; treating them as misses", len(all_keys))

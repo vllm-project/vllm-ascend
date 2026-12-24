@@ -221,6 +221,7 @@ def test_joint_prefix_draft_only_group_uses_companion_keys_without_losing_mixed_
 @pytest.mark.parametrize("mode", ["dspark", "reuse"])
 def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.backend_name = "memcache"
     scheduler.sharded_mamba_group_ids = set()
     # A fresh key list per call: _make_layerwise_hit_check_keys extends the
     # returned list in place when dspark joint keys are active, so a shared
@@ -240,7 +241,8 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     request = SimpleNamespace(request_id="request", block_hashes=["block-hash"])
     readable_keys: set[str] = set()
     scheduler.store_scheduler = SimpleNamespace(
-        batch_is_readable=MagicMock(side_effect=lambda keys: [key in readable_keys for key in keys])
+        exists=MagicMock(side_effect=lambda keys: [int(key in readable_keys) for key in keys]),
+        batch_is_readable=MagicMock(side_effect=lambda keys: [key in readable_keys for key in keys]),
     )
 
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 0
@@ -249,13 +251,14 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 16
     readable_keys.remove(draft_keys[-1] if draft_keys else "target")
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == 0
-    assert scheduler.store_scheduler.batch_is_readable.call_count == 6
+    probe = scheduler.store_scheduler.exists if mode == "reuse" else scheduler.store_scheduler.batch_is_readable
+    assert probe.call_count == 6
     scheduler.dspark_prefix_keys = None
     scheduler.layerwise_offload = False
     # Without dspark/reuse key expansion the plain target key alone decides
     # the hit, and the store is re-probed on every lookup.
     assert scheduler._lookup_layerwise_contiguous(request, 16, 0) == (16 if mode == "dspark" else 0)
-    assert scheduler.store_scheduler.batch_is_readable.call_count == 8
+    assert scheduler.store_scheduler.batch_is_readable.call_count == (8 if mode == "dspark" else 2)
 
 
 @pytest.mark.parametrize("draft_first", [False, True])
@@ -2962,7 +2965,10 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
                 states.append(block_idx in pool_layout.get(group_id, []))
             return states
 
-        scheduler.store_scheduler.batch_is_readable.side_effect = is_readable
+        if scheduler.layerwise_offload:
+            scheduler.store_scheduler.exists.side_effect = lambda keys: [int(hit) for hit in is_readable(keys)]
+        else:
+            scheduler.store_scheduler.batch_is_readable.side_effect = is_readable
 
     @staticmethod
     def _request(num_blocks: int):
@@ -3044,7 +3050,8 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         self._stub_pool(scheduler, 4, {})
 
         self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(4), 64, 64), 0)
-        self.assertEqual(scheduler.store_scheduler.batch_is_readable.call_count, 2)
+        self.assertEqual(scheduler.store_scheduler.exists.call_count, 2)
+        scheduler.store_scheduler.batch_is_readable.assert_not_called()
 
     def test_partial_group_block_is_still_queried(self):
         scheduler = self._make_scheduler()
@@ -3570,7 +3577,7 @@ def test_review_layer_reuse_rechecks_evicted_early_prefix(contiguous_review_sche
     readable = set()
     for block_hash in (b"b", b"c"):
         readable.update(scheduler._make_layerwise_hit_check_keys(0, block_hash.hex()))
-    scheduler.store_scheduler = SimpleNamespace(batch_is_readable=lambda keys: [key in readable for key in keys])
+    scheduler.store_scheduler = SimpleNamespace(exists=lambda keys: [int(key in readable) for key in keys])
 
     assert scheduler._get_layerwise_hit_tokens(request, 48, local_tokens) == 0
 
