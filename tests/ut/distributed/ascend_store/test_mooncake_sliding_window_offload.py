@@ -28,6 +28,7 @@ class Spec:
     tokens_per_state: int = 4
     model_version: str = "deepseek_v4"
     sliding_window: int | None = None
+    dcp_sharded: bool = False
 
     @property
     def page_size_bytes(self):

@@ -25,6 +25,8 @@ QOS_KEY = "comm_resource_config.qos"
 QOS_MAX = 7
 QOS_WARNING_THRESHOLD = 4
 
+ASCEND_STORE_CONNECTORS = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
+
 
 def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
     """Discard hashes invalidated by P-side truncation on vLLM versions earlier than 0.34."""

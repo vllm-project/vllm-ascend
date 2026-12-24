@@ -682,14 +682,16 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
     replication_size: int,
 ) -> None:
     spec = make_sfa_indexer_spec(block_size=16, replication_size=replication_size)
-    cache = torch.empty((2 * replication_size, 16, 1, 8), dtype=torch.float16)
+    slab = torch.empty((2 * replication_size, 144), dtype=torch.float16)
+    cache = slab[:, :128].view(-1, 16, 1, 8)
+    scale = slab[:, 128:].view(-1, 16, 1, 1)
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
             make_kv_cache_tensor(
-                size=cache.nbytes,
+                size=slab.nbytes,
                 layers=["layer.0.indexer"],
-                layer_stride=cache.nbytes,
+                layer_stride=slab.nbytes,
                 block_stride=cache.stride(0) * cache.element_size(),
             )
         ],
@@ -718,13 +720,14 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
         MagicMock(),
     )
 
-    worker.register_kv_caches({"layer.0.indexer": cache})
+    worker.register_kv_caches({"layer.0.indexer": [cache, scale]})
 
     metadata = worker.xfer_handshake_metadata
     assert metadata is not None
     assert metadata.indexer_replication_sizes == [replication_size]
     assert metadata.layer_block_sizes == [16 * replication_size]
-    assert metadata.block_size_scales == [[replication_size]]
+    assert metadata.kv_caches_base_addr == [[cache.data_ptr(), scale.data_ptr()]]
+    assert metadata.block_size_scales == [[replication_size, replication_size]]
     assert metadata.layer_block_sizes[0] // metadata.block_size_scales[0][0] == spec.block_size
 
 

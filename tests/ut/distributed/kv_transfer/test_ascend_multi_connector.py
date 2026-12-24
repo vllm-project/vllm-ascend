@@ -70,6 +70,64 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
     )
 
 
+@pytest.mark.parametrize(
+    ("pd_name", "role", "pd_tokens", "expected", "pd_first", "outer_role"),
+    [
+        ("MooncakePullConnector", "kv_consumer", 1920, (1920, True), True, None),
+        ("MooncakePullConnector", "kv_consumer", 0, (0, False), False, "kv_both"),
+        ("MooncakeConnectorV2", "kv_consumer", 1920, (1920, True), False, None),
+        ("MooncakeConnectorV2", "kv_consumer", 0, (0, False), True, "kv_both"),
+        ("MooncakePullConnector", "kv_producer", 0, (128, False), True, None),
+        ("MooncakeConnectorV2", "kv_producer", 0, (128, False), False, "kv_both"),
+    ],
+)
+def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, pd_first, pd_name, outer_role):
+    pd = SimpleNamespace(
+        get_num_new_matched_tokens=MagicMock(return_value=(pd_tokens, bool(pd_tokens))),
+        requires_full_blocks_on_update_after_alloc=pd_name == "MooncakeConnectorV2",
+        update_state_after_alloc=MagicMock(),
+    )
+    store = SimpleNamespace(
+        get_num_new_matched_tokens=MagicMock(return_value=(128, False)), update_state_after_alloc=MagicMock()
+    )
+    children = [(pd_name, pd), ("AscendStoreConnector", store)]
+    if not pd_first:
+        children.reverse()
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=outer_role or role,
+        kv_connector_extra_config={"connectors": [{"kv_connector": name, "kv_role": role} for name, _ in children]},
+    )
+    with patch.object(MultiConnector, "__init__", return_value=None):
+        connector = AscendMultiConnector.__new__(AscendMultiConnector)
+        connector._connectors = [child for _, child in children]
+        connector._range_load = False
+        connector._requests_to_connector = {}
+        AscendMultiConnector.__init__(connector, config, KVConnectorRole.SCHEDULER, None)
+    request = SimpleNamespace(request_id="handoff", kv_transfer_params={"do_remote_prefill": role == "kv_consumer"})
+    if role == "kv_consumer":
+        connector._requests_to_connector[request.request_id] = connector._connectors.index(store)
+    assert connector.get_num_new_matched_tokens(request, 0) == expected
+    if role == "kv_consumer":
+        store.get_num_new_matched_tokens.assert_not_called()
+    else:
+        store.get_num_new_matched_tokens.assert_called_once_with(request, 0)
+    winner = pd if pd_tokens else store
+    assert connector._requests_to_connector == (
+        {request.request_id: connector._connectors.index(winner)} if expected[0] else {}
+    )
+    blocks = MagicMock()
+    connector.update_state_after_alloc(request, blocks, expected[0])
+    for _, child in children:
+        receives_external_tokens = (child is winner and expected[0] > 0) or (
+            child is pd and pd_name == "MooncakeConnectorV2"
+        )
+        granted = expected[0] if receives_external_tokens else 0
+        child.update_state_after_alloc.assert_called_once_with(request, blocks, granted)
+
+
 @pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
 def test_memfabric_hisparse_pd_async_restore(layerwise, role):
@@ -598,6 +656,37 @@ def test_range_load_retains_exclusive_provider_and_async_completion():
     chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
     sibling.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
     assert connector._async_load_connectors_to_send == {"range": (1,)}
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
+def test_range_load_keeps_offload_prefix_until_final_reader_selection():
+    class Store:
+        def __init__(self):
+            self.loaded = True
+            self.update_state_after_alloc = MagicMock()
+
+        def discard_initial_prefix_load(self, request):
+            self.loaded = False
+
+    first, fallback, unused = Store(), Store(), Store()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [first, fallback, unused]
+    connector._requests_to_connector = {}
+    connector._range_load = True
+    request = SimpleNamespace(request_id="partial")
+    connector._load_plans = {
+        "partial": SimpleNamespace(assignments=[SimpleNamespace(load_range=SimpleNamespace(start_token=0))])
+    }
+    assignment = SimpleNamespace(connector_index=1, use_range_api=False, load_range=SimpleNamespace(num_tokens=32))
+    final = SimpleNamespace(assignments=(assignment,), connector_indices=(1,), is_async=False)
+    with patch.object(MultiConnector, "get_num_new_matched_tokens", return_value=(64, False)):
+        assert connector.get_num_new_matched_tokens(request, 0) == (64, False)
+    assert first.loaded and fallback.loaded and unused.loaded
+    blocks = _FakeBlocks()
+    with patch.object(connector, "_resolve_plan_for_prefix", return_value=final):
+        connector.update_state_after_alloc(request, blocks, 32)
+    assert fallback.loaded and not first.loaded and not unused.loaded
+    fallback.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")

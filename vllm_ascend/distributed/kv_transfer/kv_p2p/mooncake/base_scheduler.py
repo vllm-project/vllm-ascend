@@ -533,6 +533,12 @@ class MooncakeBaseConnectorScheduler:
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
         """Return the prompt token count transferred for stateful models."""
         if self.need_truncate and num_prompt_tokens > 1:
+            if self.kv_transfer_config.get_from_extra_config("glm54_align_prefill_chunks", False):
+                chunk = self.vllm_config.scheduler_config.max_num_batched_tokens
+                if self.pcp_size != 1 or self.dcp_size != 1 or any(size != chunk for size in self.group_block_size):
+                    raise ValueError("Aligned GLM 5.4 PD chunks require PCP1, DCP1 and one KV block per chunk")
+                if num_prompt_tokens > chunk:
+                    return (num_prompt_tokens - 1) // chunk * chunk
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
@@ -543,6 +549,7 @@ class MooncakeBaseConnectorScheduler:
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             truncate_request_for_prefill(
                 request,
+                retained_tokens=self._state_prefill_token_count(request.num_prompt_tokens),
                 hash_block_size=self.kv_cache_config.hash_block_size,
                 lookahead=self.vllm_config.num_hash_lookahead_tokens,
             )
@@ -568,6 +575,12 @@ class MooncakeBaseConnectorScheduler:
         if params is not None and params.get("do_remote_prefill"):
             token_ids = request.prompt_token_ids or []
             actual = self._state_prefill_token_count(len(token_ids))
+            if (
+                self.kv_transfer_config.get_from_extra_config("glm54_align_prefill_chunks", False)
+                and not params.get("do_virtual", False)
+                and params.get("remote_num_prompt_tokens") != actual
+            ):
+                raise ValueError("GLM 5.4 Prefill and Decode disagree on the aligned prompt length")
             params["num_computed_tokens"] = num_computed_tokens
             count = max(actual - num_computed_tokens, 0)
             if count > 0:

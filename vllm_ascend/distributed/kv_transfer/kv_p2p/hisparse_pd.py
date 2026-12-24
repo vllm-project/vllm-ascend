@@ -20,7 +20,8 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Mam
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -43,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -316,6 +318,17 @@ def _contiguous_page_ranges(
     stops = np.concatenate((starts[1:], [local.size]))
     low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
     return local[low], remote[low], (stops - starts).astype(np.uint64)
+
+
+def _is_packed_c8_window(spec) -> bool:
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return all(_is_packed_c8_window(layer) for layer in spec.kv_cache_specs.values())
+    return (
+        isinstance(spec, AscendSlidingWindowMLASpec)
+        and getattr(spec, "uses_packed_sfa_main_cache", False)
+        and spec.head_size == C8_ROW_BYTES
+        and spec.dtype in (torch.int8, torch.float8_e4m3fn)
+    )
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
@@ -813,7 +826,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     @staticmethod
     def _bind_indexer_caches(caches, device_groups, context) -> None:
         for group in device_groups:
-            if group.role != "hisparse_indexer":
+            if group.role != "hisparse_indexer" and not _is_packed_c8_window(get_group_layout(group)):
                 continue
             for name in group.layer_names:
                 stride = getattr(context[name], "hisparse_block_stride", 1)
@@ -1093,15 +1106,14 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa
     if kv_cache_config.hisparse_host_num_blocks is None:
         raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
     transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-    if (
-        len(transferable) < 2
-        or not transferable[0].host_resident
-        or transferable[1].role != "hisparse_indexer"
-        or (not qsa and len(transferable) != 2)
-    ):
+    if len(transferable) < 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
         raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
     if qsa:
         _validate_qsa_state_transfer(kv_cache_config)
+    else:
+        for group in transferable[2:]:
+            if group.host_resident or not _is_packed_c8_window(get_group_layout(group)):
+                raise ValueError("Mooncake memfabric supports only packed C8 window transfer groups after Indexer")
 
 
 def _validate_qsa_state_transfer(kv_cache_config: KVCacheConfig) -> None:

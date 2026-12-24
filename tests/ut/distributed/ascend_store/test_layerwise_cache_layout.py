@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +18,11 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    AscendSlidingWindowMLASpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_cache_reuse_policy,
@@ -30,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
     get_cache_views,
+    get_layerwise_cache_indices,
     get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
@@ -78,7 +83,10 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
 
 def _plan(config, runtime, rules):
     return LayerwiseCachePlanner(
-        config, runtime, runtime.kv_transfer_config.kv_connector_extra_config, spec_reuse_rules=rules
+        config,
+        runtime,
+        runtime.kv_transfer_config.kv_connector_extra_config,
+        spec_reuse_rules=rules,
     ).build()
 
 
@@ -218,6 +226,31 @@ def test_physical_layer_index_supports_mtp_names(
     assert get_physical_layer_index(layer_name, 4) == expected
 
 
+def test_glm_loop_mtp_cache_ownership_sets_execution_order():
+    target = "language_model.model.layers.78.self_attn.attn"
+    target_indexer = "language_model.model.layers.78.self_attn.indexer.k_cache"
+    draft = "model.layers.78.self_attn.attn"
+    draft_indexer = "model.layers.78.self_attn.indexer.k_cache"
+    next_draft = "model.layers.79.self_attn.attn"
+    indexer_spec = AscendSFAIndexerCacheSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.int8)
+    specs = {
+        target: SimpleNamespace(is_draft=False),
+        target_indexer: indexer_spec,
+        draft: SimpleNamespace(is_draft=True),
+        draft_indexer: indexer_spec,
+        next_draft: SimpleNamespace(is_draft=True),
+    }
+
+    assert get_layerwise_cache_indices(specs, 106, 78) == {
+        target: 78,
+        target_indexer: 78,
+        draft: 106,
+        draft_indexer: 106,
+        next_draft: 107,
+    }
+    assert get_layerwise_cache_indices(specs, 106, None)[draft_indexer] == 78
+
+
 def test_pp_stage_uses_global_independent_layers():
     names = [f"model.layers.{index}.attn" for index in range(4, 8)]
     config = _native_config([_group(names, _attention_spec())])
@@ -339,3 +372,45 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
+
+
+@dataclass(frozen=True, kw_only=True)
+class _SourceWindowCacheSpec(AscendSlidingWindowMLASpec):
+    source_layer_index: int | None = field(default=None, compare=False)
+
+
+def test_native_groups_preserve_source_dependencies_for_equal_window_layouts():
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.34.0"):
+        pytest.skip("Native KVCacheGroup was introduced after vLLM 0.34")
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+        get_layerwise_kv_cache_specs,
+    )
+
+    main_names = [f"model.layers.{index}.attn" for index in (26, 27)]
+    window_names = [f"model.layers.{index}.attn" for index in (54, 55)]
+    main = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=656, dtype=torch.int8)
+    windows = {
+        name: _SourceWindowCacheSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.int8,
+            sliding_window=128,
+            source_layer_index=source,
+        )
+        for name, source in zip(window_names, (26, 27))
+    }
+    first, second = windows.values()
+    assert first == second  # Source identity does not change the physical layout.
+    groups = [
+        KVCacheGroup(dict.fromkeys(main_names, main), legacy_manager_config(main), 128),
+        KVCacheGroup(windows, legacy_manager_config(first), 128),
+    ]
+    specs = get_layerwise_kv_cache_specs(SimpleNamespace(kv_cache_groups=groups))
+    assert [specs[name].source_layer_index for name in window_names] == [26, 27]
+    assert all(specs[name] is windows[name] for name in window_names)

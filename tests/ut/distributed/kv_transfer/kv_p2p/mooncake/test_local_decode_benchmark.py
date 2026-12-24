@@ -54,6 +54,7 @@ def test_all_requests_use_virtual_prefill(push_scheduler, layerwise):
         scheduler.metaserver_client = MagicMock()
         scheduler.metaserver_client.get_failed_requests.return_value = {}
     c = make_connector({"local_decode_benchmark": True, "use_layerwise": layerwise}, scheduler=scheduler)
+    scheduler.kv_transfer_config = c.kv_transfer_config
     blocks = MagicMock()
     blocks.get_block_ids.return_value = ([1, 2], [3, 4])
     blocks.get_unhashed_block_ids_all_groups.return_value = ([2], [4])

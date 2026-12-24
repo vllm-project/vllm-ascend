@@ -13,6 +13,7 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
+from vllm.config import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
@@ -103,6 +104,7 @@ def test_tp1_nhd_handshake_preserves_kvpp_layer_union():
 
 def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
     scheduler = scheduler_cls.__new__(scheduler_cls)
+    scheduler.kv_transfer_config = KVTransferConfig()
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -1082,11 +1084,11 @@ def test_set_worker_metadata_is_ignored_on_consumer() -> None:
 def prefix_connector():
     result = MooncakePullConnector.__new__(MooncakePullConnector)
     result._local_decode_benchmark = False
-    result.connector_scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
-    result.connector_scheduler.need_truncate = True
-    result.connector_scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
-    result.connector_scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
-    result.connector_scheduler._heartbeat_thread = None
+    scheduler = make_pull_scheduler()
+    scheduler.need_truncate = True
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
+    result.connector_scheduler = scheduler
     return result
 
 

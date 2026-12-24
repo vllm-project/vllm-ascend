@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import numpy as np
 from vllm.logger import logger
@@ -22,6 +24,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
+    LayerTransferTask,
+    SharedBlockData,
     get_partial_block_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
@@ -216,6 +220,7 @@ class GvaDataPlane(LayerwiseDataPlane):
 
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
+        self._temporary_save_keys: list[str] = []
 
     def group_object_layout(self, group_id: int) -> tuple[int, int]:
         worker = self._worker
@@ -224,7 +229,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             return worker.page_size_bytes, 0
 
         shard_bytes = sum(gbl)
-        if worker.put_step > 1 and worker.dcp_size > 1:
+        if worker._uses_shared_dcp_region(group_id):
             return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
         return shard_bytes, 0
 
@@ -240,10 +245,82 @@ class GvaDataPlane(LayerwiseDataPlane):
         self._alloc_gvas_for_save(requests)
         return {}
 
-    def finish_sessions(self) -> None:
-        """GVA loads read through worker-held addresses, not pool sessions."""
+    @property
+    def has_temporary_saves(self) -> bool:
+        return bool(self._temporary_save_keys)
+
+    def finish_sessions(self, *, writes_complete: bool = False) -> None:
+        """Release temporary writes after the step's transfers end."""
+        worker = self._worker
+        keys, self._temporary_save_keys = self._temporary_save_keys, []
+        if not keys:
+            return
+        status = 0 if writes_complete else -1
+        for batch in worker._layerwise_key_batches(keys):
+            try:
+                results = worker.m_store.batch_write_finish(batch, [status] * len(batch))
+                if results is None or len(results) != len(batch) or any(result != 0 for result in results):
+                    logger.warning("Memcache could not finish all temporary KV writes")
+                if writes_complete:
+                    store = worker.m_store.store
+                    assert store is not None
+                    results = store.remove_batch(batch)
+                    if results is None or len(results) != len(batch) or any(result != 0 for result in results):
+                        logger.warning("Memcache could not remove all temporary KV keys")
+            except Exception:
+                logger.exception("Memcache temporary KV cleanup failed")
 
     # --- save path -----------------------------------------------------------
+
+    def allocate_temporary_saves(
+        self, requests: list[ReqMeta], group_id: int, local_saves: SharedBlockData | None = None
+    ) -> SharedBlockData | None:
+        """Allocate private write targets for KV that a later layer reads on this rank."""
+        worker = self._worker
+        block_size = worker.grouped_block_size[group_id]
+        blocks_to_save = []
+        for request in requests:
+            if not request.can_save:
+                continue
+            start_token = request.save_start_token
+            if request.load_spec is not None and request.load_spec.can_load:
+                start_token = max(start_token, request.load_spec.pool_hit_tokens)
+            if start_token >= request.target_token_len:
+                continue
+            block_ids = request.get_block_ids_array(group_id)
+            if block_ids is None:
+                block_ids = request.block_ids_by_group[group_id]
+            start = start_token // block_size
+            stop = (request.target_token_len + block_size - 1) // block_size
+            blocks_to_save.append(np.asarray(block_ids[start:stop], dtype=np.int64))
+
+        if not blocks_to_save:
+            return None
+        block_ids = np.unique(np.concatenate(blocks_to_save))
+        block_ids = block_ids[block_ids != 0]
+        if local_saves is not None:
+            # PCP may have assigned only a subset of the public writes to this rank.
+            block_ids = np.setdiff1d(block_ids, local_saves.block_ids_arr)
+        if not block_ids.size:
+            return None
+
+        # Match normal page offsets so the same layerwise builder can save and restore an entry.
+        alloc_size = worker._global_group_alloc_size(group_id)
+        key_prefix = f"layerwise-step/{uuid4().hex}/"
+        keys = [key_prefix + str(block_id) for block_id in block_ids]
+        gvas = []
+        for batch in worker._layerwise_key_batches(keys):
+            addresses = worker.m_store.batch_alloc(batch, [alloc_size] * len(batch), LAYERWISE_READ_LEASE_TTL_MS)
+            valid = []
+            if addresses is not None:
+                for key, address in zip(batch, addresses):
+                    if 0 < address < MEMCACHE_SSD_HIT_GVA:
+                        self._temporary_save_keys.append(key)
+                        valid.append(address)
+            if addresses is None or len(addresses) != len(batch) or len(valid) != len(batch):
+                raise RuntimeError(f"Memcache could not allocate temporary KV pages for group {group_id}")
+            gvas.extend(valid)
+        return SharedBlockData(block_ids, np.asarray(gvas, dtype=np.int64), [], [])
 
     def _alloc_gvas_for_save(self, requests: list[ReqMeta]) -> None:
         worker = self._worker
@@ -501,6 +578,104 @@ class GvaDataPlane(LayerwiseDataPlane):
 
     # --- load path -----------------------------------------------------------
 
+    def build_cross_layer_load_data(
+        self,
+        requests: list[ReqMeta],
+        group_id: int,
+        source_load_task: LayerTransferTask | None,
+        step_save_data: SharedBlockData | None,
+        temporary_save_data: SharedBlockData | None = None,
+    ) -> tuple[SharedBlockData, SharedBlockData]:
+        """Build the reader's ordinary loads and reverse copies from the source layer's addresses."""
+        worker = self._worker
+        block_size = worker.grouped_block_size[group_id]
+        blocks_by_request = {}
+        for request in requests:
+            ids = request.get_block_ids_array(group_id)
+            if ids is None:
+                ids = request.block_ids_by_group[group_id]
+            count = (request.target_token_len + block_size - 1) // block_size
+            if len(ids) < count:
+                raise ValueError(f"Missing block table for cross-layer KV read in request {request.req_id}")
+            blocks_by_request[id(request)] = ids[:count]
+
+        pages = np.unique(np.concatenate(list(blocks_by_request.values())))
+        pages = pages[pages != 0]
+        leased_gvas = np.zeros(pages.size, dtype=np.int64)
+        written_gvas = np.zeros_like(leased_gvas)
+        source_load_data = source_load_task.shared_block_data if source_load_task is not None else None
+        for data, addresses in (
+            (source_load_data, leased_gvas),
+            (step_save_data, written_gvas),
+            (temporary_save_data, written_gvas),
+        ):
+            if data is None:
+                continue
+            assert data.block_gvas_arr is not None
+            positions = np.searchsorted(pages, data.block_ids_arr)
+            indices = np.flatnonzero((positions < pages.size) & (data.block_gvas_arr > 0))
+            indices = indices[pages[positions[indices]] == data.block_ids_arr[indices]]
+            addresses[positions[indices]] = data.block_gvas_arr[indices]
+
+        if source_load_task is not None:
+            # The source layer may load its old tail before appending this step's tokens.
+            partial_blocks = []
+            for block_range in source_load_task.block_ranges:
+                idx = block_range.partial_block_index
+                ids = blocks_by_request[id(block_range.request)]
+                if idx is not None and idx < len(ids):
+                    partial_blocks.append(ids[idx])
+            if partial_blocks:
+                leased_gvas[np.isin(pages, partial_blocks)] = 0
+
+        missing = (leased_gvas == 0) & (written_gvas == 0)
+        if missing.any():
+            # Save deduplication can skip a committed key or a key saved by another request.
+            relevant = {pages[pos]: pos for pos in np.flatnonzero(missing | (written_gvas > 0))}
+            keys_by_pos = {}
+            for request in requests:
+                hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+                full_hashes = min(request.target_token_len // block_size, len(hashes))
+                for block_idx, block in enumerate(blocks_by_request[id(request)]):
+                    pos = relevant.get(block)
+                    if pos is None:
+                        continue
+                    if block_idx < full_hashes:
+                        keys_by_pos[pos] = worker._make_layerwise_full_key(
+                            group_id, block_hash_to_str(hashes[block_idx])
+                        )
+                        continue
+                    if not missing[pos]:
+                        continue
+                    snapshot = worker._snapshot_keys.get(request.req_id, {}).get(group_id, {})
+                    key = snapshot.get(block_idx)
+                    # A retained snapshot for an earlier chunk may omit this step's tokens.
+                    if key is not None and key == worker._make_layerwise_partial_key(
+                        request, group_id, block_idx, request.target_token_len
+                    ):
+                        keys_by_pos[pos] = key
+            written_by_key = {key: written_gvas[pos] for pos, key in keys_by_pos.items() if written_gvas[pos]}
+            committed = defaultdict(list)
+            for pos in np.flatnonzero(missing):
+                key = keys_by_pos.get(pos)
+                if key in written_by_key:
+                    written_gvas[pos] = written_by_key[key]
+                elif key is not None:
+                    committed[key].append(pos)
+            for keys in worker._layerwise_key_batches(list(committed)):
+                addresses = self._lease_load_gvas(keys)
+                if addresses is not None:
+                    for key, gva in zip(keys, addresses, strict=True):
+                        leased_gvas[committed[key]] = gva
+            if np.any((leased_gvas == 0) & (written_gvas == 0)):
+                raise RuntimeError("Cross-layer KV is missing from both the pool and this step's saves")
+
+        written = written_gvas > 0
+        return (
+            SharedBlockData(pages[~written], leased_gvas[~written], [], []),
+            SharedBlockData(pages[written], written_gvas[written], [], []),
+        )
+
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
         if not self._worker.use_layerwise_transfer:
             return
@@ -678,7 +853,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         worker = self._worker
         assert request.load_spec is not None
         cached_tokens = request.load_spec.kvpool_cached_tokens
-        if not getattr(worker, "use_eagle", False):
+        if not worker.layerwise_offload and not getattr(worker, "use_eagle", False):
             cached_tokens = request.load_spec.pool_hit_tokens
         if (
             getattr(worker, "use_eagle", False)
@@ -708,6 +883,17 @@ class GvaDataPlane(LayerwiseDataPlane):
                 0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size
             )
             cached_full_blocks = cached_tokens // effective_block_size
+            if (
+                worker.layerwise_offload
+                and not request.load_spec.layerwise_previous_step
+                and not getattr(worker, "use_eagle", False)
+            ):
+                # Restore the verified full page containing the adopted endpoint,
+                # without extending the recovery window to the raw pool hit.
+                cached_full_blocks = min(
+                    (cached_tokens + effective_block_size - 1) // effective_block_size,
+                    request.load_spec.pool_hit_tokens // effective_block_size,
+                )
             full_blocks = min(cached_full_blocks, len(group_block_hashes))
             get_saved_key = None
             partial_block_index = None
@@ -766,6 +952,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                     full_len,
                 )
                 return None
+
+            if group_id in getattr(worker, "glm54_window_groups", ()):
+                if any(block_ids_by_group[i] <= 0 for i in candidates):
+                    logger.error("Missing GLM-5.4 window destination: req=%s group=%d", request.req_id, group_id)
+                    return None
 
             block_indices = [
                 block_idx

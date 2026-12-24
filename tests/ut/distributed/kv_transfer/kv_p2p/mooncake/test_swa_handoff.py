@@ -4,6 +4,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+from vllm.config import KVTransferConfig
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
@@ -17,6 +18,7 @@ def test_swa_handoff_retains_history_for_last_prompt_token() -> None:
     spec = replace(make_sliding_spec(block_size), sliding_window=window_size)
     assert spec.extra_retained_tokens == 0
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.kv_transfer_config = KVTransferConfig()
     scheduler.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace()), num_hash_lookahead_tokens=0
     )
