@@ -17,6 +17,7 @@ from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend import envs
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -32,7 +33,24 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.ops.triton.qwen4_exp.hc_persistent import (
+    can_use_hc_persistent_down_silu,
+    can_use_hc_persistent_gate_mix,
+    can_use_hc_persistent_norm,
+    grouped_gemma_rmsnorm_persistent,
+    hc_combine_final_norm_persistent,
+    hc_down_silu_inject_persistent,
+    hc_gate_mix_persistent,
+)
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+
+
+def _hc_persistent_enabled() -> bool:
+    return bool(envs.VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT)
+
+
+def _hc_prefill_min_rows() -> int:
+    return max(0, int(envs.VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS))
 
 
 def _in_aclgraph_capture_or_warmup() -> bool:
@@ -84,19 +102,26 @@ def _textgr_decomposed_mix(
     use_combine: bool,
     *,
     fuse_down_activation: bool = False,
+    use_persistent: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run TextGR's projections and gates on an already-normalized input."""
     direct_npu = normalized.device.type == "npu" and not torch.compiler.is_compiling()
     down_output = F.linear(normalized, down)
     injection = None
     if use_combine and fuse_down_activation:
-        activated, injection = _hc_down_silu_inject(down_output, lowrank, hc_count)
+        if use_persistent and direct_npu and can_use_hc_persistent_down_silu(down_output, lowrank, hc_count):
+            activated, injection = hc_down_silu_inject_persistent(down_output, lowrank, hc_count)
+        else:
+            activated, injection = _hc_down_silu_inject(down_output, lowrank, hc_count)
     else:
         silu_fn = _hc_silu if direct_npu else hc_silu
         activated = silu_fn(down_output[:, :lowrank], hc_count)
     gate = F.linear(activated, up)
-    mix_fn = _hc_gate_mix if direct_npu else hc_gate_mix
-    mixed = mix_fn(normalized, gate, hc_count)
+    if use_persistent and direct_npu and can_use_hc_persistent_gate_mix(normalized, gate, hc_count):
+        mixed = hc_gate_mix_persistent(normalized, gate, hc_count)
+    else:
+        mix_fn = _hc_gate_mix if direct_npu else hc_gate_mix
+        mixed = mix_fn(normalized, gate, hc_count)
     if use_combine and not fuse_down_activation:
         logits = down_output[:, lowrank : lowrank + hc_count]
         injection = (2.0 * torch.sigmoid(logits.float() / hc_count)).to(normalized.dtype)
@@ -208,7 +233,7 @@ class AscendTextGatedResidual(GatedResidual):
         return True
 
     def _can_mix_textgr_nz(self, hidden_states: torch.Tensor) -> bool:
-        return (
+        if not (
             self._textgr_gamma is not None
             and self._textgr_nz_down is not None
             and self._textgr_nz_up is not None
@@ -216,10 +241,16 @@ class AscendTextGatedResidual(GatedResidual):
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 2
             and hidden_states.shape[1] == self.hyper_hidden_size
-            and 0 < hidden_states.shape[0] <= _HC_DECOMPOSED_MAX_ROWS
+            and hidden_states.shape[0] > 0
             and hidden_states.stride(-1) == 1
-            and _hc_decomposed_scope_active()
-        )
+        ):
+            return False
+        rows = hidden_states.shape[0]
+        if _hc_decomposed_scope_active():
+            return rows <= _HC_DECOMPOSED_MAX_ROWS
+        prefill_min_fn = globals().get("_hc_prefill_min_rows")
+        prefill_min = prefill_min_fn() if callable(prefill_min_fn) else 0
+        return prefill_min > 0 and rows >= prefill_min
 
     def mix_textgr_decomposed(
         self,
@@ -245,13 +276,17 @@ class AscendTextGatedResidual(GatedResidual):
                 return self.mix(hidden_states)
         else:
             down, up = self._merged_textgr_down(), self._textgr_up
+        pers_fn = globals().get("_hc_persistent_enabled")
+        use_pers = bool(pers_fn()) if callable(pers_fn) else False
         if normalized is None:
-            norm_fn = (
-                _grouped_gemma_rmsnorm
-                if hidden_states.device.type == "npu" and not torch.compiler.is_compiling()
-                else grouped_gemma_rmsnorm
-            )
-            normalized = norm_fn(hidden_states, self._textgr_gamma, self.config.rms_norm_eps, self.hc_count)
+            direct_npu = hidden_states.device.type == "npu" and not torch.compiler.is_compiling()
+            if use_pers and direct_npu and can_use_hc_persistent_norm(hidden_states, self._textgr_gamma, self.hc_count):
+                normalized = grouped_gemma_rmsnorm_persistent(
+                    hidden_states, self._textgr_gamma, self.config.rms_norm_eps, self.hc_count
+                )
+            else:
+                norm_fn = _grouped_gemma_rmsnorm if direct_npu else grouped_gemma_rmsnorm
+                normalized = norm_fn(hidden_states, self._textgr_gamma, self.config.rms_norm_eps, self.hc_count)
         elif (
             normalized.shape != hidden_states.shape
             or normalized.dtype != hidden_states.dtype
@@ -266,6 +301,7 @@ class AscendTextGatedResidual(GatedResidual):
             self.hc_count,
             self.use_combine,
             fuse_down_activation=fuse_down_activation,
+            use_persistent=use_pers,
         )
         return hidden_states, mixed, injection
 
@@ -316,7 +352,14 @@ class AscendTextGatedResidual(GatedResidual):
                 self.config.rms_norm_eps,
                 self.hc_count,
             )
-            if hidden_states.shape[0] >= _HC_SEGMENTED_NORM_MIN_ROWS:
+            pers_fn = globals().get("_hc_persistent_enabled")
+            if (
+                callable(pers_fn)
+                and pers_fn()
+                and can_use_hc_persistent_norm(hidden_states, self._textgr_gamma, self.hc_count, prev_injection)
+            ):
+                combined, normalized = hc_combine_final_norm_persistent(*combine_args)
+            elif hidden_states.shape[0] >= _HC_SEGMENTED_NORM_MIN_ROWS:
                 combined, normalized = _hc_combine_final_norm_segmented(*combine_args)
             else:
                 combined, normalized = _hc_combine_final_norm(*combine_args)
