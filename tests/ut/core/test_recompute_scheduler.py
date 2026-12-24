@@ -383,6 +383,46 @@ def test_first_request_preserves_ascend_speculative_padding_without_cached_token
     assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
 
 
+def test_long_prefill_threshold_does_not_cap_a_padded_spec_decode_step():
+    """A padded spec-decode step is a one-token decode, not a prefill chunk.
+
+    ``long_prefill_token_threshold`` exists so one long prefill does not starve
+    the other requests of the token budget. Capping a padded step with it made
+    the scheduled width smaller than the declared draft slots, which the
+    assert in ``schedule()`` turns into an ``AssertionError`` (#25699).
+    """
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    # 0 < threshold < 1 + num_spec_tokens: the threshold lands inside the
+    # padded width and used to shorten the step.
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 3
+    assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
+def test_long_prefill_threshold_still_caps_a_long_prefill():
+    """The threshold keeps its purpose: a long prefill chunk is still capped."""
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.num_spec_tokens = 0
+    scheduler.num_lookahead_tokens = 0
+    scheduler.dynamic_sd_lookup = None
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    request = create_request(request_id=1, num_tokens=8)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 2
+    assert not output.scheduled_spec_decode_tokens.get(request.request_id)
+
+
 def _make_mm_recompute_scheduler():
     config = make_dyntra_test_config(block_size=16)
     config.kv_transfer_config = None

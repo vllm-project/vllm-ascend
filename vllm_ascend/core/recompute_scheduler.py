@@ -795,7 +795,11 @@ class RecomputeScheduler(Scheduler):
                             pad_spec_decode = True
 
                     threshold = self.scheduler_config.long_prefill_token_threshold
-                    if 0 < threshold < num_new_tokens:
+                    # A padded spec-decode step is a one-token decode request, not a
+                    # prefill chunk. The threshold exists so one long prefill does not
+                    # starve the other requests of the token budget, and shortening a
+                    # padded step does not serve that purpose.
+                    if not pad_spec_decode and 0 < threshold < num_new_tokens:
                         num_new_tokens = threshold
 
                     # chunked prefill has to be enabled explicitly to allow

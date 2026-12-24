@@ -122,6 +122,31 @@ def test_dyntra_lb_scheduler_uses_policy_mixin():
     assert issubclass(AsyncDyntraLBScheduler, AsyncScheduler)
 
 
+def test_dyntra_lb_long_prefill_threshold_does_not_cap_a_padded_spec_decode_step():
+    """A padded spec-decode step must keep its width (#25699).
+
+    This copy of ``schedule()`` shortened a padded step with the long prefill
+    threshold just like the recompute copy, but its use site had no assert, so
+    the step was scheduled narrower than the draft slots it declared.
+    """
+    vllm_config = make_dyntra_test_config()
+    vllm_config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(vllm_config, scheduler_cls=DyntraLBScheduler)
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    # 0 < threshold < 1 + num_spec_tokens: the threshold lands inside the
+    # padded width and used to shorten the step.
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 3
+    assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
 def _create_scheduler_with_diagnostics(enable_diagnostics: bool):
     vllm_config = make_dyntra_test_config()
     vllm_config.additional_config = {
