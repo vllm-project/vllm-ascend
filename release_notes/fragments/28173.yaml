@@ -1,0 +1,10 @@
+pr: 28173
+entries:
+  - category: performance
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]
+    text: >-
+      On Ascend 950, DeepSeek V4.1 can batch reads from local DP-shared MXFP8 Engram tables
+      on the CPU to reduce scattered host memory accesses during large eager prefills.
+      Set `--additional-config '{"engram_cpu_gather_min_tokens":1024}'` to try it with
+      CPU offload and DP shared memory enabled. The default is 0 (disabled).
