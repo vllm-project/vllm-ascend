@@ -247,11 +247,6 @@ class BaseDeviceAdaptor:
             topk,
         )
 
-    @classmethod
-    def supports_hc_post_pre_norm(cls) -> bool:
-        # Only A2/A3 use the standard adaptor. Subclasses inherit the method, not support.
-        return cls is BaseDeviceAdaptor
-
     @staticmethod
     def megamhc(
         x,
@@ -269,8 +264,6 @@ class BaseDeviceAdaptor:
         return_fp32=False,
     ):
         """Run A2/A3 HcPostPreNorm or let the model use its split path."""
-        from vllm_ascend.utils import enable_custom_op
-
         if (
             x.shape[0] == 0
             or residual.shape[1:] != (4, 5120)
@@ -290,8 +283,6 @@ class BaseDeviceAdaptor:
             ):
                 return None
 
-        if not enable_custom_op():
-            return None
         op = getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)
         if op is None:
             return None

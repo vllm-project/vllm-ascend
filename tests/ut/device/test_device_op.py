@@ -13,18 +13,15 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
-@pytest.mark.parametrize("custom_ops,registered", [(True, True), (False, True), (True, False)])
-def test_megamhc_custom_op_availability(custom_ops, registered):
+@pytest.mark.parametrize("registered", [True, False])
+def test_megamhc_custom_op_availability(registered):
     ops = SimpleNamespace()
     x = torch.empty(1, 5120, dtype=torch.bfloat16)
     residual = x[:, None].expand(-1, 4, -1)
     op = mock.Mock(return_value=(x, None, residual, None, None, None))
     if registered:
         ops.npu_hc_post_pre_norm = op
-    with (
-        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=custom_ops),
-        mock.patch.object(torch.ops, "_C_ascend", ops),
-    ):
+    with mock.patch.object(torch.ops, "_C_ascend", ops):
         result = BaseDeviceAdaptor.megamhc(
             x,
             residual,
@@ -37,9 +34,8 @@ def test_megamhc_custom_op_availability(custom_ops, registered):
             1e-6,
             3,
         )
-    expected = custom_ops and registered
-    assert (result is not None) == expected
-    assert op.call_count == int(expected)
+    assert (result is not None) == registered
+    assert op.call_count == int(registered)
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])

@@ -88,7 +88,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -109,6 +109,7 @@ from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
+    enable_custom_op,
     get_rotation_path,
     normalize_deepseek_v41_config,
     oproj_tp_enable,
@@ -1333,7 +1334,7 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
         norm = self.post_attention_layernorm
-        if DeviceOperator.supports_hc_post_pre_norm():
+        if DeviceOperator is BaseDeviceAdaptor and enable_custom_op():
             result = DeviceOperator.megamhc(
                 x,
                 residual,
@@ -1400,7 +1401,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         # Engram must update the materialized residual before attention.
         if self.engram is not None:
             return None
-        if DeviceOperator.supports_hc_post_pre_norm():
+        if DeviceOperator is BaseDeviceAdaptor and enable_custom_op():
             result = DeviceOperator.megamhc(
                 x,
                 residual,
@@ -2622,7 +2623,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     )
             next_idx = layer.layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < fusion_end else None
-            if DeviceOperator.supports_hc_post_pre_norm() and next_idx in self.aux_hidden_state_layers:
+            if next_idx in self.aux_hidden_state_layers and DeviceOperator is BaseDeviceAdaptor:
                 next_layer = None
             hidden_states, pre_mix = layer(
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
@@ -2669,7 +2670,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 aux.append(residual)
             next_idx = layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < self.end_layer else None
-            if DeviceOperator.supports_hc_post_pre_norm() and next_idx in self.aux_hidden_state_layers:
+            if next_idx in self.aux_hidden_state_layers and DeviceOperator is BaseDeviceAdaptor:
                 next_layer = None
             hidden_states, pre_mix = layer(
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
