@@ -74,7 +74,7 @@ def test_unsupported_execution_is_rejected(field):
     if field == "enforce_eager":
         value.model_config.enforce_eager = False
     elif field == "pp":
-        value.parallel_config.pipeline_parallel_size = 2
+        value.parallel_config.pipeline_parallel_size = 5
     elif field == "tp_heads":
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
@@ -242,7 +242,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     value.compilation_config.static_all_moe_layers = []
 
     class PhysicalLayer(nn.Module):
-        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder):
+        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder, config=None):
             super().__init__()
             self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
             self.routed_scaling_factor = 1.0

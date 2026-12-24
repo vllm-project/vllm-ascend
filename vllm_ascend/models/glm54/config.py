@@ -164,8 +164,8 @@ def validate_glm54_config(vllm_config):
     config = getattr(model, "hf_text_config", model.hf_config)
     loop = LoopConfig.from_hf_config(config)
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires PP=1")
+    if parallel.pipeline_parallel_size > loop.cycles + 2:
+        raise ValueError("GLM-5.4 PP stages must fit the execution regions")
     if (
         getattr(config, "position_embedding_type", "mrope-interleave") != "mrope-interleave"
         or not getattr(config, "rope_interleave", True)

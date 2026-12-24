@@ -224,6 +224,9 @@ class AscendMLAAttention(MLAAttention):
 
     supports_pcp_dcp: ClassVar[bool] = True
     binds_materialized_kv_cache: ClassVar[bool] = True
+    # A PP replica publishes the same sparse group metadata as its source,
+    # even when it receives the indices without creating a local indexer.
+    pp_replica_index_group_leader: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
         # TODO(#23913): Move tuple unpacking to the dedicated FlashMLA backend.
@@ -296,6 +299,7 @@ class AscendMLAAttention(MLAAttention):
         # Reuse the physical packing selected by the execution implementation.
         values.update(
             num_query_heads=query_heads,
+            is_index_group_leader=spec.is_index_group_leader or self.pp_replica_index_group_leader,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
             model_version=spec.model_version or getattr(self, "model_version", None),
