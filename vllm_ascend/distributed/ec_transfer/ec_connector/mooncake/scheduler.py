@@ -13,6 +13,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
@@ -32,8 +33,20 @@ class _StoreGetState(Enum):
     ABANDONED = auto()
 
 
+def store_transport(config: Any) -> bool:
+    extra = config.ec_transfer_config.ec_connector_extra_config
+    mode = extra.get("transfer_mode", "direct") if isinstance(extra, dict) else "direct"
+    if mode not in ("direct", "store"):
+        raise ValueError(f"Unknown ECMooncake transfer_mode: {mode}")
+    if mode == "store" and extra.get("cross_encoder_cache"):
+        raise ValueError("cross_encoder_cache is only supported in direct mode")
+    return mode == "store"
+
+
 class AscendECMooncakeScheduler(ECMooncakeScheduler):
     """Defer a request while its asynchronous Store GET runs on the worker."""
+
+    _store_transport = False
 
     def __init__(self, vllm_config: Any) -> None:
         """Initialize asynchronous GET admission budgets and request waiters."""
@@ -41,6 +54,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         extra = ec_config.ec_connector_extra_config
+        self._store_transport = store_transport(vllm_config)
         self._store_get_enabled = self._cross_encoder_cache
         configured_bytes = int(extra.get("ascend_store_get_async_bytes", 2 * 1024**3))
         self._store_get_max_bytes = configured_bytes if configured_bytes > 0 else 0
@@ -53,6 +67,15 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         self._store_get_to_recompute: set[str] = set()
         self._store_get_to_discard: set[str] = set()
 
+    def has_cache_item(self, identifier: str) -> bool:
+        if self._store_transport:
+            return self._is_consumer
+        return super().has_cache_item(identifier)
+
+    def update_state_after_free(self, request: Any, index: int) -> None:
+        if not self._store_transport:
+            super().update_state_after_free(request, index)
+
     def _release_store_get(self, identifier: str) -> None:
         """Remove GET bookkeeping and return its admission byte budget."""
         self._store_get_bytes -= self._store_get_sizes.pop(identifier)
@@ -61,6 +84,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
 
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         """Admit uncached images and gate requests until their GETs resolve."""
+        if self._store_transport:
+            return True
         upstream_ready = super().ensure_cache_available(request, num_computed_tokens)
         if not self._store_get_enabled or not self._is_producer:
             return upstream_ready
@@ -98,6 +123,17 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
 
     def update_state_after_alloc(self, request: Any, index: int) -> None:
         """Mark terminal results for worker consumption after cache allocation."""
+        if self._store_transport:
+            if self._is_consumer:
+                feature = request.mm_features[index]
+                dtype = self._model_config.dtype
+                vision = getattr(self._model_config.hf_config, "vision_config", None)
+                width = getattr(vision, "out_hidden_size", None) or self._model_config.get_hidden_size()
+                width *= 1 + len(getattr(vision, "deepstack_visual_indexes", None) or ())
+                shape = (request.get_num_encoder_embeds(index), width)
+                spec = TensorSpec(shape, str(dtype), shape[0] * width * dtype.itemsize)
+                self._store_candidates.append((request.request_id, feature.identifier, spec))
+            return
         super().update_state_after_alloc(request, index)
         identifier = request.mm_features[index].identifier
         state = self._store_get_states.get(identifier)
@@ -149,6 +185,11 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
         """Detach a request while retaining ownership of any running GET."""
+        if self._store_transport:
+            if not self._is_producer or not request.mm_features:
+                return False, None
+            items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+            return False, items or None
         result = super().request_finished(request)
         for feature in request.mm_features:
             identifier = feature.identifier

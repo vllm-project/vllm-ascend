@@ -1,0 +1,7 @@
+pr: 26703
+entries:
+  - category: feature
+    text: >-
+      Set `transfer_mode` to `store` in the `ECMooncakeConnector` extra
+      configuration on encoder and prefill workers to transfer embeddings
+      through Mooncake Store. Direct transfer remains the default.

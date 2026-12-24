@@ -223,6 +223,20 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
             self.reap()
             self._admit(identifier, tensor)
 
+    def publish(self, identifier: str, tensor: torch.Tensor) -> None:
+        """Use the deferred publisher immediately when there is no P2P wave."""
+        self.reap()
+        if not self._admit(identifier, tensor.contiguous()):
+            with self._pending_lock:
+                if identifier in self._pending:
+                    return
+            raise EmbeddingStoreError("EC Store publication exceeds pending budget")
+        with self._pending_lock:
+            save = self._pending[identifier][1]
+            assert isinstance(save, _DeferredSave)
+            save.future = self._executor.submit(self._save, save.pool_key, save)
+            save.state = _SaveState.SUBMITTED
+
     def set_step_candidates(self, identifiers: set[str]) -> None:
         """Select immutable outputs publishable by the current model step."""
         self.reap()

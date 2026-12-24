@@ -38,6 +38,9 @@ class AscendContiguousAllocator(ContiguousAllocator):
     tensor: torch.Tensor | None
     _disabled: bool
 
+    # Store-only slabs are registered by bind_staging_buffer, never by P2P.
+    store_only = False
+
     def prepare(self, device: torch.device, transfer: MooncakeTransfer) -> None:
         """Prepare an aligned NPU slab without relying on upstream hooks."""
         if self.tensor is not None or self._disabled:
@@ -51,7 +54,7 @@ class AscendContiguousAllocator(ContiguousAllocator):
             offset = (-raw_tensor.data_ptr()) % ASCEND_DIRECT_MEMORY_ALIGNMENT
             tensor = raw_tensor.narrow(0, offset, self._capacity)
             assert tensor.data_ptr() % ASCEND_DIRECT_MEMORY_ALIGNMENT == 0
-            ret = transfer.register_memory(tensor)
+            ret = 0 if self.store_only else transfer.register_memory(tensor)
             if ret != 0:
                 raise RuntimeError(f"Mooncake returned {ret}")
         except (RuntimeError, torch.OutOfMemoryError):

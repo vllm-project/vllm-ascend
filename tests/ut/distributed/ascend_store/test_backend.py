@@ -1610,8 +1610,14 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             mock_store.setup.assert_called_once()
             setup_kwargs = mock_store.setup.call_args.kwargs
             self.assertEqual(setup_kwargs["local_hostname"], "127.0.0.1")
-            self.assertEqual(setup_kwargs["local_buffer_size"], 0)
+            self.assertEqual(setup_kwargs["local_buffer_size"], b.config.local_buffer_size)
             self.assertNotIn("engine", setup_kwargs)
+
+            mock_store.setup.reset_mock()
+            b.config.global_segment_size = 0
+            self.assertIs(b._setup_store(), mock_store)
+            mock_store.setup.assert_called_once()
+            self.assertEqual(mock_store.setup.call_args.kwargs["local_buffer_size"], 0)
 
 
 # =========================================================================
