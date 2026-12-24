@@ -1008,6 +1008,14 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     validate_shared_pool(config, cache_config)
     config.model_config.enforce_eager = False
     validate_shared_pool(config, cache_config)
+    # Layerwise knobs are rejected by presence, so a falsy 0 cannot bypass.
+    for knob in ("layerwise_num_shared_buffers", "layerwise_prefetch_layers"):
+        for value in (0, 2):
+            config.kv_transfer_config.kv_connector_extra_config[knob] = value
+            with pytest.raises(ValueError, match="lifetime validation"):
+                validate_shared_pool(config, cache_config)
+            del config.kv_transfer_config.kv_connector_extra_config[knob]
+    validate_shared_pool(config, cache_config)
     config.attention_config.use_non_causal = True
     with pytest.raises(ValueError, match="causal full-context"):
         validate_shared_pool(config, cache_config)

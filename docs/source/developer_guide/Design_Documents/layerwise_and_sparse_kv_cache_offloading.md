@@ -45,9 +45,12 @@ corresponds to NPU HBM in this implementation.
 
 ## 2. System Overview
 
-The production design targets disaggregated Prefill/Decode deployment. Hybrid
-KV cache layouts are not currently supported. P/D colocation is limited to a
-debug path and is not part of the supported production workflow.
+The production design targets disaggregated Prefill/Decode deployment. The
+combined SFA Remote D2H path does not cover hybrid KV cache layouts; for hybrid
+layerwise pooling see the
+[layerwise support matrix](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#layerwise-support-matrix).
+P/D colocation is limited to a debug path and is not part of the supported
+production workflow.
 
 The combined design has four storage regions:
 
