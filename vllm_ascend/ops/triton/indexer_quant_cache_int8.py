@@ -11,6 +11,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, Trit
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 
 HEAD_DIM = 128
 DMA_BLOCK_BYTES = 32
@@ -76,12 +77,14 @@ def _write_indexer_cache_block(
         other=0,
     ).to(tl.float32)
     abs_max = tl.max(tl.abs(x), axis=1)
-    scale = tl.div_rn(abs_max, QUANT_MAX)
+    # A rounded scale can already flip the INT8 code before normalization.
+    # Split 1/127 as 129/2**14 + 1/(127 * 2**14). The first product is
+    # exact in FP32 for BF16 peaks, leaving only the small tail to round.
+    scale = abs_max * (129.0 / 16384.0) + abs_max * (1.0 / (QUANT_MAX * 16384.0))
     # Quantize using the FP32 scale. Rounding it to FP16 before division
     # changes INT8 values and does not match the split DynamicQuant path.
     divisor = tl.where(scale > 0, scale, 1.0)
-    normalized = tl.div_rn(x, divisor[:, None])
-    quantized = tl.extra.cann.libdevice.nearbyint(normalized)
+    quantized = round_c8_symmetric(x, divisor[:, None])
     quantized = tl.minimum(tl.maximum(quantized, -QUANT_MAX), QUANT_MAX).to(tl.int8)
     page = first_slot // PAGE_SIZE
     position = first_slot % PAGE_SIZE

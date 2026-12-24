@@ -73,6 +73,10 @@ def test_quantize_indexer_query_rounding_and_scale(dtype):
     # This exact FP16 scale exposes division-rounding differences at +/-63.5.
     near_tie_scale = torch.tensor(0x046E, dtype=torch.int16).view(torch.float16).float()
     query[0, 6, :3] = torch.tensor([127.0, 63.5, -63.5]) * near_tie_scale
+    # Move one FP32 ULP off the tie. Device division can land back on 8.5.
+    scale = torch.tensor(59 * 2.0**-24, dtype=torch.float32)
+    above = torch.nextafter(8.5 * scale, torch.tensor(torch.inf))
+    query[0, 7, :3] = torch.stack((127.0 * scale, above, -above))
     query = query.to(dtype).npu()
     expected = reference(query)
     torch.testing.assert_close(
@@ -80,6 +84,7 @@ def test_quantize_indexer_query_rounding_and_scale(dtype):
     )
     if dtype == torch.float32:
         torch.testing.assert_close(expected[0][0, 6, :3], torch.tensor([127, 64, -64], dtype=torch.int8))
+        torch.testing.assert_close(expected[0][0, 7, :3], torch.tensor([127, 9, -9], dtype=torch.int8))
     assert_quantized_equal(query, expected)
 
 
