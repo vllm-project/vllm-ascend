@@ -197,10 +197,40 @@ def test_verify_negative_softplus_tail_and_threshold(npu, record_property):
     # Naive log(1 + exp(-18)) collapsed to 0 -> decay=1.0 -> out=4.0; compensated gives 4*exp(-1) ~= 1.471518.
     torch.testing.assert_close(actual.cpu(), torch.full_like(actual.cpu(), 4.0 * math.exp(-1.0)), rtol=1e-4, atol=1e-4)
 
+    # Also test the -16.6355 cancellation cliff where uncompensated log(1 + exp(x)) has 100% relative error
+    # (decay=exp(-2) -> out~=0.5413 instead of 4*exp(-1) ~= 1.4715).
+    a_cliff = torch.tensor([[-16.6355]], dtype=torch.float32, device=npu)
+    a_log_cliff = torch.tensor([16.6355], dtype=torch.float32, device=npu)
+    inputs_cliff = (a_log_cliff, a_cliff, b, dt_bias, q, k, v)
+    expected_cliff, _, records_cliff = cpu_reference(
+        inputs_cliff,
+        checkpoint,
+        [0, 1],
+        [1],
+        normalize=False,
+        scale=1.0,
+    )
+    actual_cliff = verify(
+        inputs_cliff,
+        layer,
+        offsets,
+        pages,
+        spec_query_len,
+        scale=1.0,
+        use_qk_l2norm_in_kernel=False,
+    )
+    check_accuracy(actual_cliff, expected_cliff, record_property, "negative_softplus_cliff")
+    check_records(replay, records_cliff, value, record_property, "negative_softplus_cliff_records")
+    torch.testing.assert_close(
+        actual_cliff.cpu(), torch.full_like(actual_cliff.cpu(), 4.0 * math.exp(-1.0)), rtol=1e-4, atol=1e-4
+    )
+
     # Also verify large custom threshold (> 88.7) does not overflow exp(bx) to inf/NaN.
+    # Choose a_log=-4.5 (A ~= 0.01111) so gdn_gate ~= -1.0 and out ~= 1.4718, whereas
+    # an exp(90) -> +inf overflow collapses decay to 0.0 (out=0.0) and fails immediately.
     a_large = torch.tensor([[90.0]], dtype=torch.float32, device=npu)
-    a_log_zero = torch.tensor([0.0], dtype=torch.float32, device=npu)
-    inputs_large = (a_log_zero, a_large, b, dt_bias, q, k, v)
+    a_log_small = torch.tensor([-4.5], dtype=torch.float32, device=npu)
+    inputs_large = (a_log_small, a_large, b, dt_bias, q, k, v)
     expected_large, _, records_large = cpu_reference(
         inputs_large,
         checkpoint,
@@ -222,3 +252,7 @@ def test_verify_negative_softplus_tail_and_threshold(npu, record_property):
     )
     check_accuracy(actual_large, expected_large, record_property, "large_custom_threshold")
     check_records(replay, records_large, value, record_property, "large_custom_threshold_records")
+    expected_large_val = 4.0 * math.exp(-90.0 * math.exp(-4.5))
+    torch.testing.assert_close(
+        actual_large.cpu(), torch.full_like(actual_large.cpu(), expected_large_val), rtol=1e-4, atol=1e-4
+    )

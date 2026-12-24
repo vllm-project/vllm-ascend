@@ -1479,7 +1479,7 @@ def test_recoverssm_unbounded_negative_softplus_tail(record_property):
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
     device = "npu"
-    heads, dim, capacity = 1, 16, 1
+    heads, dim, capacity = 2, 16, 1
     blocks = [1]
     starts = [0, 1]
     accepted = [1]
@@ -1492,12 +1492,15 @@ def test_recoverssm_unbounded_negative_softplus_tail(record_property):
     kg = torch.full((1, heads, capacity, 2 * dim), float("nan"), dtype=torch.bfloat16, device=device)
     decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg, dtype=torch.float32)
 
-    a_log = torch.tensor([18.0], dtype=torch.float32, device=device)
+    # Head 0 tests the -18.0 underflow tail; head 1 tests the -16.6355 cancellation cliff via FP32 bias.
+    a_log = torch.tensor([18.0, 16.6355], dtype=torch.float32, device=device)
     bias = torch.zeros(heads * dim, dtype=torch.float32, device=device)
+    bias[dim:] = -16.6355
     q = torch.ones(1, 1, heads, dim, dtype=torch.bfloat16, device=device)
     k = torch.zeros(1, 1, heads, dim, dtype=torch.bfloat16, device=device)
     v = torch.zeros(1, 1, heads, dim, dtype=torch.bfloat16, device=device)
-    raw_g = torch.full((1, 1, heads, dim), -18.0, dtype=torch.bfloat16, device=device)
+    raw_g = torch.zeros((1, 1, heads, dim), dtype=torch.bfloat16, device=device)
+    raw_g[:, :, 0, :] = -18.0
     beta = torch.zeros(1, 1, heads, dtype=torch.bfloat16, device=device)
 
     expected_out, _, _ = reference(
@@ -1534,5 +1537,6 @@ def test_recoverssm_unbounded_negative_softplus_tail(record_property):
         normalized_key_cache=normalized_key,
     )
     assert_accuracy(output, expected_out, record_property, "kda_recoverssm_negative_softplus_tail")
-    # Naive log(1 + exp(-18)) gave decay=1.0; compensated softplus gives decay=exp(-1) ~= 0.367879.
-    torch.testing.assert_close(decay[0, 0, 0].cpu(), torch.full((dim,), math.exp(-1.0)), rtol=1e-4, atol=1e-4)
+    # Naive log(1 + exp(-18)) gave decay=1.0 and uncompensated log(1 + exp(-16.6355)) gave decay~=exp(-2);
+    # Kahan-compensated softplus gives decay=exp(-1) ~= 0.367879 on both heads.
+    torch.testing.assert_close(decay[0, :, 0].cpu(), torch.full((heads, dim), math.exp(-1.0)), rtol=1e-4, atol=1e-4)

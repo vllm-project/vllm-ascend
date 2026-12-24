@@ -1,5 +1,10 @@
 pr: 27900
 entries:
   - category: bugfix
-    text: Fixed Ascend Triton softplus underflow on negative tails in KDA gate, GDN RecoverSSM verify, KDA RecoverSSM verify (unbounded gate), and DeepSeek expert-pool routing, and tiled `kda_gate_fwd_kernel` along the feature dimension to avoid UB overflow at wide head dimensions (`D >= 256`).
+    text: >-
+      Fixed numerical inaccuracy in DeepSeek expert-pool routing and KDA/GDN
+      recurrent gating where strongly negative gate inputs could collapse to
+      zero, causing incorrect expert selection/weights or inaccurate recurrent
+      state decay. Also fixed Ascend compilation failures in the KDA gate for
+      models with wide head dimensions (`D >= 256`).
     hardware: [A2, A3, A5]

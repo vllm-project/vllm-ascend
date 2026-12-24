@@ -96,21 +96,35 @@ def test_fused_kda_gate_softplus_tail_cliff_and_thresholds(beta: float, threshol
 
 
 @pytest.mark.skipif(get_ascend_device_type() not in SUPPORTED_DEVICES, reason="Requires Ascend A2/A3/A5")
-@pytest.mark.parametrize("head_k_dim", [128, 256, 512])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("lower_bound", [None, -5.0])
-def test_fused_kda_gate_production_widths_and_ub_headroom(head_k_dim: int, dtype: torch.dtype, lower_bound):
-    """Ensure D=128, D=256, and D=512 compile cleanly within Ascend UB and match FP64 reference."""
+@pytest.mark.parametrize(
+    "tokens,head_k_dim,dtype,beta,lower_bound",
+    [
+        # Pairwise coverage of aligned and ragged D (> BLOCK_D=128), non-BT-aligned tokens,
+        # beta != 1.0 (extra g_scaled live tile in UB), all dtypes, and bounded/unbounded paths.
+        (64, 128, torch.bfloat16, 1.0, None),
+        (64, 128, torch.float16, 1.0, -5.0),
+        (65, 192, torch.bfloat16, 1.0, None),
+        (64, 256, torch.float32, 2.0, None),
+        (65, 257, torch.float16, 1.0, None),
+        (65, 257, torch.bfloat16, 1.0, -5.0),
+        (64, 512, torch.bfloat16, 1.0, None),
+        (64, 512, torch.float32, 1.0, -5.0),
+    ],
+)
+def test_fused_kda_gate_production_widths_and_ub_headroom(
+    tokens: int, head_k_dim: int, dtype: torch.dtype, beta: float, lower_bound
+):
+    """Ensure aligned and ragged widths up to D=512 compile within Ascend UB and match FP64 reference."""
     init_device_properties_triton()
     torch.manual_seed(0)
     device = "npu"
-    tokens, heads = 64, 4
+    heads = 4
     g = torch.randn(tokens, heads * head_k_dim, dtype=dtype, device=device) * 4.0
     A = torch.randn(heads, dtype=torch.float32, device=device) * 0.5
     g_bias = torch.randn(heads * head_k_dim, dtype=torch.float32, device=device) * 0.1
 
-    actual = fused_kda_gate(g, A, head_k_dim=head_k_dim, g_bias=g_bias, lower_bound=lower_bound)
-    expected = _kda_gate_reference(g, A, head_k_dim=head_k_dim, g_bias=g_bias, lower_bound=lower_bound)
+    actual = fused_kda_gate(g, A, head_k_dim=head_k_dim, g_bias=g_bias, beta=beta, lower_bound=lower_bound)
+    expected = _kda_gate_reference(g, A, head_k_dim=head_k_dim, g_bias=g_bias, beta=beta, lower_bound=lower_bound)
 
     assert actual.shape == (tokens, heads, head_k_dim)
     assert actual.dtype == torch.float32

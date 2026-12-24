@@ -143,8 +143,9 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 | [test_verify_small_norms_against_ascendc](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L112) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
 | [test_verify_empty_and_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L119) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
 | [test_verify_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L134) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
+| [test_verify_negative_softplus_tail_and_threshold](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L160) | 1 | Negative softplus tail (`-18.0`), cancellation cliff (`-16.6355`), and large custom threshold (`90.0` with `threshold=100.0`). |
 
-The 23 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
+The 24 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
 
 ### Test command

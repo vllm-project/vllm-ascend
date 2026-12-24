@@ -1489,7 +1489,8 @@ def kda_gate_fwd_kernel(
 
     # Cap per-iteration feature tile at 128 to keep Kahan-compensated softplus
     # temporaries within the 192 KiB Ascend UB budget for D >= 256.
-    BLOCK_D: tl.constexpr = 128 if BD > 128 else BD
+    MAX_BLOCK_D: tl.constexpr = 128
+    BLOCK_D: tl.constexpr = MAX_BLOCK_D if BD > MAX_BLOCK_D else BD
 
     for d_off in range(0, D, BLOCK_D):
         g_ptr = tl.make_block_ptr(
@@ -1510,7 +1511,7 @@ def kda_gate_fwd_kernel(
             order=(1, 0),
         )
 
-        b_g = tl.load(g_ptr, boundary_check=(0, 1)).to(tl.float32)
+        b_g = tl.load(g_ptr, boundary_check=(0, 1), padding_option="zero").to(tl.float32)
 
         if HAS_BIAS:
             n_d = d_off + tl.arange(0, BLOCK_D)
