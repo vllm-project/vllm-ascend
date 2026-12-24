@@ -103,7 +103,7 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 ### What the bots do
 
 - **The welcome comment** lists the commands you can use and the labels that control the test scope.
-- **The description is rewritten on every push.** The bot removes all HTML comments and every line that starts with `- vLLM`, then appends the `- vLLM main:` line. If you edit the description through the API or the command line, keep that line.
+- **CI Gate Status** updates the `- vLLM main:` line when a PR CI suite reports success or failure for the current commit on a PR targeting `main`. The link points to the version pinned in that commit’s `.github/vllm-main-verified.commit`. A push or review alone leaves the description unchanged. Keep the line when editing via API or CLI.
 - **The gate comment** reports the current `ci-gate` verdict, why it failed, and what is missing. It is edited in place on each evaluation and updates to a success note when the gate passes.
 - **The coverage comment** reports which lines of your change are covered by tests.
 
