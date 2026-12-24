@@ -92,10 +92,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
     # Opt-in persistent 2D-burst Triton kernels for Qwen4Exp decomposed TextGatedResidual.
     "VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT": lambda: _bool_env("VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT", False),
-    # Optional minimum eager prefill token count to route Qwen4Exp TextGatedResidual
-    # through decomposed NZ + persistent kernels (0 disables eager prefill routing).
-    "VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS": lambda: int(
-        os.getenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", "0") or "0"
+    # Optional override for minimum eager prefill token count to route Qwen4Exp
+    # TextGatedResidual through decomposed NZ + persistent kernels. When unset,
+    # HardwareProfile.qwen4exp_hc_persistent_prefill_min_rows supplies the
+    # family-calibrated crossover when VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT=1.
+    "VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS": lambda: (
+        int(v) if (v := os.getenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", "").strip()) else None
     ),
 }
 

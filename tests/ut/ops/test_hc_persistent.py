@@ -30,7 +30,7 @@ def test_persistent_env_defaults_are_opt_in(monkeypatch):
     monkeypatch.delenv("VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT", raising=False)
     monkeypatch.delenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", raising=False)
     assert envs.VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT is False
-    assert envs.VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS == 0
+    assert envs.VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS is None
 
     monkeypatch.setenv("VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT", "1")
     monkeypatch.setenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", "2048")
@@ -106,3 +106,43 @@ def test_prefill_min_rows_gating_in_hc_fused(monkeypatch):
     assert cls._can_mix_textgr_nz(mod, torch.ones((8192, 128), dtype=torch.bfloat16)) is True
     non_contig = torch.ones((2048, 256), dtype=torch.bfloat16)[:, ::2]
     assert cls._can_mix_textgr_nz(mod, non_contig) is False
+
+
+def test_hc_prefill_min_rows_resolves_from_hardware_profile(monkeypatch):
+    import ast
+    from pathlib import Path
+
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    parsed = ast.parse(path.read_text(encoding="utf-8")).body
+    fn_nodes = [
+        n
+        for n in parsed
+        if isinstance(n, ast.FunctionDef) and n.name in {"_hc_persistent_enabled", "_hc_prefill_min_rows"}
+    ]
+    current_profile = {"val": get_hardware_profile(AscendDeviceType.A5)}
+    scope = {
+        "envs": envs,
+        "HardwareCapability": HardwareCapability,
+        "get_current_hardware_profile": lambda: current_profile["val"],
+    }
+    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), str(path), "exec"), scope)
+    resolve = scope["_hc_prefill_min_rows"]
+
+    monkeypatch.delenv("VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", raising=False)
+    assert resolve() == 0
+
+    monkeypatch.setenv("VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT", "1")
+    assert resolve() == 2048
+
+    current_profile["val"] = get_hardware_profile(AscendDeviceType.A3)
+    assert resolve() == 0
+
+    monkeypatch.setenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", "4096")
+    assert resolve() == 4096
+
+    monkeypatch.setenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", "0")
+    assert resolve() == 0

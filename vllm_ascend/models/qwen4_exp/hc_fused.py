@@ -21,6 +21,7 @@ from vllm_ascend import envs
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _grouped_gemma_rmsnorm,
     _hc_combine_final_norm,
@@ -50,7 +51,16 @@ def _hc_persistent_enabled() -> bool:
 
 
 def _hc_prefill_min_rows() -> int:
-    return max(0, int(envs.VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS))
+    override = envs.VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS
+    if override is not None:
+        return max(0, int(override))
+    if not _hc_persistent_enabled():
+        return 0
+    profile = get_current_hardware_profile()
+    if not profile.supports(HardwareCapability.QWEN4EXP_HC_PERSISTENT_KERNELS):
+        return 0
+    threshold = profile.qwen4exp_hc_persistent_prefill_min_rows
+    return max(0, int(threshold)) if threshold is not None else 0
 
 
 def _in_aclgraph_capture_or_warmup() -> bool:
