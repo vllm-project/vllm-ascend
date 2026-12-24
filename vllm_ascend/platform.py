@@ -1202,9 +1202,13 @@ def _setup_worker_and_scheduler(
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
+    # torch_npu rejects simultaneous generic and NPU allocator settings.
+    if "PYTORCH_ALLOC_CONF" in os.environ:
+        return
+
     # Set "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True" by default to optimize NPU memory management.
     # Find more details at https://docs.vllm.ai/projects/ascend/en/latest/faqs.html#how-to-handle-the-out-of-memory-issue
-    # NOTE: We should not set this environment variable in RL (sleep mode) scenarios.
+    # Leave expandable segments opt-in for sleep mode.
     # Find more details about how to configure this environment variable at https://www.hiascend.com/document/detail/zh/Pytorch/720/comref/Envvariables/Envir_012.html
     if vllm_config.model_config and not vllm_config.model_config.enable_sleep_mode:
         npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")

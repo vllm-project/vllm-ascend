@@ -722,13 +722,12 @@ class TestAscendConfig(TestBase):
             self.assertNotIn("VLLM_ASCEND_ENABLE_NZ", os.environ)
             self.assertEqual(os.environ["VLLM_SERVER_DEV_MODE"], "1")
 
-        rounding = "max_non_split_rounding_mb:64"
-        conf = f"expandable_segments:True,{rounding}"
-        for sleep, expected in ((True, conf), (False, rounding)):
+        conf = "expandable_segments:True,max_non_split_rounding_mb:64"
+        for sleep in (True, False):
             with self.subTest(sleep=sleep), patch.dict(os.environ, {"PYTORCH_NPU_ALLOC_CONF": conf}, clear=True):
                 test_vllm_config.model_config.enable_sleep_mode = sleep
                 init_ascend_config(test_vllm_config)
-                self.assertEqual(os.environ["PYTORCH_NPU_ALLOC_CONF"], expected)
+                self.assertEqual(os.environ["PYTORCH_NPU_ALLOC_CONF"], conf)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
