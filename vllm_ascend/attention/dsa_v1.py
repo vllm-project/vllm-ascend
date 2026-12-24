@@ -1669,7 +1669,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     self.block_table[:num_reqs],
                     query_start_loc,
                     seq_lens,
-                    self.num_actual_tokens,
+                    common_attn_metadata.num_actual_tokens,
                     self.dspark_swa_indices_buffer,
                 )
             ori_win_left += num_query_per_req
