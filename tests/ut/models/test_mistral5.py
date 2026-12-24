@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from contextlib import contextmanager
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -146,10 +147,85 @@ class TestMistral5Nano(unittest.TestCase):
         Mistral5NanoConfig.verify_and_update_config(config)
         self.assertEqual(config.compilation_config.mode, CompilationMode.NONE)
         self.assertEqual(config.compilation_config.cudagraph_mode, CUDAGraphMode.FULL_DECODE_ONLY)
-        for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
-            config.compilation_config = CompilationConfig(cudagraph_mode=mode)
-            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
+        config.compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.PIECEWISE)
+        with self.assertRaisesRegex(ValueError, "Nano without MTP"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+        config.model_config.hf_text_config.hidden_size = 3072
+        for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
+            with self.subTest(mode=mode):
+                config.compilation_config = CompilationConfig(cudagraph_mode=mode, use_breakable_cudagraph=False)
+                with self.assertRaisesRegex(ValueError, "breakable"):
+                    Mistral5NanoConfig.verify_and_update_config(config)
+                config.compilation_config.use_breakable_cudagraph = True
                 Mistral5NanoConfig.verify_and_update_config(config)
+                self.assertEqual(config.compilation_config.cudagraph_mode, mode)
+                self.assertEqual(config.compilation_config.mode, CompilationMode.NONE)
+        config.compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL)
+        with self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+
+    @staticmethod
+    @contextmanager
+    def _capture_attention():
+        from vllm.compilation import breakable_cudagraph
+
+        # Simulate a graph break without a device. Replay must update the buffer
+        # already held by the downstream segment, including newly padded rows.
+        callbacks = []
+
+        def record(fn):
+            callbacks.append(fn)
+            fn()
+
+        capture = SimpleNamespace(_capturing=True, add_eager=record)
+        with (
+            patch.object(breakable_cudagraph.BreakableCUDAGraphCapture, "current", return_value=capture),
+            patch.object(breakable_cudagraph, "weak_ref_tensor", side_effect=lambda value: value),
+        ):
+            yield callbacks
+
+    def test_piecewise_gdp_refreshes_captured_output(self):
+        attention = self._import_nano("attention")
+        valid_rows = 3
+
+        def gdp(positions, hidden, gate):
+            return (hidden + gate).masked_fill(positions[:, None] >= valid_rows, 0)
+
+        layer = SimpleNamespace(_forward_gdp=gdp)
+        positions = torch.arange(3)
+        hidden = torch.ones(3, 2)
+        gate = torch.ones_like(hidden)
+        with self._capture_attention() as callbacks:
+            output = attention.NanoGDP.forward(layer, positions, hidden, qkv_gate_input=gate)
+        torch.testing.assert_close(output, torch.full_like(hidden, 2))
+        valid_rows = 2
+        hidden.fill_(3)
+        callbacks[0]()
+        torch.testing.assert_close(output, torch.tensor([[4.0, 4.0], [4.0, 4.0], [0.0, 0.0]]))
+
+    def test_piecewise_sparse_mqa_refreshes_captured_output(self):
+        attention = self._import_nano("attention")
+        layer = SimpleNamespace(
+            qkv_proj=lambda x: (x, None),
+            sizes=(2, 1, 1),
+            indexer=object(),
+            attn=object(),
+            o_proj=lambda x: (x, None),
+        )
+        hidden = torch.arange(8, dtype=torch.float32).view(2, 4)
+        normed = torch.ones(2, 2)
+
+        def sparse_mqa(attn, indexer, x, q, k, v):
+            return x + q + k - v
+
+        with patch.object(attention, "sparse_mqa", sparse_mqa), self._capture_attention() as callbacks:
+            output = attention.NanoMQA.forward(layer, hidden, normed_hidden_states=normed)
+        torch.testing.assert_close(output, hidden[:, :2])
+        self.assertEqual(len(callbacks), 1)
+        hidden.copy_(torch.tensor([[3.0, 4.0, 5.0, 1.0], [6.0, 7.0, 2.0, 3.0]]))
+        normed.fill_(2)
+        callbacks[0]()
+        torch.testing.assert_close(output, torch.tensor([[9.0, 10.0], [7.0, 8.0]]))
 
     def test_prefill_chunks_follow_householder_steps_per_request(self):
         builder = object.__new__(NanoGDPMetadataBuilder)
@@ -247,6 +323,7 @@ class TestMistral5Nano(unittest.TestCase):
         )
         layer._prefill = attention.NanoGDP._prefill.__get__(layer)
         layer._regular = attention.NanoGDP._regular.__get__(layer)
+        layer._forward_gdp = attention.NanoGDP._forward_gdp.__get__(layer)
 
         def run(start, end, slot):
             decode = int(end - start == 1)

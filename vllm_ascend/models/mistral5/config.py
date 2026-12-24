@@ -74,7 +74,7 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             or parallel.prefill_context_parallel_size != 1
         ):
             raise ValueError("Mistral 5 supports tensor parallelism only")
-        # vLLM resolves --enforce-eager after this hook. Keep decode graphs opt-in.
+        # vLLM resolves --enforce-eager after this hook. Keep graph capture opt-in.
         if not vllm_config.model_config.enforce_eager:
             compilation = vllm_config.compilation_config
             if compilation.mode:
@@ -82,8 +82,20 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             compilation.mode = CompilationMode.NONE
             if not compilation.cudagraph_mode:
                 compilation.cudagraph_mode = CUDAGraphMode.NONE
-            if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
-                raise ValueError("Mistral 5 supports eager execution or FULL_DECODE_ONLY ACLGraph")
+            mode = compilation.cudagraph_mode
+            if mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
+                if spec is not None or vllm_config.model_config.hf_text_config.hidden_size != 3072:
+                    raise ValueError("Mistral 5 piecewise graphs require Nano without MTP")
+                from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+                if not is_breakable_cudagraph_enabled(compilation):
+                    raise ValueError(
+                        "Nano requires breakable graphs for piecewise capture. Set VLLM_USE_BREAKABLE_CUDAGRAPH=1."
+                    )
+            elif mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+                raise ValueError(
+                    "Mistral 5 cannot capture full prefill. Use FULL_DECODE_ONLY or breakable piecewise graphs."
+                )
         cache.mamba_ssm_cache_dtype = "float32"
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
