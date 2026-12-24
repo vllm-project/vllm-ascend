@@ -119,8 +119,6 @@ Run the serving commands in Section 5 inside the container. For the remaining en
 
 For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.vllm.ai/en/latest/cli/serve/#arguments). For Ascend-specific options, refer to [Additional Configuration](../../user_guide/configuration/additional_config.md) and [Environment Variables](../../user_guide/configuration/env_vars.md).
 
-Both role commands explicitly enable hybrid KV cache management with `--no-disable-hybrid-kv-cache-manager` and prefix reuse with `--enable-prefix-caching`. They set both `--kv-cache-dtype fp8` and `--attention_config.indexer_kv_dtype fp8`. Confirm that the selected runtime accepts these arguments before launching all ranks.
-
 ### 5.1 Prefill-Decode Disaggregation with KV Cache Pool (4P8D)
 
 **Applicable hardware: 950DT products.**
@@ -134,6 +132,10 @@ The following two-host configuration uses four NPUs for Prefill and eight NPUs f
 | Prefill (host P) | 0–3 | 1 | 4 | 19100–19103 | 25644 | 32000 |
 | Decode (host D) | 0–7 | 1 | 8 | 19200–19207 | 25645 | 32100 |
 | Coordinator | — | — | — | 18085 | — | — |
+
+#### Key Parameters
+
+Both role commands explicitly enable hybrid KV cache management with `--no-disable-hybrid-kv-cache-manager` and prefix reuse with `--enable-prefix-caching`. They set both `--kv-cache-dtype fp8` and `--attention_config.indexer_kv_dtype fp8`. Confirm that the selected runtime accepts these arguments before launching all ranks.
 
 The examples use the shared launcher [`examples/external_online_dp/launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py). It starts one `vllm serve` process per local DP rank and passes the rank-specific device, API port, DP rank, and parallelism values to the role template. Copy the launcher to the working directory, or run the commands below from `examples/external_online_dp`, and save both role templates in that directory.
 
