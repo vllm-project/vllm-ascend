@@ -8,6 +8,7 @@ from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
@@ -37,6 +38,7 @@ _FUSE012_DRAFT_FIELDS = (
     ("dfly_confidence_head_with_lc", "dfly_confidence_head_with_lc"),
     ("dfly_enable_hidden_correction", "enable_hidden_correction"),
     ("dfly_enable_ihc", "enable_ihc"),
+    ("dfly_enable_logit_correction", "enable_logit_correction"),
 )
 
 _FUSE012_POSITIVE_FIELDS = {
@@ -128,6 +130,11 @@ def _derive_fuse012_draft_config(target: "PreTrainedConfig") -> HYV4Config:
     draft.layer_types = ["indexed_attention"] * draft.num_hidden_layers
     draft.indexer_types = ["full"] * draft.num_hidden_layers
     draft.architectures = ["HYV4DFlyModel"]
+    if not vllm_version_is("0.35.0"):
+        # Main's DFly config validation reads unprefixed logit-correction fields.
+        draft.logit_correction_num_slots = draft.dfly_logit_correction_num_slots
+        draft.logit_correction_rank = draft.dfly_logit_correction_rank
+        draft.logit_correction_intermediate_size = draft.dfly_logit_correction_intermediate_size
     values = draft.to_dict()
     values["model_type"] = "hy_v4_dfly"
     return HYV4Config.from_dict(values)
@@ -139,10 +146,12 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
 
     @classmethod
-    def derive_draft_hf_config(cls, hf_config, *, target_config):
+    def derive_draft_hf_config(cls, hf_config, *, target_config, model_path=None):
         if not hf_config.model_type.startswith("dummy_") and _uses_fuse012(target_config):
             return _derive_fuse012_draft_config(target_config)
-        return super().derive_draft_hf_config(hf_config, target_config=target_config)
+        if vllm_version_is("0.35.0"):
+            return super().derive_draft_hf_config(hf_config, target_config=target_config)
+        return super().derive_draft_hf_config(hf_config, target_config=target_config, model_path=model_path)
 
     @classmethod
     def apply_options(cls, spec) -> None:

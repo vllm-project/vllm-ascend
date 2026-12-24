@@ -28,6 +28,7 @@ from vllm_ascend.models.hy_v4_flash.dfly import (
 from vllm_ascend.models.hy_v4_flash.dfly21 import Fuse012DFlyDraft, LocalHeadInputs
 from vllm_ascend.models.hy_v4_flash.dfly_config import FUSE012
 from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, requires_draft_vocab_dp_sync
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
 from .aclgraph import DFlyAclGraphManager
@@ -56,6 +57,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         # rejecting Ascend's `fp8` name. Both variants reuse upstream query
         # preparation and sampling with their own query width and correction.
         DraftModelSpeculator.__init__(self, vllm_config, device)
+        if not vllm_version_is("0.35.0"):
+            self.use_logit_correction = False
         draft_dtype = self.speculative_config.kv_cache_dtype
         if draft_dtype is not None:
             target_dtype = vllm_config.cache_config.cache_dtype
@@ -114,6 +117,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._draft_vllm_config = config
         self.reuse = AscendDFlyTargetReuse(target_model, draft, self.max_num_tokens, self.query_capacity, self.device)
         self.target = self.reuse.target
+        if not vllm_version_is("0.35.0"):
+            self.use_logit_correction = getattr(draft, "logit_correction", None) is not None
         draft.bind_lm_head(self.target.lm_head)
         # Preserve the legacy draft's projection policy without installing one for fuse012.
         hook = draft.logits_processor.projection_hook
@@ -265,21 +270,47 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
-    def _sample_step(self, step: int, hidden: torch.Tensor | LocalHeadInputs) -> torch.Tensor:
-        # vLLM v0.35.0's DFly speculator calls compute_logits directly and
-        # bypasses DraftModelSpeculator.sample_draft, which skips the
-        # LM-head TP row padding in LmheadTPDraftSamplingMixin.
-        batch = hidden.hidden.shape[0] if isinstance(hidden, LocalHeadInputs) else hidden.shape[0]
-        pos = self.anchors[:batch] + step
-        return self.sample_draft(
-            hidden,
-            pos,
-            self.idx_mapping[:batch],
-            self.temperature,
-            self.seeds,
-            self._step_cols[step],
-            self.draft_logits,
-        )
+    if vllm_version_is("0.35.0"):
+
+        def _sample_step(self, step: int, hidden: torch.Tensor | LocalHeadInputs) -> torch.Tensor:
+            # vLLM v0.35.0's DFly speculator calls compute_logits directly and
+            # bypasses DraftModelSpeculator.sample_draft, which skips the
+            # LM-head TP row padding in LmheadTPDraftSamplingMixin.
+            batch = hidden.hidden.shape[0] if isinstance(hidden, LocalHeadInputs) else hidden.shape[0]
+            pos = self.anchors[:batch] + step
+            return self.sample_draft(
+                hidden,
+                pos,
+                self.idx_mapping[:batch],
+                self.temperature,
+                self.seeds,
+                self._step_cols[step],
+                self.draft_logits,
+            )
+    else:
+
+        def _sample_step(  # type: ignore[misc]
+            self,
+            step: int,
+            sample_in: torch.Tensor | LocalHeadInputs,
+            *,
+            slot_hidden: torch.Tensor | None = None,
+            lc_low: torch.Tensor | None = None,
+            logits_as_input: bool = False,
+        ) -> torch.Tensor:
+            del slot_hidden, lc_low
+            batch = sample_in.hidden.shape[0] if isinstance(sample_in, LocalHeadInputs) else sample_in.shape[0]
+            pos = self.anchors[:batch] + step
+            return self.sample_draft(
+                sample_in,
+                pos,
+                self.idx_mapping[:batch],
+                self.temperature,
+                self.seeds,
+                self._step_cols[step],
+                self.draft_logits,
+                logits_as_input=logits_as_input,
+            )
 
     @contextmanager
     def _proposal_context(

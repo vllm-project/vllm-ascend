@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -117,6 +118,7 @@ def make_speculator(capacity=3, *, shared_vocab=False, fusion="slot0"):
         spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
     spec.model = object.__new__(draft_cls)
     torch.nn.Module.__init__(spec.model)
+    spec.model.logit_correction = None
     spec.model.config = SimpleNamespace(
         mask_token_id=99, target_index_topk=4, context_local_window=2, target_index_layer=[0], target_kv_layers=[0]
     )
@@ -470,6 +472,7 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     spec.target.embed_input_ids = lambda ids: ids.float().unsqueeze(1)
     spec.model = object.__new__(FlashDFlyDraft)
     torch.nn.Module.__init__(spec.model)
+    spec.model.logit_correction = None
 
     class Layer(torch.nn.Module):
         def forward(self, positions, hidden, residual):
@@ -521,7 +524,7 @@ def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, w
     fusion.enorm = fusion.hnorm = torch.nn.Identity()
     fusion.eh_proj = Projection()
     fusion.gates = torch.arange(1, 4).float().view(3, 1)
-    draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
+    draft: Any = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
     torch.nn.Module.__init__(draft)
     draft.config = SimpleNamespace(hidden_size=1, dfly_logit_correction_rank=1)
     draft.query_width = width
@@ -561,7 +564,7 @@ def test_fuse012_shared_head_preserves_bf16_inputs_and_keeps_correction_local():
         assert x.is_contiguous() and x.dtype == torch.bfloat16
         return head(x)
 
-    draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
+    draft: Any = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
     torch.nn.Module.__init__(draft)
     draft.config = SimpleNamespace(hidden_size=2, dfly_logit_correction_rank=2)
     draft.logits_processor = project
@@ -604,7 +607,7 @@ def test_fuse012_shares_communication_only_for_aligned_vocabularies(monkeypatch,
 
     head = shard(torch.eye(2))
     correction = shard(torch.tensor([[1.0], [-1.0]]))
-    draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
+    draft: Any = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
     torch.nn.Module.__init__(draft)
     draft.config = SimpleNamespace(hidden_size=2, dfly_logit_correction_rank=1)
     draft.bind_lm_head(head)
@@ -649,7 +652,7 @@ def test_fuse012_local_inputs_preserve_sampling(monkeypatch, unpacked):
     head = torch.nn.Linear(2, 2, bias=False)
     spec.model.bind_lm_head(head)
     monkeypatch.setattr(spec.model, "logit_correction", SimpleNamespace(out_proj=head), raising=False)
-    spec.model.logits_processor = lambda module, x, **kwargs: x
+    monkeypatch.setattr(spec.model, "logits_processor", lambda module, x, **kwargs: x, raising=False)
     spec.model.config = SimpleNamespace(hidden_size=2, dfly_logit_correction_rank=2)
     monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
     monkeypatch.setattr(upstream_speculator, "greedy_argmax", lambda logits: logits.argmax(dim=-1))
