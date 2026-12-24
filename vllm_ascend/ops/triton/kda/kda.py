@@ -21,6 +21,8 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2
 
+from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, init_device_properties_triton
+
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h_kda
 from .cumsum import chunk_local_cumsum
 from .fused_recurrent_kda import fused_recurrent_gated_delta_rule_fwd_kernel
@@ -32,6 +34,25 @@ from .utils import FLA_CHUNK_SIZE, prepare_chunk_indices
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [4, 8, 16, 32]
 RCP_LN2 = 1.4426950408889634
+# Upper bound on the V tile size for fused_recurrent_kda on Ascend UB.
+# Each [BV, BK] fp32 state tile uses 4 * BV * BK bytes; leaving 6x headroom
+# (ub_bytes // 24 elements) keeps double-buffered (multibuffer=True) state
+# updates and temporaries safely within 192 KB UB (BV=64 at BK=128, BV=32 at BK=256).
+_RECURRENT_KDA_MAX_BV = 64
+_RECURRENT_KDA_UB_BYTES_PER_STATE_ELEM = 24
+
+
+def _prev_power_of_2(n: int) -> int:
+    if n <= 1:
+        return 1
+    return 1 << (n.bit_length() - 1)
+
+
+def _select_recurrent_kda_bv(k_dim: int, v_dim: int, ub_bytes: int) -> int:
+    bk = next_power_of_2(k_dim)
+    max_bv_by_ub = _prev_power_of_2(max(1, (ub_bytes // _RECURRENT_KDA_UB_BYTES_PER_STATE_ELEM) // bk))
+    return min(next_power_of_2(v_dim), max_bv_by_ub, _RECURRENT_KDA_MAX_BV)
+
 
 # The multi-row kernel is used only up to this feature width.
 _NORM_MULTIROW_MAX_FEATURES = 512
@@ -47,6 +68,15 @@ _KIMI_NORM_WIDE_FEATURE_THRESHOLD = 256
 _KIMI_NORM_WIDE_FEATURE_TILE_ROWS = 16
 
 
+def _shares_storage(tensor: torch.Tensor, others: tuple[torch.Tensor | None, ...]) -> bool:
+    if tensor.numel() == 0:
+        return False
+    target_ptr = tensor.untyped_storage().data_ptr()
+    return any(
+        other is not None and other.numel() > 0 and other.untyped_storage().data_ptr() == target_ptr for other in others
+    )
+
+
 def fused_recurrent_kda_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -60,29 +90,58 @@ def fused_recurrent_kda_fwd(
     ssm_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
+    out: torch.Tensor | None = None,
+    a_log: torch.Tensor | None = None,
+    g_bias: torch.Tensor | None = None,
+    compute_gate: bool = False,
+    sigmoid_beta: bool = False,
+    lower_bound: float = DEFAULT_KDA_LOWER_BOUND,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    BK, BV = next_power_of_2(K), min(next_power_of_2(V), 8)
-    NK, NV = cdiv(K, BK), cdiv(V, BV)
-    assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
-    num_warps = 1
+    total_tokens = T if cu_seqlens is not None else B * T
 
-    o = torch.empty_like(k)
-    if inplace_final_state:
+    can_write_out_directly = (
+        out is not None
+        and out.is_contiguous()
+        and out.shape == v.shape
+        and out.dtype == v.dtype
+        and out.device == v.device
+        and not _shares_storage(out, (q, k, v, g, beta, initial_state, a_log, g_bias))
+    )
+    o = out if can_write_out_directly else torch.empty_like(v)
+
+    can_reuse_initial_state = (
+        inplace_final_state
+        and initial_state is not None
+        and (ssm_state_indices is not None or initial_state.shape[0] >= total_tokens)
+    )
+    if can_reuse_initial_state:
         final_state = initial_state
     else:
-        final_state = q.new_empty(T, HV, V, K, dtype=initial_state.dtype)
+        state_dtype = initial_state.dtype if initial_state is not None else torch.float32
+        final_state = q.new_empty(total_tokens, HV, V, K, dtype=state_dtype)
+        inplace_final_state = False
 
-    stride_init_state_token = initial_state.stride(0)
+    if N == 0 or T == 0:
+        return o, final_state
+
+    init_device_properties_triton()
+    BK = next_power_of_2(K)
+    BV = _select_recurrent_kda_bv(K, V, get_ub_size_bytes())
+    NK, NV = cdiv(K, BK), cdiv(V, BV)
+    assert NK == 1, "NK > 1 is not supported yet"
+
+    stride_init_state_token = 0 if initial_state is None else initial_state.stride(0)
     stride_final_state_token = final_state.stride(0)
 
     if ssm_state_indices is None:
         stride_indices_seq, stride_indices_tok = 1, 1
     elif ssm_state_indices.ndim == 1:
-        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
+        # 1D ssm_state_indices holds one slot per sequence; keep token stride 0 so
+        # multi-token sequences update their own slot rather than reading OOB.
+        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 0
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
@@ -99,7 +158,7 @@ def fused_recurrent_kda_fwd(
         cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
-        scale=scale,
+        scale=float(scale),
         N=N,
         T=T,
         B=B,
@@ -117,8 +176,12 @@ def fused_recurrent_kda_fwd(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         INPLACE_FINAL_STATE=inplace_final_state,
         IS_KDA=True,
-        num_warps=num_warps,
-        num_stages=num_stages,
+        a_log=a_log,
+        g_bias=g_bias,
+        lower_bound=float(lower_bound),
+        COMPUTE_GATE=compute_gate,
+        SIGMOID_BETA=sigmoid_beta,
+        multibuffer=True,
     )
 
     return o, final_state
@@ -147,26 +210,37 @@ def fused_recurrent_kda(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if cu_seqlens is not None and q.shape[0] != 1:
         raise ValueError(
-            f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
+            f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`. "
             f"Please flatten variable-length inputs before processing."
         )
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    # GLM-5.3-Flash (and newer FLA) compute the bounded gate and beta sigmoid
-    # inside the CUDA kernel. The NPU kernel does not, so expand them here.
+    a_log_arg: torch.Tensor | None = None
+    g_bias_arg: torch.Tensor | None = None
+    resolved_lower_bound = DEFAULT_KDA_LOWER_BOUND if lower_bound is None else float(lower_bound)
     if compute_gate:
         if a_log is None:
             raise ValueError("compute_gate requires a_log.")
-        g = apply_kda_gate(
-            g,
-            a_log,
-            g_bias,
-            safe_gate=True,
-            lower_bound=DEFAULT_KDA_LOWER_BOUND if lower_bound is None else lower_bound,
-        )
-    if sigmoid_beta:
-        beta = beta.float().sigmoid()
+        heads = a_log.numel()
+        hv = v.shape[2]
+        k_dim = k.shape[-1]
+        if g.shape[-2] != heads or g.shape[-2] != hv:
+            raise ValueError(
+                f"KDA gate head dim mismatch: raw_g shape {tuple(g.shape)} vs A_log numel {heads} and v heads {hv}."
+            )
+        if g.shape[-1] != k_dim:
+            raise ValueError(f"KDA gate feature dim mismatch: raw_g last dim {g.shape[-1]} vs key dim {k_dim}.")
+        a_log_arg = a_log if a_log.device == g.device else a_log.to(device=g.device)
+        a_log_arg = a_log_arg.reshape(-1).contiguous()
+        if g_bias is not None:
+            expected_bias = heads * k_dim
+            if g_bias.numel() != expected_bias:
+                raise ValueError(
+                    f"KDA gate bias size mismatch: expected {expected_bias} elements, got {g_bias.numel()}."
+                )
+            g_bias_arg = g_bias if g_bias.device == g.device else g_bias.to(device=g.device)
+            g_bias_arg = g_bias_arg.reshape(heads, k_dim).contiguous()
 
     o, final_state = fused_recurrent_kda_fwd(
         q=q.contiguous(),
@@ -181,6 +255,12 @@ def fused_recurrent_kda(
         ssm_state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        out=out,
+        a_log=a_log_arg,
+        g_bias=g_bias_arg,
+        compute_gate=compute_gate,
+        sigmoid_beta=sigmoid_beta,
+        lower_bound=resolved_lower_bound,
     )
     if out is not None and o is not out:
         out.copy_(o)
