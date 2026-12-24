@@ -545,32 +545,36 @@ class ECMemcacheConnector(ECConnectorBase):
     def start_load_caches(self, encoder_cache: dict[str, torch.Tensor], **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ECMemcacheConnectorMetadata)
-        loading_hashes_in_current_step = [
-            mm_hash for mm_hash in metadata.mm_hashes_need_loads if mm_hash not in encoder_cache
-        ]
-        if not loading_hashes_in_current_step:
+        # An exact hit and several similarity hits can refer to one stored tensor.
+        requests_by_key: dict[str, list[str]] = {}
+        for mm_hash in metadata.mm_hashes_need_loads:
+            if mm_hash not in encoder_cache:
+                store_key = metadata.mm_hash_to_store_key.get(mm_hash, mm_hash)
+                requests_by_key.setdefault(store_key, []).append(mm_hash)
+        if not requests_by_key:
             return
 
-        store_keys = [metadata.mm_hash_to_store_key.get(mm_hash, mm_hash) for mm_hash in loading_hashes_in_current_step]
-        embeddings = self._ec_get_batch(store_keys)
+        embeddings = self._ec_get_batch(list(requests_by_key))
         if not embeddings:
             return
-        for mm_hash, store_key, embedding in zip(loading_hashes_in_current_step, store_keys, embeddings):
+        for (store_key, mm_hashes), embedding in zip(requests_by_key.items(), embeddings):
             if embedding is None:
                 logger.warning(
-                    "EC LOAD miss: request_key=%s store_key=%s (may be evicted by memcache?)",
-                    mm_hash,
+                    "EC LOAD miss: request_keys=%s store_key=%s (may be evicted by memcache?)",
+                    mm_hashes,
                     store_key,
                 )
                 continue
-            encoder_cache[mm_hash] = embedding
-            logger.debug(
-                "EC LOAD: request_key=%s store_key=%s hit_kind=%s embedding shape=%r",
-                mm_hash,
-                store_key,
-                "exact" if mm_hash == store_key else self._similarity_config.matcher,
-                embedding.shape,
-            )
+            for index, mm_hash in enumerate(mm_hashes):
+                # Keep independent cache entries without another remote read.
+                encoder_cache[mm_hash] = embedding if index == 0 else embedding.clone()
+                logger.debug(
+                    "EC LOAD: request_key=%s store_key=%s hit_kind=%s embedding shape=%r",
+                    mm_hash,
+                    store_key,
+                    "exact" if mm_hash == store_key else self._similarity_config.matcher,
+                    embedding.shape,
+                )
 
     def save_caches(self, encoder_cache: dict[str, torch.Tensor], mm_hash: str, **kwargs) -> None:
         if not self._save_rank:

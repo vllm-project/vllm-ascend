@@ -222,6 +222,39 @@ def test_register_cache_matcher_builds_custom_matcher() -> None:
         _CACHE_MATCHER_FACTORIES.pop("custom_test_matcher", None)
 
 
+@pytest.mark.parametrize("shared_result", [0, 7], ids=["hit", "evicted"])
+def test_start_load_caches_reads_each_shared_embedding_once(shared_result: int) -> None:
+    connector = _make_connector(capacity_tokens=4)
+    connector._similarity_config = SimilarityCacheConfig(enabled=True)
+    connector._get_connector_metadata = MagicMock(
+        return_value=ECMemcacheConnectorMetadata(
+            mm_hashes_need_loads=["similar", "other", "exact", "cached", "similar-again"],
+            mm_hash_to_store_key={"similar": "exact", "cached": "unused", "similar-again": "exact"},
+        )
+    )
+    size = 2 * connector._hidden_dim * connector._elem_size
+    connector._backend.batch_get_key_info.side_effect = lambda keys: [_key_info(size) for _ in keys]
+    connector._backend.batch_get_into_buffers.return_value = [shared_result, 0]
+    cached = torch.full((2, connector._hidden_dim), -1.0)
+    encoder_cache = {"cached": cached}
+
+    with _mock_npu_allocations(MagicMock()):
+        connector.start_load_caches(encoder_cache)
+
+    connector._backend.batch_get_key_info.assert_called_once_with(["exact", "other"])
+    connector._backend.batch_get_into_buffers.assert_called_once_with(
+        ["exact", "other"], ANY, [size, size], connector_module.MmcDirect.COPY_G2L.value
+    )
+    assert encoder_cache["cached"] is cached
+    torch.testing.assert_close(encoder_cache["other"], connector._recv_buffer[2:])
+    if shared_result:
+        assert set(encoder_cache) == {"cached", "other"}
+        return
+    for key in ("similar", "similar-again", "exact"):
+        torch.testing.assert_close(encoder_cache[key], connector._recv_buffer[:2])
+    assert len({value.data_ptr() for value in encoder_cache.values()}) == 5
+
+
 def test_start_load_caches_reads_store_keys_and_injects_request_keys() -> None:
     connector = ECMemcacheConnector.__new__(ECMemcacheConnector)
     connector._similarity_config = SimilarityCacheConfig(enabled=True)
