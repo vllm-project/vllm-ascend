@@ -1,4 +1,9 @@
 name: Merge Conflict Labeler
+# Per-PR label maintenance that must run on every push: merge-conflict
+# labels via the scan script below, and the informational path labels
+# (documentation, recipe, ci/build, module:*) via actions/labeler. Hosting
+# both here is what lets bot_pr_create stay a PR-open-only bot instead of
+# keeping a synchronize trigger just for the labeler.
 on:
   push:
     branches: ['**']
@@ -35,3 +40,33 @@ jobs:
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/merge_conflict_label.py" \
             -o "$RUNNER_TEMP/merge_conflict_label.py"
           python3 -u "$RUNNER_TEMP/merge_conflict_label.py"
+
+      - name: Sync PR path labels
+        # The labeler config must re-sync when the pushed file set changes,
+        # and sync-labels drops labels that no longer match (e.g. after a
+        # rebase moves changes out of docs/). Only meaningful for PR events:
+        # branch scans and the hourly schedule have no file set to judge.
+        if: github.event_name == 'pull_request_target'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          # Unlike the script above (always the default branch), the labeler
+          # config follows the PR base branch, like the rules it judges.
+          mkdir -p .github
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/labeler.yml?ref=$BASE_REF" \
+            | jq -r '.content' | base64 -d > ".github/labeler.yml"
+
+      - name: Label the PR
+        # Best effort like the conflict labels above: a missed sync is
+        # picked up by the next synchronize or reopen.
+        if: github.event_name == 'pull_request_target'
+        continue-on-error: true
+        uses: actions/labeler@v7
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          configuration-path: .github/labeler.yml
+          sync-labels: true

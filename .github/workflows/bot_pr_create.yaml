@@ -19,22 +19,14 @@ name: PR Create
 
 on:
   pull_request_target:
-    # opened + synchronize cover everything meaningful: the welcome comment
-    # and the one-time description normalization fire on opened, and the
-    # labeler re-syncs when the pushed file set changes. The `- vLLM main:`
-    # line is refreshed by the gate comment bot on gate evaluation instead
-    # of here (bot_ci_gate_comment.yaml), so a push never rewrites the
-    # description. Other actions (labeled, edited, ...) only re-run
-    # idempotent no-ops.
-    types: [opened, synchronize]
-
-concurrency:
-  # The steps are idempotent maintenance (welcome comment, labels, and the
-  # one-time description normalization), so a
-  # rapid synchronize burst (e.g. a mass rebase) only needs the newest run:
-  # older in-flight ones are cancelled instead of piling up in the queue.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha }}
-  cancel-in-progress: true
+    # opened is the only trigger: this bot does one-time maintenance at PR
+    # creation (welcome comment + description normalization). Nothing here
+    # runs per push: the path labels re-sync in bot_merge_conflict.yaml,
+    # which already runs on every synchronize, and the `- vLLM main:` line
+    # is refreshed by the gate comment bot on gate evaluation
+    # (bot_ci_gate_comment.yaml). There is no concurrency group because an
+    # opened event fires once per PR lifetime.
+    types: [opened]
 
 permissions:
   pull-requests: write
@@ -56,20 +48,11 @@ jobs:
           REPO="${{ github.repository }}"
           REF="${{ github.event.pull_request.base.ref }}"
           mkdir -p .github
-          # The verified pin feeds only the description update, which runs on
-          # opened; on synchronize the labeler config is the only file needed.
-          FILES="labeler.yml"
-          if [ "${{ github.event.action }}" = "opened" ]; then
-            FILES="vllm-main-verified.commit labeler.yml"
-          fi
-          for file in $FILES; do
-            curl -sSf -H "Authorization: Bearer $GITHUB_TOKEN" \
-              "https://api.github.com/repos/$REPO/contents/.github/$file?ref=$REF" \
-              | jq -r '.content' | base64 -d > ".github/$file"
-          done
+          curl -sSf -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$REPO/contents/.github/vllm-main-verified.commit?ref=$REF" \
+            | jq -r '.content' | base64 -d > ".github/vllm-main-verified.commit"
 
       - name: Get vLLM main commit
-        if: github.event.action == 'opened'
         run: |
           VLLM_COMMIT=$(tr -d '[:space:]' < .github/vllm-main-verified.commit)
           echo "VLLM_COMMIT=https://github.com/vllm-project/vllm/commit/$VLLM_COMMIT" >> "$GITHUB_ENV"
@@ -80,7 +63,6 @@ jobs:
         # in bot_ci_gate_comment.yaml when the gate evaluates the PR, so a
         # push never rewrites the whole description (its read-modify-write
         # raced with authors editing the description while pushing).
-        if: github.event.action == 'opened'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -116,15 +98,7 @@ jobs:
               echo "No changes needed"
           fi
 
-      - name: Label the PR
-        uses: actions/labeler@v7
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          configuration-path: .github/labeler.yml
-          sync-labels: true
-
       - name: Remind contributors on PR open
-        if: github.event.action == 'opened'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
