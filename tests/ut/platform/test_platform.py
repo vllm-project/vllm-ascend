@@ -3282,12 +3282,22 @@ def test_normalize_mistral_large4_kv_cache_dtype(architecture, text_model_type, 
     assert config.cache_config.cache_dtype == expected
 
 
-def test_generic_allocator_config_prevents_npu_default(monkeypatch):
-    monkeypatch.delenv("PYTORCH_NPU_ALLOC_CONF", raising=False)
-    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:False")
-    _set_pytorch_npu_alloc_env(SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False)))
-    assert "PYTORCH_NPU_ALLOC_CONF" not in os.environ
-    assert os.environ["PYTORCH_ALLOC_CONF"] == "expandable_segments:False"
+@pytest.mark.parametrize(
+    "sleep, env, expected_npu",
+    [
+        (False, {}, "expandable_segments:True"),
+        (False, {"PYTORCH_ALLOC_CONF": ""}, None),
+        (False, {"PYTORCH_ALLOC_CONF": "expandable_segments:False"}, None),
+        (True, {}, None),
+        (True, {"PYTORCH_ALLOC_CONF": "expandable_segments:True"}, None),
+        (True, {"PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}, "expandable_segments:True"),
+    ],
+)
+def test_pytorch_npu_alloc_env(sleep, env, expected_npu):
+    with patch.dict(os.environ, env, clear=True):
+        _set_pytorch_npu_alloc_env(SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=sleep)))
+        assert os.getenv("PYTORCH_ALLOC_CONF") == env.get("PYTORCH_ALLOC_CONF")
+        assert os.getenv("PYTORCH_NPU_ALLOC_CONF") == expected_npu
 
 
 @pytest.mark.parametrize(

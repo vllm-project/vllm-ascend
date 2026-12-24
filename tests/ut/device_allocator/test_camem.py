@@ -280,22 +280,28 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
 
-    def test_use_memory_pool_context_manager(self):
+    @pytest.mark.parametrize("key", [None, "PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"])
+    def test_use_memory_pool_context_manager(self, monkeypatch, key):
+        for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"):
+            monkeypatch.delenv(name, raising=False)
+        if key:
+            monkeypatch.setenv(key, "expandable_segments:True")
+        monkeypatch.setattr(CaMemAllocator, "instance", None)
+        set_settings = Mock()
+        monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", set_settings, raising=False)
+        for memory in (torch.cuda.memory, torch.npu.memory):
+            monkeypatch.setattr(memory, "_set_allocator_settings", set_settings, raising=False)
+
         allocator = CaMemAllocator.get_instance()
         old_tag = allocator.current_tag
 
-        # mock the pool context hook
-        pool = MagicMock()
-        pool.snapshot.return_value = []
-        mock_ctx = MagicMock()
-        mock_ctx.__enter__.return_value = (pool, "allocator")
-        mock_ctx.__exit__.return_value = None
-
-        with patch.object(CaMemAllocator, "_use_memory_pool_with_allocator", return_value=mock_ctx):
-            with allocator.use_memory_pool(tag="my_tag"):
-                assert allocator.current_tag == "my_tag"
-            # restore old tag after context manager exits
-            assert allocator.current_tag == old_tag
+        monkeypatch.setattr(allocator, "_get_pluggable_allocator", MagicMock())
+        monkeypatch.setattr(torch.npu.memory, "MemPool", MagicMock())
+        monkeypatch.setattr(torch.npu.memory, "use_mem_pool", MagicMock())
+        with allocator.use_memory_pool(tag="my_tag"):
+            assert allocator.current_tag == "my_tag"
+        assert allocator.current_tag == old_tag
+        set_settings.assert_not_called()
 
     def test_use_memory_pool_keeps_all_pools_per_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
