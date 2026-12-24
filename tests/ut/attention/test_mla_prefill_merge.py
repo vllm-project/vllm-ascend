@@ -130,22 +130,15 @@ class TestMLAPrefillMerge(unittest.TestCase):
             self.assertEqual(calls[-1], (16, 1) if remaining == 1 else (remaining, 0))
         return result
 
-    def test_flash_attn_current_and_ragged_history(self):
-        impl = AscendMLAImpl.__new__(AscendMLAImpl)
-        impl.num_heads = 12
-        impl.head_padding = 4
-        impl.qk_nope_head_dim, impl.qk_rope_head_dim = 128, 64
-        impl.qk_head_dim, impl.v_head_dim = 192, 128
-        impl.fa_quant_layer = impl.use_quant_flashmla = False
-        impl.scale = 192**-0.5
-        impl.kv_b_proj = lambda x: (x.new_zeros(len(x), impl.num_heads * 256),)
+    @staticmethod
+    def _ragged_prefill_inputs():
         # The first request has no history in chunk 0, the second has none in the last chunk.
         chunks = SimpleNamespace(
-            seq_tot=[2, 0, 1],
+            seq_tot=[2, 1, 1],
             max_seq_lens=[2, 0, 1],
             starts=torch.zeros(3, 2, dtype=torch.int32),
             cu_seq_lens=torch.tensor([[0, 0, 2], [0, 0, 0], [0, 1, 1]], dtype=torch.int32),
-            chunk_seq_lens_npu=torch.tensor([[0, 2], [0, 0], [1, 0]], dtype=torch.int32),
+            chunk_seq_lens_npu=torch.tensor([[0, 2], [0, 1], [1, 0]], dtype=torch.int32),
         )
         mask = torch.empty(2048, 2048, dtype=torch.int8)
         builder_cls = mla_v1.AscendMLAMetadataBuilder
@@ -162,6 +155,43 @@ class TestMLAPrefillMerge(unittest.TestCase):
             attn_mask_builder=SimpleNamespace(get_splitfuse_attn_mask=lambda: mask),
         )
         common = SimpleNamespace(positions=torch.arange(4), query_start_loc=torch.tensor([0, 1, 3, 4, 99]))
+        return builder, common, mask
+
+    def test_flash_attn_current_and_ragged_history(self):
+        for fp8_cache in (False, True):
+            with self.subTest(fp8_cache=fp8_cache):
+                self._check_flash_attn_current_and_ragged_history(fp8_cache)
+
+    def _check_flash_attn_current_and_ragged_history(self, fp8_cache):
+        impl = AscendMLAImpl.__new__(AscendMLAImpl)
+        impl.num_heads = 12
+        impl.head_padding = 4
+        impl.qk_nope_head_dim, impl.qk_rope_head_dim = 128, 64
+        impl.qk_head_dim, impl.v_head_dim = 192, 128
+        impl.fa_quant_layer = impl.use_quant_flashmla = impl.support_fp8_attention = fp8_cache
+        impl.fak_descale_float = torch.tensor([0.5])
+        impl.scale = 192**-0.5
+
+        def project(latent):
+            self.assertEqual(latent.dtype, torch.bfloat16)
+            if fp8_cache:
+                self.assertTrue((latent == 0.5).all())
+            return (latent.new_zeros(len(latent), impl.num_heads * 256),)
+
+        def load_fp8(latent, rope, table, lengths, starts, tokens):
+            self.assertEqual((latent.dtype, rope.dtype), (torch.int8, torch.int8))
+            return torch.ones(tokens, 576).to(torch.float8_e4m3fn).view(torch.int8)
+
+        gathered = []
+
+        def reorg(key, pe, *, chunk_idx, **kwargs):
+            gathered.append(chunk_idx)
+            # A padded DCP send can produce no local history after the all-gather.
+            return (key[:0], pe[:0]) if chunk_idx == 1 else (key, pe)
+
+        impl.kv_b_proj = project
+        impl._reorg_kvcache = reorg
+        builder, common, mask = self._ragged_prefill_inputs()
         plans = []
         calls = []
 
@@ -182,14 +212,17 @@ class TestMLAPrefillMerge(unittest.TestCase):
             self.assertTrue(return_softmax_lse)
             self.assertEqual(softmax_scale, impl.scale)
             self.assertEqual(q.shape, (3, 12, 192))
+            self.assertTrue(q.dtype == k.dtype == v.dtype == torch.bfloat16)
+            if fp8_cache and metadata:
+                self.assertTrue((k[..., 128:] == 1).all())
             self.assertEqual(k.shape, ([3, 2, 1][metadata], 12, 192))
             self.assertEqual(v.shape, (*k.shape[:-1], 128))
             self.assertTrue(v.is_contiguous())
             lse = torch.zeros(12, 3)
             if metadata == 1:
-                lse[:, :2] = -torch.inf
+                lse[:, :2] = torch.inf
             elif metadata == 2:
-                lse[:, 2:] = -torch.inf
+                lse[:, 2:] = torch.inf
             return q.new_full((3, 12, 128), metadata * 2), lse
 
         builder.prefill_flash_attn = mla_v1.MLAPrefillFlashAttn(attention, schedule, 12, 192, 128)
@@ -199,9 +232,11 @@ class TestMLAPrefillMerge(unittest.TestCase):
         self.assertIsNone(prefill.flash_attn_plans.history[1])
         q = torch.zeros(3, 12, 128, dtype=torch.bfloat16)
         pe = q[..., :64]
-        cache = (q.new_zeros(1, 128, 1, 512), q.new_zeros(1, 128, 1, 64))
+        cache_dtype = torch.float8_e4m3fn if fp8_cache else q.dtype
+        cache = torch.empty(1, 128, 1, 576, dtype=cache_dtype).split((512, 64), dim=-1)
         with (
             patch.object(mla_v1.DeviceOperator, "kv_cache_load"),
+            patch.object(mla_v1, "load_mla_cache_context_rows", load_fp8),
             patch.object(attention_utils, "torch_npu", SimpleNamespace(npu_attention_update=_cpu_update)),
         ):
             for _ in range(2):  # Two layers share the same batch but only three schedules.
@@ -210,6 +245,7 @@ class TestMLAPrefillMerge(unittest.TestCase):
                 self.assertEqual(out[:, 0].tolist(), [2.0, 2.0, 1.0])
         self.assertEqual(len(plans), 3)
         self.assertEqual(calls, [0, 1, 2] * 2)
+        self.assertEqual(gathered, [0, 1, 2] * 2)
 
     def test_flash_attn_selection_is_independent_of_decode(self):
         select = mla_v1.MLAPrefillFlashAttn.select
@@ -227,26 +263,42 @@ class TestMLAPrefillMerge(unittest.TestCase):
             patch.object(attention_utils, "_get_cann_attention_ops", return_value=ops) as get_ops,
         ):
             profile.return_value.supports.return_value = True
+            expected = mla_v1.MLAPrefillFlashAttn(*ops, 12, 192, 128)
             for use_flashmla in (False, True):
                 impl.use_flashmla = use_flashmla
-                self.assertEqual(select([impl]), mla_v1.MLAPrefillFlashAttn(*ops, 12, 192, 128))
-            for change in (
-                dict(fa_quant_layer=True),
-                dict(sliding_window=128),
-                dict(num_heads=8),
-                dict(dtype=torch.float32),
-            ):
+                self.assertEqual(select([impl], torch.bfloat16), expected)
+                impl.sliding_window = 1024
+                self.assertEqual(select([impl], torch.float16), expected)
+                impl.sliding_window = None
+            impl.fa_quant_layer = impl.use_quant_flashmla = True
+            impl.dtype = torch.float8_e4m3fn
+            self.assertEqual(select([impl], torch.bfloat16), expected)
+            for change in (dict(num_heads=8), dict(qk_head_dim=128), dict(v_head_dim=192)):
                 with self.subTest(change=change):
                     other = SimpleNamespace(**(vars(impl) | change))
-                    self.assertIsNone(select([impl, other]))
-            self.assertIsNone(select([SimpleNamespace(qk_head_dim=96, v_head_dim=64)]))
+                    self.assertIsNone(select([impl, other], torch.bfloat16))
+            self.assertIsNone(select([impl], torch.float32))
+            self.assertIsNone(select([impl], torch.float8_e4m3fn))
+            self.assertIsNone(select([SimpleNamespace(qk_head_dim=96, v_head_dim=64)], torch.float16))
             profile.return_value.supports.return_value = False
-            self.assertIsNone(select([impl]))
+            self.assertIsNone(select([impl], torch.bfloat16))
             profile.return_value.supports.return_value = True
             get_ops.return_value = None
-            self.assertIsNone(select([impl]))
-            get_ops.return_value = (lambda: None, lambda head_dim: None)
-            self.assertIsNone(select([impl]))
+            self.assertIsNone(select([impl], torch.bfloat16))
+
+            def equal_width_metadata(heads, kv_heads, dim, **attrs):
+                self.assertNotIn("head_dim_v", attrs)
+                return torch.tensor([heads, kv_heads, dim])
+
+            get_ops.return_value = (ops[0], equal_width_metadata)
+            self.assertIsNone(select([impl], torch.bfloat16))
+            cu = torch.tensor([0, 3], dtype=torch.int32)
+            for dim in (64, 72, 128, 256):
+                other = SimpleNamespace(num_heads=8, qk_head_dim=dim, v_head_dim=dim)
+                flash = select([other], torch.bfloat16)
+                assert flash is not None
+                plan, _ = flash.plan(cu, cu, 3, 3, mask_mode=3)
+                self.assertEqual(plan.tolist(), [8, 8, dim])
 
     def test_prefill_rebuilds_plan_for_new_boundaries(self):
         calls = []
@@ -263,6 +315,16 @@ class TestMLAPrefillMerge(unittest.TestCase):
             self.assertEqual(plans.history, [])
             self.assertEqual(plans.current[0].item(), i)
             self.assertIs(plans.current[1]["cu_seqlens_q"], plans.current[1]["cu_seqlens_kv"])
+        # An idle PCP rank has a placeholder row but no Q tokens to schedule.
+        idle, common, _ = self._ragged_prefill_inputs()
+        idle.prefill_flash_attn = builder.prefill_flash_attn
+        idle.query_lens.zero_()
+        idle.seq_lens.zero_()
+        idle.num_decodes = idle.num_decode_tokens = 0
+        idle.num_prefills = 3
+        idle.build_chunked_metadata = lambda *_: None
+        common.query_start_loc = torch.zeros(4, dtype=torch.int32)
+        self.assertIsNone(idle.build_prefill_metadata(0, common).flash_attn_plans)
         self.assertEqual(calls, [[0, 1, 3], [0, 2, 3]])
 
     def test_group_dtype_layout_matrix(self):

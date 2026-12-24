@@ -20,10 +20,11 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention import mla_v1
+from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.flashmla import FLASHMLA_BAND_MASK_MODE, FlashMLAConfig, FlashMLAImpl
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl, DecodeMLAPreprocessResult
-from vllm_ascend.attention.utils import get_flashmla_ops
+from vllm_ascend.attention.utils import get_flashmla_ops, get_mla_prefill_ops
 from vllm_ascend.compilation.updatable_graph import ContextSource, UpdatableGraph
 from vllm_ascend.device.device_config import check_ascend_device_type, is_950
 
@@ -396,8 +397,11 @@ def test_mla_fp8_v_projection_fusion_a5(monkeypatch, record_property, num_tokens
 @pytest.mark.e2e_coverage(
     arch="", feature="chunked_prefill", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
 )
+@pytest.mark.parametrize("use_flash_attn", [False, True], ids=["fia", "flash_attn"])
 @torch.inference_mode()
-def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
+def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_flash_attn):
+    if use_flash_attn and get_mla_prefill_ops(require_head_dim_v=True) is None:
+        pytest.skip("MLA FlashAttn requires CANN flash_attn_metadata with head_dim_v")
     device = "npu:0"
     heads, latent_dim, rope_dim, head_dim = 8, 512, 64, 128
     width = latent_dim + rope_dim
@@ -410,12 +414,12 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
     table = torch.tensor([[2, 0]], device=device, dtype=torch.int32)
     lengths = torch.tensor([4], device=device, dtype=torch.int32)
     starts = torch.tensor([126], device=device, dtype=torch.int32)
-    metadata = SimpleNamespace(
-        prefill=SimpleNamespace(
-            chunked_context=SimpleNamespace(seq_tot=[4], starts=[starts], chunk_actual_seq_lengths_kv_list=[[4]]),
-            actual_seq_lengths_q=[2],
-            flash_attn_plans=None,
-        )
+    context = SimpleNamespace(
+        seq_tot=[4],
+        starts=[starts],
+        max_seq_lens=[4],
+        cu_seq_lens=torch.tensor([[0, 4]], device=device, dtype=torch.int32),
+        chunk_actual_seq_lengths_kv_list=[] if use_flash_attn else [[4]],
     )
 
     def project(latent):
@@ -427,6 +431,7 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
         head_padding=0,
         qk_nope_head_dim=head_dim,
         qk_rope_head_dim=rope_dim,
+        qk_head_dim=head_dim + rope_dim,
         v_head_dim=head_dim,
         scale=1.0 / (head_dim + rope_dim) ** 0.5,
         use_quant_flashmla=True,
@@ -440,12 +445,26 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
     )
     q_nope = torch.randn(2, heads, head_dim, generator=generator).bfloat16().to(device)
     q_pe = torch.randn(2, heads, rope_dim, generator=generator).bfloat16().to(device)
-    prefix = torch.zeros_like(q_nope)
-    prefix_lse = torch.zeros(heads, 2, dtype=torch.float32, device=device)
+    plans = None
+    if use_flash_attn:
+        builder = mla_v1.AscendMLAMetadataBuilder.__new__(mla_v1.AscendMLAMetadataBuilder)
+        builder.prefill_flash_attn = mla_v1.MLAPrefillFlashAttn.select([impl], q_nope.dtype)
+        assert builder.prefill_flash_attn is not None
+        cu_q = torch.tensor([0, 2], device=device, dtype=torch.int32)
+        plans = builder._build_prefill_plans(cu_q, 2, context)
+    metadata = SimpleNamespace(
+        prefill=SimpleNamespace(
+            chunked_context=context,
+            attn_mask=AttentionMaskBuilder(torch.device(device)).get_splitfuse_attn_mask(),
+            actual_seq_lengths_q=None if use_flash_attn else [2],
+            flash_attn_plans=plans,
+        )
+    )
+    # Zero current keys keep the cached rows visible in the merged output.
+    k_nope, k_pe = torch.zeros_like(q_nope), torch.zeros_like(q_pe)
 
     def prefill():
-        output, _ = impl._compute_prefill_context(q_nope, q_pe, cache, rope_dim, metadata, prefix, prefix_lse)
-        return output.cpu()
+        return impl._forward_prefill(q_nope, q_pe, k_nope, k_pe, q_nope, cache, metadata).cpu()
 
     actual = prefill()
     raw = fp8.view(torch.int8)

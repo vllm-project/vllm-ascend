@@ -322,6 +322,26 @@ class TestMLAChunkLayout(TestCase):
         self.assertEqual(meta.seq_tot, [7, 2])
         self.assertEqual(meta.padded_local_cu_seq_lens_lst, [[0, 3, 7], [0, 0, 2]])
 
+    def test_flash_attn_uses_reconstructed_rows_even_when_a_rank_only_sends_padding(self):
+        builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
+        schedule = Mock()
+        builder.prefill_flash_attn = mla_v1.MLAPrefillFlashAttn(Mock(), schedule, 12, 192, 128)
+        for histories, budget, dcp, block, global_lens, mapping, send_sizes, expected in (
+            ([3, 9, 20], 56, 4, 4, [12, 24], (0, 0, 1), [7, 2], [[0, 3, 12, 28], [0, 0, 0, 4]]),
+            ([0, 3], 16, 2, 2, [12], (0, 0), [4, 2], [[0, 0, 3], None]),
+        ):
+            with self.subTest(histories=histories):
+                context = _build_chunks(
+                    histories, budget, dcp_size=dcp, block_size=block, global_lens=global_lens, mapping=mapping
+                )
+                self.assertEqual(context.seq_tot, send_sizes)
+                cu_q = torch.arange(len(histories) + 1, dtype=torch.int32)
+                schedule.reset_mock()
+                plans = builder._build_prefill_plans(cu_q, 1, context)
+                boundaries = [p[1]["cu_seqlens_kv"].tolist() if p else None for p in plans.history]
+                self.assertEqual(boundaries, expected)
+                self.assertEqual(schedule.call_count, 1 + sum(row is not None for row in expected))
+
     def test_empty_history_and_minimum_aligned_workspace(self):
         self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))
         with self.assertRaisesRegex(ValueError, "fit one aligned chunk"):

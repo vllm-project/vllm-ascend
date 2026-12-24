@@ -533,23 +533,24 @@ class MLAPrefillFlashAttn(NamedTuple):
     v_dim: int
 
     @classmethod
-    def select(cls, impls: list["AscendMLAImpl"]) -> "MLAPrefillFlashAttn | None":
-        if not impls or not get_current_hardware_profile().supports(HardwareCapability.DEVICE_LENGTH_FLASH_ATTN):
+    def select(cls, impls: list["AscendMLAImpl"], model_dtype: torch.dtype) -> "MLAPrefillFlashAttn | None":
+        # Prefill expands KV in the model dtype, including after an FP8 cache load.
+        # Draft windows apply to decode. The current prompt is causal and history is unmasked.
+        if not impls or model_dtype not in (torch.bfloat16, torch.float16):
+            return None
+        if not get_current_hardware_profile().supports(HardwareCapability.DEVICE_LENGTH_FLASH_ATTN):
             return None
         first = impls[0]
-        if (first.qk_head_dim, first.v_head_dim) not in ((192, 128), (128, 128), (256, 256)):
+        if (first.qk_head_dim, first.v_head_dim) not in ((64, 64), (72, 72), (128, 128), (192, 128), (256, 256)):
             return None
         shape = first.num_heads, first.qk_head_dim, first.v_head_dim
-        if any(
-            impl.fa_quant_layer
-            or impl.dtype not in (torch.bfloat16, torch.float16)
-            or impl.sliding_window is not None
-            or (impl.num_heads, impl.qk_head_dim, impl.v_head_dim) != shape
-            for impl in impls
-        ):
+        if any((impl.num_heads, impl.qk_head_dim, impl.v_head_dim) != shape for impl in impls):
             return None
-        ops = get_mla_prefill_ops()
-        return cls(*ops, *shape) if ops is not None else None
+        ops = get_mla_prefill_ops(require_head_dim_v=first.qk_head_dim != first.v_head_dim)
+        if ops is None:
+            return None
+        attention, metadata = ops
+        return cls(attention, metadata, *shape)
 
     def plan(
         self, cu_q: torch.Tensor, cu_kv: torch.Tensor, max_q: int, max_kv: int, *, mask_mode: int
@@ -567,7 +568,9 @@ class MLAPrefillFlashAttn(NamedTuple):
             win_left=-1,
             win_right=-1,
         )
-        schedule = self.metadata(self.num_heads, self.num_heads, self.qk_dim, head_dim_v=self.v_dim, **attrs)
+        # Only the scheduler needs the unequal V width. The kernel reads it from V.
+        v_width = {"head_dim_v": self.v_dim} if self.qk_dim != self.v_dim else {}
+        schedule = self.metadata(self.num_heads, self.num_heads, self.qk_dim, **v_width, **attrs)
         return schedule, attrs
 
 
@@ -741,14 +744,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.nope_zero_rope_cache: dict[tuple, torch.Tensor] | None = {} if self.rope_dim == 0 else None
         static_forward_context = vllm_config.compilation_config.static_forward_context
         # MLA layers are grouped by RoPE mode before metadata builders are created.
-        impl = static_forward_context[layer_names[0]].impl if layer_names else None
+        impls = [static_forward_context[name].impl for name in layer_names]
+        impl = impls[0] if impls else None
         self.use_mla_rope = impl.use_mla_rope if impl is not None else True
-        if self.pcp_size == 1 and not self.use_dcp:
-            self.prefill_flash_attn = MLAPrefillFlashAttn.select(
-                [static_forward_context[name].impl for name in layer_names]
-            )
-            if self.prefill_flash_attn is not None:
-                logger.info("MLA prefill backend for group starting at %s: CANN flash_attn", layer_names[0])
+        self.prefill_flash_attn = MLAPrefillFlashAttn.select(impls, self.model_config.dtype)
+        if self.prefill_flash_attn is not None:
+            logger.info("MLA prefill backend for group starting at %s: CANN flash_attn", layer_names[0])
         self.rope_metadata_source = getattr(impl, "rope_metadata_source", None)
         self.rope_buffer_capacity = scheduler_config.max_num_batched_tokens
         self.rope_buffers: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -770,7 +771,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.seq_lens: torch.Tensor = None
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
         self.flashmla_state = None
-        a3_choices = {getattr(static_forward_context[name].impl, "use_a3_mla_sink", False) for name in layer_names}
+        a3_choices = {getattr(layer_impl, "use_a3_mla_sink", False) for layer_impl in impls}
         self.use_a3_mla_sink = True in a3_choices
         if len(a3_choices) > 1:
             raise ValueError("MLA layers in one attention group must use the same decode backend")
@@ -1207,10 +1208,10 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         prefill_query_lens = self.query_lens[reqs_start:].to(torch.int32)
         plans = None
         actual_seq_lengths_q = None
-        if self.prefill_flash_attn is not None:
-            plans = self._build_prefill_plans(prefill_query_start_loc, max_query_len, chunked_context_metadata)
-        else:
+        if self.prefill_flash_attn is None:
             actual_seq_lengths_q = torch.cumsum(prefill_query_lens, dim=0).tolist()
+        elif max_query_len > 0:  # An idle PCP rank can have a zero-token placeholder.
+            plans = self._build_prefill_plans(prefill_query_start_loc, max_query_len, chunked_context_metadata)
         return AscendMLAPrefillMetadata(
             attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
             query_lens=prefill_query_lens,
@@ -1238,7 +1239,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         history: list[tuple[torch.Tensor, dict] | None] = []
         if context is not None:
             for i, max_kv in enumerate(context.max_seq_lens):
-                # Keep chunk indices aligned even when the gather has no work.
+                # CP may still exchange padded rows for a locally empty chunk.
+                # Use the lengths after reorganization, never the collective's send sizes.
                 if not max_kv:
                     history.append(None)
                     continue
@@ -3302,8 +3304,8 @@ class AscendMLAImpl(MLAAttentionImpl):
     def exec_kv_prefill(
         self,
         kv_no_split: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
         kv_cache: tuple,
         slots: torch.Tensor,
         *,
@@ -3324,11 +3326,13 @@ class AscendMLAImpl(MLAAttentionImpl):
                 attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded
             )
             local_capacity = local_num_input_tokens - num_replicated_tokens
-            if (
-                cos is None
-                or sin is None
-                or not (kv_no_split.shape[0] == cos.shape[0] == sin.shape[0] == local_capacity)
-            ):
+            # Non-rotary layers have no prefill cos/sin buffers under PCP+DCP.
+            inputs: tuple[torch.Tensor, ...] = (kv_no_split,)
+            if self.use_mla_rope:
+                if cos is None or sin is None:
+                    raise RuntimeError("PCP MLA RoPE cache writes require cos and sin.")
+                inputs += (cos, sin)
+            if any(t.shape[0] != local_capacity for t in inputs):
                 raise RuntimeError(
                     "PCP MLA KV input length mismatch: "
                     f"kv={kv_no_split.shape[0]}, "
@@ -3338,11 +3342,14 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
 
             rank_slot_mappings = attn_metadata.slot_mapping.view(pcp_group.world_size, local_num_input_tokens)
-            (kv_no_split, cos, sin), slots = _gather_prefill_cache_inputs(
-                (kv_no_split, cos, sin),
+            gathered, slots = _gather_prefill_cache_inputs(
+                inputs,
                 rank_slot_mappings[:, num_replicated_tokens:].flatten(),
                 num_decode_tokens=0,
             )
+            kv_no_split = gathered[0]
+            if self.use_mla_rope:
+                cos, sin = gathered[1:]
             local_start = pcp_group.rank_in_group * local_capacity
             pcp_local_range = (local_start, local_start + attn_metadata.num_actual_tokens - num_replicated_tokens)
 

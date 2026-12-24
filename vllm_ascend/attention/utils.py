@@ -224,10 +224,10 @@ def _op_keywords(op: Callable) -> set[str]:
     }
 
 
-def get_mla_prefill_ops() -> tuple[Callable, Callable] | None:
-    """Older FlashAttn wheels assume equal QK and V widths when building the schedule."""
+def get_mla_prefill_ops(*, require_head_dim_v: bool) -> tuple[Callable, Callable] | None:
+    """Older FlashAttn wheels can schedule only equal QK and V widths."""
     ops = _get_cann_attention_ops("flash_attn")
-    if ops is None or "head_dim_v" not in _op_keywords(ops[1]):
+    if ops is None or (require_head_dim_v and "head_dim_v" not in _op_keywords(ops[1])):
         return None
     return ops
 
