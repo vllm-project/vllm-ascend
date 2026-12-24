@@ -191,7 +191,12 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        model = ModelWithContext(
+            model,
+            device_metadata=metadata,
+            gdn_flush_stream=getattr(self.model_runner, "gdn_flush_stream", None),
+            gdn_ring_slots=getattr(self.model_runner, "gdn_ring_slots", None),
+        )
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
@@ -221,12 +226,22 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        gdn_flush_stream=None,
+        gdn_ring_slots=None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.gdn_flush_stream = gdn_flush_stream
+        self.gdn_ring_slots = gdn_ring_slots
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -244,6 +259,17 @@ class ModelWithContext(nn.Module):
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
+            if self.gdn_flush_stream is not None:
+                from vllm_ascend.ops.gdn_leapquant import async_flush, snapshot_graph_pages
+
+                # Capture the stream fork and join inside each forward. Without
+                # a host plan, snapshots and per-layer masks read live pages on
+                # every replay, including empty, padded and partially due rows.
+                with async_flush(self.gdn_flush_stream, slots=self.gdn_ring_slots):
+                    # MRV2 passes NONE inside a FULL capture to avoid nested graphs.
+                    if _EXTRA_CTX.capturing:
+                        snapshot_graph_pages(forward_context)
+                    return self.original_model(*args, **kwargs)
             return self.original_model(*args, **kwargs)
         finally:
             # Breakable PIECEWISE records metadata events before capture.

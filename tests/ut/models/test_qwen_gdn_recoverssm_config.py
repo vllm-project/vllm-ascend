@@ -392,3 +392,31 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert draft_cfg.cache_config is not cache
     assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
+
+
+def test_leapquant_k64_descriptors_and_validation(monkeypatch):
+    config = make_config()
+    config.cache_config.use_replayssm = False
+    config.cache_config.replayssm_buffer_len = 16
+    config.model_config.enforce_eager = True
+    config.speculative_config = None
+    config.parallel_config.tensor_parallel_size = 2
+    config.model_config.hf_text_config.linear_num_value_heads = 48
+    assert helpers["leapquant_layout"](config) is None
+    config.additional_config = {"enable_gdn_leapquant": True}
+    validate = helpers["validate_gdn_leapquant"]
+    monkeypatch.setitem(
+        validate.__globals__, "get_current_hardware_profile", lambda: NS(supports=lambda capability: True)
+    )
+    validate(config)
+    layout = helpers["leapquant_layout"](config)
+    assert layout.checkpoint_words == 119816 and layout.ring_words == 65920
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (base_shapes(config)[0], (119816,))
+    assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.int32)
+    config.cache_config.use_replayssm = True
+    with pytest.raises(ValueError, match="standard decode"):
+        validate(config)
+    config.cache_config.use_replayssm = False
+    config.parallel_config.tensor_parallel_size = 1
+    with pytest.raises(ValueError, match="8 key"):
+        validate(config)

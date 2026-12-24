@@ -300,6 +300,15 @@ class NPUModelRunner(GPUModelRunner):
         # RequestState.num_computed_tokens_np holds the host counts used by PCP.
         self.num_computed_tokens_event = torch.npu.Event()
         self.num_computed_tokens_stream = torch.npu.Stream()
+        self.gdn_flush_stream = (
+            torch.npu.Stream() if getattr(self.ascend_config, "enable_gdn_leapquant", False) else None
+        )
+        if self.gdn_flush_stream is not None:
+            from vllm_ascend.ops.gdn_leapquant import FlushPlan
+
+            self.gdn_flush_plan = FlushPlan()
+            # Fixed address for all captured buckets. Slot zero is valid.
+            self.gdn_ring_slots = torch.arange(self.max_num_reqs, device=self.device, dtype=torch.int32)
         self.num_computed_tokens_cpu = torch.empty(
             self.max_num_reqs,
             dtype=torch.int32,
@@ -850,6 +859,12 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
+        flush_context = nullcontext()
+        if getattr(self, "gdn_flush_stream", None) is not None:
+            from vllm_ascend.ops.gdn_leapquant import async_flush
+
+            plan = None if dummy_run or is_profile else self.gdn_flush_plan
+            flush_context = async_flush(self.gdn_flush_stream, plan, getattr(self, "gdn_ring_slots", None))
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
@@ -865,16 +880,17 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     else:
                         dummy_buffers.dummy_batch_shape = None
-                output = super().execute_model(
-                    scheduler_output,
-                    intermediate_tensors=intermediate_tensors,
-                    dummy_run=dummy_run,
-                    skip_attn_for_dummy_run=skip_attn_for_dummy_run,
-                    is_profile=is_profile,
-                    context_len=context_len,
-                    valid_dummy_state_slots=valid_dummy_state_slots,
-                    **profile_kwargs,
-                )
+                with flush_context:
+                    output = super().execute_model(
+                        scheduler_output,
+                        intermediate_tensors=intermediate_tensors,
+                        dummy_run=dummy_run,
+                        skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                        is_profile=is_profile,
+                        context_len=context_len,
+                        valid_dummy_state_slots=valid_dummy_state_slots,
+                        **profile_kwargs,
+                    )
                 forward_failed = False
             finally:
                 if dummy_buffers is not None:
@@ -1107,10 +1123,26 @@ class NPUModelRunner(GPUModelRunner):
         req_ids = batch_req_state.req_ids
 
         self._update_seq_lens_cpu(scheduler_output, batch_req_state)
+        if getattr(self, "gdn_flush_stream", None) is not None:
+            from vllm_ascend.ops.gdn_leapquant import bind_flush_batch
+
+            bind_flush_batch(
+                req_ids,
+                self.input_buffers.seq_lens_np,
+                batch_req_state.num_scheduled_tokens,
+                scheduler_output.scheduled_new_reqs,
+            )
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
         idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        slots = getattr(self, "gdn_ring_slots", None)
+        if slots is not None:
+            # RequestState owns slot allocation, including preemption/reuse.
+            # Mixed batches are ordered decode first, just like GDN metadata.
+            n = idx_mapping.numel()
+            slots[:n].copy_(idx_mapping)
+            slots[n:].fill_(-1)
         num_reqs = len(req_ids)
 
         # The batch state already assembled the per-request draft counts in

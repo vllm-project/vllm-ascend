@@ -930,6 +930,7 @@ class AscendConfig:
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
+    enable_gdn_leapquant: bool = Field(default=False, strict=True)
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
@@ -984,6 +985,12 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_gdn_leapquant:
+            from vllm_ascend.models.qwen_gdn_recoverssm import validate_gdn_leapquant
+
+            if self.gdn_internal_prefill_checkpoints:
+                raise ValueError("LeapQuant requires scheduler-split prefill checkpoints")
+            validate_gdn_leapquant(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

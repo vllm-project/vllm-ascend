@@ -235,6 +235,11 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
+if(SOC_VERSION MATCHES "ascend950")
+  add_subdirectory(csrc/attention/recurrent_gdn_leapquant)
+  add_dependencies(vllm_ascend_C gdn_replay)
+endif()
+
 if(SOC_VERSION MATCHES "ascend950|ascend960")
   target_link_libraries(
     vllm_ascend_C

@@ -548,6 +548,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.conv_kernel_size,
             self.num_spec,
         )
+        if getattr(self, "leapquant_layout", None) is not None:
+            layout = self.leapquant_layout
+            return shapes[0], (layout.checkpoint_words,)
         if getattr(self, "use_gdn_recoverssm", False):
             return (
                 *shapes,
@@ -557,6 +560,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         dtypes = GatedDeltaNetAttention.get_state_dtype(self)
+        if getattr(self, "leapquant_layout", None) is not None:
+            return dtypes[0], torch.int32
         return (*dtypes, torch.float32) if getattr(self, "use_gdn_recoverssm", False) else dtypes
 
     def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
@@ -803,9 +808,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
 
-        mixed_qkv = mixed_qkv[:num_actual_tokens]
-        b = b[:num_actual_tokens]
-        a = a[:num_actual_tokens]
+        # Keep exact-size replay inputs intact instead of building three
+        # redundant row views per layer. Slice all projections for padding.
+        leap = getattr(self, "leapquant_layout", None)
+        if leap is None or not (mixed_qkv.size(0) == b.size(0) == a.size(0) == num_actual_tokens):
+            mixed_qkv = mixed_qkv[:num_actual_tokens]
+            b = b[:num_actual_tokens]
+            a = a[:num_actual_tokens]
 
         # Select the input layout before splitting QKV. The original Triton
         # path keeps contiguous heads and a separate output buffer.
@@ -813,9 +822,26 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
+        if leap is not None:
+            from vllm_ascend.ops import gdn_leapquant
+
+            ring_storage = getattr(self, "leapquant_ring", None)
+            gdn_leapquant.plan_flush(
+                attn_metadata.num_decodes, attn_metadata.num_prefills, self.cache_config.mamba_block_size
+            )
+
+        fused_replay = leap is not None
+        raw_replay = (
+            fused_replay
+            and a.dtype == b.dtype == torch.bfloat16
+            and self.A_log.dtype == torch.float32
+            and recurrent_dt_bias is not None
+            and recurrent_dt_bias.dtype == torch.float32
+        )
         fuse_recurrent = (
             # The upstream fallback consumes preprocessed gate/beta and Q/K.
-            not use_upstream_recurrent
+            leap is None
+            and not use_upstream_recurrent
             and not use_recoverssm
             and mixed_qkv.dtype == torch.bfloat16
             and self.head_k_dim == 128
@@ -957,7 +983,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             self.value_dim // self.tp_size,
                             self.head_k_dim,
                             self.head_v_dim,
-                            allow_strided=fuse_recurrent,
+                            allow_strided=fuse_recurrent or fused_replay,
                         )
                         mixed_qkv_non_spec = mixed_qkv_non_spec[num_decode_tokens:]
                         prefill_starts = attn_metadata.prefill_query_start_loc
@@ -986,6 +1012,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         elif attn_metadata.num_decodes > 0:
             non_spec_causal_conv1d_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
             non_spec_query_start_loc_device = non_spec_causal_conv1d_meta.query_start_loc
+            conv_ids = _normalize_causal_cache_indices(non_spec_causal_conv1d_meta.cache_indices)
             output_non_spec = torch.empty_like(mixed_qkv_non_spec)
             output_non_spec = causal_conv1d_update(
                 mixed_qkv_non_spec,
@@ -993,12 +1020,56 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 conv_weights_T,
                 bias=self.conv1d.bias,
                 activation="silu" if self.activation else None,
-                conv_state_indices=_normalize_causal_cache_indices(non_spec_causal_conv1d_meta.cache_indices),
+                conv_state_indices=conv_ids,
                 query_start_loc=non_spec_query_start_loc_device,
                 max_query_len=1,
                 null_block_id=0,
                 out=output_non_spec,
             )
+            # FLA already produces a packed [T, Q | K | V] matrix. A pure
+            # decode can pass that row directly to the AscendC dispatcher.
+            # Keep mixed batches and padded outputs on the general path.
+            if (
+                raw_replay
+                and norm_scatter_out is None
+                and not has_spec_decode
+                and attn_metadata.num_decodes == attn_metadata.num_decode_tokens == num_actual_tokens
+                and core_attn_out.shape[0] == num_actual_tokens
+                and core_attn_out.is_contiguous()
+                and output_non_spec.stride(-1) == 1
+                and a.is_contiguous()
+                and b.is_contiguous()
+            ):
+                indices = non_spec_state_indices_tensor
+                if indices is non_spec_causal_conv1d_meta.cache_indices and indices.ndim == 1:
+                    indices = conv_ids
+                if indices.ndim != 1 or indices.shape[0] != num_actual_tokens:
+                    indices = _flatten_recurrent_state_indices(indices, num_actual_tokens)
+                lengths = attn_metadata.gdn_seq_lens
+                if lengths.shape[0] != num_actual_tokens:
+                    lengths = lengths[:num_actual_tokens]
+                # The mainline op now includes gated normalization. Its
+                # destination must not alias the recurrent output.
+                recurrent = torch.empty_like(core_attn_out) if z is not None else core_attn_out
+                gdn_leapquant.decode_packed(
+                    leap,
+                    self.leapquant_basis,
+                    ssm_state,
+                    indices,
+                    lengths,
+                    self.cache_config.mamba_block_size,
+                    output_non_spec,
+                    a,
+                    b,
+                    recurrent,
+                    self.A_log,
+                    recurrent_dt_bias,
+                    ring=gdn_leapquant.request_ring(ring_storage, 0, num_actual_tokens),
+                )
+                if z is not None:
+                    self.norm.forward_oot(recurrent, z[:num_actual_tokens], out=core_attn_out)
+                maybe_save_kv_layer_to_connector(self.prefix, [])
+                return
             mixed_qkv_non_spec = output_non_spec
         else:
             mixed_qkv_non_spec = None
@@ -1027,7 +1098,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent,
+                allow_strided=fuse_recurrent or fused_replay,
             )
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
@@ -1072,7 +1143,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                 )
         elif has_spec_decode or attn_metadata.num_decodes > 0:
-            if fuse_recurrent:
+            if fuse_recurrent or raw_replay:
                 g, beta = a.unsqueeze(0), b.unsqueeze(0)
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
@@ -1165,7 +1236,27 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_spec, last_recurrent_state = None, None
 
         # 2.2: Process non-spec-decode part in mixed non-spec batches
-        if split_non_spec:
+        if leap is not None and num_decode_tokens:
+            if num_decode_tokens != attn_metadata.num_decodes:
+                raise ValueError("LeapQuant requires one token per decode row")
+            decode_inputs = decode_conv_qkv if split_conv else (query_non_spec, key_non_spec, value_non_spec)
+            assert decode_inputs is not None and g_non_spec is not None and beta_non_spec is not None
+            if not split_conv and split_non_spec:
+                decode_inputs = tuple(x[:, :num_decode_tokens] for x in decode_inputs)
+            core_attn_out_decode = gdn_leapquant.decode_ascendc(
+                leap,
+                self.leapquant_basis,
+                ssm_state,
+                _flatten_recurrent_state_indices(non_spec_state_indices_tensor, num_decode_tokens),
+                attn_metadata.gdn_seq_lens[:num_decode_tokens],
+                self.cache_config.mamba_block_size,
+                *decode_inputs,
+                g_non_spec[:, :num_decode_tokens],
+                beta_non_spec[:, :num_decode_tokens],
+                *((self.A_log, recurrent_dt_bias) if raw_replay else ()),
+                ring=gdn_leapquant.request_ring(ring_storage, 0, num_decode_tokens),
+            )
+        elif split_non_spec:
             assert g_non_spec is not None
             assert beta_non_spec is not None
             if split_conv:
@@ -1261,6 +1352,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             # Keep the same numerical recurrence on cold requests and
             # cache-hit tails, even when the tail creates no new checkpoint.
+            if leap is not None and fla_gdn_prefill_op is None:
+                raise RuntimeError("LeapQuant requires fla_npu chunk_gated_delta_rule_fwd")
             if use_checkpoint_prefill:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
@@ -1275,6 +1368,28 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     initial_state,
                 )
                 scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
+            elif leap is not None:
+                from vllm_ascend.ops.gdn_ascendc import direct_prefill
+
+                initial_state = gdn_leapquant.prefill_state(
+                    leap,
+                    ssm_state,
+                    prefill_state_indices,
+                    prefill_has_initial_state,
+                    ring=gdn_leapquant.request_ring(ring_storage, num_decode_tokens, len(prefill_state_indices)),
+                )
+                core_attn_out_non_spec = direct_prefill(
+                    ssm_state,
+                    prefill_state_indices,
+                    self.leapquant_basis,
+                    attn_metadata.non_spec_prefill_metadata.chunk,
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    initial_state,
+                )
             elif fla_gdn_prefill_op is not None:
                 initial_state = gather_ssm_states(
                     ssm_state,
@@ -1362,6 +1477,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     [core_attn_out_decode, core_attn_out_non_spec],
                     dim=1,
                 )
+        elif leap is not None and num_decode_tokens:
+            core_attn_out_non_spec = core_attn_out_decode
         elif attn_metadata.num_decodes > 0:
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
             if not fuse_recurrent:
