@@ -19,10 +19,11 @@ from __future__ import annotations
 import heapq
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from itertools import count
-from typing import TYPE_CHECKING, Literal, NamedTuple, cast
-from weakref import WeakKeyDictionary
+from typing import TYPE_CHECKING, Literal
+from weakref import ref
 
 from vllm.logger import logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -83,10 +84,41 @@ class _SJFRequestQueue(RequestQueue):
         return (entry[-1] for entry in sorted(self._heap))
 
 
-class _LongWait(NamedTuple):
-    enqueued_at: float
-    sequence: int
-    prepended: bool = False
+class _IndexedFCFSRequestQueue(OrderedDict[Request, None], RequestQueue):
+    """FCFS order with constant-time removal of a promoted non-head request."""
+
+    def add_request(self, request: Request) -> None:
+        self[request] = None
+
+    def peek_request(self) -> Request:
+        if not self:
+            raise IndexError("peek from an empty queue")
+        return next(iter(self))
+
+    def pop_request(self) -> Request:
+        if not self:
+            raise IndexError("pop from an empty queue")
+        return self.popitem(last=False)[0]
+
+    def prepend_request(self, request: Request) -> None:
+        self[request] = None
+        self.move_to_end(request, last=False)
+
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
+        for request in requests:
+            self.prepend_request(request)
+
+    def remove_request(self, request: Request) -> None:
+        if request not in self:
+            raise ValueError("Request not found in FCFS queue")
+        del self[request]
+
+    def remove_requests(self, requests: Iterable[Request]) -> None:
+        for request in requests:
+            self.pop(request, None)
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
 
 
 class ShortRequestFirstRequestQueue(RequestQueue):
@@ -115,12 +147,18 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         self.immediate_predicate = immediate_predicate
         self._immediate_queue = create_request_queue(policy)
         self._short_queue = _SJFRequestQueue() if short_queue_policy == "sjf" else create_request_queue(policy)
-        self._long_queue = create_request_queue(policy)
-        # Cache-aware admission bulk-removes and prepends the same requests.
-        # Keep their ages across that operation without retaining cancellations
-        # or transferring a previous request's age to a reused ID.
-        self._long_enqueue_at: WeakKeyDictionary[Request, _LongWait] = WeakKeyDictionary()
-        self._long_sequence = count()
+        self._long_queue = _IndexedFCFSRequestQueue() if long_max_wait_ms > 0 else create_request_queue(policy)
+        # Cache order and wait order can differ. OrderedDict keeps the oldest
+        # entry accessible in O(1) even after many successive head removals.
+        # Weak keys preserve ages across cache reorders without retaining
+        # cancellations. The cleanup callback captures only the age index.
+        waits: OrderedDict[ref[Request], float] = OrderedDict()
+
+        def discard_wait(key: ref[Request]) -> None:
+            waits.pop(key, None)
+
+        self._long_enqueue_at = waits
+        self._discard_wait = discard_wait
         self._prepend_counters = {"immediate": 0, "short": 0, "long": 0}
         self._dispatch_counters = {"immediate": 0, "short": 0, "long": 0}
         self._queue_index: dict[str, RequestQueue] = {}
@@ -212,20 +250,16 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         return self._long_queue
 
     def _aged_long_request(self) -> Request | None:
-        # Prepends can only change the prefix of the FCFS lane. Include the
-        # first appended request, which is the oldest of the untouched suffix.
-        oldest = None
-        oldest_wait = None
-        for request in self._long_queue:
-            wait = self._long_enqueue_at[request]
-            if oldest_wait is None or wait < oldest_wait:
-                oldest, oldest_wait = request, wait
-            if not wait.prepended:
-                break
-        if oldest_wait is None:
-            return None
-        wait_ms = (time.monotonic() - oldest_wait.enqueued_at) * 1000.0
-        return oldest if wait_ms >= self.long_max_wait_ms else None
+        # A bulk removal can mean cancellation or a cache reorder. Reordered
+        # requests are back in the lane before the next selection.
+        while self._long_enqueue_at:
+            key, enqueued_at = next(iter(self._long_enqueue_at.items()))
+            request = key()
+            if request is not None and request in self._long_queue:
+                wait_ms = (time.monotonic() - enqueued_at) * 1000.0
+                return request if wait_ms >= self.long_max_wait_ms else None
+            del self._long_enqueue_at[key]
+        return None
 
     def _reset_degradation_streak(self) -> None:
         self._consecutive_aged_long_promotions = 0
@@ -257,16 +291,19 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         queue.add_request(request)
         self._queue_index[request.request_id] = queue
         if queue is self._long_queue and self.long_max_wait_ms > 0:
-            self._long_enqueue_at[request] = _LongWait(time.monotonic(), next(self._long_sequence))
+            key = ref(request, self._discard_wait)
+            self._long_enqueue_at.pop(key, None)
+            self._long_enqueue_at[key] = time.monotonic()
         self._debug_state("enqueue", request=request, queue=queue)
         self._maybe_log_stats()
 
     def pop_request(self) -> Request:
         queue, request = self._pinned or self._select_request()
-        if queue.peek_request() is request:
-            queue.pop_request()
-        else:
+        if queue is self._long_queue and self.long_max_wait_ms > 0:
+            # The promoted request can be anywhere in cache order.
             queue.remove_request(request)
+        else:
+            queue.pop_request()
         return self._record_dispatch(queue, request)
 
     def _maybe_warn_degradation(self) -> None:
@@ -286,14 +323,13 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         if queue is self._short_queue:
             self._reset_degradation_streak()
         elif queue is self._long_queue and self.long_max_wait_ms > 0:
-            enqueued_at = self._long_enqueue_at.pop(request).enqueued_at
-            aged = (time.monotonic() - enqueued_at) * 1000.0 >= self.long_max_wait_ms
-            jumped_shorts = len(self._short_queue) > 0
-            if aged and jumped_shorts:
+            self._long_enqueue_at.pop(ref(request))
+            # Only an aged request can be selected ahead of waiting shorts.
+            if self._short_queue:
                 self._aged_long_promotions += 1
                 self._consecutive_aged_long_promotions += 1
                 self._maybe_warn_degradation()
-            elif not jumped_shorts:
+            else:
                 self._reset_degradation_streak()
         self._reset_degradation_streak_if_short_queue_empty()
         self._debug_state(event_name, request=request, queue=queue)
@@ -305,25 +341,34 @@ class ShortRequestFirstRequestQueue(RequestQueue):
             self._pinned = self._select_request()
         return self._pinned[1]
 
-    def prepend_request(self, request: Request) -> None:
-        self._clear_pin()
+    def _prepend_request(self, request: Request) -> RequestQueue:
         queue = self._classify_queue(request)
         queue.prepend_request(request)
         self._queue_index[request.request_id] = queue
-        if queue is self._long_queue and self.long_max_wait_ms > 0:
-            wait = self._long_enqueue_at.get(request)
-            if wait is None:
-                self._long_enqueue_at[request] = _LongWait(time.monotonic(), next(self._long_sequence), prepended=True)
-            elif not wait.prepended:
-                self._long_enqueue_at[request] = wait._replace(prepended=True)
         self._prepend_counters[self._queue_name(queue)] += 1
         self._debug_state("prepend", request=request, queue=queue)
         self._maybe_log_stats()
+        return queue
 
-    def prepend_requests(self, requests: RequestQueue) -> None:
+    def prepend_request(self, request: Request) -> None:
         self._clear_pin()
+        queue = self._prepend_request(request)
+        if queue is self._long_queue and self.long_max_wait_ms > 0:
+            self._long_enqueue_at.setdefault(ref(request, self._discard_wait), time.monotonic())
+
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
+        self._clear_pin()
+        # V1 collects skipped requests with appendleft. Prepending in that
+        # order restores the lanes, but the new waits must start front to back.
+        skipped_longs = []
         for request in requests:
-            self.prepend_request(cast(Request, request))
+            queue = self._prepend_request(request)
+            if queue is self._long_queue and self.long_max_wait_ms > 0:
+                skipped_longs.append(request)
+        if skipped_longs:
+            now = time.monotonic()
+            for request in reversed(skipped_longs):
+                self._long_enqueue_at.setdefault(ref(request, self._discard_wait), now)
 
     def remove_request(self, request: Request) -> None:
         self._clear_pin()
@@ -333,7 +378,7 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         queue.remove_request(request)
         self._queue_index.pop(request.request_id, None)
         if queue is self._long_queue and self.long_max_wait_ms > 0:
-            self._long_enqueue_at.pop(request, None)
+            self._long_enqueue_at.pop(ref(request), None)
         self._reset_degradation_streak_if_short_queue_empty()
         self._debug_state("remove", request=request, queue=queue)
         self._maybe_log_stats()
@@ -346,6 +391,9 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         for request in requests:
             queue = self._queue_index.get(request.request_id)
             if queue is None:
+                continue
+            # A stale cancellation must not unindex a new long request with the same ID.
+            if isinstance(queue, _IndexedFCFSRequestQueue) and request not in queue:
                 continue
             queue_to_requests.setdefault(id(queue), []).append(request)
         for queue_id, matched_requests in queue_to_requests.items():

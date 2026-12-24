@@ -15,6 +15,7 @@
 # limitations under the License.
 """Unit tests for the ShortRequestFirst waiting queue."""
 
+from collections import deque
 from unittest.mock import Mock, patch
 
 import pytest
@@ -163,6 +164,8 @@ def test_long_wait_does_not_transfer_to_reused_id_or_survive_dispatch():
         q.remove_requests([cancelled])
         fresh = long_req()
         q.prepend_request(fresh)
+        q.remove_requests([cancelled])
+        assert fresh in q
         q.add_request(short_req())
         assert q.pop_request().request_id == "short"
         clock.advance(0.2)
@@ -184,6 +187,66 @@ def test_cancel_pinned_long_and_readd_starts_a_new_wait():
         assert q.peek_request() is old
         q.remove_requests([old])
         q.add_request(old)
+        assert q.pop_request().request_id == "short"
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "sjf"])
+def test_skipped_long_requests_age_in_restored_order(policy):
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = ShortRequestFirstRequestQueue(SchedulingPolicy.FCFS, THRESHOLD, 100, short_queue_policy=policy)
+        first, second = long_req("B0"), long_req("B1")
+        short = make_request("short", 8, num_tokens=8, arrival_time=1.0)
+        q.add_request(first)
+        q.add_request(second)
+        clock.advance(0.2)
+
+        # V1 collects blocked requests with appendleft before restoring the batch.
+        skipped: deque[Mock] = deque()
+        skipped.appendleft(q.pop_request())
+        skipped.appendleft(q.pop_request())
+        q.prepend_requests(skipped)
+        assert list(q) == [first, second]
+        q.add_request(short)
+        assert q.pop_request() is short
+
+        clock.advance(0.2)
+        q.add_request(short)
+        assert q.peek_request() is q.pop_request() is first
+        assert q.pop_request() is second
+        assert q.pop_request() is short
+
+
+def test_skipping_an_aged_batch_does_not_rescan_the_long_queue():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = make_queue(long_max_wait_ms=100)
+        batch = [long_req(str(i)) for i in range(64)]
+        q.prepend_requests(reversed(batch))
+        q.add_request(short_req())
+        clock.advance(0.2)
+
+        # Count visits during a single blocked step, independent of CPU speed.
+        visits = 0
+        lane_type = type(q._long_queue)
+        iterate = lane_type.__iter__
+
+        def count_visits(lane):
+            nonlocal visits
+            for request in iterate(lane):
+                if lane is q._long_queue:
+                    visits += 1
+                yield request
+
+        skipped: deque[Mock] = deque()
+        with patch.object(lane_type, "__iter__", count_visits):
+            for _ in batch:
+                request = q.peek_request()
+                assert q.pop_request() is request
+                skipped.appendleft(request)
+        assert visits <= len(batch)
+        assert list(reversed(skipped)) == batch
+        q.prepend_requests(skipped)
         assert q.pop_request().request_id == "short"
 
 
