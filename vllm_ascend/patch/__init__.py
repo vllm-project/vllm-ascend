@@ -1198,6 +1198,20 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+# ** File: platform/patch_glm54_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `transformers.AutoConfig`, `vllm.transformers_utils.config`,
+#      `vllm.transformers_utils.model_arch_config_convertor`,
+#      `vllm.model_executor.models.config`
+#    Why:
+#       The GLM Loop checkpoint config is not recognized upstream.
+#    How:
+#       Register config types, MLA architecture metadata and model validation.
+#    Related PR (if no, explain why):
+#       No upstream PR; registration accompanies this Ascend model adapter.
+#    Future Plan:
+#       Remove once equivalent config support is available in vLLM.
+#
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Targets:

@@ -87,6 +87,16 @@ RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
 
+def is_glm_loop_sfa(text_config: Any) -> bool:
+    return getattr(text_config, "model_type", None) in ("glm_loop_text", "glm_loop_mtp") or getattr(
+        text_config, "architectures", None
+    ) == ["Glm54DummyForCausalLM"]
+
+
+def sfa_uses_model_rope(text_config: Any) -> bool:
+    return is_glm_loop_sfa(text_config) and "mrope_section" in (getattr(text_config, "rope_parameters", None) or {})
+
+
 def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Recover a packed-page alias from adjacent data and scale components.
 
@@ -243,6 +253,22 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
     metadata_op = getattr(ops, "quant_flash_mla_metadata", None)
     if callable(attention_op) and callable(metadata_op):
         return attention_op, metadata_op
+    return None
+
+
+@lru_cache(maxsize=2)
+def get_cann_sfa_lse_op(packed: bool) -> Callable | None:
+    if not _has_flashmla_module():
+        return None
+    import_module("cann_ops_transformer")
+    name = "kv_quant_sparse_flash_attention" if packed else "sparse_flash_attention"
+    packet = getattr(torch.ops.cann_ops_transformer, name, None)
+    if packet is None:
+        return None
+    op = packet.default
+    arguments = {argument.name for argument in op._schema.arguments}
+    if len(op._schema.returns) == 3 and {"sinks", "return_softmax_lse"} <= arguments:
+        return op
     return None
 
 
@@ -436,6 +462,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # CPU tensor of sequence lengths for host-side operations.
     # E.g., tensor([128, 256, 64]) for 3 requests with different seq lengths.
     seq_lens_cpu: torch.Tensor = None
+    # Speculative batches may only have optimistic lengths on the host.
+    seq_lens_cpu_is_exact: bool = False
 
     # Host mirror of this cache group's block table, including padded rows.
 
@@ -533,6 +561,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
             seq_lens=self.seq_lens[:num_actual_reqs],
             seq_lens_cpu=_slice_reqs(self.seq_lens_cpu),
+            seq_lens_cpu_is_exact=self.seq_lens_cpu_is_exact,
             num_computed_tokens_cpu=_slice_reqs(self.num_computed_tokens_cpu),
             num_reqs=num_actual_reqs,
             num_actual_tokens=num_actual_tokens,

@@ -42,6 +42,7 @@ from vllm_ascend.quantization.methods import (
     AscendW8A8LinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
 )
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
 
 class TestAscendSFABackend(TestBase):
@@ -1122,8 +1123,43 @@ class TestAscendSFAImpl(TestBase):
             kv_sharing_target_layer_name=None,
             **kwargs,
         )
-
         self.impl = AscendSFAImpl(**self.impl_kwargs)
+
+    def test_glm_loop_quantized_layers_enable_prolog(self):
+        config = self.impl.vllm_config
+        config.model_config.hf_config = SimpleNamespace(model_type="glm_loop")
+        tp = MagicMock(spec=GroupCoordinator)
+        tp.world_size = 1
+        for model_type in ("glm_loop_text", "glm_loop_mtp"):
+            for block_fp8 in (False, True):
+                with self.subTest(model_type=model_type, block_fp8=block_fp8):
+                    config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+                    with (
+                        patch("vllm.distributed.parallel_state._TP", tp),
+                        patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),
+                        patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config),
+                        patch("vllm_ascend.attention.sfa_v1.enable_sp", return_value=False),
+                    ):
+                        impl = AscendSFAImpl(**self.impl_kwargs)
+                    mxfp8_method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+                    method = mxfp8_method
+                    if block_fp8:
+                        method = AscendFp8BlockLinearMethod.__new__(AscendFp8BlockLinearMethod)
+                        method.use_mxfp8 = True
+                        method.mxfp8_method = mxfp8_method
+                    impl.fused_qkv_a_proj.quant_method = SimpleNamespace(quant_method=method)
+                    impl.q_proj.quant_method = SimpleNamespace(quant_method=method)
+                    impl.q_proj._chunk_size = 0
+                    impl.W_UK_T = torch.empty(0)
+                    impl.has_indexer = True
+                    impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
+                    with patch.object(impl, "_process_weights_for_fused_prolog_v3") as prepare:
+                        self.assertEqual(impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.PROLOG_V3)
+                    self.assertIs(impl._quant_type, AscendW8A8MXFP8DynamicLinearMethod)
+                    if block_fp8:
+                        prepare.assert_called_once_with(keep_native=True)
+                    else:
+                        prepare.assert_called_once_with()
 
     def test_custom_qsfa_dispatch_for_a3_glm_int8(self):
         config = self.impl.vllm_config
@@ -1296,6 +1332,38 @@ class TestAscendSFAImpl(TestBase):
 
         mock_dispose.assert_called_once()
         mock_maybe_trans_nz.assert_called_once()
+
+    @patch("vllm_ascend.attention.sfa_v1.dispose_layer")
+    @patch("torch_npu.npu_format_cast", side_effect=lambda tensor, _: tensor)
+    def test_loop2_reuses_loop1_prolog_weights(self, mock_format_cast, mock_dispose):
+        self._setup_kv_b_proj()
+        self.impl.has_kv_reuse_cache = True
+        self.impl.is_pcp_decode_sharded = False
+        with (
+            patch.object(self.impl, "_resolve_preprocess_type", return_value=PreprocessType.PROLOG_V3),
+            patch.object(self.impl, "_prepare_kv_reuse_prolog") as prepare,
+        ):
+            self.impl.process_weights_after_loading(torch.bfloat16)
+        prepare.assert_not_called()
+        self.assertIs(self.impl.kv_reuse_prolog_weight_uk, self.impl.W_UK_T)
+
+        hidden = torch.zeros(2, 4)
+        cache = (torch.empty(1),)
+        slots = torch.arange(2)
+        metadata = SimpleNamespace(pcp_partitioned=False)
+        with (
+            patch.object(self.impl, "_sfa_preprocess_prolog_v3", return_value=(hidden, hidden, hidden, None)) as prolog,
+            patch.object(self.impl, "_project_native_qkv") as native,
+        ):
+            query, rope = self.impl.preprocess_kv_reuse(
+                hidden, hidden, hidden, target_cache=cache, slot_mapping=slots, attn_metadata=metadata
+            )
+        native.assert_not_called()
+        self.assertIs(query, hidden)
+        self.assertIs(rope, hidden)
+        self.assertIs(prolog.call_args.args[1], cache)
+        self.assertIs(prolog.call_args.kwargs["weight_uk"], self.impl.W_UK_T)
+        self.assertIs(prolog.call_args.kwargs["use_indexer"], False)
 
     @patch("vllm_ascend.attention.sfa_v1.maybe_trans_nz")
     @patch("vllm_ascend.attention.sfa_v1.dispose_layer")
@@ -1650,6 +1718,20 @@ class TestAscendSFAImpl(TestBase):
         path = self.impl._resolve_preprocess_type(torch.bfloat16)
         self.assertEqual(path, PreprocessType.NATIVE)
         self.assertIs(self.impl._quant_type, AscendW8A8LinearMethod)
+
+    def test_block_fp8_dense_projection_stays_native(self):
+        self._set_quant(AscendFp8BlockLinearMethod)
+        self.impl.fused_qkv_a_proj.quant_method.quant_method.use_mxfp8 = False
+        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
+
+    def test_block_fp8_with_dense_query_projection_stays_native(self):
+        self._set_quant(AscendFp8BlockLinearMethod)
+        method = self.impl.fused_qkv_a_proj.quant_method.quant_method
+        method.use_mxfp8 = True
+        method.mxfp8_method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        self.impl.q_proj.quant_method = SimpleNamespace(quant_method=None)
+        with patch.object(self.impl, "_try_enable_prolog_v3", AscendSFAImpl._try_enable_prolog_v3.__get__(self.impl)):
+            self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
 
     # ============ _get_prolog_v3_unsupported_reasons ============
 

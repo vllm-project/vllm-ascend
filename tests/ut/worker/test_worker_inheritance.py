@@ -487,7 +487,7 @@ def xlite_worker_module(monkeypatch):
     previous_module = sys.modules.get(name)
     previous_attribute = getattr(package, "xlite_worker", None)
     runner_module = ModuleType("vllm_ascend.xlite.xlite_model_runner")
-    runner_module.XliteModelRunnerV2 = Mock(__name__="XliteModelRunnerV2")  # type: ignore[attr-defined]
+    runner_module.XliteModelRunner = Mock(__name__="XliteModelRunner")  # type: ignore[attr-defined]
     with monkeypatch.context() as scoped:
         scoped.setitem(sys.modules, runner_module.__name__, runner_module)
         try:
@@ -528,8 +528,8 @@ def test_init_device_selects_runner_and_orders_registration(
         # Runner selection is the hook's job; the init_device skeleton stays inherited.
         assert "init_device" not in vars(xlite_worker.XliteWorker)
         assert "_make_model_runner" in vars(xlite_worker.XliteWorker)
-        factory = Mock(return_value=runner, __name__="XliteModelRunnerV2")
-        monkeypatch.setattr(xlite_worker, "XliteModelRunnerV2", factory)
+        factory = Mock(return_value=runner, __name__="XliteModelRunner")
+        monkeypatch.setattr(xlite_worker, "XliteModelRunner", factory)
     else:
         factory = Mock(return_value=runner, __name__="NPUModelRunner")
         runner_module = ModuleType("vllm_ascend.worker.v2.model_runner")

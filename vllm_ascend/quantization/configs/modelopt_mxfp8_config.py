@@ -35,6 +35,14 @@ class AscendModelOptMxFp8Config(ModelOptMxFp8Config):
     """Load ModelOpt-compatible MXFP8 checkpoints with Ascend methods."""
 
     @classmethod
+    def from_config(cls, config: dict) -> "AscendModelOptMxFp8Config":
+        if config.get("quant_method") == "mxfp8" and not config.get("ignored_layers"):
+            excluded = config.get("modules_to_not_convert")
+            if excluded:
+                config = {**config, "ignored_layers": [*excluded, "lm_head", "*.head"]}
+        return super().from_config(config)
+
+    @classmethod
     def get_min_capability(cls) -> int:
         raise NotImplementedError('Ascend hardware does not support "get_min_capability" feature.')
 
