@@ -294,8 +294,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     // moved and written back as a whole number of 32-byte blocks, so topk only has to be a multiple of 8.
     const bool coopEligible = arch22 && aivNum >= 2 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
-                              topk >= 512 && (topk % 8 == 0) &&
-                              hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
+                              resolver_coop_topk(topk) && resolver_coop_hot(hot) &&
                               *hostRows <= (1LL << 24) &&
                               hashSize >= 8192 && hashSize <= 32768 &&
                               source != nullptr && resident != nullptr &&

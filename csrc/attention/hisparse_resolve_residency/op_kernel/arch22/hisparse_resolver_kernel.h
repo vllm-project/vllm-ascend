@@ -2359,7 +2359,10 @@ public:
     // Used by both ProcessCooperative (Step 1B) and ProcessSingleGroupVec (Phase 1B).
     __aicore__ __attribute__((noinline)) void BuildColdHashTableVec()
     {
-        const bool use1024 = (topk % 1024 == 0) && (orderWords >= 9 * 1024) && (extraWords >= 8 * 1024 + 256);
+        // The cooperative path admits every top-k that is a multiple of 8 (>= 512), not only multiples of
+        // 1024, so use1024 is false and the 512-wide chunk must handle a partial last chunk.
+        const bool use1024 = resolver_coop_topk(topk) && (topk % 1024 == 0) && (orderWords >= 9 * 1024) &&
+            (extraWords >= 8 * 1024 + 256);
         const int32_t chunk = use1024 ? 1024 : 512;
         const int32_t maskHalf = chunk / 16;
         const int32_t maskWords = maskHalf / 2;
