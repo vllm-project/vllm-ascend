@@ -241,6 +241,8 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Support the Selected KV prefill operators provided by libselected_kv.so.
+    SELECTED_KV_PREFILL_OPS = auto()
 
 
 class WeightFormat(Enum):
@@ -526,6 +528,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+                HardwareCapability.SELECTED_KV_PREFILL_OPS,
             },
         ),
         AscendDeviceType._310P: HardwareProfile(

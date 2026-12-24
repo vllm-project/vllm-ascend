@@ -97,6 +97,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
+        HardwareCapability.SELECTED_KV_PREFILL_OPS,
     },
     AscendDeviceType._310P: frozenset(
         {

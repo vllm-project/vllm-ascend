@@ -438,11 +438,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             or (self.use_layerwise_transfer and getattr(self, "pp_size", 1) > 1)
         ):
             self.layerwise_key_layers = self.num_layers
+        builder_cls = getattr(self, "_layer_batch_builder_cls", None) or LayerBatchBuilder
         for group_id in range(self.num_kv_cache_groups):
             group_num_layers = self.group_num_layers.get(group_id, self.num_layers)
             group_page_size, layer_byte_offset = self._data_plane.group_object_layout(group_id)
             builders.append(
-                LayerBatchBuilder(
+                builder_cls(
                     self.token_database,
                     group_page_size,
                     group_num_layers,
@@ -552,7 +553,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.kv_send_thread.start()
             ready_event_sending.wait()
         ready_event = threading.Event()
-        self.kv_recv_thread = KVCacheStoreLayerRecvingThread(
+        recv_thread_cls = getattr(self, "_recv_thread_cls", None) or KVCacheStoreLayerRecvingThread
+        self.kv_recv_thread = recv_thread_cls(
             self.m_store,
             self.token_database,
             self.block_size,

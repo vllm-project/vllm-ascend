@@ -1,0 +1,5 @@
+pr: 23121
+entries:
+  - category: feature
+    text: Added opt-in TopK-selected KV loading during cached SFA prefill on Atlas A3, including pipeline-parallel GLM deployments. Set `selected_kv_config.enabled` to `true` on a synchronous layerwise MemCache `AscendStoreConnector` with `kv_role="kv_producer"` and a positive `layerwise_num_shared_buffers`. Each rank needs a cacheable SFA indexer and at least one SFA layer that reuses a local main KV buffer.
+    hardware: [A3]

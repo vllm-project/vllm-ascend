@@ -565,11 +565,12 @@ if _MOCK_VLLM_DEPS:
     # module; expose it off the stub so the real submodule can load lazily.
     _kv_utils_pkg.get_ascend_store_extra_config = MagicMock(return_value={})  # type: ignore[attr-defined]
 
-_kv_pool_pkg = _make_pkg(
-    "vllm_ascend.distributed.kv_transfer.kv_pool",
-    os.path.join(_kv_transfer_real_path, "kv_pool"),
-)
-sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool"] = _kv_pool_pkg
+if "vllm_ascend.distributed.kv_transfer.kv_pool" not in sys.modules:
+    _kv_pool_pkg = _make_pkg(
+        "vllm_ascend.distributed.kv_transfer.kv_pool",
+        os.path.join(_kv_transfer_real_path, "kv_pool"),
+    )
+    sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool"] = _kv_pool_pkg
 
 _ascend_store_real_path = os.path.join(
     os.path.dirname(__file__),
@@ -583,34 +584,39 @@ _ascend_store_real_path = os.path.join(
     "kv_pool",
     "ascend_store",
 )
-_ascend_store_pkg = _make_pkg(
-    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store",
-    os.path.abspath(_ascend_store_real_path),
-)
-sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"] = _ascend_store_pkg
+if "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store" not in sys.modules:
+    _ascend_store_pkg = _make_pkg(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store",
+        os.path.abspath(_ascend_store_real_path),
+    )
+    sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"] = _ascend_store_pkg
 
-_backend_pkg = _make_pkg(
-    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend",
-    os.path.join(os.path.abspath(_ascend_store_real_path), "backend"),
-)
-sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend"] = _backend_pkg
+if "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend" not in sys.modules:
+    _backend_pkg = _make_pkg(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend",
+        os.path.join(os.path.abspath(_ascend_store_real_path), "backend"),
+    )
+    sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend"] = _backend_pkg
 
-# Execute the real backend/__init__.py inside the stub package so that
-# backend_map always stays in sync with the source of truth. The stub
-# package shadows the real package for these tests; without this, any
-# ``from ...backend import backend_map`` in the real modules would fail
-# with ImportError under the stub. (Submodules such as
-# backend.memcache_backend resolve through the stub package's __path__ and
-# need no special casing.)
-# Scheduler tests mock create_scheduler_client on real backend classes;
-# worker tests patch pool_worker.importlib locally. Do NOT install fake
-# backend modules in sys.modules or globally wrap import_module here:
-# test_backend.py imports the real backend classes and also relies on
-# ``mock.patch`` (which itself calls importlib.import_module) resolving
-# those real modules.
-_backend_init_path = os.path.join(_backend_pkg.__path__[0], "__init__.py")  # type: ignore[attr-defined]
-with open(_backend_init_path, encoding="utf-8") as _backend_init_file:
-    exec(compile(_backend_init_file.read(), _backend_init_path, "exec"), vars(_backend_pkg))  # type: ignore[arg-type]
+    # Execute the real backend/__init__.py inside the stub package so that
+    # backend_map always stays in sync with the source of truth. The stub
+    # package shadows the real package for these tests; without this, any
+    # ``from ...backend import backend_map`` in the real modules would fail
+    # with ImportError under the stub. (Submodules such as
+    # backend.memcache_backend resolve through the stub package's __path__ and
+    # need no special casing.)
+    # Scheduler tests mock create_scheduler_client on real backend classes;
+    # worker tests patch pool_worker.importlib locally. Do NOT install fake
+    # backend modules in sys.modules or globally wrap import_module here:
+    # test_backend.py imports the real backend classes and also relies on
+    # ``mock.patch`` (which itself calls importlib.import_module) resolving
+    # those real modules.
+    _backend_init_path = os.path.join(_backend_pkg.__path__[0], "__init__.py")  # type: ignore[attr-defined]
+    with open(_backend_init_path, encoding="utf-8") as _backend_init_file:
+        exec(
+            compile(_backend_init_file.read(), _backend_init_path, "exec"),
+            vars(_backend_pkg),  # type: ignore[arg-type]
+        )
 
 if "vllm_ascend.utils" not in sys.modules or not hasattr(sys.modules["vllm_ascend.utils"], "AscendDeviceType"):
     _ascend_utils = MagicMock()

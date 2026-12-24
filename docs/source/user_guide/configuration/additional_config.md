@@ -79,6 +79,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `selected_kv_config` | dict \| float \| int | `{}` | Load TopK-selected main KV rows into shared SFA buffers during cached prefill. See <a href="#selected_kv_config">selected_kv_config</a>. |
 
 The details of each configuration option are as follows:
 
@@ -470,6 +471,64 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+<span id="selected_kv_config"></span>**selected_kv_config**
+
+Selected KV loading is off by default. Use
+`--additional-config '{"selected_kv_config":{"enabled":true}}'` to load
+TopK-selected main KV rows from MemCache host memory into HBM during
+cached prefill. This applies only to sparse flash attention (SFA) layers
+that reuse the same main KV buffers across layers.
+A number such as `"selected_kv_config": 0.02` is shorthand for
+`{"enabled": true, "max_query_ratio": 0.02}`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool \| None | `False` | Setting one or more thresholds enables selected loading. Combining a threshold with `"enabled": false` raises a configuration error. |
+| `max_query_ratio` | float \| int \| None | `0.01` when enabled | Select requests with `Q / (H + Q) <= max_query_ratio`. The allowed range is `[0, 1]`. |
+| `min_history_tokens` | int \| None | `65536` when enabled | Require `min_history_tokens < H <= 1048576`. The allowed range is `[0, 1048576]`. |
+
+Here `H` counts tokens already computed for a request and `Q` counts tokens
+scheduled in this step. Any eligible prefill chunk can use selected loading,
+including a final chunk of one token. Independent layers can supply TopK
+indices to layers that reuse buffers. Independent layers, indexer caches,
+shared or partially filled history blocks, decode and ineligible requests
+keep their native SDMA transfers.
+
+**Deployment requirements for selected KV loading**
+
+- Use an Atlas A3 build with the custom AscendC kernels, including `libselected_kv.so`. The worker loads this library when starting selected KV after KV cache registration, only when selected KV loading is enabled.
+- Leave `--worker-cls` at `auto` or specify `vllm_ascend.worker.worker.NPUWorker`. Enabling selected KV loading with a custom worker class raises a startup error. You can still use `--worker-extension-cls`.
+- Use synchronous GVA MemCache layerwise `AscendStoreConnector` (`backend="memcache"`, `use_layerwise=true`, `load_async=false`) with `kv_role="kv_producer"`. For `MultiConnector`, configure a single store child and set `kv_role="kv_producer"` on both the parent and child.
+- Set `layerwise_num_shared_buffers` to a positive integer in `kv_connector_extra_config`. On every rank, the final layout must include a cacheable SFA indexer and at least one eligible SFA layer that shares a rotating main KV slot with another local layer. The other layer can use native SDMA. Startup fails if all local layers are independent or each has its own main KV buffer.
+- Follow the [standalone MemCache setup for A3](../feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment). Omit `store_tp_size` from the store connector options. Even setting it to the local TP size selects the shared pool, which uses a different transfer layout.
+- With the `mp` executor, leave `use_scheduler_lookup` disabled so workers can validate the size of each leased object and manage its read lease.
+- Set `enforce_eager=True`, `PCP=DCP=1`, `enable_dbo=False` and `enable_fault_tolerance=False`.
+- Set `--kv-cache-dtype` to `auto`, `bfloat16`, `bf16`, `float16`, `fp16` or `int8` (case-sensitive; FP8 caches are unsupported on Atlas A3).
+- Leave `--num-gpu-blocks-override` unset. Selected KV reserves whole KV cache blocks for its workspace, reducing the number available for requests.
+- Set the scheduler limits so that `0 < max_num_batched_tokens <= 65536`, `max_num_seqs > 0` and `min(max_num_seqs, max_num_batched_tokens) <= 256`.
+- Disable speculative decoding, KVPP, HiSparse, `sparse_kv_offload_config`, `enable_kv_nz`, `xlite_graph_config` and `enable_sleep_mode`.
+- Selected KV loading applies to SFA models with layerwise main-KV buffer reuse (currently GLM SFA `glm_moe_dsa` and eligible non-KPool-only `glm5_next` layouts). DeepSeek V4 (`deepseek_v4`) and DeepSeek V4.1 (`deepseek_v41` / `deepseek_v41_text`) compressed DSA, as well as Kimi K3.1 (`kimi_k31`) paired caches, are unsupported and raise a configuration error at startup.
+- Leave selected KV loading disabled for GLM-5.3 (`glm5_next`) deployments that use only KPool indexer history. This layout is unsupported and raises a configuration error before workspace reservation.
+
+All reads, including layer prefetches, must finish within the 300-second
+layerwise read lease. The worker starts the timer when it first requests a
+lease for the step. It checks the deadline before publishing the plan and
+before each direct read. The receiver checks again after any waits, immediately
+before submitting each SDMA load. An expired lease aborts the load. The worker
+does not renew leases for work already queued on the device.
+
+**Pipeline parallelism (PP)**
+
+For GLM SFA, set `--pipeline-parallel-size` to the number of stages and keep
+KVPP disabled. Choose a layer split that meets the local layout requirements
+above and leaves every cacheable KV group nonempty on each rank. A stage can
+start with layers that reuse TopK indices from the preceding stage. They use
+the model's native PP transport until a local indexer computes new indices.
+
+Use separate MemCache pools for deployments with different PP sizes or layer
+splits. For PP greater than one, layerwise block keys include the PP rank
+but omit the number of stages and the layers assigned to each rank.
 
 ### Example
 
