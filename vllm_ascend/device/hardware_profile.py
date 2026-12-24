@@ -166,6 +166,8 @@ class HardwareCapability(Enum):
     KDA_INT8_QUANT_OVERLAP = auto()
     # ACLNN package includes the Kimi decode concat, gated RMSNorm and post-SFA gate.
     KIMI_DECODE_FUSED_OPS = auto()
+    # FLA Ascend950 (A5) fused MegaRecurrentKda decode/DCP kernel (H=7168, N in {6,12,96}, D=128, W=4, 1<=T<=384).
+    FLA_MEGA_RECURRENT_KDA = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
     # GLM KDA RMSNorm emits PCP rank-packed rows, consumed directly by o_proj
@@ -594,6 +596,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.ENGRAM_MXFP8,
                     HardwareCapability.DEEPGEMM_MEGA_MHC,
                     HardwareCapability.KIMI_DECODE_FUSED_OPS,
+                    HardwareCapability.FLA_MEGA_RECURRENT_KDA,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
