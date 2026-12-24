@@ -79,6 +79,23 @@ strategy_hardware:
   pd_cluster:
     ascend_910c: supported
 presets:
+  ascend_a3_w8a8_single:
+    label: A3 W8A8 short context (TP4 x DP4 + EP)
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w8a8]
+    default: true
+    tp: 4
+    dp: 4
+    pp: 1
+    select: {frontend: python}
+    source:
+      href: https://github.com/vllm-project/vllm-ascend/pull/22801
+      key: a3-w8a8-single
+    args:
+      - --enable-expert-parallel
+      - --host
+      - 127.0.0.1
   ascend_pd:
     label: "Ascend PD 1P1D (DP2 x TP8 + EP)"
     hardware: ascend_910c
@@ -154,7 +171,7 @@ guide_sections:
 
     MiniMax-M2.7 is a sparse MoE language model for coding, reasoning and tool calling. These A3 examples use W8A8-QuaRot weights and an EAGLE3 draft model. The Guide covers short and long context on one node and Prefill/Decode separation across two nodes (1P1D), all tested on vLLM Ascend v0.30.0.
 
-    Select the [A3 W8A8 / Python configuration](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_dep&frontend=python&features=tool_calling%2Creasoning). Its Docker and Serve cards cover single-node **short context** (TP4 × DP4 + EP, 40,690 tokens). The Docker command mounts the host's ModelScope cache. To stage the verified checkpoints in that mount, run this export, then run the **Prepare local checkpoints** block below in the same Linux host shell.
+    The [default A3 preset](?hardware=ascend_910c) serves directly on port 8000. For a separate router, select the [A3 W8A8 / Python DEP configuration](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_dep&frontend=python&features=tool_calling%2Creasoning). Its Docker and Serve cards cover single-node **short context** (TP4 × DP4 + EP, 40,690 tokens). The Docker command mounts the host's ModelScope cache. To stage the verified checkpoints in that mount, run this export, then run the **Prepare local checkpoints** block below in the same Linux host shell.
 
     ```bash
     export WEIGHTS_ROOT="$HOME/.cache/modelscope/models"
@@ -162,7 +179,7 @@ guide_sections:
 
     The preparation block downloads the two ModelScope checkpoints and checks the SHA-256 of 76 files. Docker starts from the models directory so EAGLE3 can find `optional/quarot.safetensors` using a relative path. For an existing container with that cache mount, run `cd /root/.cache/modelscope/models` inside the container before running the Serve Copy. The Serve Copy exports the cache path after this directory change.
 
-    Start the generated worker on port 8100, then start the generated vLLM Router on port 8000. Use the generated request to verify routing. If it reaches its 32-token limit before returning final text, increase `max_tokens` to 512 for the same request.
+    For DEP only, start the generated worker on port 8100, then start the generated vLLM Router on port 8000. Use the generated request to verify routing. If it reaches its 32-token limit before returning final text, increase `max_tokens` to 512 for the same request.
 
     For the fixed [short context](#single-node-a3-short-context), [long context](#single-node-a3-long-context), and [two-node Prefill/Decode](#two-node-a3-release-review) Guide commands, switch to a new host shell with the default `/models` root, or set `WEIGHTS_ROOT` to the alternate host root passed to the Guide container. The fixed short-context Guide serves directly on port 8000. The release image is `v0.30.0-a3-openeuler` (tested OCI digest `sha256:0b8bf5b484d49c667ceab717347eb3a8695388429aebd9084b79fa0f57a545c0`).
 

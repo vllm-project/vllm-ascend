@@ -4,14 +4,18 @@ meta:
   date_updated: '2026-11-27'
   supported_variants:
     ascend_950dt: [w4a8_ascend]
+    ascend_910c: [w4a8_ascend, ascend_w4a8]
+  default_variant:
+    ascend_910c: w4a8_ascend
   hardware:
     ascend_950dt: supported
     ascend_910c: verified
 hardware_notes:
   ascend_910c:
     title: W4A8 checkpoint required
-    body: Select W4A8 (Ascend). Only the Eco-Tech/Kimi-K2.6-w4a8 checkpoint is covered by this Ascend recipe. Other inherited variants may remain visible in the current renderer and are not validated for
-      Ascend.
+    body: >-
+      The default A3 preset uses Eco-Tech/Kimi-K2.6-w4a8 with TP4 x DP4 and EP.
+      Select W4A8 (ASCEND) for the separate DFlash configuration and its PD presets.
   ascend_950dt:
     title: W4A8 checkpoint required
     body: Use the Eco-Tech/Kimi-K2.6-w4a8 checkpoint on 950DT.
@@ -155,34 +159,6 @@ variants:
               python -c ''import torch, vllm, vllm_ascend; assert torch.npu.is_available(); print("vLLM Ascend environment: OK")''
 
               '
-  default:
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-  fp8:
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-  nvfp4:
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-  redhat_nvfp4:
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
-        docker_serve_command: vllm serve
-        install:
-          pip: false
   ascend_w4a8:
     hub: modelscope
     model_id: Eco-Tech/Kimi-K2.6-W4A8
@@ -258,9 +234,9 @@ strategy_hardware:
   single_node_dep:
     ascend_910c: unsupported
 guide_sections:
-  ascend: "### Huawei Ascend 910C\n\nThe [official 910C example](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2.6.html#51-single-node-online-deployment)\nuses one Atlas 800 A3 node\
-    \ (16 x 64 GB NPUs) with TP=4, DP=4 and EP.\nSelect **W4A8 (Ascend)** in the builder. Other inherited variants are not\nvalidated for Ascend. Download the W4A8 checkpoint and use its local path if needed.\n\
-    \n- **Ports:** the standalone command below serves on 8000; the DEP builder uses\n  service port 8100 behind a router on 8000.\n- **Spec Decoding:** off by default. On 910C, enabling it selects DFlash;\n\
+  ascend: "### Huawei Ascend 910C\n\nThe [official 910C example](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Kimi-K2.6.md#L157-L179)\nuses one Atlas 800 A3 node\
+    \ (16 x 64 GB NPUs) with TP=4, DP=4 and EP.\nThe [default A3 preset](?hardware=ascend_910c) serves W4A8 directly on port 8000.\n\
+    \nFor local media, mount the host directory at `/data/media` and add `--allowed-local-media-path /data/media` as in the example below.\n\n- **Spec Decoding:** off by default. On 910C, enabling it selects DFlash;\n\
     \  confirm draft compatibility first. On 950DT, the contributor tested Eagle3\n  with one speculative token. Replace the draft placeholder\n  `/path/to/kimi-k2.6-w4a8` with the actual Eagle3 draft directory.\n\
     \  The 950DT result does not validate 910C draft compatibility.\n- **Tuning:** CPU/sysctl tuning and profiling are Guide-only; host tuning\n  requires appropriate permissions. Generated commands were\
     \ not rerun on NPUs\n  for this update.\n\nWhen using the shared Client Usage example, set `model` to\n`Eco-Tech/Kimi-K2.6-w4a8` to match this recipe's served model name.\n\n#### Launch command\n\n\
@@ -282,46 +258,9 @@ guide_sections:
 
     - [Eco-Tech Kimi-K2.6-W4A8 on ModelScope](https://www.modelscope.cn/models/Eco-Tech/Kimi-K2.6-w4a8)
 
-    - [vLLM-Ascend Kimi-K2.6 tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2.6.html)
+    - [vLLM-Ascend Kimi-K2.6 tutorial](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Kimi-K2.6.md)
 
     '
-strategy_overrides:
-  single_node_dep:
-    hardware_overrides:
-      ascend_910c:
-        extra_args:
-        - --tensor-parallel-size
-        - '4'
-        - --data-parallel-size
-        - '4'
-        - --allowed-local-media-path
-        - /data/media
-        - --served-model-name
-        - Eco-Tech/Kimi-K2.6-w4a8
-        - --no-enable-prefix-caching
-        - --max-num-seqs
-        - '4'
-        - --max-model-len
-        - '15000'
-        - --max-num-batched-tokens
-        - '16384'
-        - --gpu-memory-utilization
-        - '0.87'
-        - --seed
-        - '42'
-        - --compilation-config
-        - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-        - --mm-processor-cache-gb
-        - '0'
-        - --additional-config
-        - '{"scheduler_config":{"enable_balance_scheduling":false},"enable_mlapo":true}'
-        extra_env:
-          HCCL_OP_EXPANSION_MODE: AIV
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-          OMP_PROC_BIND: 'false'
-          OMP_NUM_THREADS: '1'
-          TASK_QUEUE_ENABLE: '1'
-          HCCL_BUFFSIZE: '600'
 features:
   spec_decoding:
     hardware_overrides:
@@ -334,6 +273,47 @@ features:
         - --speculative-config
         - '{"method":"dflash","model":"z-lab/Kimi-K2.5-DFlash","num_speculative_tokens":15}'
 presets:
+  ascend_a3_w4a8_single:
+    label: A3 W4A8 (TP4 x DP4 + EP)
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [w4a8_ascend]
+    default: true
+    tp: 4
+    dp: 4
+    pp: 1
+    select: {frontend: python}
+    source:
+      href: https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Kimi-K2.6.md#L157-L179
+      key: a3-w4a8-single
+    args:
+    - --enable-expert-parallel
+    - --served-model-name
+    - Eco-Tech/Kimi-K2.6-w4a8
+    - --no-enable-prefix-caching
+    - --max-num-seqs
+    - '4'
+    - --max-model-len
+    - '15000'
+    - --max-num-batched-tokens
+    - '16384'
+    - --gpu-memory-utilization
+    - '0.87'
+    - --seed
+    - '42'
+    - --compilation-config
+    - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    - --mm-processor-cache-gb
+    - '0'
+    - --additional-config
+    - '{"scheduler_config":{"enable_balance_scheduling":false},"enable_mlapo":true}'
+    env:
+      HCCL_OP_EXPANSION_MODE: AIV
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '1'
+      TASK_QUEUE_ENABLE: '1'
+      HCCL_BUFFSIZE: '600'
   ascend_pd:
     label: A3 W4A8 PD (native DP)
     hardware: ascend_910c
@@ -776,25 +756,11 @@ strategy_min_gpus:
   ascend_910c:
     pd_cluster: 64
 notes:
-- title: 'Ascend 910C: use the W4A8 (ASCEND) variant'
-  when:
-    hardware:
-    - ascend_910c
-  body: 'The `default` / `fp8` / `nvfp4` / `redhat_nvfp4` checkpoints above are
-
-    pinned to an Ascend image so the commands are runnable, but these
-
-    checkpoints are not validated on Ascend 910C. The first-party verified
-
-    deployment on one Atlas 800 A3 is the **W4A8 (ASCEND)** variant
-
-    (TP4×DP4 + DFlash).
-
-    '
 - title: Prefill/decode separation on Ascend 910C
   when:
     hardware:
     - ascend_910c
+    variants: [ascend_w4a8]
   body: 'PD separation is offered as the opt-in **W4A8 PD (2P1D)** preset:
 
     four Atlas 800 A3 nodes (2 prefill + 1 decode instance spanning 2
