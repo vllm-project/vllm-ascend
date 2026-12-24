@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
 
+import vllm_ascend.ops.triton.quantize_indexer_query as qli
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.quantize_indexer_query import quantize_indexer_query
@@ -64,10 +67,14 @@ def test_quantize_indexer_query(heads, tokens, dtype):
 
 @torch.inference_mode()
 def test_quantize_indexer_query_uneven_grid(monkeypatch):
-    # Five tiles across four programs: 2, 2, 1, 0. Only one row in the last tile is valid.
-    monkeypatch.setattr("vllm_ascend.ops.triton.quantize_indexer_query.get_vectorcore_num", lambda: 4)
+    # Five tiles need only three programs. The last tile has one valid row.
+    monkeypatch.setattr(qli, "get_vectorcore_num", lambda: 4)
     query = torch.randn(65, 1, 128, dtype=torch.bfloat16, device="npu")
-    assert_quantized_equal(query, reference(query))
+    with patch.object(qli, "_QUANTIZE_INDEXER_QUERY_KERNEL", wraps=qli._QUANTIZE_INDEXER_QUERY_KERNEL) as launch:
+        assert_quantized_equal(query, reference(query))
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["grid_size"] == 3
+    assert launch.call_args.kwargs["blocks_per_core"] == 2
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

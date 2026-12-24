@@ -30,11 +30,9 @@ def _quantize_indexer_query_kernel(
     MIN_SCALE: tl.constexpr,
 ):
     first_block = tl.program_id(0) * blocks_per_core
-    # Skip whole tiles beyond the query. The row masks still guard the last partial tile.
-    last_block = tl.minimum(first_block + blocks_per_core, tl.cdiv(num_rows, BLOCK_ROWS))
     columns = tl.arange(0, HEAD_DIM)
-    for block in range(first_block, last_block):
-        rows = block * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    for block in range(blocks_per_core):
+        rows = (first_block + block) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
         offsets = rows[:, None] * HEAD_DIM + columns[None, :]
         query = tl.load(query_ptr + offsets, rows[:, None] < num_rows, other=0).to(tl.float32)
         abs_max = tl.max(tl.abs(query), axis=1)
@@ -123,12 +121,15 @@ def quantize_indexer_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     block_rows = 16
     num_blocks = triton.cdiv(num_rows, block_rows)
     grid = min(num_blocks, get_vectorcore_num())
+    blocks_per_core = triton.cdiv(num_blocks, grid)
+    # Drop trailing programs whose first block is outside the query.
+    grid = triton.cdiv(num_blocks, blocks_per_core)
     _QUANTIZE_INDEXER_QUERY_KERNEL(
         query=query,
         quantized=quantized,
         scale=scale,
         num_rows=num_rows,
-        blocks_per_core=triton.cdiv(num_blocks, grid),
+        blocks_per_core=blocks_per_core,
         grid_size=grid,
     )
     return quantized, scale
