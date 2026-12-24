@@ -17,19 +17,8 @@
 
 name: Cache csrc Build Artifacts
 
+# Keep full cache builds manual on shared runners. E2E builds missing targets on demand.
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - 'csrc/**'
-      - 'setup.py'
-      - 'pyproject.toml'
-      - 'CMakeLists.txt'
-      - 'cmake/**'
-      - 'packages.txt'
-      - '.github/workflows/_build_csrc_cache.yaml'
-      - '.github/workflows/configs/csrc_cache_targets.json'
-      - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
   workflow_dispatch:
 
 defaults:
