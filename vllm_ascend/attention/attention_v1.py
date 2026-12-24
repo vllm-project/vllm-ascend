@@ -24,6 +24,7 @@ import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
@@ -588,6 +589,10 @@ class PAParamProvider:
 
 
 class AscendAttentionBackendImpl(AttentionImpl):
+    # Implementations that bypass this initializer must stay on the FIA path.
+    _cann_fa_prefill = False
+    _cann_fa_decode = False
+
     def __init__(
         self,
         num_heads: int,
@@ -668,9 +673,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
             cann_fa_config = get_ascend_config().cann_flash_attn_config
         except RuntimeError:
             cann_fa_config = None
-        self._cann_fa_enabled = bool(cann_fa_config is not None and cann_fa_config.enabled)
-        self._cann_fa_prefill = bool(self._cann_fa_enabled and cann_fa_config.enable_prefill)
-        self._cann_fa_decode = bool(self._cann_fa_enabled and cann_fa_config.enable_decode)
+        if cann_fa_config is not None and cann_fa_config.enabled:
+            self._cann_fa_prefill = cann_fa_config.enable_prefill
+            self._cann_fa_decode = cann_fa_config.enable_decode
         self._cann_fa_ops: tuple[Any, Any] | None = None
         self._cann_fa_graph_cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 
@@ -999,12 +1004,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     def _get_cann_fa_ops(self):
         if self._cann_fa_ops is None:
-            import cann_ops_transformer  # noqa: F401
+            try:
+                import cann_ops_transformer  # noqa: F401
 
-            self._cann_fa_ops = (
-                torch.ops.cann_ops_transformer.flash_attn,
-                torch.ops.cann_ops_transformer.flash_attn_metadata,
-            )
+                self._cann_fa_ops = (
+                    torch.ops.cann_ops_transformer.flash_attn,
+                    torch.ops.cann_ops_transformer.flash_attn_metadata,
+                )
+            except (ImportError, OSError, AttributeError) as exc:
+                # Only fall back on operator discovery failures. Kernel errors must propagate.
+                logger.warning_once("CANN FlashAttn operators unavailable, falling back to FIA: %s", exc)
+                self._cann_fa_prefill = self._cann_fa_decode = False
         return self._cann_fa_ops
 
     @staticmethod
@@ -1030,7 +1040,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
         output: torch.Tensor,
         kv_cache=None,
     ):
-        fa, fa_meta = self._get_cann_fa_ops()
+        ops = self._get_cann_fa_ops()
+        if ops is None:
+            return None
+        fa, fa_meta = ops
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
         q = query[:num_tokens]
         if not q.is_contiguous():
@@ -1044,6 +1057,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         batch_size = len(q_lens)
         is_no_cache = attn_metadata.attn_state == AscendAttentionState.PrefillNoCache
         if is_no_cache:
+            if key is None or value is None:
+                # A KV-sharing layer must read the target layer's cache via FIA.
+                return None
             k = key[:num_tokens]
             v = value[:num_tokens]
             if not k.is_contiguous():
@@ -1129,7 +1145,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
         output: torch.Tensor,
         kv_cache=None,
     ):
-        fa, fa_meta = self._get_cann_fa_ops()
+        ops = self._get_cann_fa_ops()
+        if ops is None:
+            return None
+        fa, fa_meta = ops
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
         q = query[:num_tokens]
         if not q.is_contiguous():
