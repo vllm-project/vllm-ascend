@@ -1,0 +1,7 @@
+pr: 28145
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a loss of precision in Qwen3.5 attention with BF16 query and key
+      normalization weights and multimodal rotary embeddings. Attention scores
+      and generated tokens may change for affected checkpoints.
