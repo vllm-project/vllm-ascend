@@ -1506,93 +1506,83 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
     @staticmethod
     def _combined_risk(left: np.ndarray, right: np.ndarray) -> np.ndarray:
-        """Score all pairs of rows without a [slots, slots, bins] array."""
-        left_dev, right_dev = left[:, 1:], right[:, 1:]
-        left_sq = np.einsum("ij,ij->i", left_dev, left_dev)
+        """Pair each row of left (optionally batched) with the same set of right rows."""
+        left_dev, right_dev = left[..., 1:], right[:, 1:]
+        left_sq = np.einsum("...i,...i->...", left_dev, left_dev)
         right_sq = np.einsum("ij,ij->i", right_dev, right_dev)
-        squares = left_sq[:, None] + right_sq
+        squares = left_sq[..., None] + right_sq
         variance = squares + 2 * (left_dev @ right_dev.T)
 
         # Opposite deviations can cancel in the dot product expansion.
         # Recompute only pairs within the roundoff margin of zero.
-        margin = 8 * left_dev.shape[1] * np.finfo(float).eps * squares
-        rows, cols = np.nonzero((squares > 0) & (variance <= margin))
-        if rows.size:
-            residual = left_dev[rows] + right_dev[cols]
-            variance[rows, cols] = np.einsum("ij,ij->i", residual, residual)
-        return left[:, 0, None] + right[:, 0] + np.sqrt(variance)
+        margin = 8 * left_dev.shape[-1] * np.finfo(float).eps * squares
+        indices = np.nonzero((squares > 0) & (variance <= margin))
+        if indices[-1].size:
+            residual = left_dev[indices[:-1]] + right_dev[indices[-1]]
+            variance[indices] = np.einsum("ij,ij->i", residual, residual)
+        return left[..., 0, None] + right[:, 0] + np.sqrt(variance)
 
     @classmethod
     def _replica_move(
         cls,
         source: _PairSide,
         destination: _PairSide,
-        target: np.ndarray,
+        retire_slots: np.ndarray,
         owners: np.ndarray,
         copies: np.ndarray,
         loads: np.ndarray,
         risks: np.ndarray,
-    ) -> tuple[float, int, int, int] | None:
-        """Compare a direct copy and a return transfer over all affected ranks.
-
-        Return gain, send slot (-1 for a direct copy), return slot and retired
-        slot, or None when the source has no spare copy.
-        """
+    ) -> _Exchange:
+        """Score direct copies and return transfers for a batch of retirement choices."""
         src, dst = source.rank, destination.rank
-        experts = source.experts
-        eligible = (target[src] == experts) & (copies[experts] > 1)
-        if not eligible.any():
-            return None
-        copy_risks = np.where(eligible, cls._rank_risk(source.traces), np.inf)
-        retire = int(np.argmin(copy_risks))
-        cold = experts[retire]
-        retired = source.traces[retire]
-        # Spread the retired copy's load across its remaining holders.
-        extra = retired / (copies[cold] - 1)
-        adjusted = loads + owners[:, cold, None] * extra
-        adjusted[src] = loads[src] - retired
-        pair_peak = max(risks[src], risks[dst])
+        retired_ids = source.experts[retire_slots]
+        retired = source.traces[retire_slots]
+        # Each batch row retires just one copy and redistributes its load independently.
+        extra = retired / (copies[retired_ids, None] - 1)
+        retired_holders = owners[:, retired_ids].T
+        adjusted = loads + retired_holders[..., None] * extra[:, None, :]
+        adjusted[:, src] = loads[src] - retired
+        src_load = adjusted[:, src, None, :]
+        dst_load = adjusted[:, dst, None, :]
 
-        def split(side: _PairSide) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            """Return per-holder load drops and the other ranks' peak risks."""
-            ids, traces = side.experts, side.traces
-            drop = traces / (copies[ids, None] + 1)
-            before = np.full(len(ids), pair_peak)
-            after = np.zeros(len(ids))
-            # Score the pair separately. Zero-load copies affect no holders.
-            holders = owners[:, ids]
-            retired_holders = owners[:, cold, None] & (retired[0] > 0)
-            affected = retired_holders | (holders & (traces[:, 0] > 0))
-            affected[[src, dst]] = False
-            ranks, slots = np.nonzero(affected)
-            if ranks.size:
-                reduction = holders[ranks, slots, None] * drop[slots]
-                other = adjusted[ranks] - reduction
-                np.maximum.at(before, slots, risks[ranks])
-                np.maximum.at(after, slots, cls._rank_risk(other))
-            return drop, before, after
+        # Score other holders once for both kinds of transfer. The first half of
+        # the columns splits a destination expert, the second splits a source expert.
+        width = len(destination.experts)
+        ids = np.concatenate((destination.experts, source.experts))
+        traces = np.concatenate((destination.traces, source.traces))
+        drop = traces / (copies[ids, None] + 1)
+        before = np.full((len(retire_slots), len(ids)), max(risks[src], risks[dst]))
+        after = np.zeros_like(before)
+        holders = owners[:, ids]
+        absorbing = retired_holders & (retired[:, 0, None] > 0)
+        affected = absorbing[:, :, None] | (holders & (traces[:, 0] > 0))
+        affected[:, [src, dst]] = False
+        batch, ranks, slots = np.nonzero(affected)
+        if ranks.size:
+            reduction = holders[ranks, slots, None] * drop[slots]
+            other = adjusted[batch, ranks] - reduction
+            np.maximum.at(before, (batch, slots), risks[ranks])
+            np.maximum.at(after, (batch, slots), cls._rank_risk(other))
 
         # Copy the peer's expert directly into the vacant slot.
-        drop, before, after = split(destination)
-        src_risk = cls._rank_risk(adjusted[src] + destination.traces - drop)
-        dst_risk = cls._rank_risk(adjusted[dst] - drop)
-        gain = before - np.maximum(after, np.maximum(src_risk, dst_risk))
-        direct = np.where(destination.transferable, gain, -np.inf)
-        slot = int(np.argmax(direct))
+        src_risk = cls._rank_risk(src_load + destination.traces - drop[:width])
+        dst_risk = cls._rank_risk(dst_load - drop[:width])
+        direct = before[:, :width] - np.maximum(after[:, :width], np.maximum(src_risk, dst_risk))
 
         # Or move that expert and send a different copy back to the peer.
-        drop, before, after = split(source)
-        src_risk = cls._combined_risk(adjusted[src] - drop, destination.traces)
-        dst_risk = cls._combined_risk(adjusted[dst] + source.traces - drop, -destination.traces)
+        src_risk = cls._combined_risk(src_load - drop[width:], destination.traces)
+        dst_risk = cls._combined_risk(dst_load + source.traces - drop[width:], -destination.traces)
         pair_risk = np.maximum(src_risk, dst_risk)
-        scores = before[:, None] - np.maximum(after[:, None], pair_risk)
-        scores[~source.transferable, :] = -np.inf
-        scores[:, ~destination.transferable] = -np.inf
-        scores[retire, :] = -np.inf
-        send, receive = np.unravel_index(np.argmax(scores), scores.shape)
-        if direct[slot] >= scores[send, receive]:
-            return float(direct[slot]), -1, slot, retire
-        return float(scores[send, receive]), int(send), int(receive), retire
+        scores = before[:, width:, None] - np.maximum(after[:, width:, None], pair_risk)
+        scores[:, ~source.transferable] = -np.inf
+        scores[np.arange(len(retire_slots)), retire_slots] = -np.inf
+
+        # On ties, prefer the earlier retirement, then a direct copy (send_slot = -1).
+        gains = np.concatenate((direct[:, None, :], scores), axis=1)
+        gains[:, :, ~destination.transferable] = -np.inf
+        batch, send, receive = np.unravel_index(gains.argmax(), gains.shape)
+        gain = float(gains[batch, send, receive])
+        return _Exchange(gain, src, dst, int(send) - 1, int(receive), int(retire_slots[batch]))
 
     @classmethod
     def _swap_gains(cls, x: np.ndarray, y: np.ndarray, left: np.ndarray, right: np.ndarray, peak: float) -> np.ndarray:
@@ -1633,12 +1623,20 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if owners is None:
             return best
         for src, dst in ((left, right), (right, left)):
-            option = cls._replica_move(src, dst, target, owners, copies, loads, risks)
-            if option is None:
+            if not dst.transferable.any():
                 continue
-            gain, send, receive, retire = option
-            if gain > best.gain:
-                best = _Exchange(gain, src.rank, dst.rank, send, receive, retire)
+            slots = np.flatnonzero((target[src.rank] == src.experts) & (copies[src.experts] > 1))
+            # Other holders absorb the retired load. Use copy risk only to break ties.
+            if slots.size > 1:
+                copy_risks = cls._rank_risk(src.traces[slots])
+                slots = slots[np.argsort(copy_risks, kind="stable")]
+            # Bound temporary storage for the [retirements, sends, receives] scores.
+            batch_size = 8
+            for start in range(0, len(slots), batch_size):
+                batch = slots[start : start + batch_size]
+                option = cls._replica_move(src, dst, batch, owners, copies, loads, risks)
+                if option.gain > best.gain:
+                    best = option
         return best
 
     @classmethod
@@ -1660,6 +1658,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
         target = plan.rank_expert_ids
         unit = traces / copies[:, None]
         loads = unit[target].sum(axis=1)
+        if redirect and np.all(loads == loads[0]):
+            return False, False
         risks = cls._rank_risk(loads)
         distances = cls._pair_distances(loads)
         np.fill_diagonal(distances, -np.inf)
@@ -1684,7 +1684,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
             if budget is not None:
                 distances[~budget.eligible_pairs(redirect)] = -np.inf
             left, right = divmod(int(distances.argmax()), len(loads))
-            if distances[left, right] <= 1e-14:
+            # Even an equal-load pair can reduce the peak on a third holder.
+            distance = distances[left, right]
+            if distance == -np.inf or (not redirect and distance <= 1e-14):
                 break
             peak = float(max(risks[left], risks[right]))
             move = cls._best_exchange(

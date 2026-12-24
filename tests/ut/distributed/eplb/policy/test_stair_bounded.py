@@ -236,6 +236,60 @@ class TestStairBoundedPlanning(unittest.TestCase):
         plan, _ = self._plan(current, [7, 11, 6, 3, 11, 6])
         self.assertAlmostEqual(self._ratios(plan)[0, 2], 23 / 22)
 
+    def test_retire_alternative_replica_when_coldest_overloads_holder(self):
+        current = np.array([[0, 1], [2, 3], [0, 4], [1, 5]])
+        # Retiring 0 would push rank 2 from 9.5 to 10.5, above the old peak of 10.
+        # Retiring 1 instead lets rank 0 split expert 2 without overloading rank 3.
+        plan, _ = self._plan(current, [2, 4, 10, 0, 8.5, 5.5], nodes=np.array([0, 0, 1, 1]))
+        np.testing.assert_array_equal(plan.rank_expert_ids[0], [[0, 2], [2, 3], [0, 4], [1, 5]])
+        np.testing.assert_allclose(self._ratios(plan)[0, 2:], 9.5 / 7.5)
+
+    def test_choose_best_retirement_even_when_coldest_has_gain(self):
+        current = np.array([[0, 1], [2, 3], [0, 4], [1, 5]])
+        # Retiring 0 lowers the affected peak from 10 to 9. Retiring 1 lowers
+        # it to 8 and lets the second pair bring the final peak down to 7.
+        plan, _ = self._plan(current, [2, 8, 10, 0, 3, 0], nodes=np.array([0, 0, 1, 1]))
+        np.testing.assert_array_equal(plan.rank_expert_ids[0], [[0, 2], [2, 3], [1, 4], [1, 5]])
+        np.testing.assert_allclose(self._ratios(plan)[0, 2:], 7 / 5.75)
+
+    def test_retirement_batches_keep_the_best_gain_and_first_tied_slot(self):
+        # Rank 0 can retire any of ten replicas to take half of expert 10's load.
+        # Slots 8 and 9 can win in a later batch. A tie across batches keeps slot 0.
+        current = np.array([np.arange(10), np.arange(10, 20), np.arange(10)])
+        for replicas, slot in (([2] * 8 + [4, 4], 8), ([2] * 10, 0)):
+            with self.subTest(replicas=replicas):
+                loads = replicas + [100] + [0] * 9
+                plan, _ = self._plan(current, loads, nodes=np.array([0, 0, 1]))
+                expected = current.copy()
+                expected[0, slot] = 10
+                np.testing.assert_array_equal(plan.rank_expert_ids[0], expected)
+
+    def test_batched_risk_preserves_small_residuals_after_cancellation(self):
+        # Squaring before adding loses the unit residual in two different batch rows.
+        left = np.array([[[3, 1e8, 1], [4, 0, 3]], [[5, 0, 2], [6, -1e8, 1]]])
+        right = np.array([[1, 1e8, 0], [2, -1e8, 0]])
+        combined = left[:, :, None, :] + right
+        expected = combined[..., 0] + np.linalg.norm(combined[..., 1:], axis=-1)
+        np.testing.assert_allclose(stair.StairEplbPolicy._combined_risk(left, right), expected, rtol=1e-14)
+
+    def test_equal_load_pair_can_reduce_other_holders_peak(self):
+        current = np.array([[0, 1], [0, 2], [2, 3], [2, 4]])
+        # Both local pairs have zero distance. Copying 2 from rank 1 to rank 0
+        # changes [8, 8, 12, 12] to [10.5, 8.5, 10.5, 10.5] without crossing nodes.
+        plan, _ = self._plan(current, [4, 6, 18, 6, 6], nodes=np.array([0, 0, 1, 1]))
+        np.testing.assert_array_equal(plan.rank_expert_ids[0], [[2, 1], [0, 2], [2, 3], [2, 4]])
+        np.testing.assert_allclose(self._ratios(plan)[0], [1.2, 1.2, 1.05, 1.05])
+
+    def test_skip_replica_search_when_all_rank_traces_are_equal(self):
+        current = np.array([[0, 1], [0, 2], [0, 3], [0, 4]])
+        # Loads vary across bins, but every rank has the same trace and a spare copy.
+        loads = [[4, 1, 1, 1, 1], [8, 3, 3, 3, 3]]
+        policy = stair.StairEplbPolicy
+        with mock.patch.object(policy, "_best_exchange", wraps=policy._best_exchange) as best:
+            plan, _ = self._plan(current, loads)
+        np.testing.assert_array_equal(plan.rank_expert_ids[0], current)
+        best.assert_not_called()
+
     def test_split_hot_expert_and_return_a_different_expert(self):
         # Each hot rank has a 12 and a spare. Each cold rank has two 3s.
         # Splitting 12 alone yields 6:12. Returning a 3 in place of the
