@@ -621,19 +621,32 @@ The accuracy results are shown in the table below.
 
 ## 8 Performance Evaluation
 
-### 8.1 Decode Performance with AISBench
+### 8.1 Using vLLM Bench
 
-Run the following command from the test harness directory containing `aisbench_test.py`. This wrapper uses a custom AISBench configuration. Set `HOST_IP` to the Decode host IP, `HOST_PORT` to `'18085'`, `MODEL_NAME` to `'hy4.1-flash'`, and `DEFAULT_PERFORMANCE_TEST` to `'stable_stage'` in `config.py`.
+Run the following benchmark against the 4P8D coordinator on the Decode host's data-network address and port `18085`. Replace `<DECODE_HOST_IP>` with the address used in Section 5. Set `MODEL_PATH` to the local checkpoint directory containing the tokenizer; the example uses the container mount from Section 4.1.
 
 ```bash
-export HY4_FIXED_PREFIX=/path/to/300k/prefix.jsonl
-python3 aisbench_test.py --input_len 307200 --output_len 600 \
-    --data_num 750 --request_rate 0 --concurrency 75 --seed 1024 \
-    --dataset_type prefix_cache --repeat_rate 1 --prefix_test \
-    --dp 8 --npu_num 8 --prefix_num 1 --dataset /path/to/300k/data-750.jsonl
+export DECODE_HOST_IP="<DECODE_HOST_IP>"
+export MODEL_PATH="/models/Hy4.1-Flash"
+mkdir -p /workspace/hy41flash-benchmarks
+vllm bench serve \
+    --backend openai \
+    --base-url "http://${DECODE_HOST_IP}:18085" \
+    --endpoint /v1/completions \
+    --model "$MODEL_PATH" \
+    --served-model-name hy4.1-flash \
+    --trust-remote-code \
+    --dataset-name random \
+    --random-input-len 4096 \
+    --random-output-len 200 \
+    --random-range-ratio 0.0 \
+    --num-prompts 32 \
+    --max-concurrency 8 \
+    --request-rate inf \
+    --ignore-eos \
+    --save-result \
+    --result-dir /workspace/hy41flash-benchmarks
 ```
-
-The wrapper uses eight copies of the shared prompt in `prefix.jsonl` for warmup and 750 copies in `data-750.jsonl` for measurement. Both files use JSON Lines with `question` and `answer` fields.
 
 ## 9 Performance Tuning
 
