@@ -288,7 +288,7 @@ class TestBackendRegistry(unittest.TestCase):
         for backend_name, data_plane in expected.items():
             with self.subTest(backend=backend_name):
                 backend_class = get_backend_class(backend_name)
-                self.assertIsNotNone(backend_class)
+                assert backend_class is not None
                 self.assertEqual(backend_class.layerwise_data_plane, data_plane)
 
     def test_get_backend_class_normalizes_name(self):
@@ -298,7 +298,9 @@ class TestBackendRegistry(unittest.TestCase):
 
     def test_get_backend_class_returns_none_for_unknown_backend(self):
         self.assertIsNone(get_backend_class("nonexistent"))
-        self.assertIsNone(get_backend_class("yuanrong").layerwise_data_plane)
+        yuanrong_backend = get_backend_class("yuanrong")
+        assert yuanrong_backend is not None
+        self.assertIsNone(yuanrong_backend.layerwise_data_plane)
 
     def test_resolve_backend_defaults_to_mooncake_and_accepts_mixed_case(self):
         for extra_config, expected in (
@@ -928,6 +930,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                     store.batch_is_exist.assert_called_once_with(
                         ["k1", "missing", "k2"], backend._prefetch_conf.options
                     )
+                    assert backend._prefetch_conf.options is not None
                     self.assertTrue(backend._prefetch_conf.options.prefetch_to_memory)
                     with patch(f"{self._MODULE_PATH}.global_te") as global_te:
                         backend.register_buffer([BufferDescriptor(address=1234, size_bytes=4096)])
@@ -1076,6 +1079,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend.device_id = 0
             backend.store = MagicMock()
             backend.config = MagicMock()
+            backend.config.preferred_segment = False
+            backend.config.prefer_alloc_in_same_node = True
             backend.local_seg = "127.0.0.1:1234"
             backend._lazy_init = False
             backend._store_initialized = True
@@ -1123,6 +1128,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
                 conf = _resolve_ssd_prefetch(cfg, contribute_memory=contribute_memory)
             self.assertTrue(conf.enabled)
             self.assertTrue(conf.use_dict_setup)
+            assert conf.options is not None
             self.assertTrue(conf.options.prefetch_to_memory)
             self.assertEqual(conf.knobs, {})
 
@@ -1656,7 +1662,7 @@ class TestYuanrongBackendMethods(unittest.TestCase):
             backend.store.mset_d2h_from_multi_buffers.return_value = None
             backend.store.batch_is_exist.return_value = [1, 0]
             backend._ds_set_param = MagicMock()
-            backend.rank = 0
+            backend.__dict__["rank"] = 0
             return backend
 
     def test_exists(self):

@@ -316,6 +316,7 @@ def test_resolver_strides_padding_graph(device_row_count, compact_attention):
             src, dst = int(expected[2][row, col]), int(expected[3][row, col])
             torch.testing.assert_close(hot[dst // 4, dst % 4].cpu(), host[src])
     if device_row_count:
+        assert valid_rows is not None
         for active_rows in [0, 1, 2, 3]:
             valid_rows.fill_(active_rows)
             dgi_n.copy_(dgi.npu())
@@ -398,6 +399,7 @@ def test_topk_2048_speculative_union_graph(query_rows, hot_size, cross_stream):
         if stream is None:
             resolve_and_gather()
             return
+        assert ready is not None
         current = torch.accelerator.current_stream()
         stream.wait_stream(current)
         with stream:
@@ -690,15 +692,25 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                 num_blocks=gpu_blocks,
                 block_size=block,
             )
+            host_cache = payload[span].view(host_rows, width)
             owner = SimpleNamespace(
                 host_pool=host_pool,
                 device=source.device,
                 max_num_reqs=max_num_reqs,
-                **({"resident_source_index": group} if vllm_version_is("0.35.0") else {"device_group_index": group}),
+                rows_per_unit=1,
+                **(
+                    {"resident_source_index": group}
+                    if vllm_version_is("0.35.0")
+                    else {
+                        "device_group_index": group,
+                        "residency_hot": view,
+                        "residency_host_cache": host_cache,
+                    }
+                ),
                 request_state_indices=states,
                 hot_backing=source,
                 hot=view,
-                host_cache=payload[span].view(host_rows, width),
+                host_cache=host_cache,
                 eager_host_mirror=True,
                 is_group_leader=index != 1,
                 cache_ops=HiSparseNPUOps(mapping),

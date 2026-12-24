@@ -48,6 +48,9 @@ class Output(SimpleNamespace):
 class TestRequest(SimpleNamespace):
     __test__ = False
     __hash__: ClassVar[Any] = object.__hash__
+    prefill_remaining_token_num: int | None = None
+    prefill_progress_report_interval: int = 0
+    has_failed_kv_load: bool = False
 
     def is_finished(self):
         return self.status.is_finished(self.status)
@@ -79,6 +82,7 @@ def scheduler_dependencies(monkeypatch):
             kv_cache_config=kwargs["kv_cache_config"],
             group_block_sizes=(16,),
             enable_partial_hash_hits=False,
+            num_recyclable_hit_blocks=Mock(return_value=0),
         ),
     )
     monkeypatch.setattr(sched_base_mod, "EventPublisherFactory", SimpleNamespace(create=lambda *args: Mock()))
@@ -142,6 +146,7 @@ def make_scheduler(cls):
             scheduler_reserve_full_isl=False,
             cache_aware_admission_window=0,
             cache_aware_admission_threshold=0.5,
+            enable_prefill_progress=False,
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks=128,
