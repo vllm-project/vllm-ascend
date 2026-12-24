@@ -740,6 +740,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     )
                 mega_indices = self._mega_padded_indices[:padded_rows]
                 mega_indices[:num_decodes].copy_(state_indices)
+                mega_indices[num_decodes:padded_rows].fill_(-1)
             mega_accepted = self._mega_accepted_ones[:padded_rows]
             out_padded, _, _, _, _ = self._mega_kda_op(
                 hidden_states=hidden_states.view(padded_rows, 1, self.hidden_size),
