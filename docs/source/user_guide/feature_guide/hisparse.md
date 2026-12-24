@@ -240,7 +240,8 @@ to set `MOONCAKE_CONFIG_PATH` and use `protocol=ascend`. Disable SSD offload,
 SSD prefetch and sleep mode. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
 
 **1. Configure HIXL on Ascend 950.** Run this command before starting the
-scheduler and workers to enable both Device and Host endpoints.
+scheduler and workers to enable both Device and Host endpoints. For multi-node
+deployments, verify that both endpoints can connect across hosts with your TLS settings.
 
 ```bash
 export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}'
@@ -401,7 +402,7 @@ alone can result from recomputation.
 | `kv_connector` / `kv_role` | In `--kv-transfer-config`, use `MultiConnector` with one `HiSparseConnector` and one `AscendStoreConnector`. Set `kv_role=kv_both` on the parent and both children. |
 | `backend` / `load_async` | In the AscendStore child's `kv_connector_extra_config`, set `load_async=true` and choose `backend=memcache` or `backend=mooncake` (experimental HIXL `ub_ctp`). |
 | `use_layerwise` / `discard_partial_chunks` | For whole-block caching, set `use_layerwise=false` and `discard_partial_chunks=true` on `AscendStoreConnector`. |
-| `protocol` | For MemCache, use `host_tcp` on one node. Across nodes, MemCache also supports `device_sdma` and `device_urma`. For Mooncake Store, use `ascend` on a single node. |
+| `protocol` | For MemCache, use `host_tcp` on one node. Across nodes, MemCache also supports `device_sdma` and `device_urma`. For Mooncake Store, use `ascend`. |
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
 | `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
 

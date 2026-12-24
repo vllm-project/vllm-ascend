@@ -2,6 +2,6 @@ pr: 27577
 entries:
   - category: feature
     text: >-
-      With colocated prefill and decode, HiSparse can now reuse MemCache
-      prefixes across nodes through AscendStore using `host_tcp`,
-      `device_sdma`, or `device_urma`.
+      With colocated prefill and decode, HiSparse can now reuse cached
+      prefixes across nodes through AscendStore with MemCache (`host_tcp`,
+      `device_sdma`, or `device_urma`) or experimental Mooncake Store over HIXL.
