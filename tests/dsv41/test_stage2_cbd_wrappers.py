@@ -49,7 +49,7 @@ def module(monkeypatch, name, path):
 def cbd(monkeypatch, tmp_path):
     envs = module(monkeypatch, "_test_envs", ROOT / "envs.py")
     monkeypatch.setenv("VLLM_ASCEND_CBD_CACHE_DIR", str(tmp_path))
-    for flag in ("ALLOW_LAZY_COMPILE", "CLIPPED_SWIGLU", "RMSNORM_MXQUANT"):
+    for flag in ("ALLOW_LAZY_COMPILE", "CLIPPED_SWIGLU", "RMSNORM_MXQUANT", "EAGER"):
         monkeypatch.delenv("VLLM_ASCEND_CBD_" + flag, raising=False)
     torch = NS(
         Tensor=Tensor,
@@ -57,8 +57,10 @@ def cbd(monkeypatch, tmp_path):
         float8_e4m3fn="fp8",
         uint8="byte",
         compiler=NS(is_compiling=lambda: False),
-        npu=NS(is_current_stream_capturing=lambda: False),
+        npu=NS(is_current_stream_capturing=lambda: True),
     )
+    context = NS(is_forward_context_available=lambda: False, get_forward_context=Mock())
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", context)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "vllm_ascend", NS(envs=envs))
     hardware = NS(
@@ -83,11 +85,9 @@ def test_missing_disabled_and_recapture(cbd, monkeypatch):
     path.write_bytes(b"binary")
     load = Mock(return_value=Mock())
     monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))
-    cbd.clear_cbd_cache()
     assert activate() is None
     load.assert_not_called()
     cbd.loader._meta(path).write_text("{}")
-    cbd.clear_cbd_cache()
     y = activate()
     assert y.shape == (16, 2304) and y.dtype == "bf16"
     load.return_value.assert_called_once_with(x, 7.0, 1.0, 0.0, y)
@@ -118,9 +118,59 @@ def test_stock_only(cbd, x):
     cbd.lookup.assert_not_called()
 
 
-def test_capture_cannot_lazy_compile(cbd, monkeypatch):
+@pytest.mark.parametrize(
+    "probe,context,eager,enabled",
+    [
+        (False, None, None, False),
+        (False, False, "0", False),
+        (None, None, None, False),
+        (False, False, "1", True),
+        (True, False, "0", True),
+        (False, True, None, True),
+        (None, True, "0", True),
+    ],
+)
+def test_capture_dispatch(cbd, monkeypatch, probe, context, eager, enabled):
+    if probe is None:
+        del cbd.torch.npu.is_current_stream_capturing
+    else:
+        cbd.torch.npu.is_current_stream_capturing = lambda: probe
+    cbd.loader.is_forward_context_available = lambda: context is not None
+    cbd.loader.get_forward_context = lambda: NS(capturing=context)
+    if eager is not None:
+        monkeypatch.setenv("VLLM_ASCEND_CBD_EAGER", eager)
+    fn = Mock()
+    cbd.lookup = Mock(return_value=fn)
+    x = Tensor((7, 4608))
+    results = (
+        cbd.clipped_swiglu_bf16(x, 7, 1, 0),
+        cbd.clipped_swiglu_mxquant(x, 7, 1, 0),
+        cbd.rmsnorm_mxquant(Tensor((7, 5120)), Tensor((5120,)), 1e-6),
+    )
+    assert all((out is not None) == enabled for out in results)
+    assert cbd.lookup.call_count == fn.call_count == (3 if enabled else 0)
+
+
+def test_transient_load_and_path_change(cbd, monkeypatch, tmp_path):
+    first, second = Mock(), Mock()
+    load = Mock(side_effect=[OSError("transient"), first, second])
+    monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))
+    cbd.loader._ready = lambda _: True
+    op = "rmsnorm_mxquant"
+    assert cbd.lookup(op, 5120) is None
+    assert cbd.lookup(op, 5120) is first
+    assert cbd.lookup(op, 5120) is first
+    cbd.loader.artifact_path = lambda *_: tmp_path / "rmsnorm_mxquant_bf16_h5120_a5_deadbeef.so"
+    assert cbd.lookup(op, 5120) is second
+    assert load.call_count == 3
+
+
+@pytest.mark.parametrize("probe", [True, False])
+def test_capture_cannot_lazy_compile(cbd, monkeypatch, probe):
     monkeypatch.setenv("VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE", "1")
-    cbd.torch.npu.is_current_stream_capturing = lambda: True
+    cbd.torch.npu.is_current_stream_capturing = lambda: probe
+    cbd.loader.is_forward_context_available = lambda: True
+    cbd.loader.get_forward_context = lambda: NS(capturing=not probe)
     cbd.loader.build = Mock()
     assert cbd.lookup("rmsnorm_mxquant", 5120) is None
     cbd.loader.build.assert_not_called()
@@ -320,3 +370,22 @@ def test_ds_scheme_eligibility(cbd, group, alg, expected):
     scheme.accepts_cbd_mx = accepts(scheme)
     assert cbd.accepts_mx(NS(quant_method=scheme)) is expected
     assert cbd.accepts_mx(NS(quant_method=NS(quant_method=scheme))) is expected
+
+
+def test_benchmark_times_replays_only():
+    path = ROOT.parent / "tests/dsv41/a5_smokes/build_verify_stage2_cbd.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    (fn,) = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "time_us"]
+    npu = Mock()
+    npu.stream.return_value = nullcontext()
+    npu.graph.return_value = nullcontext()
+    start, end = Mock(), Mock()
+    start.elapsed_time.return_value = 4.0
+    npu.Event.side_effect = [start, end]
+    bindings = {"torch": NS(npu=npu)}
+    exec(compile(ast.Module([fn], []), str(path), "exec"), bindings)
+    call = Mock()
+    assert bindings["time_us"](call, 100, 20) == 2.0
+    assert call.call_count == 110
+    assert npu.NPUGraph.return_value.replay.call_count == 21
+    end.synchronize.assert_called_once()

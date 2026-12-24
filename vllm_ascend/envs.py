@@ -52,6 +52,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Offline CBD artifact store and live A/B controls (read again at recapture).
     "VLLM_ASCEND_CBD_CACHE_DIR": lambda: os.getenv("VLLM_ASCEND_CBD_CACHE_DIR"),
     "VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE": lambda: _bool_env("VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE", False),
+    "VLLM_ASCEND_CBD_EAGER": lambda: _bool_env("VLLM_ASCEND_CBD_EAGER", False),
     "VLLM_ASCEND_CBD_CLIPPED_SWIGLU": lambda: _bool_env("VLLM_ASCEND_CBD_CLIPPED_SWIGLU", True),
     "VLLM_ASCEND_CBD_RMSNORM_MXQUANT": lambda: _bool_env("VLLM_ASCEND_CBD_RMSNORM_MXQUANT", True),
     # max compile thread number for package building. Usually, it is set to

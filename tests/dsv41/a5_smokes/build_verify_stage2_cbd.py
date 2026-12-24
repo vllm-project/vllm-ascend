@@ -49,18 +49,28 @@ def graph_check(fn, op, width, limit, eps):
             previous = [t.view(torch.uint8).clone() for t in out]
 
 
-def time_us(call, iterations):
-    for _ in range(10):
-        call()
+def time_us(call, iterations, replays):
+    """Measure device time per captured call, excluding Python provider dispatch."""
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        for _ in range(10):
+            call()
+    stream.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        for _ in range(iterations):
+            call()
     start = torch.npu.Event(enable_timing=True)
     end = torch.npu.Event(enable_timing=True)
-    torch.npu.synchronize()
-    start.record()
-    for _ in range(iterations):
-        call()
-    end.record()
+    with torch.npu.stream(stream):
+        graph.replay()
+        start.record()
+        for _ in range(replays):
+            graph.replay()
+        end.record()
     end.synchronize()
-    return start.elapsed_time(end) * 1000 / iterations
+    return start.elapsed_time(end) * 1000 / (iterations * replays)
 
 
 def verify(op, width, options, fn):
@@ -68,10 +78,11 @@ def verify(op, width, options, fn):
     graph_check(fn, op, width, options.limit, options.eps)
     for rows in (16, 64):
         args = inputs(op, width, rows, 17, options.limit, options.eps)
-        # Both implementations allocate their outputs on each timed call.
-        baseline = time_us(partial(stock, op, args), options.iters)
-        fused = time_us(lambda args=args: fn(*args, *outputs(op, args[0], width)), options.iters)
-        print(f"{op} H={width} T={rows} stock={baseline:.3f}us CBD={fused:.3f}us speedup={baseline / fused:.3f}x")
+        baseline = time_us(partial(stock, op, args), options.iters, options.replays)
+        fused = time_us(lambda args=args: fn(*args, *outputs(op, args[0], width)), options.iters, options.replays)
+        print(
+            f"NPUGraph {op} H={width} T={rows} stock={baseline:.3f}us CBD={fused:.3f}us speedup={baseline / fused:.3f}x"
+        )
 
 
 @torch.inference_mode()
@@ -80,15 +91,16 @@ def main():
     parser.add_argument("--config", type=Path, help="Checkpoint config.json for swiglu_limit and rms_norm_eps")
     parser.add_argument("--limit", type=float, default=7.0)
     parser.add_argument("--eps", type=float, default=1e-6)
-    parser.add_argument("--iters", type=int, default=200)
+    parser.add_argument("--iters", type=int, default=100, help="Calls captured per graph")
+    parser.add_argument("--replays", type=int, default=20, help="Timed graph replays")
     opts = parser.parse_args()
     if opts.config:
         config = json.loads(opts.config.read_text(encoding="utf-8"))
         text = config.get("text_config", config)
         opts.limit = float(text["swiglu_limit"])
         opts.eps = float(text["rms_norm_eps"])
-    if opts.limit <= 0 or opts.eps <= 0 or opts.iters <= 0:
-        parser.error("limit, eps and iters must be positive")
+    if opts.limit <= 0 or opts.eps <= 0 or opts.iters <= 0 or opts.replays <= 0:
+        parser.error("limit, eps, iters and replays must be positive")
     torch.npu.set_device(0)
     print(f"Strict byte parity, device={torch.npu.get_device_name(0)} limit={opts.limit} eps={opts.eps}")
     failures = []

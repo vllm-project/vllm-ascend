@@ -37,11 +37,11 @@ def rounded(value, full, m16):
 
 @jit
 def _scales(source, scales, reciprocal, chunks, m16):
-    # BF16 -> FP32 preserves all eight exponent bits. Max on the extracted
-    # unsigned exponents is exactly exponent(max(abs(float32(source)))).
+    # Unsigned BF16 magnitudes sort numerically. Keep the mantissa until
+    # after reduction so nonzero subnormals are distinct from signed zero.
     vl16b = reg.create_mask("vl16", elem_bits=8)
     vl16u = reg.create_mask("vl16", elem_bits=16)
-    em = reg.vdups(0x7F80, dtypes.uint16, mask=m16)
+    magnitude = reg.vdups(0x7FFF, dtypes.uint16, mask=m16)
     c8 = reg.vdups(8, dtypes.uint16, mask=m16)
     c262 = reg.vdups(262, dtypes.uint16, mask=m16)
     idx = reg.varange(0, dtypes.uint8)
@@ -50,8 +50,8 @@ def _scales(source, scales, reciprocal, chunks, m16):
     cursor = reg.vstore_unalign_begin(scales)
     for chunk in dsl.range(0, chunks, 1):
         x0, x1 = reg.vload_deinterleave(source, chunk * 256)
-        a0 = reg.vbitwise_and(reg.vreinterpret(x0, dtypes.uint16), em, mask=m16)
-        a1 = reg.vbitwise_and(reg.vreinterpret(x1, dtypes.uint16), em, mask=m16)
+        a0 = reg.vbitwise_and(reg.vreinterpret(x0, dtypes.uint16), magnitude, mask=m16)
+        a1 = reg.vbitwise_and(reg.vreinterpret(x1, dtypes.uint16), magnitude, mask=m16)
         maximum = reg.vreduce_max_datablock(reg.vmax(a0, a1, mask=m16), mask=m16)
         exponent = reg.vmaxs(reg.vshr(maximum, 7, mask=m16), 8, mask=m16)
         shared = reg.vsub(exponent, c8, mask=m16)
@@ -61,7 +61,7 @@ def _scales(source, scales, reciprocal, chunks, m16):
         # Exact power of two in the upper 16 bits of the FP32 multiplier.
         inverse = reg.vshl(reg.vsub(c262, exponent, mask=m16), 7, mask=m16)
         inverse = reg.vselect(
-            reg.vdups(0x3F80, dtypes.uint16, mask=m16), inverse, cond_mask=reg.veqs(exponent, 8, mask=m16)
+            reg.vdups(0x3F80, dtypes.uint16, mask=m16), inverse, cond_mask=reg.veqs(maximum, 0, mask=m16)
         )
         dup, _ = reg.vinterleave(inverse, inverse)
         reg.vstore(reciprocal, chunk * 16, dup, vl16u)
@@ -73,6 +73,8 @@ def _encode(x, scale, layout, m16, full):
     value = reg.vcast(x, dtypes.float32, mask=m16, reg_layout=layout)
     factor = reg.vcast(scale, dtypes.float32, mask=m16, reg_layout=layout)
     scaled = reg.vmul(value, factor, mask=full)
+    # On 950PR the saturating cast alone can emit NaN beyond E4M3's finite range.
+    scaled = reg.vmins(reg.vmaxs(scaled, -448.0, mask=full), 448.0, mask=full)
     return reg.vcast(scaled, dtypes.float8_e4m3fn, mask=full, reg_layout=reg.RegLayout.ZERO, saturate=True)
 
 

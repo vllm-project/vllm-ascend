@@ -23,6 +23,12 @@ def inputs(op, width, rows, seed, limit, eps, *, edges=False):
             if not norm:
                 x[:, width + 32 * i : width + 32 * i + 32] = value
                 x[:, width + 32 * i : width + 32 * i + 32 : 4] = -value
+        # Distinguish a zero group from small nonzero groups with scale byte zero.
+        for i, value in enumerate((2.0**-121, 2.0**-130), start=7):
+            block = slice(i * 32, (i + 1) * 32)
+            x[:, block] = value
+            if not norm:
+                x[:, width + block.start : width + block.stop] = 1.0
         if rows > 1:
             x[0].zero_()
             x[1].fill_(1e-10)

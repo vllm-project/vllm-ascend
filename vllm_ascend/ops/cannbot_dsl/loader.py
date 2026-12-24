@@ -11,6 +11,8 @@ import tempfile
 from functools import cache
 from pathlib import Path
 
+from vllm.forward_context import get_forward_context, is_forward_context_available
+
 from vllm_ascend import envs
 
 logger = logging.getLogger(__name__)
@@ -77,32 +79,49 @@ def build(op, width, verify, *, verify_existing=True):
     return dsl.load(str(path))
 
 
-@cache
+_loaded = {}
+
+
 def _load(op, width, lazy):
     try:
         path = artifact_path(op, width)
+        key = (op, width, str(path))
+        if key in _loaded:
+            return _loaded[key]
         if _ready(path):
             import cannbot_dsl as dsl
 
-            return dsl.load(str(path))
-        if lazy:
+            fn = dsl.load(str(path))
+        elif lazy:
             from .accuracy import check_accuracy
 
-            return build(op, width, lambda fn: check_accuracy(fn, op, width), verify_existing=False)
+            fn = build(op, width, lambda fn: check_accuracy(fn, op, width), verify_existing=False)
+        else:
+            return None
+        if callable(fn):
+            _loaded[key] = fn
+            return fn
     except Exception:
         logger.warning("CBD %s H=%s unavailable, using stock implementation", op, width, exc_info=True)
     return None
 
 
-def lookup(op, width):
+def is_capturing():
     import torch
 
-    # Do not compile, allocate test inputs or synchronize while recording an ACL graph.
-    lazy = envs.VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE and not torch.npu.is_current_stream_capturing()
+    probe = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+    if callable(probe) and probe():
+        return True
+    return is_forward_context_available() and getattr(get_forward_context(), "capturing", False)
+
+
+def lookup(op, width):
+    # Neither form of capture can run the compiler or the synchronous accuracy gate.
+    lazy = envs.VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE and not is_capturing()
     return _load(op, width, lazy)
 
 
 def clear_cbd_cache():
-    """Forget both hits and misses without unlinking any mapped libraries."""
-    _load.cache_clear()
+    """Forget callable and source-path references without unlinking mapped libraries."""
+    _loaded.clear()
     artifact_path.cache_clear()

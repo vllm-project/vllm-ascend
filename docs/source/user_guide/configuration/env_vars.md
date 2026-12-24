@@ -23,11 +23,13 @@ directory because workers load executable code from it. The default is
 `/mnt/share/t00886357/dsv4.1_tree/redrsi_hotswap/cache/cbd_dso` when the project
 directory exists, otherwise `~/.cache/vllm_ascend/cbd_dso`. Run
 `tests/dsv41/a5_smokes/build_verify_stage2_cbd.py` with cannbot DSL 0.8.2 before serving.
-Missing kernels fall back to stock operators. Setting `VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE=1`
+By default the wrappers use CBD only during graph capture. Eager calls and
+missing kernels use stock operators. Set `VLLM_ASCEND_CBD_EAGER=1` for eager
+debugging or lazy warmup. With eager dispatch enabled, setting `VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE=1`
 allows serialized compilation and accuracy checks outside capture during warmup.
 
 Set `VLLM_ASCEND_CBD_CLIPPED_SWIGLU=0` or `VLLM_ASCEND_CBD_RMSNORM_MXQUANT=0`
-to disable that family for the next eager call. Both default to 1. After swapping
+to disable that family on subsequent dispatches. Both default to 1. After swapping
 code or artifacts call `vllm_ascend.ops.cannbot_dsl.clear_cbd_cache()` on every rank
 and recapture graphs to apply changes. Leave previously loaded libraries in place.
 

@@ -19,8 +19,8 @@ def rmsnorm_mxquant(x: Tensor, weight: Tensor, eps: dtypes.float32, y: Tensor, q
     source = ub(dtypes.bfloat16, width)
     gamma = ub(dtypes.bfloat16, width)
     result = ub(dtypes.bfloat16, width)
+    mem_copy(gamma, weight)
     for row in dsl.range(dsl.get_block_idx(), x.shape[0], dsl.get_block_num()):
-        mem_copy(gamma, weight)
         mem_copy(source.view(1, width), tile_slice(x, (1, width), (row, 0)))
         with vf(mode="simd"):
             full = reg.create_mask("all", elem_bits=32)

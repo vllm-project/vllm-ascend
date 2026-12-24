@@ -8,7 +8,7 @@ import torch
 from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-from .loader import OPS, clear_cbd_cache, lookup
+from .loader import OPS, clear_cbd_cache, is_capturing, lookup
 
 __all__ = ["clear_cbd_cache", "clipped_swiglu_bf16", "clipped_swiglu_mxquant", "rmsnorm_mxquant"]
 
@@ -34,6 +34,7 @@ def _supported(x):
         and x.shape[0] > 0
         and x.is_contiguous()
         and not torch.compiler.is_compiling()
+        and (envs.VLLM_ASCEND_CBD_EAGER or is_capturing())
         and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
     )
 
