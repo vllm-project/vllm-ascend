@@ -580,3 +580,154 @@ jobs:
                   payload={"body": body})
               print(f"posted failure comment on PR {pr}")
           PY
+
+      - name: Refresh the vLLM main line in the PR description
+        # Best-effort maintenance of the `- vLLM main:` line. The line names
+        # the vLLM commit the CI lanes pin to (.github/vllm-main-verified.commit
+        # on the base branch), so refreshing it when a verdict lands ties it to
+        # an evaluation that actually happened: pushing alone does not run CI,
+        # and the old push-time rewrite in bot_pr_create.yaml raced with
+        # authors editing the description while pushing. Strictly auxiliary to
+        # the verdict comment above: runs with always(), catches every
+        # failure, and takes the new line content only from the base branch -
+        # never from the artifact.
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          try:
+              with open("result/ci-gate-result.json") as f:
+                  result = json.load(f)
+          except FileNotFoundError:
+              print("no gate result artifact; skipping the description refresh")
+              sys.exit(0)
+
+          pr = result.get("pr")
+          if type(pr) is not int or pr <= 0:
+              print("invalid PR number; skipping the description refresh")
+              sys.exit(0)
+          head_sha = result.get("head_sha")
+          if not (
+              isinstance(head_sha, str)
+              and len(head_sha) == 40
+              and all(c in "0123456789abcdef" for c in head_sha)
+          ):
+              print("invalid gate result head SHA; skipping the description refresh")
+              sys.exit(0)
+          # Only a real verdict refreshes the line: a "notice" (or cancelled /
+          # skipped) result means nothing was evaluated, and the next real
+          # verdict will bring the line up to date.
+          if result.get("conclusion") not in ("success", "failure"):
+              print("no gate verdict in the result; skipping the description refresh")
+              sys.exit(0)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+
+          def api(path, method="GET", payload=None):
+              request = urllib.request.Request(
+                  f"https://api.github.com{path}",
+                  method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                  },
+              )
+              # 30s timeout: a hung connection must not pin the bot until the
+              # job timeout - the try/except below catches raised errors, not
+              # hangs.
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  data = response.read()
+                  return json.loads(data) if data else {}
+
+          try:
+              with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+                  event = json.load(f)
+              trigger = event["workflow_run"]
+              source_repo = (trigger.get("head_repository") or {}).get("id")
+              refresh = (
+                  trigger["event"] == "workflow_run"
+                  and trigger["path"] == ".github/workflows/bot_ci_gate_refresh.yaml"
+                  and source_repo == event["repository"]["id"]
+              )
+              if not refresh and (
+                  trigger["event"] != "pull_request"
+                  or trigger["path"] != ".github/workflows/pr_test.yaml"
+              ):
+                  print("unexpected gate result producer; skipping the description refresh")
+                  sys.exit(0)
+
+              # Same producer and staleness checks as the verdict comment
+              # above: the artifact only supplies the PR number and head SHA
+              # (shapes validated above), everything else is re-read live.
+              pull = api(f"/repos/{repo}/pulls/{pr}")
+              head = pull["head"]
+              if pull["state"] != "open" or head["sha"] != head_sha:
+                  print("closed PR or stale gate result; skipping the description refresh")
+                  sys.exit(0)
+              if not refresh:
+                  associated = trigger.get("pull_requests") or []
+                  if (
+                      trigger["head_sha"] != head_sha
+                      or trigger["head_branch"] != head["ref"]
+                      or source_repo is None
+                      or source_repo != (head.get("repo") or {}).get("id")
+                      or (associated and all(item["number"] != pr for item in associated))
+                  ):
+                      print("gate result does not match the triggering pull request; skipping")
+                      sys.exit(0)
+
+              pin = api(
+                  f"/repos/{repo}/contents/.github/vllm-main-verified.commit"
+                  f"?ref={pull['base']['ref']}"
+              )
+              vllm_sha = base64.b64decode(pin["content"]).decode().strip()
+              if not (
+                  len(vllm_sha) == 40
+                  and all(c in "0123456789abcdef" for c in vllm_sha)
+              ):
+                  print("invalid vllm-main-verified.commit content; skipping")
+                  sys.exit(0)
+
+              line = f"- vLLM main: https://github.com/vllm-project/vllm/commit/{vllm_sha}"
+              body = pull.get("body") or ""
+              # Drop stale `- vLLM ` lines and rebuild the description in the
+              # shape the open-time normalization in bot_pr_create.yaml
+              # produces: one blank line, then the line, consecutive duplicate
+              # lines collapsed (uniq). HTML comments and all other content
+              # are left untouched here.
+              merged = [
+                  entry for entry in body.splitlines() if not entry.startswith("- vLLM ")
+              ]
+              merged += ["", line]
+              new_lines = []
+              for entry in merged:
+                  if not new_lines or new_lines[-1] != entry:
+                      new_lines.append(entry)
+              new_body = "\n".join(new_lines)
+              # Keep the original trailing-newline shape so an already
+              # up-to-date description stays a byte-for-byte no-op.
+              if body.endswith("\n"):
+                  new_body += "\n"
+              if new_body == body:
+                  print("vLLM main line already up to date; nothing to do")
+                  sys.exit(0)
+              api(f"/repos/{repo}/pulls/{pr}", method="PATCH", payload={"body": new_body})
+              print(f"refreshed the vLLM main line on PR {pr}")
+          except Exception as error:
+              # sys.exit() raises SystemExit, which Exception does not catch,
+              # so the skip paths above still exit cleanly. Everything else is
+              # a best-effort miss: the next gate verdict retries the refresh.
+              print(f"::warning::could not refresh the vLLM main line ({error}); "
+                    "the next gate verdict will retry")
+          PY

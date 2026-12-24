@@ -20,13 +20,17 @@ name: PR Create
 on:
   pull_request_target:
     # opened + synchronize cover everything meaningful: the welcome comment
-    # fires on opened, and label/description maintenance re-runs when the
-    # pushed file set changes. Other actions (labeled, edited, ...) only
-    # re-run idempotent no-ops.
+    # and the one-time description normalization fire on opened, and the
+    # labeler re-syncs when the pushed file set changes. The `- vLLM main:`
+    # line is refreshed by the gate comment bot on gate evaluation instead
+    # of here (bot_ci_gate_comment.yaml), so a push never rewrites the
+    # description. Other actions (labeled, edited, ...) only re-run
+    # idempotent no-ops.
     types: [opened, synchronize]
 
 concurrency:
-  # The steps are idempotent maintenance (welcome comment + labels), so a
+  # The steps are idempotent maintenance (welcome comment, labels, and the
+  # one-time description normalization), so a
   # rapid synchronize burst (e.g. a mass rebase) only needs the newest run:
   # older in-flight ones are cancelled instead of piling up in the queue.
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha }}
@@ -52,18 +56,31 @@ jobs:
           REPO="${{ github.repository }}"
           REF="${{ github.event.pull_request.base.ref }}"
           mkdir -p .github
-          for file in vllm-main-verified.commit labeler.yml; do
+          # The verified pin feeds only the description update, which runs on
+          # opened; on synchronize the labeler config is the only file needed.
+          FILES="labeler.yml"
+          if [ "${{ github.event.action }}" = "opened" ]; then
+            FILES="vllm-main-verified.commit labeler.yml"
+          fi
+          for file in $FILES; do
             curl -sSf -H "Authorization: Bearer $GITHUB_TOKEN" \
               "https://api.github.com/repos/$REPO/contents/.github/$file?ref=$REF" \
               | jq -r '.content' | base64 -d > ".github/$file"
           done
 
       - name: Get vLLM main commit
+        if: github.event.action == 'opened'
         run: |
           VLLM_COMMIT=$(tr -d '[:space:]' < .github/vllm-main-verified.commit)
           echo "VLLM_COMMIT=https://github.com/vllm-project/vllm/commit/$VLLM_COMMIT" >> "$GITHUB_ENV"
 
       - name: Update PR description
+        # One-time normalization on open: strip template HTML comments and
+        # seed the `- vLLM main:` line. Later refreshes of that line happen
+        # in bot_ci_gate_comment.yaml when the gate evaluates the PR, so a
+        # push never rewrites the whole description (its read-modify-write
+        # raced with authors editing the description while pushing).
+        if: github.event.action == 'opened'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
