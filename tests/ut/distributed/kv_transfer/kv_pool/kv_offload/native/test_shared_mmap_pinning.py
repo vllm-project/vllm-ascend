@@ -221,7 +221,7 @@ def test_worker_constructor_and_shutdown_release_in_order(monkeypatch, pin_ops, 
     else:
         worker = cpu_npu_mod.NPUOffloadingWorker(**kwargs)
         worker.shutdown()
-        assert events == pin_events + ["handler", "handler"] + unpin_events + ["cleanup"]
+        assert events == pin_events + ["handler", "handler", "handler"] + unpin_events + ["cleanup"]
 
 
 @pytest.mark.parametrize("replicated", [False, True])
@@ -260,18 +260,20 @@ def test_tiering_chooses_pinning_scope_from_layout(monkeypatch, replicated, extr
     assert kwargs["mmap_region"] is region
 
 
-@pytest.mark.parametrize("direction", ["store", "load"])
+@pytest.mark.parametrize("direction", ["store", "load", "expedited_load"])
 def test_handler_shutdown_failure_still_unpins_and_closes_mapping(pin_ops, direction):
     region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8), cleanup=Mock(), _created_for_peers=False)
     worker = _worker(region)
     worker._store_handler = SimpleNamespace(shutdown=Mock())
     worker._load_handler = SimpleNamespace(shutdown=Mock())
+    worker._expedited_load_handler = SimpleNamespace(shutdown=Mock())
     worker._pin_shared_region(True, False)
     getattr(worker, f"_{direction}_handler").shutdown.side_effect = RuntimeError("handler shutdown")
     with pytest.raises(RuntimeError, match="handler shutdown"):
         worker.shutdown()
     worker._store_handler.shutdown.assert_called_once()
     worker._load_handler.shutdown.assert_called_once()
+    worker._expedited_load_handler.shutdown.assert_called_once()
     pin_ops.unregister_pinned_host_mmap.assert_called_once()
     region.cleanup.assert_called_once()
     assert not worker._pinned_tensors

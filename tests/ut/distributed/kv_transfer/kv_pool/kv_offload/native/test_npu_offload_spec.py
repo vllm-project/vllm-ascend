@@ -45,6 +45,183 @@ def test_npu_worker_routes_store_and_load_by_direction() -> None:
     ]
 
 
+def test_npu_worker_routes_expedited_load_and_lifecycle_methods() -> None:
+    calls: list[tuple[Any, ...]] = []
+
+    class FakeHandler:
+        def __init__(self, name: str, finished: list[str]):
+            self.name = name
+            self._finished = finished
+
+        def transfer_async(self, job_id, src_spec, dst_spec):
+            calls.append(("transfer", self.name, job_id, src_spec, dst_spec))
+            return True
+
+        def get_finished(self):
+            calls.append(("get_finished", self.name))
+            return list(self._finished)
+
+        def wait(self, job_ids):
+            calls.append(("wait", self.name, set(job_ids)))
+
+        def make_compute_wait(self, job_ids):
+            calls.append(("make_compute_wait", self.name, set(job_ids)))
+
+        def shutdown(self):
+            calls.append(("shutdown", self.name))
+
+    worker = npu_mod.NPUOffloadingWorker.__new__(npu_mod.NPUOffloadingWorker)
+    worker._store_handler = FakeHandler("store", ["s1"])  # type: ignore[assignment]
+    worker._load_handler = FakeHandler("load", ["l1"])  # type: ignore[assignment]
+    worker._expedited_load_handler = FakeHandler("expedited", ["e1"])  # type: ignore[assignment]
+    worker._mmap_region = None
+    worker._pinned_tensors = []
+    worker._pinned_registration = None
+
+    assert worker.submit_load(2, "cpu", "npu", expedited=False)
+    assert worker.submit_load(3, "cpu", "npu", expedited=True)
+    assert worker.get_finished() == ["s1", "l1", "e1"]
+    worker.wait({3})
+    worker.make_compute_wait({3})
+    worker.shutdown()
+
+    assert calls == [
+        ("transfer", "load", 2, "cpu", "npu"),
+        ("transfer", "expedited", 3, "cpu", "npu"),
+        ("get_finished", "store"),
+        ("get_finished", "load"),
+        ("get_finished", "expedited"),
+        ("wait", "store", {3}),
+        ("wait", "load", {3}),
+        ("wait", "expedited", {3}),
+        ("make_compute_wait", "store", {3}),
+        ("make_compute_wait", "load", {3}),
+        ("make_compute_wait", "expedited", {3}),
+        ("shutdown", "store"),
+        ("shutdown", "load"),
+        ("shutdown", "expedited"),
+    ]
+
+
+def test_npu_worker_expedited_load_does_not_serialize_behind_regular_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    created_streams: list[Any] = []
+    created_events: list[Any] = []
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.waited_events: list[Any] = []
+            self.waited_streams: list[Any] = []
+            self.synced = False
+            created_streams.append(self)
+
+        def wait_event(self, event: Any) -> None:
+            self.waited_events.append(event)
+
+        def wait_stream(self, stream: Any) -> None:
+            self.waited_streams.append(stream)
+
+        def synchronize(self) -> None:
+            self.synced = True
+
+    class FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            self.enable_timing = enable_timing
+            self.done = False
+            self.synced = False
+            self.recorded_stream: Any = None
+            created_events.append(self)
+
+        def record(self, stream: Any) -> None:
+            self.recorded_stream = stream
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            self.synced = True
+            self.done = True
+
+        def elapsed_time(self, other: Any) -> float:
+            return 1.5
+
+    def _make_handler() -> cpu_npu_mod.SingleDirectionNPUOffloadingHandler:
+        handler = cpu_npu_mod.SingleDirectionNPUOffloadingHandler.__new__(
+            cpu_npu_mod.SingleDirectionNPUOffloadingHandler
+        )
+        handler.src_tensors = []
+        handler.dst_tensors = []
+        handler.npu_to_cpu = False
+        handler.kv_cache_groups_data_refs = []
+        handler.src_blocks_per_chunk = 1
+        handler.dst_blocks_per_chunk = 1
+        handler.direction = cpu_npu_mod.DIRECTION_H2D
+        handler._transfers_by_id = {}
+        handler._transfers = cpu_npu_mod.deque()
+        handler._stream_pool = []
+        handler._event_pool = []
+        handler._buffer_pool = []
+        monkeypatch.setattr(
+            handler,
+            "_pointer_descriptors",
+            lambda _dev, _cpu: (
+                torch.zeros(1, dtype=torch.int64),
+                torch.zeros(1, dtype=torch.int64),
+                torch.tensor([64], dtype=torch.int64),
+                1,
+                64,
+            ),
+        )
+        return handler
+
+    monkeypatch.setattr(cpu_npu_mod.torch.npu, "Stream", FakeStream)
+    monkeypatch.setattr(cpu_npu_mod.torch.npu, "Event", FakeEvent)
+    monkeypatch.setattr(cpu_npu_mod.torch.npu, "stream", lambda _s: nullcontext())
+    swap_calls: list[int] = []
+    fake_ops = SimpleNamespace(swap_blocks_batch=lambda src, dst, sizes, direction: swap_calls.append(direction))
+    monkeypatch.setattr(cpu_npu_mod.torch.ops, "_C_ascend", fake_ops, raising=False)
+
+    worker = cpu_npu_mod.NPUOffloadingWorker.__new__(cpu_npu_mod.NPUOffloadingWorker)
+    worker._store_handler = SimpleNamespace(
+        get_finished=lambda: [],
+        wait=lambda _ids: None,
+        make_compute_wait=lambda _ids: None,
+        shutdown=lambda: None,
+    )  # type: ignore[assignment]
+    worker._load_handler = _make_handler()
+    worker._expedited_load_handler = _make_handler()
+
+    # Submit an in-flight regular load, then two expedited loads.
+    assert worker.submit_load(10, "cpu", "npu", expedited=False)
+    assert worker.submit_load(11, "cpu", "npu", expedited=True)
+    assert worker.submit_load(12, "cpu", "npu", expedited=True)
+    assert swap_calls == [cpu_npu_mod.DIRECTION_H2D] * 3
+
+    regular_transfer = worker._load_handler._transfers_by_id[10]
+    exp_transfer_1 = worker._expedited_load_handler._transfers_by_id[11]
+    exp_transfer_2 = worker._expedited_load_handler._transfers_by_id[12]
+
+    # Expedited load runs on its own stream without waiting for the regular load.
+    assert exp_transfer_1.stream is not regular_transfer.stream
+    assert exp_transfer_1.stream.waited_events == []
+    assert exp_transfer_1.stream.waited_streams == []
+    # Subsequent expedited loads still preserve intra-channel ordering.
+    assert exp_transfer_2.stream.waited_events == [exp_transfer_1.end_event]
+
+    # Waiting on the expedited job synchronizes only the expedited transfer.
+    worker.wait({11})
+    assert exp_transfer_1.end_event.synced is True
+    assert regular_transfer.end_event.synced is False
+
+    # Completed expedited job is reported even while the regular load is pending.
+    finished = worker.get_finished()
+    assert [res.job_id for res in finished] == [11]
+    assert finished[0].success is True
+
+
 def test_npu_worker_releases_handlers_before_mmap() -> None:
     calls = []
 

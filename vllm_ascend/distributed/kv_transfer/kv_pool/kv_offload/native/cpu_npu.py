@@ -457,6 +457,15 @@ class NPUOffloadingWorker(OffloadingWorker):
                 kv_cache_groups_data_refs=kv_caches.group_data_refs,
                 npu_to_cpu=False,
             )
+            # Own stream queue so step-synchronous expedited loads do not
+            # serialize behind regular asynchronous loads.
+            self._expedited_load_handler = SingleDirectionNPUOffloadingHandler(
+                npu_tensors=npu_tensors,
+                cpu_tensors=cpu_tensors,
+                blocks_per_chunk=blocks_per_chunk,
+                kv_cache_groups_data_refs=kv_caches.group_data_refs,
+                npu_to_cpu=False,
+            )
         except Exception:
             # Initialization has aborted, so no scheduler should attach later.
             # Unlink separately: failed handler/unpin cleanup must not leak
@@ -466,7 +475,7 @@ class NPUOffloadingWorker(OffloadingWorker):
             # the connector. Drop any handler-owned tensor views before
             # closing the mapping, otherwise mmap.close() can fail with an
             # exported-buffer error and leave a stale shm file behind.
-            for handler_name in ("_store_handler", "_load_handler"):
+            for handler_name in ("_store_handler", "_load_handler", "_expedited_load_handler"):
                 handler = getattr(self, handler_name, None)
                 if handler is not None:
                     handler.shutdown()
@@ -565,35 +574,52 @@ class NPUOffloadingWorker(OffloadingWorker):
         device_ptrs: DevicePointers | GPULoadStoreSpec,
         expedited: bool = False,
     ) -> bool:
-        # vLLM main submits step-synchronous loads with `expedited=True`; this
-        # worker keeps a single load path and honours the same contract.
-        return self._load_handler.transfer_async(job_id, src_spec, device_ptrs)
+        handler = self._expedited_load_handler if expedited else self._load_handler
+        return handler.transfer_async(job_id, src_spec, device_ptrs)
 
     def get_finished(self) -> list[TransferResult]:
-        return self._store_handler.get_finished() + self._load_handler.get_finished()
+        results = self._store_handler.get_finished() + self._load_handler.get_finished()
+        expedited_handler = getattr(self, "_expedited_load_handler", None)
+        if expedited_handler is not None:
+            results += expedited_handler.get_finished()
+        return results
 
     def wait(self, job_ids: set[int]) -> None:
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
+        expedited_handler = getattr(self, "_expedited_load_handler", None)
+        if expedited_handler is not None:
+            expedited_handler.wait(job_ids)
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         self._store_handler.make_compute_wait(job_ids)
         self._load_handler.make_compute_wait(job_ids)
+        expedited_handler = getattr(self, "_expedited_load_handler", None)
+        if expedited_handler is not None:
+            expedited_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # No new scheduler/worker attachment is needed during shutdown.
         # Existing mappings remain valid even if releasing a pin fails below.
         _unlink_created_region_files(self._mmap_region)
+        first_error: Exception | None = None
         try:
-            self._store_handler.shutdown()
+            for handler_name in ("_store_handler", "_load_handler", "_expedited_load_handler"):
+                handler = getattr(self, handler_name, None)
+                if handler is None:
+                    continue
+                try:
+                    handler.shutdown()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
         finally:
-            try:
-                self._load_handler.shutdown()
-            finally:
-                # Failed sync/unregister intentionally skips cleanup below.
-                # The registration owner keeps the mmap alive for retry or exit.
-                self._unpin_shared_region()
-                # Drop all mmap-backed tensor views before closing the mapping.
-                if self._mmap_region is not None:
-                    self._mmap_region.cleanup()
-                    self._mmap_region = None
+            # Failed sync/unregister intentionally skips cleanup below.
+            # The registration owner keeps the mmap alive for retry or exit.
+            self._unpin_shared_region()
+            # Drop all mmap-backed tensor views before closing the mapping.
+            if self._mmap_region is not None:
+                self._mmap_region.cleanup()
+                self._mmap_region = None
+        if first_error is not None:
+            raise first_error
