@@ -788,7 +788,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     understand this class
     """
 
-    supports_draft_decode_metadata_update = True
     _request_capacity_factor: ClassVar[int] = 1
 
     def _use_specialized_metadata(self) -> bool:
@@ -1401,6 +1400,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 and self.speculative_config.method == "dspark"
             )
             if not is_dspark:
+                # SWA-only MTP draft layers share the same RoPE configuration and default group.
+                # Refreshing the first builder's layers updates the runtime buffers for all of them.
                 req.rope_positions = positions
             cos, sin = get_cos_and_sin_dsa(
                 positions.long(),
@@ -1485,52 +1486,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             if use_specialized_metadata:
                 metadata_cache[start_key] = start_pos
         return start_pos
-
-    def update_draft_decode_metadata(self, metadata: AscendDSAMetadata) -> None:
-        """Refresh native SWA inputs inside the draft graph.
-
-        MTP and DSpark drafts use only SWA layers. Compressed draft layers
-        would also need in-place updates to compressor metadata and, where
-        applicable, indexer metadata.
-        """
-        assert metadata.num_prefills == 0
-        if metadata.num_decode_tokens == 0:
-            return
-        req = _require_req_metadata(metadata)
-        assert req.raw_slot_mapping is not None
-        assert req.slot_mapping is not None
-        assert req.sas_metadata is not None
-
-        dspark_swa = req.dspark_swa_indices is not None
-        if req.rope_positions is not None:
-            get_cos_and_sin_dsa(req.rope_positions.long(), use_cache=True, layer_names=self.layer_names)
-
-        if dspark_swa:
-            self._build_dspark_swa_indices(
-                req.block_table, req.query_start_loc, req.seq_lens, metadata.num_decode_tokens, req.dspark_swa_indices
-            )
-
-        formatted_slots = get_dsa_attn_kv_plan(self.vllm_config).format_dsa_slot_mapping(
-            req.raw_slot_mapping, self.storage_block_size
-        )
-        req.slot_mapping.copy_(formatted_slots[: req.slot_mapping.shape[0]])
-
-        if req.reuses_sas_output:
-            return
-
-        # A fresh cache emits length and tiling kernels for every captured
-        # substep rather than reusing build()'s result for the dummy batch.
-        cache: dict = {}
-        cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
-            cache, "cu_seqlens_ori_kv", req.seq_lens, req.seq_lens.shape[0], self._zero_i32, self.cu_seqlens_ori_kv
-        )
-        self._build_sas_metadata(
-            metadata_cache=cache,
-            req=req,
-            max_seqlen_q=req.max_seqlen_q,
-            max_seqlen_kv=self.model_config.max_model_len,
-            cu_seqlens_ori_kv=cu_seqlens_ori_kv,
-        )
 
     def build_for_drafting(
         self,
@@ -1978,6 +1933,54 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
 
 class AscendDSASWAMetadataBuilder(AscendDSAAttentionMetadataBuilder):
     """SWA: SAS queries and uncompressed KV writes at raw-token slots."""
+
+    supports_draft_decode_metadata_update = True
+
+    def update_draft_decode_metadata(self, metadata: AscendDSAMetadata) -> None:
+        """Refresh native SWA inputs inside the draft graph.
+
+        MTP and DSpark drafts use only SWA layers. Compressed draft layers
+        would also need in-place updates to compressor metadata and, where
+        applicable, indexer metadata.
+        """
+        assert metadata.num_prefills == 0
+        if metadata.num_decode_tokens == 0:
+            return
+        req = _require_req_metadata(metadata)
+        assert req.raw_slot_mapping is not None
+        assert req.slot_mapping is not None
+        assert req.sas_metadata is not None
+
+        dspark_swa = req.dspark_swa_indices is not None
+        if req.rope_positions is not None:
+            get_cos_and_sin_dsa(req.rope_positions.long(), use_cache=True, layer_names=self.layer_names)
+
+        if dspark_swa:
+            self._build_dspark_swa_indices(
+                req.block_table, req.query_start_loc, req.seq_lens, metadata.num_decode_tokens, req.dspark_swa_indices
+            )
+
+        formatted_slots = get_dsa_attn_kv_plan(self.vllm_config).format_dsa_slot_mapping(
+            req.raw_slot_mapping, self.storage_block_size
+        )
+        req.slot_mapping.copy_(formatted_slots[: req.slot_mapping.shape[0]])
+
+        if req.reuses_sas_output:
+            return
+
+        # A fresh cache emits length and tiling kernels for every captured
+        # substep rather than reusing build()'s result for the dummy batch.
+        cache: dict = {}
+        cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
+            cache, "cu_seqlens_ori_kv", req.seq_lens, req.seq_lens.shape[0], self._zero_i32, self.cu_seqlens_ori_kv
+        )
+        self._build_sas_metadata(
+            metadata_cache=cache,
+            req=req,
+            max_seqlen_q=req.max_seqlen_q,
+            max_seqlen_kv=self.model_config.max_model_len,
+            cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+        )
 
     def build_req_metadata(
         self,
