@@ -2,6 +2,7 @@ import argparse
 import importlib
 import logging
 import os
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache, partial
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from vllm_ascend.models.config import (
     _normalize_mistral_large4_kv_cache_dtype,
     _validate_deepseek_v4_tp_config,
     _validate_indexer_pp_config,
+    _validate_model_config,
     validate_model_config,
 )
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
@@ -160,8 +162,18 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     worker.model_runner.initialize_kv_cache.side_effect = check_interleave_at_cache_initialization
     worker.cache_config = config.cache_config
     worker._kvpp_cache_allocation_plan = None
-    cache_config = SimpleNamespace(needs_kv_cache_zeroing=False, hash_block_size=384, cache_hit_alignment_tokens=384)
-    with patch.object(worker_module, "ensure_kv_transfer_initialized"):
+    worker.cache_config.enable_extensible_kv_cache = False
+    cache_config = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_layout=None,
+        needs_kv_cache_zeroing=False,
+        hash_block_size=384,
+        cache_hit_alignment_tokens=384,
+    )
+    with (
+        patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized"),
+        patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False),
+    ):
         worker.initialize_from_config(cache_config)
     worker.model_runner.initialize_kv_cache.assert_called_once()
 
@@ -433,6 +445,26 @@ def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp
         pytest.raises(ValueError, match=error),
     ):
         NPUPlatform.check_and_update_config(config)
+
+
+@pytest.fixture
+def nano_model_config():
+    return SimpleNamespace(architecture="Mistral5ForCausalLM", hf_text_config=SimpleNamespace(model_type="mistral5"))
+
+
+@pytest.mark.parametrize(
+    ("device_type", "max_model_len", "nano_topk", "expected"),
+    [
+        (AscendDeviceType.A5, 2049, 2048, nullcontext()),
+        (AscendDeviceType.A3, 2048, 2048, nullcontext()),
+        (AscendDeviceType.A3, 2049, 2048, pytest.raises(ValueError, match="only on Ascend 950")),
+        (AscendDeviceType.A5, 2049, None, pytest.raises(ValueError, match="requires nano_topk")),
+    ],
+)
+def test_validate_model_config_nano_sparse_hardware(nano_model_config, device_type, max_model_len, nano_topk, expected):
+    nano_model_config.max_model_len, nano_model_config.hf_text_config.nano_topk = max_model_len, nano_topk
+    with patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device_type), expected:
+        _validate_model_config(nano_model_config)
 
 
 def test_validate_model_config_accepts_supported_diffusion_gemma():

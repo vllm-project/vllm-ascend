@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import math
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -44,11 +43,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    PoolCachePolicy,
     get_group_cache_family,
     get_sharded_mamba_group_ids,
-    infer_cache_transfer_granularity,
-    infer_cacheable_group_ids,
-    infer_group_block_sizes,
     infer_group_cache_families,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
@@ -120,7 +117,7 @@ def _get_hdk_version() -> Version | None:
     return None
 
 
-class BaseKVPoolWorker(ABC):
+class BaseKVPoolWorker(PoolCachePolicy, ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
     shared_pool = None
@@ -239,49 +236,30 @@ class BaseKVPoolWorker(ABC):
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
         self._extra_config = extra_config
-        self.use_layerwise = use_layerwise
-        self.kv_role = vllm_config.kv_transfer_config.kv_role
-        self.load_async = extra_config.get("load_async", False)
+        self._init_transfer_policy(vllm_config, use_layerwise)
         self._save_disabled = threading.Event()
         self._closed = False
         self._invalid_block_ids: set[int] = set()
         self._failed_requests: set[str] = set()
         self._invalid_block_ids_lock = threading.Lock()
         self._retired_store_req_ids: set[str] = set()
-        self.save_decode_cache = extra_config.get("save_decode_cache", False)
-        self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         self.backend = extra_config.get("backend", "mooncake")
         self.backend_name = self.backend.lower()
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
-        self.use_eagle = False
-        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
-        self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
-        self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
-        self.grouped_block_size = infer_group_block_sizes(
-            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+        self._init_cache_blocks(
+            kv_cache_config,
+            vllm_config.cache_config.block_size,
+            self.dcp_size,
+            hisparse=has_hisparse_cache_layout(kv_cache_config),
         )
-        self.hash_block_size = kv_cache_config.hash_block_size
-        for group_id in self.cacheable_group_ids:
-            group_block_size = self.grouped_block_size[group_id]
-            assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
         self.block_size = self.grouped_block_size[0]
-        self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
-        # Match the scheduler's whole-page protocol for layerwise and HiSparse.
-        self.enable_partial_hash_hits = (
-            not use_layerwise
-            and not has_hisparse_cache_layout(kv_cache_config)
-            and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
-        )
         self.num_kv_cache_groups = len(self.grouped_block_size)
         self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
         self.group_uses_align_state = self._infer_group_uses_align_state()
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-        self.cache_transfer_granularity = infer_cache_transfer_granularity(
-            self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
-        )
 
         logger.info(
             "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
@@ -448,7 +426,7 @@ class BaseKVPoolWorker(ABC):
         self.token_database = ChunkedTokenDatabase(
             self.metadata, self.grouped_block_size, partitions, hash_block_size=self.hash_block_size
         )
-        self.cache_coordinator = self._build_cache_coordinator()
+        self.cache_coordinator = None if self.capacity_only else self._build_cache_coordinator()
         self.token_database.cache_coordinator = self.cache_coordinator
 
     def _init_backend(self, parallel_config, extra_config) -> None:
