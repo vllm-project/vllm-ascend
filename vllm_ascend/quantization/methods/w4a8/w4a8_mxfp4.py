@@ -351,6 +351,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if getattr(layer, "_mxfp4_transformed", False):
             return
         moe_config = getattr(layer, "moe_config", None)
+        if getattr(layer, "tp8_native_decode", False) is True:
+            from vllm_ascend.models.deepseek_v41.low_latency.moe import pack_routed_weights
+
+            pack_routed_weights(layer)
+            layer._mxfp4_transformed = True
+            return
         if getattr(moe_config, "deepgemm_mega_moe", False) is True:
             from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
 
@@ -436,6 +442,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             return
         if hasattr(layer, "_deepgemm_mega_moe"):
             raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP4 weights.")
+        if getattr(layer, "tp8_packed_inplace", False) is True:
+            raise RuntimeError("RL weight reload cannot restore in-place packed TP8 MXFP4 weights.")
         if self.use_expert_weight_list:
             raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
@@ -457,6 +465,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         layer._mxfp4_transformed = False
 
     def _get_mlp_weights(self, layer):
+        if getattr(layer, "tp8_packed_inplace", False) is True:
+            raise RuntimeError("In-place TP8 MXFP4 weights must use the native TP8 expert runner.")
         if self.use_expert_weight_list:
             return (
                 [weight.transpose(0, 1) for weight in layer.w13_weight_list],

@@ -398,6 +398,9 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        from vllm_ascend.worker.v2.decode_specialization import create_decode_runtime
+
+        self._low_latency = create_decode_runtime(self)
         if HAS_TILELANG:
             layers = [
                 layer
@@ -433,7 +436,11 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        if self._low_latency is not None:
+            with self._low_latency.sample_tokens_scope(state, grammar_output):
+                output = super().sample_tokens(grammar_output)
+        else:
+            output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1077,6 +1084,8 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
         mask = self.input_buffers.is_padding[:num_tokens_after_padding]
+        if self._low_latency is not None and self._low_latency.try_write_padding_mask(mask, num_tokens):
+            return mask
         mask[:num_tokens].fill_(False)
         mask[num_tokens:].fill_(True)
         return mask
@@ -1110,7 +1119,22 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        ll = self._low_latency
+        slot = (
+            ll.resolve_decode_slot(
+                req_ids,
+                num_tokens,
+                num_tokens_after_padding,
+                graph_num_reqs,
+                batch_desc,
+                batch_req_state,
+                scheduler_output,
+            )
+            if ll is not None
+            else None
+        )
+        cached = ll.get_cached_indices(slot) if ll is not None else None
+        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device) if cached is None else cached.idx_mapping
         num_reqs = len(req_ids)
 
         # The batch state already assembled the per-request draft counts in
@@ -1144,7 +1168,9 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            cu_num_logits = (
+                async_copy_to_gpu(cu_num_logits_np, device=self.device) if cached is None else cached.cu_num_logits
+            )
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -1181,7 +1207,10 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if cached is None:
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        else:
+            query_start_loc.copy_(cached.query_start_loc)
 
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
@@ -1224,10 +1253,16 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
-        if num_draft_tokens_per_req is not None:
+        if cached is not None:
+            expanded_idx_mapping, expanded_local_pos = cached.expanded_idx_mapping, cached.expanded_local_pos
+        elif num_draft_tokens_per_req is not None:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
+            if ll is not None:
+                ll.cache_indices(
+                    slot, idx_mapping, cu_num_logits, expanded_idx_mapping, expanded_local_pos, query_start_loc
+                )
 
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
@@ -1249,13 +1284,15 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
+        staged_indices = ll.try_stage_target_inputs(slot, num_reqs_padded, idx_mapping) if ll is not None else None
+        if staged_indices is None:
+            prepare_pos_seq_lens(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1269,18 +1306,21 @@ class NPUModelRunner(GPUModelRunner):
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        if staged_indices is None:
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
+        else:
+            logits_indices = staged_indices
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1330,7 +1370,9 @@ class NPUModelRunner(GPUModelRunner):
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
-            is_padding=self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
+            is_padding=self.input_buffers.is_padding[:6]
+            if staged_indices is not None
+            else self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
@@ -1342,6 +1384,8 @@ class NPUModelRunner(GPUModelRunner):
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
+        if staged_indices is not None and ll is not None and slot is not None:
+            ll.mark_staged_batch(input_batch, slot)
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
@@ -1383,6 +1427,10 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            if self._low_latency is not None:
+                output = self._low_latency.try_sample(hidden_states, input_batch, grammar_output)
+                if output is not None:
+                    return output, output.num_sampled, output.num_rejected
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
@@ -1637,6 +1685,13 @@ class NPUModelRunner(GPUModelRunner):
             and not spec.enable_adaptive_verification
         )
 
+    def _get_num_drafted_and_verified(self, input_batch):
+        if self._low_latency is not None:
+            counts = self._low_latency.try_get_drafted_and_verified(input_batch)
+            if counts is not None:
+                return counts
+        return super()._get_num_drafted_and_verified(input_batch)
+
     def postprocess_sampled(
         self,
         idx_mapping,
@@ -1647,6 +1702,11 @@ class NPUModelRunner(GPUModelRunner):
         draft_tokens=None,
     ):
         """Update device state and refresh exact CPU counts when required."""
+        if self._low_latency is not None and self._low_latency.try_postprocess_sampled(
+            sampled_tokens, num_sampled, num_rejected
+        ):
+            self._low_latency.activate_direct_draft_rows()
+            return
         if (
             self.use_pp
             and not self.is_last_pp_rank
@@ -1666,6 +1726,8 @@ class NPUModelRunner(GPUModelRunner):
                 query_start_loc,
                 draft_tokens,  # type: ignore[call-arg]
             )
+        if self._low_latency is not None:
+            self._low_latency.activate_direct_draft_rows()
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
@@ -1718,7 +1780,7 @@ class NPUModelRunner(GPUModelRunner):
             self._sync_num_computed_tokens()
             cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
             if cached_req_ids:
-                cached_indices = np.fromiter(
+                cached_indices: npt.NDArray[np.int64] = np.fromiter(
                     (req_id_to_index[req_id] for req_id in cached_req_ids),
                     dtype=np.int64,
                     count=len(cached_req_ids),

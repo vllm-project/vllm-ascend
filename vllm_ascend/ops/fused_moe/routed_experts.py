@@ -399,8 +399,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self,
         *args,
         n_shared_experts: int = 0,
+        physical_intermediate_size: int | None = None,
+        tp8_native_decode: bool = False,
         **kwargs,
     ):
+        if physical_intermediate_size is not None:
+            self.physical_intermediate_size = physical_intermediate_size
+            self.tp8_native_decode = tp8_native_decode
         with expert_offload_weights(self, get_ascend_config()):
             super().__init__(*args, **kwargs)
         if self.quant_config is None:

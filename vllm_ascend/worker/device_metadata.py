@@ -141,7 +141,7 @@ class DeviceMetadataExecutor:
                     if batch_descriptor is None:
                         self._stage_ready[frontier].record(self.stream)
                     else:
-                        self._external_stage_ready[(batch_descriptor, *frontier)].record(self.stream)
+                        self._external_stage_ready[(batch_descriptor, stage, task.group_id)].record(self.stream)
                     task_index += 1
 
     def wait(self, stage: DeviceMetadataStage, group_id: int) -> None:
@@ -153,7 +153,7 @@ class DeviceMetadataExecutor:
             if self._batch_descriptor is None:
                 stream.wait_event(self._stage_ready[frontier])
             else:
-                event = self._external_stage_ready[(self._batch_descriptor, *frontier)]
+                event = self._external_stage_ready[(self._batch_descriptor, stage, group_id)]
                 event.wait(stream)
                 event.reset(stream)
             self._waited_stages.add(frontier)
@@ -208,14 +208,29 @@ class TargetDeviceMetadata:
         self.executor = DeviceMetadataExecutor(capture_producers=True)
         self._tasks: tuple[DeviceMetadataTask, ...] = ()
         self._failed = False
+        from vllm_ascend.worker.v2.decode_specialization import create_metadata_replay_cache
+
+        self._replay_cache = create_metadata_replay_cache()
 
     def run_build(self, build_fn, **kwargs):
         full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
+        plan = None
+        if full_graph and not self._failed and not self._tasks and not self.executor.submission_in_flight:
+            try:
+                replayed, plan = self._replay_cache.try_replay_or_prepare(build_fn, kwargs)
+            except BaseException:
+                self._failed = True
+                raise
+            if replayed is not None:
+                return replayed
+        else:
+            self._replay_cache.reset()
         with self.build(kwargs["attn_groups"], full_graph):
             metadata = build_fn(**kwargs)
             for resource in metadata.values():
                 resource.device_metadata_executor = self.executor
-            return metadata
+        self._replay_cache.commit(plan)
+        return metadata
 
     @contextmanager
     def build(self, attn_groups, full_graph: bool):
@@ -279,6 +294,7 @@ class TargetDeviceMetadata:
 
     def reset_after_recovery(self) -> None:
         """Retain persistent buffers/events while retiring failed submissions."""
+        self._replay_cache.reset()
         self.executor.reset_after_recovery()
         self._tasks = ()
         self._failed = False

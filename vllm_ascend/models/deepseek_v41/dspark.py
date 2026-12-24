@@ -192,12 +192,16 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         self.target_layer_ids = list(config.dspark_target_layer_ids)
         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
         self.mtp_start_layer_idx = config.num_hidden_layers
+        from .low_latency import is_tp8_vocab_embedding_eligible
+
+        self.tp8_draft_embedding = is_tp8_vocab_embedding_eligible(config, vllm_config.parallel_config)
 
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "embed_tokens"),
+            disable_tp=self.tp8_draft_embedding,
         )
         self.layers = torch.nn.ModuleDict(
             {
@@ -275,6 +279,13 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         last_layer = self.layers[str(last_layer_idx)]
         last_layer.norm = self.norm
         last_layer.markov_head = self.markov_head
+        self._specialized_decoder = None
+        from .low_latency import is_low_latency_enabled
+
+        if is_low_latency_enabled():
+            from .low_latency.executor import DraftSpecializedDecoder
+
+            self._specialized_decoder = DraftSpecializedDecoder(self)
 
     def _store_standard_swa_kv(self, shared_kv, slot_mapping, attn=None):
         """Store materialized context KV rows in a non-native SWA cache.
@@ -311,6 +322,10 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         scatter_cache_sk(cache.kv_cache, slot_mapping, values)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        if not torch.compiler.is_compiling() and self._specialized_decoder is not None:
+            specialized = self._specialized_decoder.try_forward(input_ids, positions)
+            if specialized is not None:
+                return specialized
         hidden_states = self.embed_tokens(input_ids)
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel_moe:
@@ -325,8 +340,9 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
+        image_mask = prepare_mega_gate_image_mask(input_ids, self.config)
         last_layer = None
-        mhc_state = DecoderMHCState(image_token_mask=prepare_mega_gate_image_mask(input_ids, self.config))
+        mhc_state = DecoderMHCState(image_token_mask=image_mask)
         layers = tuple(self.layers.values())
         for idx, layer in enumerate(layers):
             last_layer = layer

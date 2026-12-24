@@ -284,6 +284,7 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    decode_replay: Any | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -557,6 +558,9 @@ def build_attn_metadata(
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
     # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
+    replay_jobs = None
+    if decode_replay is not None and packed_slot_groups and not flashmla_swa_groups and not batch_tq_slots:
+        replay_jobs = list(packed_slot_groups)
     if packed_slot_groups:
         from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
 
@@ -572,6 +576,17 @@ def build_attn_metadata(
         prepared_metadata_ids: set[int] = set()
         for layer_names, builder in step_metadata_builders:
             builder.prepare_step_metadata(attn_metadata, layer_names, rows, prepared_metadata_ids)
+    if decode_replay is not None and replay_jobs:
+        decode_replay.bind(
+            attn_metadata,
+            attn_groups,
+            common_v41_batch_metadata,
+            block_tables,
+            replay_jobs,
+            positions,
+            query_start_loc_gpu,
+            active_seq_lens,
+        )
     return attn_metadata
 
 

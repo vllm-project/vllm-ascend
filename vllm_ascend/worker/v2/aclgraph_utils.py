@@ -91,6 +91,11 @@ class AscendGraphManagerMixin:
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    graphs: dict[BatchExecutionDescriptor, Any]
+    _capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]]
+    pool: Any
+    capture_stream: Any
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -118,6 +123,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+        from vllm_ascend.worker.v2.decode_specialization import create_graph_policy
+
+        self._low_latency_graph = create_graph_policy(self)
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -152,10 +160,19 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
-            if self.graphs[desc].tasks:
-                result = self._updatable_graph_replay(desc, attn_metadata)
-            else:
-                result = super().run_fullgraph(desc)
+            primary = self.graphs[desc]
+            selected, use_short = self._low_latency_graph.select_graph_for_replay(desc, primary)
+            if use_short:
+                self.graphs[desc] = selected
+            try:
+                graph = self.graphs[desc]
+                result = (
+                    self._updatable_graph_replay(desc, attn_metadata) if graph.tasks else super().run_fullgraph(desc)
+                )
+                result = self._low_latency_graph.resolve_replay_outputs(graph, result)
+            finally:
+                if use_short:
+                    self.graphs[desc] = primary
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
@@ -191,12 +208,19 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        graph_policy = (
+            self._low_latency_graph
+            if self._low_latency_graph.is_eligible_for_target_capture(
+                use_aux_hidden_state_outputs=use_aux_hidden_state_outputs, pcp_manager=pcp_manager
+            )
+            else None
+        )
+        model = ModelWithContext(model, device_metadata=metadata, graph_policy=graph_policy)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
+                args = (
                     model,
                     model_state,
                     input_buffers,
@@ -204,16 +228,37 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     block_tables,
                     attn_groups,
                     kv_cache_config,
+                )
+                capture_kwargs.update(
                     pcp_manager=pcp_manager,
                     use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
-                    **capture_kwargs,
                 )
+                result = super().capture(*args, **capture_kwargs)
+                if graph_policy is not None:
+                    self._capture_short_graph(graph_policy, args, capture_kwargs)
+                return result
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+    def _capture_short_graph(self, policy, args, kwargs) -> None:
+        desc = policy.should_capture_short_graph()
+        if desc is None:
+            return
+        original, descs, pool, stream = self.graphs, self._capture_descs, self.pool, self.capture_stream
+        try:
+            self.graphs = {}
+            self._capture_descs = {CUDAGraphMode.FULL: [desc]}
+            self.pool = torch.npu.graph_pool_handle()
+            policy.capturing_short = True
+            super().capture(*args, **kwargs)
+            policy.register_short_graph(desc, self.graphs[desc])
+        finally:
+            policy.capturing_short = False
+            self.graphs, self._capture_descs, self.pool, self.capture_stream = original, descs, pool, stream
 
 
 class ModelWithContext(nn.Module):
@@ -221,14 +266,24 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        graph_policy=None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.graph_policy = graph_policy
 
     def forward(self, *args, **kwargs):
+        from vllm_ascend.worker.v2.decode_specialization import should_skip_compiled_graph
+
         forward_context = get_forward_context()
         # In warmup phase, capturing=False by default.
         # when capturing, we need to set capturing=True in forward context.
@@ -241,11 +296,50 @@ class ModelWithContext(nn.Module):
         if self.is_draft_model_prefill:
             _EXTRA_CTX.is_draft_model_prefill = True
 
+        policy = self.graph_policy
+        short = (
+            policy is not None
+            and policy.capturing_short
+            and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+        )
+        token_tensor = args[0] if args else kwargs.get("input_ids")
+        if not isinstance(token_tensor, torch.Tensor):
+            token_tensor = args[1] if len(args) > 1 else kwargs.get("positions")
+        num_tokens = token_tensor.shape[0] if isinstance(token_tensor, torch.Tensor) and token_tensor.ndim >= 1 else 0
+        skip_compiled = should_skip_compiled_graph(
+            has_target_policy=policy is not None,
+            is_draft_model=self.is_draft_model,
+            is_draft_prefill=self.is_draft_model_prefill,
+            num_tokens=num_tokens,
+        )
+        prev_skip_compiled = getattr(forward_context, "skip_compiled", False)
+        if skip_compiled:
+            forward_context.skip_compiled = True
+        if short:
+            previous = forward_context.additional_kwargs
+            forward_context.additional_kwargs = dict(
+                previous, dsv41_short_graph=True, dsv41_short_replay_upper_bound=512
+            )
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
+            result = self.original_model(*args, **kwargs)
+            if (
+                policy is not None
+                and _EXTRA_CTX.capturing
+                and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            ):
+                from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
+
+                graph = _ACTIVE_GRAPH.get()
+                if isinstance(graph, UpdatableGraph):
+                    return policy.retain_capture_outputs(graph, result)
+            return result
         finally:
+            if skip_compiled:
+                forward_context.skip_compiled = prev_skip_compiled
+            if short:
+                forward_context.additional_kwargs = previous
             # Breakable PIECEWISE records metadata events before capture.
             # run_pw_graph retires unused producers after the last segment closes.
             if self.device_metadata is not None and (

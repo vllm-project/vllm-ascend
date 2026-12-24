@@ -61,9 +61,51 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
-    # the group-agreed capacity and trim the logits back (no _sample_sequential
-    # override, upstream sampling logic untouched).
+    # the group-agreed capacity and trim the logits back. Fine-grained TP
+    # continues to use upstream sequential sampling.
     _lmhead_tp_sample_draft_supported = True
+
+    @property
+    def _low_latency_spec(self):
+        ctrl = getattr(self, "_ll_controller", None)
+        if ctrl is None:
+            from vllm_ascend.worker.v2.decode_specialization import create_speculator_hook
+
+            ctrl = create_speculator_hook(self)
+            self._ll_controller = ctrl
+        return ctrl
+
+    def _prepare_graph_replay(
+        self, input_batch, num_graph_reqs, last_hidden_states, aux_hidden_states, num_rejected, dummy_run
+    ):
+        if self._low_latency_spec.should_skip_replay_prep(num_graph_reqs, dummy_run):
+            return
+        return super()._prepare_graph_replay(
+            input_batch, num_graph_reqs, last_hidden_states, aux_hidden_states, num_rejected, dummy_run
+        )
+
+    def _prepare_graph_forward(self, num_reqs, attn_metadata):
+        if self._low_latency_spec.try_prepare_graph_forward(num_reqs, attn_metadata):
+            return
+        return super()._prepare_graph_forward(num_reqs, attn_metadata)
+
+    def _run_model(
+        self,
+        num_tokens,
+        attn_metadata,
+        slot_mappings,
+        num_tokens_across_dp,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    ):
+        with self._low_latency_spec.run_model_scope(num_tokens, cudagraph_runtime_mode):
+            return super()._run_model(
+                num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode
+            )
+
+    def _sample_sequential(self, num_reqs, head_hidden):
+        if self._low_latency_spec.try_sample_sequential(num_reqs, head_hidden):
+            return
+        return super()._sample_sequential(num_reqs, head_hidden)
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
@@ -305,6 +347,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 parallel_config=self.attn_vllm_config.parallel_config,
                 transform_model_metadata=transform_model_metadata,
             ),
+            self._low_latency_spec.markov_prep_scope(num_reqs, batch_desc),
         ):
             attn_metadata = super()._build_attn_metadata(
                 num_reqs=num_reqs,
@@ -369,22 +412,23 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 # Vocabulary collectives need the same query pass on active and idle DP peers.
                 num_speculative_tokens = 0 if sync_state.skip_drafts else None
         self.draft_graph_replay_metadata = None
-        return super().propose(
-            input_batch,
-            attn_metadata,
-            slot_mappings,
-            last_hidden_states,
-            aux_hidden_states,
-            num_sampled,
-            num_rejected,
-            last_sampled,
-            next_prefill_tokens,
-            temperature,
-            seeds,
-            sync_state,
-            dummy_run,
-            skip_attn_for_dummy_run,
-            mm_inputs,
-            is_profile=is_profile,
-            num_speculative_tokens=num_speculative_tokens,
-        )
+        with self._low_latency_spec.propose_scope(input_batch):
+            return super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                sync_state,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )

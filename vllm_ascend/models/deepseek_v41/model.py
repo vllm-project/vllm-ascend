@@ -164,6 +164,7 @@ from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
+    from vllm_ascend.models.deepseek_v41.low_latency import DeferredEngramPost, TailAuxCollector
     from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
 
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
@@ -214,6 +215,7 @@ class DeepseekV41MLP(nn.Module):
         reduce_results: bool = True,
         is_sequence_parallel=False,
         prefix: str = "",
+        tp8_shard=None,
     ) -> None:
         super().__init__()
 
@@ -221,6 +223,8 @@ class DeepseekV41MLP(nn.Module):
         # across the ranks within the tp_group. In this case the weights are
         # replicated and no collective ops are needed.
         # Otherwise we use standard TP with an allreduce at the end.
+        if tp8_shard is not None:
+            intermediate_size = tp8_shard.width * 8
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
@@ -238,6 +242,8 @@ class DeepseekV41MLP(nn.Module):
             disable_tp=is_sequence_parallel,
             prefix=f"{prefix}.down_proj",
         )
+        if tp8_shard is not None:
+            tp8_shard.bind_shared(self.gate_up_proj, self.down_proj)
         if swiglu_limit is not None:
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
         else:
@@ -264,6 +270,7 @@ class DeepseekV41MoE(nn.Module):
         self.tp_rank = get_tensor_model_parallel_rank()
         layer_idx = int(prefix.split(sep=".")[-2])
         self.layer_idx = layer_idx
+        self.is_draft_layer = is_draft_layer
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.5)
         self.swiglu_limit = getattr(config, "swiglu_limit", None)
 
@@ -287,6 +294,24 @@ class DeepseekV41MoE(nn.Module):
 
         # Keep the configured placement for static snapshots and other MoE backends.
         ascend_config = get_ascend_config()
+        self.tp8_decode_shard = None
+        if ascend_config.decode_backend == "latency_specialized":
+            from .low_latency.moe import resolve_tp8_shard
+
+            self.tp8_decode_shard = resolve_tp8_shard(
+                config,
+                parallel_config,
+                ascend_config,
+                quant_config,
+                self.tp_size,
+                self.tp_rank,
+                layer_idx,
+                is_draft_layer,
+            )
+        if self.tp8_decode_shard is not None:
+            self.ep_group = None
+            self.ep_rank = 0
+            self.ep_size = 1
         self.enable_eplb = parallel_config.enable_eplb
         self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
         if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
@@ -315,6 +340,7 @@ class DeepseekV41MoE(nn.Module):
                 is_sequence_parallel=self.is_sequence_parallel,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
+                tp8_shard=self.tp8_decode_shard,
             )
 
         self.hash = layer_idx < config.num_hash_layers and not is_draft_layer
@@ -342,13 +368,23 @@ class DeepseekV41MoE(nn.Module):
             self.gate.tid2eid = None
             self.gate.e_score_correction_bias = nn.Parameter(torch.empty(config.n_routed_experts, dtype=torch.float32))
 
+        moe_kwargs: dict[str, Any] = {}
+        if self.tp8_decode_shard is not None:
+            moe_kwargs["routed_experts_args"] = {
+                "physical_intermediate_size": self.tp8_decode_shard.width,
+                "tp8_native_decode": not self.hash,
+            }
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             gate=self.gate,
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
-            intermediate_size=config.moe_intermediate_size,
+            intermediate_size=(
+                config.moe_intermediate_size
+                if self.tp8_decode_shard is None
+                else self.tp8_decode_shard.width * self.tp_size
+            ),
             renormalize=config.norm_topk_prob,
             quant_config=quant_config,
             prefix=f"{prefix}.experts",
@@ -366,7 +402,10 @@ class DeepseekV41MoE(nn.Module):
             is_sequence_parallel=self.is_sequence_parallel,
             n_shared_experts=config.n_shared_experts if self.is_fusion_moe_shared_experts_enabled else 0,
             hash_indices_table=self.gate.tid2eid,
+            **moe_kwargs,
         )
+        if self.tp8_decode_shard is not None:
+            self.tp8_decode_shard.bind_routed(self.experts.routed_experts, self.n_routed_experts)
 
     def forward_after_mega_mhc(
         self,
@@ -427,6 +466,12 @@ class DeepseekV41MoE(nn.Module):
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        if self.tp8_decode_shard is not None:
+            from .low_latency.moe import forward_tp8_packed_moe
+
+            packed_out = forward_tp8_packed_moe(self, hidden_states, input_ids)
+            if packed_out is not None:
+                return packed_out
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         # TODO: We can replace the all_reduce at the end of attn with a
@@ -1138,11 +1183,23 @@ class DecoderMHCState:
     attention_inputs: tuple[torch.Tensor, MHCMixes] | None = None
     attention_qkv: tuple[torch.Tensor, torch.Tensor] | None = None
     image_token_mask: torch.Tensor | None = None
+    fuse_next_engram_post: bool = False
+    engram_post: DeferredEngramPost | None = None
+    fuse_tail_post_collapse: bool = False
+    tail_post_collapsed: bool = False
+    tail_aux: TailAuxCollector | None = None
+    defer_tail_lmhead: bool = False
+    deferred_tail_lmhead: Any = None
 
 
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
-    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
+    if input_ids is None or not getattr(config, "vision_n_layers", 0):
         return None
+    if not is_deepgemm_mega_moe_requested():
+        from .low_latency import is_specialized_decode_enabled
+
+        if not is_specialized_decode_enabled():
+            return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
@@ -1326,7 +1383,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 base=self.hc_ffn_base,
                 norm=norm,
             )
-            # A direct write into the expert buffer needs the unchanged local token layout.
+            # Only local MegaMoE can consume mHC output directly. TP8 always
+            # consumes BF16 via self.mlp below, keeping the token axis dynamic.
             fused_ffn = getattr(self.mlp, "forward_after_mega_mhc", None)
             if (
                 fused_ffn is not None
@@ -1472,13 +1530,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.topk_indices_buffer = topk_indices_buffer
 
         if get_pp_group().is_first_rank:
+            from .low_latency import is_tp8_vocab_embedding_eligible
+
+            self.tp8_target_embedding = is_tp8_vocab_embedding_eligible(config, vllm_config.parallel_config)
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 quant_config=quant_config,
                 prefix=f"{prefix}.embed_tokens",
+                disable_tp=self.tp8_target_embedding,
             )
         else:
+            self.tp8_target_embedding = False
             self.embed_tokens = PPMissingLayer()
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
@@ -1550,6 +1613,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         for layer in self.layers:
             if isinstance(layer, DeepseekV41DecoderLayer):
                 layer.self_attn.shared_state = self.shared_attention_state
+        self._specialized_decoder = None
+        from .low_latency import is_low_latency_enabled
+
+        if is_low_latency_enabled():
+            from .low_latency.executor import TargetSpecializedDecoder
+
+            self._specialized_decoder = TargetSpecializedDecoder(self)
         self.pp_cache_transport = make_pp_cache_transport(
             vllm_config, config, prefix, self.start_layer, self.end_layer, self.shared_attention_state, topology
         )
@@ -2447,6 +2517,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         engram_mask_ready_event=None,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
+        if not torch.compiler.is_compiling() and self._specialized_decoder is not None:
+            specialized = self._specialized_decoder.try_forward(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                engram_lookups=engram_lookups,
+                engram_mask=engram_mask,
+                engram_pending=engram_pending,
+                engram_graph_events=engram_graph_events,
+                lookback_token_ids=lookback_token_ids,
+                engram_mask_ready_event=engram_mask_ready_event,
+                use_sequence_parallel=use_sequence_parallel,
+            )
+            if specialized is not None:
+                return specialized
         pp_group = get_pp_group()
         full_num_tokens = positions.shape[0]
         if pp_group.is_first_rank:
@@ -2496,8 +2582,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
             pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
             pre_mix[:, 0] = 1.0
-        last_layer = None
         image_token_mask = prepare_mega_gate_image_mask(input_ids, self.config) if input_ids is not None else None
+        last_layer = None
         mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
         fusion_end = self.end_layer if self.decoder_replay_layers is None else self.decoder_replay_start
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)

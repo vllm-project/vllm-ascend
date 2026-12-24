@@ -787,8 +787,21 @@ class NPUPlatform(Platform):
             reserved_mc2_mask = get_mc2_mask()
             if reserved_mc2_mask is not None:
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
-                mc2_mask[:num_actual_tokens] = True
-                mc2_mask[num_actual_tokens:] = False
+                if (
+                    type(num_actual_tokens) is int
+                    and 0 <= num_actual_tokens <= 8
+                    and mc2_mask.device.type == "npu"
+                    and mc2_mask.dtype == torch.bool
+                    and mc2_mask.shape == (8,)
+                    and mc2_mask.is_contiguous()
+                    and mc2_mask.storage_offset() % 8 == 0
+                    and not torch.compiler.is_compiling()
+                ):
+                    word = int.from_bytes(bytes([1]) * num_actual_tokens, byteorder="little")
+                    mc2_mask.view(torch.int64).fill_(word)
+                else:
+                    mc2_mask[:num_actual_tokens] = True
+                    mc2_mask[num_actual_tokens:] = False
         extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,

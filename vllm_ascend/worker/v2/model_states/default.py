@@ -54,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.decode_specialization import resolve_short_graph_bound
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32
@@ -112,6 +113,7 @@ class AscendModelState(DefaultModelState):
     # non-zero calibration state pages and excludes oversized calibration batches.
     c2_calibration: "C2Calibration | None" = None
     device_metadata: "TargetDeviceMetadata | None" = None
+    dsv41_short_replay_upper_bound: int | None = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -573,6 +575,7 @@ class AscendModelState(DefaultModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         """Override prepare_attn method because `build_attn_metadata` is different from vllm."""
+        self.dsv41_short_replay_upper_bound = None
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
         if for_capture:
             expert_offload.prepare_capture(self.model, input_batch)
@@ -789,6 +792,11 @@ class AscendModelState(DefaultModelState):
             )
             if self.decoder_replay is not None or (xlite_cfg is not None and xlite_cfg.enabled)
             else None,
+        )
+        self.dsv41_short_replay_upper_bound = (
+            None
+            if for_capture or pcp_context is not None
+            else resolve_short_graph_bound(input_batch, self.attn_metadata, cudagraph_mode)
         )
         self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
         restored = False

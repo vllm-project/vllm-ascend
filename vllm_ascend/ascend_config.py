@@ -919,6 +919,10 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    # Unified vLLM specialized decode switch (RFC #60904 / PR #67315).
+    # Equivalent to `--monokernel`; `"latency_specialized"` enables hardware-specialized
+    # low-latency decode with fail-fast startup validation.
+    decode_backend: Literal["auto", "latency_specialized"] = "auto"
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -1304,7 +1308,24 @@ class AscendConfig:
 
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
+        self._resolve_decode_backend(vc)
         return self
+
+    def _resolve_decode_backend(self, vllm_config: VllmConfig) -> None:
+        """Align ``decode_backend='latency_specialized'`` / ``--monokernel`` (vLLM PR #67315)."""
+        if getattr(getattr(vllm_config, "kernel_config", None), "monokernel", False):
+            self.decode_backend = "latency_specialized"
+        if self.decode_backend != "latency_specialized":
+            return
+        if not is_draft_config_context():
+            from vllm_ascend.models.deepseek_v41.low_latency import validate_specialized_decode_deployment
+
+            validate_specialized_decode_deployment(vllm_config)
+        # Unify NZ weight layout selection under `decode_backend="latency_specialized"` so
+        # callers never have to pair it with an explicit `weight_nz_mode` knob.
+        raw_additional = vllm_config.additional_config or {}
+        if not isinstance(raw_additional, dict) or "weight_nz_mode" not in raw_additional:
+            self.weight_nz_mode = 2
 
     def _derive_eplb_config(self, vllm_config: VllmConfig) -> None:
         """Validate and derive the EPLB settings that come from ``additional_config``.

@@ -215,6 +215,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_cache_offsets: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
+    native_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
@@ -1030,6 +1031,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # Wider blocks could overwrite that row even if only the anchor survives.
         return min(max_decode_query_len(vllm_config), STATE_RING_ROWS)
 
+    _native_smla = False
+    _native_qli = False
+
     def __init__(
         self,
         kv_cache_spec,
@@ -1055,6 +1059,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self.common_v41_smla_metadata: dict[Hashable, Any] = {}
         self._request_counts_metadata: dict[str, int] = {}
         self._supports_device_ops = getattr(device, "type", "cpu") != "cpu"
+        from vllm_ascend.models.deepseek_v41.low_latency import is_specialized_decode_enabled
+
+        native_decode = self._supports_device_ops and is_specialized_decode_enabled()
+        self._native_smla = native_decode and type(self) in (
+            AscendDSAV41MetadataBuilder,
+            AscendDSAV41SWAMetadataBuilder,
+        )
+        self._native_qli = native_decode and type(self) in (
+            AscendDSAV41MetadataBuilder,
+            AscendDSAV41IndexerMetadataBuilder,
+        )
         # Allocate both decode and prefill owners before graph capture.
         self._build_query_metadata = build_query_metadata
         self._build_compressor_metadata = build_compressor_metadata
@@ -1120,6 +1135,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self._a5_smla_metadata = None
             self._a5_smla_length_rows = None
         self._a5_smla_plans: dict[int, torch.Tensor] = {}
+        self._native_smla_buffers: dict[tuple[int, int], torch.Tensor] = {}
         self._a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._c2_ring_metadata = torch.zeros(5 * compressor_reqs, dtype=torch.int32, device=device)
         self._c2_complete_mask = torch.zeros(compressor_tokens, dtype=torch.bool, device=device)
@@ -1356,6 +1372,19 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
     ) -> AscendDSAV41Metadata:
         """Preserve the generic non-PCP and legacy CP metadata contract."""
         req = self._new_req_metadata(common, num_actual_reqs)
+        if (
+            self._build_query_metadata
+            and build_query
+            and update_cache
+            and self._native_smla
+            and req.cache_kind == "swa"
+            and self._try_draft_swa_inputs(common, req, **kwargs)
+        ):
+            if not getattr(req, "native_smla_plans", None):
+                AscendDSAV41AttentionMetadataBuilder._build_smla_metadata(
+                    self, common, req, max_ori_seq_len=req.max_seq_len, **kwargs
+                )
+            return req
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)
@@ -1367,6 +1396,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             AscendDSAV41IndexerMetadataBuilder._build_qli_metadata(self, common, req, **kwargs)
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
         return req
+
+    def _try_draft_swa_inputs(self, common, req: AscendDSAV41Metadata, **kwargs) -> bool:
+        from vllm_ascend.models.deepseek_v41.low_latency.attention import maybe_build_draft_swa_inputs
+
+        return maybe_build_draft_swa_inputs(self, common, req, **kwargs)
 
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
@@ -1821,9 +1855,19 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 or kwargs.get("replay_start") is not None
                 else 0
             )
+            from vllm_ascend.models.deepseek_v41.low_latency.attention import build_native_smla_plans, decode_rows
+
+            native_only = (
+                self._native_smla
+                and self._device_metadata_in_graph
+                and decode_rows(req) in (5, 6)
+                and n_local_heads == 8
+                and head_dim == 512
+                and self._a5_smla_metadata.numel() == 1024
+            )
             visible = None
             visible_submission = None
-            for plan_ratio in ratios:
+            for plan_ratio in () if native_only else ratios:
                 plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
                 shared_plan = self.common_v41_smla_metadata.get(plan_key)
                 if shared_plan is not None:
@@ -1906,6 +1950,16 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     build_a5_smla_metadata,
                 )
             req.smla_metadata = req.a5_smla_plans.get(0)
+            build_native_smla_plans(
+                self,
+                common,
+                req,
+                ratios,
+                metadata_tokens=metadata_tokens,
+                noncausal=noncausal,
+                index_topk=index_topk,
+                mask_key=mask_key,
+            )
 
         if self._supports_device_ops and not self._uses_a5_packed_cache and req.cache_kind in {"swa", "long_kv"}:
             has_compressed = operator_ratio in (1, 2)
@@ -1962,6 +2016,10 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         req = self._new_req_metadata(common, num_actual_reqs)
         build_query = self._build_query_metadata and bool(build_query)
         update_cache = bool(update_cache)
+        if build_query and update_cache and self._native_smla and self._try_draft_swa_inputs(common, req, **kwargs):
+            if not getattr(req, "native_smla_plans", None):
+                self._build_smla_metadata(common, req, max_ori_seq_len=req.max_seq_len, **kwargs)
+            return req
         if build_query or update_cache:
             self._prepare_rope(common, req, **kwargs)
         if build_query:
@@ -2046,12 +2104,19 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 )
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
+                from vllm_ascend.models.deepseek_v41.low_latency.attention import prepare_qli_decode_table_hook
+
+                try_copy_qli = prepare_qli_decode_table_hook(
+                    self, common, req, index_topk, candidate_blocks, candidate_block_size, residual
+                )
 
                 def build_qli_metadata() -> None:
                     if req.num_actual_tokens == 0 and not metadata_in_graph:
                         self._qli_metadata.zero_()
                         return
                     assert self._device_backend is not None
+                    if try_copy_qli is not None and try_copy_qli():
+                        return
                     value = self._device_backend.quant_lightning_indexer_metadata(
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
                         seqused_k=req.cache_seq_lens,
