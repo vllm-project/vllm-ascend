@@ -56,6 +56,8 @@ def test_npu_worker_releases_handlers_before_mmap() -> None:
             calls.append(self.name)
 
     class FakeRegion:
+        _created_for_peers = False
+
         def cleanup(self):
             calls.append("mmap")
 
@@ -81,6 +83,8 @@ def test_npu_worker_supports_shared_region_view_apis(
     captured_cpu_tensors = []
 
     class FakeRegion:
+        _created_for_peers = False
+
         def cleanup(self):
             pass
 
@@ -174,6 +178,7 @@ def test_npu_worker_marks_pinned_allocator_for_migration_skip(
 
 def test_npu_worker_cleans_shared_region_for_unsupported_view_api() -> None:
     class FakeRegion:
+        _created_for_peers = False
         cleaned = False
 
         def cleanup(self):

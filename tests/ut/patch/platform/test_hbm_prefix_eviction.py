@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel import WorkerRecoveryResult
 
 
@@ -154,7 +155,7 @@ def test_cancelled_batch_blocks_released_only_before_hbm_reset(mode):
     from vllm.v1.core.sched.scheduler import Scheduler
 
     events = []
-    freed = []
+    freed: list[object] = []
     blocks = [object(), object()]
     scheduler = NS(
         defer_block_free=True,
@@ -162,7 +163,9 @@ def test_cancelled_batch_blocks_released_only_before_hbm_reset(mode):
         processed_step_seq=2,
         # CoW can retain a block beyond the last scheduled step.
         deferred_frees=deque([(4, blocks[:1]), (5, blocks[1:])]),
-        kv_cache_manager=NS(block_pool=NS(free_blocks=lambda values: freed.extend(values))),
+        kv_cache_manager=NS(block_pool=NS(free_blocks=freed.extend))
+        if vllm_version_is("0.35.0")
+        else NS(free_blocks=freed.extend),
     )
     scheduler._drain_deferred_frees = lambda: Scheduler._drain_deferred_frees(scheduler)
 
@@ -283,7 +286,7 @@ def test_abort_recovery_releases_pd_requests_before_prefix_reset(hbm):
     for req in requests.values():
         req.is_finished = lambda req=req: RequestStatus.is_finished(req.status)
     owned = {key: [object()] for key in requests}
-    freed = []
+    freed: list[object] = []
     scheduler = NS(
         requests=requests,
         connector=NS(connector_scheduler=NS(_reqs_in_batch=set(), _reqs_need_recv={}, _reqs_need_send={})),
@@ -304,9 +307,12 @@ def test_abort_recovery_releases_pd_requests_before_prefix_reset(hbm):
         deferred_frees=deque(),
         kv_cache_manager=NS(
             pop_blocks_for_free=lambda req: owned.pop(req.request_id),
-            block_pool=NS(free_blocks=lambda blocks: freed.extend(blocks)),
         ),
     )
+    if vllm_version_is("0.35.0"):
+        scheduler.kv_cache_manager.block_pool = NS(free_blocks=freed.extend)
+    else:
+        scheduler.kv_cache_manager.free_blocks = freed.extend
     # Isolate the finish hook; exercise the real abort and block-release paths.
     scheduler._free_request = Mock()
     Scheduler.finish_requests(scheduler, None, RequestStatus.FINISHED_ABORTED)

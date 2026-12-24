@@ -126,7 +126,7 @@ class TestHY4FlashMLA(unittest.TestCase):
             learnable_sink_param=torch.linspace(-2, 2, 64),
             flashmla_cache=None,
         )
-        self.api.initialize_cache(layer, capacity, cache.shape[2], cache.device)
+        self.api.initialize_cache(layer, capacity, cache.device)
         return layer
 
     def metadata(self, lengths, queries, requests, live=None):
@@ -157,7 +157,7 @@ class TestHY4FlashMLA(unittest.TestCase):
                 self.assertEqual(a.flashmla_cache.nbytes, c.flashmla_cache.nbytes)
                 self.assertEqual(a.flashmla_cache.nbytes, (1 + 3 * pages) * 128 * 576 * 2)
                 old = a.flashmla_cache
-                self.api.initialize_cache(a, 3, page, raw.device)
+                self.api.initialize_cache(a, 3, raw.device)
                 self.assertIs(old, a.flashmla_cache)
                 self.assertEqual(a.flashmla_cache.count_nonzero(), 0)
 
@@ -207,6 +207,20 @@ class TestHY4FlashMLA(unittest.TestCase):
             rtol=0,
             atol=0,
         )
+
+        # Read across a 64-token C8 page boundary when restoring history
+        # into the BF16 ring, which uses 128-token pages.
+        positions = torch.tensor([[63, 64]])
+        slots = (1 + 2 * 6) * 128 + positions
+        plan = SimpleNamespace(seed_positions=positions, seed_slots=slots)
+        self.api.seed_decode_cache(layer, admission, plan)
+        torch.testing.assert_close(
+            layer.flashmla_cache.view(-1, 576)[slots[0]],
+            expected[[62, 7 * 64 - 1]],
+            rtol=0,
+            atol=0,
+        )
+
         # A different short request reuses state slot 2 and the same C8 pages.
         raw[:, :512] = 0
         admission.seq_lens = (30,)  # CPU async upper bound exceeds the exact device length.

@@ -7,7 +7,6 @@ from typing import Any, ClassVar, Literal
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -599,7 +598,6 @@ class Glm5NextDecoderLayer(nn.Module):
         return residual, post, comb, layer_input
 
 
-@support_torch_compile
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
 

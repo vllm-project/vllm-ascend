@@ -29,9 +29,10 @@ branch here means updating that file in the same commit.
 Environment variables (all optional; "" means unset):
 
 Job results and selection outputs:
-  PRE_COMMIT_RESULT (also reports the lint-image skip), CPU_UT_RESULT, SELECT_TESTS_RESULT,
-  RUN_SELECTED_TESTS_RESULT, RUN_SELECTED_TESTS_A5_RESULT,
-  HAS_TESTS, HAS_UT, HAS_TESTS_A5            (raw select-tests outputs)
+  PRE_COMMIT_RESULT (also reports the lint-image skip), CPU_UT_RESULT, CODEQL_RESULT,
+  SELECT_TESTS_RESULT,
+  RUN_SELECTED_TESTS_RESULT,
+  HAS_TESTS, HAS_UT                          (raw select-tests outputs)
   SRC_FILTER, NON_UT_SRC_FILTER, CI_PIPELINE_LOGIC_FILTER, UT_RELEVANT,
   SELECTION_SOURCE, MATCHED_MODULES, COVERAGE_CONFIG_ERRORS
 Gate step outcomes and waiver facts:
@@ -41,7 +42,7 @@ Live nightly-label check (the runner sets GITHUB_REPOSITORY itself):
   GITHUB_REPOSITORY, PR_NUMBER, GH_TOKEN,
   NIGHTLY_LABEL_FILE, NIGHTLY_LABEL_BYPASS_FILE
 Label facts (defined once as pre-commit outputs in pr_test.yaml):
-  HAS_MAIN2MAIN, HAS_READY_PRECISE, HAS_READY_A5
+  HAS_MAIN2MAIN, HAS_READY_PRECISE
 Summary-only facts:
   VLLM_TARGET, VLLM_REF
 """
@@ -203,6 +204,7 @@ def print_summary(env: Mapping[str, str], has_nightly_failure: str) -> None:
     print("=== CI Gate Summary ===")
     print(f"pre-commit: {env.get('PRE_COMMIT_RESULT', '')}")
     print(f"cpu-ut: {env.get('CPU_UT_RESULT', '')}")
+    print(f"codeql: {env.get('CODEQL_RESULT', '')}")
     print(f"has_ut: {env.get('HAS_UT', '')}")
     print(f"ut_relevant: {env.get('UT_RELEVANT', '')}")
     print(f"src filter: {env.get('SRC_FILTER', '')}")
@@ -211,13 +213,7 @@ def print_summary(env: Mapping[str, str], has_nightly_failure: str) -> None:
     print(f"vllm target: {env.get('VLLM_TARGET', '')} (ref: {env.get('VLLM_REF', '')})")
     print(f"select-tests: {selection_result} (source: {env.get('SELECTION_SOURCE') or 'unknown'})")
     print(f"has_tests: {'true' if env.get('HAS_TESTS') == 'true' else 'false'}")
-    print(f"has_tests_a5: {'true' if env.get('HAS_TESTS_A5') == 'true' else 'false'}")
-    print(
-        "labels: "
-        f"main2main={env.get('HAS_MAIN2MAIN', '')} "
-        f"ready-precise={env.get('HAS_READY_PRECISE', '')} "
-        f"ready-a5={env.get('HAS_READY_A5', '')}"
-    )
+    print(f"labels: main2main={env.get('HAS_MAIN2MAIN', '')} ready-precise={env.get('HAS_READY_PRECISE', '')}")
     print(f"nightly-failure label: {has_nightly_failure}")
     matched_modules = env.get("MATCHED_MODULES", "")
     if selection_result == "success" and matched_modules.strip():
@@ -264,6 +260,13 @@ def report_cpu_ut(env: Mapping[str, str], reasons: list[str]) -> None:
         )
 
 
+def report_codeql(env: Mapping[str, str]) -> None:
+    """CodeQL is advisory only and never blocks the merge gate."""
+    codeql_result = env.get("CODEQL_RESULT", "")
+    if codeql_result in ("failure", "cancelled"):
+        print(f"::warning::CodeQL security scan ended as '{codeql_result}'; not blocking the merge gate.")
+
+
 def report_codeowners(env: Mapping[str, str], reasons: list[str]) -> None:
     """The CODEOWNERS gate runs unconditionally (including /run-triggered runs).
 
@@ -287,7 +290,7 @@ def report_codeowners(env: Mapping[str, str], reasons: list[str]) -> None:
 
 
 def report_selection_skipped(env: Mapping[str, str], reasons: list[str]) -> None:
-    """select-tests skips only for ready-a5-alone runs: decide what that means.
+    """select-tests skips when the run was cancelled: decide what that means.
 
     Docs-only skips pass; source changes still need a run-enabling label.
     """
@@ -328,7 +331,7 @@ def validate_selection_outputs(env: Mapping[str, str], reasons: list[str]) -> No
     gate through the reported reason alone instead of silently meaning
     "no tests selected".
     """
-    for key in ("HAS_TESTS", "HAS_UT", "HAS_TESTS_A5"):
+    for key in ("HAS_TESTS", "HAS_UT"):
         value = env.get(key, "")
         if value not in ("true", "false"):
             add_reason(reasons, f"Invalid or missing {key.lower()} output: '{value}'")
@@ -359,7 +362,7 @@ def report_unlabeled(env: Mapping[str, str], reasons: list[str]) -> None:
 
 
 def report_npu_e2e(env: Mapping[str, str], reasons: list[str]) -> None:
-    """Judge the E2E suites a labeled run selected: main+release and A5.
+    """Judge the E2E suite a labeled run selected: main+release.
 
     A job that exceeds timeout-minutes is reported by GitHub as 'cancelled',
     not 'failure' (the selected-tests job timeout defaults to 120 minutes in
@@ -387,18 +390,6 @@ def report_npu_e2e(env: Mapping[str, str], reasons: list[str]) -> None:
                 f" the run-selected-tests matrix above{per_version} and fix the"
                 " failing test(s) or the code change that broke them.",
             )
-    if env.get("HAS_TESTS_A5") == "true":
-        a5_result = env.get("RUN_SELECTED_TESTS_A5_RESULT", "")
-        print(f"run-selected-tests-a5: {a5_result}")
-        if a5_result == "skipped" and env.get("HAS_READY_A5") != "true":
-            print("::notice::run-selected-tests-a5 was skipped because ready-a5 is not set")
-        elif a5_result != "success":
-            add_reason(
-                reasons,
-                f"The A5 test suite ended as '{a5_result}', expected 'success'"
-                f" ({RUN_SELECTED_TESTS_TIMEOUT_NOTE}). Open the"
-                " run-selected-tests-a5 job above for details.",
-            )
 
 
 def collect_reasons(env: Mapping[str, str]) -> list[str]:
@@ -409,6 +400,7 @@ def collect_reasons(env: Mapping[str, str]) -> list[str]:
 
     report_pre_commit(env, reasons)
     report_cpu_ut(env, reasons)
+    report_codeql(env)
     report_codeowners(env, reasons)
 
     if pre_commit_result == "success":

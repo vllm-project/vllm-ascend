@@ -125,6 +125,7 @@ def _make_vllm_config(producer=False):
 
     parallel_config = vllm_config.parallel_config
     parallel_config.tensor_parallel_size = 1
+    parallel_config.prefill_context_parallel_size = 1
     parallel_config.pipeline_parallel_size = 1
     parallel_config.data_parallel_size = 1
     parallel_config.data_parallel_index = 0

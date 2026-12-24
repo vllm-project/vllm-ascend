@@ -636,9 +636,19 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return (0, 0, 1) if local_group == owner else None
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
             raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__}")
-        if local_dcp_size > 1 or remote_dcp_size > 1:
-            raise ValueError(f"Push DCP does not support cache spec {type(spec).__name__}")
-        if self.pcp_rank != rank[1] % self.pcp_size:
+        # Sliding-window suffix alignment does not intersect DCP stripes.
+        if isinstance(spec, SlidingWindowSpec) and (local_dcp_size > 1 or remote_dcp_size > 1):
+            raise ValueError("Push DCP does not support cache spec SlidingWindowSpec")
+        # TP partitions heads. Within a fixed TP rank, PCP peers are either
+        # replicas or the sequence shards of one complete DCP group.
+        if local_dcp_size not in (1, self.pcp_size) or remote_dcp_size not in (1, remote.pcp_size):
+            raise ValueError("GQA Push requires DCP to span exactly the PCP axis on each sharded peer")
+        if local_dcp_size > 1 and self.dcp_rank != self.pcp_rank:
+            raise ValueError("GQA Push requires matching DCP and PCP rank order")
+        # Select one source replica group. map_push_blocks intersects its
+        # sequence stripes with the destination after TP head selection.
+        local_groups = self.pcp_size // local_dcp_size
+        if self.pcp_rank // local_dcp_size != (rank[1] // remote_dcp_size) % local_groups:
             return None
         local_heads = self.transfer_metadata.block_shapes[local_index][0][0]
         remote_heads = pp.block_shapes[remote_index][0][0]

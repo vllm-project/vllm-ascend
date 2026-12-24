@@ -39,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     validate_standalone_memcache_worker_config,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import is_capacity_only
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -257,9 +258,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
-        self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
+        capacity_only = is_capacity_only(vllm_config)
+        self.requires_mamba_state_copy_after_layer_load = not capacity_only and self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
-        self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
+        self.requires_mamba_state_copy_after_load = (
+            not capacity_only and not self.use_layerwise and not extra_config.get("load_async", False)
+        )
 
         self.connector_scheduler: BaseKVPoolScheduler | None = None
         self.connector_worker: BaseKVPoolWorker | None = None
@@ -632,9 +636,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """Return KV block IDs that failed to load on the worker."""
+        """Drain load failures and report block IDs the scheduler can handle."""
         assert self.connector_worker is not None
-        return self.connector_worker.get_block_ids_with_load_errors()
+        invalid_blocks = self.connector_worker.get_block_ids_with_load_errors()
+        if invalid_blocks and self.use_layerwise and self.connector_worker.num_kv_cache_groups > 1:
+            # The scheduler rejects flat block IDs because IDs can repeat across KV cache groups.
+            logger.error(
+                "Layerwise KV load failed for %d block IDs in a multi-group cache. "
+                "Continuing without scheduler recovery may produce incorrect output.",
+                len(invalid_blocks),
+            )
+            return set()
+        return invalid_blocks
 
     def get_kv_connector_kv_cache_events(self) -> AscendStoreKVEvents | None:
         """Return this poll's events, including an empty batch.

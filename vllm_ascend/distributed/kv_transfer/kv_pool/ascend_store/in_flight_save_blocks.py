@@ -1,6 +1,7 @@
 import uuid
 
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
@@ -34,7 +35,7 @@ class InFlightSaveBlockTracker:
         if req_meta.token_len_chunk > 0:
             for group_id in self.swa_group_ids:
                 if group_id < len(req_meta.block_ids_by_group):
-                    block_ids.extend(block for block in req_meta.block_ids_by_group[group_id] if block > 0)
+                    block_ids.extend(block for block in req_meta.block_ids_by_group[group_id] if block != NULL_BLOCK_ID)
         block_ids = list(dict.fromkeys(block_ids))
         if not block_ids:
             return

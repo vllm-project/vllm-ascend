@@ -31,6 +31,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
 )
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.quantization.methods import (
     AscendLinearScheme,
     AscendW8A8DynamicLinearMethod,
@@ -69,7 +70,7 @@ def test_k31_prolog_v3_route_preserves_other_backends(impl_cls, is_kimi_k31, pcp
     impl._sharded_indexer = False
     impl._local_topk = False
     impl.is_kimi_k31 = is_kimi_k31
-    impl.pcp_enabled = pcp_size > 1
+    impl.use_pcp = pcp_size > 1
     impl.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size))
     if issubclass(impl_cls, AscendSFADCPImpl):
         impl.dcp_group = object()
@@ -123,7 +124,7 @@ def _make_pcp_sfa_impl(dcp_enabled=False):
     impl = impl_cls.__new__(impl_cls)
     impl._sharded_indexer = False
     impl._local_topk = False
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl._parallel_o_proj = None
     return impl
 
@@ -166,7 +167,7 @@ def test_sfa_pcp_dcp_compact_kv_selects_only_allocated_blocks(first_block_id):
     metadata.pcp_has_global_prefill = True
     metadata.num_input_tokens = 2
     metadata.num_decode_tokens = 1
-    common_metadata = SimpleNamespace(pcp_context=context, pcp_cache_group_idx=1)
+    common_metadata = SimpleNamespace(pcp_partitioned=True, pcp_context=context, pcp_cache_group_idx=1)
     group = SimpleNamespace(world_size=2, rank_in_group=1)
     with (
         patch.object(builder, "_build_pcp_ordered_indexer_slot_mapping", return_value=None),
@@ -176,7 +177,7 @@ def test_sfa_pcp_dcp_compact_kv_selects_only_allocated_blocks(first_block_id):
     ):
         assert builder.build(0, common_metadata) is metadata
 
-    build.assert_called_once_with(common_metadata, draft_index=None, pcp_context=context)
+    build.assert_called_once_with(common_metadata)
     torch.testing.assert_close(metadata.pcp_prolog_local_slots, torch.tensor([0, 2], dtype=torch.int32))
     torch.testing.assert_close(metadata.pcp_prolog_global_slots, torch.tensor([1, 2], dtype=torch.int32))
     compact_source = build_view.call_args.kwargs["global_dcp_block_table"]
@@ -226,7 +227,7 @@ def test_sfa_dcp_indexer_metadata_preserves_independent_cache_view(has_indexer):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
     impl._local_topk = False
-    impl.pcp_enabled = False
+    impl.use_pcp = False
     impl.has_indexer = has_indexer
     impl.layer_name = "model.layers.0.self_attn.attn"
     prefix = "model.layers.0.self_attn.indexer.k_cache"
@@ -274,7 +275,7 @@ def _make_pcp_o_proj_impl(
     capture_sizes=(1, 2, 4),
 ):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = sharded_decode
     impl._is_mtp_layer = False
     impl.vllm_config = SimpleNamespace(
@@ -467,7 +468,7 @@ def test_sfa_pcp_decode_buffer_pool_uses_weight_device():
 def test_sfa_pcp_weight_switch_uses_config_for_target_and_mtp(enabled, is_mtp_layer) -> None:
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.o_proj = SimpleNamespace(input_size_per_partition=4, output_size_per_partition=3)
     impl.is_pcp_decode_sharded = False
     impl._is_mtp_layer = is_mtp_layer
@@ -483,7 +484,6 @@ def test_sfa_pcp_weight_switch_uses_config_for_target_and_mtp(enabled, is_mtp_la
     ):
         impl._initialize_pcp_o_proj()
 
-    assert impl.enable_pcp_o_proj_weight_sharding is enabled
     assert impl._parallel_o_proj.config.group is pcp_group
     assert not impl._parallel_o_proj._load_prepared
     assert impl.o_proj.input_size_per_partition == 4
@@ -557,13 +557,11 @@ def test_sfa_pcp_dcp_builds_pcp_ordered_indexer_slots_with_receiver_local_blocks
     global_common = SimpleNamespace(seq_lens=global_batch.seq_lens, block_table_tensor=local_block_table, num_reqs=1)
     common_attn_metadata = SimpleNamespace(
         replace=Mock(return_value=global_common),
+        pcp_context=pcp_context,
+        pcp_cache_group_idx=0,
     )
 
-    result = builder._build_pcp_ordered_indexer_slot_mapping(
-        common_attn_metadata,
-        pcp_context,
-        0,
-    )
+    result = builder._build_pcp_ordered_indexer_slot_mapping(common_attn_metadata)
 
     torch.testing.assert_close(
         result,
@@ -665,7 +663,7 @@ def test_sfa_pcp_dcp_compact_kv_requires_global_block_counts():
 
 def test_sfa_pcp_dcp_builder_allows_decode_graph_metadata_without_pcp_context() -> None:
     builder = AscendSFAPCPDCPMetadataBuilder.__new__(AscendSFAPCPDCPMetadataBuilder)
-    common_attn_metadata = SimpleNamespace(pcp_context=None, pcp_cache_group_idx=None)
+    common_attn_metadata = SimpleNamespace(pcp_partitioned=False)
     expected = object()
 
     with patch.object(
@@ -714,7 +712,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
         dcp_local_seq_lens=torch.tensor([10], dtype=torch.int32),
     )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     metadata.seq_lens = torch.tensor([10], dtype=torch.int32)
     metadata.pcp_has_global_prefill = global_has_prefill
 
@@ -753,7 +751,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
     impl._local_topk = False
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.qk_rope_head_dim = 64
     impl.use_rope = impl.qk_rope_head_dim > 0
     impl.dcp_group = object()
@@ -762,7 +760,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     handle = Mock()
     impl._start_dcp_gather = Mock(return_value=DCPGatherContext(torch.empty(0), handle, None, (4,)))
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     metadata.num_actual_tokens = 0
     metadata.num_prefills = 0
     metadata.pcp_has_global_prefill = True
@@ -786,13 +784,13 @@ def test_sfa_pcp_dcp_native_cache_write_uses_full_dcp_slots():
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
     impl._local_topk = False
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
     impl.qk_rope_head_dim, impl.kv_lora_rank, impl.num_kv_heads = 1, 2, 1
     impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
     impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(2), variance_epsilon=1e-6)
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     metadata.num_prefills, metadata.num_decode_tokens, metadata.num_input_tokens = 1, 0, 2
     main_slots = torch.tensor([10, 11, 12, 13], dtype=torch.int64)
     metadata.dcp_context = SimpleNamespace(slot_mapping=main_slots)
@@ -826,7 +824,7 @@ def test_sfa_gathers_main_kv_only_when_pcp_enabled(
     pcp_enabled, sharded_decode, num_prefills, num_decode_tokens, global_prefill
 ):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = pcp_enabled
+    impl.use_pcp = pcp_enabled
     impl.is_pcp_decode_sharded = sharded_decode
     impl.qk_rope_head_dim = 1
     impl.use_rope = impl.qk_rope_head_dim > 0
@@ -839,7 +837,7 @@ def test_sfa_gathers_main_kv_only_when_pcp_enabled(
         num_decode_tokens=num_decode_tokens,
         num_prefills=num_prefills,
         pcp_has_global_prefill=global_prefill,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=pcp_enabled,
     )
     kv = torch.arange(6, dtype=torch.float32).view(2, 3)
     cos = torch.arange(2, dtype=torch.float32).view(2, 1)
@@ -874,7 +872,7 @@ def test_sfa_pcp_replicated_draft_decode_skips_kv_gather() -> None:
     impl = _make_nope_pcp_impl(1)
     impl.is_pcp_decode_sharded = True
     metadata = SimpleNamespace(
-        uses_pcp_sharded_layout=False,
+        pcp_partitioned=False,
         num_prefills=0,
         pcp_has_global_prefill=False,
         num_input_tokens=2,
@@ -898,7 +896,7 @@ def test_sfa_pcp_gathers_nope_kv_without_rope() -> None:
         num_decode_tokens=1,
         num_prefills=1,
         num_input_tokens=2,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_has_global_prefill=False,
     )
     local = torch.arange(6, dtype=torch.float32).view(2, 3)
@@ -925,7 +923,7 @@ def test_sfa_pcp_gathers_nope_kv_with_padded_rank_slots(packed_cache: bool, num_
         num_decode_tokens=num_decode_tokens,
         num_prefills=1,
         num_input_tokens=8,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_has_global_prefill=False,
     )
     local = torch.arange(5, dtype=torch.float32).view(5, 1)
@@ -1004,7 +1002,7 @@ def test_sfa_pcp_packed_kv_store_matches_gathered_inputs(pcp_size, num_decode_to
     slots[:, -1] = -1
     slots = slots.flatten()
     metadata = SimpleNamespace(
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         num_prefills=1,
         num_decode_tokens=num_decode_tokens,
         num_input_tokens=local_tokens,
@@ -1043,7 +1041,7 @@ def _build_pcp_dcp_slot_metadata(metadata, group):
         global_block_tables=(torch.zeros(1, 1, dtype=torch.int32),),
         global_block_table_num_blocks=None,
     )
-    common = SimpleNamespace(pcp_context=context, pcp_cache_group_idx=0)
+    common = SimpleNamespace(pcp_partitioned=True, pcp_context=context, pcp_cache_group_idx=0)
     with (
         patch.object(builder, "_get_dcp_local_block_table", return_value=context.global_block_tables[0]),
         patch.object(builder, "_build_pcp_ordered_indexer_slot_mapping", return_value=metadata.pcp_slot_mapping),
@@ -1076,7 +1074,7 @@ def test_sfa_pcp_dcp_builder_slots_match_kv_gather(rank, num_decode_tokens, num_
     expanded_slots = expanded_slots.flatten()
     original_slots = expanded_slots.clone()
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     metadata.num_input_tokens = num_tokens
     metadata.num_decode_tokens = num_decode_tokens
     metadata.num_prefills = int(local_prefill)
@@ -1143,7 +1141,7 @@ def test_native_pcp_dcp_packed_kv_preserves_gathered_payload_addresses(
         dtype=torch.int32,
     )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     metadata.num_decode_tokens = num_decode_tokens
     metadata.num_prefills = int(num_decode_tokens < len(local))
     metadata.pcp_has_global_prefill = metadata.num_prefills > 0
@@ -1245,7 +1243,7 @@ def test_sfa_pcp_gathers_nope_kv_when_local_rank_has_no_prefill() -> None:
         num_prefills=0,
         num_input_tokens=8,
         pcp_has_global_prefill=True,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
     )
     slots = torch.tensor([-1] * 8 + [8, 9, 10, -1, -1, -1, -1, -1])
     group = SimpleNamespace(
@@ -1568,7 +1566,7 @@ def test_sfa_dcp_local_sequence_lengths_follow_interleave_layout() -> None:
 @pytest.mark.parametrize(("seq_len", "live_pages"), [(128, 1), (8 * 1152 + 1, 10)])
 def test_sfa_dcp_prefill_gathers_only_live_kernel_pages(rank, seq_len, live_pages):
     builder = _make_builder(rank)
-    builder.use_pcp, builder.use_dcp = False, True
+    builder.use_dcp = True
     builder.dcp_size, builder.decode_threshold = 8, 1
     builder.kernel_block_size, builder.cp_kv_cache_interleave_size = 128, 1152
     builder.vllm_config = SimpleNamespace(
@@ -1581,6 +1579,7 @@ def test_sfa_dcp_prefill_gathers_only_live_kernel_pages(rank, seq_len, live_page
     builder.arange_buffer = torch.arange(99 * 8, dtype=torch.int32)
     builder.dcp_local_seq_lens_buf = torch.empty(1, dtype=torch.int32)
     common = SimpleNamespace(
+        pcp_partitioned=False,
         num_reqs=1,
         max_query_len=128,
         num_actual_tokens=128,
@@ -1630,7 +1629,6 @@ def test_sfa_dcp_builds_replicated_block_table_view() -> None:
 )
 def test_sfa_dcp_metadata_keeps_standalone_kpool_addresses_local(has_kpool, use_pcp, use_connector, expect_replicated):
     builder = _make_builder()
-    builder.use_pcp = use_pcp
     builder.use_dcp = True
     builder.decode_threshold = 1
     builder.dcp_local_seq_lens_buf = torch.empty(2, dtype=torch.int32)
@@ -1648,6 +1646,7 @@ def test_sfa_dcp_metadata_keeps_standalone_kpool_addresses_local(has_kpool, use_
     replicated_table = torch.tensor([[8, 8, 9, 9], [12, 12, 13, 13]], dtype=torch.int32)
     replicated_slots = torch.tensor([32, 33])
     common = SimpleNamespace(
+        pcp_partitioned=use_pcp,
         max_query_len=1,
         num_reqs=2,
         num_actual_tokens=2,
@@ -1715,7 +1714,7 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
         dcp_local_seq_lens=torch.tensor([6, 12], dtype=torch.int32),
     )
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     with (
         patch("vllm.config.get_current_vllm_config_or_none", return_value=None),
         patch(
@@ -1745,7 +1744,7 @@ def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
     impl._local_topk = False
-    impl.pcp_enabled = False
+    impl.use_pcp = False
     impl.qk_rope_head_dim = 64
     impl.use_rope = impl.qk_rope_head_dim > 0
     impl.enable_sparse_sfa_turboquant = False
@@ -1787,9 +1786,9 @@ def test_sfa_dcp_slot_mapping_matches_parallel_layout(pcp_enabled, local_prefill
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
     impl._local_topk = False
-    impl.pcp_enabled = pcp_enabled
+    impl.use_pcp = pcp_enabled
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = pcp_enabled
     metadata.num_input_tokens = 2
     metadata.num_prefills = int(local_prefill)
     metadata.pcp_has_global_prefill = global_prefill
@@ -1810,7 +1809,7 @@ def test_sfa_dcp_slot_mapping_matches_parallel_layout(pcp_enabled, local_prefill
 @pytest.mark.parametrize("quantized_indexer", [False, True])
 def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_indexer):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
     quant_cls = AscendW8A8DynamicLinearMethod
     impl.fused_qkv_a_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_cls.__new__(quant_cls)))
@@ -1849,7 +1848,7 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
 )
 def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
     c8 = impl.enable_sparse_sfa_c8 = cache_dtype != torch.bfloat16
     width = 656 if c8 else 5
@@ -1879,7 +1878,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
         num_decode_tokens=num_decode_tokens,
         num_prefills=int(rows > 0),
         num_input_tokens=num_tokens,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_slot_mapping=slots.flatten(),
         pcp_has_global_prefill=False,
         pcp_prolog_local_slots=expected_local_slots if rows else None,
@@ -1928,10 +1927,9 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
         torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
 
 
-def _make_sfa_split_builder(use_pcp: bool, threshold: int = 1) -> AscendSFAMetadataBuilder:
+def _make_sfa_split_builder(threshold: int = 1) -> AscendSFAMetadataBuilder:
     builder = AscendSFAMetadataBuilder.__new__(AscendSFAMetadataBuilder)
     builder.speculative_config = None
-    builder.use_pcp = use_pcp
     builder.is_pcp_decode_sharded = False
     builder.decode_threshold = threshold
     builder.nope = False
@@ -1950,9 +1948,7 @@ def _make_sfa_split_common(query_lens, flags, actual, threshold, capture=False, 
     seq_lens = torch.full((num_reqs,), 100, dtype=torch.int32)
     slots = torch.arange(num_tokens)
     slots[actual:] = -1
-    return SimpleNamespace(
-        pcp_context=None,
-        pcp_cache_group_idx=None,
+    return AscendCommonAttentionMetadata(
         num_reqs=num_reqs,
         num_actual_tokens=actual,
         num_input_tokens=num_tokens,
@@ -1988,24 +1984,47 @@ def _make_sfa_split_common(query_lens, flags, actual, threshold, capture=False, 
 def test_sfa_split_counts_with_and_without_pcp(
     use_pcp, query_lens, flags, actual, threshold, capture, expected_without, expected_with
 ):
-    builder = _make_sfa_split_builder(use_pcp, threshold)
+    builder = _make_sfa_split_builder(threshold)
     common = _make_sfa_split_common(query_lens, flags, actual, threshold, capture)
+    local_slots = common.slot_mapping
+    if use_pcp and not capture:
+        common.pcp_context = SimpleNamespace(
+            global_batch=SimpleNamespace(is_prefilling_np=torch.tensor(flags, dtype=torch.bool))
+        )
+        common.slot_mapping = torch.cat((local_slots, local_slots))
     with (
         patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=False),
         patch(
             "vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla",
             return_value=(torch.ones(common.num_input_tokens, 64), torch.zeros(common.num_input_tokens, 64)),
         ),
+        patch(
+            "vllm_ascend.attention.sfa_v1.get_pcp_group",
+            return_value=SimpleNamespace(world_size=2, rank_in_group=0),
+        ),
     ):
         meta = builder.build_for_cudagraph_capture(common) if capture else builder.build(0, common)
     assert (meta.num_decodes, meta.num_prefills, meta.num_decode_tokens) == (
         expected_with if use_pcp else expected_without
     )
+    if use_pcp and not capture:
+        common.pcp_context = None
+        common.slot_mapping = local_slots
+        with (
+            patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=False),
+            patch(
+                "vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla",
+                return_value=(torch.ones(common.num_input_tokens, 64), torch.zeros(common.num_input_tokens, 64)),
+            ),
+        ):
+            non_pcp_meta = builder.build(0, common)
+        assert not non_pcp_meta.pcp_partitioned
+        assert (non_pcp_meta.num_decodes, non_pcp_meta.num_prefills, non_pcp_meta.num_decode_tokens) == expected_without
 
 
 @pytest.mark.parametrize("global_has_prefill", [False, True])
 def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_has_prefill):
-    builder = _make_sfa_split_builder(use_pcp=True)
+    builder = _make_sfa_split_builder()
     common = _make_sfa_split_common([1], [False], 1, 1, padded_tokens=2)
     common.slot_mapping = torch.tensor([0, -1, -1, -1])
     context = SimpleNamespace(
@@ -2023,8 +2042,9 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
         metadata = builder.build(0, common)
         draft_metadata = builder.build_for_drafting(common, draft_index=0)
     assert metadata.num_prefills == 0
-    assert metadata.uses_pcp_sharded_layout
-    assert not draft_metadata.uses_pcp_sharded_layout
+    assert metadata.pcp_partitioned
+    assert common.pcp_partitioned
+    assert not draft_metadata.pcp_partitioned
     assert metadata.pcp_has_global_prefill is global_has_prefill
     assert not draft_metadata.pcp_has_global_prefill
     if global_has_prefill:
@@ -2036,7 +2056,7 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
 
 
 def test_sfa_pcp_builder_prepares_local_prolog_slots():
-    builder = _make_sfa_split_builder(use_pcp=True)
+    builder = _make_sfa_split_builder()
     common = _make_sfa_split_common([1, 2], [False, True], 3, 1, padded_tokens=4)
     common.slot_mapping = torch.tensor([0, 1, 2, -1, -1, -1, 3, -1])
     context = SimpleNamespace(global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([False, True])))
@@ -2057,7 +2077,7 @@ def test_sfa_pcp_builder_prepares_local_prolog_slots():
 
 def test_sfa_pcp_empty_local_prefill_joins_kv_gathers():
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
     impl.qk_rope_head_dim = 64
     impl.use_rope = impl.qk_rope_head_dim > 0
@@ -2067,7 +2087,7 @@ def test_sfa_pcp_empty_local_prefill_joins_kv_gathers():
         num_decode_tokens=1,
         num_prefills=0,
         num_input_tokens=2,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_slot_mapping=torch.tensor([0, 1, -1, -1], dtype=torch.int64),
         pcp_has_global_prefill=True,
         pcp_prolog_local_slots=torch.tensor([0, -1], dtype=torch.int64),
@@ -2095,7 +2115,7 @@ def test_sfa_pcp_empty_local_prefill_joins_kv_gathers():
 
 def test_sfa_pcp_empty_global_slots_skips_kv_gather():
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_c8 = False
     impl.enable_sparse_sfa_turboquant = False
@@ -2105,7 +2125,7 @@ def test_sfa_pcp_empty_global_slots_skips_kv_gather():
         num_decode_tokens=0,
         num_prefills=0,
         num_input_tokens=1,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_slot_mapping=torch.full((2,), -1),
         pcp_has_global_prefill=True,
         pcp_prolog_local_slots=slots,
@@ -2128,14 +2148,12 @@ def test_sfa_pcp_empty_global_slots_skips_kv_gather():
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
 def test_sfa_pcp_padded_decode_skips_kv_gather(slot_dtype):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = False
     hidden = torch.zeros((4, 3))
     slots = torch.tensor([0, 1, -1, -1, -1, -1], dtype=slot_dtype)
     cache = (torch.empty(0), torch.empty(0))
-    metadata = SimpleNamespace(
-        num_decode_tokens=2, num_prefills=0, pcp_has_global_prefill=False, uses_pcp_sharded_layout=True
-    )
+    metadata = SimpleNamespace(num_decode_tokens=2, num_prefills=0, pcp_has_global_prefill=False, pcp_partitioned=True)
     output = (hidden, hidden, hidden, None)
     with (
         patch("vllm_ascend.attention.sfa_v1.get_pcp_group") as group,
@@ -2178,7 +2196,7 @@ def test_sfa_pcp_nope_gathers_latent_kv_without_rope(dcp_enabled, mode):
     impl = impl_cls.__new__(impl_cls)
     impl._sharded_indexer = False
     impl._local_topk = False
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl.is_pcp_decode_sharded = mode == "sharded_decode"
     impl.qk_rope_head_dim = 0
     impl.use_rope = impl.qk_rope_head_dim > 0
@@ -2191,7 +2209,7 @@ def test_sfa_pcp_nope_gathers_latent_kv_without_rope(dcp_enabled, mode):
     num_decodes = 0 if mode == "prefill" else (2 if mode == "replicated_decode" else 1)
     slots = torch.tensor([0, 1, -1, 2] if mode == "mixed" else [0, 1, 2, -1])
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = True
     metadata.num_input_tokens = inputs.shape[0]
     metadata.pcp_slot_mapping = slots
     metadata.num_decode_tokens = num_decodes
@@ -2265,7 +2283,7 @@ def _run_fused_forward(impl, hidden, cache, slots, metadata, num_layers=1):
         return output
 
 
-def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
+def _make_initialized_sfa_impl(pcp_size, dcp_size):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=pcp_size,
@@ -2286,7 +2304,7 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
             static_forward_context={}, max_cudagraph_capture_size=4, cudagraph_capture_sizes=[1, 4]
         ),
     )
-    pcp_group = SimpleNamespace(world_size=physical_pcp_size or pcp_size, rank_in_group=0)
+    pcp_group = SimpleNamespace(world_size=pcp_size, rank_in_group=0)
     tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
     dcp_group = SimpleNamespace(world_size=dcp_size, rank_in_group=0, device_group=object())
     o_proj = SimpleNamespace(
@@ -2358,7 +2376,7 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
 )
 def test_sfa_initializes_pcp_once_across_parallel_layouts(pcp_size, dcp_size):
     impl, loader_calls, group_calls = _make_initialized_sfa_impl(pcp_size, dcp_size)
-    assert impl.pcp_enabled is (pcp_size > 1)
+    assert impl.use_pcp is (pcp_size > 1)
     assert impl.is_pcp_decode_sharded is (pcp_size > 1 and dcp_size == 1)
     assert loader_calls == int(pcp_size > 1)
     assert bool(group_calls) is (pcp_size > 1)
@@ -2374,9 +2392,13 @@ def test_sfa_initializes_pcp_once_across_parallel_layouts(pcp_size, dcp_size):
         assert not hasattr(impl, "_remap_order")
 
 
-def test_sfa_replicated_draft_does_not_initialize_pcp_from_physical_group():
-    impl, loader_calls, group_calls = _make_initialized_sfa_impl(1, 1, physical_pcp_size=2)
-    assert not impl.pcp_enabled and not impl.is_pcp_decode_sharded
+@pytest.mark.parametrize("tag", ["dflash_head", "dspark_head"])
+def test_sfa_replicated_draft_does_not_initialize_pcp_from_physical_group(tag):
+    with patch("vllm.compilation.backends.model_tag", tag):
+        impl, loader_calls, group_calls = _make_initialized_sfa_impl(2, 1)
+    assert not impl.use_pcp
+    assert impl.is_pcp_decode_sharded
+    assert not sparse_mla.needs_pcp_kv_gather(SimpleNamespace(pcp_partitioned=False), impl.is_pcp_decode_sharded)
     assert loader_calls == group_calls == 0
     assert impl._parallel_o_proj is None
 
@@ -2444,7 +2466,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     # Draft verification reports ChunkedPrefill even though it gathers Q.
     chunked = batch in ("prefill", "draft_verify")
     impl = _make_pcp_sfa_impl(dcp_enabled)
-    impl.pcp_enabled = pcp_enabled
+    impl.use_pcp = pcp_enabled
     impl.is_pcp_decode_sharded = False
     impl.qk_rope_head_dim = impl.q_lora_rank = impl.kv_lora_rank = 1
     impl.use_rope = impl.qk_rope_head_dim > 0
@@ -2483,7 +2505,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     cache = (torch.ones(2, 2, 1, 3 if packed_cache else 1), torch.ones(2, 2, 1, 1))
     hidden, slots, lengths = torch.ones(2, 2), torch.arange(2), torch.tensor([num_actual_tokens])
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.uses_pcp_sharded_layout = True
+    metadata.pcp_partitioned = pcp_enabled
     vars(metadata).update(
         num_actual_tokens=num_actual_tokens,
         num_input_tokens=2,

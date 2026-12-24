@@ -16,6 +16,7 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
 )
@@ -239,8 +240,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     cleanup_deadline,
                 )
 
-    def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
-        return store_skip_tokens > 0
+    def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
+        return hit_tokens > 0
 
     def _build_req_meta(
         self,
@@ -288,9 +289,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
         )
 
-    def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
+    def _lookup_external_hit_tokens(
+        self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
+    ) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
-        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
+        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         if self.use_block_key_layerwise:
             if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
                 return None
@@ -316,9 +319,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
-        if self.layerwise_offload and (
-            self.num_mamba_speculative_blocks_by_group or len(self.cacheable_group_ids) != len(self.original_block_size)
-        ):
+        if self.layerwise_offload and self._requires_aligned_state:
             # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
             token_len = min(token_len, self._floor_to_cache_transfer_granularity(request.num_tokens - 1))
             if token_len <= 0:
@@ -536,9 +537,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 return [False] * len(keys_by_block)
             readable = [status == 1 for status in existence_statuses]
         else:
-            readable = self.store_scheduler.batch_is_readable(all_keys)
-            if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
-                raise RuntimeError("Layerwise readability probe returned invalid results")
+            try:
+                readable = self.store_scheduler.batch_is_readable(all_keys)
+            except BatchResultShapeError as exc:
+                logger.error("Invalid readability results for %d keys, treating as misses: %s", len(all_keys), exc)
+                return [False] * len(keys_by_block)
+            if readable is None or len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
+                logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(all_keys))
+                return [False] * len(keys_by_block)
 
         block_hits = []
         offset = 0

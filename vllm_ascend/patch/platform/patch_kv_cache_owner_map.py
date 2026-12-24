@@ -79,17 +79,11 @@ else:
     def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
         from vllm.v1.core.kv_cache_planning import plan_kv_cache
 
-        from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
-
         scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
-        # Core now builds a separate, tensor-free scheduler config. Only the
-        # worker builder sees the transfer role and physical reuse allocation.
-        if not is_qsa_hisparse_enabled(vllm_config):
-            scheduler.kv_transfer_config = workers[0].kv_transfer_config
-            if vllm_config.speculative_config is not None and vllm_config.speculative_config.method == "dspark":
-                # The builder annotates ownership before PP projection.
-                scheduler.dspark_context_group_ids = workers[0].dspark_context_group_ids
-                scheduler.dspark_draft_only_group_ids = workers[0].dspark_draft_only_group_ids
+        # Core builds a separate, tensor-free scheduler config.
+        worker = workers[0]
+        for field in worker.scheduler_metadata_fields:
+            setattr(scheduler, field, getattr(worker, field))
         return scheduler, workers
 
     _engine_core.plan_kv_cache = _plan_kv_cache

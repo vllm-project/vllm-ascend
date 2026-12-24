@@ -66,6 +66,10 @@ TITLES = {
     },
     "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
     "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/editing_agent_instructions.md": {
+        "en": "Editing agent instructions",
+        "zh": "编辑智能体指令",
+    },
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
     "developer_guide/contribution/nightly_ci_test.md": {
         "en": "Nightly and weekly CI tests",
@@ -138,14 +142,15 @@ TITLES = {
     "tutorials/models/GLM4.x.md": {"en": "GLM-4.x(4.5/4.6/4.7)", "zh": "GLM-4.x(4.5/4.6/4.7)"},
     "tutorials/models/GLM5.2.md": {"en": "GLM-5.2 & GLM-5.3", "zh": "GLM-5.2 & GLM-5.3"},
     "tutorials/models/GLM5.3-Flash.md": {"en": "GLM-5.3-Flash", "zh": "GLM-5.3-Flash"},
+    "tutorials/models/GLM5.4.md": {"en": "GLM-5.4 (Experimental)", "zh": "GLM-5.4 (实验性支持)"},
     "tutorials/models/GLM5.md": {"en": "GLM-5 & GLM-5.1", "zh": "GLM-5 & GLM-5.1"},
     "tutorials/models/Hunyuan-A13B-Instruct.md": {"en": "Hunyuan-A13B-Instruct", "zh": "Hunyuan-A13B-Instruct"},
     "tutorials/models/Hy3-preview.md": {"en": "Hy3-preview", "zh": "Hy3-preview"},
     "tutorials/models/Hy4-preview.md": {"en": "Hy4-preview (Experimental)", "zh": "Hy4-preview (实验性支持)"},
     "tutorials/models/Hy4.md": {"en": "Hy4 (Experimental)", "zh": "Hy4 (实验性支持)"},
     "tutorials/models/HY4-Flash.md": {
-        "en": "Hy4-Flash(Experimental)",
-        "zh": "Hy4-Flash(Experimental)",
+        "en": "Hy4-Flash",
+        "zh": "Hy4-Flash",
     },
     "tutorials/models/InternVL3.5.md": {"en": "InternVL3.5(38B/241B-A28B)", "zh": "InternVL3.5(38B/241B-A28B)"},
     "tutorials/models/Kimi-K2-Thinking.md": {"en": "Kimi-K2-Thinking", "zh": "Kimi-K2-Thinking"},
@@ -163,6 +168,10 @@ TITLES = {
         "zh": "MiniMax-M3.1-Flash",
     },
     "tutorials/models/Minitron-8B-Base.md": {"en": "Minitron-8B-Base", "zh": "Minitron-8B-Base"},
+    "tutorials/models/MuseGlimmer.md": {
+        "en": "Muse Glimmer 1.5 30B (Experimental)",
+        "zh": "Muse Glimmer 1.5 30B (Experimental)",
+    },
     "tutorials/models/Mixtral-8x7B-Instruct-v0.1.md": {
         "en": "Mixtral-8x7B-Instruct-v0.1",
         "zh": "Mixtral-8x7B-Instruct-v0.1",
@@ -184,8 +193,8 @@ TITLES = {
         "zh": "Qwen3.8-Flash-Next",
     },
     "tutorials/models/Qwen4-35B-A3B.md": {
-        "en": "Qwen4-35B-A3B (Experimental)",
-        "zh": "Qwen4-35B-A3B (实验性支持)",
+        "en": "Qwen4-35B-A3B",
+        "zh": "Qwen4-35B-A3B",
     },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",
@@ -275,6 +284,7 @@ TITLES = {
         "zh": "LMCache 部署",
     },
     "user_guide/feature_guide/lora.md": {"en": "LoRA", "zh": "LoRA"},
+    "user_guide/feature_guide/moe_expert_offload.md": {"en": "MoE Expert Offload", "zh": "MoE 专家卸载"},
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
     "user_guide/feature_guide/pipeline_parallel.md": {"en": "Pipeline Parallelism", "zh": "流水线并行"},
     "user_guide/feature_guide/quantization.md": {"en": "Quantization", "zh": "量化"},
@@ -308,6 +318,8 @@ TITLES = {
 NAV_TITLES = {
     "Getting Started": {"en": "Getting Started", "zh": "快速开始"},
     "Model Tutorials": {"en": "Model Tutorials", "zh": "模型教程"},
+    "Hunyuan": {"en": "Hunyuan", "zh": "混元"},
+    "Other Models": {"en": "Other Models", "zh": "其他模型"},
     "Feature Tutorials": {"en": "Feature Tutorials", "zh": "功能教程"},
     "User Guide": {"en": "User Guide", "zh": "用户指南"},
     "Features and Models": {"en": "Features and Models", "zh": "特性与模型"},
@@ -353,7 +365,7 @@ def on_nav(nav, *, config, files, **kwargs):
 def on_page_markdown(markdown, page, **kwargs):
     """Override the page title for the active language (DOCS_LANG)."""
     lang = os.environ.get("DOCS_LANG", "en")
-    titles = TITLES.get(page.file.src_path)
+    titles = TITLES.get(page.file.src_uri)
     if titles and titles.get(lang):
         # ``title`` is a ``weak_property`` without a setter; assigning to
         # ``page.title`` shadows the descriptor with an instance attribute.

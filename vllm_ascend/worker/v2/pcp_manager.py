@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -64,6 +64,8 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+    # CPU slices before padding, in the exact order used to partition this step.
+    segments_by_rank: list[list[RankSegment]] | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -127,9 +129,7 @@ class AscendPCPManager(PCPManager):
     global_input_buffers: AscendInputBuffers | None = None
     # Draft-only attention layers; metadata built only for them runs replicated.
     _draft_layer_names: frozenset[str] = frozenset()
-    # Whether the speculator shards draft prefill with the target, i.e. the
-    # draft runs with the target's PCP topology (upstream MTP/Eagle3) rather
-    # than replicated with PCP=1 (upstream DFlash/DSpark).
+    # MTP/Eagle3 shard draft prefill. DFlash and its subclasses use the global batch.
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
@@ -169,21 +169,9 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
+        self._segments_by_rank: list[list[RankSegment]] | None = None
 
-        # vLLM #53515 made the PCP-local buffers persistent and uses them for
-        # graph capture. Preserve that ownership while providing the extra CPU
-        # and NumPy sequence-length views required by AscendInputBatch.
         if max_num_reqs is not None and max_num_tokens is not None:
-            self._input_buffers = AscendInputBuffers(
-                max_num_reqs=2 * max_num_reqs,
-                max_num_tokens=max_num_tokens,
-                device=device,
-            )
-            # The upstream PCP manager copies exactly max_num_reqs + 1
-            # offsets into the whole query_start_loc tensor. AscendInputBuffers
-            # normally reserves one additional FIA padding slot, but PCP never
-            # uses that slot; expose the exact upstream-sized view here.
-            self._input_buffers.query_start_loc = self._input_buffers.query_start_loc[:-1]
             # Global draft input rows overwritten while the rank-local draft
             # prefill inputs are staged; restore_draft_prefill copies them back.
             # Each active stash slice is copied in full before it is read.
@@ -232,14 +220,13 @@ class AscendPCPManager(PCPManager):
         self.global_input_buffers = global_input_buffers
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
-        """Record the draft layers and the draft route the speculator declares.
+        """Only target-dependent AR drafts consume the local prefill batch."""
+        from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
-        The route follows the speculator's own parallel config, as upstream:
-        a draft keeping the target's PCP size shards its prefill, while a
-        draft built with PCP=1 runs replicated on the global batch.
-        """
         self._draft_layer_names = frozenset(speculator.draft_attn_layer_names)
-        self._is_draft_prefill_sharded = speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        # Match the caller of PCPManager.prepare_draft_prefill. Physical PCP
+        # size is shared by all drafts and says nothing about their aux rows.
+        self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
@@ -393,6 +380,11 @@ class AscendPCPManager(PCPManager):
             and global_batch.num_draft_tokens == 0
         )
 
+    def _build_batch_layout(self, *args, **kwargs):
+        segments, counts = super()._build_batch_layout(*args, **kwargs)
+        self._segments_by_rank = segments
+        return segments, counts
+
     def partition_batch(
         self,
         input_batch: AscendInputBatch,
@@ -459,20 +451,12 @@ class AscendPCPManager(PCPManager):
         elif padded_num_reqs is not None:
             self._pad_uniform_query_start_loc(global_batch, local_batch)
 
-        actual_seq_lens_np = local_batch.num_computed_tokens_np + local_batch.num_scheduled_tokens
         if local_batch.num_tokens == 0:
             # An empty rank keeps one zero-token placeholder request whose
             # device sequence length upstream already sets to zero.
-            actual_seq_lens_np[:] = 0
             local_batch.seq_lens_cpu_upper_bound.zero_()
-        if local_batch.num_reqs_after_padding > local_batch.num_reqs:
-            assert self._input_buffers is not None
-            seq_lens_np = self._input_buffers.seq_lens_np
-            seq_lens_np[: local_batch.num_reqs] = actual_seq_lens_np
-            seq_lens_np[local_batch.num_reqs : local_batch.num_reqs_after_padding] = 0
-            local_batch.seq_lens_np = seq_lens_np[: local_batch.num_reqs_after_padding]
-        else:
-            local_batch.seq_lens_np = actual_seq_lens_np
+        # PCP partitioning already materializes the local segment end positions on CPU.
+        local_batch.seq_lens_np = local_batch.seq_lens_cpu_upper_bound.numpy()
         # Preserve the global attention state for decode-only batches, including
         # empty ranks, before upstream clears local draft metadata.
         if not has_requests_to_run_as_prefill(global_batch):
@@ -480,7 +464,7 @@ class AscendPCPManager(PCPManager):
 
         local_batch.attn_state = build_attn_state(
             self.vllm_config,
-            actual_seq_lens_np,
+            local_batch.seq_lens_np[: local_batch.num_reqs],
             local_batch.num_reqs,
             local_batch.num_scheduled_tokens,
             local_batch.num_scheduled_tokens,
@@ -715,6 +699,10 @@ class AscendPCPManager(PCPManager):
             input_buffers.is_padding[:num_tokens].copy_(self._draft_is_padding_stash[:num_tokens])
         return super().restore_draft_prefill(last_hidden_states, hidden_states)
 
+    # TODO(vllm-project/vllm#65643): Once all supported vLLM versions mark
+    # PCP capture and profiling batches, use `input_batch.pcp is not None` in
+    # both default and hybrid model states. Remove this method and the
+    # _draft_layer_names field populated by set_speculator().
     def is_target_attn_groups(self, attn_groups: list[list[AttentionGroup]]) -> bool:
         """Whether the groups contain a target layer and so need a PCP context.
 
@@ -829,6 +817,7 @@ class AscendPCPManager(PCPManager):
         return AscendPCPAttentionContext(
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
+            segments_by_rank=self._segments_by_rank,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,

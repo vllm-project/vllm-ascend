@@ -10,19 +10,25 @@ from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
-from vllm.v1.worker import cp_utils
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, qsa
+from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, model_state, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 @pytest.fixture(autouse=True)
@@ -717,22 +723,47 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         assert not main_view.qsa_dcp_prefill_views
 
 
-def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
-    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
-    adapter = Mock()
-    state.qsa_prepared_input_adapter = adapter
-    observed = []
+@pytest.mark.parametrize("speculative_config", [None, SimpleNamespace(method="mtp")])
+def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, speculative_config):
+    def init_parent(state, *args):
+        state.uses_ngram_embedding = False
+
+    monkeypatch.setattr(model_state.Qwen4ExpModelState, "__init__", init_parent)
+    layer = SimpleNamespace(layer_name="qsa", rotary_emb=None, hisparse_cache=object())
+    monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {"qsa": layer})
+    config = SimpleNamespace(
+        speculative_config=speculative_config,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1),
+    )
+    state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
+    state.vllm_config = config
+    state.qsa_prepared_input_adapter = Mock()
 
     def build(*args, **kwargs):
-        observed.append(qsa._qsa_full_graph_replay.get())
-        return {}
+        return {"scope": qsa._qsa_metadata_options.get()}
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
-    state.prepare_attn(None, CUDAGraphMode.FULL)
-    assert not qsa._qsa_full_graph_replay.get()
-    state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE)
-    assert observed == [True, False]
-    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == observed
+
+    def prepare(batch, mode, *args, **kwargs):
+        metadata = state.prepare_attn(batch, mode, (), torch.empty(0), [], KVCacheConfig(0, [], []), *args, **kwargs)
+        full_graph, use_triton = metadata["scope"]
+        assert full_graph == (mode == CUDAGraphMode.FULL)
+        state.qsa_prepared_input_adapter.prepare_attention_metadata.assert_called_with(metadata, full_graph=full_graph)
+        assert qsa._qsa_metadata_options.get() == (False, False)
+        return use_triton
+
+    batch = SimpleNamespace(is_dummy=False, num_tokens=2, num_tokens_after_padding=2)
+    padded = SimpleNamespace(is_dummy=False, num_tokens=3, num_tokens_after_padding=4)
+    idle = SimpleNamespace(is_dummy=True)
+    assert prepare(batch, CUDAGraphMode.NONE)
+    assert prepare(batch, CUDAGraphMode.FULL)
+    assert not prepare(padded, CUDAGraphMode.FULL)
+    assert not prepare(batch, CUDAGraphMode.FULL, for_capture=True)
+    assert not prepare(batch, CUDAGraphMode.FULL, True)
+    assert not prepare(idle, CUDAGraphMode.FULL)
+    config.parallel_config.data_parallel_size = 4
+    assert prepare(padded, CUDAGraphMode.FULL)
+    assert prepare(idle, CUDAGraphMode.FULL, for_capture=True)
 
 
 @pytest.mark.parametrize("full_graph", [True, False])
@@ -766,6 +797,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
         )
     ]
     starts = torch.arange(0, 57, 4, dtype=torch.int32)
+    kv_group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
     with qsa.qsa_metadata_build_scope(full_graph=full_graph):
         metadata = build_attn_metadata(
             attn_groups=[groups],
@@ -781,7 +813,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
             is_prefilling=torch.zeros(14, dtype=torch.bool),
             block_tables=(torch.zeros((14, 7), dtype=torch.int32),),
             slot_mappings=(torch.arange(56),),
-            kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+            kv_cache_config=KVCacheConfig(1, [], [kv_group]),
             full_graph_mode=full_graph,
         )
     assert metadata["indexer"].num_actual_tokens == metadata["main"].num_actual_tokens == expected_rows
@@ -842,7 +874,8 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
             ("indexer", qsa.AscendPCPQSAIndexerBackend, indexer_builder),
         )
     ]
-    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=None)])
+    kv_group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(kv_cache_spec)})
+    cache_config = KVCacheConfig(1, [], [kv_group])
 
     for capture in (True, False):
         global_live_tokens = 4 if capture else max(local_live_tokens, 1)

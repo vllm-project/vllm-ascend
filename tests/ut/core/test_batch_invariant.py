@@ -186,6 +186,7 @@ class TestBatchInvariant:
             patch.object(batch_invariant, "mm_batch_invariant", kernels["mm_batch_invariant"], create=True),
             patch.object(batch_invariant, "matmul_batch_invariant", kernels["matmul_batch_invariant"], create=True),
             patch.object(batch_invariant, "linear_batch_invariant", kernels["linear_batch_invariant"], create=True),
+            patch.object(batch_invariant, "mean_batch_invariant", create=True) as mean,
             patch.object(batch_invariant, "softmax_batch_invariant", kernels["softmax_batch_invariant"], create=True),
         ):
             # Call function
@@ -193,12 +194,13 @@ class TestBatchInvariant:
 
             # Verify operator registrations
             assert mock_torch_npu.npu_add_rms_norm is batch_invariant.add_rms_norm
-            assert mock_library.impl.call_count == 7
+            assert mock_library.impl.call_count == 8
             mock_library.impl.assert_any_call("aten::addmm", kernels["addmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::bmm", kernels["bmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::mm", kernels["mm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::matmul", kernels["matmul_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::linear", kernels["linear_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::mean.dim", mean, "NPU")
             mock_library.impl.assert_any_call("aten::softmax", kernels["softmax_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::_softmax", kernels["softmax_batch_invariant"], "NPU")
 

@@ -28,11 +28,12 @@ def worker(monkeypatch):
     worker._sleep_mode_backend = MagicMock(spec=CaMemBackend)
     worker.sleep_wakeup_manager = MagicMock()
     monkeypatch.setattr(worker, "synchronize_device", MagicMock())
-    monkeypatch.setattr(worker_module.global_te, "unregister_buffer", MagicMock())
+    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: False)
     monkeypatch.setattr(
         worker_module.torch.npu,
         "mem_get_info",
         MagicMock(side_effect=[(100, 200), (150, 200)]),
+        raising=False,
     )
     monkeypatch.setattr(
         worker_module,

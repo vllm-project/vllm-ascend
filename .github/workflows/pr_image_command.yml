@@ -34,7 +34,7 @@ concurrency:
 jobs:
   prepare:
     name: Validate /image request
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 10
     outputs:
       should_run: ${{ steps.plan.outputs.should_run }}
@@ -125,7 +125,13 @@ jobs:
           if not authorized:
               try:
                   perm = gh("GET", f"repos/{repo}/collaborators/{actor}/permission") or {}
-                  authorized = perm.get("role_name") in {"triage", "write", "maintain", "admin"}
+                  # The legacy `permission` field also accepts a custom
+                  # repository role that grants push (its role_name is the
+                  # custom role's name and its `permission` reports write).
+                  authorized = (
+                      perm.get("role_name") in {"triage", "write", "maintain", "admin"}
+                      or perm.get("permission") in {"write", "admin"}
+                  )
               except urllib.error.URLError:
                   authorized = False
           if not authorized:
@@ -220,6 +226,9 @@ jobs:
   build-release:
     name: ${{ matrix.build_meta.name }}
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     if: >-
       github.event.action == 'image-build-command' &&
       needs.prepare.outputs.should_run == 'true'
@@ -241,6 +250,9 @@ jobs:
   build-nightly:
     name: ${{ matrix.build_meta.name }}
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     if: >-
       github.event.action == 'image-nightly-command' &&
       needs.prepare.outputs.should_run == 'true'
@@ -261,7 +273,7 @@ jobs:
     name: Report /image status
     needs: [prepare, build-release, build-nightly]
     if: always() && needs.prepare.outputs.should_run == 'true'
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 5
     steps:
       - name: Update commit status on PR head SHA

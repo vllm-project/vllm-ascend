@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+
+# Ubuntu 24.04 ships Git 2.43. Overlay analysis requires Git >= 2.36 when the
+# repository has submodules (the CodeQL CLI path needs 2.38+); Ubuntu 22.04's
+# Git 2.34 disabled overlay analysis and forced a full database build.
+# Python 3 is needed by codeql_gate.py in the PR codeql job.
+FROM ubuntu:24.04
+
+# Keep the bundle compatible with github/codeql-action@v4.
+ARG CODEQL_BUNDLE_VERSION=2.27.7
+ARG CODEQL_TOOLCACHE=/opt/codeql-toolcache
+
+RUN apt-get update -y && \
+    apt-get install --no-install-recommends -y \
+        ca-certificates curl git python3 tar gzip && \
+    rm -rf /var/cache/apt/* /var/lib/apt/lists/*
+
+RUN git --version && \
+    git --version | awk '{ split($3, v, "."); exit !(v[1] > 2 || (v[1] == 2 && v[2] >= 38)) }'
+
+# Pre-extract the bundle into the @actions/tool-cache layout under
+# /opt/codeql-toolcache so PR scans can reuse it from RUNNER_TOOL_CACHE
+# without downloading or extracting the archive on every run.
+RUN set -eux; \
+    tarball=/tmp/codeql-bundle-linux64.tar.gz; \
+    dest="${CODEQL_TOOLCACHE}/CodeQL/${CODEQL_BUNDLE_VERSION}/x64"; \
+    curl -fsSL --retry 3 --retry-delay 5 \
+        -o "$tarball" \
+        "https://github.com/github/codeql-action/releases/download/codeql-bundle-v${CODEQL_BUNDLE_VERSION}/codeql-bundle-linux64.tar.gz"; \
+    test -s "$tarball"; \
+    mkdir -p "$dest"; \
+    tar -xzf "$tarball" -C "$dest"; \
+    touch "${dest}.complete"; \
+    "$dest/codeql/codeql" version; \
+    rm -f "$tarball"
+
+# The image build workflow generates a Python overlay-base database from the
+# branch and copies it into the build context as .codeql-overlay-base. The PR
+# codeql job copies it into RUNNER_TEMP and enables manual overlay analysis.
+COPY .codeql-overlay-base /opt/codeql-overlay-base
+
+CMD ["/bin/bash"]

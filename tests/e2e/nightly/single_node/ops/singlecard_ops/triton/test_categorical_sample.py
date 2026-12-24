@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.sample import categorical_sample as categorical_sample_module
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
@@ -828,4 +830,349 @@ def test_categorical_sample_use_fp64_is_not_supported():
             pos,
             apply_temperature=True,
             use_fp64=True,
+        )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
+def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
+    """Fused and two-kernel paths must replay token-for-token under one seed.
+
+    The fused kernel preserves the exact once-per-token RNG call order, so
+    forcing the two-kernel path through the vocabulary bound must not change
+    any sampled token id.
+    """
+    torch.manual_seed(8)
+    num_tokens = 16
+    logits = torch.randn(
+        num_tokens,
+        VOCAB_SIZE,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.tensor(
+        [0.0, 0.5, 1.0, 2.0] * (num_tokens // 4),
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+
+    sampled_fused = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+    )
+
+    # A zero vocabulary bound forces the two-kernel path for the same inputs.
+    monkeypatch.setattr(categorical_sample_module, "_FUSED_MAX_NUM_BLOCKS", 0)
+    sampled_two_kernel = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+    )
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(sampled_fused, sampled_two_kernel, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
+@pytest.mark.parametrize("per_token_col", [False, True])
+@pytest.mark.parametrize("cache_present", [False, True])
+def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch, per_token_col, cache_present):
+    """Draft seed stepping must match the two-kernel path in every cache/col
+    combination.
+
+    The two-kernel dispatch binds the draft step only when the logits cache
+    is supplied, so a col without a cache must be a no-op: sampling is
+    invariant to fusion toggles and to cache presence for the same seed.
+    """
+    torch.manual_seed(10)
+    num_tokens = 8
+    logits = torch.randn(
+        num_tokens,
+        VOCAB_SIZE,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.ones(
+        num_tokens,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+
+    if per_token_col:
+        logits_cache_col = torch.tensor(
+            [2, 0, 4, 1, 3, 1, 0, 4],
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        num_cols = 5
+    else:
+        logits_cache_col = torch.tensor(
+            3,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        num_cols = 4
+    logits_cache = (
+        torch.zeros(
+            num_tokens,
+            num_cols,
+            VOCAB_SIZE,
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        if cache_present
+        else None
+    )
+
+    kwargs = dict(logits_cache=logits_cache, logits_cache_col=logits_cache_col)
+
+    sampled_fused = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        **kwargs,
+    )
+    if not cache_present:
+        # Cache-absent calls must ignore the draft step entirely.
+        sampled_no_step = _sample(
+            logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+        )
+
+    monkeypatch.setattr(categorical_sample_module, "_FUSED_MAX_NUM_BLOCKS", 0)
+    sampled_two_kernel = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        **kwargs,
+    )
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(sampled_fused, sampled_two_kernel, rtol=0, atol=0)
+    if not cache_present:
+        torch.testing.assert_close(sampled_fused, sampled_no_step, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
+@pytest.mark.parametrize(
+    "vocab_size,num_tokens,capability_enabled,expect_fused",
+    [
+        (458752, 1, True, True),  # 56 coarse blocks -> padded 64 == bound -> fused
+        (524289, 1, True, False),  # 65 coarse blocks -> padded 128 > bound -> two-kernel
+        (151936, 64, True, True),  # Batch size does not restrict fused dispatch.
+        (151936, 1, False, False),  # Unsupported hardware always uses two kernels.
+    ],
+)
+def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, capability_enabled, expect_fused):
+    """Launch counting pins the hardware and vocabulary dispatch conditions.
+
+    Vocabularies within the padded-block bound compile the fused kernel with
+    NUM_BLOCKS specialized, regardless of batch size. One block past the bound
+    or a disabled hardware capability must fall back to the two-kernel path.
+    Every case must agree with the exact argmax.
+    """
+    num_blocks = (vocab_size + 8191) // 8192
+    padded_num_blocks = 1 << (num_blocks - 1).bit_length()
+    assert expect_fused == (capability_enabled and padded_num_blocks <= 64)
+
+    logits = torch.zeros(
+        num_tokens,
+        vocab_size,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    expected = torch.full(
+        (num_tokens,),
+        vocab_size - 1,
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    logits[:, vocab_size - 1] = 3.0
+    logits[:, 0] = 2.0
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.zeros(
+        num_tokens,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+
+    profile = SimpleNamespace(supports=lambda _: capability_enabled)
+    monkeypatch.setattr(categorical_sample_module, "get_current_hardware_profile", lambda: profile)
+    # Four vector cores leave the 64-token case above the old batch threshold.
+    monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
+
+    fused_launches = [0]
+    pair_launches = [0]
+
+    def _spy(kernel, counter):
+        class _LaunchSpy:
+            def __getitem__(self, grid):
+                runner = kernel[grid]
+
+                def launch(*args, **kwargs):
+                    counter[0] += 1
+                    return runner(*args, **kwargs)
+
+                return launch
+
+        return _LaunchSpy()
+
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_fused_sample_kernel",
+        _spy(categorical_sample_module._fused_sample_kernel, fused_launches),
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_categorical_prepare_mass_kernel",
+        _spy(categorical_sample_module._categorical_prepare_mass_kernel, pair_launches),
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_categorical_sample_kernel",
+        _spy(categorical_sample_module._categorical_sample_kernel, pair_launches),
+    )
+
+    sampled = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=False,
+    )
+    torch.npu.synchronize()
+
+    assert fused_launches[0] == (1 if expect_fused else 0)
+    assert pair_launches[0] == (0 if expect_fused else 2)
+    torch.testing.assert_close(sampled, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
+@pytest.mark.parametrize("path", ["fused", "two-kernel"])
+def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path):
+    """Uniform draws near 1 must never emit out-of-support token ids.
+
+    With logits [-0.112, 0, 0, 0] at ids [0, 896, 897, 898], -inf elsewhere,
+    and u = 1 - 2**-24, FP32 rounding of the residual threshold erases the
+    last strict prefix crossing: the winning 128-lane sub-block has no lane
+    above the residual, which used to emit sub_block*128 + 128 = 1024, one
+    past the vocabulary. The assertion is against the support itself rather
+    than the other kernel path: both paths share the selection code and
+    would emit the same invalid id, so path-to-path comparison cannot catch
+    this case.
+    """
+    vocab_size = 1024
+    num_tokens = 4096
+    num_rounds = 64
+    logits = torch.full(
+        (num_tokens, vocab_size),
+        float("-inf"),
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    logits[:, 0] = -0.112
+    logits[:, 896:899] = 0.0
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.ones(
+        num_tokens,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed = torch.full(
+        (num_tokens,),
+        14459342,
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    # Keep one token per program for the fused case. A zero vocabulary bound
+    # forces the two-kernel path now that batch size no longer affects dispatch.
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_get_vectorcore_num",
+        lambda: 4096 if path == "fused" else 4,
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_FUSED_MAX_NUM_BLOCKS",
+        64 if path == "fused" else 0,
+    )
+    support = {0, 896, 897, 898}
+    for round_idx in range(num_rounds):
+        pos = (
+            torch.arange(
+                num_tokens,
+                dtype=torch.int64,
+                device=DEVICE,
+            )
+            + round_idx * num_tokens
+        )
+        sampled = _sample(
+            logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=False,
+        )
+        sampled_cpu = sampled.cpu()
+        out_of_vocab = ((sampled_cpu < 0) | (sampled_cpu >= vocab_size)).nonzero().flatten()
+        assert out_of_vocab.numel() == 0, (
+            f"out-of-vocabulary ids in {path} round {round_idx}: "
+            f"rows {out_of_vocab[:8].tolist()}, ids {sampled_cpu[out_of_vocab[:8]].tolist()}"
+        )
+        assert set(sampled_cpu.tolist()).issubset(support), (
+            f"out-of-support ids in {path} round {round_idx}: {set(sampled_cpu.tolist()) - support}"
         )

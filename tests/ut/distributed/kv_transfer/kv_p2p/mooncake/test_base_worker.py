@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import vllm.v1.kv_cache_interface as kvi
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -281,7 +282,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     )
     specs = {"layer.0": spec, "layer.1": spec, "layer.0.indexer": indexer_spec}
     if group_type == "native":
-        group = kvi.KVCacheGroup(specs, attn_utils.FullAttentionManager.config(), spec.block_size)
+        group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
     else:
         group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
     block_stride = sum(s.page_size_bytes for s in specs.values())

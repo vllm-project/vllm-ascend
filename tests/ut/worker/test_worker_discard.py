@@ -26,7 +26,6 @@ from vllm.v1.worker import gpu_worker
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages, MXFPVScale
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -36,14 +35,15 @@ from vllm_ascend.worker.worker import NPUWorker
 
 @pytest.fixture
 def calls():
-    """One mock that records the device, Mooncake and backend calls in order."""
+    """One mock that records the device, connector and backend calls in order."""
     return MagicMock()
 
 
 @pytest.fixture
 def worker(monkeypatch, calls):
-    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: False)
+    for module in (gpu_worker, worker_module):
+        monkeypatch.setattr(module, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(module, "get_kv_transfer_group", lambda: calls.connector)
     monkeypatch.setattr(worker_module.torch.npu, "mem_get_info", lambda: (0, 1), raising=False)
     monkeypatch.setattr(worker_module, "global_te", calls.global_te)
     monkeypatch.setattr(NPUWorker, "synchronize_device", lambda self: calls.synchronize_device())
@@ -77,34 +77,25 @@ def names(calls) -> list[str]:
     return [name for name, _, _ in calls.mock_calls]
 
 
-def test_discarding_the_kv_cache_unregisters_mooncake_before_releasing_it(worker, calls):
+def test_discard_without_connector_skips_registration(monkeypatch, worker, calls):
+    for module in (gpu_worker, worker_module):
+        monkeypatch.setattr(module, "has_kv_transfer_group", lambda: False)
     worker.discard(("kv_cache",))
+    worker.wake_up(["kv_cache"])
 
-    # Mooncake hands these addresses to the NIC, so a remote peer could read
-    # them after the release if the unregister came second.
-    assert names(calls) == ["synchronize_device", "global_te.unregister_buffer", "backend.discard"]
-    calls.backend.discard.assert_called_once_with(("kv_cache",))
+    assert names(calls) == [
+        "synchronize_device",
+        "backend.discard",
+        "backend.resume",
+        "scale.restore_cache",
+        "synchronize_device",
+    ]
 
 
-def test_discarding_other_tags_leaves_mooncake_registered(worker, calls):
+def test_discarding_other_tags_leaves_kv_registered(worker, calls):
     worker.discard(("weights",))
 
     assert names(calls) == ["backend.discard"]
-
-
-def test_repeated_release_unregisters_once_and_kv_wake_registers_again(monkeypatch, worker):
-    engine = Mock(register_memory=Mock(return_value=0), unregister_memory=Mock(return_value=0))
-    transfer = GlobalTE()
-    transfer.transfer_engine = engine
-    transfer.register_buffer([0x1000], [64])
-    monkeypatch.setattr(worker_module, "global_te", transfer)
-
-    worker.discard(("kv_cache",))
-    worker.discard(("kv_cache",))
-    engine.unregister_memory.assert_called_once_with(0x1000)
-
-    worker.wake_up(["kv_cache"])
-    assert engine.register_memory.call_count == 2
 
 
 def test_kv_wake_after_discard_skips_extra_cleanup(monkeypatch, worker, calls):
@@ -117,7 +108,7 @@ def test_kv_wake_after_discard_skips_extra_cleanup(monkeypatch, worker, calls):
     # restore groups or recapture graphs.
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
     calls.backend.resume.assert_called_once_with(["kv_cache"])
-    calls.global_te.reregister_buffer.assert_called_once_with()
+    calls.connector.restore_kv_caches.assert_called_once_with()
 
 
 def test_sleep_after_discard_runs_extra_cleanup_on_wake(monkeypatch, worker, calls):
@@ -141,7 +132,7 @@ def test_kv_wake_recovers_a_discard_that_failed_part_way(worker, calls):
     worker.wake_up(["kv_cache"])
 
     calls.backend.resume.assert_called_once_with(["kv_cache"])
-    calls.global_te.reregister_buffer.assert_called_once_with()
+    calls.connector.restore_kv_caches.assert_called_once_with()
 
 
 def test_extra_cleanup_stays_pending_when_the_teardown_raises(monkeypatch, worker, calls):
@@ -181,9 +172,7 @@ def test_wake_without_a_sleep_skips_extra_cleanup(monkeypatch, worker, calls):
 
 @pytest.mark.parametrize("tags", [None, ["weights"], ["kv_cache"]])
 @pytest.mark.parametrize("v2", [False, True])
-def test_wake_only_clears_after_kv_restore(monkeypatch, worker, calls, tags, v2):
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
+def test_wake_only_clears_after_kv_restore(worker, calls, tags, v2):
     worker._extra_cleanup_pending = True
     if not v2:
         worker.model_runner = Mock(compilation_config=None)
@@ -195,24 +184,22 @@ def test_wake_only_clears_after_kv_restore(monkeypatch, worker, calls, tags, v2)
     if tags is None or "kv_cache" in tags:
         if v2:
             expected.append(call.scale.restore_cache())
-        expected.extend([call.connector.restore_kv_caches(), call.global_te.reregister_buffer()])
+        expected.append(call.connector.restore_kv_caches())
         if v2:
             expected.append(call.zero())
     assert calls.mock_calls == expected + [call.sleep_wakeup_manager.wakeup(tags), call.synchronize_device()]
 
 
-def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, calls):
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
+@pytest.mark.parametrize("operation", ["sleep", "discard"])
+def test_kv_hooks_surround_memory_remap(worker, calls, operation):
+    if operation == "sleep":
+        worker.sleep(level=1)
+    else:
+        worker.discard(("kv_cache",))
 
-    worker.sleep(level=1)
-    assert names(calls) == [
-        "synchronize_device",
-        "synchronize_device",
-        "global_te.unregister_buffer",
-        "connector.unregister_kv_caches",
-        "backend.suspend",
-    ]
+    sync = ["synchronize_device"] * (2 if operation == "sleep" else 1)
+    release = "backend.suspend" if operation == "sleep" else "backend.discard"
+    assert names(calls) == [*sync, "connector.unregister_kv_caches", release]
     calls.reset_mock()
 
     worker.wake_up(["weights"])
@@ -226,32 +213,6 @@ def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, call
         "backend.resume",
         "scale.restore_cache",
         "connector.restore_kv_caches",
-        "global_te.reregister_buffer",
-        "synchronize_device",
-    ]
-
-
-def test_discard_and_kv_wake_align_mooncake_and_kv_connector_order(monkeypatch, worker, calls):
-    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: calls.connector)
-    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
-
-    worker.discard(("kv_cache",))
-    assert names(calls) == [
-        "synchronize_device",
-        "global_te.unregister_buffer",
-        "connector.unregister_kv_caches",
-        "backend.discard",
-    ]
-    calls.reset_mock()
-
-    worker.wake_up(["kv_cache"])
-    assert names(calls) == [
-        "backend.resume",
-        "scale.restore_cache",
-        "connector.restore_kv_caches",
-        "global_te.reregister_buffer",
         "synchronize_device",
     ]
 
@@ -264,11 +225,11 @@ def test_kv_only_release_and_wake_work_with_nz_enabled(monkeypatch, worker, call
 
     assert names(calls) == [
         "synchronize_device",
-        "global_te.unregister_buffer",
+        "connector.unregister_kv_caches",
         "backend.discard",
         "backend.resume",
         "scale.restore_cache",
-        "global_te.reregister_buffer",
+        "connector.restore_kv_caches",
         "synchronize_device",
     ]
     calls.backend.discard.assert_called_once_with(("kv_cache",))

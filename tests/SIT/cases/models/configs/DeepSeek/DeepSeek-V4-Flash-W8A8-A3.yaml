@@ -1,6 +1,11 @@
 # ==========================================
 # ACTUAL TEST CASES
 # ==========================================
+recipe:
+  hf_id: deepseek-ai/DeepSeek-V4-Flash
+  hardware: ascend_910c
+  variant: ascend_w8a8
+  deploy_type: single_node
 
 test_cases:
   - name: "DeepSeek-V4-Flash-W8A8-A3"
