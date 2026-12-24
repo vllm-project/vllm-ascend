@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import triton
@@ -319,15 +319,6 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
         if extra.get("transfer_backend") == "memfabric":
             return True
     return False
-
-
-def validate_hisparse_decode_transport(transfer: KVTransferConfig, child: dict[str, Any]) -> None:
-    """Validate the sole PD transport between the Decode host pool and capacity provider."""
-    if not uses_memfabric_pd(transfer):
-        raise ValueError("HiSparse Decode requires a supported PD transport (MooncakeConnectorV2 with MemFabric)")
-    extra = child.get("kv_connector_extra_config") or {}
-    if not isinstance(extra.get("use_layerwise", False), bool):
-        raise ValueError("HiSparse Decode requires a boolean Mooncake use_layerwise")
 
 
 @contextmanager

@@ -19,7 +19,7 @@ def is_hisparse_decode_store(transfer: "KVTransferConfig") -> bool:
 
 def validate_hisparse_decode_topology(config: "VllmConfig") -> None:
     """Validate the parent before MultiConnector replaces it with child configs."""
-    from vllm_ascend.hisparse.host_pool import validate_hisparse_decode_transport
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
     transfer = config.kv_transfer_config
     if transfer is None:
@@ -37,7 +37,8 @@ def validate_hisparse_decode_topology(config: "VllmConfig") -> None:
         child.get("kv_role") != "kv_consumer" or child.get("kv_connector_module_path") for child in children
     ):
         raise ValueError("HiSparse Decode capacity requires built-in kv_consumer children")
-    validate_hisparse_decode_transport(transfer, children[1])
+    if not uses_memfabric_pd(transfer):
+        raise ValueError("HiSparse Decode requires a supported PD transport with transfer_backend=memfabric")
     hisparse = config.attention_config.hisparse_config
     if hisparse is None or not hisparse.eager_host_mirror:
         raise ValueError("HiSparse Decode capacity requires eager_host_mirror=true")

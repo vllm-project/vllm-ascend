@@ -970,7 +970,6 @@ def _decode_capacity_config():
         (1, "transfer_backend", None),
         (1, "transfer_backend", "mooncake"),
         (2, "load_async", True),
-        (1, "use_layerwise", "false"),
         (2, "backend", "mooncake"),
         (2, "enable_lookup", True),
         (2, "save_decode_cache", True),
@@ -1009,7 +1008,8 @@ def test_decode_capacity_rejects_unsupported_transport_before_creating_children(
     init.assert_not_called()
 
 
-def test_decode_capacity_delegates_transport_validation():
+@pytest.mark.parametrize("supported", [False, True])
+def test_decode_capacity_delegates_transport_validation(supported):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
         validate_hisparse_decode_topology,
     )
@@ -1018,10 +1018,12 @@ def test_decode_capacity_delegates_transport_validation():
     config = _decode_capacity_config()
     transfer = config.kv_transfer_config
     children = transfer.kv_connector_extra_config["connectors"]
-    children[1] = {"kv_connector": "OtherPDConnector", "kv_role": "kv_consumer"}
-    with patch.object(host_pool, "validate_hisparse_decode_transport") as validate:
+    if supported:
+        children[1] = {"kv_connector": "OtherPDConnector", "kv_role": "kv_consumer"}
+    expected = nullcontext() if supported else pytest.raises(ValueError, match="supported PD transport")
+    with patch.object(host_pool, "uses_memfabric_pd", return_value=supported) as uses_pd, expected:
         validate_hisparse_decode_topology(config)
-    validate.assert_called_once_with(transfer, children[1])
+    uses_pd.assert_called_once_with(transfer)
 
 
 @pytest.mark.parametrize("invalid", ["order", "duplicate", "role", "custom", "mirror"])
