@@ -8,8 +8,8 @@
  * SCENARIO 2 form: L0C -> xUB direct via dualDstCtl=0b01 (M-split across the 2 AIV).
  * Down projection is a SEPARATE aclnn MatMul by the caller (NOT fused here).
  *
- * Weight input supports both ND [N,K] (runtime ND2NZ) and canonical FRACTAL_NZ
- * [N/16, K/16, 16, 16] (batched fractal gather directly into K-outer L1 B1,
+ * Weight input supports both ND [N,K] (runtime ND2NZ) and K-outer FRACTAL_NZ
+ * [K/16, N/16, 16, 16] (contiguous 8KB fractal bursts directly into K-outer L1 B1,
  * avoiding the runtime ND2NZ conversion that made decode bandwidth-bound).
  *
  * M tile height adapts to the valid rows of each mBlock (minimum kMinAlignedM=32,
@@ -17,9 +17,8 @@
  * dualDstCtl=0b01 (SPLIT_M) Fixpipe, srcStride MUST track mSize (CeilAlign(mSize,16));
  * keeping the fixed kBaseN=256 L0C pitch when mSize<256 deadlocks the AIC<->AIV
  * cross-core handshake. Valid rows are selected at WriteY so arbitrary M works.
- * The ND weight path uses runtime ND2NZ; the canonical FRACTAL_NZ path gathers
- * 16x16 fractals directly into K-outer L1 B1 (DataCopyParams strides are GAPS
- * in 32B units: srcStride=(K/16-1)*blk, dstStride=0).
+ * The ND weight path uses runtime ND2NZ; the K-outer FRACTAL_NZ path copies
+ * contiguous 16-fractal bands (srcStride=dstStride=0) directly into K-outer L1 B1.
  */
 
 #ifndef MATMUL_SWIGLU_KERNEL_H_
@@ -367,29 +366,32 @@ private:
     {
         uint32_t curN = (nBlockIdx != baseNCount_) ? kBaseN : tailN_;
         if (weightNz_) {
-            // Canonical FRACTAL_NZ [N/16, K/16, 16, 16] (row-fractal-major,
-            // row-major inside each fractal).  One b1 buffer is [rn=16 N-fractals
-            // x rd=8 K-fractals] in K-outer order (matching the ND2NZ layout that
-            // DataLoadB expects): for each K-fractal fk, gather all rn N-fractals
-            // with one batched DataCopy (16 x 512B).  8 MTE2 commands / 64KB tile,
-            // no runtime ND2NZ transpose conversion.
+            // K-outer FRACTAL_NZ [K/16, N/16, 16, 16] weight contract: K-fractal
+            // outer, N-fractal inner, row-major inside each 16x16 fractal. This
+            // matches the B1 K-outer layout that DataLoadB expects, so for each
+            // of the rd=8 K-fractals one contiguous 8KB band (rn=16 N-fractals)
+            // is copied straight into B1 with srcStride=dstStride=0. 8 MTE2
+            // commands / 64KB tile, zero ND2NZ conversion and zero large-stride
+            // gather (unlike canonical [N/16, K/16, 16, 16] NZ).
             constexpr uint32_t fSz = kCubeBlock * kCubeBlock;  // 256 elems / fractal
             constexpr uint32_t blk = (fSz * sizeof(inT)) / 32; // 16 (512B in 32B units)
-            uint32_t rn = kBaseN / kCubeBlock;                 // 16
-            uint32_t rd = (kBaseK * kStepKb) / kCubeBlock;     // 8
-            uint32_t gkf = K_ / kCubeBlock;                    // global K-fractals
+            uint32_t rn = kBaseN / kCubeBlock;                 // 16 N-fractals per tile
+            uint32_t rd = (kBaseK * kStepKb) / kCubeBlock;     // 8 K-fractals per tile
+            uint32_t gnf = N_ / kCubeBlock;                    // global N-fractals
             uint32_t rowBand0 = nIterIdx_ * (singleCoreN_ / kCubeBlock) + nBlockIdx * rn;
             uint32_t fc0 = kChunkIdx * (kBaseK / kCubeBlock);
+            // K-outer NZ weight contract: [K/16, N/16, 16, 16] (K-fractal outer,
+            // N-fractal inner, row-major inside each 16x16 fractal). For one K-fractal
+            // layer, the rn=16 N-fractals of this tile are CONTIGUOUS in GM (8KB), so
+            // srcStride=0 and dstStride=0: 8 contiguous 8KB DataCopy bursts fill B1
+            // directly, zero ND2NZ conversion and zero large-stride gather.
             DataCopyParams d;
             d.blockCount = rn;
             d.blockLen = blk;
-            // DataCopyParams strides are GAPS in 32B units (hardware pitch = gap*32 + blockLen*32).
-            // Canonical NZ: consecutive N-fractals of one K-fractal are gkf*fSz elements apart,
-            // so gap = (gkf-1)*blk. K-outer L1: consecutive N-fractals are adjacent (gap=0).
-            d.srcStride = static_cast<uint16_t>((gkf - 1) * blk);
+            d.srcStride = 0;
             d.dstStride = 0;
             for (uint32_t fk = 0; fk < rd; ++fk) {
-                uint64_t src = ((uint64_t)rowBand0 * gkf + fc0 + fk) * fSz;
+                uint64_t src = ((uint64_t)(fc0 + fk) * gnf + rowBand0) * fSz;
                 DataCopy(b1Local[fk * rn * fSz], wGMOri_[src], d);
             }
             return;

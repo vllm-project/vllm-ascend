@@ -5,8 +5,9 @@
  *
  *   Y = silu(X @ gateW^T) * (X @ upW^T)
  *   x      : [M, K]      bf16 ND
- *   weight : [N, K]      bf16 ND or canonical FRACTAL_NZ [N/16,K/16,16,16]
- *                        (gate;up tile-interleaved, N = 2 * Y.width)
+ *   weight : [N, K]      bf16 ND or K-outer FRACTAL_NZ [K/16,N/16,16,16]
+ *                        (gate;up tile-interleaved, N = 2 * Y.width; NZ weight is
+ *                        pre-packed K-fractal-major to match B1 and avoid ND2NZ)
  *   y      : [M, N/2]    bf16 ND
  *
  *   Registration mirrors the ascend950 production NZ swiglu op (gmm_swiglu_oai_mx_quant):

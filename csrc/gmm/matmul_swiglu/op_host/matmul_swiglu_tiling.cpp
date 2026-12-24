@@ -8,7 +8,7 @@
  * blockDim = mIter * nIter <= GetCoreNumAic(). N (the wide, gate/up-interleaved
  * dim) is split first; leftover cores split M. K is never split (singleCoreK=K).
  * The kernel derives all loop bounds from M,K,N,singleCore* at runtime.
- * Weight format (ND vs canonical FRACTAL_NZ) selects the B-load path.
+ * Weight format (ND vs K-outer FRACTAL_NZ) selects the B-load path.
  */
 
 #include <algorithm>
@@ -63,16 +63,17 @@ ge::graphStatus Tiling4MatmulSwiglu(gert::TilingContext* context)
     }
 
     // Weight format selects the kernel's B-load path: ND does a runtime ND2NZ;
-    // canonical FRACTAL_NZ (pre-packed by the caller) gathers 16x16 fractals
-    // directly into K-outer L1 B1, skipping the MTE2 format conversion.
+    // K-outer FRACTAL_NZ [K/16,N/16,16,16] (pre-packed by the caller) copies
+    // contiguous 8KB fractal bands directly into K-outer L1 B1, skipping both
+    // the MTE2 ND2NZ conversion and any large-stride gather.
     ge::Format wFormat = ge::FORMAT_ND;
     const auto* wt = context->GetInputTensor(INPUT_WEIGHT_INDEX);
     if (wt != nullptr) {
         wFormat = wt->GetStorageFormat();
     }
     // NZ delivery: either the storage format is FRACTAL_NZ, or the caller declares
-    // ND with rank-4 storageDims {N/16,K/16,16,16} (keeps the 20-byte simplifiedKey
-    // hitting the ND bin while carrying canonical NZ storage).
+    // ND with rank-4 storageDims {K/16,N/16,16,16} (keeps the 20-byte simplifiedKey
+    // hitting the ND bin while carrying K-outer NZ storage).
     const bool weightNz = (wFormat == ge::FORMAT_FRACTAL_NZ) ||
                           (wt != nullptr && wt->GetStorageShape().GetDimNum() == 4u);
     if (weightNz && ((k % 16) != 0 || (n % 16) != 0)) {
