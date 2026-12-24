@@ -2,6 +2,10 @@ pr: 26559
 entries:
   - category: performance
     text: >-
-      Inkling 2 Mini supports breakable PIECEWISE graphs on Ascend. Set
-      `VLLM_USE_BREAKABLE_CUDAGRAPH=1` and select `PIECEWISE` in the compilation
-      configuration to enable graph replay.
+      Inkling 2 Mini supports breakable PIECEWISE graphs with the V2 model
+      runner on Ascend. Set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` and select
+      `PIECEWISE` in the compilation configuration to enable graph replay.
+      On one Ascend 950DT (BF16, TP1, concurrency 1, 2,048 input and 32
+      output tokens), median time to first token fell from 1,114 to 976 ms,
+      time per output token from 172 to 93 ms, and end-to-end latency from
+      6.43 to 3.85 s versus eager execution.
