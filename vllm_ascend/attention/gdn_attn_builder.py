@@ -41,7 +41,7 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_final_chunk_indices,
     prepare_update_chunk_offsets,
 )
-from vllm_ascend.ops.triton.mamba.gdn_prepare import GroupedSpecGDN, prepare_gdn
+from vllm_ascend.ops.triton.mamba.gdn_prepare import GroupedSpecGDN, GroupedSpecPlan, prepare_gdn
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 _GDN_CHUNK_SIZE = 64
@@ -1670,7 +1670,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._fused_layout_cpu: torch.Tensor | None = None
         self._fused_layout: torch.Tensor | None = None
         self._grouped_spec_gdn: GroupedSpecGDN | None = None
-        self._grouped_spec_views: tuple[int, int, tuple[torch.Tensor, ...], GDNAttentionMetadata] | None = None
+        self._grouped_spec_plan: tuple[GroupedSpecPlan, GDNAttentionMetadata] | None = None
 
     def _ensure_conv_output_buffer(self) -> None:
         if self._conv_output_buffer is not None:
@@ -1777,32 +1777,36 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         def buffer_view(buffer: torch.Tensor, rows: int) -> torch.Tensor:
             return buffer[:rows] if rows <= buffer.shape[0] else buffer.new_empty((rows, *buffer.shape[1:]))
 
-        cached = self._grouped_spec_views if grouped_spec is not None else None
-        if cached is not None and (cached[0], cached[1]) != (m.num_reqs, m.num_actual_tokens):
-            cached = None
-        if cached is None:
-            spec_states = buffer_view(self.spec_state_indices_tensor, spec_rows)
-            non_spec_states = buffer_view(self.non_spec_state_indices_tensor, non_spec_rows)
-            spec_query = buffer_view(self.spec_query_start_loc, spec_rows + 1)
-            non_spec_query = buffer_view(self.non_spec_query_start_loc, non_spec_rows + 1)
-            assert self.spec_actual_seq_lengths is not None and self.non_spec_actual_seq_lengths is not None
-            spec_lengths = self.spec_actual_seq_lengths[: spec_rows + 1]
-            non_spec_lengths = self.non_spec_actual_seq_lengths[: non_spec_rows + 1]
-            accepted = buffer_view(self.num_accepted_tokens, spec_rows)
-            spec_tokens = buffer_view(self.spec_token_indx, num_spec_tokens)
-            non_spec_tokens = self.non_spec_token_indx[:0]
-        else:
-            (
-                spec_states,
-                non_spec_states,
-                spec_query,
-                non_spec_query,
-                spec_lengths,
-                non_spec_lengths,
-                accepted,
-                spec_tokens,
-                non_spec_tokens,
-            ) = cached[2]
+        if grouped_spec is not None and self._grouped_spec_plan is not None:
+            cached_plan, metadata = self._grouped_spec_plan
+            geometry = cached_plan.geometry
+            assert num_accepted_tokens is not None
+            if (
+                geometry["NUM_REQS"] == m.num_reqs
+                and metadata.num_actual_tokens == m.num_actual_tokens
+                and geometry["USE_FIRST_STATE_SLOT"] == first_slot
+                and geometry["TABLE_ROW_STRIDE"] == m.block_table_tensor.stride(0)
+                and geometry["TABLE_COL_STRIDE"] == m.block_table_tensor.stride(1)
+                and geometry["SEQ_LEN_STRIDE"] == m.seq_lens.stride(0)
+                and geometry["ACCEPTED_STRIDE"] == num_accepted_tokens.stride(0)
+                and cached_plan.destinations[-1] is self._conv_output_buffer
+                and cached_plan.destinations[1] is self._spec_conv_indices
+            ):
+                grouped_spec.stage(
+                    cached_plan, m.block_table_tensor, m.seq_lens, m.query_start_loc, num_accepted_tokens
+                )
+                return metadata
+
+        spec_states = buffer_view(self.spec_state_indices_tensor, spec_rows)
+        non_spec_states = buffer_view(self.non_spec_state_indices_tensor, non_spec_rows)
+        spec_query = buffer_view(self.spec_query_start_loc, spec_rows + 1)
+        non_spec_query = buffer_view(self.non_spec_query_start_loc, non_spec_rows + 1)
+        assert self.spec_actual_seq_lengths is not None and self.non_spec_actual_seq_lengths is not None
+        spec_lengths = self.spec_actual_seq_lengths[: spec_rows + 1]
+        non_spec_lengths = self.non_spec_actual_seq_lengths[: non_spec_rows + 1]
+        accepted = buffer_view(self.num_accepted_tokens, spec_rows)
+        spec_tokens = buffer_view(self.spec_token_indx, num_spec_tokens)
+        non_spec_tokens = self.non_spec_token_indx[:0]
         has_initial_state = m.seq_lens.new_empty(non_spec_rows, dtype=torch.bool) if num_prefills else None
         prefill_query = non_spec_query.new_empty(non_spec_rows - num_decodes + 1) if num_prefills else None
         layout = None
@@ -1833,7 +1837,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             spec_tokens = m.seq_lens.new_empty(num_spec_tokens, dtype=torch.int64)
             non_spec_tokens = m.seq_lens.new_empty(num_prefill_tokens, dtype=torch.int64)
 
-        prepare_gdn(
+        launch_plan = prepare_gdn(
             m.block_table_tensor,
             m.seq_lens,
             m.query_start_loc,
@@ -1865,8 +1869,6 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             grouped_spec=grouped_spec,
             use_first_state_slot=first_slot,
         )
-        if cached is not None:
-            return cached[3]
         metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -1901,21 +1903,8 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._attach_spec_decode_metadata(metadata, spec_lengths, self._spec_conv_indices)
         self._attach_non_spec_decode_metadata(metadata, non_spec_states, non_spec_lengths)
         metadata = self._finalize_metadata(metadata, fused=True)
-        if grouped_spec is not None:
-            # Pure Q6 geometry only. Replay still stages this step's table,
-            # sequence offsets, lengths and accepted counts above.
-            views = (
-                spec_states,
-                non_spec_states,
-                spec_query,
-                non_spec_query,
-                spec_lengths,
-                non_spec_lengths,
-                accepted,
-                spec_tokens,
-                non_spec_tokens,
-            )
-            self._grouped_spec_views = (m.num_reqs, m.num_actual_tokens, views, metadata)
+        if launch_plan is not None:
+            self._grouped_spec_plan = (launch_plan, metadata)
         return metadata
 
     def begin_grouped_spec_gdn(self) -> GroupedSpecGDN:

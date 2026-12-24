@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from typing import NamedTuple
+
 import torch
 from vllm.logger import logger
 from vllm.triton_utils import tl, triton
@@ -137,6 +139,15 @@ def _prepare_gdn_kernel(
         tl.store(conv_output + offsets, 0, offsets < clear_numel)
 
 
+class GroupedSpecPlan(NamedTuple):
+    """Only graph-owned outputs and launch constants. No request tensors."""
+
+    grid: int
+    geometry: dict[str, int]
+    outputs: tuple[torch.Tensor | None, ...]
+    destinations: tuple[torch.Tensor, ...]
+
+
 class GroupedSpecGDN:
     """Combine pure spec metadata launches without changing graph-owned buffers."""
 
@@ -150,8 +161,16 @@ class GroupedSpecGDN:
     def reset(self) -> None:
         self._pending.clear()
 
-    def stage(self, grid, arguments, geometry, group_tensors, shared_inputs) -> None:
-        self._pending.append((grid, arguments, geometry, group_tensors, shared_inputs))
+    def stage(self, plan: GroupedSpecPlan, block_table, seq_lens, query, accepted) -> None:
+        # Always bind this step's four inputs. Identical views can share the
+        # address check within a step, even when their contents have changed.
+        first = self._pending[0][1] if self._pending else None
+        if first is not None and seq_lens is first[1] and query is first[2] and accepted is first[3]:
+            shared = self._pending[0][4]
+        else:
+            shared = (seq_lens.data_ptr(), query.data_ptr(), accepted.data_ptr())
+        arguments = (block_table, seq_lens, query, accepted, *plan.outputs)
+        self._pending.append((plan.grid, arguments, plan.geometry, (block_table, *plan.destinations), shared))
 
     def launch(self, *, clear_conv_tokens: int | None = None) -> None:
         pending, self._pending = self._pending, []
@@ -220,7 +239,7 @@ def prepare_gdn(
     pad_block_id: int,
     grouped_spec: GroupedSpecGDN | None = None,
     use_first_state_slot: bool = False,
-) -> None:
+) -> GroupedSpecPlan | None:
     """Populate GDN metadata buffers through a single Triton launch.
 
     Output buffers may include graph-padding rows beyond the live requests.
@@ -276,8 +295,7 @@ def prepare_gdn(
     )
     if grouped_spec is not None and conv_output is not None and num_spec_decodes and not (mixed_spec or has_prefill):
         assert accepted is not None
-        group_tensors = (
-            block_table,
+        destinations = (
             spec_states,
             conv_indices,
             sequence_masks,
@@ -287,7 +305,8 @@ def prepare_gdn(
             spec_tokens,
             conv_output,
         )
-        shared_inputs = (seq_lens.data_ptr(), query.data_ptr(), accepted.data_ptr())
-        grouped_spec.stage(grid, arguments, geometry, group_tensors, shared_inputs)
-    else:
-        _prepare_gdn_kernel[(grid,)](*arguments, None, **geometry, LIVE_CONV_NUMEL=0, GROUPED=False)
+        plan = GroupedSpecPlan(grid, geometry, arguments[4:], destinations)
+        grouped_spec.stage(plan, block_table, seq_lens, query, accepted)
+        return plan
+    _prepare_gdn_kernel[(grid,)](*arguments, None, **geometry, LIVE_CONV_NUMEL=0, GROUPED=False)
+    return None

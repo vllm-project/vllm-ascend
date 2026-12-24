@@ -917,6 +917,42 @@ def test_decode_layout_reuse_refreshes_offsets_lengths_and_physical_states(build
     assert builder._decode_layout_metadata is not template
 
 
+def test_grouped_q6_rebinds_inputs_and_rebuilds_on_stride_change():
+    from vllm_ascend.ops.triton.mamba import gdn_prepare
+
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=5,
+        num_speculative_blocks=5,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder._spec_conv_indices = torch.empty_like(builder.spec_sequence_masks, dtype=torch.int32)
+    builder._conv_output_buffer = torch.empty((64, 12))
+    # A single group exposes the actual launch arguments without an NPU pointer table.
+    with (
+        patch.object(gdn_prepare, "_prepare_gdn_kernel") as kernel,
+        patch.object(ascend_gdn_attn_builder, "prepare_gdn", wraps=gdn_prepare.prepare_gdn) as prepare,
+    ):
+        for step, stride in enumerate((1, 1, 2)):
+            common = create_common_attn_metadata(BatchSpec([32, 48], [6, 6]), 16, torch.device("cpu"))
+            common.block_table_tensor = torch.arange(64, dtype=torch.int32).view(2, 32)[:, ::stride]
+            accepted = torch.tensor([step + 1, 2], dtype=torch.int32)
+            plan = builder.begin_grouped_spec_gdn()
+            result = builder.build_grouped_spec_gdn(common, accepted, plan)
+            plan.launch()
+            call = kernel.__getitem__.return_value.call_args
+            assert call.args[0] is common.block_table_tensor
+            assert call.args[1] is common.seq_lens
+            assert call.args[2] is common.query_start_loc
+            assert call.args[3] is accepted
+            assert call.kwargs["TABLE_COL_STRIDE"] == stride
+            assert call.args[5] is result.spec_state_indices_tensor
+            assert prepare.call_count == (1 if step < 2 else 2)
+
+
 def test_host_layout_cache_hit_keeps_conv_buffers_bound():
     """A cache hit must keep the host builder's convolution contract.
 
