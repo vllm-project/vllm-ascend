@@ -9,7 +9,7 @@ from vllm.model_executor.models.glm4_1v import (
     Glm4vDummyInputsBuilder,
     Glm4vForConditionalGeneration,
 )
-from vllm.model_executor.models.interfaces import MixtureOfExperts
+from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsEagle3
 from vllm.model_executor.models.utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
@@ -121,7 +121,7 @@ class Glm54DummyInputsBuilder(Glm4vDummyInputsBuilder):
 @MULTIMODAL_REGISTRY.register_processor(
     Glm5NextMultiModalProcessor, info=Glm54ProcessingInfo, dummy_inputs=Glm54DummyInputsBuilder
 )
-class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExperts):
+class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExperts, SupportsEagle3):
     # Inherit supports_mm_device_do_normalize = True from Glm4vForConditionalGeneration:
     # Glm5NextProcessor emits uint8 patches when do_rescale=False/do_normalize=False,
     # matching build_mm_input_norm(self.model_config) on both image and video paths.
@@ -138,6 +138,9 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         "gate_up_proj": ["gate_proj", "up_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
+
+    def set_aux_hidden_state_layers(self, layers):
+        self.language_model.set_aux_hidden_state_layers(layers)
 
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)

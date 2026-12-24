@@ -284,7 +284,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return [legacy_group_view(group) for group in native]
 
         if is_glm54_model(vllm_config):
-            groups = glm54_cache_groups(vllm_config, specs)
+            groups = glm54_cache_groups(vllm_config, specs, layer_configs=configs)
         elif is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
         elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -301,9 +301,16 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_groups)
         if groups is None:
             return super().get_kv_cache_groups(vllm_config, configs)
+
+        def layer_config(name, layout, group):
+            layer = configs[name]
+            if is_glm54_model(vllm_config) and group.is_eagle_group:
+                return replace(layer, spec=layout, is_draft=True)
+            return replace(layer, spec=layout)
+
         return [
             KVCacheGroup.from_layers(
-                {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
+                {name: layer_config(name, layout, group) for name, layout in get_group_layer_layouts(group).items()},
                 host_resident=group.host_resident,
                 enable_kv_transfer=group.enable_kv_transfer,
                 role=group.role,

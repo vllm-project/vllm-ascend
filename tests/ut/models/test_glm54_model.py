@@ -68,6 +68,60 @@ def config():
     )
 
 
+@pytest.mark.parametrize(
+    "method,architecture",
+    [
+        ("dflash", "DFlash2DraftModel"),
+        ("dspark", "Qwen3DSparkModel"),
+        ("dspark", "Glm5DSparkForCausalLM"),
+    ],
+)
+def test_glm54_draft_capture_after_gates(method, architecture):
+    value = config()
+    text = value.model_config.hf_text_config = value.model_config.hf_config
+    text.hidden_size = 128
+    draft = SimpleNamespace(
+        architectures=[architecture],
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        kv_lora_rank=64,
+        q_lora_rank=64,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=16,
+        v_head_dim=32,
+        eagle_aux_hidden_state_layer_ids=[0, 2, 4, 6, 8],
+    )
+    value.speculative_config = SimpleNamespace(method=method, draft_model_config=SimpleNamespace(hf_config=draft))
+    validate_glm54_config(value)
+
+    def run_layers(positions, hidden, residual, start, end):
+        return hidden + (end - start), residual
+
+    def gate(inputs, candidate):
+        return inputs + candidate
+
+    decoder = SimpleNamespace(
+        loop_layout=Glm54Layout.from_config(text),
+        end_layer=8,
+        _run_layers=run_layers,
+        _finish_region=Glm54Model._finish_region,
+        damp_gates=[gate, gate],
+        norm=lambda x: x * 2,
+    )
+    glm54_model.Glm54ForCausalLM.set_aux_hidden_state_layers(
+        SimpleNamespace(model=decoder), draft.eagle_aux_hidden_state_layer_ids
+    )
+    x = torch.zeros(3, 128)
+    output, features = Glm54Model.forward(decoder, None, torch.arange(3), inputs_embeds=x)
+    torch.testing.assert_close(output, torch.full_like(x, 32))
+    assert len(features) == 5
+    for actual, expected in zip(features, (0, 2, 6, 14, 16)):
+        torch.testing.assert_close(actual, torch.full_like(x, expected))
+
+
 @pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()

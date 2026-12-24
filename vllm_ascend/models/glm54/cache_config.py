@@ -5,12 +5,19 @@ from dataclasses import dataclass, field, replace
 
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroupRole,
     KVCacheTensor,
 )
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -46,19 +53,52 @@ def is_glm54_cache_groups(groups):
     )
 
 
-def glm54_cache_groups(config, specs):
+def _is_dense_draft(spec):
+    # The target only owns MLA, SFA indexers and loop windows. Do not
+    # classify MLA subclasses as dense attention.
+    return type(spec) in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
+
+
+def glm54_cache_groups(config, specs, layer_configs=None):
     if config.scheduler_config.disable_hybrid_kv_cache_manager:
         raise ValueError("GLM-5.4 requires the hybrid KV cache manager")
-    main = sorted(
-        (name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)), key=extract_layer_index
-    )
+    method = getattr(getattr(config, "speculative_config", None), "method", None)
+    if method in ("dflash", "dspark") and layer_configs is not None:
+        # Native vLLM stores ownership on the layer config, not necessarily on the layout.
+        for name, spec in list(specs.items()):
+            if name not in layer_configs:
+                raise ValueError(f"Missing GLM-5.4 layer config for {name}")
+            layer = layer_configs[name]
+            marked = getattr(layer, "is_draft", False) or (
+                getattr(getattr(layer, "manager_cls", None), "__name__", "") == "DFlashSlidingWindowManager"
+            )
+            if isinstance(spec, AscendMLAAttentionSpec) and marked:
+                if method != "dspark":
+                    raise ValueError("GLM-5.4 MLA drafts require DSpark")
+                specs[name] = replace(spec, is_draft=True)
+            elif _is_dense_draft(spec) and not (marked or getattr(spec, "is_draft", False)):
+                raise ValueError(f"Unmarked GLM-5.4 dense layer: {name}")
+    mla = [name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)]
+    # Draft MLA has its own block table and cannot own target loop windows.
+    draft_mla = [name for name in mla if method == "dspark" and specs[name].is_draft]
+    main = sorted(set(mla).difference(draft_mla), key=extract_layer_index)
     indexers = sorted(
         (name for name, spec in specs.items() if isinstance(spec, AscendSFAIndexerCacheSpec)), key=extract_layer_index
     )
     window = sorted(
         (name for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)), key=extract_layer_index
     )
-    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
+    drafts = defaultdict(list)
+    if draft_mla:
+        drafts[AscendMLAAttentionSpec, None] = sorted(draft_mla, key=extract_layer_index)
+    if method in ("dflash", "dspark"):
+        for name, spec in specs.items():
+            if _is_dense_draft(spec):
+                if layer_configs is None and getattr(spec, "is_draft", None) is False:
+                    raise ValueError(f"Unmarked GLM-5.4 dense layer: {name}")
+                drafts[type(spec), getattr(spec, "sliding_window", None)].append(name)
+    draft_count = sum(map(len, drafts.values()))
+    if not main or not window or len(main) + len(indexers) + len(window) + draft_count != len(specs):
         raise ValueError("Unexpected GLM-5.4 cache roles")
     if len({spec.block_size for spec in specs.values()}) != 1:
         raise ValueError("GLM-5.4 cache owners must share one logical block size")
@@ -74,20 +114,43 @@ def glm54_cache_groups(config, specs):
             raise ValueError(f"Loop cache has no physical attention owner: {name}")
         windows[specs[name].sliding_window].append(name)
     names = [main + indexers, *(windows[size] for size in sorted(windows))]
+    target_groups = len(names)
+    if drafts:
+        from vllm_ascend.models.glm54_spec_decode import check_c8_draft_cache, split_draft_groups
+
+        for draft_names in drafts.values():
+            check_c8_draft_cache(config, specs, draft_names)
+            names.extend(split_draft_groups(draft_names, layer_configs))
     groups = []
     for group_names in names:
         uniform = UniformTypeKVCacheSpecs.from_specs({name: specs[name] for name in group_names})
         if uniform is None:
             raise ValueError("GLM-5.4 group members must have identical block ownership")
-        groups.append(KVCacheGroupSpec(group_names, uniform))
+        groups.append(KVCacheGroupSpec(group_names, uniform, is_eagle_group=len(groups) >= target_groups))
     return groups
 
 
 def glm54_cache_slots(groups):
+    from vllm_ascend.models.glm54_spec_decode import place_draft_slots
+
     slots = defaultdict(list)
+    layouts = {}
+    draft_groups = []
     for group in groups:
         owner_counts = defaultdict(int)
-        for name, spec in get_group_layer_layouts(group).items():
+        members = get_group_layer_layouts(group)
+        if (
+            set(group.layer_names) != set(members)
+            or len(group.layer_names) != len(members)
+            or layouts.keys() & members.keys()
+        ):
+            raise ValueError("Incomplete or duplicate GLM-5.4 KV group members")
+        layouts.update(members)
+        draft_names = []
+        for name, spec in members.items():
+            if _is_dense_draft(spec) or (isinstance(spec, AscendMLAAttentionSpec) and spec.is_draft):
+                draft_names.append(name)
+                continue
             role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
             source_index = getattr(spec, "source_layer_index", None)
             owner = extract_layer_index(name) if source_index is None else source_index
@@ -97,6 +160,11 @@ def glm54_cache_slots(groups):
             ordinal = owner_counts[key]
             owner_counts[key] += 1
             slots[(*key, ordinal)].append(name)
+        if draft_names:
+            if len(draft_names) != len(members):
+                raise ValueError("Mixed target and draft GLM-5.4 KV owners")
+            draft_groups.append(draft_names)
+    place_draft_slots(slots, layouts, draft_groups, _is_dense_draft)
     return slots
 
 
@@ -132,7 +200,11 @@ def allocate_glm54_cache(config, cache_config, allocate):
         slot_bytes = cache_config.num_blocks * tensor.block_stride
         name = tensor.layers[0]
         spec = specs[name]
-        if getattr(spec, "uses_packed_sfa_main_cache", False):
+        if _is_dense_draft(spec):
+            if spec.head_size != spec.head_size_v or spec.page_size_bytes != spec.real_page_size_bytes:
+                raise ValueError("GLM-5.4 draft attention needs equal, unpadded K and V pages")
+            parts = (allocate(slot_bytes // 2), allocate(slot_bytes // 2))
+        elif getattr(spec, "uses_packed_sfa_main_cache", False):
             parts = allocate(slot_bytes)
         elif isinstance(spec, AscendSFAIndexerCacheSpec):
             scale_bytes = (
@@ -155,5 +227,10 @@ def allocate_glm54_cache(config, cache_config, allocate):
             )
             parts = (allocate(latent_bytes), allocate(slot_bytes - latent_bytes))
         for owner in tensor.layers:
-            result[owner] = parts
+            if not _is_dense_draft(spec) and _is_dense_draft(specs[owner]):
+                from vllm_ascend.models.glm54_spec_decode import SharedDraftKV
+
+                result[owner] = SharedDraftKV(parts[0], cache_config.num_blocks, specs[owner])
+            else:
+                result[owner] = parts
     return result

@@ -1771,7 +1771,17 @@ def _reshape_kv_cache_v2(
         raise ValueError("Reshape KV cache requires KVCacheConfig.")
 
     vllm_config = get_current_vllm_config()
+    from vllm_ascend.models.glm54_spec_decode import SharedDraftKV
+
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
+    glm_drafts = set()
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    if is_glm54_model(vllm_config) and getattr(spec_config, "method", None) in ("dflash", "dspark"):
+        glm_drafts = {
+            name
+            for name, spec in layer_kv_cache_spec.items()
+            if getattr(spec, "is_draft", False) or type(spec) in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
+        }
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -2009,7 +2019,11 @@ def _reshape_kv_cache_v2(
             if not isinstance(kv_cache_spec, AttentionSpec):
                 raise TypeError(f"Unsupported KV cache spec: {type(kv_cache_spec).__name__}.")
 
-            if isinstance(raw_cache, tuple):
+            if isinstance(raw_cache, SharedDraftKV):
+                page_stride_bytes = raw_cache.stride
+                raw_cache = raw_cache.raw
+                total_bytes = raw_cache.numel()
+            elif isinstance(raw_cache, tuple):
                 raw_k_tensor, raw_v_tensor = raw_cache
                 total_bytes = raw_k_tensor.numel() + raw_v_tensor.numel()
                 page_stride_bytes = kv_cache_spec.page_size_bytes
@@ -2028,7 +2042,7 @@ def _reshape_kv_cache_v2(
             num_blocks = total_bytes // page_stride_bytes
             num_blocks_per_kv_block = kv_cache_spec.num_states // kernel_block_size
             kernel_num_blocks = num_blocks * num_blocks_per_kv_block
-            is_draft = getattr(kv_cache_spec, "is_draft", False)
+            is_draft = layer_name in glm_drafts or getattr(kv_cache_spec, "is_draft", False)
             kv_cache_shape = group.backend.get_kv_cache_shape(
                 kernel_num_blocks,
                 kernel_block_size,
@@ -2060,6 +2074,7 @@ def _reshape_kv_cache_v2(
             if (
                 isinstance(kv_cache_spec, AscendMLAAttentionSpec)
                 and not enable_sfa(vllm_config)
+                and layer_name not in glm_drafts
                 and enable_fa_quant(vllm_config)
             ):
                 k_dtype, v_dtype = vllm_config.quant_config.get_kv_quant_dtype(

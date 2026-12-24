@@ -10,7 +10,7 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
-from vllm_ascend.models.glm54.layout import expand_glm54_config, map_quantization_layers
+from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 
 @dataclass(frozen=True)
@@ -191,7 +191,11 @@ def validate_glm54_config(vllm_config):
     if model.dtype != torch.bfloat16 or not config.q_lora_rank or not config.qk_rope_head_dim:
         raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
     if vllm_config.speculative_config is not None:
-        raise ValueError("GLM-5.4 text generation does not support speculative decoding")
+        from vllm_ascend.models.glm54_spec_decode import validate_ascend_draft
+
+        if getattr(vllm_config.speculative_config, "method", None) not in ("dflash", "dspark"):
+            raise ValueError("GLM-5.4 supports DFlash2 and DSpark speculative decoding")
+        validate_ascend_draft(vllm_config, Glm54Layout.from_config(config))
     if vllm_config.kv_transfer_config is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:

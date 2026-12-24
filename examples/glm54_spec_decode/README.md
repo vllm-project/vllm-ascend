@@ -1,13 +1,22 @@
-# GLM-5.4 DFlash2 and DSpark image integration (experimental)
+# GLM-5.4 DFlash2 and DSpark on Ascend (experimental)
 
-This example needs the GLM-5.4 model shipped in the [Ascend deployment image](../../docs/source/tutorials/models/GLM5.4.md).
-The public source tree currently lacks that target. Keep the image's vLLM and Ascend installation.
-The small patch is temporary until the target and config files are available on main.
-It was checked against the ARM64 A5 manifest
+This branch includes the GLM-5.4 target from [#28115](https://github.com/vllm-project/vllm-ascend/pull/28115)
+at `3fd0b273`. With this checkout installed, run the offline examples directly
+from the repository root, replacing `/pr` with the checkout path. Use eager
+colocated inference with PP=PCP=DCP=1. The decoder captures committed residuals
+inside the loop pass context. The public target accepts DFlash2 and DSpark.
+
+## Legacy A3 and A5 images only
+
+Use the patch below only with the [Ascend deployment images](../../docs/source/tutorials/models/GLM5.4.md)
+on vLLM `65ada0c4`. Keep the installed image plugin and core together.
+The patch was checked against the A3 openEuler ARM64 and AMD64 index
+`sha256:39691c60c544355a353f52a9f503516c97aa66e135d58b6927d9ff91a170c974`
+and the ARM64 A5 manifest
 `sha256:2fc4bb1fffc36057961dd758e791707f57318d35b23b2270ee9b4c63d0f6180f`.
 NPU generation and performance are unverified.
 
-## Apply in a disposable container
+### Apply in a disposable container
 
 Mount this PR checkout at `/pr`. Use the editable image source directory and check that Python imports it.
 Run the patch once, before starting the engine or any workers.

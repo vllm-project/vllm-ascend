@@ -6,7 +6,7 @@ from vllm.compilation.decorators import ignore_torch_compile
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.models import deepseek_v2
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model, DeepseekV2MoE
-from vllm.model_executor.models.interfaces import SupportsMRoPE
+from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_forward_context import loop_pass
@@ -15,6 +15,7 @@ from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
+from vllm_ascend.models.glm54_spec_decode import ImageAuxCapture, validate_capture_layers
 
 
 def map_glm54_checkpoint_weight(name, tensor, quant_config):
@@ -55,7 +56,7 @@ def expand_loop_moe_calls(compilation_config, first_owned_entry, loop):
 
 
 @ignore_torch_compile
-class Glm54Model(DeepseekV2Model):
+class Glm54Model(DeepseekV2Model, EagleModelMixin):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
         self.vllm_config = vllm_config
@@ -161,23 +162,24 @@ class Glm54Model(DeepseekV2Model):
         num_tokens = positions.shape[0]
         layout = self.loop_layout
         start, end = layout.start, layout.first_loop_end
+        capture = ImageAuxCapture(self) if getattr(self, "aux_hidden_state_layers", ()) else None
+        run = capture.run if capture is not None else self._run_layers
         try:
-            hidden_states, residual = self._run_layers(positions, hidden_states, None, 0, start)
+            hidden_states, residual = run(positions, hidden_states, None, 0, start)
             hidden_states = self._finish_region(hidden_states, residual, num_tokens)
             for pass_idx, gate in enumerate(self.damp_gates):
                 inputs = hidden_states
                 offset = pass_idx * layout.loop_layers
                 with loop_pass(pass_idx):
-                    candidate, residual = self._run_layers(
-                        positions, inputs.clone(), None, start + offset, end + offset
-                    )
+                    candidate, residual = run(positions, inputs.clone(), None, start + offset, end + offset)
                 candidate = self._finish_region(candidate, residual, num_tokens)
                 hidden_states = gate(inputs, candidate)
-            hidden_states, residual = self._run_layers(
-                positions, hidden_states, None, layout.coda_start, self.end_layer
-            )
+            hidden_states, residual = run(positions, hidden_states, None, layout.coda_start, self.end_layer)
+            if capture is not None and self.end_layer in capture.ids:
+                capture.capture(hidden_states, residual, num_tokens)
             hidden_states = self.norm(hidden_states) if residual is None else self.norm(hidden_states, residual)[0]
-            return self._finish_region(hidden_states, None, num_tokens)
+            output = self._finish_region(hidden_states, None, num_tokens)
+            return capture.finish(output) if capture is not None else output
         finally:
             for impl in implementations:
                 impl.position_rope = None
@@ -196,6 +198,9 @@ def check_cycle_gate_weights(loaded: set[str], cycles: int, prefix: str = "") ->
 class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
     model_cls = Glm54Model
     validate_gate_weights_on_load = True
+
+    def set_aux_hidden_state_layers(self, layers):
+        self.model.aux_hidden_state_layers = validate_capture_layers(layers, self.model.loop_layout.effective_layers)
 
     def set_moe_parameters(self):
         super().set_moe_parameters()
