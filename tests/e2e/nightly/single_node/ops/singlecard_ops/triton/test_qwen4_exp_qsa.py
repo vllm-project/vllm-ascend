@@ -6,11 +6,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
 from vllm_ascend.models.qwen4_exp.lightning_indexer import (
     qsa_select_paged_tokens_lightning_v2,
     store_quantized_indexer_rows,
@@ -441,13 +443,50 @@ def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(packed: bool) -> None:
         assert cu_query is offsets and row_table is block_table
 
 
+@requires_qsa_devices
+@torch.inference_mode()
+def test_qsa_mrope_replay_reads_updated_rows_after_a_larger_batch():
+    generator = torch.Generator().manual_seed(27801)
+    cache = torch.randn(64, 64, dtype=torch.bfloat16, generator=generator).npu()
+    rotary = torch.nn.Module()
+    rotary.cos_sin_cache = cache
+    rotary.head_size = 256
+    rotary.rotary_dim = 64
+    rotary.mrope_interleaved = True
+    rotary.is_neox_style = True
+    rotary.mrope_section = [11, 11, 10]
+    layer = SimpleNamespace(layer_name="qsa", rotary_emb=rotary, q_norm=SimpleNamespace(weight=cache[0]))
+    adapter = Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=16)
+    query = torch.randn(4, 16 * 256, dtype=cache.dtype, generator=generator).npu()
+    key = torch.randn(4, 2 * 256, dtype=cache.dtype, generator=generator).npu()
+    positions = torch.zeros(3, 4, dtype=torch.long, device="npu")
+    adapter.prepare_positions(positions, 4)
+    address = layer.rotary_emb._prepared_cos_sin.data_ptr()
+    layer.rotary_emb(positions, query.clone(), key.clone())
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = layer.rotary_emb(positions, query.clone(), key.clone())
+
+    # Overwrite all three axes, then repack the shorter batch at the captured address.
+    adapter.prepare_positions(torch.arange(48, device="npu").view(3, 16), 16)
+    assert layer.rotary_emb._prepared_cos_sin.data_ptr() == address
+    positions.copy_(torch.arange(12, device="npu").view(3, 4) + 1)
+    adapter.prepare_positions(positions, 4)
+    graph.replay()
+    cos, sin = cache[positions].chunk(2, dim=-1)
+    expected = triton_mrope(
+        query.clone(), key.clone(), cos.contiguous(), sin.contiguous(), rotary.mrope_section, 256, 64, True, True
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @requires_a5
 @pytest.mark.parametrize("query_width", [1, 3])
 @torch.inference_mode()
 def test_qsa_request_page_table_graph_replay(query_width):
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-    from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl, AscendQSAMetadataBuilder, qsa_metadata_build_scope
 
     rows = 3 * query_width
@@ -474,7 +513,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
         block_size=key.shape[1], num_kv_heads=key.shape[2], head_size=key.shape[3], dtype=key.dtype
     )
     impl = AscendQSAImpl(12, 256, 256**-0.5, 1, "auto")
-    adapter = Qwen4ExpPreparedInputAdapter([])
+    adapter = Qwen4ExpPreparedInputAdapter([], max_num_tokens=rows)
 
     def prepare(counts, lengths, *, capture=False, eager=False):
         starts = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32)

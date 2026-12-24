@@ -699,7 +699,8 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         ),
     )
     step_metadata = {"main": main_view, "raw": raw, "indexer": read}
-    input_adapter.Qwen4ExpPreparedInputAdapter([layer]).prepare_attention_metadata(step_metadata, full_graph=False)
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=len(indices))
+    adapter.prepare_attention_metadata(step_metadata, full_graph=False)
     assert not hasattr(read, "qsa_lightning_v2_metadata") and not hasattr(main_view, "qsa_gbsa_metadata")
     monkeypatch.delattr("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton.prepare_qsa_lengths")
     config.compilation_config.static_forward_context["main"] = layer
@@ -1169,7 +1170,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, lay
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", generate)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
     monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([])
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([], max_num_tokens=query.shape[0])
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
     impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
     impl._dispatch_qsa(
