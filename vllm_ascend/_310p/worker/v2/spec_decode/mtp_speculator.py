@@ -42,7 +42,6 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
     update_draft_inputs_cpu,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory
 from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
@@ -188,53 +187,33 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
     ) -> dict[str, Any] | None:
         """Keep the legacy metadata entry point for 310P draft graphs."""
         assert self.input_batch is not None
-        seq_lens_cpu = None
-        is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
-        if self.use_dcp:
-            assert self.dcp_manager is not None
-            seq_lens_cpu, is_prefilling = self.dcp_manager.prepare_draft_dcp_metadata_inputs(
-                target_seq_lens_cpu=self._get_seq_lens_cpu(num_reqs_padded),
-                is_prefilling=is_prefilling,
+        # The upstream builders now take a batch descriptor. Preserve the
+        # 310P call sites while routing through the current Ascend hooks.
+        batch_desc = BatchExecutionDescriptor(
+            cg_mode=cg_mode,
+            num_tokens=num_tokens_padded,
+            num_reqs=num_reqs_padded,
+        )
+        if query_start_loc_np is not None:
+            attn_metadata = self._build_attn_metadata(
                 num_reqs=num_reqs,
-                num_reqs_padded=num_reqs_padded,
+                batch_desc=batch_desc,
+                query_start_loc_np=query_start_loc_np,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
                 step=step,
-                max_model_len=self.max_model_len,
+                causal=causal,
+                dcp_local_seq_lens=dcp_local_seq_lens,
             )
-
-        with build_attn_metadata_factory(
-            self.input_buffers.positions,
-            num_tokens_padded,
-            is_prefilling,
-            seq_lens_cpu=seq_lens_cpu,
-            parallel_config=self.draft_vllm_config.parallel_config,
-        ):
-            # The upstream builders now take a batch descriptor. Preserve the
-            # 310P call sites while routing through the current Ascend hooks.
-            batch_desc = BatchExecutionDescriptor(
-                cg_mode=cg_mode,
-                num_tokens=num_tokens_padded,
-                num_reqs=num_reqs_padded,
+        else:
+            attn_metadata = self._build_uniform_attn_metadata(
+                batch_desc=batch_desc,
+                num_reqs=num_reqs,
+                num_query_per_req=num_query_per_req,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                step=step,
+                causal=causal,
+                dcp_local_seq_lens=dcp_local_seq_lens,
             )
-            if query_start_loc_np is not None:
-                attn_metadata = self._build_attn_metadata(
-                    num_reqs=num_reqs,
-                    batch_desc=batch_desc,
-                    query_start_loc_np=query_start_loc_np,
-                    seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                    step=step,
-                    causal=causal,
-                    dcp_local_seq_lens=dcp_local_seq_lens,
-                )
-            else:
-                attn_metadata = self._build_uniform_attn_metadata(
-                    batch_desc=batch_desc,
-                    num_reqs=num_reqs,
-                    num_query_per_req=num_query_per_req,
-                    seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                    step=step,
-                    causal=causal,
-                    dcp_local_seq_lens=dcp_local_seq_lens,
-                )
         if attn_metadata is not None:
             # Align with draft ACLGraph capture: q_len>1 / step0 → SpecDecoding
             # (splitfuse); single-token draft-decode → DecodeOnly (PA).
