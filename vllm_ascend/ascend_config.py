@@ -1136,10 +1136,11 @@ class AscendConfig:
                 "Fused MoE is incompatible with multistream_overlap_shared_expert. "
                 "Setting multistream_overlap_shared_expert to False."
             )
-        if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
+        fallback_for_unsupported_megamoe = (
+            self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc)
+        )
+        if fallback_for_unsupported_megamoe:
             self.enable_fused_mc2 = 0
-            self._megamoe_supported = False
-            self.megamoe_shared_expert_fusion = False
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
             )
@@ -1276,7 +1277,7 @@ class AscendConfig:
 
         # sparse KV offload vs packed SFA main cache mutex
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
-        if fallback_for_swiglu_limits:
+        if fallback_for_swiglu_limits or fallback_for_unsupported_megamoe:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
