@@ -976,13 +976,15 @@ class NPUModelRunner(GPUModelRunner):
                         **profile_kwargs,
                     )
             self.max_num_tokens = profile_tokens
-            startup_dump_started = False
+            dump_startup = self.ascend_config.dump_startup
             try:
-                startup_dump_started = self._start_dump_data(startup=True)
+                if dump_startup:
+                    self._start_dump_data()
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
-                self._finalize_dump_data(startup_started=startup_dump_started)
+                if dump_startup:
+                    self._finalize_dump_data()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
@@ -1797,19 +1799,13 @@ class NPUModelRunner(GPUModelRunner):
 
         return query_start_loc_np, num_reqs_padded
 
-    def _start_dump_data(self, *, startup: bool = False, **kwargs) -> bool:
-        if startup and not self.ascend_config.dump_startup:
-            return False
-        if self.debugger is None:
-            return False
-        if not self._debugger_started:
-            self.debugger.start(self.model, **kwargs)
-            self._debugger_started = True
-        return True
-
-    def _finalize_dump_data(self, *, startup_started: bool | None = None, **kwargs) -> None:
-        if startup_started is False:
+    def _start_dump_data(self, **kwargs) -> None:
+        if self.debugger is None or self._debugger_started:
             return
+        self.debugger.start(self.model, **kwargs)
+        self._debugger_started = True
+
+    def _finalize_dump_data(self, **kwargs) -> None:
         if self.debugger is None or not self._debugger_started:
             return
         if hasattr(self.debugger, "stop"):
