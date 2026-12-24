@@ -635,3 +635,65 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+@pytest.mark.parametrize("mrope", [False, True])
+def test_rope_buffers_stay_bounded_across_varying_token_counts(monkeypatch, mrope: bool):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    cache = layer.rotary_emb.cos_sin_cache
+    # Eager prefill schedules almost every step with a different token count.
+    positions = torch.arange(256) % cache.shape[0]
+    positions = positions.repeat(3, 1) if mrope else positions
+
+    for tokens in range(256):
+        adapter.prepare_positions(positions[..., :tokens], tokens)
+
+    buffers = adapter._rope_buffers
+    # 256 token counts share the 9 storages 1, 2, 4, ..., 256 instead of keeping 256 buffers.
+    assert len(buffers) == 9
+    largest = max(buffer.numel() for buffer in buffers.values())
+    assert sum(buffer.numel() for buffer in buffers.values()) < 2 * largest
+
+    tokens = 100
+    adapter.prepare_positions(positions[..., :tokens], tokens)
+    prepared = layer._qsa_prepared_cos_sin
+    assert prepared.shape == (*positions[..., :tokens].shape, cache.shape[-1])
+    torch.testing.assert_close(prepared, cache[positions[..., :tokens]])
+
+
+@pytest.mark.parametrize("mrope", [False, True])
+def test_rope_storage_is_shared_within_one_capacity(monkeypatch, mrope: bool):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    cache = layer.rotary_emb.cos_sin_cache
+    positions = torch.arange(16) % cache.shape[0]
+    positions = positions.repeat(3, 1) if mrope else positions
+
+    # 5, 6 and 7 rows round up to the same capacity and must each expose exactly their own rows.
+    for tokens in (5, 6, 7):
+        adapter.prepare_positions(positions[..., :tokens], tokens)
+        prepared = layer._qsa_prepared_cos_sin
+        assert prepared.shape == (*positions[..., :tokens].shape, cache.shape[-1])
+        torch.testing.assert_close(prepared, cache[positions[..., :tokens]])
+
+    assert len(adapter._rope_buffers) == 1
+
+
+@pytest.mark.parametrize("mrope_first", [False, True])
+def test_rope_storage_separates_position_layouts(monkeypatch, mrope_first: bool):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    cache = layer.rotary_emb.cos_sin_cache
+    rope = torch.arange(5) % cache.shape[0]
+    mrope = torch.arange(18).reshape(3, 6) % cache.shape[0]
+    first, second = (mrope, rope) if mrope_first else (rope, mrope)
+
+    for positions in (first, second, first):
+        adapter.prepare_positions(positions, positions.shape[-1])
+        torch.testing.assert_close(layer._qsa_prepared_cos_sin, cache[positions])
+
+    assert len(adapter._rope_buffers) == 2
