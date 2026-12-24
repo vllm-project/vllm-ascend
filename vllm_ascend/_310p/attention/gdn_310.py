@@ -105,8 +105,12 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ):
-        # Core attention computation (called by custom op).
+        *,
+        skip_spec: bool = False,
+    ) -> None:
+        # Core attention computation (called by custom op). ``skip_spec`` is
+        # accepted for the upstream signature; the CUDA fused-MTP caller that
+        # sets it is never selected on Ascend.
 
         # NOTE: The processing logic of Qwen3_5GatedDeltaNet is the same as Qwen3NextGatedDeltaNet.
         # However, because the ops `torch_npu.npu_recurrent_gated_delta_rule`

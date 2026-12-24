@@ -67,9 +67,9 @@ concurrency:
 
 jobs:
   select-all-tests:
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.full-scope.outputs.has_tests }}
       test_groups: ${{ steps.full-scope.outputs.test_groups }}
@@ -160,9 +160,9 @@ jobs:
       upload_timing: ${{ inputs.update_est_times }}
 
   daily-select-tests:
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_daily_a2: ${{ steps.resolve.outputs.has_daily_a2 }}
       daily_a2_tests: ${{ steps.resolve.outputs.daily_a2_tests }}
@@ -217,9 +217,9 @@ jobs:
     name: Dispatch Nightly-A2 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a2 == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a2 with daily subset
         env:
@@ -238,9 +238,9 @@ jobs:
     name: Dispatch Nightly-A3 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a3 == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a3 with daily subset
         env:
@@ -259,9 +259,9 @@ jobs:
     name: Dispatch Nightly-A3-560T daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a3_560t == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a3-560t with daily subset
         env:
@@ -280,9 +280,9 @@ jobs:
     name: Dispatch Nightly-A5 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a5 == 'true'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a5 with daily subset
         env:
@@ -300,9 +300,9 @@ jobs:
   update-estimated-times:
     needs: [run-all-tests]
     if: ${{ !cancelled() && inputs.update_est_times }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - uses: actions/checkout@v7
         with:
@@ -323,10 +323,15 @@ jobs:
       - name: Check for changes
         id: check
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           if git diff --quiet .github/workflows/configs/estimated_times.yaml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No changes to estimated_times.yaml."
           else
+            status=$?
+            if (( status != 1 )); then
+              exit "$status"
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "estimated_times.yaml has been updated:"
             git diff .github/workflows/configs/estimated_times.yaml
