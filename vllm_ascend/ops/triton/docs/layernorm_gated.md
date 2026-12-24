@@ -13,7 +13,7 @@
   1. Select a row tile and execution path, and allocate output and statistics.
   2. BASE processes one row tile per program. HOIST loads weight and optional bias once per program and reuses them in a grid-stride row loop.
   3. Normalize, apply affine transformation and optional gating, then store masked outputs and group-major statistics. LayerNorm masks padded columns before reduction and divides by the actual group width.
-- **Callers**: `AscendRMSNormGated` in `vllm_ascend/ops/layernorm.py` uses `LayerNormFn` to flatten leading dimensions, call this wrapper and restore the output shape. GDN output normalization flattens `[T,H_local,D_v]` to `[T*H_local,D_v]`; model heads are rows, not normalization groups. FLA's separately registered `FusedRMSNormGated` is a different path.
+- **Callers**: `AscendRMSNormGated` in `vllm_ascend/ops/layernorm.py` uses `LayerNormFn` to flatten leading dimensions, call this wrapper and restore the output shape. On GDN's direct-output `forward_oot` path, input rows are flattened to `[T*H_local,D_v]`. The unit-last-stride 3D gate is preserved without copying. The norm-scatter branch uses a separate kernel. FLA's separately registered `FusedRMSNormGated` is a different path.
 - **Supported modes**: Ascend NPU forward inference, LayerNorm or RMSNorm, optional gate/bias and both gate orders. Adaptive paths require the resource and interface conditions below; other inputs retain upstream BASE/BM64.
 
 ## Parameters
@@ -24,7 +24,7 @@
 | `weight` | Input | Per-channel scale `[N]` | fp16 / bf16 / fp32 | 1D ND |
 | `bias` | Optional input | Per-channel bias `[N]`, or `None` | fp16 / bf16 / fp32 | 1D ND |
 | `eps` | Attribute | Stability constant added before reciprocal square root | float | scalar |
-| `z` | Optional input | Gate activations `[M,N]` or packed `[T,H,N]` with `T*H=M`, or `None` | fp16 / bf16 / fp32 | 2D / 3D ND |
+| `z` | Optional input | Gate activations `[M,N]` or `[T,H,N]` (including packed views) with `T*H=M`, or `None` | fp16 / bf16 / fp32 | 2D / 3D ND |
 | `out` | Optional input/output | Caller-provided output, otherwise allocated by the wrapper | same as `x` | 2D ND |
 | `group_size` | Optional attribute | Per-group width `N_group`; `None` defaults to `N` | int | scalar |
 | `norm_before_gate` | Attribute | Gate after normalization when true, before when false; default true | bool | scalar |
@@ -34,9 +34,9 @@
 
 ## Constraints
 
-- Input `x` is `[M,N]` with positive `M` and `N_group`; `N` must be divisible by `group_size`. `group_size=None` normalizes the full row. Define `G=N/N_group`; `weight` and optional `bias` have shape `[N]`, and optional `out` matches `x`. Gate `z` matches `x` or is `[T,H,N]` with `T*H=M`; packed 3D gates preserve separate token/head strides through upstream BASE/BM64. All tensors require unit last-dimension stride.
+- Input `x` is `[M,N]` with positive `M` and `N_group`; `N` must be divisible by `group_size`. `group_size=None` normalizes the full row. Define `G=N/N_group`; `weight` and optional `bias` have shape `[N]`, and optional `out` matches `x`. Gate `z` matches `x` or is `[T,H,N]` with `T*H=M`; both kernels use separate token and head strides for 3D gates. All tensors require unit last-dimension stride.
 - Optimized paths share fp16/bf16/fp32 activation qualification: `x`, optional `z` and `out` have the same dtype. Weight and bias each independently use that dtype or fp32. Device compatibility and non-overlapping output storage are caller preconditions; supplied `out` is overwritten and reused, while inputs and parameters remain unchanged.
-- Adaptive BASE supports one or more groups; HOIST requires one group. Adaptive gate inputs are 2D; packed 3D gates retain upstream BASE/BM64. Both require a known positive vector-core count `P`, UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
+- Adaptive BASE supports one or more groups; HOIST requires one group. For 3D gates, row `r` reads token `r // H` and head `r % H`. The offset guard bounds each row by `max(head_stride, ceil(token_stride / H))` elements per row. Both require a known positive vector-core count `P`, UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
 - In the NPU branch, the wrapper calls the existing cached `init_device_properties_triton()` before reading P and UB. Device properties are queried only while the cache is uninitialized. The shared UB getter retains its existing detection/default behavior, including the 192 KiB compatibility default. Initialization/query errors propagate.
 - Graph capture and replay are managed by the caller. Replay reuses captured execution rather than rerunning the Python selector.
 - Statistics are fp32 in group-major layout `group*M+row`; RMSNorm returns `mean=None`. Use finite floating inputs and positive finite `eps`. This module has no backward implementation.
@@ -62,7 +62,7 @@ Each applicable `out`, `mean` and `rstd` must be finite. At least 99% of element
 | bf16 | 2^-6 | 2^-6 | 1 |
 | fp32 | 2^-10 | 2^-16 | 0.01 |
 
-Statistics always use fp32 tolerances. The test files use local assertions for the dtype-specific bounds above. CPU tests check dispatch boundaries, resource estimates, wrapper launch arguments, gate semantics and accuracy-assertion boundaries. NPU tests check representative numerical and storage behavior; they do not repeat detailed selection assertions.
+Statistics always use fp32 tolerances. CPU tests check dispatch boundaries, resource estimates, wrapper launch arguments and gate semantics. The single-card suite tests the accuracy assertion directly and covers a representative HOIST launch on A2/A3/A5 with at least 192 KiB UB. NPU tests check representative numerical and storage behavior; they do not repeat detailed selection assertions.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 'test_layernorm_gated.py' -v

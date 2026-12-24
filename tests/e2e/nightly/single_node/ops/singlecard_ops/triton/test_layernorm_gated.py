@@ -30,18 +30,44 @@ def assert_reference_accuracy(actual, expected):
     assert error.max().item() <= max_error
 
 
+def test_reference_accuracy_bounds():
+    for dtype, (_, atol, max_error) in TOLERANCES.items():
+        expected = torch.zeros(100, dtype=dtype)
+        actual = expected.clone()
+        actual[-1] = 2 * atol
+        assert_reference_accuracy(actual, expected)  # Exactly 99% within tolerance.
+        actual[-2] = 2 * atol
+        with pytest.raises(AssertionError):
+            assert_reference_accuracy(actual, expected)
+        actual[-2] = 0
+        actual[-1] = 2 * max_error
+        with pytest.raises(AssertionError):
+            assert_reference_accuracy(actual, expected)
+        for value in (float("nan"), float("inf")):
+            actual[-1] = value
+            with pytest.raises(AssertionError):
+                assert_reference_accuracy(actual, expected)
+            with pytest.raises(AssertionError):
+                assert_reference_accuracy(expected, actual)
+
+    # The same error passes for fp16 output but fails for fp32 statistics.
+    assert_reference_accuracy(torch.tensor([0.001], dtype=torch.float16), torch.zeros(1, dtype=torch.float16))
+    with pytest.raises(AssertionError):
+        assert_reference_accuracy(torch.tensor([0.001], dtype=torch.float32), torch.zeros(1, dtype=torch.float32))
+
+
 DEVICE = "npu"
 A2_A3_ONLY = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 
 
+@pytest.mark.parametrize("tokens,heads,qkv_width", [(3, 24, 5120), (17, 24, 5120), (128, 32, 8192)])
 @pytest.mark.parametrize("norm_before_gate", [False, True])
 @torch.inference_mode()
-def test_packed_qkvz_gate_strides(norm_before_gate):
+def test_packed_qkvz_gate_strides(tokens, heads, qkv_width, norm_before_gate):
     """Read the GDN Z view without materializing its padded token rows."""
-    tokens = 3
-    heads, dim, qkv_width = 24, 128, 5120
+    dim = 128
     packed = torch.randn(tokens, qkv_width + heads * dim, device=DEVICE, dtype=torch.bfloat16)
     z = packed[:, qkv_width:].view(tokens, heads, dim)
     x = torch.randn(tokens * heads, dim, device=DEVICE, dtype=torch.bfloat16)
@@ -229,13 +255,15 @@ def test_layer_norm_fwd_npu_correctness(
         assert_reference_accuracy(actual_mean, expected_mean)
 
 
+def test_persistent_rms_post(monkeypatch):
+    case = dict(rows=20449, width=128, kernel="_layer_norm_fwd_persistent_hoist_kernel_npu")
+    _check_numerics(case, monkeypatch)
+
+
 @A2_A3_ONLY
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param(
-            dict(rows=20449, width=128, kernel="_layer_norm_fwd_persistent_hoist_kernel_npu"), id="persistent-rms-post"
-        ),
         pytest.param(dict(rows=288, width=128, post=False), id="rms-pre-m288-regression"),
         pytest.param(
             dict(
@@ -293,8 +321,12 @@ def test_layer_norm_fwd_npu_correctness(
         pytest.param(dict(rows=20449, width=512), id="persistent-wide-rms"),
     ],
 )
-@torch.inference_mode()
 def test_layer_norm_fwd_npu_numerics(case, monkeypatch):
+    _check_numerics(case, monkeypatch)
+
+
+@torch.inference_mode()
+def _check_numerics(case, monkeypatch):
     """Representative device numerics/storage and two kernel-execution checks; no tile assertions."""
     if get_ub_size_bytes() < 192 * 1024:
         pytest.skip("Adaptive numerical cases require at least 192 KiB UB")

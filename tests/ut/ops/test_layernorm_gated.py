@@ -1,4 +1,4 @@
-"""Host checks for gated normalization routing and accuracy assertions."""
+"""Host checks for gated normalization routing and tile semantics."""
 
 import ast
 import importlib.util
@@ -10,28 +10,6 @@ from typing import Any, ClassVar
 from unittest.mock import patch
 
 import torch
-
-TOLERANCES = {
-    torch.float16: (2**-9, 2**-9, 0.1),
-    torch.bfloat16: (2**-6, 2**-6, 1.0),
-    torch.float32: (2**-10, 2**-16, 0.01),
-}
-
-
-def assert_reference_accuracy(actual, expected):
-    """Apply both contribution-guide bounds using the output tensor's dtype."""
-    assert actual.shape == expected.shape
-    assert actual.dtype == expected.dtype
-    rtol, atol, max_error = TOLERANCES[actual.dtype]
-    actual = actual.cpu().float()
-    expected = expected.cpu().float()
-    assert torch.isfinite(actual).all(), "Non-finite actual output"
-    assert torch.isfinite(expected).all(), "Non-finite reference output"
-    error = (actual - expected).abs()
-    within_tolerance = error <= atol + rtol * expected.abs()
-    assert within_tolerance.sum().item() >= 0.99 * error.numel()
-    assert error.max().item() <= max_error
-
 
 ROOT = Path(__file__).resolve().parents[3]
 LAYER_NORM = ROOT / "vllm_ascend" / "ops" / "triton" / "layernorm_gated.py"
@@ -225,43 +203,6 @@ class RouteSourceTests(unittest.TestCase):
                 self.assertTrue(torch.equal(statistics[[1, 3]], torch.full((2,), 123.0)))
 
 
-class AccuracyGateTests(unittest.TestCase):
-    def test_percentage_and_independent_maximum(self):
-        for dtype, (_, atol, max_error) in TOLERANCES.items():
-            with self.subTest(dtype=dtype):
-                expected = torch.zeros(100, dtype=dtype)
-                actual = expected.clone()
-                actual[-1] = 2 * atol
-                # Exactly 99% passes while the maximum-error bound also holds.
-                assert_reference_accuracy(actual, expected)
-                actual[-2] = 2 * atol
-                with self.assertRaises(AssertionError):
-                    assert_reference_accuracy(actual, expected)
-                actual = expected.clone()
-                actual[-1] = 2 * max_error
-                with self.assertRaises(AssertionError):
-                    assert_reference_accuracy(actual, expected)
-
-    def test_nonfinite_actual_or_reference(self):
-        for dtype in TOLERANCES:
-            for actual, expected in (
-                (float("nan"), 0),
-                (float("inf"), float("inf")),
-                (0, float("nan")),
-                (0, float("inf")),
-            ):
-                with self.subTest(dtype=dtype, actual=actual, expected=expected), self.assertRaises(AssertionError):
-                    assert_reference_accuracy(
-                        torch.tensor([actual], dtype=dtype), torch.tensor([expected], dtype=dtype)
-                    )
-
-    def test_statistics_use_their_own_dtype(self):
-        # The same error passes for fp16 output but fails for fp32 statistics.
-        assert_reference_accuracy(torch.tensor([0.001], dtype=torch.float16), torch.zeros(1, dtype=torch.float16))
-        with self.assertRaises(AssertionError):
-            assert_reference_accuracy(torch.tensor([0.001], dtype=torch.float32), torch.zeros(1, dtype=torch.float32))
-
-
 class _FakeTensor:
     _ELEMENT_SIZE = {"float16": 2, "bfloat16": 2, "float32": 4, "float64": 8}
 
@@ -387,17 +328,24 @@ class WrapperRouteTests(unittest.TestCase):
     def test_packed_gate_forwards_separate_token_stride(self):
         class PackedGate(_FakeTensor):
             def stride(self, dim):
-                return (8192, 128, 1)[dim]
+                return (self.row_stride, 128, 1)[dim]
 
-        x = _FakeTensor((72, 128), "bfloat16")
-        z = PackedGate((3, 24, 128), x.dtype)
-        self.layer.layer_norm_fwd_npu(x, _FakeTensor((128,), x.dtype), None, 1e-6, z=z)
-        name, grid, args, kw = self.launches[-1]
-        self.assertEqual(
-            (name, grid, kw["BLOCK_M"], kw["Z_HEADS"]), ("_layer_norm_fwd_1pass_kernel_npu", (2, 1), 64, 24)
-        )
-        self.assertEqual(args[7:14], (128, 128, 128, 8192, 72, 128, 1e-6))
-        self.assertIs(args[4], z)
+        for tokens, heads, stride, bm, grid in (
+            (3, 24, 8192, 16, (5, 1)),
+            (16, 32, 12288, 32, (16,)),
+            (128, 32, 12288, 32, (40,)),
+            (16, 32, 1 << 28, 64, (8, 1)),
+        ):
+            x = _FakeTensor((tokens * heads, 128), "bfloat16")
+            z = PackedGate((tokens, heads, 128), x.dtype, row_stride=stride)
+            out = _FakeTensor(x.shape, x.dtype)
+            self.layer.layer_norm_fwd_npu(x, _FakeTensor((128,), x.dtype), None, 1e-6, z=z, out=out)
+            name, actual_grid, args, kw = self.launches[-1]
+            self.assertEqual((actual_grid, kw["BLOCK_M"], kw["Z_HEADS"]), (grid, bm, heads))
+            self.assertEqual("hoist" in name, bm == 32)
+            self.assertEqual(args[7:14], (128, 128, 128, stride, tokens * heads, 128, 1e-6))
+            self.assertIs(args[4], z)
+            self.assertIs(args[1], out)
 
     def test_hoist_forwards_strides_parameters_and_caller_output(self):
         x = _FakeTensor((639, 127), "float32", row_stride=144)

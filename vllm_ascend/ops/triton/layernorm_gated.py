@@ -253,6 +253,14 @@ def _layer_norm_fwd_tile(
     return y
 
 
+@triton.jit
+def _gate_row_offsets(rows, stride_z_row, stride_z_token, Z_HEADS: tl.constexpr):
+    if Z_HEADS:
+        return (rows // Z_HEADS) * stride_z_token + (rows % Z_HEADS) * stride_z_row
+    else:
+        return rows * stride_z_row
+
+
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
 @triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "stride_z_token", "M", "N", "eps"])
@@ -311,10 +319,7 @@ def _layer_norm_fwd_1pass_kernel_npu(
 
     # Load Z if needed
     if HAS_Z:
-        if Z_HEADS:
-            z_offsets = (rows // Z_HEADS) * stride_z_token + (rows % Z_HEADS) * stride_z_row
-        else:
-            z_offsets = rows * stride_z_row
+        z_offsets = _gate_row_offsets(rows, stride_z_row, stride_z_token, Z_HEADS)
         z_ptrs = Z + z_offsets[:, None] + cols[None, :] + group * N
         z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
     else:
@@ -351,6 +356,7 @@ def _layer_norm_fwd_1pass_kernel_npu(
         "stride_x_row",
         "stride_y_row",
         "stride_z_row",
+        "stride_z_token",
         "num_rows",
         "group_size",
         "eps",
@@ -367,7 +373,8 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
     rstd_ptr,
     stride_x_row,
     stride_y_row,
-    stride_z_row,
+    stride_z_row: tl.int64,
+    stride_z_token: tl.int64,
     num_rows,
     group_size,
     eps,
@@ -379,6 +386,7 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    Z_HEADS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
@@ -396,7 +404,8 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
         x_ptrs = input_ptr + rows[:, None] * stride_x_row + cols[None, :]
         x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         if HAS_Z:
-            z_ptrs = gate_ptr + rows[:, None] * stride_z_row + cols[None, :]
+            z_offsets = _gate_row_offsets(rows, stride_z_row, stride_z_token, Z_HEADS)
+            z_ptrs = gate_ptr + z_offsets[:, None] + cols[None, :]
             z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         else:
             z = None
@@ -465,13 +474,10 @@ def layer_norm_fwd_npu(
             and (z is None or z.dtype == x.dtype)
             and (out is None or out.dtype == x.dtype)
         )
-        # Packed 3D gates retain upstream BASE/BM64 addressing. Adaptive routes
-        # are qualified for affine 2D gate rows only.
         # Both routes accept native or FP32 scale/bias independently of activation
         # precision. Keep X/Z/out native; do not cast caller tensors.
         base_eligible = (
             activations_eligible
-            and (z is None or z.ndim == 2)
             and weight.dtype in (x.dtype, torch.float32)
             and (bias is None or bias.dtype in (x.dtype, torch.float32))
         )
@@ -484,10 +490,18 @@ def layer_norm_fwd_npu(
     else:
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
-    # Pass real row strides after output allocation; absent gates have no address.
+    z_heads = z.shape[1] if z is not None and z.ndim == 3 else 0
+    stride_z_row = z.stride(-2) if z is not None else 0
+    stride_z_token = z.stride(0) if z_heads else 0
     row_strides = (x.stride(0), out.stride(0))
     if z is not None:
-        row_strides += (z.stride(0),)
+        # For row r = token * H + head, r * bound covers both stride terms,
+        # including masked rows. Only the offset check uses this upper bound.
+        bound = stride_z_row
+        if z_heads:
+            bound = max(stride_z_row, triton.cdiv(stride_z_token, z_heads))
+            base_eligible = base_eligible and min(stride_z_row, stride_z_token) >= 0
+        row_strides += (bound,)
     spec = _select_layernorm_launch(
         M,
         group_size,
@@ -525,12 +539,12 @@ def layer_norm_fwd_npu(
             rstd,
             x.stride(0),
             out.stride(0),
-            z.stride(-2) if z is not None else 0,
-            z.stride(0) if z is not None and z.ndim == 3 else 0,
+            stride_z_row,
+            stride_z_token,
             M,
             group_size,
             eps,
-            Z_HEADS=z.shape[1] if z is not None and z.ndim == 3 else 0,
+            Z_HEADS=z_heads,
             BLOCK_M=spec.block_m,
             BLOCK_N=block_n,
             NORM_BEFORE_GATE=norm_before_gate,
@@ -556,11 +570,13 @@ def layer_norm_fwd_npu(
             rstd,
             x.stride(0),
             out.stride(0),
-            z.stride(0) if z is not None else 0,
+            stride_z_row,
+            stride_z_token,
             M,
             group_size,
             eps,
             num_m_blocks,
+            Z_HEADS=z_heads,
             BLOCK_M=spec.block_m,
             BLOCK_N=block_n,
             NORM_BEFORE_GATE=norm_before_gate,
