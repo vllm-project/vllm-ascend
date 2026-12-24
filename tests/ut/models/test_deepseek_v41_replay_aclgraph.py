@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import pytest
+import contextlib
+from types import SimpleNamespace
 
+import pytest
+import torch
+import vllm.distributed.parallel_state as parallel_state
+
+import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
+from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import (
+    ReplayInputBuffers,
     replay_bucket,
     replay_capture_sizes,
 )
@@ -65,10 +73,6 @@ def test_bucket_picks_the_smallest_size_that_holds_the_rows():
 
 
 def _buffers(bucket=8, hc=2, hidden=4):
-    import torch
-
-    from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import ReplayInputBuffers
-
     return ReplayInputBuffers(
         bucket,
         hc=hc,
@@ -80,8 +84,6 @@ def _buffers(bucket=8, hc=2, hidden=4):
 
 
 def test_gather_copies_the_selected_rows_into_the_bucket():
-    import torch
-
     buffers = _buffers()
     hidden = torch.arange(5 * 2 * 4, dtype=torch.float32).reshape(5, 2, 4)
     pre_mix = torch.arange(5 * 2, dtype=torch.float32).reshape(5, 2)
@@ -110,9 +112,6 @@ def test_gather_copies_the_selected_rows_into_the_bucket():
 
 
 def test_gather_rejects_more_rows_than_the_bucket():
-    import pytest
-    import torch
-
     buffers = _buffers(bucket=4)
     hidden = torch.zeros(5, 2, 4)
     pre_mix = torch.zeros(5, 2)
@@ -122,10 +121,6 @@ def test_gather_rejects_more_rows_than_the_bucket():
 
 
 def _manager_config(dtype=None):
-    from types import SimpleNamespace
-
-    import torch
-
     return SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(hc_mult=2, hidden_size=3),
@@ -135,14 +130,6 @@ def _manager_config(dtype=None):
 
 
 def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
-    import contextlib
-    from types import SimpleNamespace
-
-    import torch
-    import vllm.distributed.parallel_state as parallel_state
-
-    import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
-    from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
 
     calls = []
 
@@ -177,10 +164,6 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
 
 
 def test_slices_share_the_largest_buffers_storage():
-    import torch
-
-    from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import ReplayInputBuffers
-
     large = _buffers(bucket=8)
     small = ReplayInputBuffers.slices_of(large, 4)
 
@@ -199,12 +182,6 @@ def test_slices_share_the_largest_buffers_storage():
 
 
 def test_graph_manager_run_uses_the_prepared_bucket_width(monkeypatch):
-    from types import SimpleNamespace
-
-    import torch
-
-    import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
-    from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
 
     calls = []
 

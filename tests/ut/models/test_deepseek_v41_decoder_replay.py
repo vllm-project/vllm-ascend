@@ -3,14 +3,18 @@
 
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 
+import vllm_ascend.ascend_config as ascend_config
+from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def _pool_transfer(role="kv_producer", pool_layerwise=True):
@@ -481,32 +485,11 @@ def test_piecewise_break_writes_fixed_output_buffers():
 
 
 def _piecewise_replay_inputs(breakable: bool):
-    model = SimpleNamespace(
-        config=SimpleNamespace(kv_source_layer_ids=[0], sliding_window=2, engram_layer_ids=[]),
-        end_layer=3,
-        decoder_replay_start=3,
-        use_sequence_parallel=False,
-        _run_replay_layers=lambda *states: states,
-        topk_indices_buffer=torch.zeros(8, 2),
-        candidate_indices_buffer=torch.zeros(8, 2),
-        candidate_lengths_buffer=torch.zeros(8),
-        topk_lengths_buffer=torch.zeros(8),
-    )
-    config = SimpleNamespace(
-        cache_config=SimpleNamespace(swa_bounded_replay=True),
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-            data_parallel_size=1,
-            decode_context_parallel_size=1,
-            use_ubatching=False,
-        ),
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.PIECEWISE,
-            use_breakable_cudagraph=breakable,
-        ),
-        speculative_config=None,
-        lora_config=None,
+    model, config = _replay_layout(1, 1, False, 1, 1, False)
+    # Only the PIECEWISE/breakable fields differ from the shared layout.
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        use_breakable_cudagraph=breakable,
     )
     return model, config
 
@@ -572,8 +555,6 @@ def _gate_state(**overrides):
     ],
 )
 def test_trim_threshold_gate_basic_exclusions(mutate, expected):
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
     state = _gate_state()
     layers = SimpleNamespace(window=128, trim_threshold=None)
     mutate(state, layers)
@@ -601,9 +582,6 @@ def test_trim_threshold_gate_basic_exclusions(mutate, expected):
 def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(
     monkeypatch, enable_ep, comm_type, replay_sizes, expected, captured_width
 ):
-    from vllm_ascend.ascend_forward_context import MoECommType
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
     seen_widths = []
 
     def select(width, config):
@@ -626,8 +604,6 @@ def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(
 
 @pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
 def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expected):
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
     inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
     state = _gate_state(model=SimpleNamespace(model=inner, requires_raw_input_tokens=True))
     layers = SimpleNamespace(window=128, trim_threshold=None)
@@ -639,8 +615,6 @@ def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expe
 
 @pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
 def test_trim_threshold_gate_reads_engram_attributes_through_vl_wrapper(capturable, expected):
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
     inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
     # The vision-language wrapper nests the language-model wrapper under
     # `language_model`; it has no `.model` attribute of its own.
@@ -684,14 +658,10 @@ def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux
     ],
 )
 def test_capture_inner_cudagraphs_skips_without_a_replay_batch(state):
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
     assert AscendModelState.capture_inner_cudagraphs(state, None, None, None, None, None) is None
 
 
 def test_trim_threshold_must_exceed_the_replay_window():
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
     state = _gate_state()
     state.vllm_config.compilation_config.decoder_replay_trim_threshold = 64
     layers = SimpleNamespace(window=128, trim_threshold=None)
@@ -701,8 +671,6 @@ def test_trim_threshold_must_exceed_the_replay_window():
 
 
 def test_replay_graph_is_not_used_without_input_ids():
-    from unittest.mock import Mock
-
     calls = []
 
     def run_layers(hidden, pre_mix, positions, input_ids):
@@ -731,8 +699,6 @@ def test_replay_graph_is_not_used_without_input_ids():
     [(0, True, False), (2, False, False), (2, True, True)],
 )
 def test_make_decoder_replay_flags_the_image_token_mask(monkeypatch, vision_n_layers, mega, expected):
-    import vllm_ascend.ascend_config as ascend_config
-
     model, config = _piecewise_replay_inputs(True)
     model.config.vision_n_layers = vision_n_layers
     monkeypatch.setattr(ascend_config, "is_deepgemm_mega_moe_requested", lambda vllm_config=None: mega)
@@ -758,10 +724,6 @@ def test_make_decoder_replay_flags_the_image_token_mask(monkeypatch, vision_n_la
 def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(
     monkeypatch, max_prefill, prefill_sizes, max_batch, threshold, expected
 ):
-    from unittest.mock import Mock
-
-    from vllm_ascend.worker.v2.model_states.default import AscendModelState
-
     # Decode uses FULL graphs (up to 512) while prefill uses PIECEWISE graphs
     # (up to max_prefill). A prefill beyond the prefill range runs eagerly and
     # can still use the replay graphs.

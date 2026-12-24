@@ -723,12 +723,27 @@ def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, re
 
 
 def test_prepare_capture_builds_the_bucket_context(state):
-    state.prepare_capture(inputs(), 8)
+    # capture_inner_cudagraphs records each graph with a dummy batch of exactly
+    # `bucket` tokens (see AscendInputBatch.make_dummy). Dummy batches are not
+    # trimmed: their query lengths sum to the bucket width and all rows must stay.
+    dummy_batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens_after_padding=8,
+        query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+        is_prefilling_np=np.array([False, False]),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        seq_lens_np=np.array([4, 4], dtype=np.int32),
+        is_dummy=True,
+    )
+    capture_inputs = replay_mod.DecoderReplayInputs(
+        dummy_batch, (), torch.empty(1, 8), [], torch.zeros(2, dtype=torch.int32)
+    )
+    state.prepare_capture(capture_inputs, 8)
 
-    assert state.num_actual_tokens == 5
+    assert state.num_actual_tokens == 8
     assert state.num_tokens == 8
-    assert state.layers.rows is not None and state.layers.rows.shape[0] == 5
-    assert state.layers.num_actual_rows == 5
+    assert state.layers.rows is not None and state.layers.rows.shape[0] == 8
+    assert state.layers.num_actual_rows == 8
     assert state.layers.num_padded_rows == 8
     assert state.layers.context_factory is not None
 
