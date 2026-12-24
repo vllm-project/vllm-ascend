@@ -35,6 +35,11 @@ from vllm_ascend.observability.runtime_config._constants import (  # noqa: F401
 )
 
 # Detector catalog (imports detector classes; only needs constants above).
+# INVARIANT: detector modules must NOT import this module at module level —
+# they import `_constants` / `schema` only. A detector importing `_defaults`
+# would re-create the cycle detector -> _defaults -> detector_catalog ->
+# detector(partial). This is pinned by tests/ut/observability/runtime_guard/
+# test_import_order.py (AST guard + first-entry import checks).
 from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402,F401
     build_detector_defaults,
     detector_param_keys,

@@ -22,30 +22,75 @@ The ``runtime_config`` package used to eagerly import ``config.py`` in its
 every detector. Any detector module that imported a ``runtime_config``
 submodule as the process's FIRST ``vllm_ascend`` import therefore hit a
 circular import (the catalog re-imported the partially-initialized detector).
-The fix: leaf constants moved to the dependency-free ``_constants`` module
-(detectors import from there) and the package ``__init__`` lazily re-exports
-``config.py`` names via PEP 562.
+
+The fix rests on two pinned invariants (both asserted below):
+
+1. Detector modules import from ``runtime_config`` only ``_constants`` and
+   ``schema`` — never ``_defaults`` / ``config`` / ``detector_catalog`` /
+   the package root (AST guard on every ``detector/*.py``). ``_constants``
+   itself stays dependency-free (AST guard).
+2. The package ``__init__`` lazily re-exports ``config.py`` names via
+   PEP 562, and ``_defaults`` re-exports the ``_constants`` values
+   identically (single source of truth).
 """
 
+import ast
 import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
-# Modules that used to (or could) sit on the import cycle: each must import
-# cleanly as the very first ``vllm_ascend`` module of a fresh interpreter.
-FIRST_ENTRY_MODULES = [
-    "vllm_ascend.observability.runtime_config._constants",
-    "vllm_ascend.observability.runtime_config.detector_catalog",
-    "vllm_ascend.observability.runtime_guard.detector.spec_acceptance",
-    "vllm_ascend.observability.runtime_guard.detector.logits_finite",
-    "vllm_ascend.observability.runtime_guard.action.queue",
-]
+_RUNTIME_CONFIG_PKG = "vllm_ascend.observability.runtime_config"
+# The only runtime_config submodules a detector module may import at module
+# level — both are dependency-free leaves on the detector side of the cycle.
+_ALLOWED_RUNTIME_CONFIG_IMPORTS = ("_constants", "schema")
+
+
+def _first_entry_modules() -> list[str]:
+    """Modules that must import cleanly as the FIRST vllm_ascend import.
+
+    Detector modules are derived from ``REGISTERED_DETECTOR_TYPES`` so a
+    newly added detector is covered automatically (no list to forget).
+    """
+    from vllm_ascend.observability.runtime_config.detector_catalog import REGISTERED_DETECTOR_TYPES
+
+    mods = {cls.__module__ for cls in REGISTERED_DETECTOR_TYPES}
+    mods.update(
+        {
+            f"{_RUNTIME_CONFIG_PKG}",
+            f"{_RUNTIME_CONFIG_PKG}._constants",
+            f"{_RUNTIME_CONFIG_PKG}._defaults",
+            f"{_RUNTIME_CONFIG_PKG}.config",
+            f"{_RUNTIME_CONFIG_PKG}.detector_catalog",
+            "vllm_ascend.observability.runtime_guard.detector.base",
+            "vllm_ascend.observability.runtime_guard.detector.manager",
+            "vllm_ascend.observability.runtime_guard.action.queue",
+        }
+    )
+    return sorted(mods)
+
+
+def _runtime_config_import_offences(tree: ast.AST) -> list[str]:
+    """AST-level offences for imports that would re-create the cycle."""
+    offences: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith(f"{_RUNTIME_CONFIG_PKG}"):
+                    offences.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                offences.append(f"line {node.lineno}: relative import (level {node.level})")
+            elif node.module and node.module.startswith(f"{_RUNTIME_CONFIG_PKG}"):
+                leaf = node.module[len(_RUNTIME_CONFIG_PKG) :].lstrip(".")
+                if leaf not in _ALLOWED_RUNTIME_CONFIG_IMPORTS:
+                    offences.append(f"line {node.lineno}: from {node.module} import ...")
+    return offences
 
 
 def test_modules_importable_as_first_vllm_ascend_entry():
-    for mod in FIRST_ENTRY_MODULES:
+    for mod in _first_entry_modules():
         r = subprocess.run(
             [sys.executable, "-c", f"import {mod}"],
             capture_output=True,
@@ -56,13 +101,104 @@ def test_modules_importable_as_first_vllm_ascend_entry():
 
 
 def test_constants_module_is_dependency_free():
-    """_constants is the cycle breaker: it must never import vllm_ascend."""
+    """_constants is the cycle breaker: it must never import vllm_ascend.
+
+    AST-based (not textual): catches absolute/relative imports regardless of
+    spacing or style. Textual tricks (``importlib``, ``__import__``) are out
+    of scope for a leaf constants module that is reviewed like a contract.
+    """
     import vllm_ascend.observability.runtime_config._constants as constants
 
-    src = Path(constants.__file__).read_text(encoding="utf-8")
-    # No vllm_ascend dependency in either import style (import / from-import).
-    assert not any(line.strip().startswith(("import vllm_ascend", "from vllm_ascend")) for line in src.splitlines())
+    tree = ast.parse(Path(constants.__file__).read_text(encoding="utf-8"))
+    offences: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "vllm_ascend" or alias.name.startswith("vllm_ascend."):
+                    offences.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                offences.append(f"line {node.lineno}: relative import (level {node.level})")
+            elif node.module and (node.module == "vllm_ascend" or node.module.startswith("vllm_ascend.")):
+                offences.append(f"line {node.lineno}: from {node.module} import ...")
+    assert not offences, f"_constants must stay dependency-free; found: {offences}"
     assert not getattr(constants, "__path__", None)
+
+
+def _is_type_checking_test(test: ast.expr) -> bool:
+    """Match ``if TYPE_CHECKING:`` / ``if typing.TYPE_CHECKING:`` tests."""
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+
+
+def _runtime_import_nodes(tree: ast.AST) -> list[ast.stmt]:
+    """All Import/ImportFrom nodes that execute at runtime.
+
+    Imports guarded by ``if TYPE_CHECKING:`` are compile-time only — they
+    cannot affect import order — so their bodies are skipped.
+    """
+    out: list[ast.stmt] = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            out.append(node)
+        children = list(ast.iter_child_nodes(node))
+        if isinstance(node, ast.If) and _is_type_checking_test(node.test):
+            children = node.orelse  # skip the TYPE_CHECKING body
+        stack.extend(children)
+    return out
+
+
+def test_detectors_never_import_defaults_or_catalog():
+    """AST guard pinning the other half of the broken cycle.
+
+    ``_defaults`` bottom-imports ``detector_catalog``, which imports every
+    detector — so any detector module importing ``_defaults`` / ``config`` /
+    ``detector_catalog`` / the ``runtime_config`` package root at module
+    level would re-create the cycle on first import. Only the leaves
+    ``_constants`` and ``schema`` are allowed. Imports guarded by
+    ``if TYPE_CHECKING:`` are compile-time only and exempt.
+    """
+    detector_dir = REPO_ROOT / "vllm_ascend" / "observability" / "runtime_guard" / "detector"
+    offences: list[str] = []
+    for py in sorted(detector_dir.glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in _runtime_import_nodes(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(f"{_RUNTIME_CONFIG_PKG}"):
+                        offences.append(f"{py.name}: line {node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    offences.append(f"{py.name}: line {node.lineno}: relative import (level {node.level})")
+                elif node.module and node.module.startswith(f"{_RUNTIME_CONFIG_PKG}"):
+                    leaf = node.module[len(_RUNTIME_CONFIG_PKG) :].lstrip(".")
+                    if leaf not in _ALLOWED_RUNTIME_CONFIG_IMPORTS:
+                        offences.append(f"{py.name}: line {node.lineno}: from {node.module} import ...")
+    assert not offences, "detector modules must not import _defaults/config/detector_catalog; found:\n" + "\n".join(
+        offences
+    )
+
+
+def test_defaults_reexports_are_the_constants_objects():
+    """Single source of truth: _defaults re-exports the very objects from
+    _constants — a re-export list that missed (or shadowed) a constant fails
+    here instead of drifting silently."""
+    import vllm_ascend.observability.runtime_config._constants as constants
+    import vllm_ascend.observability.runtime_config._defaults as defaults
+
+    for name in (
+        "HOT_RELOAD_INTERVAL_SECONDS",
+        "ACTION_QUEUE_MAX_SIZE",
+        "DUMP_FREE_HEADROOM_BYTES",
+        "SPEC_SHORT_LOG_INTERVAL_SECONDS",
+        "LOGITS_FINITE_DEFERRED_QUEUE_MAX",
+    ):
+        assert getattr(defaults, name) is getattr(constants, name), (
+            f"_defaults.{name} is not the _constants object; the re-export list drifted"
+        )
 
 
 def test_package_facade_still_exports_config_names():
