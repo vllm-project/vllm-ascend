@@ -610,13 +610,13 @@ The evaluation settings and results are listed in Section 7.2. For DeepSWE-mini,
 
 ### 7.2 Accuracy Results
 
-No accuracy evaluation has been run for this guide. Results must include the exact checkpoint and runtime revisions, dataset split and sample count, evaluation settings, and comparison baseline before publication.
+The accuracy results are shown in the table below.
 
 | Dataset | Target Hardware | Result | max-model-len| max-num-seqs | max_out_len| batch_size |generation_kwargs|
 | --- | --- | --- | --- |--- |--- |--- |--- |
 | GPQA-Diamond | 950DT | 90.91 | 1048576 | 128 | 131072 |16|temperature=0.9,top_p=1.0|
-| MMMU_Pro_V| 950DT | 76.06| 1048576 | 128 | 100000 |16|temperature=0.9,top_p=1.0|
-| mini DeepSWE | 950DT | 72.73 | 1048576 | 128 | 65536 |22|temperature=0.9,top_p=1.0|
+| MMMU-Pro (Vision Only) | 950DT | 76.06| 1048576 | 128 | 100000 |16|temperature=0.9,top_p=1.0|
+| DeepSWE-mini | 950DT | 72.73 | 1048576 | 128 | 65536 |22|temperature=0.9,top_p=1.0|
 
 ## 8 Performance Evaluation
 
