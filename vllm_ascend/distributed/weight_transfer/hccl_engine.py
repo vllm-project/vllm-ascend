@@ -39,7 +39,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
-from vllm_ascend.distributed.weight_transfer.reload import LayerwiseReloadMixin
+from vllm_ascend.distributed.weight_transfer.reload import layerwise_reload_model
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
@@ -71,7 +71,7 @@ class HCCLWeightTransferUpdateInfo(NCCLWeightTransferUpdateInfo):
                 raise ValueError(f"unknown torch dtype name {name!r}")
 
 
-class HCCLWeightTransferEngine(LayerwiseReloadMixin, NCCLWeightTransferEngine):
+class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
     """Inherit the reload lifecycle; adapt the rendezvous and the NPU data plane."""
 
     if TYPE_CHECKING:
@@ -179,7 +179,23 @@ class HCCLWeightTransferEngine(LayerwiseReloadMixin, NCCLWeightTransferEngine):
         with torch.npu.device(self.device):
             super().update_weights(update_info)
 
-    def _after_weight_update_reload(self) -> None:
+    def start_weight_update(self) -> None:
+        from vllm.model_executor.model_loader.reload import start_reload
+
+        model = layerwise_reload_model(self.model)
+        if model is self.model:
+            super().start_weight_update()
+        else:
+            start_reload(model)
+
+    def finish_weight_update(self) -> None:
+        from vllm.model_executor.model_loader.reload import finish_reload
+
+        model = layerwise_reload_model(self.model)
+        if model is self.model:
+            super().finish_weight_update()
+            return
+        finish_reload(model, self.model_config, self.device)
         torch.accelerator.empty_cache()
 
     def shutdown(self) -> None:
