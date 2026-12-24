@@ -587,7 +587,7 @@ For DP>1, the launcher executes the role script without filtering.
     Both nodes use the same GLM-5.3-Flash W8A8-MXFP8 checkpoint and software build.
     Set the local IP, network interface and checkpoint path in each script.
 
-    The Prefill and Decode scripts enable `fastokens` for ordinary PD and KV cache pooling.
+    Ordinary PD enables `fastokens` on both Prefill and Decode.
     In both containers, install the version required by your vLLM build and
     verify it with `python3 -c "import fastokens"`.
 
@@ -1538,10 +1538,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Add these exports before `vllm serve` in both `run_dp_template.sh` files.
+    For both two-tier and three-tier pooling, replace the `VLLM_USE_FASTOKENS`
+    export from Section 5.3 in each `run_dp_template.sh` with the block below.
+    This disables `fastokens` on Prefill and Decode even if the container enables it.
     The workers start their embedded LocalServices automatically.
 
     ```shell
+    unset VLLM_USE_FASTOKENS
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export PYTHONHASHSEED=0
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
