@@ -310,8 +310,14 @@ class RecomputeScheduler(Scheduler):
             num_new_tokens = (
                 request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
             )
-            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            # A running step with pending drafts is a spec-decode step, not a prefill
+            # chunk. The threshold exists so one long prefill does not starve the other
+            # requests of the token budget, and shortening a decode step does not serve
+            # that purpose: it only drops draft tokens from this request while its peers
+            # keep the full width, so the batch ends up with a ragged spec width.
+            if not request.spec_token_ids and 0 < threshold < num_new_tokens:
+                num_new_tokens = threshold
             num_new_tokens = min(num_new_tokens, token_budget, input_budget - draft_slots)
 
             # Make sure the input position does not exceed the max model len.

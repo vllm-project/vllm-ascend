@@ -11,6 +11,7 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.request import RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
@@ -145,6 +146,37 @@ def test_dyntra_lb_long_prefill_threshold_does_not_cap_a_padded_spec_decode_step
 
     assert output.num_scheduled_tokens[request.request_id] == 3
     assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
+def test_dyntra_lb_long_prefill_threshold_does_not_trim_a_running_decode_step():
+    """A running decode step keeps its draft width; a prefill chunk is still capped.
+
+    Capping a running step with pending drafts does not shorten any work, it
+    drops draft tokens: the request schedules ``threshold - 1`` drafts while its
+    peers keep the full width, so the batch ends up with a ragged spec width.
+    """
+    vllm_config = make_dyntra_test_config()
+    vllm_config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(vllm_config, scheduler_cls=DyntraLBScheduler)
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    # 0 < threshold < 1 + num_spec_tokens: the threshold lands inside the step width.
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    decoding = create_request(request_id=1, num_tokens=2)
+    scheduler.add_request(decoding)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([decoding]))
+    scheduler.update_draft_token_ids(DraftTokenIds([decoding.request_id], [[1, 2]]))
+    # A genuine prefill chunk in the same step: the cap still has work to do.
+    prefilling = create_request(request_id=2, num_tokens=8)
+    scheduler.add_request(prefilling)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[decoding.request_id] == 3
+    assert output.scheduled_spec_decode_tokens[decoding.request_id] == [1, 2]
+    assert output.num_scheduled_tokens[prefilling.request_id] == 2
 
 
 def _create_scheduler_with_diagnostics(enable_diagnostics: bool):
