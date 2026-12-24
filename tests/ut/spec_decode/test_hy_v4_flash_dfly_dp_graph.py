@@ -21,7 +21,7 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-    from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft
+    from vllm_ascend.models.hy_v4_flash.dfly import DFlyFusion, FlashDFlyDraft
     from vllm_ascend.models.hy_v4_flash.dfly21 import DFlyFusion012, Fuse012DFlyDraft
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
@@ -496,6 +496,38 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     assert result.tolist() == [[1, 1], [-1, -1]]
     assert all(module is not spec.target for module in query.modules())
     assert [call.args[0].shape for call in logits.call_args_list] == [(3, 1), (3, 1)]
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="3D anchor fusion requires paired vLLM main")
+def test_dfly_fusion_writes_only_the_first_anchor_slot(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend.models.hy_v4_flash.dfly.dual_rms_concat",
+        lambda a, b, norm_a, norm_b: torch.cat((norm_a(a), norm_b(b)), dim=-1),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.models.hy_v4_flash.dfly.gated_residual",
+        lambda anchor, branch, gate: anchor + branch * gate,
+    )
+
+    class Projection(torch.nn.Module):
+        def forward(self, pair):
+            return pair[..., :4] + pair[..., 4:], None
+
+    fusion = DFlyFusion.__new__(DFlyFusion)
+    torch.nn.Module.__init__(fusion)
+    fusion.enorm = fusion.hnorm = torch.nn.Identity()
+    fusion.eh_proj = Projection()
+    fusion.gate = torch.tensor([1.0, 2.0, 3.0, 4.0])
+
+    anchor = torch.arange(2 * 3 * 4, dtype=torch.float32).view(2, 3, 4)
+    hidden = torch.full((2, 4), -1.0)
+    original = anchor.clone()
+    result = fusion(anchor, hidden)
+
+    assert result is anchor
+    expected_slot0 = original[:, 0] + (original[:, 0] + hidden) * fusion.gate
+    torch.testing.assert_close(anchor[:, 0], expected_slot0)
+    torch.testing.assert_close(anchor[:, 1:], original[:, 1:])
 
 
 @pytest.mark.parametrize("width", [1, 2, 3, 5])

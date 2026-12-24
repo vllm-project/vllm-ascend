@@ -173,6 +173,10 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
                 raise ValueError("HY4.1 fuse012 DFly requires a ModelSlim checkpoint with a BF16 draft")
             if config.dfly_logit_correction_intermediate_size % spec.target_parallel_config.tensor_parallel_size:
                 raise ValueError("HY4.1 DFly correction width must be divisible by TP")
+        elif getattr(target.hf_config, "dfly_has_own_lm_head", False) or getattr(
+            draft.hf_text_config, "has_own_lm_head", False
+        ):
+            raise ValueError("HY4.1 DFly requires dfly_has_own_lm_head=False")
         if target.quantization != "ascend":
             return super().adapt_draft_model_config(spec)
         if draft.quantization not in (None, "ascend") or spec.quantization not in (None, "ascend"):

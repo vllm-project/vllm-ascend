@@ -95,6 +95,18 @@ def test_fuse012_rejects_mixed_checkpoint_before_draft_loading():
         AscendFlashDFlyConfig.adapt_draft_model_config(spec)
 
 
+def test_slot0_rejects_private_draft_lm_head():
+    spec = SimpleNamespace(
+        target_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(dfly_mtp_fusion="slot0", dfly_has_own_lm_head=True),
+            quantization="ascend",
+        ),
+        draft_model_config=SimpleNamespace(hf_text_config=PretrainedConfig(has_own_lm_head=True)),
+    )
+    with pytest.raises(ValueError, match="dfly_has_own_lm_head=False"):
+        AscendFlashDFlyConfig.adapt_draft_model_config(spec)
+
+
 @pytest.mark.parametrize("uses_logit_correction", [False, True])
 def test_checkpoint_filter_keeps_confidence_head_for_fuse012(uses_logit_correction):
     draft_cls = Fuse012DFlyDraft if uses_logit_correction else FlashDFlyDraft
