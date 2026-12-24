@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import should_use_multistream_overlap
 from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
@@ -445,6 +446,9 @@ class AscendDSAV41Impl:
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
+    def _use_multistream_overlap(self) -> bool:
+        return self.multistream_dsv4_dsa_overlap and should_use_multistream_overlap()
+
     def _preprocess(
         self,
         attn,
@@ -468,7 +472,7 @@ class AscendDSAV41Impl:
             else (None, None)
         )
         finish_swa_cache_write = None
-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+        if hidden_states.shape[0] and self._use_multistream_overlap():
             q, qr, finish_swa_cache_write = self._multistream_qkv(
                 attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
             )
@@ -532,6 +536,11 @@ class AscendDSAV41Impl:
                 quantized_query=query,
                 query_scale=query_scale,
             )
+        if not self._use_multistream_overlap():
+            query = indexer.project_query(qr)
+            indexer.apply_query_rope(query, cos, sin)
+            weights = indexer.project_weights(hidden_states)
+            return DeepseekV41PreparedIndexer(query=query, weights=weights)
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
 
@@ -557,6 +566,9 @@ class AscendDSAV41Impl:
 
     def _quantize_indexer_query(self, attn, prepared, metadata):
         if not self._should_quantize_indexer(prepared, metadata):
+            return
+        if not self._use_multistream_overlap():
+            prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             return
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()

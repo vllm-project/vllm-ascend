@@ -39,7 +39,7 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, aclgraph_capture_scope
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -195,7 +195,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
-            with communicator_switch():
+            with communicator_switch(), aclgraph_capture_scope():
                 return super().capture(
                     model,
                     model_state,
@@ -242,9 +242,10 @@ class ModelWithContext(nn.Module):
             _EXTRA_CTX.is_draft_model_prefill = True
 
         try:
-            if self.device_metadata is not None:
-                self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
+            with aclgraph_capture_scope():
+                if self.device_metadata is not None:
+                    self.device_metadata.begin_forward()
+                return self.original_model(*args, **kwargs)
         finally:
             # Breakable PIECEWISE records metadata events before capture.
             # run_pw_graph retires unused producers after the last segment closes.
@@ -274,6 +275,7 @@ def model_capture_wrapper(speculator, is_draft_model_prefill):
     """Context manager to override speculator's model for speculator capturing."""
     try:
         speculator.model = ModelWithContext(speculator.model, True, is_draft_model_prefill)
-        yield
+        with aclgraph_capture_scope():
+            yield
     finally:
         speculator.model = speculator.model.get_original_model()

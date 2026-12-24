@@ -7,7 +7,12 @@ from typing import Any
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    is_forward_context_available,
+    set_forward_context,
+)
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
@@ -35,6 +40,7 @@ class MoECommType(Enum):
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DRAFT_ROUTING_CONFIG", default=None)
+_IN_ACLGRAPH_CAPTURE: ContextVar[bool] = ContextVar("_IN_ACLGRAPH_CAPTURE", default=False)
 
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
@@ -106,6 +112,43 @@ def draft_megamoe_requires_mxfp() -> bool:
     return get_mrv2_draft_routing_config() is not None and get_current_hardware_profile().supports(
         HardwareCapability.CANN_MEGAMOE_MXFP
     )
+
+
+@contextmanager
+def aclgraph_capture_scope():
+    """Mark the active execution context as ACLGraph warmup or capture."""
+    token = _IN_ACLGRAPH_CAPTURE.set(True)
+    try:
+        yield
+    finally:
+        _IN_ACLGRAPH_CAPTURE.reset(token)
+
+
+def should_use_multistream_overlap() -> bool:
+    """Return whether multistream overlap should be used for the active forward.
+
+    On A5, small eager batches incur more host-side event/stream-switch overhead
+    than compute overlap can hide. Keep multistream enabled for non-A5 devices,
+    profile runs, ACLGraph warmup/capture/replay, missing forward contexts, and
+    eager batches above the hardware threshold.
+    """
+    max_disabled_tokens = get_current_hardware_profile().eager_multistream_overlap_max_disabled_tokens
+    if max_disabled_tokens <= 0 or _IN_ACLGRAPH_CAPTURE.get() or not is_forward_context_available():
+        return True
+    ctx = get_forward_context()
+    if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+        return True
+    extra = getattr(ctx, "additional_kwargs", None)
+    if not isinstance(extra, dict):
+        return True
+    if extra.get("in_profile_run") or extra.get("capturing"):
+        return True
+    num_tokens = extra.get("max_tokens_across_dp")
+    if num_tokens is None:
+        num_tokens = extra.get("num_tokens")
+    if num_tokens is None:
+        return True
+    return num_tokens > max_disabled_tokens
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:

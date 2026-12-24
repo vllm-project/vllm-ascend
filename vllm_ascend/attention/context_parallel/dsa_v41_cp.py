@@ -705,7 +705,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         start_swa_cache_write = None
         if (
             global_metadata.swa.num_prefills
-            and self.multistream_dsv4_dsa_overlap
+            and self._use_multistream_overlap()
             and getattr(attn, "packed_cache_ops", None) is None
         ):
 
