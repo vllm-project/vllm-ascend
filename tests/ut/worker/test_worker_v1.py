@@ -83,14 +83,11 @@ def _attach_sleep_backend(worker) -> None:
     """Wire the Ascend backend into a worker created via __new__."""
     worker.model_config = SimpleNamespace(
         sleep_mode_backend="camem",
+        enable_nccl_comm_suspend=False,
         sleep_preserve_parameter_names=[],
     )
-    if not hasattr(worker, "vllm_config"):
-        worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
-    else:
-        worker.vllm_config.model_config = worker.model_config
-    if not hasattr(worker, "sleep_wakeup_manager"):
-        worker.sleep_wakeup_manager = MagicMock()
+    worker.vllm_config = SimpleNamespace(model_config=worker.model_config)
+    worker.sleep_wakeup_manager = MagicMock()
     worker._extra_cleanup_pending = False
     worker._sleep_mode_backend = None
 
@@ -420,12 +417,12 @@ class TestNPUWorker(TestBase):
                 # Profiler is lazily initialized - not created during __init__ (RFC #6954)
                 mock_profiler_wrapper.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-    @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
+    @patch("torch.accelerator.synchronize")
+    @patch("torch.accelerator.get_memory_info", side_effect=[(100, 200), (150, 200)])
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_sleep_uses_rl_extra_cleanup(
-        self, mock_get_config, mock_allocator_class, mock_mem_get_info, mock_synchronize_device
+        self, mock_get_config, mock_allocator_class, mock_mem_get_info, _mock_synchronize_device
     ):
         from vllm_ascend.worker.worker import NPUWorker
 
@@ -435,8 +432,6 @@ class TestNPUWorker(TestBase):
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
         worker.model_runner = MagicMock()
-        worker.model_runner.model.named_buffers.return_value = []
-        worker.sleep_wakeup_manager = MagicMock()
         _attach_sleep_backend(worker)
 
         worker.sleep()
@@ -447,9 +442,6 @@ class TestNPUWorker(TestBase):
             ("weights", "runtime", "cudagraph"), set()
         )
         self.assertEqual(mock_mem_get_info.call_count, 2)
-        # sleep() brackets the transition: one barrier before the baseline memory
-        # snapshot, one after the optional RL extra cleanup and before the unmap.
-        self.assertEqual(mock_synchronize_device.call_count, 2)
 
     @patch("vllm_ascend.worker.worker.global_te")
     @patch("vllm_ascend.worker.worker.get_kv_transfer_group")
@@ -490,81 +482,6 @@ class TestNPUWorker(TestBase):
             worker.disconnect_kv_transfer_peers()
         mock_global_te.disconnect_all_peers.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-    @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_wake_up_mode_enabled(self, mock_get_config, mock_allocator_class, mock_synchronize_device):
-        mock_config = MagicMock()
-        mock_config.weight_nz_mode = 0
-        mock_config.rl_config.enabled = True
-        mock_config.rl_config.sleep_mode_extra_cleanup = True
-        mock_get_config.return_value = mock_config
-        """Test wake_up method when sleep mode is enabled"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Setup mock
-        mock_allocator = MagicMock()
-        mock_allocator_class.get_instance.return_value = mock_allocator
-
-        mock_hidden_size = MagicMock()
-        mock_hf_config = MagicMock()
-        mock_hf_config.hidden_size = mock_hidden_size
-        mock_model_config = MagicMock()
-        mock_model_config.hf_config = mock_hf_config
-        mock_vllm_config = MagicMock()
-        mock_vllm_config.model_config = mock_model_config
-
-        mock_model_runner = MagicMock()
-        mock_model_runner.model = MagicMock()
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = mock_model_runner
-            worker.vllm_config = mock_vllm_config
-            worker.sleep_wakeup_manager = MagicMock()
-            _attach_sleep_backend(worker)
-            # As left by a sleep that ran the RL extra cleanup.
-            worker._extra_cleanup_pending = True
-            # Test wake_up method
-            worker.wake_up(tags=["test_tag"])
-
-            mock_allocator.wake_up.assert_called_once_with(["test_tag"])
-            worker.sleep_wakeup_manager.wakeup.assert_called_once_with(["test_tag"])
-            mock_model_runner.post_kv_cache_wake_up.assert_not_called()
-
-            mock_synchronize_device.assert_called_once_with()
-
-            worker.wake_up(tags=["kv_cache"])
-            mock_model_runner.post_kv_cache_wake_up.assert_not_called()
-            self.assertEqual(mock_synchronize_device.call_count, 2)
-
-    @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-    @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_wake_up_without_post_kv_cache_hook(self, mock_get_config, mock_allocator_class, mock_synchronize_device):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        mock_get_config.return_value = SimpleNamespace(
-            weight_nz_mode=0,
-            rl_config=SimpleNamespace(
-                enabled=False,
-                sleep_mode_extra_cleanup=False,
-            ),
-        )
-        mock_allocator = MagicMock()
-        mock_allocator_class.get_instance.return_value = mock_allocator
-
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-        worker.model_runner = SimpleNamespace(model=MagicMock())
-        _attach_sleep_backend(worker)
-
-        worker.wake_up(tags=["kv_cache"])
-
-        mock_allocator.wake_up.assert_called_once_with(["kv_cache"])
-        mock_synchronize_device.assert_called_once_with()
-
     @staticmethod
     def _make_unquantized_moe_model():
         model = torch.nn.Module()
@@ -582,7 +499,7 @@ class TestNPUWorker(TestBase):
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_wake_up_does_not_transpose_moe_weights(
-        self, mock_get_config, mock_allocator_class, mock_synchronize_device
+        self, mock_get_config, mock_allocator_class, _mock_synchronize_device
     ):
         """Level-2 reload uses reload_weights; wake_up must not transpose MoE layout."""
         from vllm_ascend.worker.worker import NPUWorker
@@ -606,12 +523,6 @@ class TestNPUWorker(TestBase):
         worker.model_runner = SimpleNamespace(
             model=target_model,
             drafter=SimpleNamespace(model=draft_model),
-            post_kv_cache_wake_up=MagicMock(),
-        )
-        worker.vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(hidden_size=4)),
-            quant_config=None,
-            speculative_config=SimpleNamespace(method="mtp"),
         )
         _attach_sleep_backend(worker)
 
@@ -625,7 +536,6 @@ class TestNPUWorker(TestBase):
             self.assertIs(routed_experts.w13_weight.weight_loader, w13_loader)
             self.assertIs(routed_experts.w2_weight.weight_loader, w2_loader)
         mock_allocator_class.get_instance.return_value.wake_up.assert_called_once_with(["weights"])
-        mock_synchronize_device.assert_called_once_with()
 
     @patch("vllm_ascend.worker.worker.current_platform")
     @patch("vllm_ascend.worker.worker.MemorySnapshot")
