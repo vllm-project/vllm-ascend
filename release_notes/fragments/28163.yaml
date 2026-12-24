@@ -1,0 +1,8 @@
+pr: 28163
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 users can opt into experimental single-node Mooncake BM
+      Engram storage in NPU HBM by setting `mooncake_bm_id` and `mooncake_group`
+      under `engram_config.embedded_pool`. This requires a compatible Mooncake
+      build and verified direct reads on the target devices.
