@@ -209,6 +209,22 @@ bool FillMatmul(const Input& input, const Memory& memory,
   return true;
 }
 
+bool CheckWeights(gert::TilingContext* context, size_t count, const gert::Shape& weightShape,
+                  const gert::Shape& scaleShape, const gert::Shape& nzShape) {
+  if (context->GetDynamicInputShape(3, count) || context->GetDynamicInputShape(4, count)) {
+    return false;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const auto* weight = context->GetDynamicInputShape(3, i);
+    const auto* scale = context->GetDynamicInputShape(4, i);
+    if (!weight || !scale || weight->GetOriginShape() != weightShape || scale->GetOriginShape() != scaleShape ||
+        weight->GetStorageShape() != nzShape) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool GetInput(gert::TilingContext* context, Input& input) {
   const auto* x = context->GetInputShape(0);
   const auto* xScale = context->GetInputShape(1);
@@ -224,7 +240,7 @@ bool GetInput(gert::TilingContext* context, Input& input) {
   const auto& gs = groups->GetOriginShape();
   const auto& as = xScale->GetOriginShape();
   const bool perExpert = ws.GetDimNum() == 2 && xDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN;
-  if (xs.GetDimNum() != 2 || (!perExpert && ws.GetDimNum() != 3) || gs.GetDimNum() != 1 || as.GetDimNum() != 3) {
+  if (xs.GetDimNum() != 2 || (!perExpert && ws.GetDimNum() != 3) || gs.GetDimNum() != 1) {
     return false;
   }
   const bool fp4 = xDesc->GetDataType() == ge::DT_FLOAT4_E2M1;
@@ -234,39 +250,19 @@ bool GetInput(gert::TilingContext* context, Input& input) {
   const int64_t e = gs.GetDim(0);
   constexpr auto maxDim = std::numeric_limits<uint32_t>::max();
   if (m <= 0 || n <= 0 || k <= 0 || m > maxDim || n > maxDim || k > maxDim || e <= 0 || e > 1024 || n % 128 != 0 ||
-      k % 128 != 0 || (!fp4 && m / e < kMinFp8TokensPerExpert) ||
-      as.GetDim(0) != m || as.GetDim(1) != k / 64 || as.GetDim(2) != 2) {
+      k % 128 != 0 || (!fp4 && m / e < kMinFp8TokensPerExpert) || as != gert::Shape{m, k / 64, 2}) {
     return false;
-  }
-  const size_t count = perExpert ? static_cast<size_t>(e) : 1;
-  if (context->GetDynamicInputShape(3, count) || context->GetDynamicInputShape(4, count)) {
-    return false;
-  }
-  // Only batched tensors have a leading expert dimension in both ND and NZ.
-  const size_t prefix = perExpert ? 0 : 1;
-  const size_t nDim = prefix + (fp4 ? 0 : 1);
-  const size_t kDim = prefix + (fp4 ? 1 : 0);
-  const auto c0 = fp4 ? 64 : 32;
-  for (size_t i = 0; i < count; ++i) {
-    const auto* weight = context->GetDynamicInputShape(3, i);
-    const auto* scale = context->GetDynamicInputShape(4, i);
-    if (!weight || !scale) {
-      return false;
-    }
-    const auto& shape = weight->GetOriginShape();
-    const auto& nz = weight->GetStorageShape();
-    const auto& bs = scale->GetOriginShape();
-    if (shape.GetDimNum() != prefix + 2 || nz.GetDimNum() != prefix + 4 || bs.GetDimNum() != prefix + 3 ||
-        (!perExpert && (shape.GetDim(0) != e || nz.GetDim(0) != e || bs.GetDim(0) != e)) ||
-        shape.GetDim(nDim) != n || shape.GetDim(kDim) != k || bs.GetDim(nDim) != n || bs.GetDim(kDim) != k / 64 ||
-        bs.GetDim(prefix + 2) != 2 || nz.GetDim(prefix) != (fp4 ? k : n) / c0 ||
-        nz.GetDim(prefix + 1) != (fp4 ? n : k) / 16 || nz.GetDim(prefix + 2) != 16 || nz.GetDim(prefix + 3) != c0) {
-      return false;
-    }
   }
   input = {static_cast<uint64_t>(m), static_cast<uint64_t>(n), static_cast<uint64_t>(k), static_cast<uint64_t>(e),
            fp4, perExpert};
-  return true;
+  // Compare logical weights, paired scales and physical NZ dimensions in that order.
+  if (fp4) {
+    return CheckWeights(context, 1, {e, n, k}, {e, n, k / 64, 2}, {e, k / 64, n / 16, 16, 64});
+  }
+  if (perExpert) {
+    return CheckWeights(context, e, {k, n}, {k / 64, n, 2}, {n / 32, k / 16, 16, 32});
+  }
+  return CheckWeights(context, 1, {e, k, n}, {e, k / 64, n, 2}, {e, n / 32, k / 16, 16, 32});
 }
 
 bool GetAttrs(const gert::TilingContext* context, const Input& input, GmmSwigluOaiMxQuantTilingData& data) {

@@ -1193,7 +1193,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         fallback_cases = (
             ("lora", False, DynamicMXQuantScaleAlg.CEIL, True),
-            ("eplb", True, DynamicMXQuantScaleAlg.CEIL, True),
+            ("eplb_with_batched_weights", True, DynamicMXQuantScaleAlg.CEIL, True),
             ("non_ceil", False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
             ("nd_weight", False, DynamicMXQuantScaleAlg.CEIL, False),
         )
@@ -1226,6 +1226,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         cases = (
             ("unprepared_layer", False, 2 * 513, 7.0),
             ("below_threshold", True, 2 * 513 - 1, 7.0),
+            ("eplb_below_threshold", True, 2 * 513 - 1, 7.0),
             ("zero_limit", True, 2 * 513, 0.0),
         )
         for name, ready, num_tokens, swiglu_limit in cases:
@@ -1235,6 +1236,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     num_experts=2,
                     swiglu_limit=swiglu_limit,
                 )
+                self.scheme.use_expert_weight_list = name == "eplb_below_threshold"
+                if self.scheme.use_expert_weight_list:
+                    # EPLB releases the batch. The group list still describes both local experts.
+                    mlp_compute_input.layer.w13_weight = nn.Parameter(torch.empty(0), requires_grad=False)
                 self.scheme._swiglu_oai_weight_ready = ready
                 gmm1_out = torch.empty((num_tokens, 128), dtype=torch.bfloat16)
                 fallback_out = torch.empty((num_tokens, 64), dtype=torch.float8_e4m3fn)

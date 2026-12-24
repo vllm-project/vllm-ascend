@@ -600,15 +600,23 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         vllm_config = get_current_vllm_config()
         use_mega_moe = use_cann_megamoe(vllm_config)
-        if not use_mega_moe and not self.use_expert_weight_list:
+        if use_mega_moe or self.use_expert_weight_list:
+            self._process_expert_weights(layer, use_mega_moe)
+            torch.npu.empty_cache()
+        else:
             self._process_batched_weights(layer)
-            _, k, n = layer.w13_weight.shape
-            self._swiglu_oai_weight_ready = is_internal_npu_format(
-                layer.w13_weight
-            ) and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
-            layer._already_called_process_weights_after_loading = True
-            return
 
+        self._swiglu_oai_weight_ready = False
+        if not use_mega_moe:
+            weights = self._get_weights(layer, "w13_weight")
+            k, n = weights[0].shape[-2:]
+            is_nz = all(is_internal_npu_format(w) for w in weights)
+            self._swiglu_oai_weight_ready = is_nz and can_use_gmm_swiglu_oai_mx_quant(
+                vllm_config, n=n, k=k, mxfp8_expert_list=self.use_expert_weight_list
+            )
+        layer._already_called_process_weights_after_loading = True
+
+    def _process_expert_weights(self, layer: torch.nn.Module, use_mega_moe: bool) -> None:
         for weight_name in ("w13_weight", "w2_weight"):
             scale_name = f"{weight_name}_scale"
             weight = getattr(layer, weight_name)
@@ -631,15 +639,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         for tensor_name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             replace_parameter(layer, tensor_name, getattr(layer, tensor_name).new_empty(0))
-
-        self._swiglu_oai_weight_ready = False
-        if not use_mega_moe and getattr(layer, "activation", None) == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
-            k, n = layer.w13_weight_list[0].shape
-            self._swiglu_oai_weight_ready = can_use_gmm_swiglu_oai_mx_quant(
-                vllm_config, n=n, k=k, mxfp8_expert_list=True
-            ) and all(is_internal_npu_format(w) for w in layer.w13_weight_list)
-        layer._already_called_process_weights_after_loading = True
-        torch.npu.empty_cache()
 
     @staticmethod
     def _process_batched_weights(layer: torch.nn.Module) -> None:

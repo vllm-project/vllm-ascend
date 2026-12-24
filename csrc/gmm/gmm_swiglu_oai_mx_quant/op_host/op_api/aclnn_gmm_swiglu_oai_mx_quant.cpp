@@ -38,23 +38,15 @@ aclnnStatus aclnnGmmSwigluOaiMxQuantGetWorkspaceSize(const aclTensor* x, const a
   if (!x || !xScale || !groupList || !weight || !weightScale || !y || !yScale || !workspaceSize || !executor) {
     return ACLNN_ERR_PARAM_NULLPTR;
   }
-  if (weight->Size() == 0 || weightScale->Size() != weight->Size() || !(*weight)[0] ||
-      groupList->GetViewShape().GetDimNum() != 1) {
-    return ACLNN_ERR_PARAM_INVALID;
-  }
-  // Rank distinguishes one independent expert from a batch containing one expert.
-  const auto rank = (*weight)[0]->GetViewShape().GetDimNum();
-  const bool perExpert = rank == 2 && x->GetDataType() == DataType::DT_FLOAT8_E4M3FN;
-  const auto count = perExpert ? groupList->GetViewShape().GetDim(0) : 1;
-  if ((!perExpert && rank != 3) || count <= 0 || weight->Size() != static_cast<size_t>(count)) {
+  if (groupList->GetViewShape().GetDimNum() != 1 || weight->Size() == 0 || weight->Size() != weightScale->Size() ||
+      (weight->Size() != 1 && weight->Size() != static_cast<size_t>(groupList->GetViewShape().GetDim(0)))) {
     return ACLNN_ERR_PARAM_INVALID;
   }
   // The launcher uses origin dimensions and NZ storage dimensions separately.
   for (size_t i = 0; i < weight->Size(); ++i) {
     const auto* w = (*weight)[i];
     const auto* scale = (*weightScale)[i];
-    if (!w || !scale || w->GetDataType() != x->GetDataType() || scale->GetDataType() != DataType::DT_FLOAT8_E8M0 ||
-        w->GetViewShape().GetDimNum() != rank || scale->GetViewShape().GetDimNum() != rank + 1) {
+    if (!w || !scale || w->GetDataType() != x->GetDataType() || scale->GetDataType() != DataType::DT_FLOAT8_E8M0) {
       return ACLNN_ERR_PARAM_INVALID;
     }
     w->SetOriginalShape(w->GetViewShape());

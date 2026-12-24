@@ -65,9 +65,7 @@ def test_gmm_swiglu_oai_mx_quant(fp4, expert_list, group_list_type, n, padding, 
         ws[2, 0, :, 1] = 128
     if expert_list:
         # Reverse independently allocated experts, keeping the empty slot in the middle.
-        weights = [expert.clone() for expert in w.unbind()]
-        for weight in weights:
-            mxfp8_nz().cast_(weight)
+        weights = [mxfp8_nz().cast_(expert.clone()) for expert in w.unbind()]
         scales = [scale.clone().view(torch.float8_e8m0fnu) for scale in ws.unbind()]
         weights.reverse()
         scales.reverse()
@@ -134,6 +132,8 @@ def test_gmm_swiglu_oai_mx_quant(fp4, expert_list, group_list_type, n, padding, 
 
             with pytest.raises(RuntimeError, match="weight_scale"):
                 op(x, weights, scales[:-1], xs, groups, group_list_type=group_list_type)
+            with pytest.raises(RuntimeError, match="weight_scale"):
+                op(x, weights, [*scales[:-1], scales[-1][:, :-1]], xs, groups, group_list_type=group_list_type)
             with pytest.raises(RuntimeError, match="NZ"):
                 op(x, [*weights[:-1], w[-1].clone()], scales, xs, groups, group_list_type=group_list_type)
 

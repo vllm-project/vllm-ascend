@@ -11,11 +11,14 @@ ge::graphStatus InferShape(gert::InferShapeContext* context) {
   auto* scale = context->GetOutputShape(1);
   const auto* xDesc = context->GetInputDesc(0);
   if (x == nullptr || weight == nullptr || output == nullptr || scale == nullptr || xDesc == nullptr ||
-      x->GetDimNum() != 2 ||
-      (weight->GetDimNum() != 3 && !(weight->GetDimNum() == 2 && xDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN))) {
+      x->GetDimNum() != 2) {
     return ge::GRAPH_FAILED;
   }
 
+  const bool perExpert = weight->GetDimNum() == 2 && xDesc->GetDataType() == ge::DT_FLOAT8_E4M3FN;
+  if (!perExpert && weight->GetDimNum() != 3) {
+    return ge::GRAPH_FAILED;
+  }
   const auto m = x->GetDim(0);
   const auto n = weight->GetDim(xDesc->GetDataType() == ge::DT_FLOAT4_E2M1 ? 1 : weight->GetDimNum() - 1);
   const auto outputN = n < 0 ? n : n / 2;
