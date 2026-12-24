@@ -456,8 +456,8 @@ def nano_model_config():
     ("device_type", "max_model_len", "nano_topk", "expected"),
     [
         (AscendDeviceType.A5, 2049, 2048, nullcontext()),
-        (AscendDeviceType.A6, 2048, 2048, nullcontext()),
-        (AscendDeviceType.A6, 2049, 2048, pytest.raises(ValueError, match="only on Ascend 950")),
+        (AscendDeviceType.A3, 2048, 2048, nullcontext()),
+        (AscendDeviceType.A3, 2049, 2048, pytest.raises(ValueError, match="only on Ascend 950")),
         (AscendDeviceType.A5, 2049, None, pytest.raises(ValueError, match="requires nano_topk")),
     ],
 )
