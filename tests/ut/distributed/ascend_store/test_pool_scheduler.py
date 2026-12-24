@@ -53,7 +53,10 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+    AscendStoreConnector,
+    create_kv_pool_scheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map, get_backend_class
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
@@ -1162,11 +1165,15 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                     self.assertEqual(probe.call_count, case_state["attempt"] + 1)
                     return None, min(case_state["local"], bound), 0
 
-                manager = SimpleNamespace(get_computed_blocks=local_lookup)
-                scheduler.bind_kv_cache_manager(manager)
+                core = Scheduler.__new__(Scheduler)
+                core.connector = AscendStoreConnector.__new__(AscendStoreConnector)
+                core.connector.connector_scheduler = scheduler
+                manager = SimpleNamespace(get_computed_blocks=local_lookup, block_pool=None)
+                core.kv_cache_manager = manager
+                core.connector.bind_kv_cache_manager(manager)
                 # Binding the same manager a second time must be a no-op.
                 wrapped = manager.get_computed_blocks
-                scheduler.bind_kv_cache_manager(manager)
+                core.connector.bind_kv_cache_manager(manager)
                 self.assertIs(manager.get_computed_blocks, wrapped)
 
                 for attempt, (local, expected, delta) in enumerate(
@@ -1174,10 +1181,11 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 ):
                     case_state["attempt"] = attempt
                     case_state["local"] = local
-                    _, hit, _ = manager.get_computed_blocks(req)
+                    _, hit, _, diverged = core._get_local_prefix_cache_hit(req)
+                    self.assertFalse(diverged)
                     self.assertEqual(hit, expected)
                     probe.assert_called_with(req, 13824, 0)
-                    self.assertEqual(scheduler.get_num_new_matched_tokens(req, hit), (delta, False))
+                    self.assertEqual(core.connector.get_num_new_matched_tokens(req, hit), (delta, False))
                     self.assertEqual(probe.call_count, attempt + 1)
                     if expected:
                         self.assertTrue(scheduler.load_specs["r1"].can_load)
@@ -1186,43 +1194,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                         self.assertNotIn("r1", scheduler.load_specs)
 
                 req.skip_reading_external_kv = True
-                self.assertEqual(manager.get_computed_blocks(req)[1], 0)
-                self.assertEqual(scheduler.get_num_new_matched_tokens(req, 0), (0, False))
+                self.assertEqual(core._get_local_prefix_cache_hit(req)[1], 0)
+                self.assertEqual(core.connector.get_num_new_matched_tokens(req, 0), (0, False))
                 self.assertEqual(probe.call_count, 3)
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_offload_hybrid_connector_lookup_does_not_probe_twice_on_fallback(self, mock_client_cls):
-        config = self._make_config(
-            extra_config={"backend": "memcache", "layerwise_num_shared_buffers": 1},
-            block_size=1152,
-            num_layers=4,
-        )
-        scheduler = self._make_offload_scheduler(config)
-        scheduler.use_hybrid = True
-        probe = scheduler._get_layerwise_hit_tokens = MagicMock(return_value=13824)
-        req = SimpleNamespace(
-            request_id="r1",
-            num_tokens=14912,
-            prompt_token_ids=range(14912),
-            get_max_cache_hit_length=lambda bound: 14911 if bound is None else min(14911, bound),
-            skip_reading_external_kv=False,
-        )
-
-        class FakeManager:
-            def get_computed_blocks(self, request, max_cache_hit_length=None):
-                return None, min(14848, max_cache_hit_length), 0
-
-            def get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
-                return *self.get_computed_blocks(request, max_cache_hit_length), False
-
-        manager = FakeManager()
-        scheduler.bind_kv_cache_manager(manager)
-        _, hit, _, diverged = manager.get_computed_blocks_for_connector(req)
-        self.assertEqual(hit, 13824)
-        self.assertFalse(diverged)
-        self.assertEqual(probe.call_count, 1)
-        self.assertEqual(scheduler.get_num_new_matched_tokens(req, hit), (0, False))
-        self.assertEqual(probe.call_count, 1)
 
     def _make_running_chunk_output(self, new_block_ids, num_computed_tokens=16):
         sched_output = MagicMock()

@@ -74,7 +74,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         self._prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
-        self._in_local_lookup = False
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -125,25 +124,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self._orig_get_computed_blocks = kv_cache_manager.get_computed_blocks
         kv_cache_manager.get_computed_blocks = self._get_bounded_computed_blocks  # type: ignore[method-assign]
 
-        if self.use_hybrid and hasattr(kv_cache_manager, "get_computed_blocks_for_connector"):
-            self._orig_get_computed_blocks_for_connector = kv_cache_manager.get_computed_blocks_for_connector
-            kv_cache_manager.get_computed_blocks_for_connector = (  # type: ignore[method-assign]
-                self._get_bounded_computed_blocks_for_connector
-            )
-
     def _get_bounded_computed_blocks(self, request: Request, max_cache_hit_length: int | None = None):
-        if self._in_local_lookup:
-            return self._orig_get_computed_blocks(request, max_cache_hit_length)
         bound = self._prefetch_external_hit_bound(request, max_cache_hit_length)
         return self._orig_get_computed_blocks(request, bound)
-
-    def _get_bounded_computed_blocks_for_connector(self, request: Request, max_cache_hit_length: int | None = None):
-        bound = self._prefetch_external_hit_bound(request, max_cache_hit_length)
-        self._in_local_lookup = True
-        try:
-            return self._orig_get_computed_blocks_for_connector(request, bound)
-        finally:
-            self._in_local_lookup = False
 
     def _prefetch_external_hit_bound(self, request: Request, max_cache_hit_length: int | None) -> int:
         self._prefetched_external_hit = None
@@ -448,14 +431,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
         For each participating group, align the request's block hashes to the
         group's physical block size, skip the blocks below ``skip_tokens``
-        (the local prefix), probe backend readability and count leading hit
+        (the local prefix), probe key existence and count leading hit
         blocks. Returns one ``(hit_tokens, hit_blocks, probed_blocks)`` tuple
         per participating group; groups with nothing to probe are omitted.
 
         Deliberately no cross-request hit cache: in a tiered (DRAM+SSD) pool a
         cached hit can outlive an eviction and over-report external hits,
         while a cached miss can hide a freshly saved block. Every lookup
-        re-probes backend readability instead.
+        rechecks key existence instead.
         """
         num_hash_blocks = token_len // self.hash_block_size
         block_hashes_to_check = request.block_hashes[:num_hash_blocks]
@@ -573,7 +556,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         return keys
 
     def _query_layerwise_block_hits(self, keys_by_block: list[list[str]]) -> list[bool]:
-        """Probe backend readability and fold physical keys into block hits."""
+        """Check key existence and fold physical keys into block hits."""
         all_keys = [key for block_keys in keys_by_block for key in block_keys]
         if not all_keys:
             return []
