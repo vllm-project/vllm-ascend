@@ -44,6 +44,7 @@ class FakeGitHub:
         self.issue_comments = {}
         self.pull_comments = {}
         self.statuses = []
+        self.status_payloads = []
         self.deleted_reviews = []
         self.submitted_reviews = []
         self.fail_inline_paths = {}
@@ -152,6 +153,7 @@ class FakeGitHub:
             return None
         if endpoint.startswith(f"{repo}/statuses/") and method == "POST":
             self.statuses.append((endpoint.rsplit("/", 1)[1], payload["state"]))
+            self.status_payloads.append(payload)
             return payload
         if endpoint.startswith("repos/vllm-project/vllm/commits/"):
             return {"sha": UPSTREAM_SHA}
@@ -603,12 +605,12 @@ def test_large_summary_retains_blockers_and_full_state(env_gh):
     assert ai.load_state("repos/org/repo", 42, BOT_ID)[1] == state
 
 
-def test_review_passed_and_disposition_label(env_gh):
+def test_open_must_fix_count_and_disposition_label():
     state = ai.empty_state()
     state["findings"] = [{"severity": "SHOULD-FIX", "status": "open"}, {"severity": "MUST-FIX", "status": "waived"}]
-    assert ai.review_passed(state)
+    assert ai.open_must_fix_count(state) == 0
     state["findings"].append({"severity": "MUST-FIX", "status": "open"})
-    assert not ai.review_passed(state)
+    assert ai.open_must_fix_count(state) == 1
 
     assert ai.disposition_label("open", "MUST-FIX", "resolved", "MUST-FIX") == "Resolved"
     assert ai.disposition_label("resolved", "NIT", "open", "SHOULD-FIX") == "Reopened · SHOULD-FIX"
@@ -763,11 +765,17 @@ def test_batch_waiver_validates_all_rows_before_writing(env_gh, github_output):
     assert not github_output.read_text() and not fake.statuses
 
 
-def test_unchanged_pr_preserves_history_and_quota_without_inference(tmp_path, monkeypatch, env_gh):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_unchanged_pr_preserves_history_and_quota_without_inference(
+    tmp_path, monkeypatch, env_gh, github_output, blocked
+):
     fake, ws = env_gh
-    fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
-    sid, _ = seed_summary(fake, head=HEAD_SHA)
-    _, before, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
+    if blocked:
+        seed_open_findings(fake)
+    else:
+        fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
+        seed_summary(fake, head=HEAD_SHA)
+    sid, before, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
     request = ai.authorize("repos/org/repo", fake.command_event("/ai-review"))
     comparison = dict(strategy="unchanged", pr_head_changed=False, upstream_changed=False, pr_text_changed=False)
     monkeypatch.setattr(ai, "collect_context", lambda *a: {"comparison": comparison, "review": {"title": "PR"}})
@@ -775,6 +783,13 @@ def test_unchanged_pr_preserves_history_and_quota_without_inference(tmp_path, mo
     ai.review("repos/org/repo", request, {}, ws, tmp_path)
 
     assert ai.load_state("repos/org/repo", 42, BOT_ID)[:2] == (sid, before)
+    assert fake.status_payloads[-1] == {
+        "state": "failure" if blocked else "success",
+        "context": "ai-review",
+        "description": "Changes needed · 2 open MUST-FIX" if blocked else "Review passed",
+        "target_url": ai.actions_run_url(),
+    }
+    assert github_output.read_text().strip() == ("open_must_fix_count=2" if blocked else "")
     assert "Quota unchanged" in fake.issue_comments[request["comment_id"]]["body"]
     assert "Reviewing" not in fake.issue_comments[sid]["body"]
     metrics = json.loads((tmp_path / "metrics.json").read_text())
@@ -1364,7 +1379,7 @@ def test_stage_dispatch_empty_direct_and_coordinated(tmp_path, monkeypatch, env_
     (out / "data/pr").mkdir(parents=True)
     (out / "data/pr/raw.diff").write_text("")
     manifest = {
-        "repository": {"head_root": str(ws)},
+        "repository": {"head_root": str(ws), "head_worktree": str(ws / "vllm-ascend")},
         "review": {"pr_number": 42, "round": 1, "title": "Fix calculation"},
         "knowledge_base": {"path": str(ws / ".github/agent-review"), "rule_index": []},
         "code": {"pr": {"raw_diff": "pr/raw.diff", "changed_files": []}},
@@ -1379,7 +1394,12 @@ def test_stage_dispatch_empty_direct_and_coordinated(tmp_path, monkeypatch, env_
     def fake_run_agent(stage, prompt, effort, max_reviewers=0, **kwargs):
         calls.append((stage.name, effort, max_reviewers))
         stage.mkdir(parents=True, exist_ok=True)
-        if stage.name == "lead":
+        if stage.name == "reporter":
+            assert kwargs["cwd"] == ws
+            assert stage in kwargs["add_dirs"]
+            assert str(ws / "vllm-ascend") in kwargs["system_suffix"]
+            ai.dump_json(stage / "result.json", {"summary": "Reviewed", "findings": [], "updates": [], "responses": []})
+        elif stage.name == "lead":
             dispatch = json.loads((stage / "lead.json").read_text())["reviewers"]
             for name, grp in dispatch.items():
                 if max_reviewers:
@@ -1426,6 +1446,9 @@ def test_stage_dispatch_empty_direct_and_coordinated(tmp_path, monkeypatch, env_
     assert {"vllm-ascend/vllm_ascend", "vllm/vllm"} <= set(project["include"])
     serena = yaml.safe_load((ws / ".serena/project.yml").read_text())
     assert serena["ls_workspace_folders"] == ["."]
+
+    result = ai.run_reporter(manifest, plan, notes, interactions, out)
+    assert result["summary"] == "Reviewed"
 
     monkeypatch.setenv("AI_REVIEW_MAX_REVIEWERS", "9")
     with pytest.raises(ValueError, match="between 1 and 5"):
@@ -1665,6 +1688,7 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
     ai.review("repos/org/repo", request, {}, ws, tmp_path / "run1")
     assert ai.AI_REVIEW_PASSED_LABEL in fake.label_names
     assert fake.statuses == [(HEAD_SHA, "pending"), (HEAD_SHA, "success")]
+    assert fake.status_payloads[0]["description"] == "Review in progress"
     cmd_body = fake.issue_comments[request["comment_id"]]["body"]
     assert "**AI Review · Round 1 completed" in cmd_body
     assert "[!WARNING]" not in cmd_body
@@ -1730,6 +1754,7 @@ def test_review_discards_when_pr_changed_before_publish(tmp_path, monkeypatch, e
     ai.review("repos/org/repo", request, {}, ws, out)
 
     assert fake.statuses == [(HEAD_SHA, "pending"), (HEAD_SHA, "error")]
+    assert fake.status_payloads[-1]["description"] == "Review discarded · PR changed during review"
     assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names
     assert "Round discarded" in fake.issue_comments[request["comment_id"]]["body"]
     assert "discarded" in fake.issue_comments[sid]["body"]
@@ -1776,6 +1801,7 @@ def test_review_failure_sets_error_status_and_banner(
     with pytest.raises(exception, match=message):
         ai.review("repos/org/repo", request, {}, ws, out)
     assert fake.statuses == [(HEAD_SHA, status) for status in statuses]
+    assert fake.status_payloads[-1]["description"] == "Review execution failed"
     if phase != "state":
         assert "Review failed" in fake.issue_comments[sid]["body"]
     assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names

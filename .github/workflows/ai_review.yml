@@ -12,14 +12,14 @@ jobs:
     if: >-
       github.event_name == 'repository_dispatch' ||
       contains(github.event.pull_request.labels.*.name, 'ai-review-passed')
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     permissions:
       contents: read
       issues: write # Update command receipts, summaries and labels.
       pull-requests: write # Reply to waived findings and clean up review comments.
       statuses: write # Check the new head on push and update the gate after a waiver.
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       request: ${{ steps.authorize.outputs.request }}
       thread_ids: ${{ steps.authorize.outputs.thread_ids }}
@@ -41,7 +41,7 @@ jobs:
   review:
     needs: authorize
     if: needs.authorize.outputs.request != ''
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     permissions:
       contents: read
       issues: write # Update command receipts, summaries and labels.
@@ -100,6 +100,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Check for open MUST-FIX findings
+        if: steps.review.outputs.open_must_fix_count > 0
+        env:
+          COUNT: ${{ steps.review.outputs.open_must_fix_count }}
+        run: |
+          echo "::error::Open MUST-FIX findings: $COUNT. See the AI Review summary on the PR."
+          exit 1
+
   resolve-threads:
     needs: [authorize, review]
     # Waivers produce thread IDs in authorize and skip the review job.
@@ -107,7 +115,7 @@ jobs:
       !cancelled() &&
       (needs.authorize.outputs.thread_ids != '' || needs.review.outputs.thread_ids != '')
     continue-on-error: true # Thread cleanup must not fail a published review.
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 5
     permissions:
       contents: write # Resolve threads outside the agent job.

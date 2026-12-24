@@ -23,7 +23,7 @@ Post a comment on the PR specifying which test paths to run:
 /ci e2e [test-path-1] [test-path-2] ...
 ```
 
-- The PR must carry one of the `ready-precise`, `ready-a5`, or `main2main` labels
+- The PR must carry one of the `ready-precise` or `main2main` labels
   before `/ci e2e` can run; otherwise the bot rejects the request without
   allocating NPU runners.
 - Each path must be a valid pytest path under `tests/e2e/pull_request/<subdir>/`;
@@ -51,9 +51,10 @@ gate on the latest commit.
 
 ### Who can trigger
 
-The PR author, or any user with Triage permission or above (`triage`, `write`,
-`maintain`, or `admin`) on the repository, can post the `/ci e2e` command. Anyone
-else gets a bot error reply and must ask someone authorized to post it.
+The PR author, or any user with triage permission or above (`triage`, `write`,
+`maintain`, or `admin`, plus custom repository roles that grant push) on the
+repository, can post the `/ci e2e` command. Anyone else gets a bot error reply
+and must ask someone authorized to post it.
 
 ## Test path layout
 

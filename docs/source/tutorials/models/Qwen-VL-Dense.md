@@ -254,6 +254,7 @@ Run docker container to start the vLLM server on single-NPU. The commands below 
 Key Parameter Descriptions:
 
 - Add the `--max-model-len` option to avoid the ValueError that occurs when the Qwen3-VL-8B-Instruct model's max-seq-len (256k) exceeds the maximum number of tokens that can be stored in KV cache. This will differ with different NPU series based on the on-chip memory size. Please modify the value according to a suitable value for your NPU series.
+- The vLLM recipe for this vision-language model does not configure a tool-call parser, so the launch commands above do not set `--enable-auto-tool-choice` or `--tool-call-parser`. If your client sends `tools` with `tool_choice: "auto"`, add `--enable-auto-tool-choice` and a compatible `--tool-call-parser` to the serving command; otherwise vLLM rejects the request with HTTP 400.
 
 If your service starts successfully, you can see the info shown below:
 
@@ -410,6 +411,6 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

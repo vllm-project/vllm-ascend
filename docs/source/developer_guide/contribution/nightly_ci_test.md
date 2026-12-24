@@ -341,9 +341,11 @@ The workflow will:
 **My `/ci nightly` comment was blocked during the maintenance window.**
 
 - If the repository variable `NIGHTLY_COMMAND_BLOCK_WINDOW` is set and the current
-  Beijing time is inside the configured range, `/ci nightly` and `/ci weekly` are
-  intentionally blocked to protect the third-party scheduling tests. The bot replies
-  with the active window; retry after it ends. See
+  Beijing time is inside the configured range, `/ci nightly`, `/ci weekly` and
+  `/ci presmoke` are intentionally blocked to protect the third-party scheduling
+  tests. The bot replies with the active window; retry after it ends. Users with
+  write access or above can still run `/ci nightly` and `/ci presmoke` inside the
+  window; `/ci weekly` stays blocked for everyone. See
   [For maintainers: scheduling and operations](#for-maintainers-scheduling-and-operations).
 
 **Only some tests ran, not the ones I expected.**
@@ -389,8 +391,10 @@ switch followed by an `HH:MM-HH:MM` range in Beijing time (UTC+8):
 Switch aliases are `true/1/yes/on` and `false/0/no/off` (case-insensitive); a space
 or comma may separate the switch from the range. Cross-midnight ranges are
 supported. While the gate is enabled and the current Beijing time falls inside the
-range, `/ci nightly` and `/ci weekly` comments do not dispatch tests; the bot replies with
-the active window instead.
+range, `/ci nightly`, `/ci weekly` and `/ci presmoke` comments do not dispatch tests;
+the bot replies with the active window instead. Users with write access or above
+bypass the gate for `/ci nightly` and `/ci presmoke` (incident handling); `/ci weekly`
+is blocked for everyone.
 
 ### Scheduled runs and the PR-run drain
 

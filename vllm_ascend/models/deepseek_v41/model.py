@@ -22,7 +22,6 @@ import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_engram_dp_size,
@@ -83,6 +82,8 @@ from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_meth
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
+    dsa_v41_forward,
+    dsa_v41_write_kv,
     scatter_cache_sk,
 )
 from vllm_ascend.attention.utils import is_pcp_enabled
@@ -1113,14 +1114,13 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         else:
             output = torch.empty_like(hidden_states)
         if packed_qkv is None:
-            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
+            dsa_v41_forward(hidden_states, output, self.v41_layer_name)
         else:
-            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name, *packed_qkv)
+            dsa_v41_forward(hidden_states, output, self.v41_layer_name, *packed_qkv)
         return output
 
     def write_kv(self, hidden_states):
-        output = torch.empty(0, dtype=hidden_states.dtype, device=hidden_states.device)
-        torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
+        dsa_v41_write_kv(hidden_states, self.v41_layer_name)
 
 
 class MHCMixes(NamedTuple):
@@ -1435,7 +1435,6 @@ class DeepseekV41DecoderLayer(nn.Module):
         return hidden_states, ffn_mixes.pre
 
 
-@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "intermediate_tensors": 0, "inputs_embeds": 0})
 class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     """V4.1 backbone with delayed HC collapse and shared attention state."""
 
@@ -1729,15 +1728,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
             self.decoder_replay_start = self.end_layer
             self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
-            self.decoder_replay_layer_name: str | None = None
-            if self.decoder_replay_layers is not None:
-                self.decoder_replay_layer_name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
-                static_forward_context = vllm_config.compilation_config.static_forward_context
-                if self.decoder_replay_layer_name in static_forward_context:
-                    raise ValueError(f"Duplicate decoder replay layer name: {self.decoder_replay_layer_name}")
-                # Custom ops resolve the mutable per-forward replay state through
-                # ForwardContext, following the same pattern as Ascend DSA ops.
-                static_forward_context[self.decoder_replay_layer_name] = self.decoder_replay_layers
 
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
@@ -1745,6 +1735,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     def validate_weight_reload(self) -> None:
         if self._engram_edp_buffer is not None:
             raise RuntimeError("Cross-DP Engram does not support weight reload; restart the model to load new weights")
+
+        if self.has_engram:
+            for layer_id in self.local_engram_layer_ids:
+                table = self.layers[layer_id].engram.embed_tokens
+                validate = getattr(table, "_validate_weight_update_storage", None)
+                if validate is not None:
+                    validate()
 
     def process_weights_after_loading(self) -> None:
         """Publish row-sharded Engram tables into the DeepEP buffer."""
@@ -2557,19 +2554,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
-                assert self.decoder_replay_layer_name is not None
                 num_late_aux = sum(
                     self.decoder_replay_start <= layer_idx < self.end_layer
                     for layer_idx in self.aux_hidden_state_layers
                 )
-                replay_outputs = torch.ops.vllm.dsv41_decoder_replay_forward(
+                replay_outputs = self.decoder_replay_layers.forward(
                     hidden_states,
                     pre_mix,
                     positions,
                     input_ids,
-                    num_late_aux,
-                    self.decoder_replay_layer_name,
-                    image_token_mask,
+                    num_late_aux=num_late_aux,
+                    image_token_mask=image_token_mask,
                 )
                 hidden_states, pre_mix, *late_aux = replay_outputs
                 aux_hidden_states.extend(late_aux)

@@ -96,8 +96,8 @@ def test_triton_warmup_failure_prevents_capture():
     freeze_gc_heap.assert_not_called()
 
 
-@patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
-@patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+@patch("vllm.v1.worker.gpu_worker.ensure_ec_transfer_shutdown")
+@patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
 def test_shutdown_releases_host_offload_before_kv_transfer_teardown(mock_kv_shutdown, mock_ec_shutdown):
     from vllm_ascend.worker.worker import NPUWorker
 
@@ -106,8 +106,11 @@ def test_shutdown_releases_host_offload_before_kv_transfer_teardown(mock_kv_shut
     worker._static_kernel_runtime_initialized = False
     worker.profiler = None
     worker.weight_transfer_engine = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: events.append("elastic_ep"))
+    model = torch.nn.Module()
+    model.close_shared_engram = lambda: events.append("engram")
     worker.model_runner = SimpleNamespace(
-        model=SimpleNamespace(close_shared_engram=lambda: events.append("engram")),
+        model=model,
         release_host_offload=lambda: events.append("host_offload"),
         shutdown=lambda: events.append("runner_shutdown"),
     )
@@ -116,11 +119,12 @@ def test_shutdown_releases_host_offload_before_kv_transfer_teardown(mock_kv_shut
 
     worker.shutdown()
 
-    assert events == ["engram", "host_offload", "kv", "ec", "runner_shutdown"]
+    assert events == ["engram", "host_offload", "kv", "ec", "elastic_ep", "runner_shutdown"]
 
 
 def test_shutdown_continues_cleanup_after_host_offload_failure(monkeypatch):
-    from vllm_ascend.worker import worker as worker_module
+    from vllm.v1.worker import gpu_worker
+
     from vllm_ascend.worker.worker import NPUWorker
 
     events = []
@@ -128,51 +132,56 @@ def test_shutdown_continues_cleanup_after_host_offload_failure(monkeypatch):
     worker._static_kernel_runtime_initialized = False
     worker.profiler = None
     worker.weight_transfer_engine = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: events.append("elastic_ep"))
 
     def fail_release():
         events.append("host_offload")
         raise RuntimeError("unregister failed")
 
     worker.model_runner = SimpleNamespace(
-        model=SimpleNamespace(),
+        model=torch.nn.Module(),
         release_host_offload=fail_release,
         shutdown=lambda: events.append("runner_shutdown"),
     )
-    monkeypatch.setattr(worker_module, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
-    monkeypatch.setattr(worker_module, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
 
     with pytest.raises(RuntimeError, match="unregister failed"):
         worker.shutdown()
 
-    assert events == ["host_offload", "kv", "ec", "runner_shutdown"]
+    assert events == ["host_offload", "kv", "ec", "elastic_ep", "runner_shutdown"]
 
 
 def test_worker_early_release_and_runner_fallback_are_idempotent(monkeypatch):
+    from vllm.v1.worker import gpu_worker
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    from vllm_ascend.worker import worker as worker_module
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.worker import NPUWorker
 
     events = []
-    owner = SimpleNamespace(close_host_offload=lambda: events.append("release"))
+    owner = torch.nn.Module()
+    owner.close_host_offload = lambda: events.append("release")
+    model = torch.nn.Module()
+    model.add_module("owner", owner)
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.ascend_config = SimpleNamespace(
         ascend_compilation_config=SimpleNamespace(enable_static_kernel=False, enable_npugraph_ex=False)
     )
-    runner.model = SimpleNamespace(modules=lambda: [owner])
+    runner.model = model
     worker = NPUWorker.__new__(NPUWorker)
     worker._static_kernel_runtime_initialized = False
     worker.profiler = None
     worker.weight_transfer_engine = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: events.append("elastic_ep"))
     worker.model_runner = runner
-    monkeypatch.setattr(worker_module, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
-    monkeypatch.setattr(worker_module, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
     monkeypatch.setattr(GPUModelRunner, "shutdown", lambda self: events.append("parent"))
 
     worker.shutdown()
 
-    assert events == ["release", "kv", "ec", "parent"]
+    assert events == ["release", "kv", "ec", "elastic_ep", "parent"]
 
 
 class TestNPUWorkerV2(TestBase):
@@ -232,6 +241,7 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
+        worker.elastic_ep_executor = MagicMock()
         return worker
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
@@ -325,8 +335,8 @@ class TestNPUWorkerV2(TestBase):
         mock_has_ec_transfer.assert_called_once_with()
         mock_get_ec_transfer.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_ec_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
     def test_shutdown_releases_ec_connector(
         self,
         mock_kv_shutdown,
@@ -700,6 +710,7 @@ class TestNPUWorkerV2(TestBase):
 
             mock_warmup_kernels.assert_called_once()
             assert worker.model_runner.max_num_tokens == 8192
+            worker.model_runner.kv_connector.set_disabled.assert_called_once_with(False)
             assert mock_empty_cache.called
             assert seen_suppressed == [True]
             assert manager.observation_suppressed is False
@@ -787,6 +798,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
+        worker._staging_future = None
         worker._weight_update_active = False
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()

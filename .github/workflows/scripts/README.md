@@ -13,7 +13,6 @@ they are not wired into any CI lane.
 | `ci_gate.py` | Gate verdict: aggregates every check into the required `ci-gate` result and the failure comment reasons. Includes the revert-waiver re-verification, the `non_ut_src` label axis, and the live `nightly-failure` label read. |
 | `selection_mode.py` | Decides the select-tests mode: all / smoke / recommended / none. |
 | `select_tests.py` | Collects, skips, routes and partitions tests into runner groups (`test_groups`). |
-| `test_selector.py` | Coverage/AST precision testing: recommends which tests a PR needs. |
 | `coverage.py` | Validates the coverage config (`estimated_times` entries, CPU-UT exclusions). |
 | `merge_extra_recommended_tests.py` | Merges the OBS extra-recommendation list into the recommendation. |
 | `run_selected_tests.sh` | Runs one selected test group on a runner. |
@@ -31,7 +30,7 @@ they are not wired into any CI lane.
 | File | Purpose |
 | --- | --- |
 | `run_suite.py` | Executes a suite for the upstream lane; used by `_selected_tests_upstream.yaml` and `schedule_e2e_upstream_test.yaml`. |
-| `resolve_daily_tests.py` / `resolve_nightly_tests.py` | Resolve the daily/nightly suites from the configs; used by the schedule workflows. |
+| `resolve_daily_tests.py` / `resolve_nightly_tests.py` | Resolve the daily/nightly suites from the configs; used by the schedule workflows. `resolve_nightly_tests.py` validates base-config runner labels against the checkout's `.github/actionlint.yaml` and PR-derived labels against the trusted base-checkout allowlist (dispatch-box and CPU/build pools are rejected). |
 | `resolve_latest_release_branch.py` | Picks the release branch a coverage run targets; used by `schedule_test_coverage.yaml`. |
 | `collect_build_info.py` | Collects build metadata; used by `_collect_build_info.yaml`. |
 | `collect_download.py` | Collects download artifacts for nightly runs. |
@@ -68,6 +67,6 @@ they are not wired into any CI lane.
   used by `schedule_release_code_and_wheel.yml`.
 - Scripts that decide the gate verdict or the test selection
   (`ci_gate.py`, `selection_mode.py`, `select_tests.py`, `coverage.py`,
-  `test_selector.py`, `run_selected_tests.sh`, `resolve_vllm_refs.py`) are
+  `run_selected_tests.sh`, `resolve_vllm_refs.py`) are
   pinned by unit tests and listed in `pr_test.yaml`'s `ci_pipeline_logic`
   path filter: a PR touching them selects more of the suite.

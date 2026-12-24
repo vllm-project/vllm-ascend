@@ -91,16 +91,16 @@ Other CI helper jobs use the [lightweight tools image](../docs/source/developer_
 
 ## Selective Testing System
 
-When a PR changes source files, the precision-testing pipeline
-(`test_selector.py`) recommends tests from historical coverage data and the
-PR diff, then `select_tests.py` routes the recommended tests to runners and
-emits a GitHub Actions matrix.
+When a PR changes source files, the precision-test plugin
+(`lb-actions/precision-test`) recommends tests from historical coverage data
+and the PR diff, then `select_tests.py` routes the recommended tests to
+runners and emits a GitHub Actions matrix.
 
 ```text
 PR changed files
     │
     ▼
-test_selector.py (coverage + AST) ──► recommended pytest targets
+precision-test plugin ──► recommended pytest targets
                                          │
                               select_tests.py --test-list-file
                                          │
@@ -121,7 +121,7 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 
 | File | Role |
 |------|------|
-| `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
+| `lb-actions/precision-test` | Recommends tests from coverage data and the PR diff |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
 | `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
 | `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
@@ -149,7 +149,7 @@ a transient single-shard partition for that invocation.
 
 | Mode | Flag | Used by |
 |------|------|---------|
-| Recommended | `--test-list-file <file>` | PR precision testing (coverage/AST recommendation) |
+| Recommended | `--test-list-file <file>` | PR precision testing (plugin recommendation) |
 | Explicit | `--explicit-e2e-tests <path>...` | `/ci e2e` PR comment command |
 | Full suite | `--all-tests` | `main2main` PRs, scheduled full scans |
 | Curated | `--curated <name>` | Curated suites (e.g. A5) |
@@ -216,7 +216,7 @@ No configuration change is needed: the precision-testing recommendation and `--a
 
 2. Add one line for the file under `estimated_times:` in `estimated_times.yaml`. A rough estimate in seconds is enough. `coverage.py` fails the `select-tests` job when a PR E2E test file has no entry.
 
-3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` and append the file to `curated_tests.a5` in `test_config.yaml`.
+3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` in `test_config.yaml`.
 
 The directory decides the default runner. The routing metadata needs no other change.
 
@@ -226,12 +226,14 @@ Add a named list to `curated_tests` in `.github/workflows/configs/test_config.ya
 
 ```yaml
 curated_tests:
-  a5:
-    - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
+  kvpp:
+    - tests/e2e/pull_request/two_card/test_kvpp.py
 ```
 
-Then run it with `select_tests.py --curated a5` (optionally combined with
-`--runner-label-override`).
+Then run it with `select_tests.py --curated kvpp` (optionally combined with
+`--runner-label-override`). Note `curated_tests.a5` is kept for manual local
+runs only; no workflow references it since the A5 tests joined the regular
+selection.
 
 ## Running Selective Tests Locally
 
@@ -254,7 +256,7 @@ python3 .github/workflows/scripts/select_tests.py \
 python3 .github/workflows/scripts/select_tests.py --all-tests
 
 # Run a curated suite
-python3 .github/workflows/scripts/select_tests.py --curated a5
+python3 .github/workflows/scripts/select_tests.py --curated kvpp
 ```
 
 ## Testing Changes to the CI Workflow Scripts

@@ -1050,7 +1050,7 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     union_topk_counts_cpu: dict[int, torch.Tensor] | None = None
     union_topk_count_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
     pin_union_topk_counts: bool = False
-    fp8_gbsa_metadata_cache: dict[tuple[typing.Any, ...], torch.Tensor] | None = None
+    prefill_gbsa_metadata_cache: dict[tuple[typing.Any, ...], torch.Tensor] | None = None
 
     def get_union_topk_counts(self, topk: int, indices: torch.Tensor) -> torch.Tensor | None:
         """Prepare a batch's fallback counts only for indices-only CANN output."""
@@ -1667,9 +1667,8 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     )
                     del cache  # Release this chunk before allocating the next FP8 workspace.
             elif (
-                self.main_kv_cache_format == "fp8_fallback"
+                (self.main_kv_cache_format == "fp8_fallback" or self.kv_cache_dtype == "int8")
                 and _USE_ASCENDC_INDEX_SCORE_PREFILL
-                and _can_use_index_score_topk_fusion(self.topk_blocks)
                 and prefill_counts is not None
                 and prefill_topk.shape == (1, num_tokens - num_decode_tokens, self.topk_blocks)
                 and prefill_topk.dtype == torch.int32
@@ -1677,12 +1676,12 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 and union_counts_match_indices(prefill_counts, prefill_topk)
             ):
                 # Fused IndexScore returns sorted IDs and one causal count per query.
-                # Only the IDs vary by layer. Keep the native FP8 precision mode and
-                # scope the schedule to this batch, just like the shared Union inputs.
+                # Only the IDs vary by layer. Share the schedule within this batch
+                # and keep the original quantization scales for each C8 layer.
                 if p.cu_seqlens_q_int64 is None:
                     p.cu_seqlens_q_int64 = p.cu_seqlens_q.to(torch.int64)
-                if p.fp8_gbsa_metadata_cache is None:
-                    p.fp8_gbsa_metadata_cache = {}
+                if p.prefill_gbsa_metadata_cache is None:
+                    p.prefill_gbsa_metadata_cache = {}
                 _minimax_m3_sparse_attn_gbsa(
                     q[num_decode_tokens:],
                     prefill_cache,
@@ -1696,7 +1695,8 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     self.block_size,
                     max_query_len=p.max_query_len,
                     ordered_counts=prefill_counts,
-                    gbsa_metadata_cache=p.fp8_gbsa_metadata_cache,
+                    gbsa_metadata_cache=p.prefill_gbsa_metadata_cache,
+                    **int8_scales,
                 )
             else:
                 minimax_m3_sparse_attn(

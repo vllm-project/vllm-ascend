@@ -21,7 +21,6 @@ class TestPrRerunSelect(unittest.TestCase):
         statuses = [
             {"context": "ci-basic", "state": "success", "target_url": "https://github.com/o/r/actions/runs/100"},
             {"context": "ci-e2e", "state": "failure", "target_url": "https://github.com/o/r/actions/runs/200"},
-            {"context": "ci-e2e-a5", "state": "success", "target_url": "https://github.com/o/r/actions/runs/300"},
         ]
         # Run 100 also appears in head_sha runs; must be deduplicated by run_id.
         head_sha_runs = [
@@ -37,7 +36,7 @@ class TestPrRerunSelect(unittest.TestCase):
         ]
         result = prs.select_candidate_runs(head_sha_runs, statuses, runs_by_id.get)
         by_name = {item["name"]: item for item in result}
-        self.assertEqual(set(by_name), {"PR CI (ci-basic)", "PR CI (ci-e2e)", "PR CI (ci-e2e-a5)"})
+        self.assertEqual(set(by_name), {"PR CI (ci-basic)", "PR CI (ci-e2e)"})
         self.assertEqual(by_name["PR CI (ci-e2e)"]["id"], 200)
         self.assertEqual(by_name["PR CI (ci-e2e)"]["conclusion"], "failure")
 

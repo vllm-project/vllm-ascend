@@ -125,9 +125,9 @@ def test_embedding_close_after_graph_releases_host_owner():
 
 
 def test_worker_shutdown_releases_ple_host_table_before_kv_shutdown(monkeypatch):
+    from vllm.v1.worker import gpu_worker
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    from vllm_ascend.worker import worker as worker_module
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.worker import NPUWorker
 
@@ -155,13 +155,14 @@ def test_worker_shutdown_releases_ple_host_table_before_kv_shutdown(monkeypatch)
         assert table.tensor is None and table.ptrs is None and not table.pointer.value
         events.append("kv")
 
-    monkeypatch.setattr(worker_module, "ensure_kv_transfer_shutdown", check_kv_shutdown)
-    monkeypatch.setattr(worker_module, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", check_kv_shutdown)
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
     monkeypatch.setattr(GPUModelRunner, "shutdown", lambda self: events.append("parent"))
     worker = NPUWorker.__new__(NPUWorker)
     worker._static_kernel_runtime_initialized = False
     worker.profiler = None
     worker.weight_transfer_engine = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
     worker.model_runner = runner
     try:
         assert embedding._buffers["_host_table_ptrs"] is table.ptrs

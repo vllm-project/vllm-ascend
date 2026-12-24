@@ -10,15 +10,11 @@
 
 [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2) uses a Mixture-of-Experts (MoE) architecture and targets complex systems engineering and long-horizon agentic tasks. [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) shares its base model with GLM-5.2 but has different post-training. This page covers both models; commands and validation results are version-specific unless explicitly stated otherwise.
 
-This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, PP2 Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
+This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-GLM-5.3 is officially supported in vLLM Ascend v0.34.0.
-The [v0.30.0 release](../../user_guide/release_notes.md#v0300-20261029) also supports GLM-5.2 and GLM-5.3.
+`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
 
-The GLM-5.3 PD examples for 950DT and the A3 PD examples in Section 5.1
-target v0.34.0 and main. Other examples follow the `releases/v0.30.0`
-deployment configurations.
-Use a build containing the maintenance updates required by the selected scenario.
+The A2 examples for [200K PD](#glm53-pd-a2), [200K PD with MemCache](#glm53-pool-a2), and [1M PD](#glm52-53-5-2-a2) target vLLM Ascend v0.34.0 and `main`.
 
 ## 2 Supported Features
 
@@ -221,7 +217,6 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export VLLM_USE_V2_MODEL_RUNNER=1
 
@@ -245,7 +240,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       --reasoning-parser glm47 \
       --kv-cache-dtype fp8 \
       --attention_config.indexer_kv_dtype fp8 \
-      --additional-config '{"enable_flashcomm1": true, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
+      --additional-config '{"enable_flashcomm1": true, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "ascend_compilation_config": {"enable_npugraph_ex": false}}'
     ```
 
     **Key Parameter Descriptions — 950DT products**
@@ -309,7 +304,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       reduced-context W8A8C8 layout, with a maximum of 32768 total tokens.
     - `--max-num-seqs 12` and `--max-num-batched-tokens 8192` cap concurrent
       sequences and scheduled tokens per iteration; adjust them to KV capacity.
-    - `--quantization ascend` loads ModelSlim W8A8C8 weights. Both attention
+    - `--quantization ascend` loads msModelSlim W8A8C8 weights. Both attention
       and indexer KV caches use `int8` in this hardware tab.
     - `FULL_DECODE_ONLY` captures only Decode execution; `deepseek_mtp` uses
       three speculative tokens with an eager draft model.
@@ -373,7 +368,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -460,7 +454,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -991,8 +984,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1098,8 +1089,6 @@ layerwise setting and topology.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -1208,8 +1197,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1316,8 +1303,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1403,7 +1388,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -1505,7 +1489,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -1665,6 +1648,21 @@ layerwise setting and topology.
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007 \
             8000 8001 8002 8003 8004 8005 8006 8007
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    P2_IP="<P2_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --prefill "${P2_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
     ```
 
     Use `glm` in requests to the proxy and follow [Section 6](#6-functional-verification) for smoke tests.
@@ -1838,7 +1836,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="$LOCAL_IP"
@@ -1943,7 +1941,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="<PREFILL_NODE0_IP>"
@@ -2047,7 +2045,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -2132,7 +2130,7 @@ layerwise setting and topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -2262,6 +2260,19 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
     Use `glm5` as the request model when following
     [Section 6](#6-functional-verification) with this deployment.
 
@@ -2292,29 +2303,37 @@ layerwise setting and topology.
 
     ###### Eight-Node Deployment
 
-    This reference deploys GLM-5.3 W8A8C8 on eight A2 series (64GB × 8)
-    nodes. Use the A2 image and container command from Section 4. Both roles enable expert
-    parallelism to distribute the MoE expert weights across their DP × TP × PCP ranks.
+    This example uses eight A2 series (64GB × 8) servers. One Prefill
+    instance spans P0-P3. Each node runs one pipeline stage with PCP8.
+    The four stages split the 78 layers as `20,20,20,18`. Each Decode
+    node runs four TP2 engines. Both roles use expert parallelism.
 
     | Role | Nodes | Global DP | TP | PCP | PP | Placement | Devices per role |
     | --- | --- | --- | --- | --- | --- | --- | --- |
-    | Prefill | P0-P3 | 1 | 1 | 8 | 4 | Four nodes | 32 |
+    | Prefill | P0-P3 | 1 | 1 | 8 | 4 | One PP stage per node | 32 |
     | Decode | D0-D3 | 16 | 2 | 1 | 1 | Four DP ranks per node, starting at 0/4/8/12 | 32 |
 
-    P0 exposes the only Prefill API on port 8077; P1-P3 are headless.
-    Decode exposes ports 10010-10013 on each node. Prefill uses the `mp`
-    executor with `--nnodes 4`; Decode uses a launcher to start one TP2
-    engine per DP rank. Both roles pin the V2 model runner and use int8
-    attention and indexer KV caches. This deployment uses pipeline parallelism
-    (PP4); the [A2 pooling topology in Section 5.1.4](#glm53-pool-a2) is different.
+    P0 serves the only Prefill API on port 8077. P1-P3 are headless.
+    Each Decode node exposes ports 10010-10013. The proxy listens on port
+    8000. `MooncakeConnectorV2` transfers KV cache from Prefill to Decode.
+    The [pooled example](#glm53-pool-a2) uses the same layout with MemCache.
 
-    Prepare identical weights and software on all eight nodes, verify
-    [Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect),
-    and set the model path, node IP, and network interface in each script.
-    Install `fastokens` on every Prefill node for `VLLM_USE_FASTOKENS=1`.
-    Reserve Prefill master port 29501, Prefill DP RPC port 12980, Decode
-    DP RPC port 12990, the API and proxy ports, and Mooncake ports derived
-    from base ports 30000 on Prefill and 30100 on Decode.
+    Both roles allow up to 200,000 tokens per request, including output.
+    Prefill schedules up to 64 sequences and 8,192 tokens per iteration
+    with one MTP token. Each Decode engine schedules up to 48 sequences
+    and 320 tokens with five MTP tokens and `FULL_DECODE_ONLY` graphs.
+
+    Use the A2 image and container command from Section 4. Mount the same
+    GLM-5.2 or GLM-5.3 W8A8C8 checkpoint in every container. Verify
+    [Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect)
+    and install `fastokens` on P0-P3. On each node, run
+    `ip -4 route get <PEER_IP>` with another node's service IP. Use the
+    `src` address for `LOCAL_IP` and the `dev` interface for `NIC_NAME`.
+
+    Reserve port 29501 on P0 for the Prefill master, port 12321 on P0 and
+    12990 on D0 for DP RPC, and the API and proxy ports. Allow Mooncake
+    traffic on the ports derived from base ports 30000 (Prefill) and
+    30100 (Decode). Run one example at a time if you reuse these ports.
 
     <a id="glm53-pd-a2-launcher"></a>
 
@@ -2375,251 +2394,273 @@ layerwise setting and topology.
         sys.exit(main())
     ```
 
-    ###### Prefill Engine Script
-
-    Save this script as `start_p_engine.sh` on P0-P3. Set `P_MASTER_IP` to
-    P0's IP in every copy and `NIC_NAME` to the current node's interface.
-    The command-line arguments select the node rank, API port, local IP,
-    and visible devices.
-
     If the installed Mooncake worker rejects a missing local DP rank, see
     [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility)
     and check the active vLLM Ascend installation on every Prefill node
     before starting the group.
 
+    ###### Prefill Engine Script
+
+    Save this script as `start_p_engine.sh` on P0-P3. Set `P_MASTER_IP` to P0's
+    IP on all four nodes. Set `LOCAL_IP` and `NIC_NAME` for the current
+    node and `MODEL_PATH` to the checkpoint directory inside its container.
+    The [launch commands](#glm53-pd-a2-start) pass `--node-rank` and
+    the API or headless setting through `"$@"`. All four stages share
+    one DP rank. Use `--node-rank` to select the stage and omit
+    `--data-parallel-rank` on Prefill.
+
     ```shell
     #!/usr/bin/env bash
-    set -eo pipefail
-
-    NODE_RANK=${1:?need node_rank}
-    PORT=${2:-8077}
-    LOCAL_IP=${3:?need local_ip}
-    VISIBLE_DEVICES=${4:-0,1,2,3,4,5,6,7}
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    LOCAL_IP="<LOCAL_IP>"
+    NIC_NAME="<NETWORK_INTERFACE>"
     P_MASTER_IP="<PREFILL_NODE0_IP>"
-    NIC_NAME="<NETWORK_INTERFACE>"
-    MODEL_PATH="<YOUR_MODEL_PATH>"
-
-    case "$NODE_RANK" in
-      0) SERVER_ROLE_ARGS=(--api-server-count 1);;
-      1|2|3) SERVER_ROLE_ARGS=(--headless);;
-      *) echo "node_rank must be 0-3" >&2; exit 1;;
-    esac
-
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY ALL_PROXY all_proxy
-    source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
-
-    # Cross-node PP4 uses the NPU RoCE interfaces for device communication.
-    # Leave HCCL_IF_IP unset and pin the host-side sockets to the business NIC.
-    unset HCCL_IF_IP
-    export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export VLLM_HOST_IP="$LOCAL_IP"
-    export GLOO_SOCKET_IFNAME="$NIC_NAME"
-    export TP_SOCKET_IFNAME="$NIC_NAME"
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=3600
-    export HCCL_CONNECT_TIMEOUT=7200
-    export VLLM_RPC_TIMEOUT=360000
-    export VLLM_ENGINE_READY_TIMEOUT_S=1200
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=10
-    export HCCL_BUFFSIZE=1024
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export TASK_QUEUE_ENABLE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export CPU_AFFINITY_CONF=1
-    export ACL_OP_INIT_MODE=1
-    export ASCEND_RT_VISIBLE_DEVICES="$VISIBLE_DEVICES"
-    export VLLM_USE_FASTOKENS=1
-    export VLLM_PP_LAYER_PARTITION="20,20,20,18"
-
-    exec vllm serve "$MODEL_PATH" \
-      --host 0.0.0.0 \
-      --port "$PORT" \
-      --pipeline-parallel-size 4 \
-      --tensor-parallel-size 1 \
-      --prefill-context-parallel-size 8 \
-      --distributed-executor-backend mp \
-      --nnodes 4 \
-      --node-rank "$NODE_RANK" \
-      --master-addr "$P_MASTER_IP" \
-      --master-port 29501 \
-      --data-parallel-address "$P_MASTER_IP" \
-      --data-parallel-rpc-port 12980 \
-      --enable-expert-parallel \
-      --quantization ascend \
-      --enable-chunked-prefill \
-      --enable-prefix-caching \
-      --seed 1024 \
-      --served-model-name glm \
-      --max-model-len 200000 \
-      --max-num-batched-tokens 8192 \
-      --max-num-seqs 64 \
-      --gpu-memory-utilization 0.92 \
-      --trust-remote-code \
-      --async-scheduling \
-      --enforce-eager \
-      --safetensors-load-strategy prefetch \
-      --kv-cache-dtype int8 \
-      --attention_config.indexer_kv_dtype int8 \
-      --enable-auto-tool-choice \
-      --tool-call-parser glm47 \
-      --reasoning-parser glm47 \
-      --speculative-config '{"num_speculative_tokens":1,"method":"deepseek_mtp","enforce_eager":true}' \
-      --additional-config '{"ascend_compilation_config":{"fuse_muls_add":true}}' \
-      --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_role": "kv_producer",
-        "engine_id": "0",
-        "kv_port": "30000",
-        "kv_connector_extra_config": {
-          "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 1, "pcp_size": 8, "pp_layer_partition": "20,20,20,18"},
-          "decode": {"dp_size": 16, "tp_size": 2}
-        }
-      }' \
-      "${SERVER_ROLE_ARGS[@]}"
-    ```
-
-    ###### Decode Engine Script
-
-    Save this script as `start_d_engine.sh` on D0-D3. Configure the current
-    node's `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` in each copy. The launcher
-    supplies `$1`-`$7`, including the device list for each TP2 engine.
-
-    ```shell
-    #!/usr/bin/env bash
-    set -eo pipefail
-
-    VISIBLE_DEVICES=${1:?need visible_devices}
-    PORT=${2:?need port}
-    DP_SIZE=${3:?need dp_size}
-    DP_RANK=${4:?need dp_rank}
-    DP_ADDRESS=${5:?need dp_address}
-    DP_RPC_PORT=${6:?need dp_rpc_port}
-    TP_SIZE=${7:?need tp_size}
-    LOCAL_IP="<CURRENT_DECODE_NODE_IP>"
-    NIC_NAME="<NETWORK_INTERFACE>"
-    MODEL_PATH="<YOUR_MODEL_PATH>"
-
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY ALL_PROXY all_proxy
-    source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=3600
-    export HCCL_CONNECT_TIMEOUT=7200
-    export VLLM_RPC_TIMEOUT=360000
-    export VLLM_ENGINE_READY_TIMEOUT_S=1200
-    export OMP_PROC_BIND=false
-    export OMP_NUM_THREADS=10
-    export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_BUFFSIZE=2048
+    export HCCL_CONNECT_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=7200
+
+    export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export CPU_AFFINITY_CONF=1
     export ACL_OP_INIT_MODE=1
-    export ASCEND_RT_VISIBLE_DEVICES="$VISIBLE_DEVICES"
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_RPC_TIMEOUT=360000
+    export VLLM_ENGINE_READY_TIMEOUT_S=1200
+    export VLLM_USE_FASTOKENS=1
+    export VLLM_PP_LAYER_PARTITION="20,20,20,18"
 
     exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
-      --port "$PORT" \
-      --data-parallel-size "$DP_SIZE" \
-      --data-parallel-rank "$DP_RANK" \
-      --data-parallel-address "$DP_ADDRESS" \
-      --data-parallel-rpc-port "$DP_RPC_PORT" \
-      --tensor-parallel-size "$TP_SIZE" \
+      --port 8077 \
+      --distributed-executor-backend mp \
+      --nnodes 4 \
+      --master-addr "$P_MASTER_IP" \
+      --master-port 29501 \
+      --data-parallel-size 1 \
+      --data-parallel-address "$P_MASTER_IP" \
+      --data-parallel-rpc-port 12321 \
+      --pipeline-parallel-size 4 \
+      --tensor-parallel-size 1 \
+      --prefill-context-parallel-size 8 \
       --enable-expert-parallel \
-      --enable-chunked-prefill \
-      --enable-prefix-caching \
       --seed 1024 \
       --served-model-name glm \
-      --max-model-len 200000 \
-      --max-num-batched-tokens 256 \
-      --max-num-seqs 32 \
-      --gpu-memory-utilization 0.92 \
-      --trust-remote-code \
-      --async-scheduling \
-      --quantization ascend \
       --safetensors-load-strategy prefetch \
+      --trust-remote-code \
+      --quantization ascend \
       --kv-cache-dtype int8 \
       --attention_config.indexer_kv_dtype int8 \
-      --enable-auto-tool-choice \
+      --max-model-len 200000 \
+      --max-num-seqs 64 \
+      --max-num-batched-tokens 8192 \
+      --gpu-memory-utilization 0.92 \
+      --enable-chunked-prefill \
+      --enable-prefix-caching \
+      --async-scheduling \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
-      --additional-config '{"recompute_scheduler_enable":true,"enable_sparse_sfa_c8":true,"enable_sparse_li_c8":true,"enable_shared_expert_dp":true}' \
-      --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
-      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --enable-auto-tool-choice \
+      --enforce-eager \
+      --enable-eplb \
+      --eplb-config '{
+        "num_redundant_experts": 32,
+        "window_size": 200,
+        "step_interval": 200,
+        "use_async": true,
+        "policy": "stair"
+      }' \
+      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --additional-config '{
+        "enable_fused_mc2": 2,
+        "eplb_config": {"load_collection_phase": "prefill"}
+      }' \
+      --kv-transfer-config '{
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer",
+        "engine_id": "0",
+        "kv_port": 30000,
+        "kv_connector_extra_config": {
+          "prefill": {
+            "dp_size": 1,
+            "pp_size": 4,
+            "tp_size": 1,
+            "pcp_size": 8,
+            "pp_layer_partition": "20,20,20,18"
+          },
+          "decode": {"dp_size": 16, "tp_size": 2}
+        }
+      }' \
+      "$@"
+    ```
+
+    Prefill runs in eager mode with asynchronous EPLB. The `stair` policy
+    uses 32 redundant experts and collects load during Prefill. To profile
+    Prefill, optionally add the following argument to `vllm serve` after
+    choosing a writable directory on each Prefill node.
+
+    ```shell
+    --profiler-config '{"profiler": "torch", "torch_profiler_dir": "<WRITABLE_PROFILER_DIR>", "torch_profiler_with_stack": false}'
+    ```
+
+    ###### Decode Engine Script
+
+    Save this script as `start_d_engine.sh` on D0-D3. Fill in `MODEL_PATH`,
+    `LOCAL_IP` and `NIC_NAME` on each node. The [Decode launcher](#glm53-pd-a2-launcher)
+    starts one API server per DP rank and supplies `$1` through `$7`.
+
+    ```shell
+    #!/usr/bin/env bash
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    LOCAL_IP="<LOCAL_IP>"
+    NIC_NAME="<NETWORK_INTERFACE>"
+
+    # launch_online_dp.py passes devices, HTTP port, global DP size, DP rank,
+    # D0 IP, DP RPC port and TP size as $1 through $7.
+
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_BUFFSIZE=2048
+    export HCCL_CONNECT_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=7200
+
+    export ASCEND_RT_VISIBLE_DEVICES="$1"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export TASK_QUEUE_ENABLE=1
+    export CPU_AFFINITY_CONF=1
+    export ACL_OP_INIT_MODE=1
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_RPC_TIMEOUT=360000
+    export VLLM_ENGINE_READY_TIMEOUT_S=1200
+
+    exec vllm serve "$MODEL_PATH" \
+      --host 0.0.0.0 \
+      --port "$2" \
+      --data-parallel-size "$3" \
+      --data-parallel-rank "$4" \
+      --data-parallel-address "$5" \
+      --data-parallel-rpc-port "$6" \
+      --tensor-parallel-size "$7" \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name glm \
+      --safetensors-load-strategy prefetch \
+      --trust-remote-code \
+      --quantization ascend \
+      --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
+      --max-model-len 200000 \
+      --max-num-seqs 48 \
+      --max-num-batched-tokens 320 \
+      --gpu-memory-utilization 0.92 \
+      --enable-chunked-prefill \
+      --enable-prefix-caching \
+      --async-scheduling \
+      --tool-call-parser glm47 \
+      --reasoning-parser glm47 \
+      --enable-auto-tool-choice \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --additional-config '{
+        "enable_fused_mc2": 2,
+        "enable_shared_expert_dp": true,
+        "enable_mlapo": true,
+        "scheduler_config": {"recompute_scheduler_enable": true}
+      }' \
       --kv-transfer-config '{
         "kv_connector": "MooncakeConnectorV2",
         "kv_role": "kv_consumer",
-        "engine_id": "1",
-        "kv_port": "30100",
+        "kv_port": 30100,
         "kv_connector_extra_config": {
-          "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 1, "pcp_size": 8, "pp_layer_partition": "20,20,20,18"},
+          "prefill": {
+            "dp_size": 1,
+            "pp_size": 4,
+            "tp_size": 1,
+            "pcp_size": 8,
+            "pp_layer_partition": "20,20,20,18"
+          },
           "decode": {"dp_size": 16, "tp_size": 2}
         }
       }'
     ```
 
-    Both sides declare the same topology and use `MooncakeConnectorV2` for
-    this non-uniform DP × TP layout.
+    <a id="glm53-pd-a2-start"></a>
 
     ###### Start the Engines
 
-    Run the Decode commands on their respective nodes in separate terminals.
-    Start all four nodes before waiting for the DP group to become ready.
+    Run each Decode command on the indicated node. Start all four nodes
+    before waiting for the DP group to become ready.
 
     ```shell
-    # D0: DP ranks 0-3
-    python launch_online_dp.py --script ./start_d_engine.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 0 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+    # D0 runs DP ranks 0-3
+    python3 launch_online_dp.py --script ./start_d_engine.sh \
+      --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 0 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
-    # D1: DP ranks 4-7
-    python launch_online_dp.py --script ./start_d_engine.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 4 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+    # D1 runs DP ranks 4-7
+    python3 launch_online_dp.py --script ./start_d_engine.sh \
+      --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 4 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
-    # D2: DP ranks 8-11
-    python launch_online_dp.py --script ./start_d_engine.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 8 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+    # D2 runs DP ranks 8-11
+    python3 launch_online_dp.py --script ./start_d_engine.sh \
+      --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 8 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
-    # D3: DP ranks 12-15
-    python launch_online_dp.py --script ./start_d_engine.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 12 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+    # D3 runs DP ranks 12-15
+    python3 launch_online_dp.py --script ./start_d_engine.sh \
+      --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 12 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
     ```
 
-    Start Prefill on P0, then P2, P1, and P3. Run each command on its target
-    node, keeping the master process running while the other nodes join.
+    Start P0 first. Leave it running and start P1-P3 on their respective
+    nodes. The Prefill instance needs all four stages to become ready.
 
     ```shell
-    # P0: API server and TP rank-group leader
-    bash start_p_engine.sh 0 8077 "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
-
-    # P2: second TP rank-group leader
-    bash start_p_engine.sh 2 8077 "<PREFILL_NODE2_IP>" 0,1,2,3,4,5,6,7
-
-    # P1: headless partner of P0
-    bash start_p_engine.sh 1 8077 "<PREFILL_NODE1_IP>" 0,1,2,3,4,5,6,7
-
-    # P3: headless partner of P2
-    bash start_p_engine.sh 3 8077 "<PREFILL_NODE3_IP>" 0,1,2,3,4,5,6,7
+    # P0
+    bash start_p_engine.sh --node-rank 0 --api-server-count 1
+    # P1
+    bash start_p_engine.sh --node-rank 1 --headless
+    # P2
+    bash start_p_engine.sh --node-rank 2 --headless
+    # P3
+    bash start_p_engine.sh --node-rank 3 --headless
     ```
 
     ###### Start the Proxy
 
-    Wait for P0:8077 and all sixteen Decode APIs on ports 10010-10013 to
-    answer `GET /v1/models`. Confirm in the logs that P1-P3 have joined.
-    Headless nodes do not expose HTTP APIs. When HTTP proxy variables are
-    set, use `curl --noproxy '*'` for business-IP checks to avoid proxy
-    interception and HTTP 403 responses. For example, check P0 as follows,
-    then check each Decode endpoint in the same way:
+    Check that P1-P3 have joined in the logs. Wait for P0:8077 and all
+    sixteen Decode APIs on ports 10010-10013 to answer `GET /v1/models`.
+    Check each API directly, bypassing any HTTP proxy. For example, run
+    the following checks for P0 and D0.
 
     ```shell
     curl --noproxy '*' "http://<PREFILL_NODE0_IP>:8077/v1/models"
+    curl --noproxy '*' "http://<DECODE_NODE0_IP>:10010/v1/models"
     ```
 
-    Start the load-balancing proxy on P0 or a host that can reach all
-    endpoints. Clear inherited proxy settings before starting it:
+    Start the proxy on P0 or another host that can reach all the APIs.
 
     ```shell
     P0_IP="<PREFILL_NODE0_IP>"
@@ -2641,8 +2682,24 @@ layerwise setting and topology.
         10010 10011 10012 10013 10010 10011 10012 10013
     ```
 
-    Check the proxy and send requests with model name `glm`, explicitly
-    bypassing any client-side HTTP proxy:
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<PREFILL_NODE0_IP>"
+    D0_IP="<DECODE_NODE0_IP>"
+    D1_IP="<DECODE_NODE1_IP>"
+    D2_IP="<DECODE_NODE2_IP>"
+    D3_IP="<DECODE_NODE3_IP>"
+
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:10010,10011,10012,10013;${D1_IP}:10010,10011,10012,10013;${D2_IP}:10010,10011,10012,10013;${D3_IP}:10010,10011,10012,10013"
+    ```
+
+    Send requests to the proxy on port 8000 using the model name `glm`.
 
     ```shell
     PROXY_IP="<PROXY_IP>"
@@ -2657,35 +2714,25 @@ layerwise setting and topology.
       }'
     ```
 
-    Both roles use a 200,000-token maximum length and memory utilization 0.92.
-    Prefill uses one MTP token and Decode uses three. Prefill uses eager mode,
-    an 8,192-token batch budget and 64 sequences. Decode uses a 256-token
-    batch budget, 32 sequences, `FULL_DECODE_ONLY` graphs, sparse C8 options,
-    and recomputation scheduling.
-
     <a id="glm53-a2-rc1-compatibility"></a>
 
     ###### Local DP Rank Compatibility and Troubleshooting
 
-    If Prefill fails during Mooncake KV cache registration with
-    `ValueError: Mooncake worker requires a local DP rank`, first verify that
-    the conditional single-local-rank fix below is present in the installed
-    worker. This topology uses DP1 with PP4 across P0-P3; it has no separate
-    global DP ranks, and a PP headless worker may still receive
+    All four Prefill stages share one DP rank. If Mooncake reports
+    `ValueError: Mooncake worker requires a local DP rank`, verify the
+    vLLM and vLLM Ascend versions on P0-P3 and check that every stage
+    uses DP1. A headless PP worker in an affected build can receive
     `data_parallel_rank_local=None`.
 
-    If the installed worker still contains the unconditional `None` check
-    shown below, apply the following change to
-    `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py`
-    in the vLLM Ascend installation used by **every Prefill node** before
-    launching the scripts. It infers local rank 0 only when
-    `data_parallel_size_local == 1`; multiple-local-rank configurations
-    still require an explicit local rank.
+    The workaround below applies only if you encounter this error with
+    `data_parallel_size_local == 1`. It infers local rank 0 in that case
+    and keeps the explicit rank check for multiple local DP ranks.
+    Use the same fix on all four Prefill nodes.
 
     ```diff
     --- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py
     +++ b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py
-    @@ -93,9 +93,14 @@
+    @@ -353,9 +353,14 @@
              self.pp_rank = get_pp_group().rank_in_group
              self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
     -        self.dp_rank = vllm_config.parallel_config.data_parallel_rank_local
@@ -2705,14 +2752,12 @@ layerwise setting and topology.
              self.pcp_size = pcp_group.world_size
     ```
 
-    The same check and conditional fix apply to the pooled Prefill PP
-    headless workers in the [A2 pooling topology in Section 5.1.4](#glm53-pool-a2).
-    Confirm that the active Python package contains the change on every
-    Prefill node, then start all members of the Prefill group before waiting
-    for it to become ready.
+    The [pooled](#glm53-pool-a2) and [1M](#glm52-53-5-2-a2) examples use
+    the same DP1/PP4 Prefill layout. Check the local DP rank there if
+    you encounter the same error.
 
-    The supplied A2 deployment validation record dated 2026-10-15 reports
-    the following results with the rc1 fix:
+    The following results come from an earlier A2 run with the rc1 fix on
+    2026-10-15. They predate the v0.34.0 scripts above.
 
     | Check | Recorded result |
     | --- | --- |
@@ -2783,7 +2828,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     following settings. Set `ubsio.disk.path` to the dedicated device inside
     the container. **`force_new_disk = true` reinitializes the device at
     startup and can erase existing data.** Reserve another 10 GB of host
-    memory per worker for UBS IO.
+    memory per worker for UBS I/O.
 
     ```ini
     ock.mmc.local_service.storage.enabled = true
@@ -2866,8 +2911,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -3004,8 +3047,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -3116,7 +3157,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -3256,7 +3296,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -3434,6 +3473,20 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    PROXY_IP="<REACHABLE_PROXY_IP>"
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host "$PROXY_IP" --port 8000 --dispatch-mode cdp \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
     **Key Parameter Descriptions — 950DT products**
 
     The following settings apply only to this 950DT products tab; use the
@@ -3551,7 +3604,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="$LOCAL_IP"
@@ -3679,7 +3732,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="<PREFILL_NODE0_IP>"
@@ -3807,7 +3860,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -3917,7 +3970,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -4104,28 +4157,36 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     ###### Eight-Node Deployment with MemCache KV Cache Pool
 
-    This A2 pooling reference uses four Prefill nodes and four Decode nodes,
-    with eight devices per node. One Prefill instance spans four nodes with
-    TP8 × PP4 and has DP size 1 with one API server. Decode uses one DP16 × TP2
-    group across four nodes.
+    This example uses eight A2 series (64GB × 8) servers. One Prefill
+    instance spans P0-P3 with one PP stage per node. PCP8 uses all eight
+    devices on each stage. Decode runs four TP2 engines on each of D0-D3.
 
-    | Role | Nodes | Parallelism | Placement | Devices per role |
-    | --- | --- | --- | --- | --- |
-    | Prefill | P0-P3 (1 instance) | TP8 × PP4 | One instance on P0-P3 | 32 |
-    | Decode | D0-D3 | DP16 × TP2 | Four local DP ranks per node, starting at 0/4/8/12 | 32 |
+    | Role | Nodes | Global DP | TP | PCP | PP | Placement | Devices per role |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | Prefill | P0-P3 | 1 | 1 | 8 | 4 | One PP stage per node | 32 |
+    | Decode | D0-D3 | 16 | 2 | 1 | 1 | Four DP ranks per node, starting at 0/4/8/12 | 32 |
 
-    P0 exposes the API on port 8077; P1-P3 are headless PP partners.
-    Decode exposes ports 10010-10013 on each node, and the proxy listens on
-    8000. This pooled PP4 layout uses a wider Prefill partition than the
-    non-pooled A2 PD deployment and adds MemCache KV pooling.
-    Use the A2 image from Section 4 and the
-    [A2 Decode launcher](#glm53-pd-a2-launcher).
+    P0 exposes the Prefill API on port 8077. P1-P3 are headless. Decode
+    exposes ports 10010-10013 on each node, and the proxy listens on port
+    8000. Both roles use `MultiConnector` with `MooncakeConnectorV2` for
+    PD transfer and `AscendStoreConnector` for the MemCache pool.
 
-    The pooled Prefill and Decode engines both use `--max-model-len 200000`,
-    with MTP token counts 1 and 5, respectively.
-    The end-to-end limit is **200,000 tokens**, including input and output.
-    Both roles declare the actual Prefill DP1/PP4/TP8 partition `20,20,20,18` and
-    Decode DP16/TP2 topology.
+    Both roles allow up to 200,000 tokens per request, including output.
+    The four Prefill stages use the layer partition `20,20,20,18`. Prefill
+    uses one MTP token and Decode uses five. Save the
+    [A2 Decode launcher](#glm53-pd-a2-launcher) on D0-D3.
+
+    Use the A2 image and container command from Section 4. Mount the same
+    GLM-5.2 or GLM-5.3 W8A8C8 checkpoint in every container. Verify
+    [Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect)
+    and install `fastokens` on P0-P3. On each node, run
+    `ip -4 route get <PEER_IP>` with another node's service IP. Use the
+    `src` address for `LOCAL_IP` and the `dev` interface for `NIC_NAME`.
+
+    Reserve port 29501 on P0 for the Prefill master, port 12321 on P0 and
+    12990 on D0 for DP RPC, and the API and proxy ports. Allow Mooncake
+    traffic on the ports derived from base ports 30000 (Prefill) and
+    30100 (Decode). Run one example at a time if you reuse these ports.
 
     <a id="glm53-pool-a2-prepare"></a>
 
@@ -4133,8 +4194,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     Complete [MemCache backend setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
     on every node, including the hardware/CANN prerequisites and installation
-    of `memfabric-hybrid` and `memcache-hybrid`. Install `fastokens` on all
-    four Prefill nodes. All eight nodes must reach the same MetaService.
+    of `memfabric-hybrid` and `memcache-hybrid`. All eight nodes must reach the same MetaService.
 
     On every Prefill and Decode **host**, configure hugepages before
     starting MemCache services:
@@ -4176,128 +4236,133 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     ock.mmc.local_service.dram.size = 40GB
     ```
 
-    `world_size=256` is the maximum number of LocalServices supported, with
-    headroom; it is not the number of NPUs in this deployment. `dram.size`
-    is allocated per LocalService: eight LocalServices contribute `320GB`
-    per fully populated A2 node. MetaService ports 5000/6000, metrics port
-    8009, Prefill master port 7060 on the Prefill instance leader, Decode DP RPC
-    port 12990, API/proxy ports, and the Mooncake ports derived from base
-    ports 30000/30200 must be reachable as appropriate.
+    The `world_size` value of 256 sets the maximum number of LocalServices.
+    At `40GB` per LocalService, eight LocalServices reserve `320GB` per node.
+    Allow access to MetaService ports 5000 and 6000 and metrics port 8009.
 
-    On **each** Prefill and Decode node, export the following settings using
-    that node's installed paths and interface:
+    Check the installed paths inside each serving container before filling
+    in the two role scripts.
 
     ```shell
-    export MODEL_PATH="<YOUR_MODEL_PATH>"
-    export NIC_NAME="<NETWORK_INTERFACE>"
-    export PYTHON_LIB_DIR="<PYTHON_LIB_DIR>"
-    export MEMCACHE_ROOT="<MEMCACHE_ROOT>"
-    export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
+    python3 -m pip show memcache-hybrid
+    python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'
     ```
 
-    The scripts use `MMC_LOCAL_CONFIG_PATH` to locate the same local
-    configuration. On the MetaService host, set `MEMCACHE_ROOT` to its
-    installation directory and place `mmc-meta.conf` under its `config`
-    directory, or set `MMC_META_CONFIG_PATH` to the actual file path.
+    - Set `MEMCACHE_ROOT` to the `memcache_hybrid` directory under the
+      reported `Location`. Check that it contains `lib/`.
+    - Set `PYTHON_LIB_DIR` to the library directory printed by `sysconfig`.
+    - Set `MMC_LOCAL_CONFIG_PATH` to the absolute path of `mmc-local.conf`
+      as seen by each container. Use the same settings on all eight nodes.
+    - On the MetaService host, set `MEMCACHE_ROOT` to the installed package
+      directory. If `mmc-meta.conf` is outside its `config` directory, export
+      `MMC_META_CONFIG_PATH` with the absolute file path before startup.
 
     ###### Prefill Engine Script (Pooled)
 
-    Save this script as `start_p_pool.sh` on P0-P3. The arguments select the
-    PP node rank, API port, local IP, instance leader IP, and visible devices.
-    All four PP stages of one instance use the same master address and partition.
-    The Prefill instance uses its own master address.
+    Save this script as `start_p_pool.sh` on P0-P3. Set `P_MASTER_IP` to P0's
+    IP on all four nodes. Set `LOCAL_IP` and `NIC_NAME` for the current
+    node and `MODEL_PATH` to the checkpoint directory inside its container.
+    The [launch commands](#glm53-pool-a2-start) pass `--node-rank` and
+    the API or headless setting through `"$@"`. All four stages share
+    one DP rank. Use `--node-rank` to select the stage and omit
+    `--data-parallel-rank` on Prefill.
 
     ```shell
     #!/usr/bin/env bash
-    set -eo pipefail
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    LOCAL_IP="<LOCAL_IP>"
+    NIC_NAME="<NETWORK_INTERFACE>"
+    P_MASTER_IP="<PREFILL_NODE0_IP>"
 
-    NODE_RANK=${1:?need node_rank}
-    PORT=${2:-8077}
-    LOCAL_IP=${3:?need local_ip}
-    INSTANCE_LEADER_IP=${4:?need instance_leader_ip}
-    VISIBLE_DEVICES=${5:-0,1,2,3,4,5,6,7}
-    : "${MODEL_PATH:?export MODEL_PATH}"
-    : "${NIC_NAME:?export NIC_NAME}"
-    : "${MEMCACHE_ROOT:?export MEMCACHE_ROOT}"
-    : "${PYTHON_LIB_DIR:?export PYTHON_LIB_DIR}"
-    : "${MMC_LOCAL_CONFIG_PATH:?export MMC_LOCAL_CONFIG_PATH}"
-
-    case "$NODE_RANK" in
-      0) SERVER_ROLE_ARGS=(--api-server-count 1);;
-      1|2|3) SERVER_ROLE_ARGS=(--headless);;
-      *) echo "node_rank must be 0-3" >&2; exit 1;;
-    esac
-
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY ALL_PROXY all_proxy
-    source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
-
-    export VLLM_SERVER_DEV_MODE=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=3600
-    export HCCL_CONNECT_TIMEOUT=1800
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
-    export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_BUFFSIZE=2048
+    export HCCL_CONNECT_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=7200
+
+    export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
+    export CPU_AFFINITY_CONF=0
+    export ACL_OP_INIT_MODE=1
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
     export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_RPC_TIMEOUT=360000
+    export VLLM_ENGINE_READY_TIMEOUT_S=1200
     export VLLM_USE_FASTOKENS=1
     export VLLM_PP_LAYER_PARTITION="20,20,20,18"
+
     export PYTHONHASHSEED=0
-    export ACL_OP_INIT_MODE=1
-    export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}"
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
-    export ASCEND_RT_VISIBLE_DEVICES="$VISIBLE_DEVICES"
+    export MEMCACHE_ROOT="<MEMCACHE_ROOT>"
+    export PYTHON_LIB_DIR="<PYTHON_LIB_DIR>"
+    export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
+    export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+    export PYTHONPATH="${PYTHON_LIB_DIR}:${PYTHONPATH:-}"
 
     exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
-      --port "$PORT" \
-      --tensor-parallel-size 8 \
-      --enable-expert-parallel \
-      --pipeline-parallel-size 4 \
+      --port 8077 \
       --distributed-executor-backend mp \
-      --master-addr "$INSTANCE_LEADER_IP" \
-      --master-port 7060 \
       --nnodes 4 \
-      --node-rank "$NODE_RANK" \
-      --enable-chunked-prefill \
-      --no-async-scheduling \
-      --enable-prefix-caching \
+      --master-addr "$P_MASTER_IP" \
+      --master-port 29501 \
+      --data-parallel-size 1 \
+      --data-parallel-address "$P_MASTER_IP" \
+      --data-parallel-rpc-port 12321 \
+      --pipeline-parallel-size 4 \
+      --tensor-parallel-size 1 \
+      --prefill-context-parallel-size 8 \
+      --enable-expert-parallel \
       --seed 1024 \
       --served-model-name glm \
-      --max-model-len 200000 \
-      --max-num-batched-tokens 8192 \
-      --max-num-seqs 64 \
-      --gpu-memory-utilization 0.92 \
+      --safetensors-load-strategy prefetch \
       --trust-remote-code \
       --quantization ascend \
-      --safetensors-load-strategy prefetch \
-      --enable-auto-tool-choice \
-      --tool-call-parser glm47 \
-      --reasoning-parser glm47 \
-      --enforce-eager \
       --kv-cache-dtype int8 \
       --attention_config.indexer_kv_dtype int8 \
-      --additional-config '{"enable_flashcomm1":true,"enable_shared_expert_dp":true}' \
-      --speculative-config '{"num_speculative_tokens":1,"method":"deepseek_mtp","enforce_eager":true}' \
+      --max-model-len 200000 \
+      --max-num-seqs 64 \
+      --max-num-batched-tokens 8192 \
+      --gpu-memory-utilization 0.92 \
+      --enable-chunked-prefill \
+      --enable-prefix-caching \
+      --async-scheduling \
+      --tool-call-parser glm47 \
+      --reasoning-parser glm47 \
+      --enable-auto-tool-choice \
+      --enforce-eager \
+      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --additional-config '{
+        "enable_fused_mc2": 2,
+        "enable_cpu_binding": false
+      }' \
       --kv-transfer-config '{
         "kv_connector": "MultiConnector",
         "kv_role": "kv_producer",
         "engine_id": "0",
-        "kv_port": "30000",
+        "kv_port": 30000,
         "kv_connector_extra_config": {
           "connectors": [
             {
               "kv_connector": "MooncakeConnectorV2",
               "kv_role": "kv_producer",
-              "kv_port": "30000",
+              "kv_port": 30000,
               "kv_connector_extra_config": {
-                "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 8, "pp_layer_partition": "20,20,20,18"},
+                "prefill": {
+                  "dp_size": 1,
+                  "pp_size": 4,
+                  "tp_size": 1,
+                  "pcp_size": 8,
+                  "pp_layer_partition": "20,20,20,18"
+                },
                 "decode": {"dp_size": 16, "tp_size": 2}
               }
             },
@@ -4313,111 +4378,108 @@ Select the tab that matches the deployment hardware and its Prefill topology.
           ]
         }
       }' \
-      "${SERVER_ROLE_ARGS[@]}"
+      "$@"
     ```
-
-    The Prefill script keeps `--no-async-scheduling` together with the V2
-    runner.
-
-    PP headless workers may fail with
-    `Mooncake worker requires a local DP rank`. The pooled Prefill instance
-    has DP size 1. Check whether the conditional fix in
-    [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility)
-    applies to the installed worker on all Prefill nodes before starting
-    it.
 
     ###### Decode Engine Script (Pooled)
 
-    Save this script as `start_d_engine_pool.sh` on D0-D3. Configure the
-    current node's `LOCAL_IP` in each copy and export the paths and NIC
-    settings from [Prepare MemCache](#glm53-pool-a2-prepare).
-    The A2 launcher supplies `$1`-`$7`.
+    Save this script as `start_d_engine_pool.sh` on D0-D3. Fill in `MODEL_PATH`,
+    `LOCAL_IP` and `NIC_NAME` on each node. The [Decode launcher](#glm53-pd-a2-launcher)
+    starts one API server per DP rank and supplies `$1` through `$7`.
 
     ```shell
     #!/usr/bin/env bash
-    set -eo pipefail
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    LOCAL_IP="<LOCAL_IP>"
+    NIC_NAME="<NETWORK_INTERFACE>"
 
-    VISIBLE_DEVICES=${1:?need visible_devices}
-    PORT=${2:?need port}
-    DP_SIZE=${3:?need dp_size}
-    DP_RANK=${4:?need dp_rank}
-    DP_ADDRESS=${5:?need dp_address}
-    DP_RPC_PORT=${6:?need dp_rpc_port}
-    TP_SIZE=${7:?need tp_size}
-    LOCAL_IP="<CURRENT_DECODE_NODE_IP>"
-    : "${MODEL_PATH:?export MODEL_PATH}"
-    : "${NIC_NAME:?export NIC_NAME}"
-    : "${MEMCACHE_ROOT:?export MEMCACHE_ROOT}"
-    : "${PYTHON_LIB_DIR:?export PYTHON_LIB_DIR}"
-    : "${MMC_LOCAL_CONFIG_PATH:?export MMC_LOCAL_CONFIG_PATH}"
+    # launch_online_dp.py passes devices, HTTP port, global DP size, DP rank,
+    # D0 IP, DP RPC port and TP size as $1 through $7.
 
-    unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY ALL_PROXY all_proxy
-    source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
-
-    export VLLM_SERVER_DEV_MODE=1
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=3600
-    export HCCL_CONNECT_TIMEOUT=1800
-    export ASCEND_TRANSFER_TIMEOUT=10000
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
-    export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_BUFFSIZE=2048
+    export HCCL_CONNECT_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=7200
+
+    export ASCEND_RT_VISIBLE_DEVICES="$1"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export ASCEND_RT_VISIBLE_DEVICES="$VISIBLE_DEVICES"
-    export PYTHONHASHSEED=0
+    export CPU_AFFINITY_CONF=0
     export ACL_OP_INIT_MODE=1
-    export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}"
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_RPC_TIMEOUT=360000
+    export VLLM_ENGINE_READY_TIMEOUT_S=1200
+
+    export PYTHONHASHSEED=0
+    export MEMCACHE_ROOT="<MEMCACHE_ROOT>"
+    export PYTHON_LIB_DIR="<PYTHON_LIB_DIR>"
+    export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
+    export LD_LIBRARY_PATH="${MEMCACHE_ROOT}/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+    export PYTHONPATH="${PYTHON_LIB_DIR}:${PYTHONPATH:-}"
 
     exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
-      --port "$PORT" \
-      --data-parallel-size "$DP_SIZE" \
-      --data-parallel-rank "$DP_RANK" \
-      --data-parallel-address "$DP_ADDRESS" \
-      --data-parallel-rpc-port "$DP_RPC_PORT" \
-      --tensor-parallel-size "$TP_SIZE" \
+      --port "$2" \
+      --data-parallel-size "$3" \
+      --data-parallel-rank "$4" \
+      --data-parallel-address "$5" \
+      --data-parallel-rpc-port "$6" \
+      --tensor-parallel-size "$7" \
       --enable-expert-parallel \
-      --enable-chunked-prefill \
-      --enable-prefix-caching \
       --seed 1024 \
       --served-model-name glm \
-      --max-model-len 200000 \
-      --max-num-batched-tokens 256 \
-      --max-num-seqs 64 \
-      --gpu-memory-utilization 0.92 \
-      --async-scheduling \
+      --safetensors-load-strategy prefetch \
       --trust-remote-code \
       --quantization ascend \
-      --safetensors-load-strategy prefetch \
-      --enable-auto-tool-choice \
-      --tool-call-parser glm47 \
-      --reasoning-parser glm47 \
       --kv-cache-dtype int8 \
       --attention_config.indexer_kv_dtype int8 \
-      --additional-config '{"recompute_scheduler_enable":true,"enable_shared_expert_dp":true}' \
-      --speculative-config '{"num_speculative_tokens":5,"method":"deepseek_mtp","enforce_eager":true}' \
-      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --max-model-len 200000 \
+      --max-num-seqs 48 \
+      --max-num-batched-tokens 320 \
+      --gpu-memory-utilization 0.92 \
+      --enable-chunked-prefill \
+      --enable-prefix-caching \
+      --async-scheduling \
+      --tool-call-parser glm47 \
+      --reasoning-parser glm47 \
+      --enable-auto-tool-choice \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --additional-config '{
+        "enable_fused_mc2": 2,
+        "enable_shared_expert_dp": true,
+        "enable_mlapo": true,
+        "scheduler_config": {"recompute_scheduler_enable": true},
+        "enable_cpu_binding": false
+      }' \
       --kv-transfer-config '{
         "kv_connector": "MultiConnector",
         "kv_role": "kv_consumer",
-        "engine_id": "1",
-        "kv_port": "30200",
+        "kv_port": 30100,
         "kv_connector_extra_config": {
           "connectors": [
             {
               "kv_connector": "MooncakeConnectorV2",
               "kv_role": "kv_consumer",
-              "kv_port": "30200",
+              "kv_port": 30100,
               "kv_connector_extra_config": {
-                "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 8, "pp_layer_partition": "20,20,20,18"},
+                "prefill": {
+                  "dp_size": 1,
+                  "pp_size": 4,
+                  "tp_size": 1,
+                  "pcp_size": 8,
+                  "pp_layer_partition": "20,20,20,18"
+                },
                 "decode": {"dp_size": 16, "tp_size": 2}
               }
             },
@@ -4435,48 +4497,55 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       }'
     ```
 
-    Both scripts use `MultiConnector` with `MooncakeConnectorV2` for KV
-    transfer and `AscendStoreConnector` for non-layerwise MemCache pooling.
-    `lookup_rpc_port="0"` identifies an IPC endpoint that also includes the
-    DP rank; it is not a TCP listener on port zero.
+    <a id="glm53-pool-a2-start"></a>
 
     ###### Start Services
 
-    1. Start the MetaService on `<MEMCACHE_META_IP>` before any vLLM process:
+    1. Start the MetaService on `<MEMCACHE_META_IP>` before any vLLM process.
 
         ```shell
+        export MEMCACHE_ROOT="<MEMCACHE_ROOT>"
         export MMC_META_CONFIG_PATH="${MMC_META_CONFIG_PATH:-${MEMCACHE_ROOT}/config/mmc-meta.conf}"
         python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
         ```
 
-    2. Export the settings from [Prepare MemCache](#glm53-pool-a2-prepare)
-       on **every** Prefill node. Start all four PP stages of the instance in
-       separate terminals before waiting for the instance to become ready:
+    2. Start P0, then P1-P3 on their respective nodes. Leave all four
+       processes running.
 
         ```shell
-        # P0-P3: one Prefill instance, with P0 as API leader
-        bash start_p_pool.sh 0 8077 "<PREFILL_NODE0_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
-        bash start_p_pool.sh 1 8077 "<PREFILL_NODE1_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
-        bash start_p_pool.sh 2 8077 "<PREFILL_NODE2_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
-        bash start_p_pool.sh 3 8077 "<PREFILL_NODE3_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
+        # P0
+        bash start_p_pool.sh --node-rank 0 --api-server-count 1
+        # P1
+        bash start_p_pool.sh --node-rank 1 --headless
+        # P2
+        bash start_p_pool.sh --node-rank 2 --headless
+        # P3
+        bash start_p_pool.sh --node-rank 3 --headless
         ```
 
-    3. Export the settings from [Prepare MemCache](#glm53-pool-a2-prepare)
-       on every Decode node and start all four nodes before waiting for the
-       DP group to become ready:
+    3. Start the Decode engines on D0-D3. Run each command on the indicated
+       node before waiting for the group to become ready.
 
         ```shell
-        # D0: DP ranks 0-3
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 0 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+        # D0 runs DP ranks 0-3
+        python3 launch_online_dp.py --script ./start_d_engine_pool.sh \
+          --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 0 \
+          --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
-        # D1: DP ranks 4-7
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 4 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+        # D1 runs DP ranks 4-7
+        python3 launch_online_dp.py --script ./start_d_engine_pool.sh \
+          --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 4 \
+          --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
-        # D2: DP ranks 8-11
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 8 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+        # D2 runs DP ranks 8-11
+        python3 launch_online_dp.py --script ./start_d_engine_pool.sh \
+          --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 8 \
+          --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
-        # D3: DP ranks 12-15
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 12 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+        # D3 runs DP ranks 12-15
+        python3 launch_online_dp.py --script ./start_d_engine_pool.sh \
+          --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 12 \
+          --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
         ```
 
     4. Check the logs on every Decode rank for successful MemCache
@@ -4511,6 +4580,29 @@ Select the tab that matches the deployment hardware and its Prefill topology.
           --decoder-ports 10010 10011 10012 10013 10010 10011 10012 10013 \
             10010 10011 10012 10013 10010 10011 10012 10013
         ```
+
+        Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+        ```shell
+        P0_IP="<PREFILL_NODE0_IP>"
+        D0_IP="<DECODE_NODE0_IP>"
+        D1_IP="<DECODE_NODE1_IP>"
+        D2_IP="<DECODE_NODE2_IP>"
+        D3_IP="<DECODE_NODE3_IP>"
+
+        unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+        python3 -m coord \
+            --host 0.0.0.0 --port 8000 \
+            --prefill "${P0_IP}:8077" \
+            --decode "${D0_IP}:10010,10011,10012,10013;${D1_IP}:10010,10011,10012,10013;${D2_IP}:10010,10011,10012,10013;${D3_IP}:10010,10011,10012,10013"
+        ```
+
+    Send requests to the proxy on port 8000 using the model name `glm`.
+    See [Functional Verification](#6-functional-verification).
+
+    If Mooncake reports a missing local DP rank on Prefill, see
+    [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility).
 
 ### 5.2 1M Context Configuration {: #52-1m-context-configuration }
 
@@ -4581,8 +4673,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -4705,8 +4795,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -4807,7 +4895,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -4930,7 +5017,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -5083,6 +5169,19 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8000
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:18320" \
+        --decode "${D0_IP}:8000;${D1_IP}:8000"
+    ```
+
     **Key Parameter Descriptions — 950DT products**
 
     - Prefill uses PP2/TP1/PCP8 across P0/P1, with partition `42,36`.
@@ -5148,7 +5247,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5164,7 +5262,6 @@ Select the tab that matches your deployment hardware.
               --data-parallel-size 1 \
               --host 0.0.0.0 \
               --port 8000 \
-              --data-parallel-rank 0 \
               --data-parallel-address "$P0_IP" \
               --data-parallel-rpc-port 16600 \
               --tensor-parallel-size 1 \
@@ -5274,7 +5371,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5290,7 +5386,6 @@ Select the tab that matches your deployment hardware.
               --data-parallel-size 1 \
               --host 0.0.0.0 \
               --port 8000 \
-              --data-parallel-rank 0 \
               --data-parallel-address "$P0_IP" \
               --data-parallel-rpc-port 16600 \
               --tensor-parallel-size 1 \
@@ -5388,7 +5483,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -5516,7 +5610,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -5748,7 +5841,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="$LOCAL_IP"
@@ -5848,7 +5941,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
             NODE_P0_IP="<PREFILL_NODE0_IP>"
@@ -5947,7 +6040,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -6035,7 +6128,7 @@ Select the tab that matches your deployment hardware.
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
             export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
-            export ASCEND_TRANSFER_TIMEOUT=10000
+            export ASCEND_TRANSFER_TIMEOUT=20000
             export MC_TRANSFER_TIMEOUT=120
 
 
@@ -6149,6 +6242,19 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8001 8000 8001
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:8000,8001;${D1_IP}:8000,8001"
+    ```
+
     Send requests to `<PROXY_IP>:8000` using the served model name `glm5`.
 
     **Key Parameter Descriptions**
@@ -6174,13 +6280,360 @@ Select the tab that matches your deployment hardware.
       on Decode. Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
       Prefill sets `HCCL_BUFFSIZE=512` and Decode sets `1024`.
       Both roles set `HCCL_EXEC_TIMEOUT=3600`, `HCCL_CONNECT_TIMEOUT=1800`
-      and `ASCEND_TRANSFER_TIMEOUT=10000`.
+      and `ASCEND_TRANSFER_TIMEOUT=20000`.
     - `MooncakeConnectorV2` uses `kv_producer` on Prefill and `kv_consumer`
       on Decode, with base KV ports 30000 and 30200, respectively.
       Both roles use `VLLM_KV_CACHE_LAYOUT=HND` and MTP method `mtp`.
       This example does not enable MemCache pooling.
     - TurboQuant cannot be combined with DCP or the int8 C8 cache and therefore
       does not apply to this 1M example. See [Performance Tuning](#9-performance-tuning).
+
+=== "A2 series"
+
+    #### A2 series {: #glm52-53-5-2-a2 }
+
+    ##### Eight-Node Deployment for 1M PD
+
+    This example runs one Prefill instance across four A2 series (64GB × 8)
+    servers and eight Decode engines across another four. It uses
+    `MooncakeConnectorV2` without pooling. The 1,048,576-token limit
+    includes both input and output. Check the available KV cache capacity
+    before increasing concurrency.
+
+    | Role | Nodes | Global DP | TP | PCP | PP | DCP | Placement |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | Prefill | P0-P3 | 1 | 1 | 8 | 4 | 8 | One PP stage per node |
+    | Decode | D0-D3 | 8 | 4 | 1 | 1 | 4 | Two DP ranks per node, starting at 0/2/4/6 |
+
+    Prefill splits the 78 layers as `20,20,20,18`. DCP spans the eight
+    PCP ranks on each Prefill stage and the four TP ranks in each Decode
+    engine. Both roles use a KV block size and interleave size of 128.
+    Both roles enable prefix caching. Prefill uses one MTP token and
+    Decode uses three.
+
+    P0 hosts the Prefill API on port 8077. P1-P3 are headless. Each Decode
+    node serves ports 10010 and 10011. The proxy listens on port 8000.
+    Save the [A2 Decode launcher](#glm53-pd-a2-launcher) on D0-D3.
+
+    Use the A2 image and container command from Section 4. Mount the same
+    GLM-5.2 or GLM-5.3 W8A8C8 checkpoint in every container. Verify
+    [Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect)
+    and install `fastokens` on P0-P3. On each node, run
+    `ip -4 route get <PEER_IP>` with another node's service IP. Use the
+    `src` address for `LOCAL_IP` and the `dev` interface for `NIC_NAME`.
+
+    Reserve port 29501 on P0 for the Prefill master, port 12321 on P0 and
+    12990 on D0 for DP RPC, and the API and proxy ports. Allow Mooncake
+    traffic on the ports derived from base ports 30000 (Prefill) and
+    30100 (Decode). Run one example at a time if you reuse these ports.
+
+    ##### Prefill Engine Script (1M)
+
+    Save this script as `start_p_1m.sh` on P0-P3. Set `P_MASTER_IP` to P0's
+    IP on all four nodes. Set `LOCAL_IP` and `NIC_NAME` for the current
+    node and `MODEL_PATH` to the checkpoint directory inside its container.
+    The [launch commands](#glm53-1m-a2-start) pass `--node-rank` and
+    the API or headless setting through `"$@"`. All four stages share
+    one DP rank. Use `--node-rank` to select the stage and omit
+    `--data-parallel-rank` on Prefill.
+
+    ```shell
+    #!/usr/bin/env bash
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    LOCAL_IP="<LOCAL_IP>"
+    NIC_NAME="<NETWORK_INTERFACE>"
+    P_MASTER_IP="<PREFILL_NODE0_IP>"
+
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_BUFFSIZE=2048
+    export HCCL_CONNECT_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=7200
+
+    export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export TASK_QUEUE_ENABLE=1
+    export CPU_AFFINITY_CONF=1
+    export ACL_OP_INIT_MODE=1
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_RPC_TIMEOUT=360000
+    export VLLM_ENGINE_READY_TIMEOUT_S=1200
+    export VLLM_USE_FASTOKENS=1
+    export VLLM_PP_LAYER_PARTITION="20,20,20,18"
+
+    exec vllm serve "$MODEL_PATH" \
+      --host 0.0.0.0 \
+      --port 8077 \
+      --distributed-executor-backend mp \
+      --nnodes 4 \
+      --master-addr "$P_MASTER_IP" \
+      --master-port 29501 \
+      --data-parallel-size 1 \
+      --data-parallel-address "$P_MASTER_IP" \
+      --data-parallel-rpc-port 12321 \
+      --pipeline-parallel-size 4 \
+      --tensor-parallel-size 1 \
+      --prefill-context-parallel-size 8 \
+      --decode-context-parallel-size 8 \
+      --block-size 128 \
+      --cp-kv-cache-interleave-size 128 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name glm \
+      --safetensors-load-strategy prefetch \
+      --trust-remote-code \
+      --quantization ascend \
+      --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
+      --max-model-len 1048576 \
+      --max-num-seqs 64 \
+      --max-num-batched-tokens 8192 \
+      --gpu-memory-utilization 0.92 \
+      --enable-chunked-prefill \
+      --enable-prefix-caching \
+      --async-scheduling \
+      --tool-call-parser glm47 \
+      --reasoning-parser glm47 \
+      --enable-auto-tool-choice \
+      --enforce-eager \
+      --enable-eplb \
+      --eplb-config '{
+        "num_redundant_experts": 32,
+        "window_size": 200,
+        "step_interval": 200,
+        "use_async": true,
+        "policy": "stair"
+      }' \
+      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --additional-config '{
+        "enable_fused_mc2": 2,
+        "eplb_config": {"load_collection_phase": "prefill"}
+      }' \
+      --kv-transfer-config '{
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer",
+        "engine_id": "0",
+        "kv_port": 30000,
+        "kv_connector_extra_config": {
+          "prefill": {
+            "dp_size": 1,
+            "pp_size": 4,
+            "tp_size": 1,
+            "pcp_size": 8,
+            "dcp_size": 8,
+            "pp_layer_partition": "20,20,20,18"
+          },
+          "decode": {"dp_size": 8, "tp_size": 4, "dcp_size": 4}
+        }
+      }' \
+      "$@"
+    ```
+
+    Prefill runs in eager mode with asynchronous EPLB. The `stair` policy
+    uses 32 redundant experts and collects load during Prefill. To profile
+    Prefill, optionally add the following argument to `vllm serve` after
+    choosing a writable directory on each Prefill node.
+
+    ```shell
+    --profiler-config '{"profiler": "torch", "torch_profiler_dir": "<WRITABLE_PROFILER_DIR>", "torch_profiler_with_stack": false}'
+    ```
+
+    ##### Decode Engine Script (1M)
+
+    Save this script as `start_d_1m.sh` on D0-D3. Fill in `MODEL_PATH`,
+    `LOCAL_IP` and `NIC_NAME` on each node. The [Decode launcher](#glm53-pd-a2-launcher)
+    starts one API server per DP rank and supplies `$1` through `$7`.
+
+    ```shell
+    #!/usr/bin/env bash
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    LOCAL_IP="<LOCAL_IP>"
+    NIC_NAME="<NETWORK_INTERFACE>"
+
+    # launch_online_dp.py passes devices, HTTP port, global DP size, DP rank,
+    # D0 IP, DP RPC port and TP size as $1 through $7.
+
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export HCCL_BUFFSIZE=2048
+    export HCCL_CONNECT_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=7200
+
+    export ASCEND_RT_VISIBLE_DEVICES="$1"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export TASK_QUEUE_ENABLE=1
+    export CPU_AFFINITY_CONF=1
+    export ACL_OP_INIT_MODE=1
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+    export VLLM_RPC_TIMEOUT=360000
+    export VLLM_ENGINE_READY_TIMEOUT_S=1200
+
+    exec vllm serve "$MODEL_PATH" \
+      --host 0.0.0.0 \
+      --port "$2" \
+      --data-parallel-size "$3" \
+      --data-parallel-rank "$4" \
+      --data-parallel-address "$5" \
+      --data-parallel-rpc-port "$6" \
+      --tensor-parallel-size "$7" \
+      --decode-context-parallel-size 4 \
+      --block-size 128 \
+      --cp-kv-cache-interleave-size 128 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name glm \
+      --safetensors-load-strategy prefetch \
+      --trust-remote-code \
+      --quantization ascend \
+      --kv-cache-dtype int8 \
+      --attention_config.indexer_kv_dtype int8 \
+      --max-model-len 1048576 \
+      --max-num-seqs 48 \
+      --max-num-batched-tokens 320 \
+      --gpu-memory-utilization 0.92 \
+      --enable-chunked-prefill \
+      --enable-prefix-caching \
+      --async-scheduling \
+      --tool-call-parser glm47 \
+      --reasoning-parser glm47 \
+      --enable-auto-tool-choice \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --additional-config '{
+        "enable_fused_mc2": 2,
+        "enable_shared_expert_dp": true,
+        "enable_mlapo": true,
+        "scheduler_config": {"recompute_scheduler_enable": true}
+      }' \
+      --kv-transfer-config '{
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": 30100,
+        "kv_connector_extra_config": {
+          "prefill": {
+            "dp_size": 1,
+            "pp_size": 4,
+            "tp_size": 1,
+            "pcp_size": 8,
+            "dcp_size": 8,
+            "pp_layer_partition": "20,20,20,18"
+          },
+          "decode": {"dp_size": 8, "tp_size": 4, "dcp_size": 4}
+        }
+      }'
+    ```
+
+    <a id="glm53-1m-a2-start"></a>
+
+    ##### Start the Engines
+
+    Run each Decode command on the indicated node. Start all four nodes
+    before waiting for the DP group to become ready.
+
+    ```shell
+    # D0 runs DP ranks 0-1
+    python3 launch_online_dp.py --script ./start_d_1m.sh \
+      --dp-size 8 --tp-size 4 --dp-size-local 2 --dp-rank-start 0 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+
+    # D1 runs DP ranks 2-3
+    python3 launch_online_dp.py --script ./start_d_1m.sh \
+      --dp-size 8 --tp-size 4 --dp-size-local 2 --dp-rank-start 2 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+
+    # D2 runs DP ranks 4-5
+    python3 launch_online_dp.py --script ./start_d_1m.sh \
+      --dp-size 8 --tp-size 4 --dp-size-local 2 --dp-rank-start 4 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+
+    # D3 runs DP ranks 6-7
+    python3 launch_online_dp.py --script ./start_d_1m.sh \
+      --dp-size 8 --tp-size 4 --dp-size-local 2 --dp-rank-start 6 \
+      --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
+    ```
+
+    Start P0 first. Leave it running and start P1-P3 on their respective
+    nodes. The Prefill instance needs all four stages to become ready.
+
+    ```shell
+    # P0
+    bash start_p_1m.sh --node-rank 0 --api-server-count 1
+    # P1
+    bash start_p_1m.sh --node-rank 1 --headless
+    # P2
+    bash start_p_1m.sh --node-rank 2 --headless
+    # P3
+    bash start_p_1m.sh --node-rank 3 --headless
+    ```
+
+    ##### Start the Proxy
+
+    Check that P1-P3 have joined in the logs. Wait for P0:8077 and all
+    eight Decode APIs on ports 10010-10011 to answer `GET /v1/models`.
+    Check each API directly, bypassing any HTTP proxy. For example, run
+    the following checks for P0 and D0.
+
+    ```shell
+    curl --noproxy '*' "http://<PREFILL_NODE0_IP>:8077/v1/models"
+    curl --noproxy '*' "http://<DECODE_NODE0_IP>:10010/v1/models"
+    ```
+
+    Start the proxy on P0 or another host that can reach all the APIs.
+
+    ```shell
+    P0_IP="<PREFILL_NODE0_IP>"
+    D0_IP="<DECODE_NODE0_IP>"
+    D1_IP="<DECODE_NODE1_IP>"
+    D2_IP="<DECODE_NODE2_IP>"
+    D3_IP="<DECODE_NODE3_IP>"
+
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+      --host 0.0.0.0 --port 8000 --workers 8 \
+      --prefiller-hosts "$P0_IP" --prefiller-ports 8077 \
+      --decoder-hosts "$D0_IP" "$D0_IP" \
+        "$D1_IP" "$D1_IP" \
+        "$D2_IP" "$D2_IP" \
+        "$D3_IP" "$D3_IP" \
+      --decoder-ports 10010 10011 10010 10011 10010 10011 10010 10011
+    ```
+
+    Send requests to the proxy on port 8000 using the model name `glm`.
+
+    ```shell
+    PROXY_IP="<PROXY_IP>"
+    curl --noproxy '*' "http://${PROXY_IP}:8000/v1/models"
+    curl --noproxy '*' "http://${PROXY_IP}:8000/v1/chat/completions" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "model": "glm",
+        "messages": [{"role": "user", "content": "What is 12 times 7?"}],
+        "max_tokens": 128,
+        "temperature": 0
+      }'
+    ```
+
+    If Mooncake reports a missing local DP rank on Prefill, see
+    [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility).
 
 ## 6 Functional Verification {: #6-functional-verification }
 
@@ -6321,9 +6774,11 @@ scheduler limits; do not apply the multi-node rows to those examples.
 | 1M PD | A3 | Decode | 8 | 1 | 4 | 2 | 1 | 8 | 48 | 288 | 1048576 | 5 |
 | Colocated | A2 | Shared | 8 | 1 | 4 | 1 | 1 | 1 | 128 | 8192 | 135000 | 3 |
 | Ordinary PD | A2 | Prefill | 1 | 8 | 1 | 1 | 4 | 1 | 64 | 8192 | 200000 | 1 |
-| Ordinary PD | A2 | Decode | 2 | 1 | 16 | 4 | 1 | 1 | 32 | 256 | 200000 | 3 |
-| Pooled PD | A2 | Prefill | 8 | 1 | 1 | 1 | 4 | 1 | 64 | 8192 | 200000 | 1 |
-| Pooled PD | A2 | Decode | 2 | 1 | 16 | 4 | 1 | 1 | 64 | 256 | 200000 | 5 |
+| Ordinary PD | A2 | Decode | 2 | 1 | 16 | 4 | 1 | 1 | 48 | 320 | 200000 | 5 |
+| Pooled PD | A2 | Prefill | 1 | 8 | 1 | 1 | 4 | 1 | 64 | 8192 | 200000 | 1 |
+| Pooled PD | A2 | Decode | 2 | 1 | 16 | 4 | 1 | 1 | 48 | 320 | 200000 | 5 |
+| 1M PD | A2 | Prefill | 1 | 8 | 1 | 1 | 4 | 8 | 64 | 8192 | 1048576 | 1 |
+| 1M PD | A2 | Decode | 4 | 1 | 8 | 2 | 1 | 4 | 48 | 320 | 1048576 | 3 |
 
 ### 9.2 Tuning Guidelines {: #92-performance-workloads }
 
@@ -6407,6 +6862,6 @@ No. Keep thinking enabled for the GLM-5.3 commands on this page. If thinking is 
 the model still generates reasoning text. vLLM returns this text in the
 `content` field, while vLLM Ascend returns it in the `reasoning` field.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

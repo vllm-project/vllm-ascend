@@ -2,6 +2,10 @@ name: 'e2e nightly test multi_node'
 
 on:
   workflow_call:
+    outputs:
+      cluster_launched:
+        description: Whether the multi-node cluster was successfully submitted
+        value: ${{ jobs.e2e.outputs.cluster_launched }}
     inputs:
       soc_version:
         required: true
@@ -25,6 +29,9 @@ on:
         type: string
         default: ''
         description: CONFIG_BASE_PATH used by the YAML loader inside the pod
+      run_on_recipe:
+        type: boolean
+        default: false
       tests:
         required: false
         type: string
@@ -177,15 +184,21 @@ defaults:
 # only cancel in-progress runs of the same workflow
 # and ignore the lint / 8 cards test type
 concurrency:
-  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path || inputs.tests }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
-  cancel-in-progress: true
+  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path || inputs.tests }}${{ inputs.run_on_recipe && '-recipe' || '' }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
+  # Only cancel in-progress runs for PR-triggered / manual rerun requests (which
+  # carry a request_id). Scheduled nightly runs must not be preempted by a newer
+  # scheduled run of the same case: the older queued request wins the runner and
+  # would otherwise cancel a run that already started (see #28134 discussion).
+  cancel-in-progress: ${{ inputs.request_id != '' }}
 
 permissions:
   contents: read
 
 jobs:
   e2e:
-    name: ${{ inputs.config_file_path || inputs.name || inputs.tests }}
+    outputs:
+      cluster_launched: ${{ steps.launch.outputs.cluster_launched }}
+    name: ${{ inputs.run_on_recipe && inputs.name || inputs.config_file_path || inputs.name || inputs.tests }}
     # Stream logs enforces the test-run budget (120 min for scheduled runs,
     # 240 min or 1440 min with AOP for PR runs). The job timeout is the overall
     # budget and must also cover checkout, LWS creation, NPU queue wait and log
@@ -303,9 +316,27 @@ jobs:
             echo 'daily_issue_action_ready=true' >> "$GITHUB_OUTPUT" || true
           fi
 
+      - name: Prepare PD Recipe
+        if: inputs.run_on_recipe
+        env:
+          CONFIG_FILE: ${{ inputs.config_file_path }}
+          SOURCE_CONFIG_DIR: ${{ inputs.config_base_path }}
+          CI_IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          recipe_dir="$LOG_PREFIX/recipe"
+          mkdir -p "$recipe_dir/external_dp"
+          python3 -c 'import regex, yaml' 2>/dev/null || python3 -m pip install -q regex pyyaml
+          echo "Recipe P/D commands will run in CI image: $CI_IMAGE"
+          python3 .github/workflows/scripts/nightly_recipe.py \
+            "$SOURCE_CONFIG_DIR/$CONFIG_FILE" "$recipe_dir/$CONFIG_FILE"
+          cp tests/e2e/common/multi_node/external_dp/{external_dp_config,runtime}.py "$recipe_dir/external_dp/"
+
       - name: Launch cluster
+        id: launch
         env:
           SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
+          RUN_ON_RECIPE: ${{ inputs.run_on_recipe }}
           BISECT_GOOD_COMMIT: ${{ inputs.bisect_good_commit }}
           BISECT_BAD_COMMIT: ${{ inputs.bisect_bad_commit }}
           BISECT_FAIL_CONFIRM_RETRIES: ${{ inputs.bisect_fail_confirm_retries }}
@@ -332,6 +363,15 @@ jobs:
           image="${{ inputs.image }}"
           config_file_path="${{ inputs.config_file_path }}"
           config_base_path="${{ inputs.config_base_path }}"
+          recipe_configmap=""
+          if [[ "$RUN_ON_RECIPE" == "true" ]]; then
+              config_base_path="$LOG_PREFIX/recipe"
+              config_file_path="$config_base_path/$config_file_path"
+              recipe_configmap="$LWS_NAME-recipe"
+              echo "Preparing multi-node launch path: Recipe (config=$config_file_path, ConfigMap=$recipe_configmap)"
+          else
+              echo "Preparing multi-node launch path: SIT (config=$config_base_path/$config_file_path)"
+          fi
           fail_tag="FAIL_TAG_${{ inputs.config_file_path }}"
           is_pr_test="${{ inputs.request_id != '' }}"
           # All multi-node LWS pods are queued by the unified FIFO scheduler.
@@ -367,6 +407,7 @@ jobs:
             -D image="$image" \
             -D config_file_path="$config_file_path" \
             -D config_base_path="$config_base_path" \
+            -D recipe_configmap="$recipe_configmap" \
             -D tests="${{ inputs.tests }}" \
             -D npu_per_node="$npu_per_node" \
             -D fail_tag="$fail_tag" \
@@ -398,8 +439,27 @@ jobs:
             -D bisect_config_base_path="$BISECT_CONFIG_BASE_PATH" \
             --outfile lws.yaml
 
+          if [[ -n "$recipe_configmap" ]]; then
+              # Pin the rendered config and bootstrap scripts together for both Pods.
+              # Keep the ConfigMap in the LWS manifest for the existing cleanup step.
+              {
+                  kubectl -n "$NAMESPACE" create configmap "$recipe_configmap" --dry-run=client -o yaml \
+                    --from-file="case.yaml=$config_file_path" \
+                    --from-file="$config_base_path/external_dp/external_dp_config.py" \
+                    --from-file="$config_base_path/external_dp/runtime.py" \
+                    --from-file=tests/e2e/common/multi_node/run.sh \
+                    --from-file=tests/e2e/common/multi_node/download_archive.sh \
+                    --from-file=tests/e2e/nightly/scripts/bisect_args.sh \
+                    --from-file=.github/workflows/scripts/collect_download.py
+                  printf '\n---\n'
+                  cat lws.yaml
+              } > lws-with-recipe.yaml
+              mv lws-with-recipe.yaml lws.yaml
+          fi
+
           python3 -m tools.profiling.capture initialize --root "$LOG_PREFIX/profile_artifact"
           kubectl apply -f ./lws.yaml
+          echo "cluster_launched=true" >> "$GITHUB_OUTPUT"
 
       - name: Wait for pods ready
         run: |
@@ -639,7 +699,7 @@ jobs:
           case-name: ${{ inputs.name }}
 
       - name: Update good_table.csv on success
-        if: ${{ steps.stream_logs.outcome == 'success' && inputs.request_id == '' }}
+        if: ${{ steps.stream_logs.outcome == 'success' && inputs.request_id == '' && !inputs.run_on_recipe }}
         env:
           TEST_NAME: ${{ inputs.name || inputs.config_file_path }}
           TEST_PATH: ${{ inputs.config_file_path || inputs.tests }}

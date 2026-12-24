@@ -117,6 +117,26 @@ class TestHYV4Flash(unittest.TestCase):
         captured = builder.build_for_cudagraph_capture(common)
         self.assertIs(captured.decode_seq_lens, common.seq_lens)
 
+    def test_expanded_window_prefill_dispatch_uses_runtime_page_size(self):
+        # A page size outside the old allowlist must reach the expanded-window operator.
+        layer = Mock(
+            kv_cache=torch.empty(2, 1, 256, C8_ROW_BYTES, dtype=torch.uint8),
+            cache_width=C8_ROW_BYTES,
+            topk_snapshot=None,
+            flashmla_cache=None,
+            use_expanded_window_prefill=True,
+        )
+        layer._absorb_query.side_effect = AssertionError("Unexpected fallback for 256-token pages")
+        meta = SimpleNamespace(query_start_loc=(0, 512), decode_seq_lens=None)
+        query = torch.zeros(512, 1)
+        expected = torch.ones_like(query)
+        with patch.object(attention_ops, "attend_expanded_window", return_value=expected) as attend:
+            result = attention_backend.FlashAttentionImpl.forward_paged(
+                layer, meta, None, None, query, query, None, None, None, torch.zeros_like(query)
+            )
+        torch.testing.assert_close(result, expected)
+        self.assertEqual(attend.call_args.kwargs["block_size"], 256)
+
     def test_attention_rejects_unimplemented_geometry_before_allocation(self):
         for changed in ({"kv_lora_rank": 128}, {"gated_mla": False}, {"full_nope": True}):
             fields = dict(
@@ -195,6 +215,45 @@ class TestHYV4Flash(unittest.TestCase):
                 actual = sparse_candidates(torch.ones(1, 1, 1), torch.ones(1, 1), logits.T, pos, 4, 1)[0]
                 self.assertEqual(actual[actual >= 0].tolist(), reference[reference >= 0].tolist())
 
+    def test_target_skips_only_declared_dfly_auxiliary_weights(self):
+        model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(
+            num_nextn_predict_layers=0,
+            dfly_num_hidden_layers=1,
+            dfly_enable_logit_correction=True,
+            dfly_enable_confidence_head=True,
+        )
+        model._seen_weights = set()
+        correction = ("model.dfly_layers.logit_correction.down_proj.weight", torch.ones(1))
+        confidence = ("model.dfly_layers.confidence_head.proj.weight", torch.ones(1))
+        target = ("lm_head.weight", torch.ones(1))
+        draft = ("model.dfly_layers.0.mlp.down_proj.weight", torch.ones(1))
+        self.assertEqual(list(model._target_weights(iter([draft, target, correction, confidence]))), [target])
+        with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+            list(model._target_weights([("model.dfly_layers.unknown.weight", torch.ones(1))]))
+        for weight in (target, correction, confidence):
+            with (
+                self.subTest(duplicate=weight[0]),
+                self.assertRaisesRegex(ValueError, "Duplicate Flash checkpoint weight"),
+            ):
+                list(model._target_weights([weight]))
+
+        for layers, enabled in ((1, False), (0, True)):
+            with self.subTest(layers=layers, enabled=enabled):
+                model._seen_weights.clear()
+                model.config.dfly_num_hidden_layers = layers
+                model.config.dfly_enable_logit_correction = enabled
+                model.config.dfly_enable_confidence_head = enabled
+                with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+                    list(model._target_weights([correction]))
+                if layers:
+                    # The paired upstream loader accepts legacy confidence heads.
+                    self.assertEqual(list(model._target_weights([confidence])), [])
+                else:
+                    with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+                        list(model._target_weights([confidence]))
+
     def test_fp8_scale_alias_keeps_exponent_storage_and_fp8_weights(self):
         model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
         nn.Module.__init__(model)
@@ -232,13 +291,13 @@ class TestHYV4Flash(unittest.TestCase):
         validate_runtime(config)
         with patch.object(config, "speculative_config", SimpleNamespace(method="dfly")):
             validate_runtime(config)
-        for feature in ("speculative_config", "kv_transfer_config"):
-            with (
-                self.subTest(feature=feature),
-                patch.object(config, feature, SimpleNamespace(kv_connector="Other")),
-                self.assertRaises(ValueError),
-            ):
-                validate_runtime(config)
+        with patch.object(config, "kv_transfer_config", SimpleNamespace(kv_connector="AscendStoreConnector")):
+            validate_runtime(config)
+        with (
+            patch.object(config, "speculative_config", SimpleNamespace(method="eagle")),
+            self.assertRaisesRegex(ValueError, "requires DFly"),
+        ):
+            validate_runtime(config)
         for recipe, group in (("W4A8_MXFP", 32), ("W4A4_MXFP4", 32), ("W4A8_MXFP", 16), ("W8A8_DYNAMIC", 32)):
             quant = SimpleNamespace(quant_description={"model_quant_type": recipe, "group_size": group})
             with (
@@ -585,18 +644,19 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
         ops=attention_backend.triton_ops,
     )
 
-    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim):
+    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         assert torch.equal(seq_lens, meta.decode_seq_lens[page_table.flatten()])
         update_tiles.append(page_table.shape[0])
         updated_requests.extend(page_table.flatten().tolist())
 
-    def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim):
+    def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim, *, decode_factor_cache):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         request = page_table.item()
         assert seq_len == meta.decode_seq_lens[request]
         updated_requests.append(request)
 
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=0))
     monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
@@ -605,7 +665,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
     monkeypatch.setattr(select_indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
 
-    def read_pool(layer, cache, table, *args):
+    def read_pool(layer, cache, table, *args, decode_factor_cache):
         assert not paged_bf16, "B1 paged scoring must not materialize the full history"
         return table
 
@@ -641,7 +701,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
         positions = rows if ndim == 1 else torch.stack((rows, rows + 1, rows + 2))
         return rows[:, None], positions
 
-    def encode(raw, positions, *, full_graph):
+    def encode(raw, positions, *, full_graph, decode_factor_cache=None):
         assert full_graph and positions.ndim == position_ndim
         encodes.append(raw.shape[0])
         axes = positions if position_ndim == 1 else positions[-1]
@@ -721,7 +781,7 @@ def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, i
         torch.testing.assert_close(history, torch.arange(sequence_length // ratio * ratio))
         return pool, history
 
-    def encode_keys(raw, positions, *, full_graph):
+    def encode_keys(raw, positions, *, full_graph, decode_factor_cache=None):
         assert not full_graph
         assert positions.numel() == 24
         return raw
@@ -990,10 +1050,6 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend),
         patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
     ):
-        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
-    runtime.parallel_config = SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=1)
-    runtime.additional_config = {"enable_kvpp": True}
-    with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
         assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
 
 
@@ -1277,15 +1333,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         (False, False),
         (False, True),
         (True, False),
-        pytest.param(
-            True,
-            True,
-            marks=pytest.mark.xfail(
-                raises=AssertionError,
-                strict=True,
-                reason="DFly CPU length sync is disabled; eager verification can retain optimistic causal lengths",
-            ),
-        ),
+        (True, True),
     ],
 )
 def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optimizations, uses_dfly):
@@ -1296,6 +1344,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     state = FlashModelState.__new__(FlashModelState)
     state._decode_optimizations = decode_optimizations
     state._flash_model = SimpleNamespace(uses_dfly=uses_dfly)
+    state._flashmla_request_slots = None
     lengths = torch.zeros(1, dtype=torch.int32)
     runner = SimpleNamespace(
         speculator=object(),
@@ -2109,3 +2158,35 @@ def test_nested_and_failed_scopes_reset():
             raise RuntimeError("metadata failure")
         assert attention_backend._metadata_batch_fields.get() is outer
     assert attention_backend._metadata_batch_fields.get() is None
+
+
+def test_indexpool_decode_factors_reuse_only_matching_selection(monkeypatch):
+    monkeypatch.setattr(attention, "get_flash_attention_metadata", lambda name: None)
+    monkeypatch.setattr(attention, "is_decode_batch", lambda meta: True)
+    layer = attention.FlashIndexPool.__new__(attention.FlashIndexPool)
+    torch.nn.Module.__init__(layer)
+    layer.metadata_layer_name = "test"
+    layer.theta, layer.rope_dim, layer.ratio = 10000.0, 64, 4
+    layer.interleaved, layer.sections = False, None
+    layer._decode_inverse_frequency = None
+    x = torch.randn(6, 128)
+    shared: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+    positions = torch.arange(6)
+    for label, offset in (("query", 0), ("query", 0), (("tail", 0, 1), 1)):
+        expected = layer.rotate(x, positions + offset)
+        actual = layer.rotate(x, positions + offset, decode_factor_cache=({"indexer_factors": shared}, label))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(shared) == 2
+
+
+def test_quant_swa_does_not_absorb_query_twice():
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer._hy4_quant_prolog = {}
+    layer.latent_dim = 512
+    layer._decode_key_projection = torch.empty(2, 192, 512)
+    layer._decode_value_projection = torch.empty(2, 512, 256)
+    latent, rotary = torch.randn(3, 2, 512), torch.randn(3, 2, 64)
+    query, value = layer._absorb_query(latent, rotary)
+    assert torch.equal(query, torch.cat((latent, rotary), dim=-1))
+    assert value is layer._decode_value_projection
