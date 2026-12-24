@@ -170,7 +170,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         # steps), matching upstream UvaBufferPool sizing; 2 is the async minimum
         # on 310P (pipeline parallelism is unsupported). getattr keeps mocked
         # vllm_config fixtures (no max_concurrent_batches) runnable in UT.
-        max_batches = getattr(self.vllm_config, "max_concurrent_batches", 2)
+        max_batches = getattr(self.vllm_config, "max_concurrent_batches", 2) or 2
         num_staging = max(2, max_batches)
         self._num_sampled_staging_pool = [
             make_buffer(self.max_num_reqs, torch.int32, pin_memory) for _ in range(num_staging)
