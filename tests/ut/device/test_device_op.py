@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -7,9 +8,10 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
+from vllm_ascend.device import device_op
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
@@ -697,22 +699,20 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
 
 
-def _profile_with_capabilities(*caps):
-    from dataclasses import replace
-
+def _profile_with_capabilities(*caps: HardwareCapability):
     base = get_hardware_profile(AscendDeviceType.A5)
     return replace(base, capabilities=base.capabilities | frozenset(caps))
 
 
 def test_delivered_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_ascend.device import device_op
-    from vllm_ascend.device.hardware_profile import HardwareCapability
-
-    delivered_sfa = mock.MagicMock()
-    delivered_qsfa = mock.MagicMock(return_value="delivered_qsfa_out")
+    sfa_out = torch.ones(2, 4, 8)
+    qsfa_out = torch.full((2, 4, 8), 2.0)
+    lse_dummy = torch.empty(0)
+    delivered_sfa = mock.MagicMock(return_value=(sfa_out, lse_dummy, lse_dummy))
+    delivered_qsfa = mock.MagicMock(return_value=(qsfa_out, lse_dummy, lse_dummy))
     custom_sfa = object()
     custom_qsfa = object()
-    pta_qsfa = mock.MagicMock(return_value="pta_qsfa_out")
+    pta_qsfa = mock.MagicMock()
     monkeypatch.setattr(
         device_op,
         "cann_transformer_ops",
@@ -738,21 +738,40 @@ def test_delivered_sparse_flash_attention_op_dispatch(monkeypatch: pytest.Monkey
     assert device_op.get_sparse_flash_attention_op() is delivered_sfa
     assert device_op.get_kv_quant_sparse_flash_attention_op() is delivered_qsfa
 
-    # When KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED is enabled, non-Kimi/non-GLM QSFA calls route to delivered op.
     sfa_impl = SimpleNamespace(scale=1.0, qk_rope_head_dim=64, is_kimi_k31=False, use_glm_int8_qsfa=False)
-    out = BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
+    attn_meta = SimpleNamespace(block_table=torch.zeros(1, 2, dtype=torch.int32))
+    ql_nope = torch.zeros(2, 4, 8, dtype=torch.bfloat16)
+    q_pe = torch.zeros(2, 4, 64, dtype=torch.bfloat16)
+    topk = torch.zeros(2, 1, 16, dtype=torch.int32)
+    seq_q = torch.tensor([2], dtype=torch.int32)
+    seq_k = torch.tensor([2], dtype=torch.int32)
+
+    # Non-quantized path unpacks 3-tuple (out, softmax_max, softmax_sum) -> out.
+    out = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
         sfa_impl,
-        ql_nope=torch.zeros(2, 4, 8),
-        q_pe=torch.zeros(2, 4, 64),
-        kv=torch.zeros(1, 16, 1, 72),
-        topk_indices=torch.zeros(2, 1, 16, dtype=torch.int32),
-        block_table=torch.zeros(1, 2, dtype=torch.int32),
-        actual_seq_lengths_query=torch.tensor([2], dtype=torch.int32),
-        actual_seq_lengths_key=torch.tensor([2], dtype=torch.int32),
-        sparse_mode=3,
-        return_lse=False,
+        ql_nope,
+        q_pe,
+        (torch.zeros(1, 16, 1, 8, dtype=torch.bfloat16), torch.zeros(1, 16, 1, 64, dtype=torch.bfloat16)),
+        topk,
+        attn_meta,
+        seq_q,
+        seq_k,
     )
-    assert out == "delivered_qsfa_out"
+    assert out is sfa_out
+    delivered_sfa.assert_called_once()
+
+    # Quantized path routes non-Kimi/non-GLM calls to delivered QSFA rather than PTA and unpacks 3-tuple.
+    out_q = BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+        sfa_impl,
+        ql_nope,
+        q_pe,
+        (torch.zeros(1, 16, 1, 72, dtype=torch.int8),),
+        topk,
+        attn_meta,
+        seq_q,
+        seq_k,
+    )
+    assert out_q is qsfa_out
     delivered_qsfa.assert_called_once()
     pta_qsfa.assert_not_called()
 
@@ -763,10 +782,7 @@ def test_delivered_sparse_flash_attention_op_dispatch(monkeypatch: pytest.Monkey
 
 @pytest.mark.parametrize("prepared_in_builder", [False, True])
 def test_delivered_bf16_lightning_indexer_dispatch(monkeypatch: pytest.MonkeyPatch, prepared_in_builder: bool) -> None:
-    from vllm_ascend.device import device_op
-    from vllm_ascend.device.hardware_profile import HardwareCapability
-
-    metadata_tensor = torch.zeros(1024, dtype=torch.int32)
+    metadata_tensor = torch.zeros(2048, dtype=torch.int32)
     expected_indices = torch.zeros((2, 1, 16), dtype=torch.int32)
     li_meta_op = mock.MagicMock(return_value=metadata_tensor)
     li_op = mock.MagicMock(return_value=(expected_indices, None))
@@ -823,6 +839,7 @@ def test_delivered_bf16_lightning_indexer_dispatch(monkeypatch: pytest.MonkeyPat
     assert li_meta_op.call_args.kwargs["num_heads_q"] == 4
     assert li_meta_op.call_args.kwargs["num_heads_k"] == 1
     assert li_op.call_count == 3
+    assert li_op.call_args.args[2].dtype == torch.float32
     if prepared is not None:
         assert li_op.call_args.kwargs["metadata"] is prepared.metadata
     assert li_op.call_args.kwargs["return_value"] == 0
@@ -831,9 +848,6 @@ def test_delivered_bf16_lightning_indexer_dispatch(monkeypatch: pytest.MonkeyPat
 def test_delivered_swiglu_group_quant_device_operator_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     from types import ModuleType
-
-    from vllm_ascend.device import device_op
-    from vllm_ascend.device.hardware_profile import HardwareCapability
 
     delivered_op = mock.MagicMock(return_value=("q", "s", None))
     custom_op = mock.MagicMock(return_value=("cq", "cs", None))
