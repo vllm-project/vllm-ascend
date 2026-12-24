@@ -953,6 +953,14 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         return params_dict
 
     def process_weights_after_loading(self, layer):
+        if self.quant_method == ASCEND_QUANTIZATION_METHOD and not layer.prefix.endswith(("wo_a", "wo_b")):
+            # ModelSlim W8A8 MXFP8 checkpoints use the common MXFP8 linear
+            # layout for wq_b and the shared-expert projections.  Reuse the
+            # base method's guarded, address-stable buffers so the weight
+            # update lifecycle can restore the checkpoint layout and re-run
+            # this processing after every transfer.  The DSA-specific wo_a /
+            # wo_b layouts below remain on the legacy path.
+            return super().process_weights_after_loading(layer)
         if self.block_size % self.group_size != 0:
             raise ValueError(
                 "MXFP8 weight block size must be divisible by the "

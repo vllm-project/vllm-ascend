@@ -548,6 +548,34 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW8A8MXFP8DSDynamicLinearMethod()
 
+    def test_modelslim_projection_uses_stable_base_reload_buffers(self):
+        layer = nn.Module()
+        layer.prefix = "language_model.model.layers.0.self_attn.wq_b"
+        original_weight = torch.randint(0, 255, (128, 256), dtype=torch.uint8).to(torch.float8_e4m3fn)
+        original_scale = torch.randint(0, 255, (128, 8), dtype=torch.uint8)
+        layer.weight = nn.Parameter(original_weight.clone(), requires_grad=False)
+        layer.weight_scale = nn.Parameter(original_scale.clone(), requires_grad=False)
+        with (
+            patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=0)),
+            patch("vllm_ascend.utils._should_trans_nz", return_value=False),
+        ):
+            self.scheme.process_weights_after_loading(layer)
+            self.assertEqual(layer._mxfp8_original_shapes, {"weight": (128, 256), "weight_scale": (128, 8)})
+            self.assertTrue(layer._already_called_process_weights_after_loading)
+            weight_ptr = layer._mxfp8_weight_buf.data_ptr()
+            scale_ptr = layer._mxfp8_scale_buf.data_ptr()
+            for _ in range(2):
+                self.scheme.restore_weights_for_rl_loading(layer)
+                new_weight = torch.randint(0, 255, (128, 256), dtype=torch.uint8).to(torch.float8_e4m3fn)
+                new_scale = torch.randint(0, 255, (128, 8), dtype=torch.uint8)
+                layer.weight.data.copy_(new_weight)
+                layer.weight_scale.data.copy_(new_scale)
+                self.scheme.process_weights_after_loading(layer)
+                self.assertEqual(layer.weight.data_ptr(), weight_ptr)
+                self.assertEqual(layer.weight_scale.data_ptr(), scale_ptr)
+                torch.testing.assert_close(layer.weight.float(), new_weight.T.float(), rtol=0, atol=0)
+                torch.testing.assert_close(layer.weight_scale, new_scale.reshape(128, 4, 2).transpose(0, 1))
+
     def test_dsa_wo_a_3d_layout(self):
         group_size = 32
         for n_local_groups, o_lora_rank, hidden in [(1, 4, 64), (1, 128, 1024), (2, 4, 64), (4, 4, 64)]:
