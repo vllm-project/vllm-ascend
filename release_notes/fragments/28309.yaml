@@ -2,7 +2,8 @@ pr: 28309
 entries:
   - category: feature
     text: >-
-      Users of compressed-tensors checkpoints with weight-only packed MXFP4 experts
-      can select dynamic MXFP4 or MXFP8 activations with
-      `--quantization-config.moe.activation mxfp4` or
-      `--quantization-config.moe.activation mxfp8`. The default remains MXFP8.
+      For compressed-tensors packed MXFP4 experts, use
+      `--quantization-config.moe.activation mxfp4` or `mxfp8` for dynamic quantization,
+      or `--quantization-config '{"moe":{"activation":null}}'` to keep BF16/FP16 activations.
+      An explicit choice overrides a conflicting dynamic recipe with a warning.
+      Omitting the option preserves the checkpoint recipe or the weight-only MXFP8 default.
