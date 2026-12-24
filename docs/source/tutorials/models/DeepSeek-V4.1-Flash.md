@@ -1901,7 +1901,7 @@ Select the tab for the target hardware.
     the embedded LocalServices will not reinitialize any SSDs. Skip the rest
     of this subsection and continue with Section 5.4.1.2.
 
-    For a new pool, create `meta.conf` on the MetaService node:
+    For a new pool, create `mmc-meta.conf` on the MetaService node:
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -1956,7 +1956,7 @@ Select the tab for the target hardware.
     For a new pool, start one MetaService before starting vLLM:
 
     ```shell
-    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
@@ -2286,7 +2286,7 @@ Select the tab for the target hardware.
     Before starting vLLM, follow the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
     to install `memfabric-hybrid` and `memcache-hybrid`, configure
-    `meta.conf`, `mmc-local.conf`, and `mmc-local-standalone.conf`, and start the
+    `mmc-meta.conf`, `mmc-local.conf`, and `mmc-local-standalone.conf`, and start the
     Memcache MetaService. The
     Prefill and Decode nodes must use the same MetaService endpoint. Keep the
     `/etc/hccn.conf` container mount from [Section 4.1](#41-docker-image-installation).
@@ -2297,7 +2297,7 @@ Select the tab for the target hardware.
 
     ##### 5.4.2.1 Prepare the Memcache Services
 
-    Create `meta.conf` on the node that runs MetaService:
+    Create `mmc-meta.conf` on the node that runs MetaService:
 
     ```ini
     ock.mmc.log_level = error
@@ -2357,10 +2357,10 @@ Select the tab for the target hardware.
     operating system and vLLM. `max.dram.size` must be at least the largest
     `dram.size` contributed by any LocalService.
 
-    Start MetaService with `meta.conf`:
+    Start MetaService with `mmc-meta.conf`:
 
     ```shell
-    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
@@ -2763,7 +2763,7 @@ Select the tab for the target hardware.
     `libboundscheck.so`, add the `memfabric_hybrid/lib` directory from
     `pip show memfabric_hybrid` to `LD_LIBRARY_PATH` for both roles.
 
-    Create `meta.conf` on the MetaService node:
+    Create `mmc-meta.conf` on the MetaService node:
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -2819,7 +2819,7 @@ Select the tab for the target hardware.
     Start one MetaService before starting vLLM:
 
     ```shell
-    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
