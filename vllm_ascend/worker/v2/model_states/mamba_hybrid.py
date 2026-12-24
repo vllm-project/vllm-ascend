@@ -25,6 +25,7 @@ import torch
 from vllm.config import get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -47,7 +48,9 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.hisparse import HISPARSE_GROUPED_QUERY_LEN, supports_hisparse_resident_decode_graph
 from vllm_ascend.utils import (
+    get_mamba_cache_mode,
     model_uses_kimi_kda,
     model_uses_kpool_indexer,
     vllm_version_is,
@@ -63,14 +66,18 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
+logger = init_logger(__name__)
+
 # Copy block size used by the upstream fused mamba kernels.
 _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
 
 
-def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
+def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]], *, share_prefill: bool = False):
     """Keep one full build per compatible GDN spec and preserve cache-group indices."""
-    leaders: dict[tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater]] = {}
+    leaders: dict[
+        tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater | None]
+    ] = {}
     followers = []
     build_groups = []
     for group_id, groups in enumerate(attn_groups):
@@ -80,14 +87,18 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
             # Hook owners must stay in the build loop so their hooks are collected.
             if (
                 isinstance(builder, AscendGDNAttentionMetadataBuilder)
-                and builder.supports_update_block_table
+                and (
+                    builder.supports_update_block_table
+                    or (share_prefill and builder.supports_prefill_table_update and not builder._ascend_gdn_checkpoints)
+                )
                 and not callable(getattr(builder, "prepare_step_metadata", None))
             ):
                 key = (group.kv_cache_spec, type(builder))
                 if key in leaders:
                     followers.append((group_id, group, builder, leaders[key]))
                     continue
-                leaders[key] = (group.layer_names[0], builder.graph_state_updater)
+                updater = builder.graph_state_updater if builder.supports_update_block_table else None
+                leaders[key] = (group.layer_names[0], updater)
             retained.append(group)
         build_groups.append(retained)
     return build_groups, followers
@@ -580,6 +591,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                     num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
+        share_prefill = False
+        index_views = None
         if self.mamba_prefix_caching:
             mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
             aligned_builders = [
@@ -609,21 +622,55 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_groups, followers = attn_groups, []
         if pcp_context is None and len(attn_groups) > 1:
-            build_groups, followers = _partition_gdn_groups(attn_groups)
+            # A multi-token prompt guarantees a genuine prefill after one-token
+            # extensions have been reclassified. Never change graph capture or replay.
+            share_prefill = (
+                not for_capture
+                and cudagraph_mode == CUDAGraphMode.NONE
+                and verification_width + 1 == HISPARSE_GROUPED_QUERY_LEN
+                and not getattr(input_batch, "is_dummy", True)
+                and supports_hisparse_resident_decode_graph(self.vllm_config)
+                and not getattr(
+                    getattr(self.vllm_config, "speculative_config", None), "enable_adaptive_verification", False
+                )
+                and self.mamba_prefix_caching
+                and get_mamba_cache_mode(self.vllm_config.cache_config) == "align"
+                and getattr(self, "decoder_replay", None) is None
+                and not getattr(self, "_xlite_graph_enabled", False)
+                and not getattr(model_specific_metadata, "mamba_prefill_checkpoints", None)
+                and bool(np.any(is_prefilling_np & (input_batch.num_scheduled_tokens[: input_batch.num_reqs] > 1)))
+            )
+            build_groups, followers = _partition_gdn_groups(attn_groups, share_prefill=share_prefill)
 
         pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None
         if followers:
+            # Gather once for this step. A state-copy row and a scheduled
+            # request row can have different addresses after reordering.
+            prefill_indices = {}
+            if share_prefill and any(parent[1] is None for *_, parent in followers):
+                if index_views is None:
+                    ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
+                    indices = ctx.compute_aligned_state_indices(input_batch.seq_lens, num_reqs)
+                    index_views = self._get_aligned_state_index_views(indices)
+                prefill_indices = dict(zip(mamba_group_ids, index_views, strict=True))
+                logger.info_once("Reusing KDA prefill metadata for %d followers", len(followers))
 
             def bind_gdn_followers(metadata: dict[str, Any]) -> None:
                 # Complete the layer map and graph state writes before step hooks run.
                 graph_updates: dict[GDNGraphStateUpdater, list] = {}
                 for group_id, group, builder, (first_layer, updater) in followers:
-                    updated = builder.update_block_table(
-                        metadata[first_layer],
-                        group.map_to_kernel_block_table(block_tables[group_id]),
-                        slot_mappings[group_id],
-                        graph_state_updates=graph_updates.setdefault(updater, []),
-                    )
+                    table = group.map_to_kernel_block_table(block_tables[group_id])
+                    if updater is None:
+                        updated = builder.update_block_table(
+                            metadata[first_layer], table, aligned_state_indices=prefill_indices[group_id]
+                        )
+                    else:
+                        updated = builder.update_block_table(
+                            metadata[first_layer],
+                            table,
+                            slot_mappings[group_id],
+                            graph_state_updates=graph_updates.setdefault(updater, []),
+                        )
                     for layer_name in group.layer_names:
                         metadata[layer_name] = updated
                 for updater, updates in graph_updates.items():

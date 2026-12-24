@@ -407,6 +407,7 @@ def _split_gdn_batch(
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
+    supports_prefill_table_update = False
 
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
@@ -1402,6 +1403,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         blk_table: torch.Tensor,
         slot_mapping: torch.Tensor | None = None,
         graph_state_updates: list | None = None,
+        *,
+        aligned_state_indices: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         """Follow upstream's update contract: replace only group-local inputs.
 
@@ -1409,7 +1412,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         with the first group. Ascend's conv descriptors must rebind cache IDs.
         GDN does not consume slot_mapping.
         """
-        assert self.supports_update_block_table
+        assert self.supports_update_block_table or (
+            self.supports_prefill_table_update and metadata.num_prefills > 0 and graph_state_updates is None
+        )
         m = metadata
         cache_mode = get_mamba_cache_mode(self.vllm_config.cache_config)
         if (
@@ -1475,7 +1480,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if cache_mode != "none" and block_table.shape[0] != m.gdn_seq_lens.shape[0]:
             block_table = block_table[: m.gdn_seq_lens.shape[0]]
         if cache_mode == "align":
-            aligned = self.mamba_aligned_state_indices
+            aligned = self.mamba_aligned_state_indices if self.supports_update_block_table else aligned_state_indices
             if aligned is not None:
                 block_table = aligned[: m.gdn_num_reqs]
             elif m.gdn_num_reqs == 0:
@@ -1962,12 +1967,16 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         blk_table: torch.Tensor,
         slot_mapping: torch.Tensor | None = None,
         graph_state_updates: list | None = None,
+        *,
+        aligned_state_indices: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         # Reused groups reach update_block_table() without a local build, so
         # allocate the opt-in convolution buffers before finalizing the result.
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
-        return super().update_block_table(metadata, blk_table, slot_mapping, graph_state_updates)
+        return super().update_block_table(
+            metadata, blk_table, slot_mapping, graph_state_updates, aligned_state_indices=aligned_state_indices
+        )
 
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
         if self._conv_output_buffer is not None:

@@ -1590,6 +1590,19 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
     assert built == [[owner], [other_spec], [host]]
     assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
 
+    for group_item in (owner, follower):
+        builder = group_item.get_metadata_builder(0)
+        builder.supports_update_block_table = False
+        builder.supports_prefill_table_update = True
+        builder._ascend_gdn_checkpoints = False
+    partition = mamba_hybrid_module._partition_gdn_groups
+    assert partition(groups) == (groups, [])
+    assert partition(groups, share_prefill=True)[1][0][-1] == ("owner", None)
+    follower.get_metadata_builder(0)._ascend_gdn_checkpoints = True
+    assert partition(groups, share_prefill=True) == (groups, [])
+    for group_item in (owner, follower):
+        group_item.get_metadata_builder(0).supports_update_block_table = True
+
     # A group with its own hook must still get a full build.
     follower.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
     assert mamba_hybrid_module._partition_gdn_groups(groups) == (groups, [])

@@ -6,6 +6,9 @@ from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_gl
 
 
 class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
+    # Eager prefill can share request descriptors. Decode still owns per-group graph buffers.
+    supports_prefill_table_update = True
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)

@@ -3061,3 +3061,49 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize("queries", [[39, 17], [6, 17], [6, 6, 11, 1]])
+def test_pooled_prefill_follower_owns_physical_indices(queries, monkeypatch):
+    kwargs = dict(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=5,
+        num_speculative_blocks=5,
+        builder_cls=Glm5NextGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    first, follower, reference = [_make_builder(**kwargs) for _ in range(3)]
+    assert not follower.supports_update_block_table
+    # Use the unfused reference for CPU. The first group can still allocate
+    # the same per-layer convolution buffers used by device execution.
+    for builder in (first, follower, reference):
+        monkeypatch.setattr(builder, "_build_fused_metadata", lambda *args, **kwargs: None)
+        builder.compilation_config.static_forward_context = {
+            "layer0": SimpleNamespace(
+                use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=8
+            )
+        }
+    batch = BatchSpec([n + 32 for n in queries], queries)
+    common = create_common_attn_metadata(batch, 16, kwargs["device"])
+    common.is_prefilling = torch.tensor([n != 6 for n in queries])
+    common.block_table_tensor = torch.arange(len(queries) * 16, dtype=torch.int32).view(-1, 16)
+    opts = dict(
+        num_decode_draft_tokens_cpu=torch.tensor([5 if n == 6 else -1 for n in queries], dtype=torch.int32),
+        num_accepted_tokens=torch.ones(len(queries), dtype=torch.int32),
+        num_actual_reqs=len(queries),
+    )
+    source = first.build(0, common, **opts)
+    table = common.block_table_tensor + 1000
+    expected = reference.build(0, common.replace(block_table_tensor=table), **opts)
+    aligned = follower._get_mamba_block_table(table, common.seq_lens, "align")
+    rebound = follower.update_block_table(source, table, aligned_state_indices=aligned)
+    assert follower._conv_output_buffer is not None
+    assert first._conv_output_buffer.data_ptr() != follower._conv_output_buffer.data_ptr()
+    if 6 in queries:
+        conv = rebound.spec_decode_metadata.spec_causal_conv1d
+        assert conv.output_buffer is follower._conv_output_buffer
+        assert conv.cache_indices.data_ptr() == follower._spec_conv_indices.data_ptr()
+    assert source.non_spec_prefill_metadata.chunk is rebound.non_spec_prefill_metadata.chunk
+    _assert_reused_gdn_metadata_matches(rebound, expected)
