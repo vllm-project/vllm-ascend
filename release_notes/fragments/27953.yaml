@@ -1,0 +1,10 @@
+pr: 27953
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8-27B on Ascend A3 with TP2 automatically uses compatible
+      FlashInfer MegaGDN kernels for FP32-state prefill and RecoverSSM
+      speculative verification. Decode shares compatible INT8 NZ weights.
+      Each phase falls back to native GDN when its kernel is unavailable.
+    model: Qwen3.8-27B
+    hardware: [A3]

@@ -38,6 +38,7 @@ except ImportError:
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.mega_gdn import configure_mega_gdn
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -455,6 +456,7 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         if self.use_gdn_recoverssm:
             self.use_replayssm = False
+        configure_mega_gdn(self)
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
 

@@ -233,6 +233,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py: 30
   tests/e2e/pull_request/two_card/ops/test_dequant_swiglu_quant.py: 30
   tests/e2e/pull_request/two_card/ops/test_inplace_partial_rotary_mul.py: 40
+  tests/e2e/pull_request/two_card/ops/test_mega_gdn_nz_alias.py: 30
   tests/e2e/pull_request/two_card/ops/test_moe_gating_top_k_hash.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_bad_words.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_batch_memcpy.py: 30
