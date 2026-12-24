@@ -56,6 +56,9 @@ class TestNPUMMEncoderModelRunner(TestCase):
         encoder = MagicMock()
         encoder.has_cudagraph.return_value = False
         runner.model_state = SimpleNamespace(encoder_runner=encoder)
-        with patch("vllm_ascend.worker.v2.mm_encoder_model_runner.torch_cuda_wrapper"):
+        with (
+            patch("vllm_ascend.worker.v2.mm_encoder_model_runner.torch_cuda_wrapper"),
+            patch("vllm_ascend.worker.v2.mm_encoder_model_runner.communicator_switch"),
+        ):
             self.assertEqual(runner.capture_model(), 0)
         encoder.capture.assert_not_called()
