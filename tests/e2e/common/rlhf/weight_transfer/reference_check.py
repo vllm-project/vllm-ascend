@@ -136,7 +136,7 @@ def reference_serve_args(
 # Reuse a startup reference only for the same model, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
 _REFERENCE_SIGNATURES: dict[
-    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
+    tuple[str, tuple[str, ...], int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
 ] = {}
 
 
@@ -162,6 +162,7 @@ def reference_signature(
     """
     cache_key = (
         case.id,
+        case.quantized_modules,
         payload_seed,
         gpu_memory_utilization,
         tensor_parallel_size,
@@ -326,15 +327,17 @@ def assert_weight_update_matches_reference(
 ) -> None:
     """Compare every live update against independent startup loading.
 
-    Dummy output must differ to prove the payload is observable. The first
+    When available, dummy output must differ from the reference. The first
     update proves that transfer takes effect; repeated reload checks that
     layerwise reload and graph-captured storage preserve the same behavior.
     Comparing updates only to each other could hide consistently wrong loads.
     """
-    assert dummy_signature != reference_signature, (
-        f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
-        "the reference cannot observe the payload"
-    )
+    # Quantized dummy weights have no valid scales until the first transfer.
+    if dummy_signature is not None:
+        assert dummy_signature != reference_signature, (
+            f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
+            "the reference cannot observe the payload"
+        )
     assert len(updated_signatures) == UPDATE_ROUNDS, (
         f"{case.id}: expected {UPDATE_ROUNDS} updates, got {len(updated_signatures)}"
     )

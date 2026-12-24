@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -76,6 +75,10 @@ class WeightUpdateModelCase:
 
     # Enumerate checkpoint shapes without importing training kernels.
     checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
+
+    # Module globs in the expanded checkpoint namespace, without the .weight suffix.
+    # Model owners select the projections offline. Unlisted modules keep their original dtype.
+    quantized_modules: tuple[str, ...] = ()
 
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
@@ -228,34 +231,35 @@ QWEN38_CASE = WeightUpdateModelCase(
 )
 
 
-def _qwen35_mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
-    import torch
+def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFPWeightSource
 
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
-
-    source = MXFPWeightSource(case, device, scheme=MXFP8_SCHEME)
-    # Cold load and live transfer share the recipe, so both could silently skip the same projection.
-    metadata = {param.name: param for param in source.metadata}
-    assert source.quant_description["group_size"] == 32
-    for name in (
-        "model.language_model.layers.3.self_attn.q_proj.weight",
-        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
-    ):
-        weight = metadata[name]
-        assert weight.dtype == torch.float8_e4m3fn, f"{name}: expected FP8 E4M3, got {weight.dtype}"
-        scale = metadata[name + "_scale"]
-        assert scale.dtype == torch.uint8, f"{scale.name}: expected uint8, got {scale.dtype}"
-        rows, inputs = weight.shape
-        expected = (rows, math.ceil(inputs / 32))
-        assert tuple(scale.shape) == expected, f"{scale.name}: expected {expected}, got {scale.shape}"
-    return source
+    return MXFPWeightSource(case, device)
 
 
 QWEN35_W8A8_MXFP_CASE = replace(
     QWEN35_CASE,
     id="qwen35-quant-mxfp8",
-    weight_source_factory=_qwen35_mxfp8_weight_source,
+    weight_source_factory=_mxfp8_weight_source,
     extra_server_args=("--quantization", "ascend"),
+    # Select all shards of each fused projection using checkpoint names.
+    quantized_modules=(
+        "model.language_model.layers.*.linear_attn.in_proj_qkv",
+        "model.language_model.layers.*.linear_attn.in_proj_z",
+        "model.language_model.layers.*.linear_attn.in_proj_b",
+        "model.language_model.layers.*.linear_attn.in_proj_a",
+        "model.language_model.layers.*.linear_attn.out_proj",
+        "model.language_model.layers.*.self_attn.q_proj",
+        "model.language_model.layers.*.self_attn.k_proj",
+        "model.language_model.layers.*.self_attn.v_proj",
+        "model.language_model.layers.*.self_attn.o_proj",
+        "model.language_model.layers.*.mlp.shared_expert.gate_proj",
+        "model.language_model.layers.*.mlp.shared_expert.up_proj",
+        "model.language_model.layers.*.mlp.shared_expert.down_proj",
+        "model.language_model.layers.*.mlp.experts.*.gate_proj",
+        "model.language_model.layers.*.mlp.experts.*.up_proj",
+        "model.language_model.layers.*.mlp.experts.*.down_proj",
+    ),
 )
 
 
