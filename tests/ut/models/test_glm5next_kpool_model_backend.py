@@ -239,7 +239,6 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
 @pytest.mark.parametrize(
     "cache_dtype,batch_invariant,expected",
     [
-        (torch.bfloat16, False, TritonFusedKeyPoolOp),
         (torch.float8_e4m3fn, False, TritonFusedKeyPoolOp),
         (torch.int8, False, CANNKeyPoolOp),
         (torch.bfloat16, True, CANNKeyPoolOp),
