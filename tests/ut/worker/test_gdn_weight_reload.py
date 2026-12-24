@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from torch import nn
+from vllm import ModelRegistry
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
 from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
@@ -132,6 +133,30 @@ def test_reload_model_without_gdn_buffer():
     worker.reload_weights(weights_iterator=[("weight", replacement)], weights_path=None, is_checkpoint_format=False)
     torch.testing.assert_close(model.weight, replacement)
     assert list(model.named_buffers()) == []
+
+
+def test_kernel_format_reload_refreshes_nano_gdp_filter_in_place():
+    if "Mistral5ForCausalLM" not in ModelRegistry.get_supported_archs():
+        pytest.skip("requires vLLM's Mistral 5 implementation")
+    from vllm_ascend.models.mistral5.attention import NanoGDP
+
+    layer = NanoGDP.__new__(NanoGDP)
+    nn.Module.__init__(layer)
+    layer.conv1d = nn.Linear(4, 3, bias=False)
+    worker = _make_worker(layer)
+    worker.model_runner.compilation_config = SimpleNamespace(static_forward_context={"gdp": layer})
+    with torch.inference_mode():
+        captured_filter = layer._conv_filter()
+    before = captured_filter.clone()
+    replacement = layer.conv1d.weight.detach() + 2
+
+    worker.reload_weights(
+        weights_iterator=[("conv1d.weight", replacement)], weights_path=None, is_checkpoint_format=False
+    )
+
+    assert layer._conv_filter() is captured_filter
+    assert not torch.equal(captured_filter, before)
+    torch.testing.assert_close(captured_filter, replacement.T, rtol=0, atol=0)
 
 
 def test_failed_reload_does_not_refresh_gdn_bias():

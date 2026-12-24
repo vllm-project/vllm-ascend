@@ -1731,6 +1731,10 @@ class NPUWorker(GPUWorker):
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
+        for layer in self._forward_context_layers():
+            refresh = getattr(layer, "refresh_gdp_conv_filter", None)
+            if refresh is not None:
+                refresh()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:

@@ -62,12 +62,18 @@ class NanoGDP(MistralGDPAttention):
     def _conv_filter(self):
         """The filter as [inputs, dim], the layout both convolution kernels read.
 
-        The projection stores it as [dim, inputs]. Nano never reloads weights,
-        so transpose once instead of on every layer of every step.
+        The projection stores it as [dim, inputs]. Reuse the transposed copy
+        between weight updates.
         """
         if self._conv_filter_t is None:
             self._conv_filter_t = self.conv1d.weight.T.contiguous()
         return self._conv_filter_t
+
+    @torch.inference_mode()
+    def refresh_gdp_conv_filter(self) -> None:
+        if self._conv_filter_t is not None:
+            # Captured decode graphs keep the address of the original copy.
+            self._conv_filter_t.copy_(self.conv1d.weight.T)
 
     def _prefill_conv(self, mixed, conv_cache, offsets, slots, has_state):
         """Filter each prompt and update its token history in the given slots."""

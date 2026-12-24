@@ -166,7 +166,6 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertIsNone(prefill.step_checkpoint_offsets)
 
         # The planner's token offsets become whole 64-step kernel chunks.
-        meta.non_spec_prefill_metadata = None
         meta.checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([0, 0, 64], dtype=torch.int32))
         builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.arange(4))
         step_checkpoints = meta.non_spec_prefill_metadata.step_checkpoint_offsets.tolist()

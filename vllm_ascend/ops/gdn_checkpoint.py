@@ -30,6 +30,8 @@ def initialize_gdn_checkpoints(layer) -> None:
         or config.parallel_config.use_ubatching
         or layer.head_k_dim != 128
         or layer.head_v_dim not in (64, 128)
+        # The output kernel needs a full 128-wide value tile.
+        or getattr(layer, "prefill_state_v_dim", layer.head_v_dim) != 128
     ):
         return
     if not _supports_checkpoint_boundary_policy(config):
