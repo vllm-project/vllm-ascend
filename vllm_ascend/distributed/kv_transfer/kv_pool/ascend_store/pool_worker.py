@@ -25,7 +25,6 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     is_mamba_group,
     is_mamba_prefix_caching_group,
-    maybe_convert_block_hash,
 )
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -93,7 +92,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     KeyMetadata,
     block_hash_to_bytes,
     block_hash_to_str,
-    get_block_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
@@ -2054,17 +2052,8 @@ class KVPoolWorker(BaseKVPoolWorker):
                     )
                 )
             }
-            stored_events: list[BlockStored] = []
-            group_hashes = get_block_hashes(
-                req_meta.block_hashes,
-                self.block_size,
-                self.token_database.hash_block_size,
-            )
-            # Match the block selection and ordering used to build PUT keys.
-            # Without DCP, PCP ranks own disjoint blocks; with DCP shard
-            # ownership follows the sending thread's write mapping (group
-            # rotation for replicated KV, full write otherwise), matching PUT.
-            shard_rank, shard_size = send_thread.block_write_sharding(0)
+            # Use the same shard and save frontier as the PUT, then let the
+            # common event builder attach the hash lookahead for each block.
             store_chunks = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,
@@ -2073,31 +2062,14 @@ class KVPoolWorker(BaseKVPoolWorker):
                 shard_rank=shard_rank,
                 shard_size=shard_size,
             )
-            for relative_idx, (start, end, _base_key, _hash, _block_id) in enumerate(
-                chunk for chunk in store_chunks if chunk[1] > save_start_token
-            ):
-                if relative_idx not in completed_block_indices:
-                    continue
-                block_idx = start // self.block_size
-                if block_idx >= len(group_hashes):
-                    continue
-                block_hash = maybe_convert_block_hash(group_hashes[block_idx])
-                parent_hash = maybe_convert_block_hash(group_hashes[block_idx - 1]) if block_idx > 0 else None
-                token_ids = send_thread.get_event_token_ids(req_meta, start, end)
-                stored_events.append(
-                    BlockStored(
-                        block_hashes=[block_hash],
-                        parent_block_hash=parent_hash,
-                        token_ids=token_ids,
-                        block_size=self.block_size,
-                        lora_id=None,
-                        medium="cpu",
-                        lora_name=None,
-                        group_idx=0,
-                    )
+            stored_ranges = [
+                (start, end)
+                for relative_idx, (start, end, *_) in enumerate(
+                    chunk for chunk in store_chunks if chunk[1] > save_start_token
                 )
-            if stored_events:
-                send_thread.update_kv_event(stored_events)
+                if relative_idx in completed_block_indices
+            ]
+            send_thread._record_cpu_store_events(req_meta, 0, token_len, stored_ranges)
         if put_failed:
             qualifier = "partially " if isinstance(put_result, list) else ""
             logger.error("KV store backend %sfailed to put TP-mismatch request %s", qualifier, req_id)
