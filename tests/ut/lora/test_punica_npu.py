@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.lora.ops import torch_ops
 
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -124,6 +125,36 @@ def test_punica_init_selects_backend_and_capture_dispatch(
     routes["decode" if expected_route == "prefill" else "prefill"].assert_not_called()
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+def test_lora_linear_before_first_mapping(device_type) -> None:
+    with (
+        patch(
+            "vllm_ascend.lora.punica_npu.get_current_hardware_profile",
+            return_value=get_hardware_profile(device_type),
+        ),
+        patch("vllm_ascend.lora.punica_npu.get_ascend_device_type", return_value=device_type),
+        patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
+    ):
+        wrapper = PunicaWrapperNPU(8, 2, torch.device("cpu"))
+
+    x = torch.ones(2, 8)
+    y = torch.zeros(2, 4)
+    a = (torch.ones(2, 1, 2, 8),)
+    b = (torch.ones(2, 1, 4, 2),)
+    with (
+        patch("vllm_ascend.lora.punica_npu.lora_linear") as linear,
+        patch("vllm.lora.punica_wrapper.utils.async_tensor_h2d", side_effect=torch.tensor),
+    ):
+        # The multimodal encoder profiles the base model before any request.
+        wrapper.add_lora_linear(y, x, a, b, 1.0, (4,))
+        linear.assert_not_called()
+
+        mapping = LoRAMapping((1, 1), (1,), is_prefill=True, type=LoRAMappingType.TOWER)
+        wrapper.update_metadata(mapping, [1, None], max_loras=2, vocab_size=32)
+        wrapper.add_lora_linear(y, x, a, b, 1.0, (4,))
+        linear.assert_called_once()
+
+
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
 def test_lora_without_native_schemas(device_type):
     with (
@@ -133,7 +164,9 @@ def test_lora_without_native_schemas(device_type):
         patch.object(triton_ops, "HAS_TRITON", False),
     ):
         wrapper = PunicaWrapperNPU(4, 4, torch.device("cpu"))
-        wrapper._sampler_indices[:3].copy_(torch.tensor([1, -1, 0]))
+        mapping = LoRAMapping((2, 0, 1), (2, 0, 1), is_prefill=False)
+        with patch("vllm.lora.punica_wrapper.utils.async_tensor_h2d", side_effect=torch.tensor):
+            wrapper.update_metadata(mapping, [1, 2], 2, 10)
         x = torch.ones(3, 16, dtype=torch.bfloat16)
         a = torch.ones(2, 1, 8, 16, dtype=torch.bfloat16)
         b = torch.ones(2, 1, 2, 8, dtype=torch.bfloat16)

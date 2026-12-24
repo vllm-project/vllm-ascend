@@ -20,6 +20,11 @@ name: E2E-upstream
 on:
   schedule:
     - cron: '0 8 * * 0' # every Sunday at 8:00
+  pull_request:
+    branches:
+      - 'main'
+      - '*-dev'
+      - 'releases/v*'
 # Bash shells do not use ~/.profile or ~/.bashrc so these shells need to be explicitly
 # declared as "shell: bash -el {0}" on steps that need to be properly activated.
 # It's used to activate ascend-toolkit environment variables.
@@ -78,13 +83,14 @@ jobs:
         strategy:
           fail-fast: false
           matrix:
-            part: [0, 1, 2, 3, 4, 5, 6, 7]
+            part: [0]
+            #part: [0, 1, 2, 3, 4, 5, 6, 7]
             num_npus: [1]
         container:
           image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
           env:
             VLLM_LOGGING_LEVEL: ERROR
-            HF_HUB_OFFLINE: 1
+            HF_HUB_OFFLINE: 0
             VLLM_MEDIA_CACHE: /root/.cache/vllm/media
             VLLM_MEDIA_CACHE_TTL_HOURS: 876000
         steps:
@@ -197,11 +203,12 @@ jobs:
               python3 ../.github/workflows/scripts/run_suite.py \
                 --suite e2e-upstream_singlecard \
                 --auto-partition-id "${{ matrix.part }}" \
-                --auto-partition-size 8 \
+                --auto-partition-size 1 \
                 --continue-on-error
 
     e2e-upstream_multicard:
-        runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
+        runs-on: linux-aarch64-a2b3-0
+        #runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
         needs: [resolve-tag, ensure-csrc-cache]
         strategy:
           fail-fast: false
@@ -313,7 +320,8 @@ jobs:
                 --continue-on-error
               
     e2e-upstream_online:
-        runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
+        runs-on: linux-aarch64-a2b3-0
+        #runs-on: linux-aarch64-a2b3-${{ matrix.num_npus }}
         needs: [resolve-tag, ensure-csrc-cache]
         strategy:
           fail-fast: false

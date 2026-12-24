@@ -1,0 +1,7 @@
+pr: 28030
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure with NPU error 507057 that could occur when
+      profiling the vision encoder of multimodal models such as Qwen2-VL
+      with LoRA enabled.
