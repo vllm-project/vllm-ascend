@@ -1528,6 +1528,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
 @support_torch_compile
 class MiniMaxM3Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
+    _shard_pp_activations = False
+    _incoming_aux_keys: tuple[str, ...] = ()
     # vLLM #50514 validates and relays the model's existing PP aux payload.
     supports_aux_hidden_states_over_pp = True
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
@@ -1573,16 +1575,51 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.layers",
         )
 
+        pc = vllm_config.parallel_config
+        spec = vllm_config.speculative_config
+        self._shard_pp_activations = (
+            spec is not None
+            and spec.method == "dspark"
+            and pc.use_sequence_parallel_moe
+            and pc.pipeline_parallel_size == 4
+            and pc.tensor_parallel_size == 4
+            and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
+            and model_config.enforce_eager
+            and get_ascend_device_type() == AscendDeviceType.A3
+        )
         self._init_m3_qkv_fusion(vllm_config)
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
-        self.make_empty_intermediate_tensors = make_pp_empty_intermediate_tensors(
-            self,
-            make_empty_intermediate_tensors_factory(["hidden_states", "residual"], config.hidden_size),
+        if self._shard_pp_activations:
+            # The runner assigns auxiliary layers after construction, before allocation.
+            self.make_empty_intermediate_tensors = self._make_sharded_pp_tensors
+        else:
+            self.make_empty_intermediate_tensors = make_pp_empty_intermediate_tensors(
+                self,
+                make_empty_intermediate_tensors_factory(["hidden_states", "residual"], config.hidden_size),
+            )
+
+    def _make_sharded_pp_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        keys = ["hidden_states", "residual", *self._incoming_aux_keys]
+        return make_empty_intermediate_tensors_factory(keys, self.config.hidden_size, sequence_parallel=True)(
+            batch_size, dtype, device
         )
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        upstream, local = EagleModelMixin.aux_hidden_state_slot_keys(self)
+        if not self._shard_pp_activations:
+            return upstream, local
+        # The model receives, forwards and materializes these named tensors.
+        # Do not let PPHandler replace their shard buffers with full-size ones
+        # or append them a second time. Preserve sender and final count checks.
+        assert self._incoming_aux_keys == upstream
+        outgoing = () if get_pp_group().is_last_rank else local + upstream
+        return (), outgoing
 
     def _init_m3_qkv_fusion(self, config: VllmConfig) -> None:
         """Bind local norm-quant fusion or AGMM for eligible packed QKV projections."""
@@ -1603,7 +1640,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             v3_max_rows = None
 
         # A3 only binds AGMM to sharded inputs.
-        start = self.start_layer if supports_mx_norm else self.start_layer + 1
+        start = self.start_layer
+        if not supports_mx_norm and (not self._shard_pp_activations or get_pp_group().is_first_rank):
+            start += 1
         for index, layer in enumerate(islice(self.layers, start, self.end_layer), start):
             attn = layer.self_attn
             proj = attn.qkv_proj
@@ -1650,7 +1689,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
             aux_hidden_states: list[torch.Tensor] = []
-            self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, residual)
+            if self._shard_pp_activations and 0 in self.aux_hidden_state_layers:
+                self._maybe_add_hidden_state(aux_hidden_states, 0, sp_shard(hidden_states), None)
+            else:
+                self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, residual)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -1658,7 +1700,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             # Annotated in the first-rank branch above; mypy flags a redefinition.
             aux_hidden_states = []
 
-        hidden_states_are_sp = False
+        # A one-token shard and the full activation can have equal row counts.
+        hidden_states_are_sp = self._shard_pp_activations and not pp_group.is_first_rank
         sp_forward_context = None
         original_is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -1669,7 +1712,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             start=self.start_layer,
         ):
             if sp_forward_context is not None:
-                if layer.use_sequence_parallel and not hidden_states_are_sp:
+                if layer.use_sequence_parallel and (idx == self.start_layer or not hidden_states_are_sp):
                     sp_forward_context.is_padding = sp_padding_mask(original_is_padding, positions)
                 elif hidden_states_are_sp and not layer.use_sequence_parallel:
                     sp_forward_context.is_padding = original_is_padding
@@ -1682,11 +1725,13 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             hidden_states_are_sp = layer.use_sequence_parallel
             if hidden_states_are_sp:
                 if idx + 1 in self.aux_hidden_state_layers:
-                    # EAGLE3 consumes the residual-added full token layout.
-                    # Gather only requested snapshots, not both outputs per layer.
-                    auxiliary = hidden_states + residual
-                    auxiliary = sp_all_gather(auxiliary)[: positions.shape[0]]
-                    self._maybe_add_hidden_state(aux_hidden_states, idx + 1, auxiliary, None)
+                    if self._shard_pp_activations and not pp_group.is_last_rank:
+                        # A residual-added snapshot owns its storage. Preserve TP rows.
+                        self._maybe_add_hidden_state(aux_hidden_states, idx + 1, hidden_states, residual)
+                    else:
+                        auxiliary = hidden_states + residual
+                        auxiliary = sp_all_gather(auxiliary)[: positions.shape[0]]
+                        self._maybe_add_hidden_state(aux_hidden_states, idx + 1, auxiliary, None)
             else:
                 self._maybe_add_hidden_state(aux_hidden_states, idx + 1, hidden_states, residual)
 
@@ -1696,19 +1741,29 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             sp_forward_context.is_padding = original_is_padding
 
         if not pp_group.is_last_rank:
-            if hidden_states_are_sp:
-                # PP transport carries full-token tensors. The next stage can
-                # start a fresh SP region after receiving them.
+            if hidden_states_are_sp and not self._shard_pp_activations:
+                # PP without the MiniMax shard contract still requires full tensors.
                 assert residual is not None
                 hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
                 residual = sp_all_gather(residual)[: positions.shape[0]]
-            intermediate_tensors = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
-            return IntermediateTensors(
-                {**intermediate_tensors.tensors, **self.pack_local_aux_hidden_states(aux_hidden_states)}
-            )
+            payload = {"hidden_states": hidden_states, "residual": residual}
+            payload.update(self.pack_local_aux_hidden_states(aux_hidden_states))
+            if self._incoming_aux_keys:
+                assert intermediate_tensors is not None
+                # Preserve PPHandler's wire order: model outputs, local taps, earlier taps.
+                for key in self._incoming_aux_keys:
+                    payload[key] = intermediate_tensors[key]
+            return IntermediateTensors(payload)
         hidden_states, _ = self.norm(hidden_states, residual)
         if hidden_states_are_sp:
             hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
+
+        if self._incoming_aux_keys:
+            assert intermediate_tensors is not None
+            # Restore only the incoming taps. Local last-stage taps already have full rows.
+            aux_hidden_states = [
+                sp_all_gather(intermediate_tensors[key])[: positions.shape[0]] for key in self._incoming_aux_keys
+            ] + aux_hidden_states
 
         # Order the states by global layer position: everything relayed by the
         # upstream stages comes before this stage's own captures.
@@ -1722,6 +1777,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             EagleModelMixin._set_aux_hidden_state_layers(self, layers)
         else:
             EagleModelMixin._set_aux_hidden_state_layers(self, ())
+        if self._shard_pp_activations:
+            self._incoming_aux_keys = EagleModelMixin.aux_hidden_state_slot_keys(self)[0]
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self._set_aux_hidden_state_layers(layers)

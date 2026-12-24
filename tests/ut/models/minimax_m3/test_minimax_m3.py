@@ -251,6 +251,65 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             torch.testing.assert_close(actual, expected)
             self.assertEqual(len(actual[1]), 5)
 
+    def test_dspark_pp_shards_relay_and_restore_all_snapshots(self):
+        from vllm.v1.worker.gpu.pp_utils import PPHandler
+
+        class TargetLayer(nn.Module):
+            use_sequence_parallel = True
+
+            def forward(self, positions, hidden, residual, input_is_sequence_parallel=False):
+                entries.append(input_is_sequence_parallel)
+                shard = hidden[:rows]
+                return shard + 1, shard * 10
+
+        # All rows have identical values, so a repeated local shard simulates TP4.
+        for tokens in (1, 5, 16):
+            rows = (tokens + 3) // 4
+            entries = []
+            incoming = None
+            cuts = (0, 1, 2, 4, 6)
+            for stage, (start, end) in enumerate(zip(cuts, cuts[1:])):
+                group = SimpleNamespace(world_size=4, is_first_rank=stage == 0, is_last_rank=stage == 3)
+                model = MiniMaxM3Model.__new__(MiniMaxM3Model)
+                nn.Module.__init__(model)
+                model.start_layer, model.end_layer = start, end
+                model.layers = nn.ModuleList([TargetLayer() for _ in range(6)])
+                model._enable_eagle3_aux_hidden_states = True
+                model._shard_pp_activations = True
+                model.config = SimpleNamespace(hidden_size=3)
+                model.make_empty_intermediate_tensors = model._make_sharded_pp_tensors
+                model.norm = lambda hidden, residual: (hidden + residual, None)
+                with (
+                    self.subTest(tokens=tokens, stage=stage),
+                    patch.object(m3, "get_pp_group", return_value=group),
+                    patch.object(m3, "is_forward_context_available", return_value=False),
+                    patch.object(m3, "sp_shard", side_effect=lambda x, n=rows: x[:n]),
+                    patch.object(m3, "sp_all_gather", side_effect=lambda x: x.repeat(4, 1)) as gather,
+                    patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
+                    patch("vllm.distributed.parallel_state.model_parallel_is_initialized", return_value=True),
+                    patch("vllm.model_executor.models.utils.get_tensor_model_parallel_world_size", return_value=4),
+                    patch("vllm.v1.worker.gpu.pp_utils.get_tp_group", return_value=SimpleNamespace(world_size=4)),
+                ):
+                    model.set_aux_hidden_state_layers((0, 1, 2, 4, 6))
+                    handler = SimpleNamespace(device="cpu", relay_positions=False)
+                    PPHandler.configure_aux_hidden_state_relay(handler, SimpleNamespace(model=model))
+                    if incoming is not None:
+                        buffers = PPHandler.allocate_intermediate_tensors(handler, model, torch.float32, 17, 1)
+                        self.assertEqual(handler.sequence_parallel, set(incoming.tensors))
+                        self.assertTrue(all(t.shape == (5, 3) for t in buffers.tensors.values()))
+                    embeds = torch.ones(tokens, 3) if group.is_first_rank else None
+                    output = model.forward(None, torch.arange(tokens), incoming, inputs_embeds=embeds)
+                    if not group.is_last_rank:
+                        gather.assert_not_called()
+                        incoming = PPHandler.relay_aux_hidden_states(handler, incoming, output)
+                        self.assertTrue(all(t.shape == (rows, 3) for t in incoming.tensors.values()))
+                    else:
+                        hidden, aux = PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
+                        self.assertEqual(len(aux), 5)
+                        for tensor, value in zip([*aux, hidden], [1, 12, 23, 45, 67, 67]):
+                            torch.testing.assert_close(tensor, torch.full((tokens, 3), float(value)))
+            self.assertEqual(entries, [False, True, True, True, True, True])
+
     def test_dspark_receives_residual_added_auxiliary_states(self):
         class _TargetLayer(nn.Module):
             use_sequence_parallel = False
@@ -997,6 +1056,33 @@ class TestAGMMIntegration(unittest.TestCase):
                 self.assertFalse(hasattr(layer.self_attn, "agmm_modules"))
             self.assertEqual(packed.self_attn.agmm_modules, (packed.input_layernorm, packed.self_attn.qkv_proj))
             self.assertNotIn(packed.input_layernorm, packed.self_attn.children())
+
+            # A receiving stage can also fuse its first projection when it receives SP rows.
+            config.parallel_config = SimpleNamespace(
+                use_sequence_parallel_moe=True,
+                pipeline_parallel_size=4,
+                tensor_parallel_size=4,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+            )
+            config.model_config.enforce_eager = True
+            config.speculative_config = SimpleNamespace(method="dspark")
+            for obj, field, value in (
+                (config.model_config, "enforce_eager", False),
+                (config.speculative_config, "method", "eagle3"),
+                (config.parallel_config, "prefill_context_parallel_size", 2),
+                (config.parallel_config, "tensor_parallel_size", 2),
+                (config.parallel_config, "pipeline_parallel_size", 1),
+            ):
+                supported_proj.side_effect = [False, True]
+                with self.subTest(field=field), patch.object(obj, field, value):
+                    self.assertFalse(MiniMaxM3Model(vllm_config=config)._shard_pp_activations)
+            supported_proj.side_effect = [True, False, True]
+            with patch.object(m3, "get_ascend_device_type", return_value=m3.AscendDeviceType.A3):
+                model = MiniMaxM3Model(vllm_config=config)
+            self.assertTrue(model._shard_pp_activations)
+            self.assertEqual(first.self_attn.agmm_modules, (first.input_layernorm, first.self_attn.qkv_proj))
+            self.assertFalse(hasattr(unsupported.self_attn, "agmm_modules"))
 
     def test_small_eager_batch_dispatches_without_gathering_twice(self):
         decoder = Mock(use_sequence_parallel=True, is_layer_sparse=False)

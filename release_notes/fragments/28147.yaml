@@ -1,0 +1,8 @@
+pr: 28147
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3.1-Flash now keeps activations and DSpark hidden states sharded
+      between pipeline stages on A3 with eager execution, PP4, TP4 and sequence
+      parallelism. With DSpark 7 and a full 32,768-token prefill batch, this
+      reduced pipeline activation traffic by 75%.
