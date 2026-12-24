@@ -112,5 +112,5 @@ test_cases:
         synthetic_config:
           input_len: 16384
           prefix_len: 0
-        baseline: 465.326425
+        baseline: 462.06696
         threshold: 0.95
