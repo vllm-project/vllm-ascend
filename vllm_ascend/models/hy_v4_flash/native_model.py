@@ -149,13 +149,6 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
-    # Packed cache pages include IndexPool and position state. Mooncake V2 pull
-    # copies these replicated MLA pages whole, including across unequal TP sizes.
-    transfer = vllm_config.kv_transfer_config
-    if transfer is not None and (
-        transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
-    ):
-        raise ValueError("HYV4 Flash Ascend PD requires MooncakeConnectorV2 in pull mode")
     if vllm_config.lora_config is not None:
         raise ValueError("HYV4 Flash Ascend does not support LoRA")
     if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
