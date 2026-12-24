@@ -58,8 +58,7 @@ Choose a Hy4.1-Flash runtime image for your container environment. Check the [vL
 
 | Image Variant | Image |
 | --- | --- |
-| Ubuntu | `<HY41_UBUNTU_IMAGE>` |
-| openEuler | `<HY41_OPENEULER_IMAGE>` |
+| Ubuntu | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5) |
 
 On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
 
