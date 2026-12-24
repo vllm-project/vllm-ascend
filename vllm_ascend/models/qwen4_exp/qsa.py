@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -54,6 +55,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -98,6 +100,11 @@ from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import qsa_indexer_prepare
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_kv import qsa_c8_main_prepare
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import (
+    QSAIndexerCacheOutput,
+    QSAIndexerMetadataBatch,
+    build_qsa_indexer_metadata,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
     INDEXER_MXFP4_KEY_BYTES,
@@ -2278,6 +2285,9 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
 
 qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
+_QSA_METADATA_HAS_COMMON_SLOT_MAPPING = any(
+    field.name == "common_slot_mapping" for field in fields(qsa_indexer.QSAIndexerMetadata)
+)
 
 class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     # Like the main QSA builder, rebuild draft metadata through the Ascend dispatcher.
@@ -2318,7 +2328,10 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
                 query_start_loc_cpu=query_start_loc_cpu,
                 _token_to_req_indices_cache=None,
             )
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        # DCP reads logical positions and rewrites compressed slots in this build.
+        # Use the synchronous builder so no deferred kernel can overwrite them.
+        build = QSAIndexerMetadataBuilder.build if use_dcp else AscendQSAStateMetadataBuilder.build
+        metadata = build(self, common_prefix_len, common_attn_metadata, fast_build)
         write_common = common_attn_metadata
         write = metadata
         if context is not None and (full_pcp_graph or context.local_token_indices is not None):
@@ -2328,6 +2341,7 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
             num_write_reqs = batch.num_reqs_after_padding if full_pcp_graph else batch.num_reqs
             write_common = get_sfa_pcp_global_metadata(common_attn_metadata, context, group).replace(
                 num_actual_tokens=num_write_tokens,
+                num_mapped_tokens=batch.num_tokens,
                 num_input_tokens=num_write_tokens,
                 num_reqs=num_write_reqs,
                 seq_lens=batch.seq_lens[:num_write_reqs],
@@ -2340,7 +2354,7 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
                 _token_to_req_indices_cache=None,
             )
             metadata.pcp_context = context
-            write = metadata.write_metadata = self.write_builder.build(common_prefix_len, write_common, fast_build)
+            write = metadata.write_metadata = build(self.write_builder, common_prefix_len, write_common, fast_build)
         if use_dcp and not self.is_circular_buffer:
             assert self.vllm_config is not None
             parallel = self.vllm_config.parallel_config

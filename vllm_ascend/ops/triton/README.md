@@ -196,6 +196,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/qsa_c8_main_q_gate.py](qwen4_exp/qsa_c8_main_q_gate.py) | [A2/A3 INT8 C8 QSA main Q RMSNorm+MRoPE, Gate split and C8 Q quantization](docs/qsa_c8_main_prepare.md) |
 | [qwen4_exp/qsa_hisparse.py](qwen4_exp/qsa_hisparse.py) | [QSA HiSparse index expansion](docs/qsa_hisparse.md) |
 | [qwen4_exp/qsa_metadata.py](qwen4_exp/qsa_metadata.py) | [QSA, GBSA and PLE step metadata](docs/qwen4_exp_step_metadata.md) |
+| [qwen4_exp/qsa_indexer_metadata.py](qwen4_exp/qsa_indexer_metadata.py) | [QSA token coordinates and paired raw and compressed cache slots](docs/build_qsa_indexer_metadata.md) |
 | [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_kv_rows.py](qwen4_exp/store_qsa_c8_kv_rows.py) | [A2/A3 INT8 GBSA strided KV cache writes](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_rows.py](qwen4_exp/store_qsa_c8_rows.py) | [A2/A3 INT8 QLI-v2 strided compressed-key cache writes](docs/qwen4_exp_c8.md) |
