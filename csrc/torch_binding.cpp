@@ -589,6 +589,10 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
                 "the first dimension of x, y, indices should be same");
     TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
+#if defined(ASCEND_PLATFORM_310P)
+    TORCH_CHECK(x.size(1) % 16 == 0,
+                "bgmv_shrink requires hidden_in to be a multiple of 16 on Ascend 310P, got ", x.size(1));
+#endif
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
@@ -670,6 +674,10 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
     TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
+#if defined(ASCEND_PLATFORM_310P)
+    TORCH_CHECK(x.size(1) % 16 == 0,
+                "sgmv_shrink requires hidden_in to be a multiple of 16 on Ascend 310P, got ", x.size(1));
+#endif
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* lora_indices_ptr = lora_indices.data_ptr();
