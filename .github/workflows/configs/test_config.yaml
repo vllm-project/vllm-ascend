@@ -74,6 +74,7 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
     - tests/e2e/pull_request/one_card/test_mistral_large4.py
     - tests/e2e/pull_request/two_card/test_mistral_large4.py
+    - tests/e2e/pull_request/four_card/test_hy4_flash.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -131,6 +132,7 @@ accuracy_tests:
   - tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py
   - tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py
   - tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py
+  - tests/e2e/pull_request/four_card/test_hy4_flash.py
 
 # === Runner Mapping ===
 # Maps test paths to logical partitions using regex patterns.
@@ -192,6 +194,9 @@ runner_mapping:
   tests/e2e/pull_request/one_card/test_hisparse_(attention|integration|prefill_staging)\.py$:
     default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
+    default: a5-4
+  # HY4 Flash block-FP8 with DFly requires Ascend 950DT (A5).
+  tests/e2e/pull_request/four_card/test_hy4_flash\.py$:
     default: a5-4
   tests/e2e/pull_request/one_card:
     default: a2-1
