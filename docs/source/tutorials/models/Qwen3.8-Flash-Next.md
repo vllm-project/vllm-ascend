@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.8-Flash-Next is a multimodal Mixture-of-Experts (MoE) model and an experimental preview of the architecture that will underpin Qwen4. Its language model combines Gated DeltaNet (GDN) and Qwen Sparse Attention (QSA), gated residual connections, Position Learning Enhancement (PLE), and a native Multi-Token Prediction (MTP) head.
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and MemCache three-tier pooling deployment.
 
-Qwen3.8-Flash-Next (experimental) was first supported in `vllm-ascend:v0.26.0rc`. The examples use W4A8 checkpoints (W4A8-MXFP on 950DT products). For the best performance, it is recommended to use **vLLM-Ascend v0.32.0rc** (`releases/v0.32.0rc`).
+Qwen3.8-Flash-Next (experimental) was first supported in `vllm-ascend:v0.26.0rc`. The examples use W4A8 checkpoints (W4A8-MXFP on 950DT products). For the best performance, it is recommended to use **vLLM Ascend v0.32.0rc** (`releases/v0.32.0rc`).
 
 !!! warning
 
@@ -42,7 +42,7 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD r
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+Refer to [using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for the complete installation guide.
 
 Select the image for your target hardware.
 
@@ -112,7 +112,7 @@ Select the image for your target hardware.
 
 The A2/A3 `/etc/hccn.conf` mount supplies the communication configuration for the PD examples; check that the host file exists, and omit this mount if running only colocated deployment.
 
-Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM-Ascend can be imported:
+Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM Ascend can be imported:
 
 ```bash
 python -c "import vllm, vllm_ascend; print('vllm and vllm-ascend are ready')"
@@ -120,7 +120,7 @@ python -c "import vllm, vllm_ascend; print('vllm and vllm-ascend are ready')"
 
 ### 4.2 Source Code Installation
 
-For source installation on A2 series, A3 series, or 950DT products, follow the [installation guide](../../getting_started/installation.md#installation-existing-cann-install).
+For source installation on A2 series, A3 series, or 950DT products, follow the [installation guide](../../getting_started/installation.md#installation-software-environment).
 
 Initialize the CANN and ATB environments in the serving shell as described in the installation guide. For multi-node deployment, set up the environment on each node.
 
@@ -480,7 +480,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     Before starting:
 
     - Expose the required devices, mount `/etc/hccn.conf`, and use `--shm-size=128g`. Provide sufficient host memory for Engram CPU offload and DP shared memory.
-    - Run P and D in separate terminals. After both APIs are ready, start the proxy on the prefill host from the vLLM-Ascend repository root.
+    - Run P and D in separate terminals. After both APIs are ready, start the proxy on the prefill host from the vLLM Ascend repository root.
 
     **Prefill:**
 
@@ -1151,7 +1151,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     **Proxy:**
 
-    On the Prefill host, check that all five model endpoints respond, then start the proxy from the vLLM-Ascend repository root.
+    On the Prefill host, check that all five model endpoints respond, then start the proxy from the vLLM Ascend repository root.
 
     ```bash
     PREFILL_HOST="<PREFILL_LOCAL_IP>"
@@ -1308,7 +1308,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     **Proxy:**
 
-    Check that all five model endpoints respond, then start the proxy from the vLLM-Ascend repository root.
+    Check that all five model endpoints respond, then start the proxy from the vLLM Ascend repository root.
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -1431,7 +1431,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     **Proxy:**
 
-    After both model APIs are ready, run the proxy from the vLLM-Ascend repository root:
+    After both model APIs are ready, run the proxy from the vLLM Ascend repository root:
 
     ```bash
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
@@ -1485,7 +1485,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
     This example uses two eight-device A2 series hosts. Prefill uses TP2 × PP4 × DP1 (EP2) on `PREFILL_HOST`, and Decode uses TP2 × DP4 (EP8) on `DECODE_HOST`. Each host uses devices 0–7. Set the two service addresses and the local network interface in the commands.
 
-    Prepare the A2 containers as in [Section 5.2](#52-basic-pd-separation-deployment) and run each command on its designated host. Stop any deployment already using ports 25568, 25569, or 25570 on these hosts. After both model APIs are ready, run the proxy on the Prefill host from the vLLM-Ascend repository root.
+    Prepare the A2 containers as in [Section 5.2](#52-basic-pd-separation-deployment) and run each command on its designated host. Stop any deployment already using ports 25568, 25569, or 25570 on these hosts. After both model APIs are ready, run the proxy on the Prefill host from the vLLM Ascend repository root.
 
     **Prefill:**
 
@@ -1641,7 +1641,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
     This example uses one 16-device A3 series host. Prefill uses TP2 × PP4 × DP1 (EP2) on devices 0–7. Decode uses TP2 × DP4 (EP8) on devices 8–15. Set `local_ip` and `nic_name` in the commands for the serving host.
 
-    Prepare the container as in [Section 5.2](#52-basic-pd-separation-deployment) and run Prefill and Decode in separate terminals. Stop any A3 deployment already using ports 25568, 25569, or 25570. After both model APIs are ready, run Proxy from the vLLM-Ascend repository root.
+    Prepare the container as in [Section 5.2](#52-basic-pd-separation-deployment) and run Prefill and Decode in separate terminals. Stop any A3 deployment already using ports 25568, 25569, or 25570. After both model APIs are ready, run Proxy from the vLLM Ascend repository root.
 
     **Prefill:**
 
@@ -1986,7 +1986,7 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
 Prepare the container, SSD mapping, configuration directory, and A2 HDK requirement in [Section 4.3](#43-docker-for-three-tier-pd-pooling). Run the following inside the container. A3 HCCS also requires LingQu Computing Network 1.5 or later; see the [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for runtime dependencies.
 
-Use the same vLLM-Ascend release and compatible MemCache and MemFabric package versions across the pool. Verify cache reuse and SSD restore on the runtime you deploy.
+Use the same vLLM Ascend release and compatible MemCache and MemFabric package versions across the pool. Verify cache reuse and SSD restore on the runtime you deploy.
 
 ```bash
 free -h
@@ -2929,7 +2929,7 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | 950DT products | Prefill (three-tier pooling) | 0–3 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
 | 950DT products | Decode (three-tier pooling) | 4–7 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
 
-Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
+Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long-context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
 
 For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products roles use `HCCL_BUFFSIZE=512`. Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
 
