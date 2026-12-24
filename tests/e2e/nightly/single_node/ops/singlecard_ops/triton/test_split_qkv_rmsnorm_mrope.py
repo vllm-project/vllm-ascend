@@ -538,3 +538,41 @@ def test_joint_indexer_qk_and_payload(rows, separate, planar_kv):
         assert actual_payload.shape == (rows, 0)
     else:
         torch.testing.assert_close(actual_payload, payload, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@torch.inference_mode()
+def test_qwen_mrope_fp32_unit_offset():
+    # Each head has mean square 2.5. The offset is exactly halfway between
+    # adjacent BF16 values at 1, but it affects the final normalized output.
+    x = torch.tensor([1, 2], dtype=torch.bfloat16).repeat(1, 128)
+    qkv = x.repeat(1, 6)
+    delta = torch.full((256,), 2**-8, dtype=x.dtype)
+    cos_sin = torch.zeros(3, 1, 64, dtype=x.dtype)
+    cos_sin[..., :32] = 1
+    q, k, v, gate = triton_split_qkv_rmsnorm_mrope(
+        qkv=qkv.npu(),
+        q_weight=delta.npu(),
+        k_weight=delta.npu(),
+        cos_sin=cos_sin.npu(),
+        num_q_heads=2,
+        num_kv_heads=1,
+        head_size=256,
+        eps=1e-6,
+        mrope_section=[11, 11, 10],
+        is_interleaved=True,
+        rope_dim=64,
+        has_gate=True,
+        fp32_unit_offset=True,
+    )
+    norm = x.float() * torch.rsqrt(x.float().square().mean() + 1e-6)
+    expected = (norm * (1 + delta.float())).bfloat16()
+    assert not torch.equal(expected, (norm * (1 + delta)).bfloat16())
+    assert torch.equal(q.cpu(), expected.repeat(1, 2))
+    assert torch.equal(k.cpu(), expected)
+    assert torch.equal(v.cpu(), x)
+    assert torch.equal(gate.cpu(), x.repeat(1, 2))

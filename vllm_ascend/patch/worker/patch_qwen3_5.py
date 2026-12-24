@@ -147,10 +147,15 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             if cos_sin.dtype != qkv.dtype:
                 cos_sin = cos_sin.to(qkv.dtype)
 
+            # GemmaRMSNorm forms 1 + weight in FP32. Rounding it to BF16
+            # here can erase a trained offset before it scales Q or K.
+            qw, kw = self.q_norm.weight, self.k_norm.weight
+            fp32_unit_offset = qw.dtype == kw.dtype == torch.bfloat16
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
+                q_weight=qw if fp32_unit_offset else 1.0 + qw,
+                k_weight=kw if fp32_unit_offset else 1.0 + kw,
+                fp32_unit_offset=fp32_unit_offset,
                 cos_sin=cos_sin,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,

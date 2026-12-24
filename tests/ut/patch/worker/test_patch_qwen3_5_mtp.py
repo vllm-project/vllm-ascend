@@ -150,3 +150,40 @@ def test_qwen3_5_mtp_forward_returns_intermediate_tensors_on_non_last_pp_rank():
     assert torch.equal(output["hidden_states"], torch.full((1, 4), 3.0))
     assert torch.equal(output["residual"], torch.full((1, 4), 4.0))
     predictor.norm.assert_not_called()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_qwen3_5_mrope_preserves_small_norm_offsets(dtype):
+    """A BF16 half-ulp offset disappears if it is added before the fused norm."""
+    delta = torch.full((256,), 2**-8, dtype=dtype)
+    qkv = torch.tensor([1, 2], dtype=dtype).repeat(1, 3 * 256)
+    layer = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen3_5_moe_text", rms_norm_eps=1e-6),
+        rotary_emb=SimpleNamespace(
+            cos_sin_cache=torch.ones(1, 64, dtype=qkv.dtype),
+            mrope_section=[11, 11, 10],
+            mrope_interleaved=True,
+            rotary_dim=64,
+        ),
+        qkv_proj=lambda x: (x, None),
+        q_norm=SimpleNamespace(weight=delta),
+        k_norm=SimpleNamespace(weight=-delta),
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=256,
+        attn_output_gate=True,
+        attn=lambda q, k, v: q,
+        o_proj=lambda x: (x, None),
+    )
+    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", create=True) as op:
+        op.return_value = (qkv[:, :512], qkv[:, :256], qkv[:, :256], qkv[:, :512])
+        patch_qwen3_5.AscendQwen3NextAttention.forward(layer, torch.tensor([0]), qkv)
+    kwargs = op.call_args.kwargs
+    if dtype == torch.bfloat16:
+        assert kwargs["q_weight"] is layer.q_norm.weight
+        assert kwargs["k_weight"] is layer.k_norm.weight
+        assert kwargs["fp32_unit_offset"] is True
+    else:
+        assert torch.equal(kwargs["q_weight"], 1 + delta)
+        assert torch.equal(kwargs["k_weight"], 1 - delta)
+        assert kwargs.get("fp32_unit_offset", False) is False
