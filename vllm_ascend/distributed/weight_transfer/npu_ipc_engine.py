@@ -295,16 +295,15 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             torch.distributed.barrier()
         torch.npu.synchronize()
 
-    def _sync_packed_chunk(self, failed: bool) -> None:
+    def _sync_packed_chunk(self, status: torch.Tensor | None, failed: bool) -> None:
         """Agree on the update result before any rank reuses the IPC buffer."""
-        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1:
+        if status is None:
             self._post_send_sync()
             return
 
         # Replace the per-chunk barrier with a status reduction. A barrier in
         # finally alone would let peers enter the next gather without the sender.
-        device = "cpu" if torch.distributed.get_backend() == "gloo" else "npu"
-        status = torch.tensor([int(failed)], dtype=torch.int32, device=device)
+        status.fill_(int(failed))
         torch.distributed.all_reduce(status)
         torch.npu.synchronize()
         if not failed and status.item():
@@ -314,6 +313,11 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
         """Send weights in bounded-memory chunks (packed mode)."""
         # Both supported versions drive the WeightSource iter_full protocol.
         iterator = source.iter_full()
+        # Reuse the status across chunks, scoped to this transfer's device and group.
+        status = None
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            device = "cpu" if torch.distributed.get_backend() == "gloo" else "npu"
+            status = torch.empty(1, dtype=torch.int32, device=device)
         for chunk in packed_npu_ipc_producer(
             iterator=iterator,
             npu_uuid=self.npu_uuid,
@@ -334,4 +338,4 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
                     self.client.update_weights(asdict(update_info))
                 failed = False
             finally:
-                self._sync_packed_chunk(failed)
+                self._sync_packed_chunk(status, failed)
