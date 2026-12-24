@@ -1,0 +1,38 @@
+{
+  "global": {
+    "formats": ["pdf", "png"], "dpi": 180,
+    "font_family": "DejaVu Sans", "font_size": 10,
+    "facet_columns": 3, "facet_size": [4.1, 3.0],
+    "line_width": 1.6, "marker": "o", "marker_size": 4,
+    "error_bars": true, "legend": true, "grid_alpha": 0.22,
+    "xlabel": "Batch size", "facet_title": "Union misses/request = {misses}",
+    "empty_label": "No formal samples"
+  },
+  "series": {
+    "scatter": {"label": "ScatterSFA", "color": "#d55e00", "linestyle": "-"},
+    "scatter_native": {"label": "Native (Scatter run)", "color": "#e69f00", "linestyle": "--"},
+    "resident": {"label": "Resident SFA", "color": "#0072b2", "linestyle": "-"},
+    "resident_native": {"label": "Native (Resident run)", "color": "#56b4e9", "linestyle": "--"},
+    "prepare": {"label": "Prepare", "color": "#e69f00"},
+    "gather": {"label": "Gather", "color": "#009e73"},
+    "commit": {"label": "Commit", "color": "#0072b2"},
+    "total": {"label": "Total", "color": "#222222", "marker": "D"}
+  },
+  "coverage": {
+    "missing": "#e5e5e5", "ok": "#009e73", "failed": "#d55e00",
+    "smoke": "#56b4e9", "incomplete": "#cc79a7",
+    "incompatible": "#e69f00", "unsupported": "#777777"
+  },
+  "figures": {
+    "c2_latency": {"title": "C2: SFA device latency", "ylabel": "Latency (μs/call)"},
+    "c2_delta": {"title": "C2: additional latency vs own Native", "ylabel": "Additional latency (μs/call)"},
+    "c2_overhead": {"title": "C2: overhead vs own Native", "ylabel": "Overhead (%)"},
+    "c2_speedup": {"title": "C2: Scatter / Resident speedup", "ylabel": "Union misses/request", "size": [9, 5], "cmap": "RdBu", "center": 1.0, "annotation_format": ".2f", "colorbar_label": "Speedup (x)"},
+    "c3_stages": {"title": "C3: batch phase latency", "ylabel": "Latency (μs/batch)", "misses": [100, 300, 2048]},
+    "c3_stages_by_bs": {"title": "C3: phase latency vs union misses", "ylabel": "Latency (μs/batch)", "xlabel": "Union misses/request", "facet_title": "Batch size = {bs}", "batches": [8, 16, 32], "misses": [100, 200, 300, 400, 500]},
+    "coverage": {"title": "{group}: coverage ({cohort})", "size": [10, 5], "xlabel": "Batch size", "ylabel": "Union misses/request", "legend": true}
+  },
+  "tables": {
+    "c2": {"precision": 3, "pct_precision": 2}
+  }
+}

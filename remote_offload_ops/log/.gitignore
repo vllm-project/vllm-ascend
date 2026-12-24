@@ -1,0 +1,19 @@
+# 根目录 *.log 默认忽略；本目录允许显式提交精简日志。
+!*.log
+
+# 完整采集、权重和二进制不作为 Git 信息交换包。
+raw/
+PROF*/
+ASCEND_PROFILER_OUTPUT/
+perf.data*
+trace_view*.json
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.db
+*.sqlite*
+*.zip
+*.tar
+*.tgz
+*.gz
