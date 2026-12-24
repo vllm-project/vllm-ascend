@@ -145,7 +145,7 @@ class TestPyHcclCommunicator(TestBase):
     def test_broadcast_fp8_as_bytes(self):
         comm = self._make_cpu_communicator()
         stream = SimpleNamespace(npu_stream=1234)
-        cases = [(dtype, (4, 8)) for dtype in _FP8_DTYPES]
+        cases: list[tuple[torch.dtype, tuple[int, ...]]] = [(dtype, (4, 8)) for dtype in _FP8_DTYPES]
         cases.append((torch.float8_e4m3fn, (0,)))
         for dtype, shape in cases:
             with self.subTest(dtype=dtype, shape=shape):
