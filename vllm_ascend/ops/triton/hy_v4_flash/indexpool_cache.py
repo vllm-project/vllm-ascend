@@ -343,30 +343,22 @@ def _assemble_index_pool_groups(
     TILE: tl.constexpr,
 ):
     tile = tl.program_id(0)
-    row = tile * TILE + tl.arange(0, TILE)
     channel = tl.arange(0, 128)
     if WITH_HISTORY and tile == 0:
-        is_history = row < Past
-        token = First + row
-        page = tl.load(BlockTable + token // PAGE_ROWS, is_history, other=0).to(tl.int64)
-        slot = page * PAGE_ROWS + token % PAGE_ROWS
-        history = tl.load(
-            CacheKeys + slot[:, None] * KEY_ROW + KEY_START + channel[None, :],
-            is_history[:, None],
-            other=0,
-        )
-        # Ascend can lower a two-sided mask to a full tile copy followed by
-        # select. Keep even discarded lanes inside this segment's current keys.
-        is_current = (row < Rows) & ~is_history
-        current_row = Current + tl.where(is_current, row - Past, 0)
-        current = tl.load(
-            Keys + current_row[:, None] * 128 + channel[None, :],
-            is_current[:, None],
-            other=0,
-        )
-        key = tl.where(is_history[:, None], history, current)
+        # First is four-row aligned, so the partial group fits in one page.
         first_page = tl.load(BlockTable + First // PAGE_ROWS).to(tl.int64)
         first_slot = first_page * PAGE_ROWS + First % PAGE_ROWS
+        prev = tl.arange(0, 4)
+        history = tl.load(
+            CacheKeys + (first_slot + prev[:, None]) * KEY_ROW + KEY_START + channel[None, :],
+            prev[:, None] < Past,
+            other=0,
+        )
+        tl.store(
+            Raw + (Destination + prev[:, None]) * 128 + channel[None, :],
+            history.to(tl.float32),
+            prev[:, None] < Past,
+        )
         axis = tl.arange(0, 1 if AXES == 1 else 4)
         coordinate = tl.load(
             CachePositions + first_slot * POSITION_ROW + POSITION_START + axis,
@@ -374,13 +366,21 @@ def _assemble_index_pool_groups(
             other=0,
         )
         tl.store(HistoryPositions + HistoryIndex * AXES + axis, coordinate, axis < AXES)
+
+    # Start the first DMA at Current. A prefix mask lets Ascend shorten the
+    # transfer instead of loading before Keys and applying a mask afterwards.
+    lane = tl.arange(0, TILE)
+    if WITH_HISTORY:
+        begin = tl.maximum(tile * TILE, Past)
+        row = begin + lane
+        live = lane < tl.minimum((tile + 1) * TILE, Rows) - begin
+        source_row = Current + (begin - Past) + lane
     else:
-        key = tl.load(
-            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
-            row[:, None] < Rows,
-            other=0,
-        )
-    tl.store(Raw + (Destination + row[:, None]) * 128 + channel[None, :], key.to(tl.float32), row[:, None] < Rows)
+        row = tile * TILE + lane
+        live = row < Rows
+        source_row = Current + row - Past
+    current = tl.load(Keys + source_row[:, None] * 128 + channel[None, :], live[:, None], other=0)
+    tl.store(Raw + (Destination + row[:, None]) * 128 + channel[None, :], current.to(tl.float32), live[:, None])
 
     group = tile * (TILE // 4) + tl.arange(0, TILE // 4)
     first_row = group * 4
