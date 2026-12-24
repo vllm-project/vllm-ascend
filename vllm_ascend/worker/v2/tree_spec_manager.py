@@ -134,9 +134,6 @@ class AscendTreeSpecManager:
             buffers.seq_lens,
         )
 
-    def requires_exact_host_seq_lens(self) -> bool:
-        return self.runner.speculator is not None and not self.runner._can_skip_spec_cpu_length_sync()
-
     def populate_batch(self, input_batch: AscendInputBatch, batch_desc: BatchExecutionDescriptor) -> None:
         input_batch.tree_target_graph_desc = batch_desc
         input_batch.tree_layout = self.tree_layout.gather(input_batch.idx_mapping)
@@ -548,22 +545,23 @@ def _compact_accepted_query_rows(
 
 
 def remap_graph_capture_candidates(graph_manager) -> None:
+    """Restrict FULL replay to uniform tree rows and keep token-keyed PIECEWISE graphs."""
     tree_shape = TreeShape.from_config(graph_manager.vllm_config)
-    if tree_shape is None:
+    if tree_shape is None or CUDAGraphMode.FULL not in graph_manager._capture_descs:
         return
 
     query_len = tree_shape.target_verification_width
     remap = {}
-    for desc in graph_manager._capture_descs.get(CUDAGraphMode.FULL, ()):
+    for desc in graph_manager._capture_descs[CUDAGraphMode.FULL]:
         if desc.uniform_token_count == query_len:
             remap[desc] = desc
         elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
             num_reqs = desc.num_tokens // query_len
             if 0 < num_reqs <= graph_manager.max_num_reqs:
                 remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
-    graph_manager._capture_descs.pop(CUDAGraphMode.PIECEWISE, None)
-    if CUDAGraphMode.FULL in graph_manager._capture_descs:
-        graph_manager._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
+    graph_manager._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
+    # Prefill and mixed batches still use their original token buckets.
+    remap.update((desc, desc) for desc in graph_manager._capture_descs.get(CUDAGraphMode.PIECEWISE, ()))
     for key, candidates in graph_manager._candidates.items():
         graph_manager._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
     # Newer vLLM also dispatches uniform decode through a request-indexed

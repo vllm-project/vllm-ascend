@@ -388,7 +388,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
             seq_lens_np=input_batch.seq_lens_np,
-            seq_lens_host_exact=input_batch.seq_lens_host_exact,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=model_specific_metadata,
@@ -440,17 +439,27 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if not names:
             return
 
+        # All GDN groups share the same speculative row order. The sampler
+        # includes prefills, while the replay records and page tables omit them.
+        # With only decodes the row map is the identity, even with graph padding.
+        spec_rows = metadata[names[0]].spec_sequence_indices
+        path_node_ids = acceptance.path_node_ids
+        accepted_records = acceptance.num_sampled
+        if spec_rows.numel() < path_node_ids.shape[0]:
+            path_node_ids = path_node_ids.index_select(0, spec_rows)
+            accepted_records = accepted_records.index_select(0, spec_rows)
+
         pages, roots, mask = group_tables[0]
         tree_recoverssm_commit(
             checkpoint_state=checkpoints[0],
             replay_cache=replay_caches[0],
             state_pages=pages,
             root_state_indices=roots,
-            path_node_ids=acceptance.path_node_ids,
+            path_node_ids=path_node_ids,
             # num_sampled = matched children + the final bonus/replacement
             # token, and the recurrent records are root + matched children:
             # the bonus token becomes next step's root, so the counts coincide.
-            accepted_records=acceptance.num_sampled.to(torch.int32),
+            accepted_records=accepted_records.to(torch.int32),
             tree_rows=mask,
             **self._tree_commit_addresses.get(names, checkpoints, replay_caches, group_indices, group_tables),
         )

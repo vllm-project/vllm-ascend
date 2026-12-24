@@ -11,6 +11,7 @@ import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
+from vllm_ascend.attention.tree_attention.gdn_tree import _verify_gdn_tree_indexed
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 from vllm_ascend.ops.triton.mamba.gdn_tree_qkv import prepare_tree_qkv
 from vllm_ascend.ops.triton.spec_decode.tree import tree_conv
@@ -27,6 +28,7 @@ from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import (
     build_gdn_tree_state_and_conv_indices,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import compute_tree_verify_plan
 from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
 
 
@@ -378,6 +380,19 @@ def test_prepare_tree_qkv_matches_fla_with_strided_rows(tokens):
     torch.testing.assert_close(v, v_src.contiguous().view_as(v), atol=0, rtol=0)
 
 
+def _gdn_verification_inputs(tokens, value_heads, head_dim):
+    # One-hot keys and dyadic operands make the recurrence exact.
+    query = torch.zeros((tokens, 1, head_dim), dtype=torch.bfloat16)
+    key = torch.zeros_like(query)
+    query[:, :, :2] = 1
+    key[:, :, 0] = 1
+    values = torch.arange(tokens * value_heads * head_dim).reshape(tokens, value_heads, head_dim)
+    value = ((values // (value_heads * head_dim) + values % 11) % 17 - 8).to(torch.bfloat16)
+    beta = torch.full((tokens, value_heads), 0.5, dtype=torch.bfloat16)
+    gate = torch.zeros((tokens, value_heads), dtype=torch.float32)
+    return query, key, value, gate, beta
+
+
 def _reference_recurrence(query, key, value, gate, beta, initial, parents, scale):
     states, outputs = [], []
     for node, parent in enumerate(parents):
@@ -409,14 +424,7 @@ def test_gdn_verification_reads_each_nodes_parent_page(budget):
         width=4,
     )
 
-    query = torch.zeros((slots, 1, head_dim), dtype=torch.bfloat16)
-    key = torch.zeros_like(query)
-    query[:, :, :2] = 1
-    key[:, :, 0] = 1
-    values = torch.arange(slots * value_heads * head_dim).reshape(slots, value_heads, head_dim)
-    value = ((values // (2 * head_dim) + values % 11) % 17 - 8).to(torch.bfloat16)
-    beta = torch.full((slots, value_heads), 0.5, dtype=torch.bfloat16)
-    gate = torch.zeros((slots, value_heads), dtype=torch.float32)
+    query, key, value, gate, beta = _gdn_verification_inputs(slots, value_heads, head_dim)
     scale = 0.5
     initial = torch.full((value_heads, head_dim, head_dim), 0.25)
     expected_out, expected_states = _reference_recurrence(query, key, value, gate, beta, initial, parents, scale)
@@ -439,11 +447,53 @@ def test_gdn_verification_reads_each_nodes_parent_page(budget):
         init_state_indices=pages.gather(0, init_columns.flatten()),
     )
 
-    # One-hot keys and dyadic operands make these fixture results exact.
     torch.testing.assert_close(out.cpu(), expected_out, rtol=0, atol=0)
     actual_states = state.cpu()
     torch.testing.assert_close(actual_states[1:].flip(0), expected_states, rtol=0, atol=0)
     torch.testing.assert_close(actual_states[0], torch.full_like(initial, -1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("budget", [16, 32])
+def test_indexed_gdn_verification_with_ragged_rows_and_padding(budget):
+    slots, value_heads, head_dim = budget + 1, 2, 128
+    # The second root is token 3 in QKV and cell `slots` in the indexed plan.
+    widths = [3, slots, 0]
+    tokens = sum(widths)
+    inputs = _gdn_verification_inputs(tokens, value_heads, head_dim)
+    scale = 0.5
+    pages = torch.full((len(widths), slots), -1, dtype=torch.int32)
+    init_pages = torch.full_like(pages, -1)
+    state = torch.full((tokens + 1, value_heads, head_dim, head_dim), -1.0)
+    expected_state = state.clone()
+    outputs = []
+    start = 0
+    for row, width in enumerate(widths[:-1]):
+        end = start + width
+        # Four children per parent keep the deepest path at four updates.
+        # With integer roots, every scaled projection is exact in BF16.
+        parents = [None] + [(node - 1) // 4 for node in range(1, width)]
+        row_pages = torch.arange(end, start, -1)
+        pages.flatten()[start:end] = row_pages
+        init_pages.flatten()[start:end] = row_pages[[0, *parents[1:]]]
+        initial = state[end].fill_(row + 1)
+        out, states = _reference_recurrence(*(x[start:end] for x in inputs), initial, parents, scale)
+        outputs.append(out)
+        expected_state[row_pages] = states
+        start = end
+
+    pages = pages.npu()
+    plan = compute_tree_verify_plan(_i32(widths), pages, init_pages.npu(), scratch_base=tokens)
+    device_state = state.npu()
+    actual = _verify_gdn_tree_indexed(
+        *(x.unsqueeze(0).npu() for x in inputs),
+        ssm_state=device_state,
+        state_indices=pages,
+        scale=scale,
+        plan=plan,
+        num_actual_tokens=tokens,
+    )
+    torch.testing.assert_close(actual.cpu(), torch.cat(outputs), rtol=0, atol=0)
+    torch.testing.assert_close(device_state.cpu(), expected_state, rtol=0, atol=0)
 
 
 # Accepted paths and cache compaction
