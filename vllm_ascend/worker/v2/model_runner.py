@@ -908,8 +908,7 @@ class NPUModelRunner(GPUModelRunner):
 
         if dump_forward:
             if dummy_run:
-                if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                    self._finalize_dump_data(dump=False)
+                self._finalize_dump_data(dump=False)
             elif isinstance(output, IntermediateTensors) and self.is_pooling_model:
                 # Non-last pooling ranks do not reach pool(). Decoding ranks
                 # finalize after sample_tokens(), including non-last PP ranks.
@@ -1501,10 +1500,8 @@ class NPUModelRunner(GPUModelRunner):
                 is_profile=is_profile,
                 **kwargs,
             )
-        # Flush graph dummy forwards without writing a step. Eager dump
-        # windows are finalized by their outer caller (e.g. profile_run).
-        if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-            self._finalize_dump_data(dump=False)
+        # The upstream dummy run can also execute a drafter after execute_model().
+        self._finalize_dump_data(dump=False)
         if not is_profile and not torch.npu.is_current_stream_capturing():
             self._zero_null_block()
         return output
@@ -1807,6 +1804,9 @@ class NPUModelRunner(GPUModelRunner):
 
     def _finalize_dump_data(self, **kwargs) -> None:
         if self.debugger is None or not self._debugger_started:
+            return
+        # A dummy flush must leave the eager startup dump open for profile_run().
+        if kwargs.get("dump") is False and self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
             return
         if hasattr(self.debugger, "stop"):
             self.debugger.stop()
