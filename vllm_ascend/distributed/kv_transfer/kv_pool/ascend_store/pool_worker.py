@@ -625,6 +625,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         return get_physical_layer_index(layer_name, base_layers)
 
     def _infer_cache_group_metadata(self, group_id: int, layer_names: list[str]):
+        if not hasattr(self, "offsets_by_cache_entry"):
+            self.offsets_by_cache_entry = {}
         group_addrs: list[int] = []
         group_block_lens: list[int] = []
         group_block_strides: list[int] = []
@@ -643,6 +645,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     (group_id, len(layer_cache_entry_offsets) - 1)
                 )
             for layer_name in sorted(layer_names_by_physical[phys]):
+                entry_start = len(group_addrs)
                 cache_or_caches = self.kv_caches[layer_name]
                 caches = self._as_cache_tuple(cache_or_caches)
                 combined = self._get_combined_cache_transfer_segments(caches, group_id, num_blocks=num_blocks)
@@ -657,6 +660,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                         group_addrs.append(base_addr)
                         group_block_lens.append(block_len)
                         group_block_strides.append(block_stride)
+                self.offsets_by_cache_entry[layer_name] = (entry_start, len(group_addrs))
                 if combined is not None:
                     logger.info(
                         "KVPool coalesced bulk cache layer=%s group=%d descriptors=%d->%d",
@@ -792,6 +796,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self.group_kv_caches_base_addr: dict[int, list[int]] = {}
         self.group_block_len: dict[int, list[int]] = {}
         self.group_block_stride: dict[int, list[int]] = {}
+        self.offsets_by_cache_entry: dict[str, tuple[int, int]] = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
         self.kv_caches = kv_caches
@@ -1140,6 +1145,15 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return 1
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+        if getattr(self, "use_layerwise_transfer", False) and group_id in getattr(self, "dcp_replicated_group_ids", ()):
+            return max(1, self.put_step) * pcp_size
+        keys = getattr(self, "layerwise_keys", None)
+        if getattr(self, "use_layerwise_transfer", False) and (
+            self._uses_shared_dcp_region(group_id) or (keys is not None and keys.uses_dcp_keys(group_id))
+        ):
+            # DCP reuses PCP/TP ranks. Only duplicates of the same shard
+            # may be folded out of the number of required writer reports.
+            return max(1, self.put_step * pcp_size // self.dcp_size)
         if self.dcp_size > 1:
             # Share the write-ownership mapping with the sending thread so
             # the quorum always matches who writes: rotation across DCP

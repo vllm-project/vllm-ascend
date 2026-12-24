@@ -47,6 +47,7 @@ def make_pool(has_load):
         use_block_key_layerwise=False,
         _enable_early_tail_save=False,
         use_kvpp=False,
+        glm54_window_groups=frozenset(),
         layer_load_finished_events=[Event(), Event(), Event(), tracked_event],
         layer_load_tasks=[[], [], [], [object()] if has_load else []],
         prefetch_layer_map={},

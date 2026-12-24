@@ -556,6 +556,7 @@ class TestMooncakeOffload(unittest.TestCase):
         ReqMeta.from_request_tracker(tracker, 1152, block_hashes=hashes, save_partial_block=True)
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
         scheduler.layerwise_offload = True
+        scheduler.use_block_key_layerwise = True
         load = scheduler._running_load_spec(tracker, 16395)
         tracker.token_len = 16396
         next_step = ReqMeta.from_request_tracker(
@@ -564,6 +565,7 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertTrue(next_step.load_spec.layerwise_previous_step)
         self.assertEqual(next_step.target_token_len, 16396)
         self.assertEqual(next_step.load_spec.kvpool_cached_tokens, 16395)
+        self.assertIsNone(next_step.load_spec.kvpool_store_skip_tokens)
 
 
 def test_missing_required_compressed_page_fails_closed():

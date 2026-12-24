@@ -22,12 +22,13 @@ from .layerwise_cache_layout import (
     SpecReuseRules,
     cache_view_alignment,
     get_cache_views,
+    get_layerwise_cache_indices,
     get_layerwise_kv_cache_specs,
-    get_physical_layer_index,
 )
 
 CACHE_REUSE_POLICIES = MappingProxyType(
     {
+        "glm_loop_text": "vllm_ascend.models.glm54.cache_reuse.GLM54_REUSE_POLICY",
         "glm5_next": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
         "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
         "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
@@ -110,20 +111,22 @@ class LayerwiseCachePlanner:
         extra_config: dict[str, Any],
         *,
         spec_reuse_rules: SpecReuseRules,
+        reuse_policy: CacheReusePolicy | None = None,
     ) -> None:
         self.config = config
         self.extra_config = extra_config
-        self.spec_reuse_rules = spec_reuse_rules
+        self.reuse_policy = reuse_policy or CacheReusePolicy(spec_reuse_rules=spec_reuse_rules)
         self.spec_by_entry = get_layerwise_kv_cache_specs(config)
         self.group_id_by_entry = {
             entry_name: group_id
             for group_id, group in enumerate(config.kv_cache_groups)
             for entry_name in group.layer_names
         }
-        self.total_layers = vllm_config.model_config.get_total_num_hidden_layers()
-        self.layer_id_by_entry = {
-            entry_name: get_physical_layer_index(entry_name, self.total_layers) for entry_name in self.spec_by_entry
-        }
+        model_config = vllm_config.model_config
+        self.total_layers = model_config.get_total_num_hidden_layers()
+        text_config = getattr(model_config, "hf_text_config", None)
+        checkpoint_layers = getattr(text_config, "loop_physical_num_hidden_layers", None)
+        self.layer_id_by_entry = get_layerwise_cache_indices(self.spec_by_entry, self.total_layers, checkpoint_layers)
         self.draft_names = {
             name
             for name, spec in self.spec_by_entry.items()
@@ -133,14 +136,63 @@ class LayerwiseCachePlanner:
             sorted({index for name, index in self.layer_id_by_entry.items() if name not in self.draft_names})
         )
 
+    def _plan_cross_layer_kv_dependencies(
+        self,
+        slot_layouts: list[tuple[int, int, list[str]]],
+        kv_dependencies: dict[str, tuple[str, ...]],
+    ) -> tuple[dict[int, tuple[str, ...]], dict[int, set[int]]]:
+        """Return the displaced KV entries to restore and the layers each prefetch must wait for."""
+        # Cache entry name -> (slot index, cache group ID). Each group has its own block table.
+        slot_group_by_entry = {
+            entry_name: (slot_index, self.group_id_by_entry[entry_name])
+            for slot_index, (_, _, entry_names) in enumerate(slot_layouts)
+            for entry_name in entry_names
+        }
+        # kv_dependencies maps each reader entry to the source entries it reads.
+        # Track only the (slot, group) pairs containing those sources.
+        source_slots = {slot_group_by_entry[source] for sources in kv_dependencies.values() for source in sources}
+        # (Slot index, cache group ID) -> (last execution layer ID, entry it used).
+        last_use: dict[tuple[int, int], tuple[int, str]] = {}
+        # Reader layer ID -> KV entry names to reload before that layer reads them.
+        # Add an entry if its slot now holds another entry's KV for the same cache group.
+        restores: dict[int, list[str]] = defaultdict(list)
+        # Layer about to overwrite a slot -> layer IDs whose KV use or save must finish first.
+        wait_layers_before_overwrite: dict[int, set[int]] = defaultdict(set)
+        for own_entry, layer in sorted(self.layer_id_by_entry.items(), key=lambda item: item[1]):
+            for entry in (own_entry, *kv_dependencies.get(own_entry, ())):
+                slot_group = slot_group_by_entry.get(entry)
+                if slot_group not in source_slots:
+                    continue
+                previous = last_use.get(slot_group)
+                last_use[slot_group] = (layer, entry)
+                if previous is None or previous[1] == entry:
+                    continue
+                last_layer, displaced_entry = previous
+                if last_layer == layer:
+                    raise ValueError(f"Layer {layer} requires two entries at the same KV address")
+                displaced_owner = self.layer_id_by_entry[displaced_entry]
+                if entry != own_entry:
+                    restores[layer].append(entry)
+                    # Wait for both saves and for the last layer using the destination.
+                    wait_layers_before_overwrite[layer].update(
+                        (self.layer_id_by_entry[entry], displaced_owner, last_layer)
+                    )
+                elif last_layer != displaced_owner:
+                    # The next writer must also wait for the layer that read the displaced entry.
+                    wait_layers_before_overwrite[layer].add(last_layer)
+        return {layer: tuple(entries) for layer, entries in restores.items()}, wait_layers_before_overwrite
+
     def build(self) -> LayerwiseReuseLayout:
         settings = LayerwiseCacheConfig.parse(self.total_layers, self.extra_config, stage_layers=self.target_layer_ids)
         independent = settings.independent_layers
         num_shared_buffers = settings.num_shared_buffers or 0
         native_cache_tensors = self.config.kv_cache_tensors
         num_blocks = self.config.num_blocks
+        preserve_native_bindings = self.reuse_policy.preserve_native_cache_entry_bindings
         # Block stride in bytes -> cache entry names eligible for rotation.
         reusable_entries_by_stride: dict[int, list[str]] = defaultdict(list)
+        # Each native pack keeps the entries that share one native view together.
+        native_packs_by_stride: dict[int, list[dict[int, tuple[int, str]]]] = defaultdict(list)
         # Cache entry name -> length of its native cache view in bytes.
         cache_view_sizes: dict[str, int] = {}
         # Each slot is (byte offset in backing, block stride in bytes, entry names).
@@ -155,7 +207,7 @@ class LayerwiseCachePlanner:
                 for entry_name in group.layer_names
                 if entry_name not in self.draft_names
                 and self.layer_id_by_entry[entry_name] not in independent
-                and self.can_reuse_spec(self.spec_by_entry[entry_name], self.spec_reuse_rules)
+                and self.can_reuse_spec(self.spec_by_entry[entry_name], self.reuse_policy.spec_reuse_rules)
             }
         if reusable_entry_names:
             native_cache_views = get_cache_views(self.config, self.spec_by_entry)
@@ -165,24 +217,38 @@ class LayerwiseCachePlanner:
             }
             # Block stride in bytes -> resident slots, each a list of cache entry names.
             resident_slots_by_stride: dict[int, list[list[str]]] = defaultdict(list)
-            for entry_name, (tensor_index, _, _) in native_cache_views.items():
-                block_stride = native_cache_tensors[tensor_index].block_stride
-                if entry_name in reusable_entry_names:
-                    reusable_entries_by_stride[block_stride].append(entry_name)
-                    continue
-                # Different groups own disjoint block IDs in the device pool.
-                # Give each resident of the same group a separate fixed slot.
-                group_id = self.group_id_by_entry[entry_name]
-                resident_slots = resident_slots_by_stride[block_stride]
-                for slot_entry_names in resident_slots:
-                    if all(
-                        self.group_id_by_entry[assigned_entry_name] != group_id
-                        for assigned_entry_name in slot_entry_names
-                    ):
-                        slot_entry_names.append(entry_name)
-                        break
-                else:
-                    resident_slots.append([entry_name])
+            if not preserve_native_bindings:
+                for entry_name, (tensor_index, _, _) in native_cache_views.items():
+                    block_stride = native_cache_tensors[tensor_index].block_stride
+                    if entry_name in reusable_entry_names:
+                        reusable_entries_by_stride[block_stride].append(entry_name)
+                        continue
+                    # Different groups own disjoint block IDs in the device pool.
+                    # Give each resident of the same group a separate fixed slot.
+                    group_id = self.group_id_by_entry[entry_name]
+                    resident_slots = resident_slots_by_stride[block_stride]
+                    for slot_entry_names in resident_slots:
+                        if all(
+                            self.group_id_by_entry[assigned_entry_name] != group_id
+                            for assigned_entry_name in slot_entry_names
+                        ):
+                            slot_entry_names.append(entry_name)
+                            break
+                    else:
+                        resident_slots.append([entry_name])
+            else:
+                names_by_view = defaultdict(list)
+                for name, view in native_cache_views.items():
+                    names_by_view[view].append(name)
+                for (tensor_index, _, _), names in names_by_view.items():
+                    block_stride = native_cache_tensors[tensor_index].block_stride
+                    if not reusable_entry_names.issuperset(names):
+                        resident_slots_by_stride[block_stride].append(names)
+                        continue
+                    native_pack = {self.group_id_by_entry[name]: (self.layer_id_by_entry[name], name) for name in names}
+                    if len(native_pack) != len(names):
+                        raise ValueError(f"Rotating native cache entries must have distinct groups: {names}")
+                    native_packs_by_stride[block_stride].append(native_pack)
             for block_stride, resident_slots in resident_slots_by_stride.items():
                 for slot_entry_names in resident_slots:
                     slot_alignment = lcm(
@@ -194,30 +260,37 @@ class LayerwiseCachePlanner:
                     backing_bytes = slot_offset + slot_bytes
         save_dependencies_by_layer = defaultdict(set)
         rotated_entry_names: set[str] = set()
-        for block_stride, candidate_entry_names in reusable_entries_by_stride.items():
-            # Each pack holds at most one entry per cache group.
-            # Start a new pack if the next entry's group is already in the current pack.
-            # Cache group ID -> (global layer ID, cache entry name).
-            pack: dict[int, tuple[int, str]] = {}
-            # Completed packs for this block stride, in the order they were built.
-            packs: list[dict[int, tuple[int, str]]] = []
-            for entry_name in sorted(
-                candidate_entry_names,
-                key=lambda entry_name: (
-                    self.layer_id_by_entry[entry_name],
-                    self.group_id_by_entry[entry_name],
-                    entry_name,
-                ),
-            ):
-                group_id = self.group_id_by_entry[entry_name]
-                if group_id in pack:
+        block_strides = native_packs_by_stride.keys() if preserve_native_bindings else reusable_entries_by_stride.keys()
+        for block_stride in block_strides:
+            if not preserve_native_bindings:
+                candidate_entry_names = reusable_entries_by_stride[block_stride]
+                # Each pack holds at most one entry per cache group.
+                # Start a new pack if the next entry's group is already in the current pack.
+                # Cache group ID -> (global layer ID, cache entry name).
+                pack: dict[int, tuple[int, str]] = {}
+                # Completed packs for this block stride, in the order they were built.
+                packs: list[dict[int, tuple[int, str]]] = []
+                for entry_name in sorted(
+                    candidate_entry_names,
+                    key=lambda entry_name: (
+                        self.layer_id_by_entry[entry_name],
+                        self.group_id_by_entry[entry_name],
+                        entry_name,
+                    ),
+                ):
+                    group_id = self.group_id_by_entry[entry_name]
+                    if group_id in pack:
+                        packs.append(pack)
+                        pack = {}
+                    pack[group_id] = (self.layer_id_by_entry[entry_name], entry_name)
+                if pack:
                     packs.append(pack)
-                    pack = {}
-                pack[group_id] = (self.layer_id_by_entry[entry_name], entry_name)
-            if pack:
-                packs.append(pack)
+            else:
+                # Rotate native packs in the order of their earliest entry. Keep the view's member order.
+                packs = native_packs_by_stride[block_stride]
+                packs.sort(key=lambda pack: min((layer, group, name) for group, (layer, name) in pack.items()))
             slot_alignment = lcm(
-                *(cache_view_alignment(self.spec_by_entry[entry_name]) for entry_name in candidate_entry_names)
+                *(cache_view_alignment(self.spec_by_entry[name]) for pack in packs for _, name in pack.values())
             )
             slot_bytes = num_blocks * block_stride
             # Rotation slot index -> cache entry names assigned to that slot.
@@ -260,8 +333,20 @@ class LayerwiseCachePlanner:
                         rotated_entry_names.update((source_entry_name, entry_name))
                     last_entry_by_group[group_id] = (layer, entry_name)
                 next_slot = (slot_index + 1) % slot_count
+        restore_entries = {}
         kv_cache_tensors: tuple[KVCacheTensor, ...] = ()
         if save_dependencies_by_layer:
+            resolve_dependencies = self.reuse_policy.resolve_source_kv_entry_dependencies
+            if resolve_dependencies is not None and (
+                kv_dependencies := resolve_dependencies(self.spec_by_entry, self.layer_id_by_entry)
+            ):
+                # restore_entries[layer]: source KV entry names to reload for this layer.
+                # wait_layers_before_overwrite[layer]: layer IDs to wait for before this layer overwrites the slot.
+                restore_entries, wait_layers_before_overwrite = self._plan_cross_layer_kv_dependencies(
+                    slot_layouts, kv_dependencies
+                )
+                for layer, dependencies in wait_layers_before_overwrite.items():
+                    save_dependencies_by_layer[layer].update(dependencies)
             kv_cache_tensors = tuple(
                 KVCacheTensor(
                     size=backing_bytes, layers=entry_names, layer_stride=0, block_stride=block_stride, offset=offset
@@ -278,6 +363,7 @@ class LayerwiseCachePlanner:
             num_prefetch_layers=settings.num_prefetch_layers,
             reused_cache_names=frozenset(rotated_entry_names),
             draft_entry_names=frozenset(self.draft_names),
+            restore_entries=restore_entries,
         )
 
 
@@ -300,6 +386,7 @@ def plan_layerwise_cache_reuse(
         vllm_config,
         extra_config,
         spec_reuse_rules=policy.spec_reuse_rules,
+        reuse_policy=policy,
     )
     layout = planner.build()
     if not layout.has_layer_reuse:
