@@ -600,10 +600,12 @@ class TestFailedAsyncLoadIsNotOfferedAgain:
         gets0 = len(engine.store.get_calls)
         lookup_calls = []
         original_lookup = scheduler.client.lookup
-        scheduler.client.lookup = lambda *args, **kwargs: (
-            lookup_calls.append((args, kwargs)),
-            original_lookup(*args, **kwargs),
-        )[1]
+
+        def recording_lookup(*args, **kwargs):
+            lookup_calls.append((args, kwargs))
+            return original_lookup(*args, **kwargs)
+
+        scheduler.client.lookup = recording_lookup
         (step,) = run(engine, 1, track=[x, y])
         assert len(engine.store.get_calls) == gets0 + 2
         assert len(lookup_calls) == 2
