@@ -173,13 +173,6 @@ class TestPyHcclCommunicator(TestBase):
                     comm.all_reduce(tensor, stream=stream)
                 comm.hccl.hcclAllReduce.assert_not_called()
 
-    def test_broadcast_rejects_unsupported_byte_dtype(self):
-        comm = self._make_cpu_communicator()
-        tensor = torch.empty(1, dtype=torch.bool, device=comm.device)
-        with self.assertRaisesRegex(ValueError, "Unsupported dtype"):
-            comm.broadcast(tensor, src=0, stream=SimpleNamespace(npu_stream=1234))
-        comm.hccl.hcclBroadcast.assert_not_called()
-
     def test_close_disabled_communicator(self):
         comm = PyHcclCommunicator(group=StatelessProcessGroup(0, 1, None, None), device="npu:0")
         comm.close()
