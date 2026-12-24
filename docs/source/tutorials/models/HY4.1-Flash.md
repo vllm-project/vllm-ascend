@@ -2,7 +2,7 @@
 
 !!! warning "Draft deployment guide: validation pending"
 
-    The examples below describe a proposed 950DT two-host 4P8D configuration. Public role-specific checkpoints, a runtime image, exact compatible vLLM/vLLM-Ascend revisions, and end-to-end validation results are not yet available. Do not treat this draft as a verified deployment recipe or a production support commitment.
+    The examples below describe a proposed 950DT two-host 4P8D configuration. Do not treat this draft as a verified deployment recipe or a production support commitment.
 
 ## 1 Introduction
 
@@ -60,7 +60,7 @@ For PD disaggregation, use HIXL 9.1.0 or later so that UB endpoints are discover
 
 ### 3.3 Validation Checklist
 
-Before promoting this guide from draft, supply public Prefill and Decode checkpoint URLs, a reproducible image, and the exact compatible vLLM/vLLM-Ascend commit pair. Validate the role-specific quantization and Engram formats, Fuse012 DFly, twelve healthy rank endpoints, end-to-end PD KV transfer, text generation, and multimodal forwarding separately. Record accuracy and performance results only after those checks pass.
+Before promoting this guide from draft, supply a reproducible image and the exact compatible vLLM/vLLM-Ascend commit pair. Validate the role-specific quantization and Engram formats, Fuse012 DFly, twelve healthy rank endpoints, end-to-end PD KV transfer, text generation, and multimodal forwarding separately. Record accuracy and performance results only after those checks pass.
 
 ## 4 Installation
 
