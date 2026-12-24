@@ -42,7 +42,7 @@ test_cases:
       - --max-model-len
       - "24576"
       - --max-num-seqs
-      - "16"
+      - "32"
     benchmarks:
       perf_gsm8k_2k:
         case_type: performance
