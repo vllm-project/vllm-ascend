@@ -153,3 +153,19 @@ installed compiler API and measure the effects first.
 Record source hashes, device/compiler versions, numerical results and timing
 scope with each validation report. Operator-only traces do not establish model
 shape coverage, and completed trace shutdown alone does not prove kernel calls.
+
+## Decode schedule counts
+
+`decode_block_counts(seq_lens, query_len, num_kv_heads, limit, page_size)`
+prepares counts for MiniMax M3 GBSA scheduling before the sparse layers.
+The caller supplies final INT32 lengths on one NPU as a contiguous vector,
+a positive uniform query length Q, positive head count and page size, and
+a nonnegative cap equal to the smaller of TopK and logical page width.
+The returned contiguous INT32 matrix has shape `[num_kv_heads, batch * Q]`.
+For query offset j, count pages whose first token is below
+`seq_len - Q + j + 1`, capped at `limit`. Empty input returns zero columns
+without a launch. Inputs are read-only. Page and tile sizes are compile-time
+constants. Batch size, Q and the cap are runtime values.
+
+Run `pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py -k decode_gbsa_block_counts`.
+Every count must exactly match the PyTorch page comparison, including graph replay.
