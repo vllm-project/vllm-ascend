@@ -282,7 +282,7 @@ guide_sections:
     #### PD with a KV cache pool
 
     Select **Ascend Store · Mooncake** under **KV Offload**. Each DP rank
-    runs separately. `MooncakeConnectorV1` transfers live KV between roles
+    runs separately. `MooncakeConnectorV2` transfers live KV between roles
     and `AscendStoreConnector` stores reusable KV in the pool.
 
     Check the [SSD mount and memory requirements](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#5321-prerequisites)
@@ -595,7 +595,7 @@ presets:
           VLLM_PP_LAYER_PARTITION: '16,15,15,14'
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_connector_extra_config: &ascend_a3_pd_link
               use_ascend_direct: true
               prefill: {pp_layer_partition: '16,15,15,14'}
@@ -621,7 +621,7 @@ presets:
           --additional-config:
             enable_fused_mc2: 0
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config: *ascend_a3_pd_link
   ascend_mxfp8_pd:
@@ -696,7 +696,7 @@ presets:
           --additional-config: &ascend_a5_prefill_config
             ascend_compilation_config: {fuse_qknorm_rope: true, fuse_norm_quant: true}
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_port: '30000'
             kv_connector_extra_config: {use_ascend_direct: true}
       decode:
@@ -724,7 +724,7 @@ presets:
             # Remove the inherited false so Decode uses the runtime default.
             ascend_compilation_config: {fuse_qknorm_rope: null}
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_port: '26900'
             kv_connector_extra_config: {use_ascend_direct: true}
     points:
@@ -829,7 +829,7 @@ presets:
         remove_args: *ascend_a3_prefill_remove
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_producer
             kv_port: '36000'
@@ -855,7 +855,7 @@ presets:
         json_args:
           --additional-config: {enable_fused_mc2: 0}
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_consumer
             kv_port: '36100'
@@ -937,7 +937,7 @@ presets:
         json_args:
           --additional-config: *ascend_a5_prefill_config
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_producer
             kv_port: '30000'
@@ -965,7 +965,7 @@ presets:
             ascend_compilation_config: {fuse_qknorm_rope: null}
             enable_flashcomm1: null
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_consumer
             kv_port: '26900'
@@ -1059,7 +1059,7 @@ presets:
         json_args:
           --additional-config: {multistream_overlap_shared_expert: true}
           --kv-transfer-config: &ascend_a3_1m_pd_link
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config:
               use_ascend_direct: true
