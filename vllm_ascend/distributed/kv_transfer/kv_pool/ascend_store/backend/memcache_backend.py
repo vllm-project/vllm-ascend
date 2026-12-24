@@ -31,6 +31,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    MEMCACHE_SSD_HIT_GVA,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_sharded_mamba_group_ids,
     infer_group_block_sizes,
@@ -40,6 +43,7 @@ _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
 _MEMCACHE_DRAM_SIZE = "ock.mmc.local_service.dram.size"
 _MEMCACHE_HBM_SIZE = "ock.mmc.local_service.hbm.size"
 _MEMCACHE_STORAGE_ENABLED = "ock.mmc.local_service.storage.enabled"
+_MMC_MEDIA_SSD = 2
 _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE | re.ASCII)
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
@@ -636,10 +640,13 @@ class MemcacheBackend(Backend):
             return None
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
-        """Map valid MemCache GVA metadata to the common readability contract."""
+        """Map valid MemCache DRAM/SSD metadata without synchronously rewarming SSD."""
         if self._lazy_init and not self._store_initialized:
             return [False] * len(keys)
-        key_infos = self.batch_get_key_info(keys)
+        assert self.store is not None
+        # flag=0 queries metadata only so probes and write-dedup checks do not
+        # block on SSD-to-DRAM rewarm; actual loads rewarm via batch_get_key_info().
+        key_infos = self.store.batch_get_key_info(keys, flag=0)
         if key_infos is None or len(key_infos) != len(keys):
             logger.error(
                 "Memcache readability query failed: expected=%d key infos, got=%s; treating as cache misses",
@@ -654,9 +661,13 @@ class MemcacheBackend(Backend):
                 continue
             try:
                 size = int(key_info.size())
+                raw_types = key_info.type_list()
+                media_types = [int(media) for media in raw_types] if raw_types else []
                 raw_gvas = key_info.gva_list()
                 gvas = [int(gva) for gva in raw_gvas] if raw_gvas else []
-                readable.append(size > 0 and any(gva > 0 for gva in gvas))
+                has_ssd = _MMC_MEDIA_SSD in media_types
+                has_dram = any(0 < gva < MEMCACHE_SSD_HIT_GVA for gva in gvas)
+                readable.append(size > 0 and (has_ssd or has_dram))
             except (AttributeError, IndexError, TypeError, ValueError) as exc:
                 raise BatchResultShapeError("batch_get_key_info returned invalid key metadata") from exc
         return readable

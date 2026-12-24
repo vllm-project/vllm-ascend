@@ -1,0 +1,8 @@
+pr: 27493
+entries:
+  - category: bugfix
+    text: >-
+      Bound local prefix-cache hits by the external KV pool prefix during
+      layerwise offload for MemCache and Mooncake Store, and query MemCache
+      readability metadata with flag=0 so DRAM/SSD probes do not trigger
+      synchronous SSD rewarm.

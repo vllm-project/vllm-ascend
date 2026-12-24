@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -45,6 +46,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
+    _prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
+    _in_local_lookup: bool = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -72,6 +76,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        self._prefetched_external_hit = None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -110,6 +115,49 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and len(cacheable_block_sizes) != len(self.original_block_size)
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
+
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        """Bound local APC hits by the external pool prefix when reusing layer buffers."""
+        if self._kv_cache_manager is kv_cache_manager:
+            return
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if not self.layerwise_offload:
+            return
+
+        self._in_local_lookup = False
+        self._orig_get_computed_blocks = kv_cache_manager.get_computed_blocks
+        kv_cache_manager.get_computed_blocks = self._get_bounded_computed_blocks  # type: ignore[method-assign]
+
+        if self.use_hybrid and hasattr(kv_cache_manager, "get_computed_blocks_for_connector"):
+            self._orig_get_computed_blocks_for_connector = kv_cache_manager.get_computed_blocks_for_connector
+            kv_cache_manager.get_computed_blocks_for_connector = (  # type: ignore[method-assign]
+                self._get_bounded_computed_blocks_for_connector
+            )
+
+    def _get_bounded_computed_blocks(self, request: Request, max_cache_hit_length: int | None = None):
+        if self._in_local_lookup:
+            return self._orig_get_computed_blocks(request, max_cache_hit_length)
+        bound = self._prefetch_external_hit_bound(request, max_cache_hit_length)
+        return self._orig_get_computed_blocks(request, bound)
+
+    def _get_bounded_computed_blocks_for_connector(self, request: Request, max_cache_hit_length: int | None = None):
+        bound = self._prefetch_external_hit_bound(request, max_cache_hit_length)
+        self._in_local_lookup = True
+        try:
+            return self._orig_get_computed_blocks_for_connector(request, bound)
+        finally:
+            self._in_local_lookup = False
+
+    def _prefetch_external_hit_bound(self, request: Request, max_cache_hit_length: int | None) -> int:
+        self._prefetched_external_hit = None
+        if not self.enable_lookup or getattr(request, "skip_reading_external_kv", False):
+            return 0
+        limit = self._floor_to_cache_transfer_granularity(
+            max(0, request.get_max_cache_hit_length(max_cache_hit_length))
+        )
+        result = self._lookup_external_hit_tokens(request, 0, limit) if limit else None
+        self._prefetched_external_hit = (request, result)
+        return result.hit_length if result else 0
 
     def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
         public_keys: set[str] = set()
@@ -292,11 +340,15 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _lookup_external_hit_tokens(
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
+        if self.layerwise_offload:
+            prefetched, self._prefetched_external_hit = self._prefetched_external_hit, None
+            if prefetched is not None and prefetched[0] is request:
+                return prefetched[1]
+            if getattr(request, "skip_reading_external_kv", False):
+                return None
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         if self.use_block_key_layerwise:
-            if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
-                return None
             # Layerwise KDA needs a checkpoint before the final prompt token.
             if self.layerwise_offload or (
                 not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size)
