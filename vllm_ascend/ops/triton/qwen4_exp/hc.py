@@ -585,12 +585,27 @@ def _hc_combine_final_rowpair_kernel(
     HAS_INJECTION: tl.constexpr,
     FULL_BLOCK: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
+    DENSE_TILE: tl.constexpr,
 ) -> None:
     # Widen before stride multiplication: valid HC batches can span >2^31 elements.
     first = tl.program_id(0).to(tl.int64) * 2
+    if DENSE_TILE:
+        offsets = tl.arange(0, GROUP_DIM)
+        streams = tl.arange(0, HC_COUNT)
+        base_index = streams[:, None] * GROUP_DIM + offsets[None, :]
     for lane in tl.static_range(2):
         row = first + lane
-        if row < rows:
+        if DENSE_TILE:
+            block = tl.load(block_output_ptr + row * GROUP_DIM + offsets).to(tl.float32)
+            index = row * (HC_COUNT * GROUP_DIM) + base_index
+            residual = tl.load(residual_ptr + index).to(tl.float32)
+            if HAS_INJECTION:
+                weight = tl.load(injection_ptr + row * HC_COUNT + streams).to(tl.float32)
+                result = residual + block[None, :] * weight[:, None]
+            else:
+                result = residual + block[None, :]
+            tl.store(output_ptr + index, result)
+        elif row < rows:
             residual = residual_ptr + row * stride_residual_row
             block_output = block_output_ptr + row * stride_block_row
             injection = injection_ptr + row * stride_injection_row
@@ -612,33 +627,6 @@ def _hc_combine_final_rowpair_kernel(
                 )
 
 
-@triton.jit
-def _hc_combine_final_a5_dense_kernel(
-    residual_ptr,
-    block_output_ptr,
-    injection_ptr,
-    output_ptr,
-    HIDDEN_SIZE: tl.constexpr,
-    HC_COUNT: tl.constexpr,
-    HAS_INJECTION: tl.constexpr,
-) -> None:
-    first_row = tl.program_id(0).to(tl.int64) * 2
-    offsets = tl.arange(0, HIDDEN_SIZE)
-    streams = tl.arange(0, HC_COUNT)
-    base_index = streams[:, None] * HIDDEN_SIZE + offsets[None, :]
-    for lane in tl.static_range(2):
-        row = first_row + lane
-        block = tl.load(block_output_ptr + row * HIDDEN_SIZE + offsets).to(tl.float32)
-        index = row * (HC_COUNT * HIDDEN_SIZE) + base_index
-        residual = tl.load(residual_ptr + index).to(tl.float32)
-        if HAS_INJECTION:
-            weight = tl.load(injection_ptr + row * HC_COUNT + streams).to(tl.float32)
-            result = residual + block[None, :] * weight[:, None]
-        else:
-            result = residual + block[None, :]
-        tl.store(output_ptr + index, result)
-
-
 _HC_COMBINE_DENSE_MIN_ROWS = 4096
 
 
@@ -654,7 +642,7 @@ def _hc_combine_final_rowpair(
     if group_dim == 0:
         return residual.new_empty(residual.shape)
     output = residual.new_empty(residual.shape)
-    if (
+    dense_tile = (
         rows >= _HC_COMBINE_DENSE_MIN_ROWS
         and rows % 2 == 0
         and group_dim == 2048
@@ -666,19 +654,7 @@ def _hc_combine_final_rowpair(
         and block_output.is_contiguous()
         and (injection is None or injection.is_contiguous())
         and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_DENSE)
-    ):
-        # Full rows and even batches need no tail masks or dynamic strides.
-        _hc_combine_final_a5_dense_kernel[(rows // 2,)](
-            residual,
-            block_output,
-            residual if injection is None else injection,
-            output,
-            HIDDEN_SIZE=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection is not None,
-            enable_fp_fusion=False,
-        )
-        return output
+    )
     if rows:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
@@ -697,6 +673,7 @@ def _hc_combine_final_rowpair(
             HAS_INJECTION=injection is not None,
             FULL_BLOCK=full,
             TAIL_BLOCK=triton.next_power_of_2(remainder) if remainder else 0,
+            DENSE_TILE=dense_tile,
             enable_fp_fusion=False,
         )
     return output

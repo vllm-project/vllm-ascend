@@ -270,10 +270,9 @@ def test_final_combine_dense_dispatch(monkeypatch, rows, hidden, channels, case,
 
     monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: SimpleNamespace(supports=supports))
     monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: True)
-    kernels = {key: _KernelRecorder() for key in ("masked", "pair", "dense")}
+    kernels = {key: _KernelRecorder() for key in ("masked", "pair")}
     monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernels["masked"])
     monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", kernels["pair"])
-    monkeypatch.setattr(hc, "_hc_combine_final_a5_dense_kernel", kernels["dense"])
     width = channels * hidden
     dtype = torch.float16 if case == "fp16" else torch.bfloat16
     residual = torch.empty(rows, width + int(case == "strided"), dtype=dtype, device="meta")[:, :width]
@@ -286,7 +285,9 @@ def test_final_combine_dense_dispatch(monkeypatch, rows, hidden, channels, case,
     output = hc._hc_combine_final(residual, block, injection, channels)
     assert output.shape == residual.shape and output.dtype == dtype
     assert sum(len(k.launches) for k in kernels.values()) == 1
-    ((grid, args, kwargs),) = kernels[expected].launches
+    ((grid, args, kwargs),) = kernels["masked" if expected == "masked" else "pair"].launches
+    if expected != "masked":
+        assert kwargs["DENSE_TILE"] is (expected == "dense")
     if expected == "dense":
         assert grid == (rows // 2,)
         assert args[2] is (residual if injection is None else injection)

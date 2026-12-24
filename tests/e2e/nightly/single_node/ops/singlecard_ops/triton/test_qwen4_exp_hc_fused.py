@@ -10,8 +10,11 @@ import torch_npu
 from torch import nn
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp import hc_fused
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
+from vllm_ascend.ops.triton.qwen4_exp import hc
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 
 pytest.importorskip("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
@@ -152,7 +155,23 @@ def test_dense_final_combine_matches_fp32_reference(with_injection):
     if injection is not None:
         contribution = contribution * injection.float().unsqueeze(-1)
     expected = residual.float().view(rows, channels, hidden) + contribution
-    actual = combine_final(residual, block, injection, channels)
+    if get_ascend_device_type() == AscendDeviceType.A5:
+        kernel = hc._hc_combine_final_rowpair_kernel
+        launches = []
+
+        def observe(grid):
+            def launch(*args, **kwargs):
+                launches.append((grid, kwargs["DENSE_TILE"], kwargs["HAS_INJECTION"]))
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+        with patch.object(hc, "_hc_combine_final_rowpair_kernel") as observed:
+            observed.__getitem__.side_effect = observe
+            actual = combine_final(residual, block, injection, channels)
+        assert launches == [((rows // 2,), True, with_injection)]
+    else:
+        actual = combine_final(residual, block, injection, channels)
     torch.testing.assert_close(actual, expected.flatten(1).to(residual.dtype), atol=0, rtol=0)
 
 
