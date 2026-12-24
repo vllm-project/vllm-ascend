@@ -47,7 +47,7 @@ The kernel processes one reserved output row per Triton program and scans its vo
 ```text
 logits tile [4096]
     -> finite and active mask [4096]
-    -> int32 cumsum prefix positions -> masked compact token-ID writes
+    -> compact ID path: where(keep, -token_id, -inf) -> contiguous key writes
     -> reshape [512, 8]
     -> transpose [8, 512]
     -> multiply by bit weights [8, 1]
@@ -61,10 +61,22 @@ The bit weights are compile-time constants, so the packing lowers to vector
 transpose, multiply, and reduction operations instead of a tensor-wide loop of
 variable shifts.
 
-For compact IDs, `pos = count + cumsum(keep_i32) - keep_i32` gives each kept
-element its running output position across vocabulary blocks. Stores are masked
-by `keep & (pos < max_num_kept)`, so each row keeps the first `compact_width`
-finite token IDs in ascending order and never writes beyond its compact buffer.
+For compact IDs, the wrapper allocates a float32 `ids_or_keys` buffer of shape
+`[num_output_rows, vocab_size]` when `compact_width > 0` and
+`vocab_size <= 2**24`. The kernel writes `-token_id` for finite entries and
+`-inf` otherwise to every vocabulary lane of the row. Because smaller token IDs
+produce larger keys, a single
+`torch.topk(ids_or_keys, compact_width, dim=1, largest=True, sorted=True)`
+returns the first `compact_width` finite token IDs as ascending indices.
+Finite keys are unique; `-inf` ties only affect padding beyond
+`counts[output_row]`, which upstream `tolists()` does not read. This avoids the
+per-block `tl.cumsum` and dynamic-index scatter, which are slow in
+Triton-Ascend.
+
+Token IDs above `2**24 - 1` cannot be represented exactly as float32, so for
+`vocab_size > 2**24` the kernel writes int32 IDs with the cumsum/scatter path
+into an `[num_output_rows, compact_width]` int32 buffer instead. Inactive slots
+and empty batches keep the same masked/zero-count behavior.
 
 The 4096-element block size also limits temporary storage. The original
 8192-element implementation can exceed Ascend UB capacity for a large
@@ -100,14 +112,12 @@ with `token_ids` shaped `[num_output_rows, compact_width]`. Upstream `tolists()`
 reads compact IDs directly when `counts[row] <= compact_width`; rows wider than
 the compact buffer are decoded exactly from `packed_mask`.
 
-Compact token-ID generation uses the `tl.cumsum`-based dynamic scatter described
-above. That scatter could hang with Triton-Ascend 3.2.2, so earlier revisions
-returned zero-width `token_ids` and logged a compatibility warning. The zero-width
-fallback was removed after validation with Triton-Ascend 3.6.0.post2 on Ascend
-910B4-1 (A2). Validation covered compact, overflow-fallback, ragged request-major,
-graph replay, and non-contiguous inputs. The repository requirement currently
-pins Triton-Ascend 3.6.0+dev20261215; validation on that pinned build is still
-pending CI confirmation.
+Compact token-ID generation uses the TopK ordering described above. This path
+was validated on Ascend 910B4-1 (A2) with the repository-pinned
+Triton-Ascend 3.6.0+dev20261215 / torch_npu 2.13.0.post1+dev20261216 stack:
+upstream sampling-mask tests, the nightly regression (including graph replay,
+ragged request-major offsets, and non-contiguous inputs), and an additional
+target-shape NPUGraph replay all pass.
 
 ## Stride handling
 
@@ -143,10 +153,12 @@ inputs are passed through without a copy.
   legacy three-/four-field interface adapters are not provided.
 - Empty batches skip the kernel launch. Device-side offsets/counts can change
   during graph replay while the captured layouts and `rows_per_request` stay fixed.
-- Compact token IDs occupy `num_output_rows * compact_width` int32 elements per
-  call. The kernel writes only entries below `counts[row]`, or the first
-  `compact_width` entries for wider rows. Upstream `tolists()` reads compact
-  `token_ids` only when `counts[row] <= compact_width`.
+- The common TopK path allocates a temporary float32 `ids_or_keys` buffer of
+  `num_output_rows * vocab_size` elements (18.55 MiB for 32 rows at vocabulary
+  151936) and returns `token_ids` of `num_output_rows * compact_width` int32
+  elements. The `vocab_size > 2**24` fallback skips the full-vocabulary buffer.
+- Upstream `tolists()` reads compact `token_ids` only when
+  `counts[row] <= compact_width`; wider rows decode exactly from `packed_mask`.
 
 ## Origin and differences
 
@@ -159,7 +171,10 @@ inputs are passed through without a copy.
   vocabulary dimension contiguous before launch to avoid UB overflow.
 - **Performance adaptation**: replaces per-element variable shifts and a
   scalar-heavy `[512, 8]` axis-1 reduction with an `[8, 512]` vector reduction
-  using compile-time bit weights.
+  using compile-time bit weights. Compact IDs use full-vocabulary `-token_id`
+  keys and one `torch.topk` per call instead of Triton-Ascend's slow per-block
+  `tl.cumsum` and dynamic-index scatter; the cumsum/scatter path is retained
+  only for vocabularies above `2**24` entries.
 - The packed bit order, finite-support counts and final decoded token IDs are
   unchanged. Request-major row mapping additionally supports multiple committed
   tokens. Compact token IDs are restored with the bounded width, while wide rows

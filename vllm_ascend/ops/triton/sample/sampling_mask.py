@@ -19,13 +19,15 @@ def _pack_sampling_mask_kernel_ascend(
     logits_col_stride,
     cu_num_logits_ptr,
     num_sampled_tokens_ptr,
-    token_ids_ptr,
-    token_ids_row_stride,
+    ids_or_keys_ptr,
+    ids_or_keys_stride,
     packed_mask_ptr,
     packed_mask_row_stride,
     counts_ptr,
     vocab_size,
     max_num_kept,
+    WRITE_KEYS: tl.constexpr,
+    WRITE_IDS: tl.constexpr,
     ROWS_PER_REQUEST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -47,16 +49,24 @@ def _pack_sampling_mask_kernel_ascend(
         )
         keep = (logits > -float("inf")) & (logits < float("inf"))
         keep_i32 = keep.to(tl.int32)
-        # Compact the finite-logit ids of this block to their running
-        # position, same algorithm as upstream's kernel. Rows wider than
-        # max_num_kept stay exact: tolists() decodes them from the packed
-        # mask below.
-        pos = count + tl.cumsum(keep_i32, axis=0) - keep_i32
-        tl.store(
-            token_ids_ptr + output_row * token_ids_row_stride + pos,
-            offsets.to(tl.int32),
-            mask=keep & (pos < max_num_kept),
-        )
+        if WRITE_KEYS:
+            # Rank by token ID, independent of the sampled logit magnitude.
+            # Every lane in the logical row must be initialized, even for
+            # inactive slots. Only the first min(count, width) IDs are valid.
+            key = tl.where(keep, -offsets.to(tl.float32), -float("inf"))
+            tl.store(
+                ids_or_keys_ptr + output_row * ids_or_keys_stride + offsets,
+                key,
+                mask=offsets < vocab_size,
+            )
+        elif WRITE_IDS:
+            # Very large vocabularies cannot use exact float32 ID keys.
+            pos = count + tl.cumsum(keep_i32, axis=0) - keep_i32
+            tl.store(
+                ids_or_keys_ptr + output_row * ids_or_keys_stride + pos,
+                offsets.to(tl.int32),
+                mask=keep & (pos < max_num_kept),
+            )
         # Triton-Ascend reduces an i1 tensor as a boolean. Cast before the sum
         # so counts contains the number of finite logits, not the tile count.
         count += tl.sum(keep_i32)
@@ -96,7 +106,13 @@ def sampling_mask_from_logits_npu(
     vocab_size = logits.shape[1]
     max_num_kept = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
     num_output_rows = num_reqs * rows_per_request
-    token_ids = torch.empty((num_output_rows, max_num_kept), dtype=torch.int32, device=logits.device)
+    # Static shapes only: no device-to-host reads of counts during capture.
+    use_keys = num_output_rows > 0 and max_num_kept > 0 and vocab_size <= (1 << 24)
+    ids_or_keys = torch.empty(
+        (num_output_rows, vocab_size if use_keys else max_num_kept),
+        dtype=torch.float32 if use_keys else torch.int32,
+        device=logits.device,
+    )
     packed_width = triton.cdiv(vocab_size, _BITS_PER_BYTE)
     packed_mask = torch.empty(
         (num_output_rows, packed_width),
@@ -111,15 +127,22 @@ def sampling_mask_from_logits_npu(
             logits.stride(1),
             cu_num_logits,
             num_sampled_tokens,
-            token_ids,
-            token_ids.stride(0),
+            ids_or_keys,
+            ids_or_keys.stride(0),
             packed_mask,
             packed_mask.stride(0),
             counts,
             vocab_size,
             max_num_kept,
+            WRITE_KEYS=use_keys,
+            WRITE_IDS=not use_keys and max_num_kept > 0,
             ROWS_PER_REQUEST=rows_per_request,
             BLOCK_SIZE=_BLOCK_SIZE,
         )
 
+    if use_keys:
+        # Finite keys are unique. Ties at -inf affect only the unused tail.
+        token_ids = torch.topk(ids_or_keys, max_num_kept, dim=1, largest=True, sorted=True).indices.to(torch.int32)
+    else:
+        token_ids = ids_or_keys
     return SamplingMaskTensors(token_ids, packed_mask, counts, vocab_size, rows_per_request)
