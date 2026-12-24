@@ -706,6 +706,25 @@ class MooncakeBackend(Backend):
                 raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
             self._released_regions.remove(ptr)
 
+    def probe_without_lease(self, keys: list[str]) -> list[int] | None:
+        """Probe DRAM candidates, or request the normal leased lookup with None."""
+        # SSD lookup may also trigger prefetch through ExistOptions.
+        if self.config.enable_ssd_offload or self._prefetch_conf.enabled:
+            return None
+        with self._store_init_lock:
+            if not self._store_initialized or self.store is None:
+                return None
+            probe = getattr(self.store, "batch_probe_key", None)
+            if not callable(probe):
+                return None
+            try:
+                states = probe(keys)
+                if states is not None and len(states) == len(keys) and all(state in (0, 1) for state in states):
+                    return states
+            except Exception as exc:
+                logger.warning_once("Mooncake probe failed (%s), falling back to leased lookup.", type(exc).__name__)
+            return None
+
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
             logger.debug(

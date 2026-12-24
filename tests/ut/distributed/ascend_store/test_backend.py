@@ -1335,6 +1335,37 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         self.assertEqual(result, [1, 0])
         b.store.batch_is_exist.assert_called_once_with(["k1", "k2"])
 
+    def test_probe_without_lease(self):
+        backend = self._make_backend()
+        backend.config.enable_ssd_offload = False
+        probe = backend.store.batch_probe_key
+        keys = ["a", "b"]
+        probe.return_value = [1, 0]
+        self.assertEqual(backend.probe_without_lease(keys), [1, 0])
+        probe.assert_called_once_with(keys)
+        backend.store.batch_is_exist.assert_not_called()
+
+        for response in ([1], [1, -1], None):
+            with self.subTest(response=response):
+                probe.return_value = response
+                self.assertIsNone(backend.probe_without_lease(keys))
+        probe.side_effect = RuntimeError("probe failed")
+        self.assertIsNone(backend.probe_without_lease(keys))
+        del backend.store.batch_probe_key
+        self.assertIsNone(backend.probe_without_lease(keys))
+
+    def test_probe_preserves_lazy_and_ssd_lookups(self):
+        backend = self._make_backend()
+        backend.config.enable_ssd_offload = True
+        self.assertIsNone(backend.probe_without_lease(["a"]))
+        backend.config.enable_ssd_offload = False
+        backend._prefetch_conf = SsdPrefetchConf(enabled=True, options=object(), knobs={}, use_dict_setup=False)
+        self.assertIsNone(backend.probe_without_lease(["a"]))
+        backend._prefetch_conf = SsdPrefetchConf.disabled()
+        backend._store_initialized = False
+        self.assertIsNone(backend.probe_without_lease(["a"]))
+        backend.store.batch_probe_key.assert_not_called()
+
     def test_exists_with_ssd_prefetch(self):
         b = self._make_backend()
         prefetch_options = object()
