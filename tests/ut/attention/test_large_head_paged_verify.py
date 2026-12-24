@@ -25,6 +25,7 @@ import torch
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/attention_v2_large_head.py"
 UTILS_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/utils.py"
 FA4_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/flash_attention_v4.py"
+SELECTOR_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/backend_selector.py"
 
 HELPERS = (
     "_pa_graph_tables",
@@ -98,6 +99,7 @@ def _load_scope():
         "_EXTRA_CTX": SimpleNamespace(capturing=False),
         "_log_strategy": Mock(),
         "in_full_cudagraph_mode": Mock(return_value=False),
+        "in_full_decode_only_cudagraph_mode": Mock(return_value=False),
         "expand_pa_per_token_rows": Mock(return_value=True),
         "get_fa4_graph_buffers": Mock(return_value=buffers),
         "lookup_fa4_graph_buffers": Mock(return_value=buffers),
@@ -766,6 +768,25 @@ def test_attach_full_decode_keeps_the_pa_view(scope):
     scope["update_fa4_graph_buffers"].assert_not_called()
 
 
+@pytest.mark.parametrize("for_capture", [False, True])
+def test_attach_full_decode_only_binds_pa_for_capture_and_replay(scope, for_capture):
+    # FULL_DECODE_ONLY must use the same strategy at capture time and replay
+    # time, otherwise the graph task update feeds FA4 parameters to a graph
+    # captured with the PagedAttention op.
+    scope["in_full_cudagraph_mode"].return_value = False
+    scope["in_full_decode_only_cudagraph_mode"].return_value = True
+    expand = scope["expand_pa_per_token_rows"]
+    builder = _builder(scope, use_fa4=True)
+    metadata = _metadata(actual_seq_lengths_q=[1, 2], num_prefills=0, num_decodes=2)
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=for_capture)
+
+    assert metadata.large_head_strategy == "pa"
+    assert metadata.b1_pa_graph is True
+    expand.assert_called_once_with(metadata)
+    scope["update_fa4_graph_buffers"].assert_not_called()
+
+
 def test_attach_full_padded_draft_decode_keeps_the_pa_view(scope):
     scope["in_full_cudagraph_mode"].return_value = True
     scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
@@ -1261,6 +1282,13 @@ def test_forward_paged_attention_dispatches_on_strategy(scope):
     context.capturing = False
     assert impl.forward_paged_attention("query", metadata, "out") == "eager-pa"
 
+    # FULL_DECODE_ONLY capture warm-up runs with capturing=False but keeps the
+    # metadata bound to the captured PA task; it must not run the eager op.
+    metadata.b1_pa_graph = True
+    context.capturing = False
+    assert impl.forward_paged_attention("query", metadata, "out") == "full-pa"
+    metadata.b1_pa_graph = False
+
     impl._strategy.return_value = None
     assert impl.forward_paged_attention("query", metadata, "out") == "base-pa"
 
@@ -1282,6 +1310,12 @@ def test_forward_fused_infer_attention_keeps_512_out_of_shared_fia(scope):
 
     context.capturing = True
     assert impl.forward_fused_infer_attention("q", "k", "v", metadata, "out") == "full-pa"
+
+    # Capture warm-up for FULL_DECODE_ONLY: capturing=False, b1_pa_graph=True.
+    metadata.b1_pa_graph = True
+    context.capturing = False
+    assert impl.forward_fused_infer_attention("q", "k", "v", metadata, "out") == "full-pa"
+    metadata.b1_pa_graph = False
 
     impl._strategy.return_value = "fa4"
     metadata.fa4_static_view = False
@@ -1320,3 +1354,77 @@ def test_eager_fa4_rebuilds_seqused_k_from_cpu_lengths(scope):
     assert kwargs["query"].shape == (63, 8, 512)
     assert kwargs["out"].shape == (63, 8, 512)
     assert kwargs["causal"] is True
+
+
+def _fake_module(name, **attrs):
+    module = types.ModuleType(name)
+    module.__path__ = []
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+def test_selector_rejects_fa4_with_full_decode_only(monkeypatch):
+    tree = ast.parse(SELECTOR_SOURCE.read_text())
+    node = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
+    )
+    scope = {"logger": Mock(), "ValueError": ValueError}
+    _exec_nodes([node], scope)
+    backend_config = SimpleNamespace(enabled=True, backend="fa4")
+    scope["get_ascend_config"] = lambda: SimpleNamespace(large_head_paged_verify_config=backend_config)
+
+    vllm_config = SimpleNamespace(
+        use_v2_model_runner=True,
+        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: False),
+    )
+    full_decode_only = [True]
+    fakes = {
+        "vllm": _fake_module("vllm"),
+        "vllm.config": _fake_module(
+            "vllm.config", get_current_vllm_config_or_none=lambda: vllm_config
+        ),
+        "vllm.v1": _fake_module("vllm.v1"),
+        "vllm.v1.attention": _fake_module("vllm.v1.attention"),
+        "vllm.v1.attention.backend": _fake_module(
+            "vllm.v1.attention.backend", AttentionType=SimpleNamespace(DECODER="decoder")
+        ),
+        "vllm_ascend": _fake_module("vllm_ascend"),
+        "vllm_ascend.utils": _fake_module("vllm_ascend.utils", is_950=lambda: False),
+        "vllm_ascend.attention": _fake_module("vllm_ascend.attention"),
+        "vllm_ascend.attention.utils": _fake_module(
+            "vllm_ascend.attention.utils",
+            FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE=512,
+            in_full_decode_only_cudagraph_mode=lambda _config: full_decode_only[0],
+        ),
+        "vllm_ascend.attention.flash_attention_v4": _fake_module(
+            "vllm_ascend.attention.flash_attention_v4", fa4_available=lambda: True
+        ),
+    }
+    for name, module in fakes.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    selector_config = SimpleNamespace(
+        head_size=512,
+        has_sliding_window=False,
+        attn_type="decoder",
+        use_mla=False,
+        use_sparse=False,
+        use_pcp=False,
+        use_dcp=False,
+        use_kv_connector=False,
+        has_sink=False,
+        use_non_causal=False,
+        use_per_head_quant_scales=False,
+    )
+    want = scope["_want_large_head_paged_verify"]
+
+    # backend="fa4" would bind FA4 parameters to a graph captured with PA.
+    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
+        want(selector_config)
+
+    # auto/pa stay allowed under FULL_DECODE_ONLY.
+    backend_config.backend = "auto"
+    assert want(selector_config) is True

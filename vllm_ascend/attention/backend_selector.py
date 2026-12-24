@@ -344,6 +344,15 @@ def _want_large_head_paged_verify(attn_selector_config) -> bool:
         return False
 
     if config.backend == "fa4":
+        from vllm_ascend.attention.utils import in_full_decode_only_cudagraph_mode
+
+        if in_full_decode_only_cudagraph_mode(vllm_config):
+            raise ValueError(
+                "large_head_paged_verify_config.backend='fa4' is incompatible with "
+                "compilation-config.cudagraph_mode='FULL_DECODE_ONLY': that mode captures "
+                "and replays the head_dim=512 group through expanded PagedAttention. "
+                "Use backend='auto' or 'pa'."
+            )
         from vllm_ascend.attention.flash_attention_v4 import fa4_available
 
         if not fa4_available():
@@ -351,22 +360,6 @@ def _want_large_head_paged_verify(attn_selector_config) -> bool:
                 "large_head_paged_verify_config.backend='fa4' requires flash-attention-npu v4, "
                 "but the 'flash_attn_npu_4' package is not importable."
             )
-    from vllm.config import CUDAGraphMode
-
-    cudagraph_mode = getattr(
-        getattr(vllm_config, "compilation_config", None), "cudagraph_mode", None
-    )
-    if cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
-        # The MTP draft decode graphs are captured in a stream where neither
-        # the ATB paged-attention setup nor flash-attention-npu v4 can run
-        # (ATB "PagedAttentionOperation setup failed", FA4 507903), so reject
-        # the mode up front instead of failing during capture.
-        raise ValueError(
-            "large_head_paged_verify_config does not support "
-            "compilation-config.cudagraph_mode='FULL_DECODE_ONLY': the MTP draft "
-            "decode graph cannot capture the head_dim=512 attention kernels. "
-            "Use cudagraph_mode='NONE' (eager) or 'FULL'."
-        )
     return not is_950()
 
 

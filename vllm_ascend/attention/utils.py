@@ -406,6 +406,28 @@ def in_full_cudagraph_mode(vllm_config: VllmConfig | None = None) -> bool:
     return cudagraph_mode == CUDAGraphMode.FULL
 
 
+def in_full_decode_only_cudagraph_mode(vllm_config: VllmConfig | None = None) -> bool:
+    """True when the engine captures decode-only steps inside ACLGraph.
+
+    ``FULL_DECODE_ONLY`` captures decode graphs but runs prefill eagerly. The
+    large-head group serves both through the expanded PagedAttention view so
+    that a captured decode graph and its replay bind the same parameters.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if compilation_config is None:
+        return False
+    cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
+    if cudagraph_mode is None:
+        return False
+    from vllm.config.compilation import CUDAGraphMode
+
+    return cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
 def expand_pa_per_token_rows(metadata) -> bool:
     """Re-lay the large-head group's PagedAttention metadata as one query per row.
 

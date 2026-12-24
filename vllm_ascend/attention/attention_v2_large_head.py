@@ -63,6 +63,7 @@ from vllm_ascend.attention.utils import (
     FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE,
     expand_pa_per_token_rows,
     in_full_cudagraph_mode,
+    in_full_decode_only_cudagraph_mode,
 )
 from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
@@ -429,6 +430,24 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
     def _attach_large_head_metadata(self, metadata: AscendLargeHeadMetadata, *, for_capture: bool) -> None:
         if not self._is_large_head():
             return
+        if in_full_decode_only_cudagraph_mode(self.vllm_config):
+            # FULL_DECODE_ONLY keeps capability parity with the paged-verify
+            # backend: the captured decode graphs and their replays both bind
+            # the expanded one-query-per-row PagedAttention view. FA4 is not
+            # used here because its per-launch scheduler metadata cannot be
+            # built inside the speculator capture stream (507903).
+            metadata.large_head_strategy = LARGE_HEAD_STRATEGY_PA
+            metadata.b1_pa_graph = True
+            if not expand_pa_per_token_rows(metadata):
+                raise RuntimeError(
+                    "FULL_DECODE_ONLY captures the 512-dim group through the expanded "
+                    "PagedAttention view, which needs one query per PA row, but the metadata "
+                    "layout could not be expanded "
+                    f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
+                    f"seq_lens_list={metadata.seq_lens_list})."
+                )
+            _log_strategy(LARGE_HEAD_STRATEGY_PA, for_capture)
+            return
         if in_full_cudagraph_mode(self.vllm_config):
             # Captured FULL graphs cannot rebind a freshly allocated paged view,
             # so both strategies use one-query-per-row metadata. Every capture
@@ -614,7 +633,9 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
             value_cache = value_cache.transpose(1, 2)
         return key_cache, value_cache
 
-    def _fa4_qo_views(self, query: torch.Tensor, output: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _fa4_qo_views(
+        self, query: torch.Tensor, output: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """FA4 takes (total_q, num_heads, head_dim); vLLM passes packed 2-D."""
         q = query.view(-1, self.num_heads, self.head_size)
         out = None if output is None else output.view(-1, self.num_heads, self.head_size)
@@ -633,7 +654,10 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
                 return self.full_graph_fa4(query, metadata, output)
             return self.eager_fa4(query, metadata, output)
         if strategy == LARGE_HEAD_STRATEGY_PA:
-            if _EXTRA_CTX.capturing:
+            # The graph capture warm-up runs with capturing=False while the
+            # metadata is still bound to the captured PA task; b1_pa_graph marks
+            # those steps so they register the task instead of running eagerly.
+            if _EXTRA_CTX.capturing or metadata.b1_pa_graph:
                 return self.full_graph_pa(query, metadata, output)
             return self.eager_pa(query, metadata, output)
         return super().forward_paged_attention(query, attn_metadata, output)
@@ -654,10 +678,12 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
                 return self.full_graph_fa4(query, metadata, output)
             return self.eager_fa4(query, metadata, output)
         if strategy == LARGE_HEAD_STRATEGY_PA:
-            if _EXTRA_CTX.capturing:
+            if _EXTRA_CTX.capturing or metadata.b1_pa_graph:
                 # MTP capture metadata is not labeled SpecDecoding, so the PA
                 # gate in forward_impl cannot route here; hook in before the
-                # base FIA capture, which rejects head_dim=512.
+                # base FIA capture, which rejects head_dim=512. The warm-up
+                # pass runs with capturing=False, so b1_pa_graph keeps it on
+                # the capture-time PA task as well.
                 return self.full_graph_pa(query, metadata, output)
             if not in_full_cudagraph_mode(self.vllm_config):
                 # backend="pa" rollback outside FULL mode: stay in this backend
