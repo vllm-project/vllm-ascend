@@ -68,6 +68,7 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
+        --ulimit memlock=-1 \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         --network host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -91,6 +92,7 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
+        --ulimit memlock=-1 \
         -e ASCEND_VISIBLE_DEVICES=0-15 \
         --network host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -114,6 +116,7 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
+        --ulimit memlock=-1 \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         --network host --ipc host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -2509,6 +2512,8 @@ For a replay test on A3, prepare 32 distinct prefixes of 117,760 tokens each. Fo
 On A3, compare counters before and after replay. A rise in `vllm:external_prefix_cache_hits_total` on **P** shows that the store supplied tokens. A rise on **D** measures the P→D handoff. For SSD reuse, also verify that `memcache_get_hits_ssd_total` increases and `memcache_rewarm_failed_total` stays unchanged. A prefix served entirely from P's HBM does not exercise the store read path.
 
 ### 5.5 1M-Token Context Deployment {: #55-1m-token-context-deployment }
+
+Create all Prefill and Decode containers with `--ulimit memlock=-1` as shown in section 4.1, since CPU weight offloading requires pinned host memory.
 
 On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 1M-token context includes **1,047,552 input tokens** (including the chat template) and **1,024 tokens reserved for output**. Both deployments use text-only 1P1D with one Prefill host and two hosts for a single distributed Decode service. Disable local prefix caching on all three hosts.
 
