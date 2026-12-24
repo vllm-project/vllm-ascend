@@ -53,7 +53,13 @@ def _commit(pools, replays, groups, paths, accepted):
 
 
 @pytest.mark.e2e_coverage(
-    arch="mamba_ssm", feature="spec_decode", parallel="", deploy="", hardware="A2", quantization="BF16"
+    arch="mamba_ssm",
+    feature="spec_decode",
+    parallel="",
+    deploy="",
+    hardware="A2",
+    quantization="BF16",
+    graph_mode="full_decode_only",
 )
 @pytest.mark.parametrize("prefill_first", [False, True])
 def test_recoverssm_model_commit_preserves_each_layers_records(prefill_first):
