@@ -18,6 +18,7 @@ from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
 from .ops import batch_causal_conv, gdp_decode, write_decode_states
+from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
 
 
 class NanoGDP(MistralGDPAttention):
@@ -160,12 +161,12 @@ class NanoGDP(MistralGDPAttention):
 
 
 class NanoMQA(nn.Module):
-    """Within the indexer's top-k budget every causal key is visible."""
-
-    indexer = None
-
-    def __init__(self, *, vllm_config, config, prefix, topk_indices_buffer, has_indexer, reduce_results):
+    def __init__(self, vllm_config, prefix, sparse, has_indexer):
         super().__init__()
+        config = vllm_config.model_config.hf_text_config
+        if sparse and not has_indexer:
+            raise ValueError("Nano requires a dedicated indexer for each MQA layer")
+        self.indexer = NanoIndexer(vllm_config, f"{prefix}.indexer") if sparse else None
         dim = config.head_dim
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
@@ -177,10 +178,13 @@ class NanoMQA(nn.Module):
         )
         kv_size = self.qkv_proj.num_kv_heads * dim
         self.sizes = (self.qkv_proj.num_heads * dim, kv_size, kv_size)
-        self.attn = Attention(
+        attention_cls = NanoSparseAttention if sparse else Attention
+        self.attn = attention_cls(
             self.qkv_proj.num_heads,
-            dim,
+            2 * dim if sparse else dim,
             dim**-0.5,
+            head_size_v=config.index_head_dim if sparse else dim,
+            attn_backend=NanoSparseBackend if sparse else None,
             num_kv_heads=self.qkv_proj.num_kv_heads,
             cache_config=vllm_config.cache_config,
             prefix=f"{prefix}.attn",
@@ -189,12 +193,17 @@ class NanoMQA(nn.Module):
             config.num_attention_heads * dim,
             config.hidden_size,
             bias=False,
-            reduce_results=reduce_results,
+            reduce_results=True,
             prefix=f"{prefix}.o_proj",
         )
 
     def forward(self, hidden_states, *, normed_hidden_states=None):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split(self.sizes, dim=-1)
-        output, _ = self.o_proj(self.attn(q, k, v))
+        if self.indexer is None:
+            result = self.attn(q, k, v)
+        else:
+            x = hidden_states if normed_hidden_states is None else normed_hidden_states
+            result = sparse_mqa(self.attn, self.indexer, x, q, k, v)
+        output, _ = self.o_proj(result)
         return output

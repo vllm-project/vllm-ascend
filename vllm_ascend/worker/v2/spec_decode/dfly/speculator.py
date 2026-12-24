@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.logger import logger
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
@@ -19,20 +20,18 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.hy_v4_flash.dfly import (
     CHECKPOINT_PREFIX,
     MODEL_PREFIX,
     FlashDFlyDraft,
-    FlashDFlyQueryAdapter,
 )
+from vllm_ascend.models.hy_v4_flash.dfly21 import Fuse012DFlyDraft, LocalHeadInputs
+from vllm_ascend.models.hy_v4_flash.dfly_config import FUSE012
 from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, requires_draft_vocab_dp_sync
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
 from .aclgraph import DFlyAclGraphManager
 from .target_reuse import AscendDFlyTargetReuse
-
-logger = init_logger_ascend(__name__)
 
 
 def _get_draft_quant_config(config: VllmConfig):
@@ -54,8 +53,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         # Upstream __init__ hard-codes CUDA KV dtype/connector validation,
-        # rejecting Ascend's `fp8` name. Keep backend construction local;
-        # propose, query preparation and the sampling loop use upstream methods.
+        # rejecting Ascend's `fp8` name. Both variants reuse upstream query
+        # preparation and sampling with their own query width and correction.
         DraftModelSpeculator.__init__(self, vllm_config, device)
         draft_dtype = self.speculative_config.kv_cache_dtype
         if draft_dtype is not None:
@@ -67,9 +66,11 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                     "Omit speculative_config.kv_cache_dtype to inherit the target dtype."
                 )
         self._lmhead_tp_validate_draft_sampling()
-        self.num_query_per_req = self.num_speculative_steps + 1
+        draft_config = self.draft_model_config.hf_text_config
+        self.draft_cls = Fuse012DFlyDraft if getattr(draft_config, "mtp_fusion", None) == FUSE012 else FlashDFlyDraft
+        self.num_query_per_req = self.draft_cls.query_width_for(self.num_speculative_steps)
         self.offsets = torch.arange(self.num_query_per_req, device=device)
-        self._step_cols = self.offsets[:-1].to(torch.int32)
+        self._step_cols = self.offsets[: self.num_speculative_steps].to(torch.int32)
         self.cudagraph_manager: CudaGraphManager | None = None
         self._draft_vllm_config = copy(vllm_config)
         self._draft_vllm_config.model_config = self.draft_model_config
@@ -107,24 +108,28 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         loader = DefaultModelLoader(config.load_config)
         with set_current_vllm_config(config), set_default_torch_dtype(self.dtype):
             with torch.device(self.device):
-                draft = FlashDFlyDraft(config)
+                draft = self.draft_cls(config)
             loader.load_weights(draft, self.draft_model_config)
             process_weights_after_loading(draft, self.draft_model_config, self.device)
         self._draft_vllm_config = config
         self.reuse = AscendDFlyTargetReuse(target_model, draft, self.max_num_tokens, self.query_capacity, self.device)
         self.target = self.reuse.target
         draft.bind_lm_head(self.target.lm_head)
-        # Reuse the shard-local projection for target verification without sharing sampling state.
+        # Preserve the legacy draft's projection policy without installing one for fuse012.
+        hook = draft.logits_processor.projection_hook
         processor = self.target.logits_processor
         if (
-            isinstance(processor, AscendLogitsProcessor)
+            hook is not None
+            and isinstance(processor, AscendLogitsProcessor)
             and processor.projection_hook is None
             and getattr(self.target.lm_head, "projection_hook", None) is None
         ):
-            processor.projection_hook = draft.logits_processor.projection_hook
-        self.query_model = HYV4DFlyQueryModel(
-            FlashDFlyQueryAdapter(draft, self.target), self.draft_tokens, self._sample_step
-        )
+            processor.projection_hook = hook
+        confidence = None
+        if self.enable_adaptive_verification and getattr(draft, "confidence_head", None) is not None:
+            self.use_acceptance_estimator = False
+            confidence = self.draft_token_confidence_probs
+        self.query_model = draft.create_query_model(self.target, self.draft_tokens, self._sample_step, confidence)
         logger.info(
             "HYV4 Flash DFly loaded %d layers (FFN width %d), proposing %d tokens per step.",
             len(draft.layers),
@@ -260,11 +265,11 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
-    def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
+    def _sample_step(self, step: int, hidden: torch.Tensor | LocalHeadInputs) -> torch.Tensor:
         # vLLM v0.35.0's DFly speculator calls compute_logits directly and
         # bypasses DraftModelSpeculator.sample_draft, which skips the
         # LM-head TP row padding in LmheadTPDraftSamplingMixin.
-        batch = hidden.shape[0]
+        batch = hidden.hidden.shape[0] if isinstance(hidden, LocalHeadInputs) else hidden.shape[0]
         pos = self.anchors[:batch] + step
         return self.sample_draft(
             hidden,

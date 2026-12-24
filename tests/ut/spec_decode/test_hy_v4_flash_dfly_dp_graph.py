@@ -20,7 +20,8 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-    from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft, FlashDFlyQueryAdapter
+    from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft
+    from vllm_ascend.models.hy_v4_flash.dfly21 import DFlyFusion012, Fuse012DFlyDraft
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
@@ -67,7 +68,9 @@ def cpu_query_inputs(monkeypatch):
     monkeypatch.setattr(attention_metadata, "build_dfly_reuse_indices", indices)
 
 
-def make_speculator(capacity=3, *, shared_vocab=False):
+def make_speculator(capacity=3, *, shared_vocab=False, fusion="slot0"):
+    draft_cls = Fuse012DFlyDraft if fusion == "fuse012" else FlashDFlyDraft
+    width = draft_cls.query_width_for(5)
     spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
     parallel = SimpleNamespace(
         tensor_parallel_size=1,
@@ -88,15 +91,15 @@ def make_speculator(capacity=3, *, shared_vocab=False):
     )
     spec.dp_size = 4
     spec.max_num_reqs = capacity
-    spec.max_num_tokens = capacity * 6
-    spec.num_query_per_req = 6
+    spec.max_num_tokens = capacity * width
+    spec.num_query_per_req = width
     spec.num_speculative_steps = 5
     spec.hidden_size = 4
     spec.device = torch.device("cpu")
     spec.dtype = torch.bfloat16
     spec.cudagraph_manager = None
     spec.model_state = SimpleNamespace(rope_state=None)
-    spec.offsets = torch.arange(6)
+    spec.offsets = torch.arange(width)
     spec.input_buffers = InputBuffers(capacity, spec.max_num_tokens, spec.device)
     spec.max_model_len_gpu = torch.tensor(spec.max_model_len, dtype=torch.int32)
     spec.idx_mapping = torch.zeros(capacity, dtype=torch.int32)
@@ -112,12 +115,12 @@ def make_speculator(capacity=3, *, shared_vocab=False):
     )
     if shared_vocab:
         spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
-    spec.model = object.__new__(FlashDFlyDraft)
+    spec.model = object.__new__(draft_cls)
     torch.nn.Module.__init__(spec.model)
     spec.model.config = SimpleNamespace(
         mask_token_id=99, target_index_topk=4, context_local_window=2, target_index_layer=[0], target_kv_layers=[0]
     )
-    spec.model.query_width = 6
+    spec.model.query_width = width
     spec.model.layers = [
         SimpleNamespace(self_attn=SimpleNamespace(layer_name="draft.0", context=None, bind_target=Mock()))
     ]
@@ -175,9 +178,10 @@ def test_auto_fit_uses_finalized_target_table_width():
     torch.testing.assert_close(metadata.block_table, final_table)
 
 
-def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch):
+@pytest.mark.parametrize(("fusion", "width"), [("slot0", 6), ("fuse012", 5)])
+def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch, fusion, width):
     target = make_speculator()
-    draft_model_config = SimpleNamespace(name="draft")
+    draft_model_config = SimpleNamespace(name="draft", hf_text_config=SimpleNamespace(mtp_fusion=fusion))
 
     def base_init(spec, config, device):
         spec.vllm_config = config
@@ -193,6 +197,8 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
     monkeypatch.setattr(dfly_speculator.DraftModelSpeculator, "__init__", base_init)
     monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
     spec = dfly_speculator.AscendFlashDFlySpeculator(target.vllm_config, torch.device("cpu"))
+    assert spec.num_query_per_req == width
+    assert spec._step_cols.tolist() == list(range(spec.num_speculative_steps))
     assert spec._draft_vllm_config.model_config is draft_model_config
     assert spec._draft_vllm_config.parallel_config is not target.speculative_config.draft_parallel_config
     assert spec._draft_vllm_config.parallel_config.is_moe_model is False
@@ -409,10 +415,11 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
     assert result.shape == (0, 5)
 
 
-def test_idle_rank_joins_the_shared_draft_graph_with_masked_rows():
-    spec = make_speculator(8, shared_vocab=True)
+@pytest.mark.parametrize("fusion,width,rows", [("slot0", 6, 48), ("fuse012", 5, 40)])
+def test_idle_rank_joins_the_shared_draft_graph_with_masked_rows(fusion, width, rows):
+    spec = make_speculator(8, shared_vocab=True, fusion=fusion)
     spec._query_attention_state = Mock(return_value=({}, None))
-    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 8)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, rows, 8)
     spec.cudagraph_manager = SimpleNamespace(dispatch=Mock(return_value=desc), run_fullgraph=Mock())
     sync = SimpleNamespace(num_reqs=8, skip_drafts=False)
     batch = SimpleNamespace(num_reqs=0, query_start_loc=None, positions=None, idx_mapping=None)
@@ -425,7 +432,7 @@ def test_idle_rank_joins_the_shared_draft_graph_with_masked_rows():
         dummy_run=True,
         num_speculative_tokens=0,
     )
-    spec.cudagraph_manager.dispatch.assert_called_once_with(8, 48, uniform_token_count=6, num_active_loras=0)
+    spec.cudagraph_manager.dispatch.assert_called_once_with(8, rows, uniform_token_count=width, num_active_loras=0)
     spec.cudagraph_manager.run_fullgraph.assert_called_once_with(desc)
     assert spec.active_requests.eq(False).all() and spec.input_buffers.is_padding.all()
     assert result.shape == (0, 5) and batch.num_reqs == 0
@@ -480,9 +487,7 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
 
     ids = torch.tensor([[8, 6, 5], [2, 3, 4]])
     result = torch.empty((2, 2), dtype=torch.int64)
-    query = dfly_speculator.HYV4DFlyQueryModel(
-        FlashDFlyQueryAdapter(spec.model, spec.target), result, spec._sample_step
-    )
+    query = spec.model.create_query_model(spec.target, result, spec._sample_step)
     query(ids.flatten(), torch.arange(6), torch.zeros(2, 1), torch.tensor([True, False]))
 
     assert result.tolist() == [[1, 1], [-1, -1]]
@@ -524,3 +529,166 @@ def test_dfly_init_cudagraph_manager_follows_runner_mode(monkeypatch, mode, expe
     else:
         assert spec.cudagraph_manager is None
         built.assert_not_called()
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 5])
+def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, width):
+    monkeypatch.setattr(
+        "vllm_ascend.models.hy_v4_flash.dfly21.dual_rms_concat",
+        lambda a, b, norm_a, norm_b: torch.cat((norm_a(a), norm_b(b)), dim=-1),
+    )
+
+    class Projection(torch.nn.Module):
+        def forward(self, pair):
+            return pair.sum(dim=-1, keepdim=True), None
+
+    class Correction(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.slot_scale = torch.ones(width, dtype=torch.float64)
+            self.slot_scale[0] = 3
+            self.out_proj = torch.tensor([[0.0], [1.0]])
+
+        def forward(self, hidden, previous):
+            return previous
+
+    fusion = DFlyFusion012.__new__(DFlyFusion012)
+    torch.nn.Module.__init__(fusion)
+    fusion.enorm = fusion.hnorm = torch.nn.Identity()
+    fusion.eh_proj = Projection()
+    fusion.gates = torch.arange(1, 4).float().view(3, 1)
+    draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(hidden_size=1, dfly_logit_correction_rank=1)
+    draft.query_width = width
+    draft.mtp_fusion = fusion
+    draft.logit_correction = Correction()
+    draft.logits_processor = lambda weight, x, **kwargs: torch.nn.functional.linear(x, weight)
+    monkeypatch.setattr(draft, "forward", lambda embeddings, positions: embeddings)
+    monkeypatch.setattr(draft, "confidence_head", lambda hidden, latent: latent[:, 0] / 2, raising=False)
+    target = torch.nn.Module()
+    target.lm_head = torch.tensor([[1.0], [0.0]])
+    draft.bind_lm_head(target.lm_head)
+    target.embed_input_ids = lambda ids: ids.float().unsqueeze(-1)
+    logits = []
+
+    def sample(step, features):
+        assert features.dtype == torch.float32
+        logits.append(draft.compute_logits(features))
+        return logits[step].argmax(-1)
+
+    ids = torch.zeros(2, width, dtype=torch.int64)
+    ids[:, 0] = 2
+    tokens = torch.empty_like(ids)
+    confidence = torch.empty_like(tokens, dtype=torch.float32)
+    query = draft.create_query_model(target, tokens, sample, confidence)
+    query(ids.flatten(), torch.arange(ids.numel()), torch.ones(2, 1), torch.tensor([True, False]))
+    # Anchor + (anchor + target) * gate, then two masks with their own gates.
+    expected = torch.tensor([[5, 6], [6, 1], [9, 0]] + [[0, 0]] * 4, dtype=torch.float32)
+    torch.testing.assert_close(torch.stack(logits)[:, 0], expected[:width])
+    assert tokens[0].tolist() == [1] + [0] * (width - 1)
+    assert tokens[1].eq(-1).all() and confidence[1].eq(0).all()
+    assert confidence[0].tolist() == ([1.0, 0.5] + [0.0] * 5)[:width]
+
+
+def test_fuse012_shared_head_preserves_bf16_inputs_and_keeps_correction_local():
+    def project(head, x, *, skip_gather=False):
+        # HCCL all-gather requires contiguous input for each LM-head TP projection.
+        assert x.is_contiguous() and x.dtype == torch.bfloat16
+        return head(x)
+
+    draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(hidden_size=2, dfly_logit_correction_rank=2)
+    draft.logits_processor = project
+    target_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+    draft.logit_correction = torch.nn.Module()
+    draft.logit_correction.out_proj = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        target_head.weight.copy_(torch.eye(2))
+        draft.logit_correction.out_proj.weight.copy_(torch.eye(2).flip(0))
+    draft.bind_lm_head(target_head)
+    features = torch.tensor([[1.0, 0.3, 0.7, 2.0, 0.5], [0.5, 2.0, 3.0, 1.0, 0.25]], dtype=torch.bfloat16)
+    expected = features[:, :2].float() + features[:, 4:].float() * features[:, 2:4].flip(-1).float()
+    torch.testing.assert_close(draft.compute_logits(features), expected, rtol=0, atol=0)
+    assert list(draft.state_dict()) == ["logit_correction.out_proj.weight"]
+
+
+@pytest.mark.parametrize(
+    "mismatch", [None, "shard_indices", "num_embeddings_padded", "org_vocab_size", "output_gather_group"]
+)
+def test_fuse012_shares_communication_only_for_aligned_vocabularies(monkeypatch, mismatch):
+    from vllm_ascend.models.hy_v4_flash import dfly21 as fusion
+
+    def shard(weight):
+        head = torch.nn.Linear(weight.shape[1], weight.shape[0], bias=False)
+        head.weight.data.copy_(weight)
+        head.parallel_mode = VocabParallelMode.FINE_GRAINED
+        head.tp_size, head.tp_rank = 2, 0
+        head.org_vocab_size, head.num_embeddings_padded = 3, 4
+        head.shard_indices = (0, 2)
+        head.output_gather_group = None
+        return head
+
+    class Processor:
+        org_vocab_size = 3
+
+        def __call__(self, head, rows, *, skip_gather=False):
+            assert rows.is_contiguous()
+            scores = head(rows)
+            return scores if skip_gather else torch.cat((scores, scores), dim=1)[:, :3]
+
+    head = shard(torch.eye(2))
+    correction = shard(torch.tensor([[1.0], [-1.0]]))
+    draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(hidden_size=2, dfly_logit_correction_rank=1)
+    draft.bind_lm_head(head)
+    monkeypatch.setattr(draft, "logit_correction", SimpleNamespace(out_proj=correction), raising=False)
+    draft.logits_processor = Processor()
+    if mismatch is not None:
+        setattr(correction, mismatch, object())
+    rows = torch.tensor([[1.0, 2.0, 3.0, 0.5], [0.0, 0.0, 0.0, 0.0]])
+    remote = torch.tensor([[2.0, 3.0, 4.0, 2.0], [0.0, 0.0, 0.0, 0.0]])
+    gather = Mock(return_value=torch.cat((rows, remote)))
+    exchange = Mock(side_effect=lambda scores, *_: torch.cat((scores[:2], scores[:2]), dim=1))
+    monkeypatch.setattr(fusion, "gather_lm_head_hidden_states", gather)
+    monkeypatch.setattr(fusion, "gather_lm_head_outputs", exchange)
+    actual = draft.compute_logits(rows)
+    torch.testing.assert_close(actual, torch.tensor([[2.5, 0.5, 2.5], [0.0, 0.0, 0.0]]), rtol=0, atol=0)
+    if mismatch is None:
+        gather.assert_called_once_with(rows)
+        exchange.assert_called_once()
+        torch.testing.assert_close(
+            exchange.call_args.args[0], torch.tensor([[2.5, 0.5], [0.0, 0.0], [10.0, -5.0], [0.0, 0.0]])
+        )
+    else:
+        gather.assert_not_called()
+        exchange.assert_not_called()
+
+
+@pytest.mark.parametrize("unpacked", [False, True])
+def test_fuse012_local_inputs_preserve_sampling(monkeypatch, unpacked):
+    from vllm_ascend.models.hy_v4_flash.dfly21 import LocalHeadInputs
+
+    spec = make_speculator(shared_vocab=False)
+    spec.draft_logits = None
+    spec.use_local_argmax_reduction = False
+    spec.acceptance_estimator = None
+    spec.anchors = torch.zeros(2, dtype=torch.int64)
+    spec.idx_mapping = torch.arange(2)
+    spec.temperature = torch.zeros(2)
+    spec.seeds = torch.zeros(2, dtype=torch.int64)
+    spec._step_cols = torch.arange(5, dtype=torch.int32)
+    spec.model = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
+    torch.nn.Module.__init__(spec.model)
+    head = torch.nn.Linear(2, 2, bias=False)
+    spec.model.bind_lm_head(head)
+    monkeypatch.setattr(spec.model, "logit_correction", SimpleNamespace(out_proj=head), raising=False)
+    spec.model.logits_processor = lambda module, x, **kwargs: x
+    spec.model.config = SimpleNamespace(hidden_size=2, dfly_logit_correction_rank=2)
+    monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(upstream_speculator, "greedy_argmax", lambda logits: logits.argmax(dim=-1))
+    inputs = LocalHeadInputs(torch.eye(2), torch.eye(2).flip(0), torch.tensor([[2.0], [0.0]]))
+    features = inputs if unpacked else torch.cat(inputs, dim=-1)
+    assert spec._sample_step(0, features).tolist() == [1, 1]

@@ -22,7 +22,7 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if vllm_version_is("0.35.0"):
-    from vllm.v1.worker import cp_utils
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
 else:
     from vllm.v1.worker.gpu import cp_utils
 
