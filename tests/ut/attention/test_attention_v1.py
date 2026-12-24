@@ -1092,6 +1092,13 @@ class TestAscendAttentionBackendImpl(TestBase):
             unchanged = self.impl.forward(self.layer, query, None, None, cache, metadata, torch.empty_like(query))
             self.assertEqual(unchanged.count_nonzero(), 0)
 
+        # The first two tokens are cached. Only the image's last token remains.
+        common.mm_req_doc_ranges = {1: [(1, 2)]}
+        tail = builder.build(0, common).vision_prefill
+        assert tail is not None
+        self.assertEqual(tail.query_indices.tolist(), [1])
+        self.assertEqual((tail.kv_lengths, tail.next_tokens), ([3], 0))
+
         common.mm_req_doc_ranges = {1: [(0, 1), (10, 12)]}
         self.assertIsNone(builder.build(0, common).vision_prefill)
         common.mm_req_doc_ranges = {1: [(8, 10)]}

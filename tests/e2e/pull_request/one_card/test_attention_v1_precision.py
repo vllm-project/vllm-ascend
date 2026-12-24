@@ -88,7 +88,8 @@ class MockAttentionLayer:
         self.mm_prefix_clamp_sliding_window = False
 
 
-def test_gemma4_image_prefill_with_paged_history(default_vllm_config):
+@pytest.mark.parametrize("cached", [128, 1152])
+def test_gemma4_image_prefill_with_paged_history(default_vllm_config, cached):
     """An image longer than the window must see its last token, but never the next text token."""
     config = default_vllm_config
     config.model_config.hf_config.model_type = "gemma4_unified"
@@ -97,10 +98,11 @@ def test_gemma4_image_prefill_with_paged_history(default_vllm_config):
     config.model_config.dtype = torch.bfloat16
     config.cache_config.kv_cache_layout = None
     device = torch.device("npu")
-    # One cached page, a 1120-token image and one trailing text token.
-    common = create_common_attn_metadata(BatchSpec(seq_lens=[1249], query_lens=[1121]), 128, device)
+    # The 1025-token image spans [128, 1152]. A nine-page hit leaves just
+    # its last token and the trailing text token to compute.
+    common = create_common_attn_metadata(BatchSpec(seq_lens=[1154], query_lens=[1154 - cached]), 128, device)
     common.attn_state = AscendAttentionState.ChunkedPrefill
-    common.mm_req_doc_ranges = {0: [(128, 1247)]}
+    common.mm_req_doc_ranges = {0: [(128, 1152)]}
     spec = FullAttentionSpec(block_size=128, num_kv_heads=8, head_size=256, dtype=torch.bfloat16, sliding_window=1024)
     builder = AscendAttentionBackend.get_builder_cls()(spec, ["model.layers.0"], config, device)
     layer = MockAttentionLayer(device)
@@ -117,20 +119,20 @@ def test_gemma4_image_prefill_with_paged_history(default_vllm_config):
         attn_type=AttentionType.DECODER,
         kv_sharing_target_layer_name=None,
     )
-    q = torch.zeros(1121, 16, 256, device=device, dtype=torch.bfloat16)
-    k = torch.zeros(1249, 8, 256, device=device, dtype=q.dtype)
+    q = torch.zeros(1154 - cached, 16, 256, device=device, dtype=torch.bfloat16)
+    k = torch.zeros(1154, 8, 256, device=device, dtype=q.dtype)
     v = torch.zeros_like(k)
     # Zero logits make each output the mean of visible values. Distinct
     # markers expose an off-by-one eviction or leakage of future text.
-    v[0], v[1247], v[1248] = 1024, 2048, 4096
-    cache = create_and_prepopulate_kv_cache([k[:128]], [v[:128]], 128, 8, 256, q.dtype, device, 10, common)
+    v[128], v[1152], v[1153] = 1024, 2048, 4096
+    cache = create_and_prepopulate_kv_cache([k[:cached]], [v[:cached]], 128, 8, 256, q.dtype, device, 10, common)
     metadata = builder.build(0, common)
     with patch("vllm_ascend.attention.attention_v1._EXTRA_CTX", capturing=False):
-        output = impl.forward(layer, q, k[128:], v[128:], cache, metadata, torch.empty_like(q))
+        output = impl.forward(layer, q, k[cached:], v[cached:], cache, metadata, torch.empty_like(q))
 
-    pos = torch.arange(128, 1248)
+    pos = torch.arange(cached, 1153)
     start = (pos - 1023).clamp_min(0)
-    expected = (2048 + 1024 * (start == 0)) / (1248 - start)
+    expected = (2048 + 1024 * (start <= 128)) / (1153 - start)
     torch.testing.assert_close(output[:-1, 0, 0].float().cpu(), expected, atol=0.02, rtol=0.01)
 
 

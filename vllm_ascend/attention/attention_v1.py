@@ -242,9 +242,8 @@ def _build_vision_prefill(
                 continue
             if hi >= seq_lens[row]:
                 raise ValueError("A bidirectional image cannot be split across prefill steps")
+            # The image end is inclusive, even when the cache leaves just its last token.
             first = max(lo, past)
-            if first >= hi:
-                continue
             indices.extend(range(start + first - past, start + hi + 1 - past))
             rows.append(row)
             ends.append(len(indices))
