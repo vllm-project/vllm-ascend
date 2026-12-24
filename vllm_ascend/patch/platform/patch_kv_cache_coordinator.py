@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sys
+from copy import copy
 from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.request import Request
 
 
@@ -19,7 +21,9 @@ def _verified_prefix(request: Request, scheduled: int, lookahead: int, page_size
         processed = request.num_computed_tokens - request.num_in_flight_tokens
         limit = max(0, processed - lookahead)
     else:
-        limit = params.get("_ascend_mtp_cache_limit", scheduled)
+        limit = params.get("_ascend_mtp_cache_limit")
+        if limit is None:
+            return scheduled
     if scheduled <= limit:
         return scheduled
     # A publication limit is not a computed Mamba checkpoint. Passing a
@@ -28,7 +32,44 @@ def _verified_prefix(request: Request, scheduled: int, lookahead: int, page_size
     return limit // page_size * page_size
 
 
-class _AscendUnitaryKVCacheCoordinator(upstream.UnitaryKVCacheCoordinator):
+def _release_request(request: Request, lookahead: int, hash_size: int) -> Request:
+    # Sparse Mamba retention may register the last decode boundary before
+    # connector save or on free. Limit the hash chain without changing the request's
+    # progress, shared hash list or the block tables used for cleanup.
+    if not lookahead or not request.kv_transfer_params:
+        return request
+    hashed = len(request.block_hashes) * hash_size
+    verified = _verified_prefix(request, hashed, lookahead, hash_size)
+    if verified == hashed:
+        return request
+    view = copy(request)
+    view.block_hashes = request.block_hashes[: verified // hash_size]
+    return view
+
+
+class _ReleaseGuard(upstream.KVCacheCoordinator):
+    # v0.35 publishes only on free. Newer Core can publish before the
+    # connector receives the finished request, while blocks are still held.
+    if hasattr(upstream.KVCacheCoordinator, "cache_retained_blocks"):
+
+        def cache_retained_blocks(self, request: Request) -> None:
+            pool = self.block_pool
+            super().cache_retained_blocks(
+                _release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size)
+            )
+
+    def free(self, request: Request) -> None:
+        pool = self.block_pool
+        super().free(_release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size))
+
+    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+        pool = self.block_pool
+        return super().pop_blocks_for_free(
+            _release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size)
+        )
+
+
+class _AscendUnitaryKVCacheCoordinator(_ReleaseGuard, upstream.UnitaryKVCacheCoordinator):
     """Guard single-group draft pages that can cross a boundary on decode."""
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
@@ -38,7 +79,7 @@ class _AscendUnitaryKVCacheCoordinator(upstream.UnitaryKVCacheCoordinator):
         super().cache_blocks(request, verified)
 
 
-class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
+class AscendHybridKVCacheCoordinator(_ReleaseGuard, upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:

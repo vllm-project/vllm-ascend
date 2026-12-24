@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -197,6 +198,17 @@ def test_full_prompt_import_does_not_publish_unproven_draft_after_decode(lookahe
     coordinator.allocate_new_blocks(request.request_id, length, length)
     coordinator.cache_blocks(request, length)
     assert coordinator.find_longest_cache_hit(request.block_hashes, length)[1] == pages * HASH_BLOCK_SIZE
+
+
+def test_missing_handoff_metadata_cannot_authorize_a_draft_import():
+    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+
+    request = SimpleNamespace(kv_transfer_params=None, prompt_token_ids=list(range(129)))
+    assert remote_prefix_tokens(request, 128, 0, 128, 1) == 0
+    request.kv_transfer_params = {"_ascend_mtp_cache_limit": None}
+    assert _verified_prefix(request, 128, 1, 128) == 128
+    assert remote_prefix_tokens(request, 128, 0, None, 1) == 0
+    assert request.kv_transfer_params["_ascend_defer_mtp_tail_cache"]
 
 
 @pytest.mark.parametrize("replay", [False, True])
@@ -676,3 +688,62 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
 
     assert hit_length == 6
     assert [len(blocks) for blocks in hit_blocks] == [2, 1, 2]
+
+
+@pytest.mark.parametrize(("retention", "sample"), [(None, 888), (0, 888), (0, 253)])
+@pytest.mark.parametrize("release_method", ["free", "pop_blocks_for_free"])
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_private_decode_release(retention, sample, release_method, hybrid):
+    from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens
+
+    init_none_hash(sha256)
+    config = _hybrid_config(retention_interval=retention)
+    if not hybrid:
+        config.kv_cache_groups = config.kv_cache_groups[1:]
+    config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
+    coordinator = get_kv_cache_coordinator(
+        config,
+        max_model_len=1024,
+        max_in_flight_tokens=1024,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=HASH_BLOCK_SIZE,
+        hash_block_size=HASH_BLOCK_SIZE,
+        num_hash_lookahead_tokens=1,
+    )
+    request = Request(
+        request_id="probe",
+        prompt_token_ids=list(range(254)),
+        sampling_params=SamplingParams(max_tokens=8),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(128, sha256, 1),
+    )
+    request.kv_transfer_params = {"do_remote_prefill": True, "last_token_id": sample, "remote_hash_lookahead": 1}
+    assert remote_prefix_tokens(request, 253, 0, 128, 1) == 253
+    verified = sample == request.prompt_token_ids[253]
+    assert request.kv_transfer_params.get("_ascend_mtp_cache_limit") == (None if verified else 128)
+    coordinator.allocate_new_blocks(request.request_id, 253, 253)
+    request.num_computed_tokens = 253
+    coordinator.cache_blocks(request, 253)
+    for n in (254, 255, 256):
+        coordinator.allocate_new_blocks(request.request_id, n, n)
+        coordinator.cache_blocks(request, n)
+        request.num_computed_tokens = n
+        request.append_output_token_ids(n)
+
+    def query():
+        return [
+            coordinator.block_pool.get_cached_block(request.block_hashes[1], [i]) is not None
+            for i in range(len(config.kv_cache_groups))
+        ]
+
+    if not verified:
+        assert not any(query())
+    # Newer Core publishes retained states before a connector stores them.
+    if hasattr(upstream.KVCacheCoordinator, "cache_retained_blocks"):
+        coordinator.cache_retained_blocks(request)
+        assert query() == ([False, verified] if hybrid else [verified])
+    getattr(coordinator, release_method)(request)
+    assert len(request.block_hashes) == 2
+    assert query() == ([False, verified] if hybrid else [verified])
