@@ -1,6 +1,0 @@
-pr: 28216
-entries:
-  - category: documentation
-    text: >-
-      Users can now consult a Hy4.1-Flash 950DT 4P8D deployment guide,
-      including environment prerequisites and evaluation workflows.
