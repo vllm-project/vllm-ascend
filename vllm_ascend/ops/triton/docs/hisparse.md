@@ -88,9 +88,12 @@ use `HOT_ROWS` and `TOP_K`.
 
 On A2/A3, up to 64 writes use one program per group and tag tile, processing
 writes sequentially within that owner. Contiguous stores preserve unmatched
-tags and avoid the cross-program locking of masked scatter stores. INT64
-written slots are range-checked before INT32 comparison. Larger writes and
-950PR&950DT Products retain the existing direct/sorted dispatch.
+tags and avoid the cross-program locking of masked scatter stores. Larger
+writes and 950PR&950DT Products use `invalidate_kernel` (or the sorted path),
+where each program skips unmatched tiles and invalidates matching entries via
+`tl.atomic_min` with `-1` so concurrent writes to the same request state never
+clobber each other through a contiguous masked-store RMW. Both kernels
+range-check INT64 written slots before INT32 comparison.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
