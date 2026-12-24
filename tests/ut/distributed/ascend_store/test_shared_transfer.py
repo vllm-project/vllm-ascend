@@ -270,6 +270,34 @@ def saved_request():
     )
 
 
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_load_cannot_borrow_an_unpublished_write_lease(monkeypatch, layerwise):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    pool, caches = transfer(backend, 2, 0, layerwise, True)
+    # A hit was evicted after lookup. Another request in this step is
+    # saving the same prefix, but its new allocation has not been filled.
+    load = ReqMeta(
+        req_id="reader",
+        block_ids_by_group=[[2]],
+        block_hashes=[b"hash2", b"hash4"],
+        can_save=False,
+        load_spec=LoadSpec(0, 3, True),
+    )
+    meta = step(saved_request(), load)
+    try:
+        pool.prepare_step(meta)
+        assert backend.objects and not backend.readable
+        with pytest.raises(RuntimeError, match="unpublished"):
+            pool.start_load(meta)
+        assert not pool.loads and not pool.saves
+        for tensors in caches.values():
+            for tensor in tensors:
+                assert torch.all(tensor[4:6] == -99)
+    finally:
+        pool.close()
+
+
 def test_pd_decode_skips_published_pages_including_private_terminal_draft(monkeypatch):
     writer, _ = transfer(MemoryBackend(), 2, 0, False, True, mtp=True)
     request = ReqMeta(
