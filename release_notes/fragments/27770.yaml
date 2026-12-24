@@ -3,9 +3,15 @@ entries:
   - category: feature
     text: >-
       Users can run Qwen3.8-Flash-Next C8 HiSparse Decode with Mooncake
-      MemFabric Pull. On A5, standalone Decode with local prefill can set
-      `qsa_resident_max_len` in the HiSparse connector and optionally use
-      `qsa_cold_start` and `qsa_cold_pages` to offload part of the history
-      to Host memory.
+      MemFabric Pull.
     model: Qwen3.8-Flash-Next
     hardware: [A3, A5]
+  - category: feature
+    text: >-
+      On A5, set `qsa_resident_max_len` in the HiSparse connector for
+      standalone C8 or C4 Decode with local prefill and prefix caching disabled.
+      C4 packs two resident pages per device block to fit more long requests.
+      When offloading history with `qsa_cold_start` and `qsa_cold_pages`,
+      set `qsa_lru_groups` to reuse recently fetched groups across Decode steps.
+    model: Qwen3.8-Flash-Next
+    hardware: [A5]

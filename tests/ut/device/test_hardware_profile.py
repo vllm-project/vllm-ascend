@@ -80,6 +80,8 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
+        HardwareCapability.KDA_PCP_PACKED_OUTPUT,
+        HardwareCapability.KDA_PCP_AGMM,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,

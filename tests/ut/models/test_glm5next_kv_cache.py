@@ -21,14 +21,13 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, KVCacheSpecRegistry, register_all_kvcache_specs
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, legacy_manager_config, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
     is_prefix_cacheable,
-    register_ascend_kv_cache_specs,
 )
 from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextIndexerCache,
@@ -71,11 +70,7 @@ def test_tail_ring_capacity_retains_speculative_lookahead(pool, lookahead, capac
 
 @pytest.mark.parametrize("capacity", [4, 9, 12])
 def test_tail_uses_one_full_precision_page(capacity):
-    # Register built-in specs first; register_ascend_kv_cache_specs() alone
-    # leaves the global registry partially populated, which breaks later
-    # lookups of built-in specs on fresh xdist workers.
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=capacity,
@@ -109,7 +104,7 @@ def test_tail_uses_one_full_precision_page(capacity):
         AscendIndexerKPoolTailSpec.merge([spec, larger_ring])
     with pytest.raises(AssertionError):
         AscendIndexerKPoolTailSpec.merge([object()])
-    assert KVCacheSpecRegistry.get_manager_class(spec) is KpoolTailManager
+    assert legacy_manager_config(spec).manager_cls is KpoolTailManager
     assert spec.max_admission_blocks_per_request(16, 1024) == 1
     assert spec.max_admission_blocks_per_request(8192, 131072) == 1
     assert not spec.prefix_cacheable

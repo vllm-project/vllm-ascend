@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm import ModelRegistry
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend import models
@@ -21,7 +22,7 @@ from vllm_ascend.worker.v2 import model_states
 def registered_wrapper():
     registry = {}
     with patch.object(
-        models.ModelRegistry,
+        ModelRegistry,
         "register_model",
         side_effect=lambda name, target: registry.update({name: target}),
     ):

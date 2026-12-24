@@ -1050,3 +1050,30 @@ def test_qsa_mxfp4_topk_reads_strided_pages_and_group_scales():
     expected = torch.full((2, compression), -1, dtype=torch.int32)
     expected[:, 0] = torch.tensor([7, states - 1], dtype=torch.int32)
     torch.testing.assert_close(selected.cpu(), expected)
+
+
+@torch.inference_mode()
+def test_packed_used_q_replay_with_padding() -> None:
+    indices = torch.full((128, 515), -1, device="npu", dtype=torch.int32)
+    pos = torch.arange(128, device="npu", dtype=torch.int64)
+    lengths = torch.full((32,), 131072, device="npu", dtype=torch.int32)
+    owners = torch.arange(32, device="npu", dtype=torch.int32).repeat_interleave(4)
+    table = torch.zeros(32, 1120, device="npu", dtype=torch.int32)
+    offsets = torch.arange(0, 129, 4, device="npu", dtype=torch.int64)
+    used = torch.empty_like(lengths)
+
+    def run():
+        prepare_qsa_gbsa_inputs(indices, pos, lengths, owners, table, 1, offsets, used_q_out=used)
+
+    run()
+    torch.testing.assert_close(used.cpu(), torch.full((32,), 4, dtype=torch.int32))
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run()
+    # Exercise a zero-query request independently of KV clamping and restore both on replay.
+    for span, limit in ((0, 4), (4, 1), (4, 4)):
+        lengths[3] = limit
+        offsets[1] = span
+        used.fill_(-1)
+        graph.replay()
+        torch.testing.assert_close(used.cpu(), torch.minimum(offsets.cpu().diff().int(), lengths.cpu()))

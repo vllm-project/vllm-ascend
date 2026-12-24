@@ -245,14 +245,12 @@ def test_qsa_cold_chunks_keep_logical_host_and_append_physical_pages():
 
 def test_hybrid_ascendstore_admission_only_replaces_resident():
     from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime, sparse_attention_specs
-    from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,
         AscendStoreHiSparseResidentSpec,
     )
 
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
     state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
     inputs = builder_inputs({**sparse_attention_specs(), "state": state})

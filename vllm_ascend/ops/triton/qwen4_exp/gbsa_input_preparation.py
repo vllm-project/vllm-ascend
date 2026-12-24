@@ -27,6 +27,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     counts,
     visible_lengths,
     cu_query,
+    used_q,
     row_table,
     group_map,
     cold_start,
@@ -49,6 +50,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     REQUEST_LAYOUT: tl.constexpr,
     SORT_COMPLETE_GROUPS: tl.constexpr,
     SAVED_ROW_LENGTHS: tl.constexpr,
+    WRITE_USED_Q: tl.constexpr,
     REMAP: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -117,6 +119,13 @@ def _prepare_qsa_gbsa_rows_kernel(
     # indices describe complete groups only, including all 512 selections.
     for head in tl.static_range(KV_HEADS):
         tl.store(counts + head * rows + row, count)
+    if WRITE_USED_Q:
+        # One writer per request, including requests with no query rows.
+        # Program IDs index physical rows, independent of token_to_req.
+        if row < requests_count:
+            span = (tl.load(cu_query + row + 1) - tl.load(cu_query + row)).to(tl.int32)
+            limit = tl.load(lengths + row * length_stride).to(tl.int32)
+            tl.store(used_q + row, tl.minimum(span, limit))
     if not REQUEST_LAYOUT or SAVED_ROW_LENGTHS:
         tl.store(visible_lengths + row, visible)
     if not REQUEST_LAYOUT:
@@ -143,6 +152,7 @@ def prepare_qsa_gbsa_inputs(
     *,
     sort_complete_groups: bool = True,
     saved_row_lengths: bool = False,
+    used_q_out: torch.Tensor | None = None,
     group_map: tuple[int, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
@@ -155,6 +165,18 @@ def prepare_qsa_gbsa_inputs(
     process-global tensor cache are introduced; inputs can change every call.
     """
     rows = compact_indices.shape[0]
+    if used_q_out is not None and (
+        query_start_loc is None
+        or not query_start_loc.is_contiguous()
+        or query_start_loc.shape != (block_table.shape[0] + 1,)
+        or saved_row_lengths
+        or rows < block_table.shape[0]
+        or used_q_out.shape != (block_table.shape[0],)
+        or used_q_out.dtype != torch.int32
+        or used_q_out.device != seq_lens.device
+        or not used_q_out.is_contiguous()
+    ):
+        raise ValueError("Invalid packed query length output")
     if saved_row_lengths and (query_start_loc is None or rows != seq_lens.shape[0]):
         raise ValueError("saved GBSA row lengths require one packed query per request")
     groups = compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS
@@ -202,6 +224,7 @@ def prepare_qsa_gbsa_inputs(
         sparse_count,
         visible,
         cu_query,
+        used_q_out if used_q_out is not None else visible,
         row_table,
         group_map[1] if group_map is not None else None,
         group_map[0] if group_map is not None else 0,
@@ -224,6 +247,7 @@ def prepare_qsa_gbsa_inputs(
         REQUEST_LAYOUT=query_start_loc is not None,
         SORT_COMPLETE_GROUPS=sort_complete_groups,
         SAVED_ROW_LENGTHS=saved_row_lengths,
+        WRITE_USED_Q=used_q_out is not None,
         REMAP=group_map is not None,
         num_warps=1,
     )

@@ -1,0 +1,4 @@
+pr: 25869
+entries:
+  - category: feature
+    text: XliteGraph supports INT8 sparse attention caches on GLM-5.1/5.2/5.3 — `--kv-cache-dtype int8` and `--attention_config.indexer_kv_dtype int8`, independently or together (requires `xlite>=0.2.0rc8`).

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as module
@@ -63,7 +64,6 @@ def worker():
     w._reused_layers_by_group = {0: {1}}
     w._snapshot_keys = {}
     w._is_layerwise_save_owner = lambda group: True
-    w._global_group_alloc_size = lambda group: 4096
     w._compute_reachable_load_masks = lambda request, cached: None
     w._make_layerwise_full_key = lambda group, key: "full:" + key
     w.layerwise_keys = SimpleNamespace(make_full_key=lambda group, key, *ranks: "full:" + key)
@@ -74,12 +74,17 @@ def worker():
     w._save_disabled = threading.Event()
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
+    w._data_plane.group_object_layout = lambda group: (4096, 0)
     reset(w)
     return w
 
 
-def set_rotating_window(w, spec):
-    w.cache_coordinator = SimpleNamespace(attention_groups=[(spec, [0], module.SlidingWindowManager)])
+def set_rotating_window(w, block_size: int, sliding_window: int):
+    w.cache_coordinator = SimpleNamespace(
+        attention_groups=[
+            PrefixLookupGroup(module.SlidingWindowManager.config(sliding_window=sliding_window), block_size, [0])
+        ]
+    )
     w._reused_layers_by_group.setdefault(0, {1})
 
 
@@ -137,7 +142,7 @@ def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, 
     t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12]], num_prompt_tokens=130)
     save(w, step(t, 128, []))
     private_key = w._snapshot_keys[t.req_id][0][0]
-    set_rotating_window(w, SimpleNamespace(block_size=128, num_retained_tokens=1))
+    set_rotating_window(w, block_size=128, sliding_window=2)
     del w._compute_reachable_load_masks
     reset(w)
     w.m_store.missing_info = SimpleNamespace(size=lambda: 0)
@@ -208,18 +213,12 @@ def test_verified_gva_hit_loads_to_32_and_checks_candidate_save_keys():
 
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
-    import torch
-
-    from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
-
     w = worker()
     num_hashes = 32
     window_pages = [30, 31, 32, 33]
     w._is_layerwise_save_owner = lambda group: owner
     w.grouped_block_size, w.hash_block_size = [2], 2
-    set_rotating_window(
-        w, SlidingWindowSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, sliding_window=9)
-    )
+    set_rotating_window(w, block_size=2, sliding_window=9)
     del w._compute_reachable_load_masks  # Exercise the worker's actual continuation path.
     public: np.ndarray = np.zeros(34, dtype=bool)
     public[[3, 8]] = True
@@ -255,7 +254,7 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
 def test_rotating_window_rejects_missing_endpoint():
     end = 3
     w = worker()
-    set_rotating_window(w, SimpleNamespace(block_size=2, num_retained_tokens=2))
+    set_rotating_window(w, block_size=2, sliding_window=3)
     del w._compute_reachable_load_masks
     req = ReqMeta(
         "r",
@@ -279,8 +278,8 @@ def test_coordinator_window_group_can_include_resident_and_rotating_members():
     w.num_kv_cache_groups = 2
     w.grouped_block_size = [2, 2]
     w.hash_block_size = w.cache_transfer_granularity = 2
-    set_rotating_window(w, SimpleNamespace(block_size=2, num_retained_tokens=2))
-    w.cache_coordinator.attention_groups[0][1].append(1)
+    set_rotating_window(w, block_size=2, sliding_window=3)
+    w.cache_coordinator.attention_groups[0].group_ids.append(1)
     public = ([True, False, False], [True, False, False])
     w.token_database = SimpleNamespace(store_mask=lambda *_: public, load_mask=lambda *_: public)
     del w._compute_reachable_load_masks

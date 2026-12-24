@@ -720,13 +720,15 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
 
     @override
     def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups):
-        if (
-            (self._qsa_c8_formats and self.dcp_size != 1)
-            or remote_metadata.pcp_size != 1
-            or remote_metadata.dcp_size != 1
-            or remote_metadata.tp_size != self.tp_size
-        ):
-            raise ValueError("QSA HiSparse Pull requires matching P/D TP and P PCP=1, DCP=1")
+        if remote_metadata.pcp_size != 1 or remote_metadata.dcp_size != 1:
+            raise ValueError("QSA HiSparse Pull requires P PCP=1 and DCP=1")
+        if self._qsa_c8_formats and (self.dcp_size != 1 or remote_metadata.tp_size != self.tp_size):
+            raise ValueError("QSA C8 HiSparse Pull requires matching P/D TP and D DCP=1")
+        small, large = sorted((self.tp_size, remote_metadata.tp_size))
+        if small <= 0 or large % small:
+            raise ValueError("QSA HiSparse Pull requires an integer P/D TP ratio")
+        if small != large and self.num_key_value_heads and small % self.num_key_value_heads:
+            raise ValueError("QSA HiSparse Pull requires one KV head per rank for unequal TP")
         layout = super()._build_remote_transfer_layout(remote_metadata)
         _, layer_pairs_by_pp_rank = layout
         self._check_host_page_sizes(remote_metadata, layer_pairs_by_pp_rank)
@@ -926,20 +928,21 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         if any(not page[0].transpose(0, 1).is_contiguous() for page in source_parts):
             raise ValueError("QSA HiSparse P/D requires contiguous token-major Host pages")
 
-        # Bound views carry the Indexer kernel page mapping and recurrent state planes.
         for group in device_groups:
             for name in group.layer_names:
+                # Validate the Indexer binding too, but keep its manager view for the original block stride.
                 kv_cache = getattr(context.get(name), "kv_cache", None)
                 parts = as_kv_cache_tensors(kv_cache) if kv_cache is not None else ()
                 if not parts or any(part.numel() == 0 for part in parts):
                     raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
-                if group.role == "hisparse_indexer" and len(parts) == 1 and parts[0].dtype == torch.uint8:
+                if group.role != "hisparse_indexer":
+                    caches[name] = parts
+                elif len(parts) == 1 and parts[0].dtype == torch.uint8:
                     # Expose the two wire planes without mutating the QLI binding.
                     from vllm_ascend.models.qwen4_exp.lightning_indexer import indexer_cache_views
 
                     keys, scales = indexer_cache_views(parts[0])
-                    parts = (keys, scales.unsqueeze(-1))
-                caches[name] = parts
+                    caches[name] = (keys, scales.unsqueeze(-1))
 
     def _set_host_handshake_layout(self) -> None:
         metadata = self.xfer_handshake_metadata

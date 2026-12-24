@@ -421,3 +421,43 @@ def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len(gbsa_ops):
     metadata.assert_called_once()
     torch.testing.assert_close(metadata.call_args.kwargs["cu_seqlens_q"], torch.arange(9))
     torch.testing.assert_close(metadata.call_args.kwargs["seqused_kv"], lengths)
+
+
+def test_mxfp8_packed_query_length_dispatch(gbsa_ops, monkeypatch):
+    # Execute the preparation kernel via the CPU interpreter. Observe which buffer reaches GBSA.
+    prepare = Mock(wraps=gbsa.prepare_qsa_gbsa_inputs)
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", prepare)
+    keys = torch.empty(2, 128, 1, 256, dtype=torch.float8_e4m3fn)
+    scale = torch.float8_e8m0fnu
+
+    def run(offsets, rows, supplied=None):
+        query = torch.empty(rows, 12, 256, dtype=keys.dtype)
+        gbsa.qsa_gbsa_attention(
+            query,
+            keys,
+            keys,
+            torch.full((rows, 5), -1, dtype=torch.int32),
+            torch.tensor([[0], [1]], dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+            torch.arange(rows, dtype=torch.int32),
+            torch.tensor([1, 0], dtype=torch.int32),
+            torch.empty_like(query, dtype=torch.bfloat16),
+            query_start_loc=offsets,
+            max_query_len=2,
+            used_q=supplied,
+            q_scale=torch.empty(rows, 12, 4, 2, dtype=scale),
+            k_scale=torch.empty(2, 128, 1, 4, 2, dtype=scale),
+            v_scale=torch.empty(2, 2, 1, 256, 2, dtype=scale),
+        )
+        return prepare.call_args.kwargs.get("used_q_out"), gbsa_ops[1].call_args.kwargs["seqused_q"]
+
+    offsets = torch.tensor([0, 2, 2])
+    written, used = run(offsets, 2)
+    assert written is used and used.tolist() == [1, 0]
+    supplied = torch.tensor([0, 0], dtype=torch.int32)
+    written, used = run(offsets, 2, supplied)
+    assert written is None and used is supplied
+    # No writer for the second request, or offsets incompatible with contiguous loads.
+    for boundaries, rows in [(torch.tensor([0, 1, 1]), 1), (torch.tensor([0, 9, 2, 9, 2])[::2], 2)]:
+        written, used = run(boundaries, rows)
+        assert written is None and used.tolist() == [1, 0]

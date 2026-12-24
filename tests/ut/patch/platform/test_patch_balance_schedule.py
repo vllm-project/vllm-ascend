@@ -163,6 +163,7 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
                 enabled=True,
                 threshold=256,
                 long_max_wait_ms=0.0,
+                short_queue_policy="sjf",
             ),
         )
     )
@@ -190,6 +191,9 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
 
     assert isinstance(scheduler.waiting, ShortRequestFirstRequestQueue)
     assert scheduler._balance_enabled is balance_enabled
+    scheduler.waiting.add_request(_create_requests(1, num_tokens=32)[0])
+    scheduler.waiting.add_request(_create_requests(1, num_tokens=4, id_offset=1)[0])
+    assert scheduler.waiting.pop_request().num_tokens == 4
 
 
 def test_balance_scheduler_does_not_import_sfr_when_disabled(monkeypatch):

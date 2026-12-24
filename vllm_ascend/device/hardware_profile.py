@@ -168,6 +168,13 @@ class HardwareCapability(Enum):
     KIMI_DECODE_FUSED_OPS = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
+    # GLM KDA RMSNorm emits PCP rank-packed rows, consumed directly by o_proj
+    # without a second token reorder.
+    # TODO: Validate indexed gated RMSNorm on A5 before enabling packed PCP output (#27515).
+    KDA_PCP_PACKED_OUTPUT = auto()
+    # BF16 AllGather + MatMul for GLM KDA PCP input projections.
+    # TODO: Validate PCP AGMM on A5 before enabling it (#27515).
+    KDA_PCP_AGMM = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Native mode 7 GBSA supports 64 eager queries in a QSA HiSparse packed-page chunk.
@@ -447,6 +454,8 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
+    HardwareCapability.KDA_PCP_PACKED_OUTPUT,
+    HardwareCapability.KDA_PCP_AGMM,
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
