@@ -586,11 +586,11 @@ jobs:
         # the vLLM commit the CI lanes pin to (.github/vllm-main-verified.commit
         # on the base branch), so refreshing it when a verdict lands ties it to
         # an evaluation that actually happened: pushing alone does not run CI,
-        # and the old push-time rewrite in bot_pr_create.yaml raced with
-        # authors editing the description while pushing. Strictly auxiliary to
-        # the verdict comment above: runs with always(), catches every
-        # failure, and takes the new line content only from the base branch -
-        # never from the artifact.
+        # and the push-time whole-description rewrite this replaces (it used
+        # to live in bot_pr_create.yaml) raced with authors editing the
+        # description while pushing. Strictly auxiliary to the verdict comment
+        # above: runs with always(), catches every failure, and takes the new
+        # line content only from the base branch - never from the artifact.
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -701,19 +701,19 @@ jobs:
 
               line = f"- vLLM main: https://github.com/vllm-project/vllm/commit/{vllm_sha}"
               body = pull.get("body") or ""
-              # Drop stale `- vLLM ` lines and rebuild the description in the
-              # shape the open-time normalization in bot_pr_create.yaml
-              # produces: one blank line, then the line, consecutive duplicate
-              # lines collapsed (uniq). HTML comments and all other content
-              # are left untouched here.
-              merged = [
+              # The description belongs to the author: only bot-managed
+              # `- vLLM ` lines are removed, the fresh line is appended at
+              # the end, and everything else is preserved byte-for-byte (no
+              # comment stripping, no reformatting).
+              kept = [
                   entry for entry in body.splitlines() if not entry.startswith("- vLLM ")
               ]
-              merged += ["", line]
-              new_lines = []
-              for entry in merged:
-                  if not new_lines or new_lines[-1] != entry:
-                      new_lines.append(entry)
+              # One blank separator, unless the description already ends
+              # with a blank line.
+              if kept and kept[-1] == "":
+                  new_lines = kept + [line]
+              else:
+                  new_lines = kept + ["", line]
               new_body = "\n".join(new_lines)
               # Keep the original trailing-newline shape so an already
               # up-to-date description stays a byte-for-byte no-op.

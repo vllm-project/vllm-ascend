@@ -139,7 +139,7 @@ A title without one of them fails the check. A bracketed tag naming the module m
 
 When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE.md` and ensure the following sections are completed:
 
-> **Note**: A bot normalizes the PR description when the PR is opened: it removes all HTML comments and every line starting with `- vLLM`, then appends the `- vLLM main:` line. Each time the CI gate evaluates the PR, the gate bot refreshes that line to the vLLM commit the CI lanes pin to. If you update the description via API or CLI, keep that line.
+> **Note**: The bot does not rewrite the PR description. Each time the CI gate evaluates the PR, the gate bot appends a fresh `- vLLM main:` line at the end of the description (earlier `- vLLM` lines are removed) with the vLLM commit the CI lanes pin to. If you update the description via API or CLI, keep that line.
 
 - **What this PR does / why we need it?** - Clearly describe the changes and their purpose
 - **Does this PR introduce _any_ user-facing change?** - Indicate if there are any user-visible changes
