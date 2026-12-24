@@ -326,19 +326,18 @@ class MemcacheBackend(Backend):
             owners = native_pp_group_owners(kv_cache_config)
             if any(not owners.get(i) for i in range(len(global_groups))):
                 raise ValueError("Missing PP ownership for a layerwise cache group")
-            if all(len(stages) == pp_size for stages in owners.values()):
-                owners = {}  # Use the default of querying every stage.
+        uneven = any(len(stages) != pp_size for stages in owners.values())
         # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
         # Their GVA payloads start at offset zero: use separate objects instead
         # of the shared-region layout used by standalone TP+DCP. Recurrent
         # states already have separate PCP head-shard keys, not DCP token shards.
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
-        groups = global_groups if owners else getattr(kv_cache_config, "kv_cache_groups", None)
+        groups = global_groups if uneven else getattr(kv_cache_config, "kv_cache_groups", None)
         pcp_sharded_group_ids = infer_sharded_mamba_group_ids(groups)
         spans = infer_group_block_sizes(1, groups, dcp_size=dcp_size)
-        if owners and list(grouped_block_size) != spans:
+        if uneven and list(grouped_block_size) != spans:
             raise ValueError("Layerwise group spans differ from the PP cache plan")
-        if owners or separate_dcp_shards or spans != [size * dcp_size for size in infer_group_block_sizes(1, groups)]:
+        if uneven or separate_dcp_shards or spans != [size * dcp_size for size in infer_group_block_sizes(1, groups)]:
             namespace = _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         else:
             namespace = ""

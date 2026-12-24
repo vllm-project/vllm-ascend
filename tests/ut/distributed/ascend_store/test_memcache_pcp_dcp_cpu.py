@@ -242,7 +242,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         )
         stages[1] = self.groups()
         uniform = self._bind_pp(scheduler, stages)
-        self.assertEqual(uniform.owner_stages, {})
+        self.assertEqual(uniform.owner_stages, {0: (0, 1), 1: (0, 1)})
         self.assertEqual(uniform.namespace, self._bind_pp(worker, stages, stages[0]).namespace)
 
     def test_native_pp_rejects_group_without_any_owner(self):
