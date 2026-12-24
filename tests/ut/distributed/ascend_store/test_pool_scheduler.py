@@ -3712,7 +3712,12 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
             for block_hash in group_hashes
             for key in scheduler._make_layerwise_hit_check_keys(group_id, block_hash.hex())
         }
-        scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable_keys for key in keys]
+        if mode == "memcache_offload":
+            scheduler.store_scheduler.exists.side_effect = lambda keys: [int(key in readable_keys) for key in keys]
+        else:
+            scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [
+                key in readable_keys for key in keys
+            ]
 
     with patch.object(coordinator, "find_reachable_hit_tokens", wraps=coordinator.find_reachable_hit_tokens) as lookup:
         hit, is_async = scheduler.get_num_new_matched_tokens(request, local_tokens)
