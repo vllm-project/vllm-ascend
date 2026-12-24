@@ -106,16 +106,21 @@ def _grow_workspace(worker):
     }
 
 
+def _segment_for_tensor(segments, tensor):
+    ptr = tensor.data_ptr()
+    for segment in segments:
+        if segment["address"] <= ptr < segment["address"] + segment["total_size"]:
+            return segment
+    raise AssertionError("tensor was not found in the allocator snapshot")
+
+
 def _check_expandable_pool_config():
     import torch_npu  # noqa: F401
 
     torch.npu.set_device(0)
     allocator = _allocator()
-    default = torch.empty(4 << 20, device="npu", dtype=torch.uint8)
-    assert any(
-        s["is_expandable"] and s["address"] <= default.data_ptr() < s["address"] + s["total_size"]
-        for s in torch.npu.memory_snapshot()
-    )
+    default = torch.full((4 << 20,), 7, device="npu", dtype=torch.uint8)
+    assert _segment_for_tensor(torch.npu.memory_snapshot(), default)["is_expandable"]
 
     # Pool entry and exit must preserve changes made after startup.
     torch.npu.memory._set_allocator_settings("max_non_split_rounding_mb:96")
@@ -123,12 +128,25 @@ def _check_expandable_pool_config():
         tensor = torch.full((1 << 20,), 13, device="npu", dtype=torch.uint8)
         _, data = _allocation_for_tensor(allocator, tensor)
         assert data.tag == "runtime"
+        pool, _ = allocator.allocator_and_pools["runtime"][-1]
+        assert _segment_for_tensor(pool.snapshot(), tensor)["is_expandable"] is False
         assert torch.npu.memory._snapshot()["allocator_settings"]["expandable_segments"]
 
+    with allocator.use_memory_pool("workspace"):
+        scratch = torch.empty_like(tensor)
+        _, workspace = _allocation_for_tensor(allocator, scratch)
+        assert workspace.tag == "workspace"
+
     allocator.sleep(offload_tags=("runtime",))
-    assert data.is_asleep
+    assert data.is_asleep and data.cpu_backup_tensor is not None
+    assert workspace.is_asleep and workspace.cpu_backup_tensor is None
     allocator.wake_up()
     assert (tensor == 13).all().item()
+    scratch.fill_(17)
+    assert (scratch == 17).all().item()
+    assert (default == 7).all().item()
+    after = torch.empty_like(default)
+    assert _segment_for_tensor(torch.npu.memory_snapshot(), after)["is_expandable"]
     settings = torch.npu.memory._snapshot()["allocator_settings"]
     assert settings["expandable_segments"]
     assert settings["max_non_split_rounding_size"] == 96 << 20
