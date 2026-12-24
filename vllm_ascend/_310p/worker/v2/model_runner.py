@@ -163,6 +163,20 @@ class NPUModelRunner310V2(NPUModelRunner):
             device="cpu",
             pin_memory=pin_memory,
         )
+        # AsyncOutput copies the per-step sampling counts to host on a side
+        # stream while later steps run. Rotate a small pool of staging buffers
+        # so a step's counts are not overwritten before its async D2H completes
+        # (#28241). Depth >= max_concurrent_batches (the number of in-flight
+        # steps), matching upstream UvaBufferPool sizing; 2 is the async minimum
+        # on 310P (pipeline parallelism is unsupported).
+        num_staging = max(2, self.vllm_config.max_concurrent_batches)
+        self._num_sampled_staging_pool = [
+            make_buffer(self.max_num_reqs, torch.int32, pin_memory) for _ in range(num_staging)
+        ]
+        self._num_rejected_staging_pool = [
+            make_buffer(self.max_num_reqs, torch.int32, pin_memory) for _ in range(num_staging)
+        ]
+        self._sampling_staging_idx = 0
         # Keep prefill and prefix-cache hits out of FULL mixed graphs.
         self._force_eager_pc_batch = False
         self._force_eager_spec_batch = False
@@ -1367,23 +1381,22 @@ class NPUModelRunner310V2(NPUModelRunner):
             if self.speculator is not None or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
                 self._sampled_tokens_cpu = sampler_output.sampled_token_ids.detach().to("cpu")
             num_reqs = input_batch.num_reqs
-            # AsyncOutput copies num_sampled / num_rejected to the host on a
-            # side stream while the next step is already running. A persistent
-            # staging buffer is unsafe here: the next step overwrites both its
-            # pinned H2D source (before this step's queued copy_to_gpu reads it)
-            # and its GPU destination (before AsyncOutput's async D2H reads it),
-            # so a non-final prefill chunk's num_sampled=0 is replaced by the
-            # next step's 1 and its partial-context token is wrongly emitted
-            # (async scheduling + chunked prefill). Use per-step tensors so each
-            # step's counts stay stable until its async copy completes.
-            pin_memory = is_pin_memory_available()
-            num_sampled_cpu = torch.empty(num_reqs, dtype=torch.int32, pin_memory=pin_memory)
-            np.copyto(num_sampled_cpu.numpy(), can_sample_np, casting="unsafe")
-            num_rejected_cpu = torch.zeros(num_reqs, dtype=torch.int32, pin_memory=pin_memory)
-            num_sampled = num_sampled_cpu.to(self.device, non_blocking=True)
-            num_rejected = num_rejected_cpu.to(self.device, non_blocking=True)
-            self._num_sampled_cpu = num_sampled_cpu
-            self._num_rejected_cpu = num_rejected_cpu
+            # Rotate staging buffers so the next step does not overwrite the
+            # counts AsyncOutput is still copying to host for this step (#28241).
+            staging_idx = self._sampling_staging_idx
+            self._sampling_staging_idx = (staging_idx + 1) % len(self._num_sampled_staging_pool)
+            num_sampled_staging = self._num_sampled_staging_pool[staging_idx]
+            num_rejected_staging = self._num_rejected_staging_pool[staging_idx]
+            np.copyto(
+                num_sampled_staging.np[:num_reqs],
+                can_sample_np,
+                casting="unsafe",
+            )
+            self._num_sampled_cpu = num_sampled_staging.cpu[:num_reqs]
+            self._num_rejected_cpu = num_rejected_staging.cpu[:num_reqs]
+            num_sampled = num_sampled_staging.gpu[:num_reqs]
+            num_sampled_staging.copy_to_gpu(num_reqs)
+            num_rejected = num_rejected_staging.gpu[:num_reqs]
             sampler_output.num_sampled = num_sampled
             sampler_output.num_rejected = num_rejected
             return sampler_output, num_sampled, num_rejected

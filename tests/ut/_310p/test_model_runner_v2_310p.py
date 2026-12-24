@@ -964,6 +964,7 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         _adjust_kernel_block_sizes([96], [128])
 
 
+
 def test_sample_num_sampled_independent_across_steps() -> None:
     """Regression for #28241: under async scheduling, step N+1 must not
     overwrite the num_sampled tensor handed to AsyncOutput for step N.
@@ -980,14 +981,17 @@ def test_sample_num_sampled_independent_across_steps() -> None:
     tokens = torch.tensor([[11]], dtype=torch.int32)
     runner.sampler = MagicMock(return_value=SimpleNamespace(sampled_token_ids=tokens))
     runner.sampler.needs_cpu_token_history.return_value = False
-    # Present on the unfixed runner; kept so the test also exercises the
-    # unfixed path where the persistent-buffer aliasing bug manifests.
-    for name in ("_num_sampled_staging", "_num_rejected_staging"):
-        setattr(
-            runner,
-            name,
-            model_runner_module.CpuGpuBuffer(1, dtype=torch.int32, device=runner.device, pin_memory=False),
-        )
+
+    def new_buffer():
+        return model_runner_module.CpuGpuBuffer(1, dtype=torch.int32, device=runner.device, pin_memory=False)
+
+    # Fixed path: a rotating pool (depth >= in-flight steps). Unfixed path: a
+    # single reused buffer. Provide both so the test exercises either revision.
+    runner._num_sampled_staging_pool = [new_buffer(), new_buffer()]
+    runner._num_rejected_staging_pool = [new_buffer(), new_buffer()]
+    runner._sampling_staging_idx = 0
+    runner._num_sampled_staging = new_buffer()
+    runner._num_rejected_staging = new_buffer()
 
     def make_batch(seq_len: int, prefill_len: int) -> SimpleNamespace:
         return SimpleNamespace(
