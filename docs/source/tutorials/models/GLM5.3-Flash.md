@@ -587,6 +587,11 @@ For DP>1, the launcher executes the role script without filtering.
     Both nodes use the same GLM-5.3-Flash W8A8-MXFP8 checkpoint and software build.
     Set the local IP, network interface and checkpoint path in each script.
 
+    To use the optional `fastokens` tokenizer on Prefill and Decode, install
+    the version required by your vLLM build in both containers. Check the
+    installation with `python3 -c "import fastokens"` and add
+    `export VLLM_USE_FASTOKENS=1` before `vllm serve` in both role scripts.
+
     ##### Prepare the Scripts
 
     1. prepare the script `launch_online_dp.py` on each node, using the
