@@ -14,7 +14,7 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAll
 
 def _context():
     wrapper = SimpleNamespace(token_lora_indices=torch.tensor([-1, 0, 0]), lora_config=SimpleNamespace(max_loras=1))
-    return SimpleNamespace(punica_wrapper=wrapper, dp_size=2, use_ep=False, top_k=1, ep_rank=0, local_num_experts=2)
+    return SimpleNamespace(punica_wrapper=wrapper, dp_size=2, top_k=1, ep_rank=0, local_num_experts=2)
 
 
 class TestMoELoRAMetadata(TestCase):
@@ -32,15 +32,12 @@ class TestMoELoRAMetadata(TestCase):
             output = layer.prepare(torch.tensor([[1.0], [2.0]]), torch.ones(2, 1))
         self.assertEqual(output.hidden_states.flatten().tolist(), [1, 2, 0, 3, 4, 5])
         self.assertEqual(ctx.gathered_lora_indices.tolist(), [-1, 0, -1, 0, -1, -1])
-        rows = torch.tensor([3, 0, 4, 1, 2, 5])
-        routes = torch.tensor([[1], [0], [1], [0], [0], [1]])
-        _, slots = _recover_moe_lora_routing_allgather(ctx, rows, routes)
-        self.assertEqual(slots.tolist(), [0, 0, -1, -1, -1, -1])
-
-        # Gathered slots alone cannot establish which adapter is resident on an EP peer.
-        ctx.use_ep = True
-        with self.assertRaisesRegex(ValueError, "cross-DP adapter coordination"):
-            _recover_moe_lora_routing_allgather(ctx, rows, routes)
+        for ctx.use_ep in (True, False):
+            with self.subTest(ep=ctx.use_ep):
+                _, slots = _recover_moe_lora_routing_allgather(
+                    ctx, torch.tensor([3, 0, 4, 1, 2, 5]), torch.tensor([[1], [0], [1], [0], [0], [1]])
+                )
+                self.assertEqual(slots.tolist(), [0, 0, -1, -1, -1, -1])
 
     def test_already_sharded_alltoall_refreshes_slots(self):
         layer = object.__new__(PrepareAndFinalizeWithAll2All)

@@ -31,9 +31,13 @@ For full-graph expert LoRA, use the following settings.
 - Set the prefill context parallelism (PCP) size to 1 with `--prefill-context-parallel-size 1`.
 - Disable MoE sequence parallelism by leaving `additional_config.enable_flashcomm1` unset. If your environment sets `VLLM_ASCEND_ENABLE_FLASHCOMM1`, unset it as well.
 - Leave `--fully-sharded-loras` off.
-- Set `--data-parallel-size 1`. With one data parallel (DP) rank, tensor parallel (TP) ranks share the same token rows and combine expert contributions with AllReduce.
+- With multiple data parallel (DP) ranks, follow the shared slot requirements below. For two EP ranks without DP, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel`.
 
-For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks. Full-graph expert LoRA currently rejects multiple DP ranks because each rank knows only its own token-to-adapter mapping. Applying a local adapter slot to a remote token could select the wrong adapter.
+### Expert LoRA across DP ranks
+
+Cross-DP MoE AllGather currently requires `--max-loras 1`. With a single slot, every expert owner must have the same adapter active when any rank uses LoRA. This includes idle ranks and ranks serving only base requests. You can preload a shared adapter with `--lora-modules A=/path/to/A` or use vLLM's runtime adapter APIs when enabled. A base-only first batch does not lock the slot.
+
+Use the same checkpoint path and contents on all workers. After activation, workers compare the slot identity and in-place reload count before each forward, including graph replay. If an adapter is missing or inconsistent, the forward fails. The check does not copy missing weights, compare file contents or coordinate independent updates. Drain requests before replacing weights across workers.
 
 ## LoRA Parameters
 

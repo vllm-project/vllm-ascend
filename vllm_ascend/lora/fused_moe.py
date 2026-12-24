@@ -221,18 +221,7 @@ def _allgather_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
 
 def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
     """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
-    num_tokens = topk_ids.shape[0]
-    slots = getattr(lora_context, "gathered_lora_indices", None)
-    if lora_context.dp_size > 1 and (
-        slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None
-    ):
-        raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
-    if slots is None:
-        slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
-        if slots.numel() < num_tokens:
-            slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
-    elif slots.numel() != num_tokens:
-        raise ValueError("AllGather EP LoRA requires one adapter slot per gathered token.")
+    slots = _allgather_token_slots(lora_context, topk_ids.shape[0])
 
     # A shorter replay only overwrites the live prefix of the captured slot
     # buffer. The runner's mask is local; cross-DP slots are padded before gather.

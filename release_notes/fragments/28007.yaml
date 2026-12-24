@@ -1,0 +1,7 @@
+pr: 28007
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect LoRA selection for MoE tokens exchanged across data-parallel ranks.
+      Cross-DP AllGather requires `--max-loras 1`. When a request uses LoRA, all expert
+      owners must have the same adapter active in the shared slot.

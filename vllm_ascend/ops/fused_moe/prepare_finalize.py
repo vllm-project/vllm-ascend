@@ -518,8 +518,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
-        # EP requires cross-DP adapter coordination before it can consume remote slots.
-        cross_dp_lora = self.lora_context is not None and self.moe_config.dp_size > 1 and not self.lora_context.use_ep
+        cross_dp_lora = self.lora_context is not None and self.moe_config.dp_size > 1
         # Slot zero must hold the same resident adapter on every expert owner.
         # Multiple slots require translating rank-local indices before exchange.
         if cross_dp_lora and self.lora_context.punica_wrapper.lora_config.max_loras != 1:
