@@ -5781,7 +5781,7 @@ class TestLazyInitGate(unittest.TestCase):
 
     def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
         for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):
-            with self.subTest(version=version), self.assertRaisesRegex(RuntimeError, "Decode KV pooling"):
+            with self.subTest(version=version), self.assertRaisesRegex(AssertionError, "Decode KV pooling"):
                 self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
 
     def test_a5_or_new_hdk_disables_lazy_init(self):

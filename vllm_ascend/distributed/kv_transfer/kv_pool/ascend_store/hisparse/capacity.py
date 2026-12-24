@@ -44,14 +44,8 @@ def validate_hisparse_decode_store(config: "VllmConfig") -> None:
             "HiSparse Decode requires capacity-only MemCache: backend=memcache, enable_lookup=false, "
             "save_decode_cache=false, use_layerwise=false, load_async=false without store_tp_size or legacy options"
         )
-    parallel = config.parallel_config
-    if (
-        parallel.pipeline_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or config.speculative_config is not None
-    ):
-        raise ValueError("HiSparse Decode capacity requires PP=PCP=DCP=1 and no speculative decoding")
+    if config.cache_config.enable_prefix_caching:
+        raise ValueError("HiSparse Decode capacity requires --no-enable-prefix-caching on Decode")
     hisparse = config.attention_config.hisparse_config
     if hisparse is None or not hisparse.eager_host_mirror:
         raise ValueError("HiSparse Decode capacity requires eager_host_mirror=true")

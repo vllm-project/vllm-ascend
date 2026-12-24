@@ -957,9 +957,7 @@ def _decode_capacity_config():
             "kv_connector_extra_config": {"backend": "memcache", "enable_lookup": False, "save_decode_cache": False},
         },
     ]
-    config.parallel_config = SimpleNamespace(
-        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
-    )
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
     config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True))
     config.additional_config = {}
     return config
@@ -991,7 +989,7 @@ def test_decode_capacity_rejects_active_or_incompatible_children(index, setting,
     init.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", ["order", "duplicate", "role", "custom", "pcp", "dcp", "pp", "draft", "mirror"])
+@pytest.mark.parametrize("invalid", ["order", "duplicate", "role", "custom", "mirror"])
 def test_decode_capacity_rejects_invalid_topology_before_creating_children(invalid):
     config = _decode_capacity_config()
     children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
@@ -1003,18 +1001,21 @@ def test_decode_capacity_rejects_invalid_topology_before_creating_children(inval
         children[1]["kv_role"] = "kv_both"
     elif invalid == "custom":
         children[2]["kv_connector_module_path"] = "custom"
-    elif invalid == "pcp":
-        config.parallel_config.prefill_context_parallel_size = 2
-    elif invalid == "dcp":
-        config.parallel_config.decode_context_parallel_size = 2
-    elif invalid == "pp":
-        config.parallel_config.pipeline_parallel_size = 2
-    elif invalid == "draft":
-        config.speculative_config = object()
     else:
         config.attention_config.hisparse_config.eager_host_mirror = False
     with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="HiSparse Decode"):
         AscendMultiConnector(config, KVConnectorRole.WORKER, None)
+    init.assert_not_called()
+
+
+def test_decode_capacity_rejects_local_prefix_caching_before_creating_children():
+    config = _decode_capacity_config()
+    config.cache_config.enable_prefix_caching = True
+    with (
+        patch.object(MultiConnector, "__init__") as init,
+        pytest.raises(ValueError, match="--no-enable-prefix-caching"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
     init.assert_not_called()
 
 
@@ -1027,17 +1028,24 @@ def test_decode_capacity_requires_transfer_config():
         validate_hisparse_decode_store(SimpleNamespace(kv_transfer_config=None))
 
 
-def test_decode_capacity_uses_pull_without_store_views():
+@pytest.mark.parametrize("method", [None, "mtp", "ngram"])
+def test_decode_capacity_uses_pull_without_store_views(method):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
     from vllm_ascend.core.kv_cache_config_builder import _apply_hisparse_ascendstore_admission
     from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
+        validate_hisparse_decode_store,
+    )
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
     config = _decode_capacity_config()
+    if method is not None:
+        config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=1)
+    validate_hisparse_decode_store(config)
     groups = [object()]
     assert _apply_hisparse_ascendstore_admission(config, groups) is groups
     assert not is_hisparse_ascendstore_enabled(config, SimpleNamespace(hisparse_host_num_blocks=8))
@@ -1051,12 +1059,12 @@ def test_decode_capacity_uses_pull_without_store_views():
     assert config.kv_transfer_config.kv_connector == "MultiConnector"
     child_config = children[-1][1]
     assert child_config.kv_transfer_config.kv_connector == "AscendStoreConnector"
-    child_config.cache_config = SimpleNamespace(enable_prefix_caching=False)
     cache = SimpleNamespace(hisparse_host_num_blocks=8)
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
     with patch(f"{module}.create_kv_pool_scheduler"):
         scheduler = AscendStoreConnector(child_config, KVConnectorRole.SCHEDULER, cache)
         assert not scheduler.can_put
+        assert not scheduler.has_pending_bulk_save()
         assert not scheduler.requires_mamba_state_copy_after_load
         scheduler.shutdown()
 

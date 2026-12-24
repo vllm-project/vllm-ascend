@@ -114,8 +114,14 @@ On Prefill, use a `kv_producer` MultiConnector with `MooncakeConnectorV2`
 Use the same block size and MemFabric protocol on both endpoints.
 
 On Decode, disable local prefix caching with `--no-enable-prefix-caching`.
-Set `PP=PCP=DCP=1`, enable `eager_host_mirror` and omit speculative
-decoding. Use the following built-in connectors in this order with
+Enable `eager_host_mirror` and follow the HiSparse Pull parallelism requirements
+(`PP=PCP=DCP=1` on Decode). Choose a speculative decoding method supported
+by the model and HiSparse Pull. For Qwen3.8-Flash-Next, set the same method
+and `num_speculative_tokens` on Prefill and Decode. With different settings,
+both services can start but Pull can fail on the first request due to
+missing draft layers or incompatible KV block sizes.
+
+Use the following built-in connectors in this order with
 `--kv-transfer-config`. Choose the Host pool size for your workload.
 
 ```json
