@@ -71,7 +71,8 @@ def test_standard_gdn_constructor_registers_packed_weight_after_base_init(checkp
         ("model.layers.3", 1, torch.float16, torch.float16, torch.float16, False),
     ],
 )
-def test_qwen3_5_mrope_inputs(layer_name, axes, qkv_dtype, cache_dtype, weight_dtype, direct):
+@pytest.mark.parametrize("strided", [False, True])
+def test_qwen3_5_mrope_inputs(layer_name, axes, qkv_dtype, cache_dtype, weight_dtype, direct, strided):
     positions = torch.arange(24).view(3, 8)[:, :4]
     if axes == 1:
         positions = positions[0]
@@ -80,6 +81,8 @@ def test_qwen3_5_mrope_inputs(layer_name, axes, qkv_dtype, cache_dtype, weight_d
     # Half a BF16 ulp at 1. Adding the offset in BF16 would round it away.
     qw = torch.full((256,), 2**-8, dtype=weight_dtype)
     kw = -qw
+    if strided:
+        qw, kw = torch.stack((qw, kw), dim=1).unbind(1)
     layer = SimpleNamespace(
         config=SimpleNamespace(model_type="qwen3_5_moe_text", rms_norm_eps=1e-6),
         rotary_emb=SimpleNamespace(
@@ -112,8 +115,12 @@ def test_qwen3_5_mrope_inputs(layer_name, axes, qkv_dtype, cache_dtype, weight_d
     fp32_offset = weight_dtype == torch.bfloat16
     assert args.get("fp32_unit_offset", False) is fp32_offset
     if direct or fp32_offset:
-        assert args["q_weight"] is qw
-        assert args["k_weight"] is kw
+        for name, weight in (("q_weight", qw), ("k_weight", kw)):
+            if strided:
+                assert args[name].is_contiguous()
+                torch.testing.assert_close(args[name], weight, rtol=0, atol=0)
+            else:
+                assert args[name] is weight
     else:
         torch.testing.assert_close(args["q_weight"], 1 + qw, rtol=0, atol=0)
         torch.testing.assert_close(args["k_weight"], 1 + kw, rtol=0, atol=0)

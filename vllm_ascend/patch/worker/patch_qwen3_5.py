@@ -154,7 +154,10 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             # Match GemmaRMSNorm: rounding 1 + weight to BF16 can erase small
             # offsets before the Q/K multiply, regardless of how RoPE is gathered.
             fp32_unit_offset = q_weight.dtype == k_weight.dtype == torch.bfloat16
-            if not (gather_in_kernel or fp32_unit_offset):
+            if gather_in_kernel or fp32_unit_offset:
+                # The kernel reads raw norm weights with unit stride.
+                q_weight, k_weight = q_weight.contiguous(), k_weight.contiguous()
+            else:
                 q_weight, k_weight = 1.0 + q_weight, 1.0 + k_weight
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
