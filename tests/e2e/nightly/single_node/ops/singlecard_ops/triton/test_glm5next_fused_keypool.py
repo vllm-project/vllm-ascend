@@ -208,17 +208,15 @@ def test_fused_projection_cache_write_replays_changed_ring_metadata(fp8, batch, 
             torch.testing.assert_close(expected, actual, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "dtype,has_scales,error,message",
-    [
+def test_fused_keypool_validates_cache_dtype_and_scale_presence():
+    cases = [
         (torch.int8, False, TypeError, "bfloat16 or float8_e4m3fn"),
         (torch.float8_e4m3fn, False, ValueError, "FP8 cache and FP32 scales"),
         (torch.bfloat16, True, ValueError, "FP8 cache and FP32 scales"),
-    ],
-)
-def test_fused_keypool_validates_cache_dtype_and_scale_presence(dtype, has_scales, error, message):
-    scales = torch.empty(1, 1) if has_scales else None
-    with pytest.raises(error, match=message):
-        adapters.fused_keypool_and_write_caches(
-            None, None, torch.empty(1, 1, 1, HEAD_DIM, dtype=dtype), scales, None, None, None, None, None, 1e-6, 1
-        )
+    ]
+    for dtype, has_scales, error, message in cases:
+        scales = torch.empty(1, 1) if has_scales else None
+        with pytest.raises(error, match=message):
+            adapters.fused_keypool_and_write_caches(
+                None, None, torch.empty(1, 1, 1, HEAD_DIM, dtype=dtype), scales, None, None, None, None, None, 1e-6, 1
+            )
