@@ -46,6 +46,7 @@ ALLOWED_VALUES: dict[str, set[str]] = {
         "spec_decode",
         "mtp",
         "dspark",
+        "hybrid_mamba",
         "eagle3",
         "sfa_dsa",
         "sfa_pcp",
@@ -99,6 +100,7 @@ ALLOWED_VALUES: dict[str, set[str]] = {
     "quantization": {
         "FP16",
         "BF16",
+        "FP8",
         "W8A8",
         "W4A8",
         "W8A8_dynamic",
