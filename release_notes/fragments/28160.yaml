@@ -1,0 +1,11 @@
+pr: 28160
+entries:
+  - category: bugfix
+    text: >-
+      Fixed the engine crashing with an `AssertionError` when
+      `--long-prefill-token-threshold` is set below the speculative decoding
+      step width (for example a threshold of 2 or 3 with MTP and three draft
+      tokens). Such a step is now scheduled at its full padded width, and the
+      same configuration no longer schedules a step narrower than the draft
+      tokens it declares under DyntraLB load balancing. No configuration
+      change is required.
