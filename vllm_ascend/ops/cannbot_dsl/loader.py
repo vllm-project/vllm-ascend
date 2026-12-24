@@ -17,7 +17,13 @@ from vllm_ascend import envs
 
 logger = logging.getLogger(__name__)
 _ROOT = Path("/mnt/share/t00886357/dsv4.1_tree")
-OPS = {"clipped_swiglu_bf16": (2304,), "clipped_swiglu_mxquant": (2304,), "rmsnorm_mxquant": (5120, 1280, 1536, 512)}
+HC_OP = "hc_post_collapse_rmsnorm_mxquant"
+OPS = {
+    HC_OP: (5120,),
+    "clipped_swiglu_bf16": (2304,),
+    "clipped_swiglu_mxquant": (2304,),
+    "rmsnorm_mxquant": (5120, 1280, 1536, 512),
+}
 
 
 def cache_dir():
@@ -29,7 +35,7 @@ def cache_dir():
 
 
 def _module(op):
-    return "rmsnorm_mxquant" if op == "rmsnorm_mxquant" else "clipped_swiglu_mxquant"
+    return op if op in (HC_OP, "rmsnorm_mxquant") else "clipped_swiglu_mxquant"
 
 
 @cache
@@ -92,7 +98,8 @@ def _load(op, width, lazy, *, cached_only=False):
             import cannbot_dsl as dsl
 
             fn = dsl.load(str(path))
-        elif lazy:
+        elif lazy and op != HC_OP:
+            # mHC requires the complete offline gate including custom HC operators.
             from .accuracy import check_accuracy
 
             fn = build(op, width, lambda fn: check_accuracy(fn, op, width), verify_existing=False)
@@ -124,9 +131,12 @@ def preload_all(warmup=None):
     if is_capturing():
         return
     for op, widths in OPS.items():
-        enabled = (
-            envs.VLLM_ASCEND_CBD_RMSNORM_MXQUANT if op == "rmsnorm_mxquant" else envs.VLLM_ASCEND_CBD_CLIPPED_SWIGLU
-        )
+        if op == HC_OP:
+            enabled = envs.VLLM_ASCEND_CBD_HC_POST_NORM
+        elif op == "rmsnorm_mxquant":
+            enabled = envs.VLLM_ASCEND_CBD_RMSNORM_MXQUANT
+        else:
+            enabled = envs.VLLM_ASCEND_CBD_CLIPPED_SWIGLU
         if not enabled:
             continue
         for width in widths:

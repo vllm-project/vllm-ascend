@@ -25,7 +25,7 @@ class Tensor:
         self.shape = shape
         self.ndim = len(shape)
         self.dtype = dtype
-        self.device = NS(type=device)
+        self.device = NS(type=device, index=0)
         self.contiguous = contiguous
 
     def is_contiguous(self):
@@ -53,11 +53,14 @@ def module(monkeypatch, name, path):
 def cbd(monkeypatch, tmp_path):
     envs = module(monkeypatch, "_test_envs", ROOT / "envs.py")
     monkeypatch.setenv("VLLM_ASCEND_CBD_CACHE_DIR", str(tmp_path))
-    for flag in ("ALLOW_LAZY_COMPILE", "CLIPPED_SWIGLU", "RMSNORM_MXQUANT", "EAGER"):
+    for flag in ("ALLOW_LAZY_COMPILE", "CLIPPED_SWIGLU", "RMSNORM_MXQUANT", "HC_POST_NORM", "EAGER"):
         monkeypatch.delenv("VLLM_ASCEND_CBD_" + flag, raising=False)
     torch = NS(
         Tensor=Tensor,
         zeros=Tensor,
+        ones=lambda size, dtype, device: Tensor((size,), dtype),
+        float32="fp32",
+        bool="bool",
         bfloat16="bf16",
         float8_e4m3fn="fp8",
         uint8="byte",
@@ -254,13 +257,18 @@ def test_preload_before_capture(cbd, monkeypatch):
     cbd.loader.build = Mock()
     cbd.torch.npu.is_current_stream_capturing = lambda: False
     cbd.preload_available_cbd_kernels()
-    assert load.call_count == 6
+    assert load.call_count == 7
     cbd.torch.npu.is_current_stream_capturing = lambda: True
     for op, widths in cbd.loader.OPS.items():
         for width in widths:
             fn = cbd.lookup(op, width)
             fn.assert_called_once()
             args = fn.call_args.args
+            if op == cbd.loader.HC_OP:
+                assert args[0].shape == (1, width)
+                assert args[1].shape == args[8].shape == (1, 4, width)
+                assert args[5].shape == (1,)
+                continue
             assert args[0].shape == (1, width if op == "rmsnorm_mxquant" else 2 * width)
             if op == "rmsnorm_mxquant":
                 assert args[1].shape == (width,)
@@ -270,7 +278,7 @@ def test_preload_before_capture(cbd, monkeypatch):
     cbd.clear_cbd_cache()
     cbd.loader.preload_all()
     assert cbd.lookup("rmsnorm_mxquant", 5120) is None
-    assert load.call_count == 6
+    assert load.call_count == 7
     cbd.loader.build.assert_not_called()
 
 
@@ -288,7 +296,7 @@ def test_extra_context_blocks_first_load(cbd, monkeypatch):
     load.assert_not_called()
     ctx.additional_kwargs["capturing"] = False
     cbd.loader.preload_all()
-    assert load.call_count == 4
+    assert load.call_count == 5
     ctx.additional_kwargs["capturing"] = True
     assert cbd.lookup("rmsnorm_mxquant", 5120) is load.return_value
 
@@ -337,7 +345,7 @@ def test_capture_cannot_lazy_compile(cbd, monkeypatch, probe):
 def test_artifact_identity(cbd, monkeypatch, tmp_path):
     loader = cbd.loader
     paths = {loader.artifact_path(op, h) for op, widths in loader.OPS.items() for h in widths}
-    assert len(paths) == 6
+    assert len(paths) == 7
     assert all(re.search(r"_[a-f0-9]{8}\.so$", path.name) for path in paths)
     monkeypatch.setattr(loader, "__file__", str(tmp_path / "loader.py"))
     for name in ("simd.py", "rmsnorm_mxquant.py"):
@@ -547,3 +555,25 @@ def test_benchmark_times_replays_only():
     assert call.call_count == 110
     assert npu.NPUGraph.return_value.replay.call_count == 21
     end.synchronize.assert_called_once()
+
+
+def test_hc_mask_fallback_and_mx_outputs(cbd, monkeypatch):
+    x = Tensor((16, 5120))
+    r = Tensor((16, 4, 5120))
+    mixes = NS(pre=Tensor((16, 4), "fp32"), post=Tensor((16, 4), "fp32"), comb=Tensor((16, 4, 4), "fp32"))
+    norm = NS(weight=Tensor((5120,)), variance_epsilon=1e-6)
+    fn = Mock()
+    cbd.lookup = Mock(return_value=fn)
+    mask = Tensor((16,), "bool")
+    mask.view = Mock(return_value=Tensor((16,), "byte"))
+    out = cbd.hc_post_norm(x, r, mixes, norm, mask)
+    assert [v.shape for v in out] == [(16, 4, 5120), (16, 5120), (16, 5120), (16, 80, 2)]
+    assert fn.call_args.args[5] is mask.view.return_value
+    assert cbd.hc_post_norm(x, r, mixes, norm, Tensor((15,), "bool")) is None
+    cbd.torch.npu.is_current_stream_capturing = lambda: False
+    assert cbd.hc_post_norm(x, r, mixes, norm) is None
+    monkeypatch.setenv("VLLM_ASCEND_CBD_EAGER", "1")
+    assert cbd.hc_post_norm(x, r, mixes, norm) is not None
+    monkeypatch.setenv("VLLM_ASCEND_CBD_HC_POST_NORM", "0")
+    assert cbd.hc_post_norm(x, r, mixes, norm) is None
+    assert fn.call_count == 2

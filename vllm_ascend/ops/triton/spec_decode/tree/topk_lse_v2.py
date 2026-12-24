@@ -5,11 +5,98 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend import envs
+
 # Persistent per-(device, stream, m, splits) workspace for ACLGraph capture safety.
-_LSE_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_LSE_WORKSPACES: dict[tuple, tuple[torch.Tensor, ...]] = {}
 
 
 if triton is not None:
+
+    @triton.jit
+    def _candidate_key(x, offset):
+        # BF16 values expanded to FP32 have 16 free low bits. Bias negative
+        # encodings into signed numerical order and prefer the earliest ID.
+        bits = x.to(tl.int32, bitcast=True) >> 16
+        rank = tl.where(bits < 0, -32768 - bits, bits)
+        return (rank << 16) | (65535 - offset)
+
+    @triton.jit
+    def _split_topk_lse(X, PM, PS, PV, PI, V, STRIDE, S: tl.constexpr, BLOCK: tl.constexpr, K: tl.constexpr):
+        pid = tl.program_id(0)
+        chunk = tl.cdiv(V, S)
+        start = (pid % S) * chunk
+        end = tl.minimum(start + chunk, V)
+        base = (pid // S) * STRIDE
+        acc_m = -float("inf")
+        acc_s = 0.0
+        lanes = tl.arange(0, 16)
+        best = tl.full((16,), -2147483648, tl.int32)
+        for off in range(start, end, BLOCK):
+            cols = off + tl.arange(0, BLOCK)
+            mask = cols < end
+            x = tl.load(X + base + cols, mask, other=-float("inf")).to(tl.float32)
+            # Keep the split geometry and FP32 reduction order of the baseline.
+            nm = tl.maximum(acc_m, tl.max(x, axis=0))
+            scale = tl.where(acc_m == -float("inf"), 0.0, tl.exp(acc_m - nm))
+            terms = tl.where(mask & (nm != -float("inf")), tl.exp(x - nm), 0.0)
+            acc_s = acc_s * scale + tl.sum(terms, axis=0)
+            acc_m = nm
+            keys = tl.where(mask, _candidate_key(x, cols - start), -2147483648)
+            winners = tl.full((16,), -2147483648, tl.int32)
+            for j in tl.static_range(K):
+                winner = tl.maximum(tl.max(keys, axis=0), tl.max(best, axis=0))
+                winners = tl.where(lanes == j, winner, winners)
+                keys = tl.where(keys == winner, -2147483648, keys)
+                best = tl.where(best == winner, -2147483648, best)
+            best = winners
+        rank = best >> 16
+        bits = tl.where(rank < 0, -32768 - rank, rank)
+        vals = (bits << 16).to(tl.float32, bitcast=True)
+        tl.store(PM + pid, acc_m)
+        tl.store(PS + pid, acc_s)
+        tl.store(PV + pid * K + lanes, vals, lanes < K)
+        tl.store(PI + pid * K + lanes, start + 65535 - (best & 65535), lanes < K)
+
+    @triton.jit
+    def _merge_topk_lse(
+        PM,
+        PS,
+        PV,
+        PI,
+        Scores,
+        Ids,
+        Lse,
+        Origin,
+        S: tl.constexpr,
+        PAD: tl.constexpr,
+        K: tl.constexpr,
+        C: tl.constexpr,
+        KEEP: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        split = tl.arange(0, PAD)
+        pm = tl.load(PM + row * S + split, split < S, other=-float("inf"))
+        ps = tl.load(PS + row * S + split, split < S, other=0.0)
+        gm = tl.max(pm, axis=0)
+        terms = tl.where((split < S) & (pm != -float("inf")), ps * tl.exp(pm - gm), 0.0)
+        lse = gm + tl.log(tl.sum(terms, axis=0))
+        tl.store(Lse + row, lse)
+        lane = tl.arange(0, C)
+        offsets = row * S * K + lane
+        vals = tl.load(PV + offsets, lane < S * K, other=-float("inf")).to(tl.float32)
+        ids = tl.load(PI + offsets, lane < S * K, other=2147483647)
+        for j in tl.static_range(K):
+            value = tl.max(vals, axis=0)
+            token = tl.min(tl.where(vals == value, ids, 2147483647), axis=0)
+            tl.store(Ids + row * K + j, token.to(tl.int64))
+            tl.store(Scores + row * K + j, value - lse)
+            vals = tl.where(ids == token, -float("inf"), vals)
+            ids = tl.where(ids == token, 2147483647, ids)
+        if KEEP:
+            # The builder takes the *index* of the greedy child, not its token ID.
+            # Stable lower-ID ties guarantee that ids[..., 0] is the argmax.
+            tl.store(Origin + row, 0)
 
     @triton.jit
     def _bf16_lse_stage1(
@@ -116,6 +203,76 @@ def _get_lse_workspace(device: torch.device, m: int, splits: int) -> tuple[torch
     return ws
 
 
+def _split_geometry(m, v, k):
+    if not (m > 0 and 1 <= k <= 8 and v >= 4096):
+        return None
+    splits, block = _choose_splits_block(m, v)
+    chunk = (v + splits - 1) // splits
+    if chunk > 65536 or v - chunk * (splits - 1) < k:
+        return None
+    return splits, block
+
+
+def reserve_candidates(device, m, k, splits):
+    """Called on the recording stream before entering a FULL draft graph."""
+    key = (device.index, int(torch.npu.current_stream(device).npu_stream), m, splits, k)
+    ws = _LSE_WORKSPACES.get(key)
+    if ws is None:
+        if torch.npu.is_current_stream_capturing():
+            # A cold capture on another stream must not borrow live scratch.
+            return None
+        ws = (
+            *_get_lse_workspace(device, m, splits),
+            torch.empty((m, splits, k), device=device, dtype=torch.bfloat16),
+            torch.empty((m, splits, k), device=device, dtype=torch.int32),
+            torch.empty((m, k), device=device, dtype=torch.float32),
+            torch.empty((m, k), device=device, dtype=torch.int64),
+            torch.empty(m, device=device, dtype=torch.float32),
+            torch.empty(m, device=device, dtype=torch.int64),
+        )
+        _LSE_WORKSPACES[key] = ws
+    return ws
+
+
+def _fused_candidates(logits, k, keep):
+    """Capture uses stream-local outputs consumed immediately by the tree builder."""
+    v = logits.shape[-1]
+    m = logits.numel() // v
+    geometry = _split_geometry(m, v, k)
+    if geometry is None or logits.dtype != torch.bfloat16 or not logits.is_contiguous():
+        return None
+    splits, block = geometry
+    device = logits.device
+    ws = reserve_candidates(device, m, k, splits)
+    if ws is None:
+        return None
+    capturing = torch.npu.is_current_stream_capturing()
+    pm, ps, pv, pi, scores, ids, lse, origin = ws
+    if not capturing:
+        # Eager callers may retain outputs across subsequent invocations.
+        scores, ids, lse = torch.empty_like(scores), torch.empty_like(ids), torch.empty_like(lse)
+        if keep:
+            origin = torch.empty_like(origin)
+    _split_topk_lse[(m * splits,)](logits, pm, ps, pv, pi, v, v, splits, block, k)
+    _merge_topk_lse[(m,)](
+        pm,
+        ps,
+        pv,
+        pi,
+        scores,
+        ids,
+        lse,
+        origin,
+        splits,
+        triton.next_power_of_2(splits),
+        k,
+        max(16, triton.next_power_of_2(splits * k)),
+        keep,
+    )
+    shape = logits.shape[:-1]
+    return scores.view(*shape, k), ids.view(*shape, k), origin.view(shape) if keep else None, lse.view(*shape, 1)
+
+
 def fast_logsumexp_triton(logits: torch.Tensor) -> torch.Tensor:
     """Compute exact FP32 logsumexp along dim=-1 directly from BF16/FP16/FP32 logits."""
     orig_shape = logits.shape
@@ -174,6 +331,11 @@ def select_candidates_topk_lse_v2(
         else:
             origin_child = None
         return scores, ids, origin_child
+
+    if envs.VLLM_ASCEND_TREE_FUSED_TOPK_LSE:
+        fused = _fused_candidates(logits, width, keep_origin_chain)
+        if fused is not None:
+            return fused[:3]
 
     vals, ids = logits.topk(width, dim=-1, largest=True, sorted=True)
     if 1 <= width <= 16 and vals.dtype == torch.bfloat16:

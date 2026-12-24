@@ -16,6 +16,10 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend import envs
+
+_PRIVATE_WORKSPACES = {}
+
 if TYPE_CHECKING:
     from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import A5PlaneScratch
 
@@ -69,8 +73,10 @@ def _score_private_kernel(
     HEADS: tl.constexpr,
     BA: tl.constexpr,
     BH: tl.constexpr,
+    TILES: tl.constexpr,
 ):
     node = tl.program_id(0)
+    tile = tl.program_id(1)
     start = tl.load(Starts + node).to(tl.int32)
     depth = tl.load(Depths + node).to(tl.int32)
     req = tl.load(ReqIds + node).to(tl.int32)
@@ -88,7 +94,8 @@ def _score_private_kernel(
     flat = tl.load(Ancestors + node * ANC_STRIDE + tl.where(valid, col, 0), valid, other=0).to(tl.int32)
     row = tl.where(valid, lane + flat - root, 0)
     out = node * MAX_Q + tl.where(a < MAX_Q, a, 0)
-    tl.store(Slots + out, tl.where(valid, TAIL_BASE + row, -1), a < MAX_Q)
+    if tile == 0:
+        tl.store(Slots + out, tl.where(valid, TAIL_BASE + row, -1), a < MAX_Q)
 
     pair = tl.arange(0, 64)
     kb = tl.where(valid, page * K_PAGE + row.to(tl.int64) * K_ROW, 0)
@@ -100,15 +107,23 @@ def _score_private_kernel(
     # 8 x 4 x 64 FP32 (8 KiB), including the nine-column depth-8 gear
     # which uses 16 x 2 x 64. No matrix-core precision conversion.
     scores = tl.full((BA,), 0.0, tl.float32)
-    for first in range(0, HEADS, BH):
-        h = node * HEADS + first + tl.arange(0, BH)
+    for first in range(0, HEADS // TILES, BH):
+        h = node * HEADS + tile * (HEADS // TILES) + first + tl.arange(0, BH)
         q = tl.load(Q + h[:, None] * 64 + pair[None, :])
         qs = tl.load(QS + h[:, None] * 4 + (pair // 16)[None, :])
         ql, qh = _decode_pairs(q, qs)
         w = tl.load(Weights + h).to(tl.float32)
         dots = tl.sum(kl[:, None, :] * ql[None, :, :] + kh[:, None, :] * qh[None, :, :], axis=2)
-        scores += tl.sum(tl.maximum(dots, 0.0) * w[None, :], axis=1)
-    tl.store(Scores + out, tl.where(valid, scores, -float("inf")), a < MAX_Q)
+        group = tl.sum(tl.maximum(dots, 0.0) * w[None, :], axis=1)
+        if TILES == 1:
+            scores += group
+        else:
+            # Keep each original BH reduction. Summing four rounded tile
+            # totals would reassociate the FP32 additions and change winners.
+            offset = ((node * TILES + tile) * (HEADS // TILES // BH) + first // BH) * MAX_Q
+            tl.store(Scores + offset + a, group, a < MAX_Q)
+    if TILES == 1:
+        tl.store(Scores + out, tl.where(valid, scores, -float("inf")), a < MAX_Q)
 
 
 @triton.jit
@@ -124,6 +139,10 @@ def _merge_private_kernel(
     RATIO: tl.constexpr,
     MAX_Q: tl.constexpr,
     TOPK: tl.constexpr,
+    GROUPS: tl.constexpr,
+    BA: tl.constexpr,
+    DebugScores,
+    DEBUG: tl.constexpr,
 ):
     node = tl.program_id(0)
     lane = tl.arange(0, TOPK)
@@ -135,10 +154,21 @@ def _merge_private_kernel(
     valid = valid_req & (ids >= 0) & (ids < prefix)
     ids = tl.where(valid, ids, -1)
     values = tl.where(valid, values, -float("inf"))
+    if GROUPS > 1:
+        cols = tl.arange(0, BA)
+        total = tl.full((BA,), 0.0, tl.float32)
+        for group in range(0, GROUPS):
+            addr = (node * GROUPS + group) * MAX_Q + cols
+            total += tl.load(Scores + addr, cols < MAX_Q, other=0.0)
     for a in range(0, MAX_Q):
         slot = tl.load(Slots + node * MAX_Q + a)
         if slot >= 0:
-            score = tl.load(Scores + node * MAX_Q + a)
+            if GROUPS == 1:
+                score = tl.load(Scores + node * MAX_Q + a)
+            else:
+                score = tl.sum(tl.where(cols == a, total, 0.0), axis=0)
+            if DEBUG:
+                tl.store(DebugScores + node * MAX_Q + a, score)
             low = tl.min(values, axis=0)
             # Select exactly one minimum even when many lanes are padding.
             first = tl.min(tl.where(values == low, lane, TOPK), axis=0)
@@ -159,6 +189,23 @@ def _merge_private_kernel(
         tl.store(Selected + base + lane, tl.where(valid_req, ids, -1))
 
 
+def _private_workspace(device, n, max_q, heads, bh, tiled):
+    tiles = 4 if tiled and heads == 64 and max_q <= 16 else 1
+    groups = heads // (tiles * bh) if tiles > 1 else 1
+    key = (device.index, int(torch.npu.current_stream(device).npu_stream), n, max_q, tiles, groups)
+    if key not in _PRIVATE_WORKSPACES:
+        _PRIVATE_WORKSPACES[key] = (
+            torch.empty((n, tiles, groups, max_q), dtype=torch.float32, device=device),
+            torch.empty((n, max_q), dtype=torch.int32, device=device),
+        )
+    return tiles, *_PRIVATE_WORKSPACES[key]
+
+
+def reserve_private_scores(device, n, max_q):
+    if envs.VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE and max_q <= 16:
+        _private_workspace(device, n, max_q, 64, 4 if max_q <= 8 else 2, True)
+
+
 def merge_a5_tree_indexer_topk(
     plan: dict,
     ratio: int,
@@ -173,6 +220,7 @@ def merge_a5_tree_indexer_topk(
     s_cache: torch.Tensor,
     *,
     topk: int = 512,
+    debug_scores: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge prefix QLI/QSLI winners+scores with emitting private tree ancestors.
 
@@ -195,11 +243,20 @@ def merge_a5_tree_indexer_topk(
         raise ValueError("Unsupported packed A5 Top-K geometry")
     q_quant, q_scale, weights = (x.contiguous() for x in (q_quant, q_scale, weights))
     prefix_indices, prefix_scores = prefix_indices.contiguous(), prefix_scores.contiguous()
-    anc_scores = torch.empty((n, max_q), dtype=torch.float32, device=device)
-    anc_slots = torch.empty((n, max_q), dtype=torch.int32, device=device)
+    if debug_scores is not None and (
+        debug_scores.shape != (n, max_q)
+        or debug_scores.dtype != torch.float32
+        or debug_scores.device != device
+        or not debug_scores.is_contiguous()
+    ):
+        raise ValueError("Expected contiguous FP32 private score buffer [n, max_q]")
+    bh = 4 if max_q <= 8 else 2 if max_q <= 16 else 1
+    tiles, anc_scores, anc_slots = _private_workspace(
+        device, n, max_q, n_heads, bh, envs.VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE
+    )
     selected = torch.empty((n, 1, topk), dtype=torch.int32, device=device)
     lengths = torch.empty((n, 1), dtype=torch.int32, device=device)
-    _score_private_kernel[(n,)](
+    _score_private_kernel[(n, tiles)](
         plan["start"],
         plan["depths"],
         plan["ancestors"],
@@ -225,7 +282,8 @@ def merge_a5_tree_indexer_topk(
         TAIL_BASE=int(table_width) * int(alloc.storage_block_size),
         HEADS=n_heads,
         BA=triton.next_power_of_2(max_q),
-        BH=4 if max_q <= 8 else 2 if max_q <= 16 else 1,
+        BH=bh,
+        TILES=tiles,
     )
     _merge_private_kernel[(n,)](
         plan["start"],
@@ -239,5 +297,9 @@ def merge_a5_tree_indexer_topk(
         RATIO=ratio,
         MAX_Q=max_q,
         TOPK=topk,
+        GROUPS=n_heads // bh if tiles > 1 else 1,
+        BA=triton.next_power_of_2(max_q),
+        DebugScores=anc_scores if debug_scores is None else debug_scores,
+        DEBUG=debug_scores is not None,
     )
     return selected, lengths

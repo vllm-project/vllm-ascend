@@ -133,9 +133,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     def _capture_stream(self, desc):
         # Called after the last create_forward_fn, including re-preparation
         # after warmup, immediately before the native FULL capture.
+        stream = super()._capture_stream(desc)
         if self.tree_full_graph_manager is not None:
+            from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import reserve_private_scores
+
             self.tree_full_graph_manager.finish_target(desc)
-        return super()._capture_stream(desc)
+            with torch.npu.stream(stream):
+                reserve_private_scores(self.device, desc.num_tokens, self.tree_shape.depth + 1)
+        return stream
 
     def release_graphs(self):
         super().release_graphs()

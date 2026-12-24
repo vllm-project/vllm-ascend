@@ -78,7 +78,7 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     is_deepgemm_mega_moe_requested,
 )
-from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
@@ -1346,14 +1346,19 @@ class DeepseekV41DecoderLayer(nn.Module):
                     return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
             residual, x, post, comb, pre = mega_mhc(*args)
         else:
-            residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
+            fused = None
+            if not self.use_sequence_parallel and not self.use_pcp:
+                fused = cbd.hc_post_norm(x, residual, attn_mixes, norm)
+            residual = fused[0] if fused is not None else self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
+            # hc_pre_v3 always writes y as well as the three next mixes.
+            # With CBD the incoming pre already supplied the delayed collapse.
             x, post, comb, pre = self.hc_pre(
                 residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
             )
             # Keep the router input in BF16. Only local, standalone shared
             # experts can reuse this exact token order and scale layout.
             shared = getattr(self.mlp, "shared_experts", None)
-            if (
+            can_share = (
                 shared is not None
                 and not self.use_sequence_parallel
                 and not self.use_pcp
@@ -1361,7 +1366,12 @@ class DeepseekV41DecoderLayer(nn.Module):
                 and not self.mlp.is_sequence_parallel
                 and getattr(self.mlp.experts, "ascend_shared_experts", None) is not None
                 and not self.mlp.experts._megamoe_shared_expert_fused
-            ):
+            )
+            if fused is not None:
+                x = fused[1]
+                if can_share and cbd.accepts_mx(shared.gate_up_proj):
+                    shared_mx = fused[2:]
+            elif can_share:
                 x, shared_mx = cbd.norm_input(norm, x, shared.gate_up_proj)
             else:
                 x = norm(x)
@@ -1392,8 +1402,32 @@ class DeepseekV41DecoderLayer(nn.Module):
     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
         norm = self.input_layernorm
         # Engram must update the materialized residual before attention.
-        if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
+        if self.engram is not None:
             return None
+        if not self._supports_deepgemm_mega_mhc(x, residual, norm):
+            if self.use_sequence_parallel or self.use_pcp:
+                return None
+            mask = None
+            if is_forward_context_available() and _EXTRA_CTX.moe_comm_type == MoECommType.MC2:
+                extras = get_forward_context().additional_kwargs
+                if not extras.get("use_mega_moe") and not extras.get("is_draft_model"):
+                    mask = _EXTRA_CTX.mc2_mask
+            fused = cbd.hc_post_norm(x, residual, ffn_mixes, norm, mask)
+            if fused is None:
+                return None
+            residual, x, q, scale_mx = fused
+            _, post, comb, pre = self.hc_pre(
+                residual, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, ffn_mixes.pre
+            )
+            attn = self.self_attn
+            if (
+                type(attn.v41_impl) is AscendDSAV41Impl
+                and attn.v41_impl.can_share_mx(attn)
+                and cbd.accepts_mx(attn.wq_a)
+                and cbd.accepts_mx(attn.wkv)
+            ):
+                mhc_state.attention_qkv = (q, scale_mx)
+            return residual, (x, MHCMixes(pre=pre, post=post, comb=comb))
         args = self._mega_mhc_args(
             x,
             residual,

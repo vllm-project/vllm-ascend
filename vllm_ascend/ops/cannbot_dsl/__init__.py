@@ -8,7 +8,7 @@ import torch
 from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-from .loader import OPS, clear_cbd_cache, is_capturing, lookup, preload_all
+from .loader import HC_OP, OPS, clear_cbd_cache, is_capturing, lookup, preload_all
 
 __all__ = [
     "preload_available_cbd_kernels",
@@ -16,6 +16,7 @@ __all__ = [
     "clipped_swiglu_bf16",
     "clipped_swiglu_mxquant",
     "rmsnorm_mxquant",
+    "hc_post_norm",
 ]
 
 
@@ -47,9 +48,9 @@ def _supported(x):
 
 def outputs(op, x, width):
     shape = (x.shape[0], width)
-    result = ()
+    result = (x.new_empty((x.shape[0], 4, width)),) if op == HC_OP else ()
     if op != "clipped_swiglu_mxquant":
-        result = (x.new_empty(shape),)
+        result += (x.new_empty(shape),)
     if op != "clipped_swiglu_bf16":
         result += (
             x.new_empty(shape, dtype=torch.float8_e4m3fn),
@@ -58,8 +59,26 @@ def outputs(op, x, width):
     return result
 
 
+_ACTIVE_ROWS = {}
+
+
+def _active_rows(x):
+    # One persistent, immutable all-live mask per device, primed outside capture.
+    key = x.device.index
+    if key not in _ACTIVE_ROWS:
+        _ACTIVE_ROWS[key] = torch.ones(65536, device=x.device, dtype=torch.uint8)
+    return _ACTIVE_ROWS[key][: x.shape[0]]
+
+
 def _warmup(op, width, fn):
     # Use the active device and stream, bypassing the capture-only runtime gate.
+    if op == HC_OP:
+        x = torch.zeros((1, width), device="npu", dtype=torch.bfloat16)
+        residual = torch.zeros((1, 4, width), device="npu", dtype=x.dtype)
+        mix = torch.zeros((1, 4), device="npu", dtype=torch.float32)
+        comb = torch.zeros((1, 4, 4), device="npu", dtype=torch.float32)
+        fn(x, residual, mix, mix, comb, _active_rows(x), x.new_ones((width,)), 1e-6, *outputs(op, x, width))
+        return
     norm = op == "rmsnorm_mxquant"
     x = torch.zeros((1, width if norm else 2 * width), device="npu", dtype=torch.bfloat16)
     args = (x.new_ones((width,)), 1e-6) if norm else (7.0, 1.0, 0.0)
@@ -135,3 +154,34 @@ def norm_input(norm, x, *consumers):
         if out is not None:
             return out[0], out[1:]
     return norm(x), None
+
+
+def hc_post_norm(x, residual, mixes, norm, mc2_mask=None):
+    """Replace post and norm only. The caller still computes next-layer mixes."""
+    if not envs.VLLM_ASCEND_CBD_HC_POST_NORM or not _supported(x) or x.shape[1] != 5120:
+        return None
+    n, width = x.shape
+    eps = getattr(norm, "variance_epsilon", None)
+    if n > 65536 or not isinstance(eps, (int, float)) or getattr(norm, "bias_loaded", False):
+        return None
+    fn = lookup(HC_OP, width)
+    if fn is None:
+        return None
+    tensors = (
+        (residual, (n, 4, width), x.dtype),
+        (mixes.pre, (n, 4), torch.float32),
+        (mixes.post, (n, 4), torch.float32),
+        (mixes.comb, (n, 4, 4), torch.float32),
+        (getattr(norm, "weight", None), (width,), x.dtype),
+    )
+    if mc2_mask is not None:
+        tensors += ((mc2_mask, (n,), torch.bool),)
+    if any(
+        t is None or t.shape != shape or t.dtype != dtype or t.device != x.device or not t.is_contiguous()
+        for t, shape, dtype in tensors
+    ):
+        return None
+    active = _active_rows(x) if mc2_mask is None else mc2_mask.view(torch.uint8)
+    out = outputs(HC_OP, x, width)
+    fn(x, residual, mixes.pre, mixes.post, mixes.comb, active, norm.weight, float(eps), *out)
+    return out
