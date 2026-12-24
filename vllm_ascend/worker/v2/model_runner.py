@@ -1054,19 +1054,19 @@ class NPUModelRunner(GPUModelRunner):
                 _, _, budget = manager._batch_budget
                 drafts = batch_state.num_draft_tokens_np
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
-        cost_context_lens = None
-        if (
-            batch_state is not None
-            and not dummy_run
-            and self.pcp_manager is not None
-            and self.pcp_manager.decode_balance_enabled
-            and not (self.adaptive_verification is not None and scheduler_output.scheduled_spec_decode_tokens)
-        ):
-            # Read scheduler CPU counts in the final batch order. Async
-            # speculation may make them optimistic, so they are used only for
-            # planning cost. Input preparation keeps corrected device lengths.
-            cost_context_lens = self.req_states.num_computed_tokens_np[batch_state.idx_mapping_np]
         if self.pcp_manager is not None:
+            cost_context_lens = None
+            if (
+                batch_state is not None
+                and not dummy_run
+                and self.pcp_manager.decode_balance_enabled
+                and not (self.adaptive_verification is not None and scheduler_output.scheduled_spec_decode_tokens)
+            ):
+                # Read scheduler CPU counts in the final batch order. Async
+                # speculation may make them optimistic, so they are used only
+                # for planning cost. Input preparation keeps corrected device
+                # lengths.
+                cost_context_lens = self.req_states.num_computed_tokens_np[batch_state.idx_mapping_np]
             self.pcp_manager.set_dispatch_batch_req_state(batch_state, cost_context_lens)
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
