@@ -255,7 +255,11 @@ def fuse012_target():
 def test_fuse012_reports_missing_checkpoint_fields(fuse012_target, missing):
     delattr(fuse012_target, missing)
     with pytest.raises(ValueError, match=missing):
-        _derive_fuse012_draft_config(fuse012_target)
+        AscendFlashDFlyConfig.derive_draft_hf_config(
+            SimpleNamespace(model_type="hy_v4_flash"),
+            target_config=fuse012_target,
+            **({} if vllm_version_is("0.35.0") else {"model_path": "local-checkpoint"}),
+        )
 
 
 @pytest.mark.parametrize(

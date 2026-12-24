@@ -8,6 +8,7 @@ from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
@@ -139,10 +140,12 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
 
     @classmethod
-    def derive_draft_hf_config(cls, hf_config, *, target_config):
+    def derive_draft_hf_config(cls, hf_config, *, target_config, model_path=None):
         if not hf_config.model_type.startswith("dummy_") and _uses_fuse012(target_config):
             return _derive_fuse012_draft_config(target_config)
-        return super().derive_draft_hf_config(hf_config, target_config=target_config)
+        if vllm_version_is("0.35.0"):
+            return super().derive_draft_hf_config(hf_config, target_config=target_config)
+        return super().derive_draft_hf_config(hf_config, target_config=target_config, model_path=model_path)
 
     @classmethod
     def apply_options(cls, spec) -> None:
