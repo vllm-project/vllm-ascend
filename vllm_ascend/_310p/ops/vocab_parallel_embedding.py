@@ -26,7 +26,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 from vllm_ascend.ops.vocab_parallel_embedding import AscendParallelLMHead, AscendVocabParallelEmbedding
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
 
 _NZ_TILE = 16
 
@@ -57,16 +57,11 @@ class _NZLookup:
 class AscendUnquantizedEmbeddingMethod310(UnquantizedEmbeddingMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Only the standard 310P embedding is known to use ND lookup exclusively.
-        if type(layer) is AscendVocabParallelEmbedding310:
-            layer.weight_nz = None
-            return
-        layer.weight_nz = maybe_trans_nz(layer.weight)
+        layer.weight_nz = None if type(layer) is AscendVocabParallelEmbedding310 else maybe_trans_nz(layer.weight)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         lookup = getattr(layer, "_nz_lookup", None)
-        if lookup is None:
-            return super().embedding(layer, input_)
-        return lookup(input_)
+        return super().embedding(layer, input_) if lookup is None else lookup(input_)
 
     def apply(
         self,
@@ -75,9 +70,7 @@ class AscendUnquantizedEmbeddingMethod310(UnquantizedEmbeddingMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         weight = getattr(layer, "weight_nz", None)
-        if weight is None:
-            weight = layer.weight
-        return F.linear(x, weight, bias)
+        return F.linear(x, layer.weight if weight is None else weight, bias)
 
 
 class AscendVocabParallelEmbedding310(AscendVocabParallelEmbedding):
@@ -139,25 +132,22 @@ def _make_nz_lookup(weight: torch.Tensor) -> _NZLookup | None:
     vocab_size, hidden_size = weight.shape
     if vocab_size % _NZ_TILE or hidden_size % _NZ_TILE or weight.numel() // _NZ_TILE > torch.iinfo(torch.int32).max:
         return None
-    storage = weight.untyped_storage()
-    if storage.nbytes() != weight.numel() * weight.element_size():
+    if weight.untyped_storage().nbytes() != weight.nbytes:
         return None
 
-    make_storage = getattr(torch_npu._C, "_construct_storage_from_data_pointer", None)
-    make_tensor = getattr(torch_npu._C, "_construct_NPU_Tensor_From_Storage_And_Metadata", None)
-    if make_storage is None or make_tensor is None:
-        return None
     shape = (hidden_size // _NZ_TILE, vocab_size // _NZ_TILE, _NZ_TILE, _NZ_TILE)
     metadata = {
         "dtype": weight.dtype,
         "size": shape,
         "stride": (vocab_size * _NZ_TILE, _NZ_TILE**2, _NZ_TILE, 1),
         "storage_offset": 0,
-        "npu_format": int(torch_npu.Format.ND),
+        "npu_format": ACL_FORMAT_FRACTAL_ND,
     }
     try:
-        view = make_tensor(metadata, make_storage(storage.data_ptr(), weight.device, storage.nbytes()))
-    except (TypeError, RuntimeError) as exc:
+        # Use separate storage metadata so the LM head still sees FRACTAL_NZ.
+        alias = torch_npu._C._construct_storage_from_data_pointer(weight.data_ptr(), weight.device, weight.nbytes)
+        view = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(metadata, alias)
+    except (AttributeError, TypeError, RuntimeError) as exc:
         logger.warning("Cannot construct a 310P NZ lookup view, keeping ND weights: %s", exc)
         return None
     if view.data_ptr() != weight.data_ptr() or view.shape != shape or view.dtype != weight.dtype:
@@ -169,17 +159,15 @@ def _is_npu_nz(weight: torch.Tensor) -> bool:
     return weight.device.type == "npu" and int(torch_npu.get_npu_format(weight)) == ACL_FORMAT_FRACTAL_NZ
 
 
-def compact_vocab_weights(model: torch.nn.Module) -> tuple[int, bool]:
+def compact_vocab_weights(model: torch.nn.Module) -> int:
     """Drop the original LM-head ND storage after ordinary loading finishes."""
     language_model = getattr(model, "language_model", model)
     embedding = getattr(getattr(language_model, "model", None), "embed_tokens", None)
     head = getattr(language_model, "lm_head", None)
     if type(embedding) is not AscendVocabParallelEmbedding310 or type(head) is not AscendParallelLMHead310:
-        return 0, False
-    if type(embedding.quant_method) is not AscendUnquantizedEmbeddingMethod310:
-        return 0, False
-    if type(head.quant_method) is not AscendUnquantizedEmbeddingMethod310:
-        return 0, False
+        return 0
+    if any(type(layer.quant_method) is not AscendUnquantizedEmbeddingMethod310 for layer in (embedding, head)):
+        return 0
 
     weight, nz = head.weight, getattr(head, "weight_nz", None)
     if (
@@ -193,24 +181,23 @@ def compact_vocab_weights(model: torch.nn.Module) -> tuple[int, bool]:
         or not nz.is_contiguous()
         or weight.storage_offset()
         or nz.storage_offset()
-        or weight.untyped_storage().nbytes() != weight.numel() * weight.element_size()
+        or weight.untyped_storage().nbytes() != weight.nbytes
         or nz.data_ptr() == weight.data_ptr()
         or not _is_npu_nz(nz)
     ):
-        return 0, False
+        return 0
 
-    tied = weight is embedding.weight
-    released_bytes = weight.untyped_storage().nbytes()
-    if tied:
+    released_bytes = weight.nbytes
+    if weight is embedding.weight:
         lookup = _make_nz_lookup(nz)
         if lookup is None:
-            return 0, False
+            return 0
         embedding._nz_lookup = lookup
-        released_bytes -= lookup.offsets.untyped_storage().nbytes()
+        released_bytes -= lookup.offsets.nbytes
     elif weight.untyped_storage().data_ptr() == embedding.weight.untyped_storage().data_ptr():
-        return 0, False
+        return 0
 
     # Preserve Parameter identity, including the tie between embedding and head.
     weight.data = nz
     head.weight_nz = None
-    return released_bytes, tied
+    return released_bytes

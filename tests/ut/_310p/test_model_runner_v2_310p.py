@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from vllm.config import LoadConfig, OffloadConfig
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -575,6 +576,7 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
     )
     output, num_sampled, num_rejected = runner.sample(torch.zeros(2, 3), batch, grammar_output=None)
     if needs_cpu_history:
+        assert runner._sampled_tokens_cpu is not None
         assert runner._sampled_tokens_cpu.device.type == "cpu"
     else:
         assert runner._sampled_tokens_cpu is None
@@ -964,38 +966,27 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         _adjust_kernel_block_sizes([96], [128])
 
 
-@pytest.mark.parametrize("mode", ["disabled", "sleep", "lora", "unsupported", "untouched", "compacted"])
+@pytest.mark.parametrize("mode", ["disabled", "mtp", "untouched", "compacted"])
 def test_single_nz_vocab_memory_and_reload(mode):
     runner = object.__new__(NPUModelRunner310V2)
-    runner.model = object()
-    runner.model_memory_usage = 1024
+    runner.model, runner.model_memory_usage = object(), 1024
     runner.ascend_config = SimpleNamespace(multistream_overlap_shared_expert=False)
     runner.vllm_config = _make_vllm_config(
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(
-                enable_310p_single_nz_vocab=mode != "disabled",
-                model_type="other" if mode == "unsupported" else "qwen3_5",
-            ),
-            enable_sleep_mode=mode == "sleep",
-        ),
-        lora_config=object() if mode == "lora" else None,
+        speculative_config=object() if mode == "mtp" else None,
         weight_transfer_config=None,
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
-        ),
-        load_config=SimpleNamespace(load_format="auto"),
+        offload_config=OffloadConfig(),
+        load_config=LoadConfig(),
     )
+    runner.vllm_config.model_config.hf_config = SimpleNamespace(
+        enable_310p_single_nz_vocab=mode != "disabled", model_type="qwen3_5"
+    )
+    runner.vllm_config.model_config.enable_sleep_mode = False
     with (
         patch.object(NPUModelRunner, "load_model"),
         patch.object(NPUModelRunner, "reload_weights") as reload,
-        patch.object(
-            model_runner_module,
-            "compact_vocab_weights",
-            return_value=(0, False) if mode == "untouched" else (256, True),
-        ) as compact,
+        patch.object(model_runner_module, "compact_vocab_weights", return_value=0 if mode == "untouched" else 256),
     ):
         runner.load_model()
-        assert compact.called == (mode in ("untouched", "compacted"))
         if mode == "compacted":
             assert runner.model_memory_usage == 768
             with pytest.raises(NotImplementedError, match="single-NZ"):

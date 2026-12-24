@@ -178,20 +178,20 @@ class NPUModelRunner310V2(NPUModelRunner):
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
-        self._single_nz_vocab_bytes = 0
-        if not load_dummy_weights:
-            self._compact_vocab_weights()
+        self._single_nz_vocab_bytes = 0 if load_dummy_weights else self._compact_vocab_weights()
+        if self._single_nz_vocab_bytes:
+            self.model_memory_usage -= self._single_nz_vocab_bytes
         if self.ascend_config.multistream_overlap_shared_expert:
             # MRv2 profiles and captures after load_model. Allocate the shared
             # stream here so its resources are accounted for before profiling
             # and no lazy stream creation is needed inside ACL graph capture.
             shared_experts_calculation_stream()
 
-    def _compact_vocab_weights(self) -> None:
+    def _compact_vocab_weights(self) -> int:
         config = self.vllm_config
         hf_config = config.model_config.hf_config
         if getattr(hf_config, "enable_310p_single_nz_vocab", False) is not True:
-            return
+            return 0
         if (
             hf_config.model_type not in ("qwen3_5", "qwen3_5_moe")
             or config.model_config.enable_sleep_mode
@@ -203,15 +203,11 @@ class NPUModelRunner310V2(NPUModelRunner):
             or config.load_config.load_format not in ("auto", "safetensors")
         ):
             logger.info("310P single-NZ vocabulary weights skipped for this load configuration.")
-            return
+            return 0
 
-        self._single_nz_vocab_bytes, tied = compact_vocab_weights(self.model)
-        self.model_memory_usage -= self._single_nz_vocab_bytes
-        logger.info(
-            "310P single-NZ vocabulary weights: released %d bytes, shared embedding and LM head: %s",
-            self._single_nz_vocab_bytes,
-            tied and self._single_nz_vocab_bytes > 0,
-        )
+        released = compact_vocab_weights(self.model)
+        logger.info("310P single-NZ vocabulary weights: released %d bytes.", released)
+        return released
 
     def reload_weights(self, *args, **kwargs) -> None:
         if getattr(self, "_single_nz_vocab_bytes", 0):

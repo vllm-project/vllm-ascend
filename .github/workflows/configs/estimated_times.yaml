@@ -36,7 +36,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/_310p/test_qwen35_dense_model_310p.py: 780
   tests/e2e/pull_request/one_card/_310p/test_lora_310p.py: 510
   tests/e2e/pull_request/one_card/_310p/test_embedding_310p.py: 770
-  tests/e2e/pull_request/one_card/_310p/test_vocab_parallel_embedding_310p.py: 30
   tests/e2e/pull_request/one_card/_310p/test_scoring_310p.py: 340
   tests/e2e/pull_request/one_card/_310p/test_spec_decode_mtp_310p.py: 350
   tests/e2e/pull_request/one_card/_310p/test_sampling_temp_310p.py: 220
