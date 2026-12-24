@@ -2830,6 +2830,20 @@ def test_index_score_requests_local_values(fused_index_ops: MagicMock, monkeypat
         assert "query_scale" not in kwargs and "key_scale" not in kwargs
 
 
+@pytest.mark.parametrize("dtype,width", [(torch.int8, 260), (torch.bfloat16, 129)])
+def test_sharded_index_raw_scores(monkeypatch, dtype, width):
+    key = torch.empty(1, 128, 128, dtype=dtype)
+    kv = (key, torch.ones(1, 128, 1)) if dtype == torch.int8 else key
+    scores = torch.empty(4, 8, width)
+    pack = MagicMock()
+    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_index_score", lambda *args: scores)
+    monkeypatch.setattr(msa_m3_npu_module, "pack_page_scores", pack)
+    lengths, limits = torch.tensor([128]), torch.ones(8, dtype=torch.int32)
+    args = torch.empty(8, 4, 128), kv, torch.zeros(1, width), torch.tensor([0, 8]), lengths, torch.zeros(1)
+    msa_m3_npu_module._pack_sharded_index_pages(*args, 4, 1, topk=16, page_limits=limits, init_blocks=0)
+    pack.assert_called_once_with(scores, lengths, limits, 4, 1, 16, 0, 128)
+
+
 @pytest.mark.parametrize("error", [TypeError, RuntimeError])
 def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, error):
     failure = error("operator failure")
@@ -4688,3 +4702,14 @@ def test_index_cache_helpers_unpack_lists_and_reject_bare_int8_tensor() -> None:
     assert _as_ascendc_index_kv_cache(cache).shape == (4, 128, 1, 64)
     with pytest.raises(ValueError, match="bare tensor"):
         _index_key_scale(cache)
+
+
+@pytest.mark.parametrize("tokens,batch,width,limit_size", [(3, 2, 8, 3), (2, 2, 7, 2), (2, 2, 8, 1), (2, 0, 8, 2)])
+def test_pack_page_scores_rejects_unsafe_extents(tokens, batch, width, limit_size):
+    from vllm_ascend.ops.triton.msa.pack_page_scores import pack_page_scores
+
+    scores = torch.empty(2, tokens, width)
+    lengths = torch.empty(batch, dtype=torch.int32)
+    limits = torch.empty(limit_size, dtype=torch.int32)
+    with pytest.raises(ValueError):
+        pack_page_scores(scores, lengths, limits, 2, 0, 8, 1, 128)
