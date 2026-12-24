@@ -437,6 +437,7 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
     manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
     manager.vllm_config = runner.vllm_config
     runner.pcp_manager = manager
+    assert not hasattr(runner, "req_states")
     batch_state = _make_batch_state([0, 64, 127, 128], [1, 9, 4, 4], [1, 73, 128, 128])._replace(
         num_draft_tokens_np=np.array([0, 0, 3, 3], dtype=np.int32),
         prefill_runs_as_decode_np=None,

@@ -1058,6 +1058,8 @@ class NPUModelRunner(GPUModelRunner):
         if (
             batch_state is not None
             and not dummy_run
+            and self.pcp_manager is not None
+            and self.pcp_manager.decode_balance_enabled
             and not (self.adaptive_verification is not None and scheduler_output.scheduled_spec_decode_tokens)
         ):
             # Read scheduler CPU counts in the final batch order. Async

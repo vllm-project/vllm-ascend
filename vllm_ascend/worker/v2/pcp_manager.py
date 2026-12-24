@@ -135,6 +135,7 @@ class PCPDecodePartitionPlan:
 class AscendPCPManager(PCPManager):
     """PCP manager that refreshes Ascend-only local-batch metadata."""
 
+    decode_balance_enabled: bool = False
     vllm_config: VllmConfig
     kv_cache_config: KVCacheConfig | None = None
     _hidden_restore_idx: torch.Tensor | None
@@ -883,6 +884,7 @@ class AscendPCPDecodeBalanceManager(AscendPCPManager):
     """
 
     # Maximum fractional excess over the mean attention work per rank.
+    decode_balance_enabled = True
     decode_balance_flatten_guard_tau: float = 0.10
     _decode_partition_plan: PCPDecodePartitionPlan | None = None
     # Temporary owners for the chunk iterator during sizing and partitioning.
