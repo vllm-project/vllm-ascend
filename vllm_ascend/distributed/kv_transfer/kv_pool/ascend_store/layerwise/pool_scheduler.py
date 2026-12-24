@@ -581,29 +581,20 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        if getattr(self, "use_scheduler_lookup", False) or (
-            getattr(self, "backend_name", None) == "memcache" and self.layerwise_offload
-        ):
-            # Bound APC by committed DRAM/SSD keys without waiting for SSD promotion.
-            # The configured lease owner resolves readable GVAs before the transfer.
-            existence_statuses = self.store_scheduler.exists(all_keys)
-            if existence_statuses is None or len(existence_statuses) != len(all_keys):
-                logger.warning("MemCache existence probe failed for %d keys; treating them as misses", len(all_keys))
-                return [False] * len(keys_by_block)
-            readable = [status == 1 for status in existence_statuses]
-        else:
-            try:
-                readable = self.store_scheduler.batch_is_readable(all_keys)
-            except BatchResultShapeError as exc:
-                logger.error("Invalid readability results for %d keys, treating as misses: %s", len(all_keys), exc)
-                return [False] * len(keys_by_block)
-            if readable is None or len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
-                logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(all_keys))
-                return [False] * len(keys_by_block)
+        # Probe committed keys without waiting for SSD promotion. The lease
+        # owner resolves the read address or session before transferring KV.
+        try:
+            statuses = self.store_scheduler.exists(all_keys)
+        except BatchResultShapeError as exc:
+            logger.error("Invalid layerwise existence results, treating as misses: %s", exc)
+            return [False] * len(keys_by_block)
+        if statuses is None or len(statuses) != len(all_keys):
+            logger.error("Invalid layerwise existence results for %d keys, treating as misses", len(all_keys))
+            return [False] * len(keys_by_block)
 
         block_hits = []
         offset = 0
         for block_keys in keys_by_block:
-            block_hits.append(all(readable[offset : offset + len(block_keys)]))
+            block_hits.append(all(status == 1 for status in statuses[offset : offset + len(block_keys)]))
             offset += len(block_keys)
         return block_hits

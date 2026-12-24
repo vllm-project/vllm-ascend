@@ -5,3 +5,5 @@ entries:
       Prevent missing recurrent state and incorrect attention results when
       layerwise offload reuses KV buffers and the local prefix cache covers
       more tokens than MemCache or Mooncake Store can restore.
+      Layerwise MemCache lookups now check key existence without waiting
+      for SSD promotion, including when layers have dedicated buffers.
