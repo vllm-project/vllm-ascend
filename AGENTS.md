@@ -24,6 +24,7 @@ Read linked documentation when it applies to the current task, using the relevan
     - [Python Conventions](#python-conventions)
     - [Naming Conventions](#naming-conventions)
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
+    - [Three-step PR reasoning](#three-step-pr-reasoning)
     - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
     - [Pull Request Title Format](#pull-request-title-format)
@@ -99,6 +100,30 @@ CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not ru
 ---
 
 ## Commit Messages and Pull Requests
+
+### Three-step PR reasoning
+
+Before writing code and when filling in the PR description, reason through
+these three steps and present them in the PR description under
+**What this PR does / why we need it?**:
+
+1. **Purpose** — What problem does this PR solve, for whom, and what is the
+   expected benefit (correctness, performance, usability, maintainability)?
+   Is the need real, does an equivalent implementation already exist, and
+   should the change be solved upstream instead of in vllm-ascend?
+2. **Implementation** — Given that purpose, why is this the right approach?
+   Is it the smallest necessary change, does it reuse existing extension
+   points or upstream capabilities, and is there a simpler or more general
+   alternative?
+3. **Architecture** — If the purpose is important and the current
+   implementation is the only feasible one, which dependency forces it
+   (upstream vLLM, torch_npu, CANN/operators, another module)? Has the
+   dependency owner been asked to fix it (upstream PR/issue)? Add a TODO next
+   to the workaround with the root cause, owner, and removal condition
+   (upstream PR/issue number or version).
+
+Keep the three points short and concrete. If a step does not apply (for
+example, a pure documentation fix), say so in one line instead of omitting it.
 
 ### Duplicate-work checks
 
