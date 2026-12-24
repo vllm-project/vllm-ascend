@@ -115,7 +115,7 @@ variants:
     hardware_overrides:
       ascend_950dt_8x:
         docker_image: quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a5-openeuler
-        docker_shm_size: 100g
+        docker_ipc: host
         docker_serve_command: vllm serve
         install: {pip: false}
   ascend_w4a8_a2:
@@ -1632,7 +1632,7 @@ hardware_notes:
       href: '#ascend-deployment'
   ascend_950dt_8x:
     title: 950DT uses eight NPUs per host
-    body: Use W4A4 with FP8 target KV and BF16 draft KV for PD. Mount each host's own /etc/hixlep directory for PD.
+    body: Use W4A4 with FP8 target KV and BF16 draft KV for PD. Mount each host's own /etc/hixlep directory read-only on every 950DT host.
     link:
       label: Ascend deployment
       href: '#ascend-deployment'
@@ -1653,6 +1653,15 @@ hardware_notes:
       label: Ascend deployment
       href: '#ascend-deployment'
 notes:
+  - title: Container setup for A3 and 950DT
+    when:
+      hardware: [ascend_910c, ascend_950dt_8x]
+    body: >-
+      The generated Docker commands use --privileged and manual device
+      mappings. For the tutorial's setup without --privileged, create
+      containers with Ascend Docker Runtime as shown in section 4.1 and
+      run the matching section 5 scripts inside them. For A3 1M, use the
+      Runbook container command with --ulimit memlock=-1 on all three hosts.
   - title: Ascend PD requires the qualified preset
     when:
       hardware: [ascend_910c, ascend_950dt_8x, ascend_910b]
@@ -1673,6 +1682,21 @@ guide_sections:
     driver, firmware, /usr/local/sbin and /etc/hccn.conf read-only. Mount
     the working directory at /workspace and run `npu-smi info` there.
     For PD, start one router after all serving endpoints are healthy.
+
+    **A3 and 950DT container setup.** The generated `docker run` commands use
+    `--privileged`, explicit device mappings and a ModelScope cache. Removing
+    `--privileged` alone does not reproduce the tutorial setup. Use the
+    complete section 4.1 command with the matching section 5 scripts.
+
+    | Host | `ASCEND_VISIBLE_DEVICES` | Read-only checkpoint mount |
+    | --- | --- | --- |
+    | A3 | `0-15` | `/models/MiniMax-M3.1-Flash-W4A8` |
+    | 950DT | `0-7` | `/models/MiniMax-M3.1-Flash-W4A4` |
+
+    Mount each 950DT host's own `/etc/hixlep` read-only, including for
+    single-node serving. For MemCache, check the additional device and
+    configuration mounts below before creating containers. For A3 1M,
+    use the [Runbook command](#preset-ascend_a3_w4a8_1m_pd) on all three hosts.
 
     #### Atlas 800I A3
 
@@ -1790,9 +1814,11 @@ guide_sections:
     single-node requests on 11223. Check `cann_ops_transformer` for MegaMoE
     and `msa_index_score` for the MXFP4 Indexer on both regular PD roles.
     Indexer DCP on Decode also requires `return_choice=2`.
-    The generated Docker command uses 100g of private shared memory.
-    For host IPC, check the host's shared-memory capacity and follow
-    the 950DT container example in section 4.1.
+    The generated 950DT containers use host IPC. Check the host's `/dev/shm`
+    capacity before launch. The builder emits `--ipc=host` and omits the
+    separate `--shm-size=100g` option shown in section 4.1. The MemCache
+    container commands include the `/etc/hixlep` mount. For single-node
+    serving and direct PD, use the mount from section 4.1.
 
     | Hardware and weights | Deployment | Input profile |
     | --- | --- | --- |
