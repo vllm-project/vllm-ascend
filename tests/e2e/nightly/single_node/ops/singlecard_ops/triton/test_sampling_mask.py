@@ -223,6 +223,27 @@ def test_sampling_mask_empty_request_batch():
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+def test_sampling_mask_zero_compact_width():
+    """A non-empty batch must skip key writes when compact width is zero."""
+    init_device_properties_triton()
+    logits = torch.tensor(
+        [[1.0, -float("inf"), 2.0, 3.0]],
+        dtype=torch.float32,
+        device="npu",
+    )
+    sampled = torch.tensor([1], dtype=torch.int32, device="npu")
+
+    tensors = _from_logits(logits, sampled, max_num_kept=0)
+
+    assert tensors.token_ids.shape == (1, 0)
+    assert tensors.counts.tolist() == [3]
+    assert _to_nested_list(tensors, sampled, max_num_kept=0) == [[0, 2, 3]]
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_sampling_mask_graph_replay_updates_row_metadata():
     """A captured layout must read new device offsets/counts on replay."""
     init_device_properties_triton()
@@ -314,7 +335,12 @@ def test_sampling_mask_non_contiguous_vocab_dimension():
         atol=0,
     )
     expected_ids = list(range(64))
-    result = _to_nested_list(tensors, num_sampled, max_num_kept=32)
     expected = [expected_ids, [], expected_ids, []]
+    result = _to_nested_list(
+        tensors,
+        num_sampled,
+        max_num_kept=32,
+        expected_rows=expected,
+    )
 
     assert result == expected
