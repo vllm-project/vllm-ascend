@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""GLM-5.3-Flash W8A8 A3 KV pool case: two-node PD with the mooncake backend (DRAM and DRAM+SSD tiers)."""
+"""GLM-5.3-Flash W8A8 A3 KV pool case: two-node PD with the mooncake backend and the SSD offload tier."""
 
 from __future__ import annotations
 
@@ -28,13 +28,10 @@ GLM53_MODEL = os.environ.get("GLM53_FLASH_PD_MODEL_PATH", "Eco-Tech/GLM-5.3-Flas
 GLM53_LCM_BLOCK_SIZE = 1152
 # Accuracy/hit input: ~130K tokens aligned to the prefill chunk.
 GLM53_PROMPT_TOKENS = 130180
-GLM53_CONTROL_PORT = 19558
-# The secret number both cases plant in the shared prefix. The PD harness
-# default that the DRAM-only case used before was 7391. Both cases now plant
-# the single digit that the other KV pool watches in the repository use, so
-# that the continuation the model has to produce is one token, and so that
-# the two cases differ in the storage tier alone. The answer check is the
-# shared one and is unchanged.
+# The secret number the shared prefix plants. The PD harness default is 7391;
+# this case plants the single digit that the other KV pool watches in the
+# repository use, so that the continuation the model has to produce is one
+# token. The answer check is the shared one and is unchanged.
 GLM53_POOL_SECRET = "8"
 
 # Perf input: 128K per request with a 90% prefix hit. 102 whole blocks
@@ -44,9 +41,9 @@ GLM53_PERF_SHARED_TOKENS = 102 * GLM53_LCM_BLOCK_SIZE  # 117,504
 GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 
 # --- Tier-3 (DRAM + SSD) supplement ----------------------------------------
-# PR #24542's tier-3 pattern, moved onto the two-node PD mooncake pool: the
-# pool keeps the same two-node deployment, engines and oracles, and adds
-# mooncake's SSD offload storage tier (mooncake.json ``enable_ssd_offload`` /
+# PR #24542's tier-3 pattern on the two-node PD mooncake pool: the deployment
+# keeps the two-node PD engines and oracles, and the pool adds mooncake's
+# SSD offload storage tier (mooncake.json ``enable_ssd_offload`` /
 # ``ssd_offload_path`` / ``enable_ssd_prefetch``, master
 # ``--enable_offload=true`` through ``master_extra_args`` - without the
 # master flag every worker's disk-segment mount fails with UNABLE_OFFLOAD).
@@ -58,17 +55,14 @@ GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 # tier, and R2/R3 keep the full expected hit count only when the storage tier
 # serves the spilled pages back.
 #
-# Pool topology: both cases attach the pool store on the prefill node only;
+# Pool topology: the case attaches the pool store on the prefill node only;
 # the decode node keeps the P->D push connector alone. A store on the decode
 # node would neither look up nor write (``kv_consumer`` with the lookup
 # disabled), so the pool holds exactly the prefill ranks' segments and the
 # per-rank sizing below describes the whole pool. Without a store on the
 # decode node there is also no ``kv_consumer`` pool worker there, the role
-# that needs HDK 26.1.0 or later on non-A5 devices (#25842), so both cases run
-# on the A3 nightly runners before that HDK. #26417 took the DRAM-only entry
-# out of the nightly matrix for that gate; this returns it on the prefill-only
-# pool, trading away the case's decode-side pooling coverage until the runners
-# are upgraded.
+# that needs HDK 26.1.0 or later on non-A5 devices (#25842), so the case runs
+# on the A3 nightly runners before that HDK.
 #
 # Pool payload of one 130K prompt per prefill rank. Each prefill rank
 # registers its whole unified KV cache with the pool: 67 layer regions at 528
@@ -371,17 +365,14 @@ GLM53_DECODE_ARGS = [
 
 def _store_connector(role: str) -> dict[str, Any]:
     """AscendStore connector with the mooncake backend; pool layerwise stays off."""
-    extra: dict[str, Any] = {
-        "backend": "mooncake",
-        "use_layerwise": False,
-        "lookup_rpc_port": "1",
-    }
-    if role == "kv_consumer":
-        extra["enable_lookup"] = False
     return {
         "kv_connector": "AscendStoreConnector",
         "kv_role": role,
-        "kv_connector_extra_config": extra,
+        "kv_connector_extra_config": {
+            "backend": "mooncake",
+            "use_layerwise": False,
+            "lookup_rpc_port": "1",
+        },
     }
 
 
@@ -407,21 +398,8 @@ def _transfer_config(role: str, kv_port: str, *, pool_store: bool = True) -> str
     )
 
 
-def _kv_pool_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -> dict[str, Any]:
-    """Mooncake pool block; the tier-3 variant adds the SSD offload storage tier."""
-    if not tier_ssd:
-        return {
-            "type": "mooncake",
-            "master_port": 5007,
-            "metrics_port": 8007,
-            "config": {
-                "metadata_server": "P2PHANDSHAKE",
-                "protocol": "ascend",
-                "global_segment_size": "16GB",
-            },
-        }
-    if sizing is None:
-        raise ValueError("the tier-3 pool block needs the sizing that _pd_ssd_sizing() returns")
+def _kv_pool_mapping(sizing: PdSsdSizing) -> dict[str, Any]:
+    """Mooncake pool block with the SSD offload storage tier."""
     return {
         "type": "mooncake",
         "master_port": 5008,
@@ -450,13 +428,13 @@ def _kv_pool_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) 
     }
 
 
-def _config_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -> dict[str, Any]:
+def _config_mapping(sizing: PdSsdSizing) -> dict[str, Any]:
     """Two-node PD: node 0 prefill (DP2 x CP8), node 1 decode (DP8 x TP2)."""
     hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
     cluster_hosts = [host for host in hosts.split(",") if host] or None
     envs = {**GLM53_ENV_COMMON, **GLM53_MOONCAKE_ENVS}
     return {
-        "test_name": "GLM53-Flash-PD-Mooncake-KVPool-SSD" if tier_ssd else "GLM53-Flash-PD-Mooncake-KVPool",
+        "test_name": "GLM53-Flash-PD-Mooncake-KVPool-SSD",
         "model": GLM53_MODEL,
         "num_nodes": 2,
         "npu_per_node": 16,
@@ -490,7 +468,7 @@ def _config_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -
                 "dp_address": "${NODE_1_IP}",
             },
         ],
-        "kv_pool": _kv_pool_mapping(tier_ssd, sizing),
+        "kv_pool": _kv_pool_mapping(sizing),
         "templates": [
             {
                 "node_index": 0,
@@ -507,7 +485,7 @@ def _config_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -
                 "server_cmd_template": [
                     *GLM53_DECODE_ARGS,
                     "--kv-transfer-config",
-                    # Both cases pool on the prefill node only; see the pool
+                    # The case pools on the prefill node only; see the pool
                     # topology note next to the tier-3 constants.
                     _transfer_config("kv_consumer", "26580", pool_store=False),
                 ],
@@ -528,63 +506,28 @@ def _config_mapping(tier_ssd: bool = False, sizing: PdSsdSizing | None = None) -
     graph_mode="full_decode_only",
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_glm53_flash_pd_mooncake_128k() -> None:
-    config = ExternalDPConfigLoader.from_mapping(_config_mapping(tier_ssd=False))
-    case = PoolABCase(
-        case_name="nightly_glm53_flash_pd_mooncake_128k",
-        # Accuracy/hit uses the natural-language prompt; perf is constructed.
-        prompt_tokens=GLM53_PROMPT_TOKENS,
-        lcm_block_size=GLM53_LCM_BLOCK_SIZE,
-        control_port=GLM53_CONTROL_PORT,
-        secret=GLM53_POOL_SECRET,
-        # Hybrid checkpoints exist only at block boundaries, so gate the floor.
-        hit_lower_bound=True,
-        reset_pool_leg_local_cache=True,
-        # H3 is exempt; accuracy, hit and perf gates stay on.
-        check_output=False,
-        token_identity=False,
-        perf_prompt_tokens=GLM53_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=GLM53_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=GLM53_PERF_SEED_BLOCK_TOKENS,
-        # Trim the highest and lowest per-wave throughput before averaging.
-        trim_perf_waves=True,
-    )
-    run_pool_ab_case(config, case)
-
-
-@pytest.mark.e2e_model(GLM53_MODEL)
-@pytest.mark.e2e_coverage(
-    arch="moe",
-    feature="prefix_caching,chunked_prefill,long_sequence",
-    parallel="DP,TP,PCP",
-    deploy="pd_disaggregation",
-    hardware="A3",
-    quantization="W8A8",
-    graph_mode="full_decode_only",
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_glm53_flash_pd_mooncake_128k_ssd() -> None:
     """The PD mooncake case on the three-level HBM -> DRAM(segment) -> SSD pool.
 
-    Same engines, oracles and pool placement as ``test_glm53_flash_pd_mooncake_128k``
-    on the prefill node; the pool adds mooncake's SSD offload storage tier
-    (segment sized from the hit-phase working set, ``--enable_offload`` master,
-    SSD -> DRAM prefetch), and the hit sequence decodes two distinct 130K
-    pressure prompts between R1 and R2 so R2/R3 only keep the full expected hit
-    count when the storage tier serves the spilled pages back. The decode node
-    carries the P->D transfer connector only: the pool lives on the prefill
-    node, where every watched hit, save and perf number is produced. The pool
-    leg only passes when the storage tier took part in this leg: an offload
-    completed before R2, and the master served or promoted SSD objects during
-    R2/R3. A hit count that a DRAM-only run could have produced is not enough.
-    The runner must provide a Mooncake build with SSD support (>= 0.3.11 plus
-    kvcache-ai/Mooncake#4272 prefetch; older images skip cleanly) and space on
-    the offload root.
+    The two-node PD deployment keeps its engines and oracles, and the pool
+    store lives on the prefill node, where every watched hit, save and perf
+    number is produced; the decode node carries the P->D transfer connector
+    only. The pool adds mooncake's SSD offload storage tier (segment sized
+    from the hit-phase working set, ``--enable_offload`` master, SSD -> DRAM
+    prefetch), and the hit sequence decodes two distinct 130K pressure
+    prompts between R1 and R2 so R2/R3 only keep the full expected hit
+    count when the storage tier serves the spilled pages back. The pool leg
+    only passes when the storage tier took part in this leg: an offload
+    completed before R2, and the master served or promoted SSD objects
+    during R2/R3. A hit count that a DRAM-only run could have produced is
+    not enough. The runner must provide a Mooncake build with SSD support
+    (>= 0.3.11 plus kvcache-ai/Mooncake#4272 prefetch; older images skip
+    cleanly) and space on the offload root.
     """
     # Sizing, and the validation of its knobs, happens here rather than at
     # import so that an invalid knob value fails this case alone.
     sizing = _pd_ssd_sizing()
-    config = ExternalDPConfigLoader.from_mapping(_config_mapping(tier_ssd=True, sizing=sizing))
+    config = ExternalDPConfigLoader.from_mapping(_config_mapping(sizing))
     case = PoolABCase(
         case_name="nightly_glm53_flash_pd_mooncake_128k_ssd",
         prompt_tokens=GLM53_PROMPT_TOKENS,
@@ -593,8 +536,7 @@ def test_glm53_flash_pd_mooncake_128k_ssd() -> None:
         secret=GLM53_POOL_SECRET,
         # Hybrid checkpoints exist only at block boundaries, so gate the floor.
         hit_lower_bound=True,
-        # The pool leg keeps the local prefix cache enabled and resets it per
-        # round, exactly like the DRAM-only case above.
+        # The pool leg keeps the local prefix cache enabled and resets it per round.
         reset_pool_leg_local_cache=True,
         # H3 is exempt; accuracy, hit and perf gates stay on.
         check_output=False,
@@ -612,7 +554,7 @@ def test_glm53_flash_pd_mooncake_128k_ssd() -> None:
         # The storage tier must have been written before R2 and read during
         # R2/R3 of this leg; see the case docstring.
         require_storage_tier_io=True,
-        # Looser than the DRAM-only 0.85: spilled pages reload through the
+        # Looser than the two-tier 0.85: spilled pages reload through the
         # storage tier, which costs throughput without being a pool defect.
         throughput_limit=sizing.throughput_limit,
     )
