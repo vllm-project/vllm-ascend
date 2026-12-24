@@ -496,6 +496,7 @@ def build_attn_metadata(
         and num_actual_tokens == num_reqs * max_query_len
     )
     grouped_spec_gdn = None
+    grouped_template = None
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -504,6 +505,28 @@ def build_attn_metadata(
         slot_mapping = group_slot_mappings[i]
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
+        tried_grouped = False
+        if grouped_template is not None and len(attn_groups[i]) == 1:
+            group = attn_groups[i][0]
+            builder = group.get_metadata_builder(0)
+            builder_type, template, accepted = grouped_template
+            if type(builder) is builder_type and not callable(getattr(builder, "prepare_step_metadata", None)):
+                # Only the per-group fields differ in this validated Q6 batch.
+                # Keep a distinct object even when the kernel table maps directly.
+                common = copy(template)
+                common.block_table_tensor = block_table
+                common.slot_mapping = slot_mapping
+                common.causal = group_causal
+                metadata = builder.build_grouped_spec_gdn(
+                    group._with_kernel_block_table(common), accepted, grouped_spec_gdn
+                )
+                if metadata is not None:
+                    for name in group.layer_names:
+                        attn_metadata[name] = metadata
+                    continue
+                # The builder declined this layout. Fall through to its normal build only once.
+                grouped_template = None
+                tried_grouped = True
         common_v41_metadata: dict[Hashable, Any] = {}
 
         common_attn_metadata_extra_kwargs = (
@@ -647,7 +670,11 @@ def build_attn_metadata(
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
                     metadata = None
-                    if can_group_spec_gdn and isinstance(attn_metadata_builder, AscendGDNHostMetadataBuilder):
+                    if (
+                        can_group_spec_gdn
+                        and not tried_grouped
+                        and isinstance(attn_metadata_builder, AscendGDNHostMetadataBuilder)
+                    ):
                         accepted = attn_metadata_extra_kwargs.get("num_accepted_tokens")
                         if grouped_spec_gdn is None:
                             # Validate the shared batch once. Never read device tensors on the host.
@@ -672,10 +699,24 @@ def build_attn_metadata(
                             )
                             if can_group_spec_gdn:
                                 grouped_spec_gdn = attn_metadata_builder.begin_grouped_spec_gdn()
+                                # Core slices the same three tensors for each Mamba group.
+                                # Wrappers, checkpoints and callbacks can supply group-specific data.
+                                from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+
+                                if (
+                                    type(model_specific_attn_metadata) is MambaHybridAttnMetadata
+                                    and not getattr(model_specific_attn_metadata, "mamba_prefill_checkpoints", None)
+                                    and common_metadata_callback is None
+                                    and len(attn_groups[i]) == 1
+                                    and not callable(getattr(attn_metadata_builder, "prepare_step_metadata", None))
+                                ):
+                                    grouped_template = (type(attn_metadata_builder), variant_common, accepted)
                         if grouped_spec_gdn is not None and accepted is not None:
                             metadata = attn_metadata_builder.build_grouped_spec_gdn(
                                 attn_group._with_kernel_block_table(variant_common), accepted, grouped_spec_gdn
                             )
+                            if metadata is None:
+                                grouped_template = None
                     if metadata is None:
                         metadata = attn_group.build_metadata(
                             common_prefix_len=0,

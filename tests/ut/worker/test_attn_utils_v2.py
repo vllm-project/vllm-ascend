@@ -2535,8 +2535,10 @@ def test_dsa_builder_receives_full_graph_mode(capture, full_graph):
         assert call["full_graph_mode"] is (capture or full_graph)
 
 
-@pytest.mark.parametrize("pcp", [False, True])
-def test_glm_flash_q6_uses_grouped_gdn_only_without_pcp(monkeypatch, pcp):
+@pytest.mark.parametrize("case", ["grouped", "pcp", "callback", "no_group", "second_fallback"])
+def test_glm_flash_q6_uses_grouped_gdn_only_without_pcp(monkeypatch, case):
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+
     from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBuilder
 
     monkeypatch.setattr(attn_utils, "supports_hisparse_resident_decode_graph", lambda _: True)
@@ -2548,19 +2550,23 @@ def test_glm_flash_q6_uses_grouped_gdn_only_without_pcp(monkeypatch, pcp):
     builder.begin_grouped_spec_gdn = Mock(return_value=grouped)
     builder.build_grouped_spec_gdn = Mock(return_value=object())
     builder.build = Mock(return_value=object())
-    group = _metadata_test_group(["layer.0"], builder)
+    pcp = case == "pcp"
+    callback = case == "callback"
+    if case == "no_group":
+        builder.build_grouped_spec_gdn.return_value = None
+    elif case == "second_fallback":
+        builder.build_grouped_spec_gdn.side_effect = [object(), None, object()]
+    groups = [[_metadata_test_group([f"layer.{i}"], builder)] for i in range(3)]
     pcp_context: SimpleNamespace | None = SimpleNamespace(for_attention_group=lambda _: pcp_context) if pcp else None
     query_start = torch.tensor([0, 6], dtype=torch.int32)
-    model_metadata = SimpleNamespace(
-        get_extra_common_attn_kwargs=lambda *_: {},
-        get_extra_attn_kwargs=lambda *_: {
-            "num_accepted_tokens": torch.tensor([1]),
-            "num_decode_draft_tokens_cpu": torch.tensor([5]),
-        },
-    )
+    model_metadata = MambaHybridAttnMetadata(torch.tensor([False]), torch.tensor([1]), torch.tensor([5]))
+    tables = tuple(torch.full((1, 6), i, dtype=torch.int32) for i in range(3))
+    slots = tuple(torch.full((6,), i, dtype=torch.int64) for i in range(3))
+    on_common = Mock() if callback else None
 
     metadata = attn_utils.build_attn_metadata(
-        attn_groups=[[group]],
+        attn_groups=groups,
+        common_metadata_callback=on_common,
         num_reqs=1,
         num_tokens=6,
         query_start_loc_gpu=query_start,
@@ -2568,23 +2574,37 @@ def test_glm_flash_q6_uses_grouped_gdn_only_without_pcp(monkeypatch, pcp):
         max_query_len=6,
         seq_lens=torch.tensor([64], dtype=torch.int32),
         max_seq_len=64,
-        block_tables=(torch.zeros((1, 1), dtype=torch.int32),),
-        slot_mappings=(torch.zeros(6, dtype=torch.int64),),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())]),
+        block_tables=tables,
+        slot_mappings=slots,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())] * 3),
         is_prefilling=torch.tensor([False]),
         model_specific_attn_metadata=model_metadata,
         full_graph_mode=True,
         pcp_context=pcp_context,
     )
 
+    if on_common is not None:
+        assert on_common.call_count == 3
     if pcp:
         assert metadata["layer.0"] is builder.build.return_value
         builder.build_grouped_spec_gdn.assert_not_called()
         grouped.launch.assert_not_called()
+    elif case in ("no_group", "second_fallback"):
+        assert builder.build_grouped_spec_gdn.call_count == 3
+        assert builder.build.call_count == (3 if case == "no_group" else 1)
+        assert metadata["layer.1"] is builder.build.return_value
     else:
         assert metadata["layer.0"] is builder.build_grouped_spec_gdn.return_value
         grouped.launch.assert_called_once_with(clear_conv_tokens=6)
         builder.build.assert_not_called()
+        calls = builder.build_grouped_spec_gdn.call_args_list
+        assert len(calls) == 3
+        for i, call in enumerate(calls):
+            common, accepted, _ = call.args
+            assert common.block_table_tensor is tables[i]
+            assert common.slot_mapping is slots[i]
+            if not callback:
+                assert accepted is calls[0].args[1]
 
 
 @pytest.mark.parametrize("for_cudagraph_capture", [False, True])
