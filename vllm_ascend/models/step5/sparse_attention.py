@@ -108,6 +108,11 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
     def get_attn_backend(self) -> type[AscendStep5SparseSummaryBackend]:
         return AscendStep5SparseSummaryBackend
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        if isinstance(kv_cache, tuple):
+            (kv_cache,) = kv_cache
+        super().bind_kv_cache(kv_cache)
+
 
 @dataclass
 class AscendStep5SparseSummaryMetadata(AttentionMetadata):
@@ -137,8 +142,16 @@ class AscendStep5SparseSummaryMetadataBuilder(Step5SparseSummaryMetadataBuilder)
 
 
 class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
-    # bind_kv_cache consumes one packed summary tensor per layer, with one state per eight tokens.
-    uses_upstream_cache_view = True
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        # Upstream binding indexes the single head in [blocks, 1, states, head_size].
+        shape = (num_blocks, spec.num_kv_heads, spec.num_states, spec.head_size)
+        return (shape,), (spec.dtype,)
 
     @staticmethod
     def get_builder_cls() -> type[AscendStep5SparseSummaryMetadataBuilder]:

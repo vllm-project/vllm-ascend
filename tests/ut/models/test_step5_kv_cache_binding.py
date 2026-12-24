@@ -154,7 +154,9 @@ def test_step5_unified_cache_binding(monkeypatch, model_type, layout):
     groups = builder.get_kv_cache_groups(config, attn_utils_v2.get_kv_cache_layer_configs(config))
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     caches = attn_utils_v2.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [BLOCK] * len(groups))
+    (packed_summary,) = caches[SUMMARY0]
     bind_kv_cache_to_layers(caches, layers)
+    assert layers[SUMMARY0].kv_cache is packed_summary
 
     k, v = layers[L0].kv_cache
     summary = impl.summary_cache.mean
@@ -163,6 +165,7 @@ def test_step5_unified_cache_binding(monkeypatch, model_type, layout):
     assert v.data_ptr() == k.data_ptr() + MAIN_PAGE // 2
     assert summary.shape == (3, BLOCK // 8, 256)
     assert summary.dtype == torch.uint8
+    assert summary.stride() == (SUMMARY_PAGE, 256, 1)
     assert summary.data_ptr() == k.data_ptr() + 3 * MAIN_PAGE
     assert ring.capacity == ring.rows_per_block == 96
     sliding_k, _ = layers[L1].kv_cache
@@ -177,6 +180,15 @@ def test_step5_unified_cache_binding(monkeypatch, model_type, layout):
     assert torch.all(k[0] == 1) and torch.all(v[0] == 2)
     assert torch.all(summary[0] == 3) and torch.all(sliding_k[1] == 4)
     assert torch.all(caches[RING][2] == 5)
+
+
+def test_step5_summary_binds_legacy_tensor():
+    impl = SimpleNamespace()
+    layer = AscendStep5SparseSummaryCacheLayer(prefix=SUMMARY0, target_impl=impl, static_forward_context={})
+    packed = torch.empty((3, 1, BLOCK // 8, 256), dtype=torch.uint8)
+    layer.bind_kv_cache(packed)
+    assert layer.kv_cache is packed
+    assert impl.summary_cache.mean.data_ptr() == packed.data_ptr()
 
 
 def _allocate(config, vllm_config, monkeypatch):
