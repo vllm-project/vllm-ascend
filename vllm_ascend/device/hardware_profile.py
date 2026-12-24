@@ -179,6 +179,8 @@ class HardwareCapability(Enum):
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
+    # Project a BF16 LM head directly to FP32 logits with torch.mm(out_dtype=...).
+    LM_HEAD_BF16_FP32_OUTPUT = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
     # Use vLLM-Ascend's custom BGMV/SGMV LoRA kernels when rank constraints also pass.
@@ -430,6 +432,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
         HardwareCapability.IRQ_CPU_RESERVATION,
+        HardwareCapability.LM_HEAD_BF16_FP32_OUTPUT,
         HardwareCapability.LORA_CUSTOM_OPS,
         HardwareCapability.MC2_HIERARCHY_COMM,
         HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,

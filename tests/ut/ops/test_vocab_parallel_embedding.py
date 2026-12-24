@@ -14,6 +14,7 @@
 # Adapted from vllm/tests/lora/test_layers.py
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock, patch
@@ -28,7 +29,8 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import vocab_parallel_embedding as vocab
 from vllm_ascend.ops.vocab_parallel_embedding import (
@@ -104,7 +106,9 @@ def test_draft_projection_uses_local_shard_without_changing_target():
         "quantized",
         "custom",
         "bias",
-        "compatibility",
+        "310p",
+        "a5",
+        "missing_capability",
         "batch_invariant",
     ],
 )
@@ -132,9 +136,17 @@ def test_fp32_head_keeps_eligible_vocab_shard_in_bf16(monkeypatch, case):
     config.model_config.head_dtype = torch.bfloat16 if case == "default_bf16" else torch.float32
     with set_current_vllm_config(config):
         processor = AscendLogitsProcessor(40)
-    family = DeviceAdaptorFamily.COMPATIBILITY if case == "compatibility" else DeviceAdaptorFamily.STANDARD
+    device_type = {
+        "local_shard": AscendDeviceType.A2,
+        "310p": AscendDeviceType._310P,
+        "a5": AscendDeviceType.A5,
+    }.get(case, AscendDeviceType.A3)
+    profile = get_hardware_profile(device_type)
+    if case == "missing_capability":
+        # A shared adaptor family alone must not enable the projection.
+        profile = replace(profile, capabilities=profile.capabilities - {HardwareCapability.LM_HEAD_BF16_FP32_OUTPUT})
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", case == "batch_invariant")
-    monkeypatch.setattr(vocab, "get_current_hardware_profile", lambda: SimpleNamespace(device_adaptor_family=family))
+    monkeypatch.setattr(vocab, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(vocab, "is_internal_npu_format", lambda t: case == "nz" and t is weight)
     fallback = MagicMock()
     monkeypatch.setattr(LogitsProcessor, "_apply_head", fallback)

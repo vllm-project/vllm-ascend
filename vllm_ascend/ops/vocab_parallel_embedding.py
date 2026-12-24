@@ -46,7 +46,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -661,7 +661,7 @@ class AscendLogitsProcessor(LogitsProcessor):
             elif (
                 self.head_dtype == torch.float32
                 and hidden_states.device.type == "npu"
-                and get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.STANDARD
+                and get_current_hardware_profile().supports(HardwareCapability.LM_HEAD_BF16_FP32_OUTPUT)
                 # Batch-invariant matmul overrides do not cover aten::mm.dtype.
                 and not envs.VLLM_BATCH_INVARIANT
             ):
