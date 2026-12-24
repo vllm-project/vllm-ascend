@@ -60,6 +60,7 @@ from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
+from tests.e2e.common.stack_dump import StackDumpTarget, dump_stacks, find_stack_dump_tools, process_tree_targets
 from tests.e2e.coverage_taxonomy import (
     validate_coverage_marker,
 )
@@ -1744,6 +1745,7 @@ class DPVllmRunner(VllmRunner):
         for rank, conn in enumerate(self._dp_parent_conns):
             conn.send({"command": "get_metrics"})
             if not conn.poll(self._dp_request_timeout):
+                self._dump_stack_traces(rank, "to finish `get_metrics`")
                 raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to finish `get_metrics`")
             message = conn.recv()
             if message["status"] != "ok":
@@ -1762,6 +1764,7 @@ class DPVllmRunner(VllmRunner):
         for rank, conn in enumerate(self._dp_parent_conns):
             conn.send({"command": "get_acceptance", "num_speculative_tokens": num_speculative_tokens})
             if not conn.poll(self._dp_request_timeout):
+                self._dump_stack_traces(rank, "to finish `get_acceptance`")
                 raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to finish `get_acceptance`")
             message = conn.recv()
             if message["status"] != "ok":
@@ -1795,11 +1798,14 @@ class DPVllmRunner(VllmRunner):
                 self._dp_log_files.append(log_file)
 
             print(f"[dp_runner] per-rank engine logs: {self._dp_log_dir}", flush=True)
+            stack_dump_tools = ", ".join(tool for tool, _, _ in find_stack_dump_tools()) or "none"
+            print(f"[dp_runner] stack dump tools for a timed-out worker: {stack_dump_tools}", flush=True)
             self._start_log_echo()
 
             for rank, conn in enumerate(self._dp_parent_conns):
                 if not conn.poll(self._dp_start_timeout):
                     self._dump_rank_log(rank)
+                    self._dump_stack_traces(rank, "to start")
                     raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to start")
                 message = conn.recv()
                 if message["status"] != "ready":
@@ -1871,6 +1877,18 @@ class DPVllmRunner(VllmRunner):
         log_file = self._dp_log_files[rank]
         print(f"[dp{rank}] engine log tail ({log_file}):", flush=True)
         print(self._read_log_tail(log_file), flush=True)
+
+    def _dump_stack_traces(self, rank: int, action: str) -> None:
+        """Print the stacks of every worker process tree before a timeout tears the processes down.
+
+        The tree of `rank` is dumped first because the dump stops once its time budget runs out.
+        """
+        print(f"[dp_runner] data parallel worker {rank} timed out {action}; dumping process stacks", flush=True)
+        targets: list[StackDumpTarget] = []
+        ranks = [rank, *(other for other in range(len(self._dp_processes)) if other != rank)]
+        for other in ranks:
+            targets.extend(process_tree_targets(self._dp_processes[other].pid, f"dp{other}"))
+        dump_stacks(targets)
 
     @staticmethod
     def _terminate_data_parallel_process(proc: Any) -> None:
@@ -1958,6 +1976,7 @@ class DPVllmRunner(VllmRunner):
         try:
             for rank, conn in enumerate(self._dp_parent_conns):
                 if not conn.poll(self._dp_request_timeout):
+                    self._dump_stack_traces(rank, f"to finish `{command}`")
                     raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to finish `{command}`")
                 message = conn.recv()
                 if message["status"] != "ok":
@@ -1993,6 +2012,7 @@ class DPVllmRunner(VllmRunner):
         try:
             for rank, conn in enumerate(self._dp_parent_conns):
                 if not conn.poll(self._dp_request_timeout):
+                    self._dump_stack_traces(rank, f"to finish `{command}`")
                     raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to finish `{command}`")
                 message = conn.recv()
                 if message["status"] != "ok":
@@ -2109,6 +2129,7 @@ class DPVllmRunner(VllmRunner):
         try:
             for rank, conn in enumerate(self._dp_parent_conns):
                 if not conn.poll(self._dp_request_timeout):
+                    self._dump_stack_traces(rank, "to finish `score`")
                     raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to finish `score`")
                 message = conn.recv()
                 if message["status"] != "ok":
